@@ -25,6 +25,58 @@ pub struct ReviewLoopSettings {
     /// The step where another agent reads the change.
     #[serde(default)]
     pub review: ReviewSettings,
+    /// The step where an agent uses the running app.
+    #[serde(default)]
+    pub verify: VerifySettings,
+}
+
+/// How a round's Verify step runs: `verification.loop.verify` in
+/// `project.yaml`. It needs a [`VerificationDriver`]; a repo without one
+/// skips it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct VerifySettings {
+    pub enabled: bool,
+    /// The agent that verifies; one of the Project's own when absent.
+    pub verifier: Option<AgentConfig>,
+}
+
+impl Default for VerifySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            verifier: None,
+        }
+    }
+}
+
+/// How to launch and use a repo's app the way a person does: a skill in the
+/// repo. Declared under a source's `verification.drivers`, or found as
+/// `.agents/skills/verify-*` in the repo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationDriver {
+    /// What it drives, such as `web`, `cli` or `k8s-service`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    /// The skill's directory in the repo.
+    pub skill: String,
+    #[serde(default)]
+    pub scope: DriverScope,
+    /// Most seconds one verification takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<u64>,
+}
+
+/// Which features a verification tries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverScope {
+    /// Those the change touches.
+    #[default]
+    Touched,
+    /// Every one in the driver's feature map.
+    All,
 }
 
 pub fn default_max_rounds() -> u32 {
@@ -99,6 +151,7 @@ impl Default for ReviewLoopSettings {
             draft: true,
             max_rounds: default_max_rounds(),
             review: ReviewSettings::default(),
+            verify: VerifySettings::default(),
         }
     }
 }
@@ -135,6 +188,33 @@ pub enum RoundStageKind {
     Holdout,
     /// Another agent read the change.
     Review,
+    /// An agent used the running app.
+    Verify,
+}
+
+/// One driver's part of a round's Verify step.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RoundVerification {
+    /// The driver's skill directory in the repo.
+    pub skill: String,
+    pub surface: Option<String>,
+    /// The verifier's task; read it with `GET /v1/tasks/{id}`.
+    pub task_id: Option<String>,
+    /// Absent while it waits for a host.
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    /// The verifier's summary; absent while it runs.
+    pub summary: Option<String>,
+    pub features: Vec<VerifiedFeature>,
+}
+
+/// A feature a verifier tried.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct VerifiedFeature {
+    pub name: String,
+    /// `passed`, `failed`, or `skipped` when it could not be tried.
+    pub state: GateState,
+    pub note: Option<String>,
 }
 
 /// One step's result.
@@ -162,6 +242,10 @@ pub struct ReviewRound {
     pub stages: Vec<RoundStage>,
     /// Its review, from the moment the reviewer starts.
     pub review: Option<RoundReview>,
+    /// What agents found using the running app, one entry for each driver,
+    /// from the moment it starts.
+    #[serde(default)]
+    pub verifications: Vec<RoundVerification>,
     /// The report on the pull request.
     pub report_url: Option<String>,
     /// Why it could not run.

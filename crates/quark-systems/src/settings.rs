@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::{AgentConfig, DeliveryPolicy, ReviewLoopSettings};
+use crate::{AgentConfig, DeliveryPolicy, ReviewLoopSettings, VerificationDriver};
 
 /// Every per-Project switch, read in one call.
 ///
@@ -58,6 +58,10 @@ pub struct SourceVerification {
     /// it follows the Project's.
     #[serde(default)]
     pub review_loop: Option<ReviewLoopSettings>,
+    /// The verification drivers `project.yaml` declares. With none, the
+    /// review loop looks for the repo's own `verify-*` skills.
+    #[serde(default)]
+    pub drivers: Vec<VerificationDriver>,
 }
 
 /// A repo check: a command that must exit 0.

@@ -164,6 +164,11 @@ EOF
           { printf '#!%s\n' "$inst/fakebin/.rt/$h"; tail -n +2 "$here/fake-agent"; } >"$inst/fakebin/$h"
           chmod +x "$inst/fakebin/$h"
         done
+        # With a log to keep it in, GitHub is faked too.
+        case " ${envs[*]-} " in
+          *" QV_GH_LOG="*) printf '#!/usr/bin/env bash\nexec node %q "$@"\n' "$here/fake-gh" >"$inst/fakebin/gh"
+                           chmod +x "$inst/fakebin/gh" ;;
+        esac
         # A login shell's profile can put the real CLIs back in front of
         # fakebin, so the tmux server's windows get a shell without profile.
         # shellcheck disable=SC2016 # $PATH and $@ expand when the shell runs

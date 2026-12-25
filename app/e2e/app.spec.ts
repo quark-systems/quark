@@ -573,6 +573,9 @@ test("PR center: the review loop's rounds, newest first with its steps", async (
   // The round links to its reviewer, which is on no list of workers.
   const review = rounds.first().getByTestId("round-review");
   await expect(review).toContainText("scripts/openapi-check.sh:12");
+  const use = rounds.first().getByTestId("round-verification");
+  await expect(use).toContainText("Not tried ci-annotation: Needs a GitHub Actions run.");
+  await expect(use.getByRole("link", { name: /claude/ })).toHaveAttribute("href", "#/t/t-verifier");
   await expect(page.getByText("Review PR #2 (round 2)")).toHaveCount(0);
   await review.getByRole("link", { name: /codex/ }).click();
   await expect(page).toHaveURL(/#\/t\/t-reviewer/);
@@ -1542,7 +1545,8 @@ test("settings: grouped, searchable, filterable; a suggestion jumps to its setti
   await page.getByTestId("review-loop-draft").getByRole("switch").click();
   await expect(page.getByTestId("review-loop-draft").getByRole("switch")).toHaveAttribute("aria-checked", "false");
   s = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/settings")).json());
-  expect(s.verification.review_loop).toMatchObject({ enabled: true, post_to_pr: true, draft: false, review: { enabled: true, reviewer: null } });
+  expect(s.verification.review_loop).toMatchObject({ enabled: true, post_to_pr: true, draft: false, review: { enabled: true, reviewer: null }, verify: { enabled: true, verifier: null } });
+  await expect(page.getByLabel("Verifier", { exact: true })).toContainText("Any of the project's agents");
   const cap = page.getByLabel("Ask me after", { exact: true });
   await expect(cap).toContainText("3 failed rounds in a row");
   const reviewer = page.getByLabel("Reviewer", { exact: true });

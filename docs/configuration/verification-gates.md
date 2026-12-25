@@ -18,3 +18,5 @@ Workers never see them, so never keep them in a source repo, where every worker 
 ## At merge time
 
 A merge rebases the pull request onto its base branch, re-runs the gates, and refuses while main is red unless the change fixes every failing check. See [Verification and merge](../engine/verify.md).
+
+A source can also declare `drivers`: the skills an agent uses the running app through in the review loop. See [Using the app](../engine/verify.md#using-the-app).

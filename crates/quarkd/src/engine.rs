@@ -28,7 +28,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use quark_systems::{
     AgentConfig, DeliveryPolicy, DispatchCandidate, DispatchChoice, DispatchRule, DispatchStatus,
-    Evidence, MergeMethod, TaskKind, TaskState,
+    Evidence, GateState, MergeMethod, TaskKind, TaskState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -254,6 +254,10 @@ pub struct NewTask {
     /// Ignored when `agent` is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// A skill Quark ships ([`quark_supervisor::skills`]) that the worker
+    /// follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
 }
 
 /// Where a task the engine was asked to start stands.
@@ -345,6 +349,7 @@ pub enum ReviewerChoice {
 pub struct Review {
     pub summary: String,
     pub findings: Vec<quark_core::Finding>,
+    pub features: Vec<quark_core::FeatureResult>,
 }
 
 /// Where a review stands.
@@ -669,6 +674,19 @@ pub trait EngineAdapter: Send + Sync {
         Ok(())
     }
 
+    /// Adds `gate` to the task's evidence for `head`, replacing an earlier
+    /// one of its kind, and keeps its `files` by artifact id.
+    async fn keep_evidence(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _head: &str,
+        _gate: quark_systems::Gate,
+        _files: Vec<(String, Vec<u8>)>,
+    ) -> Result<Evidence, EngineError> {
+        Err(EngineError::Invalid("this engine keeps no evidence".into()))
+    }
+
     /// The task's verification gate results, if its gates have run. Each
     /// artifact's `id` is its path relative to the task's gate directory and
     /// its `url` is empty; the daemon assigns both. `stale` is left false.
@@ -944,6 +962,32 @@ pub fn listed_artifact(e: &Evidence, path: &str) -> Result<(), EngineError> {
     } else {
         Err(EngineError::Invalid(format!("no gate artifact {path:?}")))
     }
+}
+
+/// Evidence for `head` with no gates yet.
+pub fn new_evidence(head: &str) -> Evidence {
+    Evidence {
+        head_sha: Some(head.into()),
+        state: GateState::Passed,
+        stale: false,
+        started_at: None,
+        completed_at: None,
+        gates: Vec::new(),
+    }
+}
+
+/// Puts `gate` in `e`, in place of an earlier one of its kind. A failed gate
+/// fails the whole.
+pub fn add_gate(e: &mut Evidence, gate: quark_systems::Gate) {
+    if gate.state == GateState::Failed {
+        e.state = GateState::Failed;
+    }
+    if e.started_at.is_none() {
+        e.started_at = gate.started_at.clone();
+    }
+    e.completed_at = gate.completed_at.clone().or(e.completed_at.take());
+    e.gates.retain(|g| g.kind != gate.kind);
+    e.gates.push(gate);
 }
 
 /// The stub carries every built-in harness's account variable.
@@ -1463,6 +1507,7 @@ impl EngineAdapter for StubEngine {
                 review: Review {
                     summary: "Fine.".into(),
                     findings: Vec::new(),
+                    features: Vec::new(),
                 },
                 harness: "codex".into(),
                 model: None,
@@ -1470,6 +1515,27 @@ impl EngineAdapter for StubEngine {
             1 => stages[0].clone(),
             _ => stages.remove(0),
         })
+    }
+
+    async fn keep_evidence(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        head: &str,
+        gate: quark_systems::Gate,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> Result<Evidence, EngineError> {
+        let mut evidence = self.evidence.lock().unwrap();
+        let (e, dir) = evidence
+            .entry(task_id.into())
+            .or_insert_with(|| (new_evidence(head), PathBuf::new()));
+        for (id, bytes) in files {
+            let path = dir.join(id);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, bytes)?;
+        }
+        add_gate(e, gate);
+        Ok(e.clone())
     }
 
     async fn end_review(&self, _ws: &WorkspaceRef, review: &str) -> Result<(), EngineError> {

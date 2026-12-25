@@ -11,7 +11,7 @@
 use std::path::Path;
 
 use quark_systems::{
-    GateCheck, GateJourneys, HoldoutChange, HoldoutSettings, ReviewLoopSettings, ReviewSettings,
+    GateCheck, GateJourneys, HoldoutChange, HoldoutSettings, ReviewLoopSettings,
     SourceVerification, VerificationSettings,
 };
 use serde::Deserialize;
@@ -121,7 +121,13 @@ pub fn verification(bare: &Path) -> VerificationSettings {
                     .sources
                     .iter()
                     .find(|s| s.name == name)
-                    .map(|s| s.settings.clone()),
+                    .and_then(|s| s.settings.clone()),
+                drivers: rules
+                    .sources
+                    .iter()
+                    .find(|s| s.name == name)
+                    .map(|s| s.drivers.clone())
+                    .unwrap_or_default(),
                 source: name,
             })
         })
@@ -210,18 +216,33 @@ pub fn set_review_loop(project_yaml: &str, to: ReviewLoopSettings) -> Result<Str
     if to.max_rounds != default.max_rounds {
         l.insert(Value::from("max_rounds"), Value::from(to.max_rounds));
     }
-    let mapping = |r: &ReviewSettings| match serde_yaml_ng::to_value(r) {
-        Ok(Value::Mapping(m)) => Ok(m),
-        Ok(_) => Err("review settings are not a mapping".to_string()),
-        Err(e) => Err(e.to_string()),
-    };
-    let (mut review, unset) = (mapping(&to.review)?, mapping(&default.review)?);
-    review.retain(|key, value| unset.get(key) != Some(value));
-    if let Some(Value::Mapping(agent)) = review.get_mut("reviewer") {
-        agent.retain(|_, value| !value.is_null());
-    }
-    if !review.is_empty() {
-        l.insert(Value::from("review"), Value::Mapping(review));
+    let steps = [
+        (
+            "review",
+            serde_yaml_ng::to_value(&to.review),
+            serde_yaml_ng::to_value(&default.review),
+        ),
+        (
+            "verify",
+            serde_yaml_ng::to_value(&to.verify),
+            serde_yaml_ng::to_value(&default.verify),
+        ),
+    ];
+    for (key, to, default) in steps {
+        let (Value::Mapping(mut step), default) = (
+            to.map_err(|e| e.to_string())?,
+            default.map_err(|e| e.to_string())?,
+        ) else {
+            return Err(format!("{key} settings are not a mapping"));
+        };
+        step.retain(|k, v| default.get(k) != Some(v));
+        // An agent's fields that are not set.
+        for agent in step.values_mut().filter_map(Value::as_mapping_mut) {
+            agent.retain(|_, v| !v.is_null());
+        }
+        if !step.is_empty() {
+            l.insert(Value::from(key), Value::Mapping(step));
+        }
     }
     if l.is_empty() {
         v.remove("loop");
@@ -338,7 +359,7 @@ workspace:
             enabled: true,
             draft: false,
             max_rounds: 1,
-            review: ReviewSettings {
+            review: quark_systems::ReviewSettings {
                 reviewer: Some(quark_systems::AgentConfig {
                     harness: "codex".into(),
                     model: None,

@@ -35,6 +35,31 @@ pub struct Finding {
     pub message: String,
 }
 
+/// How one feature behaved when a verifier used it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureOutcome {
+    /// It did what a person expects.
+    Passed,
+    /// It did not.
+    Failed,
+    /// It could not be tried here.
+    Skipped,
+}
+
+/// One feature a verifier tried in the running app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureResult {
+    pub feature: String,
+    pub result: FeatureOutcome,
+    /// What it did and what came of it, or why it could not be tried.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// Files in the verifier's worktree that show it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+}
+
 /// What a worker can say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tool", rename_all = "snake_case")]
@@ -85,6 +110,9 @@ pub enum WorkerMessage {
         summary: String,
         #[serde(default)]
         findings: Vec<Finding>,
+        /// What it tried in the running app, when it was asked to.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<FeatureResult>,
     },
     /// A harness signal from hooks (`busy`, `turn_end`).
     Signal { signal: String },

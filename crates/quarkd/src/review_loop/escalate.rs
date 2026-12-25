@@ -7,13 +7,15 @@ use quark_systems::{
     ReviewLoopSettings, ReviewRound, RoundState,
 };
 
-use super::{report, review, settings_for, ReviewLoop};
+use super::{report, review, settings_for, verify, ReviewLoop};
 use crate::engine::EngineError;
 use crate::pr_center::owner_target;
 use crate::store::{Dispute, StoreError};
 
 const KEEP_FIXING: &str = "Keep fixing";
 const ACCEPT: &str = "Accept it as it is";
+const CHANGED: &str =
+    "The pull request has changed since. Its next round decides, and asks again if it has to.";
 /// Most rounds listed in a question, the latest.
 const ROUNDS: usize = 10;
 /// Most findings listed, and most of each.
@@ -216,14 +218,21 @@ impl ReviewLoop {
         let owner = self.db(move |s| s.pull_request_owner(&id)).await?;
         let pr = &owner.pull_request;
         let Some(round) = judged(pr) else {
-            return Err(AnswerError::Stale(
-                "The pull request has changed since. Its next round decides, and asks again if it has to."
-                    .into(),
-            ));
+            return Err(AnswerError::Stale(CHANGED.into()));
         };
         let settings = settings_for(&self.store, pr).await;
         let said = answer.trim().trim_end_matches('.');
         if said.eq_ignore_ascii_case(ACCEPT) {
+            // Nobody accepts a push that Quark has not read yet.
+            match self.forge.pull_request_head(&pr.url).await {
+                Ok(h) if h.sha.as_deref() == Some(round.head_sha.as_str()) => {}
+                Ok(_) => return Err(AnswerError::Stale(CHANGED.into())),
+                Err(e) => {
+                    return Err(AnswerError::Stale(format!(
+                        "GitHub could not say whether the pull request has changed since. Try again in a moment. ({e})"
+                    )))
+                }
+            }
             let (id, by) = (round.id.clone(), by.to_string());
             let round = self.db(move |s| s.accept_round(&id, &by)).await?;
             self.set_status(pr, &settings, &round).await;
@@ -302,17 +311,18 @@ fn context(
             false => format!("\n- Round {} failed: {}", r.number, failed.join(", ")),
         });
     }
-    if let Some(r) = &round.review {
-        let found: Vec<_> = review::blocking(r, &settings.review).collect();
-        if !found.is_empty() {
-            out.push_str(&format!("\n\nWhat blocks round {}:\n", round.number));
-        }
-        for f in found.iter().take(FINDINGS) {
-            out.push_str(&format!("\n- {}", clip(&review::line(f))));
-        }
-        if found.len() > FINDINGS {
-            out.push_str(&format!("\n- and {} more", found.len() - FINDINGS));
-        }
+    let mut found: Vec<String> = (round.review.iter())
+        .flat_map(|r| review::blocking(r, &settings.review).map(review::line))
+        .collect();
+    found.extend(verify::failed(&round.verifications));
+    if !found.is_empty() {
+        out.push_str(&format!("\n\nWhat blocks round {}:\n", round.number));
+    }
+    for f in found.iter().take(FINDINGS) {
+        out.push_str(&format!("\n- {}", clip(f)));
+    }
+    if found.len() > FINDINGS {
+        out.push_str(&format!("\n- and {} more", found.len() - FINDINGS));
     }
     out
 }

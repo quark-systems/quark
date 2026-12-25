@@ -1,7 +1,9 @@
 //! The review loop's rounds ([`crate::review_loop`]). Each change emits
 //! `pr.updated`, whose pull request lists them.
 
-use quark_systems::{PullRequest, ReviewRound, RoundReview, RoundStage, RoundState};
+use quark_systems::{
+    PullRequest, ReviewRound, RoundReview, RoundStage, RoundState, RoundVerification,
+};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::pull_requests::{emit_pr, parse_enum, PrOwner};
@@ -12,7 +14,7 @@ const ROUND_SELECT: &str = "SELECT id, number, head_sha, carried, state, stages,
     started_at, completed_at, review,
     (SELECT t.id FROM tasks t JOIN pull_requests p ON p.project_id = t.project_id
       WHERE p.id = pull_request_id AND t.engine_id = review_task),
-    accepted_by FROM review_rounds";
+    accepted_by, verifications FROM review_rounds";
 
 fn round_from_row(r: &Row) -> rusqlite::Result<ReviewRound> {
     let mut review: Option<RoundReview> = r
@@ -34,6 +36,7 @@ fn round_from_row(r: &Row) -> rusqlite::Result<ReviewRound> {
         completed_at: r.get(9)?,
         review,
         accepted_by: r.get(12)?,
+        verifications: serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or_default(),
     })
 }
 
@@ -144,7 +147,7 @@ impl Store {
                                   WHERE pull_request_id = ?2), ?3, ?4, 'running', ?5)
                  ON CONFLICT (pull_request_id, head_sha) DO UPDATE SET
                      state = 'running', tries = tries + 1, error = NULL, completed_at = NULL,
-                     stages = '[]', review = NULL, review_task = NULL,
+                     stages = '[]', review = NULL, review_task = NULL, verifications = '[]',
                      patch_id = excluded.patch_id, started_at = excluded.started_at
                  RETURNING id",
                 params![
@@ -195,16 +198,17 @@ impl Store {
             tx.execute(
                 "INSERT INTO review_rounds (id, pull_request_id, number, head_sha, patch_id,
                      carried, state, stages, report_url, started_at, completed_at,
-                     review, review_task, accepted_by)
+                     review, review_task, accepted_by, verifications)
                  SELECT ?1, ?2, ?3, ?4, ?5, 1, state, ?6, ?7, ?8, ?8, review, review_task,
-                     accepted_by
+                     accepted_by, verifications
                  FROM review_rounds WHERE id = ?9
                  ON CONFLICT (pull_request_id, head_sha) DO UPDATE SET
                      number = excluded.number, patch_id = excluded.patch_id, carried = 1,
                      state = excluded.state, stages = excluded.stages, error = NULL,
                      report_url = excluded.report_url, started_at = excluded.started_at,
                      completed_at = excluded.completed_at, review = excluded.review,
-                     review_task = excluded.review_task, accepted_by = excluded.accepted_by",
+                     review_task = excluded.review_task, accepted_by = excluded.accepted_by,
+                     verifications = excluded.verifications",
                 params![
                     id,
                     pull_request_id,
@@ -293,6 +297,34 @@ impl Store {
                         serde_json::to_string(stages)?,
                         serde_json::to_string(review)?,
                         task
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match pr {
+                Some(pr) => emit_pr(tx, events, &pr),
+                None => Ok(()),
+            }
+        })
+    }
+
+    /// Records how far a running round got: its steps so far and what its
+    /// verifiers found.
+    pub fn set_round_verifications(
+        &self,
+        id: &str,
+        stages: &[RoundStage],
+        verifications: &[RoundVerification],
+    ) -> Result<()> {
+        self.write(|tx, events| {
+            let pr: Option<String> = tx
+                .query_row(
+                    "UPDATE review_rounds SET stages = ?2, verifications = ?3
+                     WHERE id = ?1 RETURNING pull_request_id",
+                    params![
+                        id,
+                        serde_json::to_string(stages)?,
+                        serde_json::to_string(verifications)?
                     ],
                     |r| r.get(0),
                 )

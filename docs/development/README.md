@@ -61,7 +61,7 @@ After changing the API, regenerate the contract with `cargo run -p quarkd -- ope
 ## Agent skills
 
 - `verify-quark` launches an isolated Quark (quarkd from this checkout, the app's web build against it, a headless Chromium) and drives it the way a user does, with evidence and cleanup. Its `features/` map lists what to verify and which journey covers each feature.
-- `create-verification` is the generic skill that generated it, adapted from Cursor's create-verification-skill (MIT); it generates a `verify-<app>` skill for any repo.
+- `create-verification` is the generic skill that generated it, adapted from Cursor's create-verification-skill (MIT); it generates a `verify-<app>` skill for any repo. `maintain-verification` keeps one current. Quark ships both to every Project ([getting a driver](../engine/verify.md#getting-a-driver)), so their files are in `crates/quark-supervisor/skills` and `.agents/skills` links to them.
 - `beads` covers issue tracking with `bd`.
 
 Agents working in this repo follow [`AGENTS.md`](../../AGENTS.md). Everyone follows [CONTRIBUTING.md](../../CONTRIBUTING.md), including the DCO sign-off on every commit.

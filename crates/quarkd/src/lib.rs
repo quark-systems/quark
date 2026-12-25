@@ -407,11 +407,6 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     let forge: Arc<dyn forge::Forge> = Arc::new(forge::GhForge::default());
     let pr_center = pr_center::PrCenter::new(store.clone(), engine.clone(), forge.clone());
     let pr_task = tokio::spawn(pr_center.run(config.pr_refresh_interval));
-    let review_loop_task = native.as_ref().map(|n| {
-        let rounds = review_loop::ReviewLoop::new(store.clone(), engine.clone(), forge.clone())
-            .with_log(Arc::new(events.clone()), n.supervisor.config().host.clone());
-        tokio::spawn(rounds.run())
-    });
     let housekeeping_task = tokio::spawn(
         housekeeping::Housekeeping::new(store.clone())
             .with_events(events.clone())
@@ -557,6 +552,13 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             (None, None)
         }
     };
+    let review_loop_task = native.as_ref().map(|n| {
+        let rounds = review_loop::ReviewLoop::new(store.clone(), engine.clone(), forge.clone())
+            .with_log(Arc::new(events.clone()), n.supervisor.config().host.clone())
+            .with_files(n.files.clone())
+            .with_triggers(triggers.clone());
+        tokio::spawn(rounds.run())
+    });
     let chat_input: Arc<dyn chat::CoordinatorInput> = Arc::new(
         chat::SessionsInput::new(sessions.clone(), quark_transcript::SessionRoots::from_env())
             .with_bob(store.clone(), transcripts::default_bob_db()),

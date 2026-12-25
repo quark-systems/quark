@@ -1,10 +1,11 @@
 // The review loop's rounds on a PR: Quark's verdict on each head, newest first, for the side panel.
 import React, { useState } from "react";
-import type { PullRequest, ReviewRound, RoundReview } from "../api";
+import type { PullRequest, ReviewRound, RoundReview, RoundVerification } from "../api";
 import { ago } from "../util";
 import { externalLink } from "../links";
 import { href } from "../nav";
 import { evidenceOutcome, GATE_LABEL } from "../prs";
+import { BeadText } from "../ui/BeadText";
 
 /** Rounds shown before "Show all": the latest says where the PR stands. */
 const SHOWN = 3;
@@ -19,7 +20,7 @@ export function RoundsPanel({ pr }: { pr: PullRequest }) {
     <>
       <div className="panel-head">Review loop</div>
       <div className="evidence-summary" data-testid="pr-rounds">
-        {(all ? rounds : rounds.slice(0, SHOWN)).map((r, i) => <Round key={r.id} r={r} open={i === 0} current={r.head_sha === pr.head_sha} />)}
+        {(all ? rounds : rounds.slice(0, SHOWN)).map((r, i) => <Round key={r.id} r={r} project={pr.project_id} open={i === 0} current={r.head_sha === pr.head_sha} />)}
         {!all && rounds.length > SHOWN && (
           <div className="side-note"><button className="link" onClick={() => setAll(true)}>Show all {rounds.length}</button></div>
         )}
@@ -28,7 +29,7 @@ export function RoundsPanel({ pr }: { pr: PullRequest }) {
   );
 }
 
-function Round({ r, open, current }: { r: ReviewRound; open: boolean; current: boolean }) {
+function Round({ r, project, open, current }: { r: ReviewRound; project: string; open: boolean; current: boolean }) {
   const o = evidenceOutcome(r.state);
   return (
     <div data-testid="pr-round">
@@ -55,17 +56,46 @@ function Round({ r, open, current }: { r: ReviewRound; open: boolean; current: b
               </span>
             );
           })}
-          {r.review && <Review r={r.review} />}
+          {r.review && <Review r={r.review} project={project} />}
+          {r.verifications?.map((v) => <Verification key={v.skill} v={v} project={project} />)}
         </div>
       )}
     </div>
   );
 }
 
+const agentName = (a: { harness?: string | null; model?: string | null }) => [a.harness, a.model].filter(Boolean).join(" · ") || "another agent";
+
+const FEATURE_RANK: Partial<Record<string, number>> = { failed: 0, skipped: 1 };
+
+/** Who uses or used the app, and the features they tried: the broken ones first. */
+function Verification({ v, project }: { v: RoundVerification; project: string }) {
+  const features = [...v.features].sort((a, b) => (FEATURE_RANK[a.state] ?? 2) - (FEATURE_RANK[b.state] ?? 2));
+  return (
+    <div className="flex min-w-0 flex-col gap-1" data-testid="round-verification">
+      <span className="break-words text-dim">
+        {v.summary == null ? `Trying ${v.surface ?? "the app"}: ` : v.surface ? `${v.surface} tried by ` : "Tried by "}
+        {v.task_id ? <a href={href({ name: "task", id: v.task_id })}>{agentName(v)}</a> : agentName(v)}
+      </span>
+      {features.length > 0 && (
+        <ul className="m-0 flex list-none flex-col gap-1 p-0">
+          {features.map((f, i) => (
+            <li key={i} className="line-clamp-4 wrap-anywhere" title={f.note ?? undefined}>
+              <span className={f.state === "failed" ? "text-red" : "text-dim"}>{f.state === "failed" ? "Failed" : f.state === "skipped" ? "Not tried" : "Passed"}</span>
+              <span className="text-fg"> {f.name}</span>
+              {f.state !== "passed" && f.note && <span className="text-dim">: <BeadText text={f.note} project={project} link /></span>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 /** Who reviews or reviewed, and what they found: the blocking findings first. */
-function Review({ r }: { r: RoundReview }) {
+function Review({ r, project }: { r: RoundReview; project: string }) {
   const findings = [...r.findings].sort((a, b) => Number(b.severity === "blocking") - Number(a.severity === "blocking"));
-  const who = [r.harness, r.model].filter(Boolean).join(" · ") || "another agent";
+  const who = agentName(r);
   return (
     <div className="flex min-w-0 flex-col gap-1" data-testid="round-review">
       <span className="break-words text-dim">
@@ -79,7 +109,7 @@ function Review({ r }: { r: RoundReview }) {
             <li key={i} className="line-clamp-4 wrap-anywhere" title={f.message}>
               <span className={f.severity === "blocking" ? "text-red" : "text-dim"}>{f.severity === "blocking" ? "Blocking" : "Suggestion"}</span>
               {f.path && <span className="font-mono text-dim"> {f.path}{f.line ? `:${f.line}` : ""}</span>}
-              <span className="text-fg">: {f.message}</span>
+              <span className="text-fg">: <BeadText text={f.message} project={project} link /></span>
             </li>
           ))}
         </ul>

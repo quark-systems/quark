@@ -72,17 +72,21 @@ verification:
       cross_model: true
       block_on: [blocking]           # add `suggestion` to fail on every finding
       rules: review-rules.md         # a file in the Project repo
+    verify:
+      enabled: true
+      verifier: { harness: claude }  # leave out for one of the Project's own agents
 ```
 
-Everything but `enabled` shows its default, except `reviewer` and `rules`, which are unset.
+Everything but `enabled` shows its default, except `reviewer`, `rules` and `verifier`, which are unset.
 
-A source's own `verification.loop` overrides it field by field. Every 30 seconds quarkd looks for open pull requests whose task is in review and whose head has no verdict, and runs at most two rounds at once. A round:
+A source's own `verification.loop` overrides it field by field. Every 30 seconds (`QUARK_REVIEW_LOOP_SECS`) quarkd looks for open pull requests whose task is in review and whose head has no verdict, and runs at most two rounds at once. A round:
 
 1. makes the pull request a draft (`draft`) and sets the `quark/verify` and `quark/review` statuses to pending;
 2. runs the repo's gates on exactly that head, without rebasing it;
 3. when they pass, has another agent review the change (`review`, below);
-4. posts the review, a report comment with the end of each failed log and the statuses (`post_to_pr`), and records `verify.round`;
-5. marks the pull request ready when it passed, else sends the worker what failed, until `max_rounds` rounds failed in a row. Its next push gets the next round.
+4. when that passes, has an agent use the app through the repo's verification drivers (`verify`, below);
+5. posts the review, a report comment with the end of each failed log, what was tried and the statuses (`post_to_pr`), and records `verify.round`;
+6. marks the pull request ready when it passed, else sends the worker what failed, until `max_rounds` rounds failed in a row. Its next push gets the next round.
 
 - **Rebases.** A head that makes the same change as one that passed, whatever its line numbers, keeps that verdict and runs nothing. Whitespace counts as a change. A rebase that resolved a conflict changes the diff, so it gets a round of its own.
 - **Rounds that cannot run** (the clone cannot fetch, say) blame nobody: the status is `error`, the worker is not told, and the head is tried again after 5, 10 and 15 minutes.
@@ -113,6 +117,38 @@ The reviewer is a task of its own, `review.<task>.<n>`, started through dispatch
 - **On the pull request** the findings are comments on their lines, in a review that asks for changes when one blocks. GitHub does not let an account ask for changes on its own pull request, so there it is a comment. Once a round passes, the change requests of earlier rounds are dismissed.
 - **Not a worker.** A review task has the kind `review`, which `GET /v1/projects/{id}/tasks` leaves out. It wakes no coordinator, owns no pull request and asks no one anything: a question ends it. When it is over its worktree goes back, with whatever it changed thrown away.
 - **No review** (no agent could start, it ended without one, or it took over an hour) makes the round one that could not run. So does a push or a merge while it reads.
+
+### Using the app
+
+A verification driver is a skill in the repo that says how to launch its app apart from anyone else's, use it, and clean up, with a map of its features. The verifier follows it: it picks the features the change can touch, uses each as a person would, and reports each as passed, failed or not tried, with files that show it (`crates/quarkd/src/review_loop/verify.rs`). One feature that failed fails the round. A driver can be for anything with a way in: a web, desktop or mobile app, a command line, a service, a Kubernetes operator, a data pipeline.
+
+quarkd finds the skills named `.agents/skills/verify-*` at the pull request's head. A source declares them instead when it needs to say more:
+
+```yaml
+workspace:
+  sources:
+    - name: "app"
+      url: "https://github.com/acme/app"
+      verification:
+        drivers:
+          - surface: web                          # how the results name it
+            skill: .agents/skills/verify-app
+            scope: touched                        # or all: every feature in its map
+            timeout_s: 1800                       # the default; at most an hour
+```
+
+- **No driver** skips the step (see [getting one](#getting-a-driver)). So does a change that touches nothing a person can use, and one whose every feature could not be tried. A skipped step does not fail a round.
+- **The verifier** is a review task like the reviewer, one for each driver, one after the other. It gets the Project's secrets as every worker does, so sign-ins a driver needs go there.
+- **Evidence.** The files it names are copied out of its worktree (40 at most, 10 MB each) and shown under Evidence as the gate `verify`, until the gates run again. Text in them goes through the redactor; pictures cannot.
+- **It could not finish** (the app did not start, or time ran out): the round is one that could not run.
+
+### Getting a driver
+
+Quark ships two skills (`crates/quark-supervisor/skills`), both adapted from Cursor's and MIT licensed. `create-verification` writes a repo's driver and feature map, with a recipe for each surface; `maintain-verification` checks a driver against the app and fixes what moved. A coordinator starts a task with one by naming it as `skill` in `start_task`. Quark puts the skill's files beside the task's brief, on whichever host its worker runs, and the brief says where they are. So every harness can follow them, and nothing is added to the repo or to anyone's own skills.
+
+- **A repo without a driver.** The first round that finds none leaves the coordinator a note, once for each repo, to start a `create-verification` task there. Its pull request adds the driver.
+- **Upkeep.** The first round that uses a repo's driver adds a [trigger rule](triggers.md) that wakes the coordinator every week. It starts a `maintain-verification` task when something merged since the last one; that task opens one pull request at most. Change or remove the rule under Automation. It goes away when the loop or its `verify` step is turned off.
+- **Coverage.** A driver's feature map says which scripted journeys cover each feature. The tasks list those with none as follow-ups, which the coordinator can file as issues.
 
 ## Pieces
 

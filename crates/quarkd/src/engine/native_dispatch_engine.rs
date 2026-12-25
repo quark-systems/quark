@@ -305,6 +305,18 @@ impl NativeDispatch {
                 "a task needs a title and a brief".into(),
             ));
         }
+        let mut env = BTreeMap::new();
+        if let Some(skill) = &task.skill {
+            if !quark_supervisor::skills::names().any(|n| n == skill) {
+                return Err(EngineError::Invalid(format!(
+                    "Quark ships no skill {skill:?}; it has {}",
+                    quark_supervisor::skills::names()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+            env.insert(quark_supervisor::skills::ENV.to_string(), skill.clone());
+        }
         let p = self.roots.remember(ws);
         let repo = source_repo(&ws.root, task.repo.as_deref())?;
         let profile = task.agent.as_ref().map(profile_of);
@@ -329,7 +341,7 @@ impl NativeDispatch {
                 base: None,
                 isolation: IsolationMode::Native,
                 policy: Default::default(),
-                env: BTreeMap::new(),
+                env: env.clone(),
                 profile: profile.clone(),
             };
             let submitted = match (&profile, task.rule.as_deref()) {

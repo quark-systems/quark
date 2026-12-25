@@ -31,6 +31,8 @@ mod collections;
 mod coordinator;
 mod credentials;
 mod decisions;
+mod driver_asks;
+pub use driver_asks::{CREATE as DRIVER_CREATE, MAINTAIN as DRIVER_MAINTAIN};
 mod failover;
 mod issue_tracking;
 mod memory;

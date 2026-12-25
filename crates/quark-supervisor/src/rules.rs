@@ -284,6 +284,7 @@ mod tests {
         assert!(say(&named).is_empty());
         let review = WorkerMessage::Review {
             summary: "Fine.".into(),
+            features: Vec::new(),
             findings: Vec::new(),
         };
         assert_eq!(say(&review), [TaskEvent::Completed]);

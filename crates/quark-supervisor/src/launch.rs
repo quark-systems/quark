@@ -169,10 +169,13 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
         false => quark_harness::argv(m, &vars),
     };
 
-    let files = match env.get(env::MCP_URL) {
+    let mut files = match env.get(env::MCP_URL) {
         Some(mcp) => quark_harness::launch::worker_files(&argv, &worker_dir, mcp),
         None => Vec::new(),
     };
+    if let Some(skill) = env.get(crate::skills::ENV) {
+        files.extend(crate::skills::files(skill, i.dir).unwrap_or_default());
+    }
 
     env.insert(env::PROJECT.into(), i.project.to_string());
     env.insert(env::TASK.into(), i.task.to_string());
@@ -207,6 +210,11 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
             out.push_str(memory.trim_end());
             out.push('\n');
         }
+    }
+    // A resumed worker is told too: each launch has a folder of its own.
+    if let Some(skill) = i.extra_env.get(crate::skills::ENV) {
+        out.push('\n');
+        out.push_str(&crate::skills::note(skill, i.dir));
     }
     if !i.steers.is_empty() {
         out.push_str("\nMessages sent while you were not running, oldest first:\n");
@@ -256,11 +264,11 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
 
 /// How a review task reports: its findings, once.
 fn review_report(status: &Path, tools: bool) -> String {
-    let mut out = String::from("\nWhen you have read the whole change, report once and stop. ");
+    let mut out = String::from("\nWhen you are done, report once and stop. ");
     if tools {
         out.push_str(
             "If you have the tool `review` (from the MCP server `quark`), call it with your \
-             `summary` and `findings`. Without it, append",
+             `summary` and what you found. Without it, append",
         );
     } else {
         out.push_str("Append");
@@ -358,6 +366,19 @@ mod tests {
         assert_eq!(p.env[env::TASK], "t1");
         assert_eq!(p.env[env::STATUS_FILE], "/state/p/t1/g1/status");
         assert!(!p.env.contains_key(env::MCP_URL));
+    }
+
+    #[test]
+    fn a_task_with_a_skill_gets_its_files_and_is_told_where() {
+        let reg = ManifestRegistry::builtin();
+        let ids = (ProjectId::from("p"), TaskId::from("t1"));
+        let m = reg.get("codex").unwrap();
+        let skill = crate::skills::CREATE_VERIFICATION;
+        let env = BTreeMap::from([(crate::skills::ENV.to_string(), skill.to_string())]);
+        let p = plan(&inputs(&ids, m, &[], &env, None)).unwrap();
+        let at = "/state/p/t1/g1/skills/create-verification/SKILL.md";
+        assert!(p.brief.contains(at), "{}", p.brief);
+        assert!(p.files.iter().any(|(path, _)| path == Path::new(at)));
     }
 
     #[test]

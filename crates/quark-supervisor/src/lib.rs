@@ -32,6 +32,7 @@ pub mod pull_requests;
 mod ready;
 pub mod rules;
 pub mod secrets;
+pub mod skills;
 mod stall;
 mod supervisor;
 

@@ -368,7 +368,7 @@ const verification = new Map(); // project id -> VerificationSettings
 function verificationOf(proj) {
   if (!verification.has(proj.id)) {
     verification.set(proj.id, {
-      revision: hex40(), error: null, review_loop: { enabled: false, post_to_pr: true, draft: true, max_rounds: 3, review: { enabled: true, reviewer: null, cross_model: true, block_on: ["blocking"], rules: null } },
+      revision: hex40(), error: null, review_loop: { enabled: false, post_to_pr: true, draft: true, max_rounds: 3, review: { enabled: true, reviewer: null, cross_model: true, block_on: ["blocking"], rules: null }, verify: { enabled: true, verifier: null } },
       sources: proj.repos.map((r) => ({
         source: r.name,
         checks: r.name === "quark" ? [{ name: "test", run: "cargo test --workspace", timeout_s: 1800 }] : [],
@@ -1378,6 +1378,7 @@ function seed() {
     ["docs/flow.svg:head", Buffer.from(DIAGRAM.join("\n"))],
   ]));
   // The review loop's reviewer: a worker on no list, opened from its round.
+  const verifier = addTask(quark.id, { id: "t-verifier", title: "Verify PR #2 (round 2)", kind: "review", state: "done", harness: "claude", model: "opus", state_note: "Used the check." }, { silent: true });
   const reviewer = addTask(quark.id, { id: "t-reviewer", title: "Review PR #2 (round 2)", kind: "review", state: "done", harness: "codex", model: "gpt-5.5", state_note: "The check does what the task asked." }, { silent: true });
   PR("pr-1", quark, inReview, {
     number: 2, title: "OpenAPI check in CI", head_ref: "quark/openapi-check", base_ref: "main", diff: DIFFS[0] + IMAGES_DIFF + TREE_DIFF,
@@ -1389,7 +1390,9 @@ function seed() {
         stages: [{ kind: "checks", state: "failed", summary: "test: failed (exit 101)" }, { kind: "holdout", state: "skipped", summary: null }],
         started_at: minutesAgo(70), completed_at: minutesAgo(65) },
       { id: "rnd-2", number: 2, head_sha: "9f1e2d3c4b", carried: false, state: "passed", error: null, report_url: "https://github.com/quark-systems/quark/pull/2#issuecomment-2",
-        stages: [{ kind: "checks", state: "passed", summary: "test: passed" }, { kind: "holdout", state: "passed", summary: "daemon-api: passed" }, { kind: "review", state: "passed", summary: "1 suggestion" }],
+        stages: [{ kind: "checks", state: "passed", summary: "test: passed" }, { kind: "holdout", state: "passed", summary: "daemon-api: passed" }, { kind: "review", state: "passed", summary: "1 suggestion" }, { kind: "verify", state: "passed", summary: "1 feature passed, 1 not tried" }],
+        verifications: [{ skill: ".agents/skills/verify-quark", surface: "web", task_id: verifier.id, harness: "claude", model: "opus", summary: "The check fails on a stale file and passes on a fresh one.",
+          features: [{ name: "openapi-check", state: "passed", note: "Edited the file, ran the check, saw it fail." }, { name: "ci-annotation", state: "skipped", note: "Needs a GitHub Actions run." }] }],
         review: { task_id: reviewer.id, harness: "codex", model: "gpt-5.5", summary: "The check does what the task asked.", url: "https://github.com/quark-systems/quark/pull/2#pullrequestreview-2",
           findings: [{ severity: "suggestion", path: "scripts/openapi-check.sh", line: 12, message: "Print the diff when the file is stale, so the fix is clear from the log." }] },
         started_at: minutesAgo(50), completed_at: minutesAgo(45) },

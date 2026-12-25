@@ -1,6 +1,6 @@
 //! The review loop: a round on each new head of a task's pull request.
 //!
-//! Every [`INTERVAL`] it looks for open pull requests whose task is in review
+//! Every [`INTERVAL`] (`QUARK_REVIEW_LOOP_SECS` changes it) it looks for open pull requests whose task is in review
 //! and whose head has no verdict yet, in the repos whose Project turned the
 //! loop on (`verification.loop` in `project.yaml`, see [`crate::gates`]). A
 //! round:
@@ -8,8 +8,9 @@
 //! 1. makes the pull request a draft and sets `quark/verify` to pending;
 //! 2. runs the repo's gates on exactly that head;
 //! 3. when they pass, has another agent review the change ([`review`]);
-//! 4. posts the report and the statuses, and records `verify.round`;
-//! 5. marks the pull request ready when it passed, else tells the worker, or
+//! 4. when that passes too, has an agent use the running app ([`verify`]);
+//! 5. posts the report and the statuses, and records `verify.round`;
+//! 6. marks the pull request ready when it passed, else tells the worker, or
 //!    after `max_rounds` failed ones asks a person ([`escalate`]).
 //!
 //! A head that has the change an earlier round passed (it was only rebased)
@@ -18,10 +19,12 @@
 //! times.
 
 mod claim;
+mod drivers;
 mod escalate;
 mod patch;
 pub mod report;
 mod review;
+mod verify;
 
 pub use escalate::AnswerError;
 
@@ -41,10 +44,20 @@ use crate::forge::Forge;
 use crate::gates::{self, LoopRules};
 use crate::pr_center::{owner_target, PrError};
 use crate::store::{PrOwner, Store, StoreError};
+use crate::worker_files::WorkerFiles;
 
 pub const INTERVAL: Duration = Duration::from_secs(30);
 /// Rounds that run at once, over all Projects: each may build and test a repo.
 const AT_ONCE: usize = 2;
+
+/// [`INTERVAL`], or `QUARK_REVIEW_LOOP_SECS` when set.
+fn interval() -> Duration {
+    std::env::var("QUARK_REVIEW_LOOP_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|&s| s > 0)
+        .map_or(INTERVAL, Duration::from_secs)
+}
 
 pub struct ReviewLoop {
     store: Arc<Store>,
@@ -54,6 +67,10 @@ pub struct ReviewLoop {
     slots: Arc<Semaphore>,
     /// Tasks with a round running.
     claims: claim::Claims,
+    /// Reads the files a verifier shows.
+    files: WorkerFiles,
+    /// Asks coordinators for verification drivers.
+    triggers: Option<Arc<quark_triggers::Engine>>,
     /// How often a running review is looked at, and how long it may take.
     review_every: Duration,
     review_for: Duration,
@@ -72,7 +89,9 @@ impl ReviewLoop {
             log: None,
             slots: Arc::new(Semaphore::new(AT_ONCE)),
             claims: claim::Claims::default(),
-            review_every: review::EVERY,
+            files: WorkerFiles::default(),
+            triggers: None,
+            review_every: review::EVERY.min(interval()),
             review_for: review::AT_MOST,
         })
     }
@@ -84,6 +103,21 @@ impl ReviewLoop {
             log: Some((log, host)),
             ..me
         })
+    }
+
+    /// Read verifiers' files through `files`, on worker hosts too.
+    pub fn with_files(self: Arc<Self>, files: WorkerFiles) -> Arc<Self> {
+        let me = Arc::into_inner(self).expect("set up before it is shared");
+        Arc::new(Self { files, ..me })
+    }
+
+    /// Ask coordinators for verification drivers through `triggers`.
+    pub fn with_triggers(
+        self: Arc<Self>,
+        triggers: Option<Arc<quark_triggers::Engine>>,
+    ) -> Arc<Self> {
+        let me = Arc::into_inner(self).expect("set up before it is shared");
+        Arc::new(Self { triggers, ..me })
     }
 
     /// Look at a running review every `every`, and give up on it after
@@ -103,7 +137,7 @@ impl ReviewLoop {
             tracing::error!(error = %e, "rounds left running were not dropped");
         }
         let mut rounds = tokio::task::JoinSet::new();
-        let mut ticker = tokio::time::interval(INTERVAL);
+        let mut ticker = tokio::time::interval(interval());
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
@@ -151,6 +185,7 @@ impl ReviewLoop {
         self.release_drafts().await;
         self.close_settled().await;
         self.settle_disputes().await;
+        self.end_upkeep().await;
     }
 
     async fn db<T: Send + 'static>(
@@ -227,7 +262,7 @@ impl ReviewLoop {
                 Ok(Some(round)) => {
                     tracing::info!(pr = %pr.url, round = round.number, "rebased only; its round still holds");
                     self.set_status(pr, settings, &round).await;
-                    self.mark_ready(pr).await;
+                    self.cleared(pr, &round).await;
                     self.record(owner, &round).await;
                     return None;
                 }
@@ -286,7 +321,7 @@ impl ReviewLoop {
         };
         let evidence = self.engine.verify_head(&ws, &task, &head).await;
         drop(slot);
-        let evidence = match evidence {
+        let mut evidence = match evidence {
             Ok(e) => e,
             Err(e) => {
                 self.could_not_run(pr, settings, &round, Vec::new(), e.to_string())
@@ -334,6 +369,39 @@ impl ReviewLoop {
                 stages.push(stage(GateState::Skipped, None));
             }
         }
+        if settings.verify.enabled {
+            let stage = |state| RoundStage {
+                kind: RoundStageKind::Verify,
+                state,
+                summary: None,
+            };
+            if verdict(&stages) == RoundState::Passed {
+                stages.push(stage(GateState::Running));
+                let run = review::Run {
+                    owner,
+                    ws: &ws,
+                    task: &task,
+                    head: &head,
+                    round: &round,
+                    stages: &stages,
+                };
+                let result = self.verify(&run, &settings.verify).await;
+                stages.pop();
+                match result {
+                    Ok(v) => {
+                        stages.push(v.stage);
+                        evidence = v.evidence.or(evidence);
+                    }
+                    Err(e) => {
+                        stages.push(stage(GateState::Pending));
+                        self.could_not_run(pr, settings, &round, stages, e).await;
+                        return;
+                    }
+                }
+            } else {
+                stages.push(stage(GateState::Skipped));
+            }
+        }
         let state = verdict(&stages);
         let Some(mut round) = self.finish(&round, state, stages, None).await else {
             return;
@@ -371,9 +439,7 @@ impl ReviewLoop {
             return;
         }
         if round.state == RoundState::Passed {
-            self.withdraw(&pr.id, "a newer round passed").await;
-            self.dismiss_requests(pr, round.number).await;
-            self.mark_ready(pr).await;
+            self.cleared(pr, &round).await;
             return;
         }
         if self.escalated(pr, &round, settings).await {
@@ -383,6 +449,14 @@ impl ReviewLoop {
         if let Err(e) = self.engine.send_message(&ws, &task, &message).await {
             tracing::warn!(pr = %pr.url, error = %e, "worker not told of a failed round");
         }
+    }
+
+    /// Lets go of what earlier rounds held against the pull request: `round`
+    /// passed, or was accepted, on its head.
+    async fn cleared(&self, pr: &PullRequest, round: &ReviewRound) {
+        self.withdraw(&pr.id, "a newer round passed").await;
+        self.dismiss_requests(pr, round.number).await;
+        self.mark_ready(pr).await;
     }
 
     /// Ends a round that says nothing about the change.
@@ -553,11 +627,24 @@ impl ReviewLoop {
 /// The review loop's settings for `pr`, off when its Project's
 /// `project.yaml` cannot be read.
 pub async fn settings_for(store: &Arc<Store>, pr: &PullRequest) -> ReviewLoopSettings {
-    let (store, project, repo) = (store.clone(), pr.project_id.clone(), pr.repo.clone());
+    rules_for(store, pr)
+        .await
+        .map(|r| r.for_repo(&pr.repo))
+        .unwrap_or_default()
+}
+
+/// What `pr`'s Project declares for the loop, or `None` when its
+/// `project.yaml` cannot be read.
+async fn rules_for(store: &Arc<Store>, pr: &PullRequest) -> Option<LoopRules> {
+    rules_of(store, &pr.project_id).await
+}
+
+async fn rules_of(store: &Arc<Store>, project: &str) -> Option<LoopRules> {
+    let (store, project) = (store.clone(), project.to_string());
     tokio::task::spawn_blocking(move || {
         let bare = store.get_project(&project).ok()?.project_repo_path?;
         match rules(Path::new(&bare)) {
-            Ok(r) => Some(r.for_repo(&repo)),
+            Ok(r) => Some(r),
             Err(e) => {
                 tracing::debug!(project, error = %e, "review loop settings not read");
                 None
@@ -567,7 +654,6 @@ pub async fn settings_for(store: &Arc<Store>, pr: &PullRequest) -> ReviewLoopSet
     .await
     .ok()
     .flatten()
-    .unwrap_or_default()
 }
 
 fn rules(bare: &Path) -> Result<LoopRules, String> {
@@ -614,6 +700,7 @@ fn stages(evidence: Option<&Evidence>) -> Vec<RoundStage> {
                 GateKind::Checks => RoundStageKind::Checks,
                 GateKind::Journeys => RoundStageKind::Journeys,
                 GateKind::Holdout => RoundStageKind::Holdout,
+                GateKind::Verify => RoundStageKind::Verify,
             },
             state: g.state,
             summary: match g.kind {
