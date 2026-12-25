@@ -132,9 +132,29 @@ async fn settings_read_every_switch_and_change_holdout_and_standing_approval() {
         s["verification"]["sources"],
         json!([{
             "source": "app", "checks": [], "journeys": null,
-            "holdout": {"enabled": true, "categories": ["smoke"], "timeout_s": null}
+            "holdout": {"enabled": true, "categories": ["smoke"], "timeout_s": null},
+            "review_loop": null
         }])
     );
+    // The review loop is off until someone turns it on.
+    let default_loop = json!({"enabled": false, "post_to_pr": true, "draft": true});
+    assert_eq!(s["verification"]["review_loop"], default_loop);
+
+    let on = json!({"enabled": true, "post_to_pr": true, "draft": false});
+    let change = json!({"revision": revision, "review_loop": on});
+    let (status, s) = call(&app, "PATCH", &uri, Some(change.clone())).await;
+    assert_eq!(status, 200, "{s}");
+    assert_eq!(s["verification"]["review_loop"], on);
+    // Made against a file that has changed since.
+    let (status, e) = call(&app, "PATCH", &uri, Some(change)).await;
+    assert_eq!(
+        (status.as_u16(), &e["error"]["code"]),
+        (409, &json!("settings_changed"))
+    );
+    let back = json!({"review_loop": default_loop});
+    let (status, s) = call(&app, "PATCH", &uri, Some(back)).await;
+    assert_eq!(status, 200, "{s}");
+    let revision = s["verification"]["revision"].as_str().unwrap().to_string();
 
     // Holdout off: one commit of project.yaml, and the gates compiled from
     // main no longer run the app's holdout tests.

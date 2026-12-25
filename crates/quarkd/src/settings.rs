@@ -10,8 +10,10 @@
 
 use std::path::Path;
 
-use quark_systems::VerificationSettings;
-use quark_systems::{GateCheck, GateJourneys, HoldoutChange, HoldoutSettings, SourceVerification};
+use quark_systems::{
+    GateCheck, GateJourneys, HoldoutChange, HoldoutSettings, ReviewLoopSettings,
+    SourceVerification, VerificationSettings,
+};
 use serde::Deserialize;
 use serde_yaml_ng::{Mapping, Value};
 
@@ -63,6 +65,7 @@ pub fn verification(bare: &Path) -> VerificationSettings {
     let failed = |error: String| VerificationSettings {
         revision: Some(revision.clone()),
         sources: Vec::new(),
+        review_loop: Default::default(),
         error: Some(error),
     };
     let text = match git(bare, &["show", &format!("main:{FILE}")]) {
@@ -76,6 +79,10 @@ pub fn verification(bare: &Path) -> VerificationSettings {
     let doc: Doc = match serde_yaml_ng::from_str(&text) {
         Ok(d) => d,
         Err(e) => return failed(format!("{FILE}: {e}")),
+    };
+    let rules = match gates::loop_rules(&text) {
+        Ok(r) => r,
+        Err(e) => return failed(e),
     };
     let sources = doc
         .workspace
@@ -110,6 +117,11 @@ pub fn verification(bare: &Path) -> VerificationSettings {
                     categories: categories(bare, &name),
                     timeout_s,
                 },
+                review_loop: rules
+                    .sources
+                    .iter()
+                    .find(|s| s.name == name)
+                    .map(|s| s.settings),
                 source: name,
             })
         })
@@ -117,6 +129,7 @@ pub fn verification(bare: &Path) -> VerificationSettings {
     VerificationSettings {
         revision: Some(revision),
         sources,
+        review_loop: rules.project,
         error: None,
     }
 }
@@ -155,6 +168,49 @@ pub fn set_holdout(project_yaml: &str, changes: &[HoldoutChange]) -> Result<Stri
     }
     if !changed {
         return Ok(project_yaml.to_string());
+    }
+    serde_yaml_ng::to_string(&doc).map_err(|e| e.to_string())
+}
+
+/// `project_yaml` with the Project's `verification.loop` set to `to`, or the
+/// same text when it already says that. Only what differs from the defaults
+/// is written.
+pub fn set_review_loop(project_yaml: &str, to: ReviewLoopSettings) -> Result<String, String> {
+    if gates::loop_rules(project_yaml)?.project == to {
+        return Ok(project_yaml.to_string());
+    }
+    let mut doc: Value =
+        serde_yaml_ng::from_str(project_yaml).map_err(|e| format!("{FILE}: {e}"))?;
+    let root = doc
+        .as_mapping_mut()
+        .ok_or_else(|| format!("{FILE} is not a mapping"))?;
+    let verification = root
+        .entry(Value::from("verification"))
+        .or_insert_with(|| Value::Mapping(Mapping::new()));
+    if verification.is_null() {
+        *verification = Value::Mapping(Mapping::new());
+    }
+    let v = verification
+        .as_mapping_mut()
+        .ok_or("verification is not a mapping")?;
+    let default = ReviewLoopSettings::default();
+    let mut l = Mapping::new();
+    for (key, value, default) in [
+        ("enabled", to.enabled, default.enabled),
+        ("post_to_pr", to.post_to_pr, default.post_to_pr),
+        ("draft", to.draft, default.draft),
+    ] {
+        if value != default {
+            l.insert(Value::from(key), Value::Bool(value));
+        }
+    }
+    if l.is_empty() {
+        v.remove("loop");
+    } else {
+        v.insert(Value::from("loop"), Value::Mapping(l));
+    }
+    if v.is_empty() {
+        root.remove("verification");
     }
     serde_yaml_ng::to_string(&doc).map_err(|e| e.to_string())
 }
@@ -255,6 +311,22 @@ workspace:
     #[test]
     fn a_change_that_changes_nothing_keeps_the_text() {
         assert_eq!(set_holdout(YAML, &[change("app", true)]).unwrap(), YAML);
+    }
+
+    #[test]
+    fn the_review_loop_is_written_and_taken_out_again() {
+        let on = ReviewLoopSettings {
+            enabled: true,
+            draft: false,
+            ..Default::default()
+        };
+        let text = set_review_loop(YAML, on).unwrap();
+        assert_eq!(gates::loop_rules(&text).unwrap().project, on);
+        assert!(!text.contains("post_to_pr"), "{text}");
+        assert!(text.contains("npm test"));
+        assert_eq!(set_review_loop(&text, on).unwrap(), text);
+        let off = set_review_loop(&text, ReviewLoopSettings::default()).unwrap();
+        assert!(!off.contains("loop"), "{off}");
     }
 
     #[test]

@@ -37,6 +37,21 @@ export interface Evidence {
   stale: boolean;
   started_at?: string | null; completed_at?: string | null; gates: EvidenceGate[];
 }
+/** One round of the review loop: Quark's verdict on one head of a pull request. */
+export type RoundState = "running" | "passed" | "failed" | "error";
+export type RoundStageKind = "checks" | "journeys" | "holdout";
+export interface RoundStage { kind: RoundStageKind; state: GateState; summary?: string | null }
+export interface ReviewRound {
+  id: string; number: number; head_sha: string;
+  /** Nothing ran: this head only rebases a change an earlier round passed. */
+  carried: boolean;
+  state: RoundState; stages: RoundStage[];
+  /** The report on the pull request. */
+  report_url?: string | null;
+  /** Why it could not run (`error`). */
+  error?: string | null;
+  started_at: string; completed_at?: string | null;
+}
 export interface PullRequest {
   id: string; project_id: string; task_id?: string | null; url: string; provider: string; repo: string; number: number;
   title?: string | null;
@@ -47,6 +62,8 @@ export interface PullRequest {
   mergeable: Mergeability; checks_state: ChecksState; review_decision: ReviewDecision;
   additions?: number | null; deletions?: number | null; changed_files?: number | null;
   checks: Check[]; reviews: Review[]; evidence?: Evidence | null;
+  /** The review loop's rounds, oldest first; absent from an older daemon. */
+  rounds?: ReviewRound[];
   opened_at?: string | null; updated_at?: string | null; merged_at?: string | null; closed_at?: string | null;
   synced_at?: string | null; sync_error?: string | null;
   /** The forge says the repository has no pull request with this number; `state` is then `closed`. */

@@ -9072,7 +9072,7 @@
           "projects"
         ],
         "summary": "Change Project settings.",
-        "description": "`holdout` turns a source's holdout tests on or off in `project.yaml`, in\none commit on the Project repo's `main` (comments in the file are not\nkept); the engine takes the new gates on the daemon's next refresh.\n`standing_approval` is applied to the engine as `PATCH /v1/projects/{id}`\napplies it. `compaction` takes effect when the coordinator's next turn\nends. Holdout changes are made first, so a refused one changes nothing.\nAnswers the settings as they are now.",
+        "description": "`holdout` turns a source's holdout tests on or off in `project.yaml`, in\none commit on the Project repo's `main` (comments in the file are not\nkept); the engine takes the new gates on the daemon's next refresh.\n`review_loop` sets the Project's `verification.loop` in the same commit.\n`standing_approval` is applied to the engine as `PATCH /v1/projects/{id}`\napplies it. `compaction` takes effect when the coordinator's next turn\nends. Changes to `project.yaml` are made first, so a refused one changes nothing.\nAnswers the settings as they are now.",
         "operationId": "patch",
         "parameters": [
           {
@@ -23809,6 +23809,13 @@
               "$ref": "#/components/schemas/Review"
             }
           },
+          "rounds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReviewRound"
+            },
+            "description": "The review loop's rounds, oldest first; empty where it is off."
+          },
           "state": {
             "$ref": "#/components/schemas/PullRequestState"
           },
@@ -24491,6 +24498,93 @@
           "none"
         ]
       },
+      "ReviewLoopSettings": {
+        "type": "object",
+        "description": "How the review loop runs. Kept in the Project repo's `project.yaml` under\n`verification.loop`; a source's own `verification.loop` overrides it.",
+        "required": [
+          "enabled",
+          "post_to_pr",
+          "draft"
+        ],
+        "properties": {
+          "draft": {
+            "type": "boolean",
+            "description": "Keep a pull request a draft until a round passes."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Off until someone turns it on: each round costs machine time."
+          },
+          "post_to_pr": {
+            "type": "boolean",
+            "description": "Post each round's report and commit status on the pull request."
+          }
+        }
+      },
+      "ReviewRound": {
+        "type": "object",
+        "description": "One round of the review loop: a verdict on one head of a pull request.",
+        "required": [
+          "id",
+          "number",
+          "head_sha",
+          "carried",
+          "state",
+          "stages",
+          "started_at"
+        ],
+        "properties": {
+          "carried": {
+            "type": "boolean",
+            "description": "Nothing ran: this head has the change an earlier round judged (it was\nonly rebased), so that verdict holds."
+          },
+          "completed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it could not run."
+          },
+          "head_sha": {
+            "type": "string",
+            "description": "The commit it judged."
+          },
+          "id": {
+            "type": "string"
+          },
+          "number": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Counts from 1 on each pull request.",
+            "minimum": 0
+          },
+          "report_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The report on the pull request."
+          },
+          "stages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoundStage"
+            }
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/RoundState"
+          }
+        }
+      },
       "ReviewState": {
         "type": "string",
         "description": "What a review said.",
@@ -24523,6 +24617,48 @@
             ]
           }
         }
+      },
+      "RoundStage": {
+        "type": "object",
+        "description": "One step's result.",
+        "required": [
+          "kind",
+          "state"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/RoundStageKind"
+          },
+          "state": {
+            "$ref": "#/components/schemas/GateState"
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What it found, in a line. For holdout tests, only each category and\nwhether it passed."
+          }
+        }
+      },
+      "RoundStageKind": {
+        "type": "string",
+        "description": "A step of a round, in the order they run.",
+        "enum": [
+          "checks",
+          "journeys",
+          "holdout"
+        ]
+      },
+      "RoundState": {
+        "type": "string",
+        "description": "Where a round stands.",
+        "enum": [
+          "running",
+          "passed",
+          "failed",
+          "error"
+        ]
       },
       "RuleKind": {
         "type": "string",
@@ -25350,6 +25486,17 @@
               {
                 "$ref": "#/components/schemas/GateJourneys",
                 "description": "Playwright journeys, when declared."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "review_loop": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReviewLoopSettings",
+                "description": "The review loop as this source sets it in `project.yaml`; absent when\nit follows the Project's."
               },
               {
                 "type": "null"
@@ -27629,12 +27776,23 @@
             },
             "description": "Turn holdout tests on or off per source. Written to `project.yaml`\nin one commit on the Project repo's `main`; the engine takes the new\ngates on the daemon's next refresh."
           },
+          "review_loop": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReviewLoopSettings",
+                "description": "Change the review loop. Written to `project.yaml` like `holdout`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "revision": {
             "type": [
               "string",
               "null"
             ],
-            "description": "`verification.revision` the change was made against; a holdout change\nis refused when `main` has another."
+            "description": "`verification.revision` the change was made against; a holdout or\nreview loop change is refused when `main` has another."
           },
           "standing_approval": {
             "type": [
@@ -27947,6 +28105,10 @@
               "null"
             ],
             "description": "Why the gates could not be read, when `project.yaml` does not compile."
+          },
+          "review_loop": {
+            "$ref": "#/components/schemas/ReviewLoopSettings",
+            "description": "The review loop, for every source that does not set its own."
           },
           "revision": {
             "type": [

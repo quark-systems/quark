@@ -44,9 +44,10 @@ pub async fn get(
 /// `holdout` turns a source's holdout tests on or off in `project.yaml`, in
 /// one commit on the Project repo's `main` (comments in the file are not
 /// kept); the engine takes the new gates on the daemon's next refresh.
+/// `review_loop` sets the Project's `verification.loop` in the same commit.
 /// `standing_approval` is applied to the engine as `PATCH /v1/projects/{id}`
 /// applies it. `compaction` takes effect when the coordinator's next turn
-/// ends. Holdout changes are made first, so a refused one changes nothing.
+/// ends. Changes to `project.yaml` are made first, so a refused one changes nothing.
 /// Answers the settings as they are now.
 #[utoipa::path(
     patch,
@@ -78,8 +79,8 @@ pub async fn patch(
             )));
         }
     }
-    if !input.holdout.is_empty() {
-        set_holdout(&project, &input).await?;
+    if !input.holdout.is_empty() || input.review_loop.is_some() {
+        set_verification(&project, &input).await?;
     }
     if let Some(c) = input.compaction {
         let pid = project.id.clone();
@@ -112,7 +113,10 @@ fn no_project_repo() -> ApiError {
     )
 }
 
-async fn set_holdout(project: &Project, input: &UpdateProjectSettings) -> Result<(), ApiError> {
+async fn set_verification(
+    project: &Project,
+    input: &UpdateProjectSettings,
+) -> Result<(), ApiError> {
     let (Some(bare), Some(root)) = (&project.project_repo_path, &project.workspace_path) else {
         return Err(no_project_repo());
     };
@@ -120,6 +124,12 @@ async fn set_holdout(project: &Project, input: &UpdateProjectSettings) -> Result
     let _one = crate::project_repo::COMMITTING.lock().await;
     let (bare, checkout) = (PathBuf::from(bare), PathBuf::from(root).join("project"));
     let (changes, revision) = (input.holdout.clone(), input.revision.clone());
+    let review_loop = input.review_loop;
+    let message = match (changes.is_empty(), review_loop) {
+        (true, _) => "Change the review loop",
+        (false, None) => "Change holdout tests",
+        (false, Some(_)) => "Change verification",
+    };
     let invalid = |e: String| ApiError::new(StatusCode::BAD_REQUEST, "settings_invalid", e);
     tokio::task::spawn_blocking(move || {
         project_repo::commit_file(
@@ -138,11 +148,14 @@ async fn set_holdout(project: &Project, input: &UpdateProjectSettings) -> Result
                          load them again and repeat the change",
                     ));
                 }
-                let body = settings::set_holdout(text, &changes).map_err(invalid)?;
+                let mut body = settings::set_holdout(text, &changes).map_err(invalid)?;
+                if let Some(l) = review_loop {
+                    body = settings::set_review_loop(&body, l).map_err(invalid)?;
+                }
                 gates::compile(&body, &bare, &[]).map_err(invalid)?;
                 Ok(body)
             },
-            "Change holdout tests",
+            message,
         )
     })
     .await

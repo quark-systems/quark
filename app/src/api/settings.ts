@@ -8,9 +8,19 @@ export interface GateCheck { name: string; run: string; timeout_s?: number | nul
 export interface GateJourneys { start: string; url: string; dir?: string | null }
 /** Holdout tests run when `enabled` and there is at least one category under `holdout/<source>/`. */
 export interface HoldoutSettings { enabled: boolean; categories: string[]; timeout_s?: number | null }
-export interface SourceVerification { source: string; checks: GateCheck[]; journeys?: GateJourneys | null; holdout: HoldoutSettings }
-/** `project.yaml` on the Project repo's `main`. `revision` goes back with a holdout change. */
-export interface VerificationSettings { revision?: string | null; sources: SourceVerification[]; error?: string | null }
+/** `project.yaml`'s `verification.loop`. */
+export interface ReviewLoopSettings { enabled: boolean; post_to_pr: boolean; draft: boolean }
+export interface SourceVerification {
+  source: string; checks: GateCheck[]; journeys?: GateJourneys | null; holdout: HoldoutSettings;
+  /** Set when the source overrides the project's. */
+  review_loop?: ReviewLoopSettings | null;
+}
+/** `project.yaml` on the Project repo's `main`. `revision` goes back with a holdout or review loop change. */
+export interface VerificationSettings {
+  revision?: string | null; sources: SourceVerification[]; error?: string | null;
+  /** Absent from an older daemon. */
+  review_loop?: ReviewLoopSettings;
+}
 export interface DispatchSummary {
   /** "defaults" while the Project follows the default rules; absent from an older daemon. */
   source?: "project" | "defaults";
@@ -34,7 +44,7 @@ export interface CloudAccountChoice { id: string; name: string; account: string;
 export interface ProjectCloudAccount { account: string | null; accounts: CloudAccountChoice[]; unavailable?: unknown; region?: string | null }
 export interface HoldoutChange { source: string; enabled: boolean }
 export interface UpdateProjectSettings {
-  standing_approval?: boolean; holdout?: HoldoutChange[]; revision?: string | null; compaction?: CompactionSettings;
+  standing_approval?: boolean; holdout?: HoldoutChange[]; review_loop?: ReviewLoopSettings; revision?: string | null; compaction?: CompactionSettings;
 }
 
 export const settingsApi = {

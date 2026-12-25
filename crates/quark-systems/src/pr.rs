@@ -255,6 +255,9 @@ pub struct PullRequest {
     pub reviews: Vec<Review>,
     /// Verification gate results (ADR-15); absent until the gates report.
     pub evidence: Option<Evidence>,
+    /// The review loop's rounds, oldest first; empty where it is off.
+    #[serde(default)]
+    pub rounds: Vec<crate::ReviewRound>,
     /// When the forge reports the PR was opened, updated, merged and closed.
     pub opened_at: Option<String>,
     pub updated_at: Option<String>,

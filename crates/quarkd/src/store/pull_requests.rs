@@ -841,7 +841,9 @@ impl Store {
         let ids: Vec<String> = self.read(|c| {
             let mut stmt = c.prepare(
                 "SELECT id FROM pull_requests pr
-                 WHERE state = 'open' AND task_id IS NOT NULL AND sync_error IS NULL
+                 WHERE (state = 'open' OR (state = 'draft' AND EXISTS
+                            (SELECT 1 FROM review_rounds rr WHERE rr.pull_request_id = pr.id)))
+                   AND task_id IS NOT NULL AND sync_error IS NULL
                    AND (mergeable = 'conflicting' OR checks_state = 'failing'
                         OR EXISTS (SELECT 1 FROM reviews r
                             WHERE r.pull_request_id = pr.id
@@ -1284,7 +1286,11 @@ pub fn artifact_path(id: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn emit_pr(tx: &Transaction, events: &mut Vec<quark_systems::Event>, id: &str) -> Result<()> {
+pub(super) fn emit_pr(
+    tx: &Transaction,
+    events: &mut Vec<quark_systems::Event>,
+    id: &str,
+) -> Result<()> {
     let pr = get_pr(tx, id)?;
     append_event(
         tx,
@@ -1373,6 +1379,7 @@ fn load_children(c: &Connection, pr: &mut PullRequest) -> Result<()> {
         })
     })?;
     pr.reviews = rows.collect::<std::result::Result<_, _>>()?;
+    pr.rounds = super::review_rounds::rounds_of(c, &pr.id)?;
     Ok(())
 }
 
@@ -1610,6 +1617,7 @@ fn pr_from_row(r: &Row) -> rusqlite::Result<PullRequest> {
         checks: Vec::new(),
         reviews: Vec::new(),
         evidence: None,
+        rounds: Vec::new(),
         opened_at: r.get(19)?,
         updated_at: r.get(20)?,
         merged_at: r.get(21)?,
@@ -1640,7 +1648,7 @@ fn enum_str<T: Serialize>(v: &T) -> Result<String> {
     }
 }
 
-fn parse_enum<T: DeserializeOwned>(s: &str) -> Option<T> {
+pub(super) fn parse_enum<T: DeserializeOwned>(s: &str) -> Option<T> {
     serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
 }
 

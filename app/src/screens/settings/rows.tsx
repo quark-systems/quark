@@ -3,7 +3,7 @@
 // passes the tags (Changed, Needs attention, Commits to project repo).
 import React, { useEffect, useState } from "react";
 import {
-  api, ApiError, CompactionSettings, NotAvailable, Project, ProjectAutomation, ProjectCloudAccount, ProjectSettings, SourceVerification,
+  api, ApiError, CompactionSettings, NotAvailable, Project, ProjectAutomation, ProjectCloudAccount, ProjectSettings, ReviewLoopSettings, SourceVerification,
 } from "../../api";
 import { href } from "../../nav";
 import { addProject, useStore } from "../../store";
@@ -128,6 +128,7 @@ const PARTS: Record<string, (p: RowProps) => Parts> = {
   },
   gates: ({ ctx }) => ({ children: <Gates ctx={ctx} /> }),
   holdout: ({ ctx }) => ({ children: <Holdout ctx={ctx} /> }),
+  "review-loop": ({ ctx }) => ({ children: <ReviewLoop ctx={ctx} /> }),
   "merge-when-green": ({ ctx }) => ({ control: <MergeWhenGreen project={ctx.project} /> }),
   "merge-targets": ({ ctx }) => ({ children: <MergeTargets project={ctx.project} /> }),
 
@@ -297,6 +298,49 @@ function GateSource({ v }: { v: SourceVerification }) {
         {v.journeys ? <span className="font-mono text-dim">{v.journeys.start} → {v.journeys.url}</span> : <span className="text-dim">none</span>}
       </div>
     </div>
+  );
+}
+
+const LOOP_SWITCHES: { key: keyof ReviewLoopSettings; label: string; help: string }[] = [
+  { key: "enabled", label: "Run a round on each push", help: "Starts once the worker hands its pull request in. Merging without asking waits for a passed round." },
+  { key: "post_to_pr", label: "Post the report on the pull request", help: "A comment for each round and a quark/verify status on its commit." },
+  { key: "draft", label: "Keep the pull request a draft until a round passes", help: "Quark marks it ready then." },
+];
+
+function ReviewLoop({ ctx }: { ctx: SettingsCtx }) {
+  const s = ctx.settings;
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<{ text: string; stale: boolean } | null>(null);
+  if (!s) return <Loading />;
+  const loop = s.verification.review_loop;
+  if (!loop) return <FieldHint>This Quark is too old for the review loop. Update it to turn this on.</FieldHint>;
+  if (!s.verification.revision) return <FieldHint>This project has no project.yaml to keep this in.</FieldHint>;
+  const set = async (change: Partial<ReviewLoopSettings>) => {
+    setBusy(true); setErr(null);
+    try {
+      ctx.setSettings(await api.updateProjectSettings(ctx.pid, { revision: s.verification.revision, review_loop: { ...loop, ...change } }));
+    } catch (e) {
+      setErr({ text: errText(e), stale: e instanceof ApiError && e.code === "settings_changed" });
+    } finally { setBusy(false); }
+  };
+  const own = s.verification.sources.filter((v) => v.review_loop);
+  return (
+    <>
+      {LOOP_SWITCHES.filter((w) => w.key === "enabled" || loop.enabled).map((w) => (
+        <div key={w.key} className="flex items-start gap-2.5 font-sans text-control" data-testid={`review-loop-${w.key}`}>
+          <Toggle checked={loop[w.key]} disabled={busy} label={w.label} onCheckedChange={(on) => void set({ [w.key]: on })} />
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <span className="text-fg">{w.label}</span>
+            <span className="text-s text-dim">{w.help}</span>
+          </div>
+        </div>
+      ))}
+      {own.map((v) => (
+        <FieldHint key={v.source}><span className="font-mono">{v.source}</span> sets its own in project.yaml: {v.review_loop!.enabled ? "on" : "off"}.</FieldHint>
+      ))}
+      {err && <FormError testid="settings-error">{err.text}
+        {err.stale && <> <Button kind="quiet" onClick={() => { setErr(null); void ctx.reload(); }}>Load again</Button></>}</FormError>}
+    </>
   );
 }
 

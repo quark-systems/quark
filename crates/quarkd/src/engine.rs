@@ -308,6 +308,17 @@ pub enum EngineError {
 
 /// Read access to engine workspaces. Implementations must be cheap to call on
 /// a short timer; the daemon diffs successive results itself.
+/// A pull request's head for [`EngineAdapter::verify_head`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadToVerify {
+    pub url: String,
+    /// `owner/name` on the forge.
+    pub repo: String,
+    pub sha: String,
+    pub branch: String,
+    pub base: String,
+}
+
 #[async_trait]
 pub trait EngineAdapter: Send + Sync {
     /// Short name reported by `GET /v1/health`.
@@ -574,6 +585,20 @@ pub trait EngineAdapter: Send + Sync {
         repos: &[String],
         on: bool,
     ) -> Result<(), EngineError>;
+
+    /// Run the gates of the task's repo on exactly `head`, with no rebase
+    /// and no merge. The result replaces [`EngineAdapter::gate_evidence`]
+    /// and is `None` when the repo declares no gates.
+    async fn verify_head(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _head: &HeadToVerify,
+    ) -> Result<Option<Evidence>, EngineError> {
+        Err(EngineError::Invalid(
+            "this engine cannot run a repo's gates".into(),
+        ))
+    }
 
     /// The task's verification gate results, if its gates have run. Each
     /// artifact's `id` is its path relative to the task's gate directory and
@@ -1006,6 +1031,8 @@ pub struct StubEngine {
     status: Mutex<HashMap<String, Vec<StatusEntry>>>,
     /// Gate evidence and its artifact directory per engine task id.
     evidence: Mutex<HashMap<String, (Evidence, PathBuf)>>,
+    /// Heads verified, in order.
+    verified: Mutex<Vec<HeadToVerify>>,
     /// Current worker spawn per engine task id.
     spawns: Mutex<HashMap<String, EngineSpawn>>,
     /// Dispatch resolution per engine task id, or the error to fail with.
@@ -1064,6 +1091,12 @@ impl StubEngine {
     }
 
     /// Gate results for an engine task, with artifacts under `dir`.
+    /// The heads [`EngineAdapter::verify_head`] ran on, in order. It answers
+    /// with the evidence [`StubEngine::set_evidence`] set.
+    pub fn verified(&self) -> Vec<HeadToVerify> {
+        self.verified.lock().unwrap().clone()
+    }
+
     pub fn set_evidence(&self, task_id: &str, evidence: Evidence, dir: PathBuf) {
         self.evidence
             .lock()
@@ -1311,6 +1344,19 @@ impl EngineAdapter for StubEngine {
         self.accept(StubWrite::ForgetCoordinator {
             project_id: project_id.into(),
         })
+    }
+
+    async fn verify_head(
+        &self,
+        ws: &WorkspaceRef,
+        task_id: &str,
+        head: &HeadToVerify,
+    ) -> Result<Option<Evidence>, EngineError> {
+        if let Some(e) = self.write_error.lock().unwrap().clone() {
+            return Err(EngineError::Command(e));
+        }
+        self.verified.lock().unwrap().push(head.clone());
+        self.gate_evidence(ws, task_id).await
     }
 
     async fn gate_evidence(

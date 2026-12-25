@@ -22,6 +22,10 @@ When GitHub says twice in a row that a repository has no pull request with a num
 Each pull request carries its [verification gate](../configuration/verification-gates.md) results as `evidence`, read from the gate runner's `state/<task>.gates.json` manifest (`quark.gates.v1`).
 Traces, screenshots and logs are served at `/v1/pull-requests/{id}/evidence/artifacts/{artifact_id}`.
 
+## Rounds of the review loop
+
+`rounds` lists the [review loop](../engine/verify.md#the-review-loop)'s verdicts, oldest first: each has its `number`, the `head_sha` it judged, its `state` (`running`, `passed`, `failed`, or `error` when it could not run), its `stages` and the `report_url` of its report. It is empty where the loop is off.
+
 ## Comments and merges
 
 - `POST /v1/pull-requests/{id}/comments` sends a review comment to the owning worker as a steering message.
@@ -30,7 +34,7 @@ Traces, screenshots and logs are served at `/v1/pull-requests/{id}/evidence/arti
 - `DELETE /v1/pull-requests/{id}` takes a stray entry out of the PR center and off its tasks; nothing changes on GitHub. Those tasks never pick it up again. A task in review with no other pull request is marked done, and one whose others all landed is done on the next refresh. Coordinators have it as `remove_pull_request`, and the app as Remove on the pull request's page.
 - A task in review whose every pull request was closed without merging is marked failed, which wakes its coordinator.
 - A stacked pull request whose base branch's pull request was closed without merging is not retargeted: its branch still carries the closed one's commits. The coordinator is woken (`verify.base_closed`) to rebase it onto the default branch, retarget it as it is, or close it, and a merge is refused with that choice (409 `off_default_branch`). Its worker is told to retarget only when the pull request below merged.
-- A Project's `standing_approval` merges its green pull requests without asking, except those of cancelled tasks and those no task owns.
+- A Project's `standing_approval` merges its green pull requests without asking, except those of cancelled tasks, those no task owns, and those the review loop is on for that have no passed round on their head.
 
 ## Events
 

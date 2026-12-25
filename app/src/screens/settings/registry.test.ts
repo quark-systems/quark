@@ -21,7 +21,7 @@ describe("settings registry", () => {
   });
 
   it("filters by state and by what commits to the project repo", () => {
-    expect(visible("", "commits", {}).map((s) => s.id)).toEqual(["dispatch-rules", "holdout"]);
+    expect(visible("", "commits", {}).map((s) => s.id)).toEqual(["dispatch-rules", "holdout", "review-loop"]);
     expect(visible("", "changed", { hide: { changed: true } }).map((s) => s.id)).toEqual(["hide"]);
     expect(visible("", "attention", { gates: { attention: "bad yaml" } }).map((s) => s.id)).toEqual(["gates"]);
   });

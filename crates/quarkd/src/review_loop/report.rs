@@ -1,0 +1,252 @@
+//! What the review loop says: the report on the pull request, the commit
+//! status and the message to the worker.
+
+use std::path::{Path, PathBuf};
+
+use quark_systems::{
+    Evidence, GateState, PullRequest, ReviewRound, RoundStage, RoundStageKind, RoundState,
+};
+
+/// Hidden in everything the loop posts, so the PR center does not send it to
+/// the worker as a reviewer's comment.
+pub const MARKER: &str = "<!-- quark:review-loop -->";
+
+/// Most of one log quoted in a report, from its end.
+const LOG_TAIL: usize = 6_000;
+/// Most logs quoted. GitHub takes 65,536 characters in a comment.
+const LOGS: usize = 4;
+
+/// Whether the loop posted `body`.
+pub fn is_ours(body: &str) -> bool {
+    body.contains(MARKER)
+}
+
+pub fn footer() -> String {
+    format!("\n\n---\n_Posted by [Quark](https://github.com/quark-systems/quark)'s review loop._\n{MARKER}")
+}
+
+pub fn name(kind: RoundStageKind) -> &'static str {
+    match kind {
+        RoundStageKind::Checks => "Checks",
+        RoundStageKind::Journeys => "Journeys",
+        RoundStageKind::Holdout => "Holdout tests",
+    }
+}
+
+pub fn outcome(state: GateState) -> &'static str {
+    match state {
+        GateState::Pending => "not run",
+        GateState::Running => "running",
+        GateState::Passed => "passed",
+        GateState::Failed => "failed",
+        GateState::Skipped => "skipped",
+    }
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+/// The commit status's description.
+pub fn status_line(round: &ReviewRound) -> String {
+    let n = round.number;
+    match round.state {
+        RoundState::Running => format!("Round {n} is running"),
+        RoundState::Passed if round.carried => {
+            format!("Round {n} passed; this commit only rebases it")
+        }
+        RoundState::Passed => format!("Round {n} passed"),
+        RoundState::Failed => {
+            let failed: Vec<&str> = round
+                .stages
+                .iter()
+                .filter(|s| s.state == GateState::Failed)
+                .map(|s| name(s.kind))
+                .collect();
+            format!("Round {n} failed: {}", failed.join(", "))
+        }
+        RoundState::Error => format!("Round {n} could not run"),
+    }
+}
+
+/// The report comment. `logs` are the failed cases' logs, by file name.
+pub fn comment(
+    round: &ReviewRound,
+    evidence: Option<&Evidence>,
+    logs: &[(String, PathBuf)],
+) -> String {
+    let verdict = match round.state {
+        RoundState::Passed => "passed",
+        _ => "failed",
+    };
+    let mut out = format!(
+        "### Round {} {verdict}\n\nCommit {}\n\n| Step | Result | Details |\n|---|---|---|\n",
+        round.number, round.head_sha
+    );
+    for s in &round.stages {
+        out.push_str(&format!(
+            "| {} | {} | {} |\n",
+            name(s.kind),
+            outcome(s.state),
+            cell(&details(s, evidence))
+        ));
+    }
+    for (file, path) in logs.iter().take(LOGS) {
+        if let Some(tail) = tail(path) {
+            out.push_str(&format!(
+                "\n<details><summary>{}</summary>\n\n<pre>{}</pre>\n\n</details>\n",
+                html(file),
+                html(&tail)
+            ));
+        }
+    }
+    out.push_str(&footer());
+    out
+}
+
+/// A stage's own summary, or why it has none.
+fn details(s: &RoundStage, evidence: Option<&Evidence>) -> String {
+    match (&s.summary, s.state) {
+        (Some(summary), _) => summary.clone(),
+        (None, GateState::Skipped) if evidence.is_some() => {
+            "not run, because an earlier step failed".into()
+        }
+        _ => String::new(),
+    }
+}
+
+/// What the worker is told about a failed round.
+pub fn worker_message(pr: &PullRequest, round: &ReviewRound) -> String {
+    let mut out = format!(
+        "Round {} of Quark's review loop failed on your pull request {} at {}:\n",
+        round.number,
+        pr.url,
+        short(&round.head_sha)
+    );
+    for s in round.stages.iter().filter(|s| s.state == GateState::Failed) {
+        out.push_str(&format!(
+            "\n- {}: {}",
+            name(s.kind),
+            s.summary.as_deref().unwrap_or("failed")
+        ));
+    }
+    if let Some(url) = &round.report_url {
+        out.push_str(&format!("\n\nThe report with the logs is at {url}."));
+    }
+    out.push_str(
+        "\n\nFix the cause on the same branch and push. Quark runs the next round on the push, \
+         so there is no need to report again.",
+    );
+    out
+}
+
+/// One table cell's worth of text.
+fn cell(s: &str) -> String {
+    html(&quark_redact::redact(s))
+        .replace('|', "\\|")
+        .replace(['\n', '\r'], " ")
+}
+
+fn html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        // Names in a log or a summary must not notify anyone.
+        .replace('@', "@\u{200b}")
+}
+
+/// The end of the log at `path`, with no terminal codes and no secrets.
+fn tail(path: &Path) -> Option<String> {
+    let text = String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned();
+    let text = strip_ansi(&text);
+    let text = quark_redact::redact(text.trim());
+    if text.is_empty() {
+        return None;
+    }
+    let mut start = text.len().saturating_sub(LOG_TAIL);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    if start == 0 {
+        return Some(text.into_owned());
+    }
+    let from = text[start..].find('\n').map_or(start, |i| start + i + 1);
+    Some(format!("[...]\n{}", &text[from..]))
+}
+
+/// `s` without ANSI escape sequences and other control characters.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            if c == '\n' || c == '\t' || !c.is_control() {
+                out.push(c);
+            }
+            continue;
+        }
+        if chars.next_if_eq(&'[').is_some() {
+            while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
+        } else {
+            chars.next();
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round(state: RoundState, stages: Vec<RoundStage>) -> ReviewRound {
+        ReviewRound {
+            id: "rnd_1".into(),
+            number: 2,
+            head_sha: "0123456789abcdef".into(),
+            carried: false,
+            state,
+            stages,
+            report_url: None,
+            error: None,
+            started_at: String::new(),
+            completed_at: None,
+        }
+    }
+
+    #[test]
+    fn the_report_quotes_logs_without_markup_mentions_or_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("test.log");
+        let secret = format!("ghp_{}", "a1B2".repeat(9));
+        std::fs::write(
+            &log,
+            format!("\u{1b}[31mFAIL\u{1b}[0m </pre> @matt | {secret}\n"),
+        )
+        .unwrap();
+        let r = round(
+            RoundState::Failed,
+            vec![RoundStage {
+                kind: RoundStageKind::Checks,
+                state: GateState::Failed,
+                summary: Some("lint: passed; a|b: failed".into()),
+            }],
+        );
+        let text = comment(&r, None, &[("test.log".into(), log)]);
+        assert!(text.starts_with("### Round 2 failed"), "{text}");
+        assert!(text.contains("a\\|b: failed"), "{text}");
+        assert!(text.contains("FAIL &lt;/pre&gt; @\u{200b}matt"), "{text}");
+        assert!(!text.contains(&secret), "{text}");
+        assert!(is_ours(&text));
+        assert_eq!(status_line(&r), "Round 2 failed: Checks");
+    }
+
+    #[test]
+    fn a_long_log_is_cut_to_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("l");
+        std::fs::write(&log, "é line\n".repeat(5_000) + "the end").unwrap();
+        let t = tail(&log).unwrap();
+        assert!(t.starts_with("[...]\né line") && t.ends_with("the end"));
+        assert!(t.len() < LOG_TAIL + 10);
+    }
+}

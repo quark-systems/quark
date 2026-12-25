@@ -89,6 +89,7 @@ pub mod provision;
 pub mod recovery;
 pub mod remote_core;
 pub mod remote_nodes;
+pub mod review_loop;
 pub mod runtime;
 pub mod sandbox;
 pub mod secrets;
@@ -405,6 +406,11 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     let forge: Arc<dyn forge::Forge> = Arc::new(forge::GhForge::default());
     let pr_center = pr_center::PrCenter::new(store.clone(), engine.clone(), forge.clone());
     let pr_task = tokio::spawn(pr_center.run(config.pr_refresh_interval));
+    let review_loop_task = native.as_ref().map(|n| {
+        let rounds = review_loop::ReviewLoop::new(store.clone(), engine.clone(), forge.clone())
+            .with_log(Arc::new(events.clone()), n.supervisor.config().host.clone());
+        tokio::spawn(rounds.run())
+    });
     let housekeeping_task = tokio::spawn(
         housekeeping::Housekeeping::new(store.clone())
             .with_events(events.clone())
@@ -905,6 +911,9 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         t.abort();
     }
     pr_task.abort();
+    if let Some(t) = review_loop_task {
+        t.abort();
+    }
     housekeeping_task.abort();
     if let Some(t) = sweep_task {
         t.abort();
