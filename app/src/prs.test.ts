@@ -65,6 +65,7 @@ describe("PR helpers", () => {
       ({ id: "r", number: 2, head_sha, carried: false, state, stages: [], started_at: "2026-10-02T10:00:00Z" });
     expect(mergeBlocker(pr({ state: "draft", rounds: [round("failed")] }))).toEqual({ reason: "Round 2 of the review loop failed.", hard: false });
     expect(mergeBlocker(pr({ rounds: [round("passed")] }))).toBeNull();
+    expect(mergeBlocker(pr({ rounds: [{ ...round("failed"), accepted_by: "matt" }] }))).toBeNull();
     expect(mergeBlocker(pr({ rounds: [round("passed", "old")] }))?.reason).toMatch(/latest push/);
   });
   it("finds the PR a stacked one sits on and orders a stack bottom first", () => {

@@ -335,6 +335,7 @@ function ReviewLoop({ ctx }: { ctx: SettingsCtx }) {
           </div>
         </div>
       ))}
+      {loop.enabled && loop.max_rounds != null && <MaxRounds value={loop.max_rounds} busy={busy} onChange={(max_rounds) => void set({ max_rounds })} />}
       {loop.enabled && loop.review && <Reviewer review={loop.review} busy={busy} onChange={(review) => void set({ review })} />}
       {own.map((v) => (
         <FieldHint key={v.source}><span className="font-mono">{v.source}</span> sets its own in project.yaml: {v.review_loop!.enabled ? "on" : "off"}.</FieldHint>
@@ -342,6 +343,19 @@ function ReviewLoop({ ctx }: { ctx: SettingsCtx }) {
       {err && <FormError testid="settings-error">{err.text}
         {err.stale && <> <Button kind="quiet" onClick={() => { setErr(null); void ctx.reload(); }}>Load again</Button></>}</FormError>}
     </>
+  );
+}
+
+const ROUND_CHOICES = [1, 2, 3, 5, 10];
+
+function MaxRounds({ value, busy, onChange }: { value: number; busy: boolean; onChange: (n: number) => void }) {
+  const choices = ROUND_CHOICES.includes(value) ? ROUND_CHOICES : [...ROUND_CHOICES, value].sort((a, b) => a - b);
+  return (
+    <Field group label="Ask me after" hint="Until then each failed round goes back to the worker. You then choose between more rounds and accepting the change as it is.">
+      <Select value={String(value)} onValueChange={(v) => onChange(Number(v))} disabled={busy} aria-label="Ask me after">
+        {choices.map((n) => <option key={n} value={String(n)}>{n === 1 ? "Every failed round" : `${n} failed rounds in a row`}</option>)}
+      </Select>
+    </Field>
   );
 }
 

@@ -139,11 +139,11 @@ async fn settings_read_every_switch_and_change_holdout_and_standing_approval() {
     // The review loop is off until someone turns it on.
     let default_review = json!({"enabled": true, "reviewer": null, "cross_model": true,
         "block_on": ["blocking"], "rules": null});
-    let default_loop = json!({"enabled": false, "post_to_pr": true, "draft": true,
+    let default_loop = json!({"enabled": false, "post_to_pr": true, "draft": true, "max_rounds": 3,
         "review": default_review});
     assert_eq!(s["verification"]["review_loop"], default_loop);
 
-    let on = json!({"enabled": true, "post_to_pr": true, "draft": false,
+    let on = json!({"enabled": true, "post_to_pr": true, "draft": false, "max_rounds": 5,
         "review": {"enabled": true, "cross_model": false, "block_on": ["blocking"], "rules": null,
             "reviewer": {"harness": "codex", "model": null, "effort": null, "pool": null}}});
     let change = json!({"revision": revision, "review_loop": on});

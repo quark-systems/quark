@@ -80,7 +80,12 @@ fn status(round: &ReviewRound, stages: &[&RoundStage], what: &str) -> NewStatus 
     let settled = !stages.is_empty()
         && (stages.iter()).all(|s| !matches!(s.state, GateState::Pending | GateState::Running));
     let skipped = settled && stages.iter().all(|s| s.state == GateState::Skipped);
-    let (state, description) = if !failed.is_empty() {
+    let (state, description) = if round.accepted_by.is_some() {
+        (
+            StatusState::Success,
+            format!("Round {n} failed; a person accepted the change as it is"),
+        )
+    } else if !failed.is_empty() {
         let names: Vec<&str> = failed.iter().map(|s| name(s.kind)).collect();
         let why = match failed[..] {
             [s] if s.kind == RoundStageKind::Review => s.summary.clone().unwrap_or_default(),
@@ -149,6 +154,15 @@ pub fn comment(
     out
 }
 
+/// What the pull request says once a person accepted a failed round. Who it
+/// was stays in Quark.
+pub fn accepted(round: &ReviewRound) -> String {
+    format!(
+        "### Accepted after round {}\n\nRound {} failed on commit {}. A person looked at it in Quark and accepted the change as it is.{}",
+        round.number, round.number, round.head_sha, footer()
+    )
+}
+
 /// A stage's own summary, or why it has none.
 fn details(s: &RoundStage, evidence: Option<&Evidence>) -> String {
     match (&s.summary, s.state) {
@@ -188,7 +202,9 @@ pub fn worker_message(pr: &PullRequest, round: &ReviewRound, settings: &ReviewSe
     }
     out.push_str(
         "\n\nFix the cause on the same branch and push. Quark runs the next round on the push, \
-         so there is no need to report again.",
+         so there is no need to report again. If you are sure a result is wrong, do not work \
+         around it: report the state `disputed` with your reason in one line \
+         (`disputed: <why>`), and a person decides.",
     );
     out
 }
@@ -271,6 +287,7 @@ mod tests {
             error: None,
             started_at: String::new(),
             completed_at: None,
+            accepted_by: None,
         }
     }
 

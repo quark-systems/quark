@@ -176,6 +176,9 @@ pub fn set_holdout(project_yaml: &str, changes: &[HoldoutChange]) -> Result<Stri
 /// same text when it already says that. Only what differs from the defaults
 /// is written.
 pub fn set_review_loop(project_yaml: &str, to: ReviewLoopSettings) -> Result<String, String> {
+    if to.max_rounds == 0 {
+        return Err("max_rounds must be at least 1".into());
+    }
     if gates::loop_rules(project_yaml)?.project == to {
         return Ok(project_yaml.to_string());
     }
@@ -203,6 +206,9 @@ pub fn set_review_loop(project_yaml: &str, to: ReviewLoopSettings) -> Result<Str
         if value != default {
             l.insert(Value::from(key), Value::Bool(value));
         }
+    }
+    if to.max_rounds != default.max_rounds {
+        l.insert(Value::from("max_rounds"), Value::from(to.max_rounds));
     }
     let mapping = |r: &ReviewSettings| match serde_yaml_ng::to_value(r) {
         Ok(Value::Mapping(m)) => Ok(m),
@@ -331,6 +337,7 @@ workspace:
         let on = ReviewLoopSettings {
             enabled: true,
             draft: false,
+            max_rounds: 1,
             review: ReviewSettings {
                 reviewer: Some(quark_systems::AgentConfig {
                     harness: "codex".into(),

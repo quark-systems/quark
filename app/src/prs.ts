@@ -89,7 +89,7 @@ export function mergeBlocker(pr: PullRequest, below?: PullRequest | null, closed
   if (pr.checks_state === "failing") return { reason: "Checks are failing.", hard: true };
   if (pr.checks_state === "pending") return { reason: "Checks are still running.", hard: true };
   if (pr.review_decision === "changes_requested") return { reason: "A reviewer requested changes.", hard: false };
-  if (round && !(round.state === "passed" && round.head_sha === pr.head_sha)) return { reason: roundReason(round, pr), hard: false };
+  if (round && !((round.state === "passed" || round.accepted_by) && round.head_sha === pr.head_sha)) return { reason: roundReason(round, pr), hard: false };
   if (pr.state === "draft") return { reason: "This PR is still a draft.", hard: false };
   return null;
 }

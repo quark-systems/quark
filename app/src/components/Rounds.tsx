@@ -43,7 +43,8 @@ function Round({ r, open, current }: { r: ReviewRound; open: boolean; current: b
       {open && (
         <div className="flex flex-col gap-1 pb-2 pl-9 pr-3 font-sans text-s">
           {!current && <span className="text-dim">For an older commit.</span>}
-          {r.carried && <span className="text-dim">This commit only rebases the change that passed.</span>}
+          {r.carried && <span className="text-dim">This commit only rebases the change that {r.accepted_by ? "was accepted" : "passed"}.</span>}
+          {r.accepted_by && <span className="break-words text-fg">Accepted as it is by {r.accepted_by}.</span>}
           {r.error && <span className="break-words text-red">{r.error}</span>}
           {r.stages.map((s) => {
             const so = evidenceOutcome(s.state);

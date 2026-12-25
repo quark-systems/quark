@@ -368,7 +368,7 @@ const verification = new Map(); // project id -> VerificationSettings
 function verificationOf(proj) {
   if (!verification.has(proj.id)) {
     verification.set(proj.id, {
-      revision: hex40(), error: null, review_loop: { enabled: false, post_to_pr: true, draft: true, review: { enabled: true, reviewer: null, cross_model: true, block_on: ["blocking"], rules: null } },
+      revision: hex40(), error: null, review_loop: { enabled: false, post_to_pr: true, draft: true, max_rounds: 3, review: { enabled: true, reviewer: null, cross_model: true, block_on: ["blocking"], rules: null } },
       sources: proj.repos.map((r) => ({
         source: r.name,
         checks: r.name === "quark" ? [{ name: "test", run: "cargo test --workspace", timeout_s: 1800 }] : [],
@@ -439,6 +439,7 @@ function metricsOf(proj, days) {
     throughput: { done, failed, per_day },
     lead_time: { tasks: done, median_s: done ? 2 * 3600 + 900 : null, p90_s: done ? 7 * 3600 : null },
     gates: { pass_rate: finished ? done / finished : null, first_time_green: Math.max(0, done - 1), first_time_green_rate: done ? Math.max(0, done - 1) / done : null },
+    review_loop: { pull_requests: done, rounds_per_pull_request: done ? 1.5 : null, first_time_green: Math.ceil(done / 2), first_time_green_rate: done ? Math.ceil(done / 2) / done : null },
     interventions: { decisions, blockers, per_finished_task: finished ? (decisions + blockers) / finished : null, relaunches: 1 },
     failovers: { relaunched: 1, no_healthy_account: 0, relaunch_failed: 0 },
     accounts: Object.entries(used).flatMap(([id, n]) => {

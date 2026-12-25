@@ -12,6 +12,8 @@ export interface HoldoutSettings { enabled: boolean; categories: string[]; timeo
 /** `project.yaml`'s `verification.loop`. */
 export interface ReviewLoopSettings {
   enabled: boolean; post_to_pr: boolean; draft: boolean;
+  /** Failed rounds in a row before a person decides, at least 1. Absent from an older daemon. */
+  max_rounds?: number;
   /** Absent from an older daemon. */
   review?: ReviewSettings;
 }

@@ -9,7 +9,8 @@
 //! 2. runs the repo's gates on exactly that head;
 //! 3. when they pass, has another agent review the change ([`review`]);
 //! 4. posts the report and the statuses, and records `verify.round`;
-//! 5. marks the pull request ready when it passed, else tells the worker.
+//! 5. marks the pull request ready when it passed, else tells the worker, or
+//!    after `max_rounds` failed ones asks a person ([`escalate`]).
 //!
 //! A head that has the change an earlier round passed (it was only rebased)
 //! keeps that verdict without running anything. A round that cannot run says
@@ -17,9 +18,12 @@
 //! times.
 
 mod claim;
+mod escalate;
 mod patch;
 pub mod report;
 mod review;
+
+pub use escalate::AnswerError;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -108,7 +112,7 @@ impl ReviewLoop {
                     tracing::error!(error = %e, "a review loop round panicked");
                 }
             }
-            self.release_drafts().await;
+            self.tidy().await;
             for (owner, settings) in self.due().await {
                 // The rounds of one task share its files and its evidence, so
                 // a push meanwhile waits for the round that runs.
@@ -133,12 +137,20 @@ impl ReviewLoop {
 
     /// One pass that waits for its rounds.
     pub async fn pass(&self) {
-        self.release_drafts().await;
+        self.tidy().await;
         for (owner, settings) in self.due().await {
             if let Some(round) = self.begin(&owner, &settings).await {
                 self.round(&owner, &settings, round, None).await;
             }
         }
+    }
+
+    /// What needs no round: drafts to let go of, questions to close and
+    /// questions to ask.
+    async fn tidy(&self) {
+        self.release_drafts().await;
+        self.close_settled().await;
+        self.settle_disputes().await;
     }
 
     async fn db<T: Send + 'static>(
@@ -197,7 +209,7 @@ impl ReviewLoop {
     }
 
     /// Starts the round on the pull request's head, unless its change
-    /// already passed: then that verdict is carried to the head.
+    /// already passed or was accepted: then that verdict is carried to the head.
     async fn begin(&self, owner: &PrOwner, settings: &ReviewLoopSettings) -> Option<ReviewRound> {
         let pr = &owner.pull_request;
         let head = pr.head_sha.clone()?;
@@ -359,8 +371,12 @@ impl ReviewLoop {
             return;
         }
         if round.state == RoundState::Passed {
+            self.withdraw(&pr.id, "a newer round passed").await;
             self.dismiss_requests(pr, round.number).await;
             self.mark_ready(pr).await;
+            return;
+        }
+        if self.escalated(pr, &round, settings).await {
             return;
         }
         let message = report::worker_message(pr, &round, &settings.review);
@@ -562,16 +578,16 @@ fn rules(bare: &Path) -> Result<LoopRules, String> {
 }
 
 /// Whether the loop holds `pr` back: it is on, and no round passed on the
-/// head as it is now.
+/// head as it is now, nor did a person accept it.
 pub async fn holds(store: &Arc<Store>, pr: &PullRequest) -> bool {
     settings_for(store, pr).await.enabled && !passed(pr)
 }
 
-/// Whether a round passed on the pull request's current head.
+/// Whether a round cleared the pull request's current head.
 fn passed(pr: &PullRequest) -> bool {
-    pr.rounds.iter().any(|r| {
-        r.state == RoundState::Passed && Some(r.head_sha.as_str()) == pr.head_sha.as_deref()
-    })
+    pr.rounds
+        .iter()
+        .any(|r| r.cleared() && Some(r.head_sha.as_str()) == pr.head_sha.as_deref())
 }
 
 /// Marks a draft ready before a person merges it: GitHub refuses to merge a

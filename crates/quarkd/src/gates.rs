@@ -28,6 +28,7 @@
 //!     enabled: true
 //!     post_to_pr: true
 //!     draft: true
+//!     max_rounds: 3                    # or always_escalate, which is 1
 //!     review:
 //!       enabled: true
 //!       reviewer: { harness: codex }   # absent: one of the Project's agents
@@ -85,7 +86,32 @@ struct LoopYaml {
     #[serde(default)]
     draft: Option<bool>,
     #[serde(default)]
+    max_rounds: Option<MaxRounds>,
+    #[serde(default)]
     review: Option<ReviewYaml>,
+}
+
+/// `max_rounds`: a number, or `always_escalate`, which is 1.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(untagged, expecting = "max_rounds is 1 or more, or always_escalate")]
+enum MaxRounds {
+    Rounds(std::num::NonZeroU32),
+    Always(AlwaysEscalate),
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AlwaysEscalate {
+    AlwaysEscalate,
+}
+
+impl MaxRounds {
+    fn get(self) -> u32 {
+        match self {
+            MaxRounds::Rounds(n) => n.get(),
+            MaxRounds::Always(AlwaysEscalate::AlwaysEscalate) => 1,
+        }
+    }
 }
 
 /// `verification.loop.review`.
@@ -122,6 +148,7 @@ impl LoopYaml {
             enabled: self.enabled.unwrap_or(base.enabled),
             post_to_pr: self.post_to_pr.unwrap_or(base.post_to_pr),
             draft: self.draft.unwrap_or(base.draft),
+            max_rounds: self.max_rounds.map_or(base.max_rounds, MaxRounds::get),
             review: match &self.review {
                 Some(r) => r.over(base.review),
                 None => base.review,
@@ -481,6 +508,13 @@ delivery:
         assert_eq!((app.enabled, app.draft), (false, false));
         assert!(rules.for_repo("other/lib").draft);
         assert!(rules.for_repo("acme/webapp").enabled);
+        let cap = |v: &str| {
+            loop_rules(&format!("verification: {{ loop: {{ max_rounds: {v} }} }}"))
+                .map(|r| r.project.max_rounds)
+        };
+        assert_eq!(rules.project.max_rounds, 3);
+        assert_eq!((cap("7"), cap("always_escalate")), (Ok(7), Ok(1)));
+        assert!(cap("0").is_err() && cap("never").is_err());
         assert!(loop_rules("verification: { loop: { enabeld: true } }").is_err());
         // The gates compile the same file.
         assert!(compile(yaml, Path::new("/r.git"), &[])

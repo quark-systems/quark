@@ -64,6 +64,8 @@ export interface ReviewRound {
   /** Why it could not run (`error`). */
   error?: string | null;
   started_at: string; completed_at?: string | null;
+  /** Who accepted the change although the round failed; absent from an older daemon. */
+  accepted_by?: string | null;
 }
 export interface PullRequest {
   id: string; project_id: string; task_id?: string | null; url: string; provider: string; repo: string; number: number;

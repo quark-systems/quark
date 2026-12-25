@@ -16,9 +16,19 @@ pub struct ReviewLoopSettings {
     pub post_to_pr: bool,
     /// Keep a pull request a draft until a round passes.
     pub draft: bool,
+    /// Failed rounds in a row before a person decides, instead of the worker
+    /// getting the findings again; at least 1. With 1, every failed round is
+    /// theirs to decide.
+    #[serde(default = "default_max_rounds")]
+    #[schema(minimum = 1)]
+    pub max_rounds: u32,
     /// The step where another agent reads the change.
     #[serde(default)]
     pub review: ReviewSettings,
+}
+
+pub fn default_max_rounds() -> u32 {
+    3
 }
 
 /// How a round's review runs: `verification.loop.review` in `project.yaml`.
@@ -87,6 +97,7 @@ impl Default for ReviewLoopSettings {
             enabled: false,
             post_to_pr: true,
             draft: true,
+            max_rounds: default_max_rounds(),
             review: ReviewSettings::default(),
         }
     }
@@ -157,4 +168,16 @@ pub struct ReviewRound {
     pub error: Option<String>,
     pub started_at: String,
     pub completed_at: Option<String>,
+    /// Who accepted the change although this round failed; the loop then
+    /// holds it back no more.
+    #[serde(default)]
+    pub accepted_by: Option<String>,
+}
+
+impl ReviewRound {
+    /// Whether the change may go on: the round passed, or a person accepted
+    /// it as it is.
+    pub fn cleared(&self) -> bool {
+        self.state == RoundState::Passed || self.accepted_by.is_some()
+    }
 }

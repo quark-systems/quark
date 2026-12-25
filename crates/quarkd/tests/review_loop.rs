@@ -7,12 +7,13 @@ use std::time::Duration;
 
 use quark_core::{Finding, Severity};
 use quark_systems::{
-    CheckStatus, CreateProject, Evidence, Gate, GateKind, GateState, Mergeability, ProjectStatus,
-    PullRequest, PullRequestState, RepoSource, ReviewDecision, RoundStageKind, RoundState,
-    TaskKind, TaskState,
+    CheckStatus, CreateProject, DecisionState, Evidence, Gate, GateKind, GateState, Mergeability,
+    ProjectStatus, PullRequest, PullRequestState, RepoSource, ReviewDecision, RoundStageKind,
+    RoundState, TaskKind, TaskState,
 };
 use quarkd::engine::{
-    EngineTask, FleetSnapshot, Review, ReviewStage, ReviewerChoice, StubEngine, StubWrite,
+    EngineTask, FleetSnapshot, Review, ReviewStage, ReviewerChoice, StatusEntry, StubEngine,
+    StubWrite,
 };
 use quarkd::forge::{ForgePr, NewReview, StatusState, StubForge, StubPost};
 use quarkd::pr_center::PrCenter;
@@ -557,4 +558,136 @@ async fn the_projects_settings_say_who_reviews_and_what_blocks() {
     h.rounds.pass().await;
     assert_eq!(h.engine.reviews().0.len(), 1);
     assert_eq!(h.pr().rounds[1].state, RoundState::Passed);
+}
+
+fn questions(h: &Harness) -> Vec<quark_systems::Decision> {
+    h.store.list_decisions(Some(DecisionState::Open)).unwrap()
+}
+
+/// Answers the one open question, as the API does.
+async fn answer(h: &Harness, text: &str) {
+    let d = questions(h).remove(0);
+    h.rounds
+        .answer(&h.pr().id, text, None, "matt")
+        .await
+        .unwrap();
+    h.store.answer_decision(&d.id, text, "matt").unwrap();
+}
+
+async fn fail(h: &Harness, head: &str) {
+    h.push(head, &DIFF.replace("+y", &format!("+{head}"))).await;
+    h.result(GateState::Failed);
+    h.rounds.pass().await;
+}
+
+const TWICE: &str =
+    "verification:\n  loop: { enabled: true, max_rounds: 2, review: { enabled: false } }\n";
+
+#[tokio::test]
+async fn after_the_last_round_a_person_decides_and_may_send_the_worker_on() {
+    let h = harness(TWICE).await;
+    fail(&h, "bbb1111").await;
+    assert_eq!((h.told().len(), questions(&h).len()), (1, 0));
+    fail(&h, "bbb2222").await;
+    // The worker waits for the answer.
+    assert_eq!(h.told().len(), 1);
+    let d = &questions(&h)[0];
+    assert!(d.question.contains("failed 2 rounds in a row"), "{d:?}");
+    let context = d.brief.context.as_deref().unwrap();
+    assert!(context.contains("- Round 1 failed: Checks") && context.contains("- Round 2 failed"));
+    assert_eq!(d.brief.recommended.as_deref(), Some("Keep fixing"));
+    h.rounds.pass().await;
+    assert_eq!(questions(&h).len(), 1);
+
+    answer(&h, "Skip the flaky case").await;
+    let told = h.told();
+    assert!(told[1].starts_with("Round 2 of") && told[1].ends_with("Skip the flaky case"));
+    // Two more rounds before the next question.
+    fail(&h, "bbb3333").await;
+    assert_eq!((h.told().len(), questions(&h).len()), (3, 0));
+    fail(&h, "bbb4444").await;
+    assert_eq!((h.told().len(), questions(&h).len()), (3, 1));
+
+    // Someone fixed it meanwhile: nothing is left to ask.
+    h.push("bbb5555", &DIFF.replace("+y", "+fixed")).await;
+    h.result(GateState::Passed);
+    h.rounds.pass().await;
+    assert!(questions(&h).is_empty());
+}
+
+#[tokio::test]
+async fn an_accepted_change_is_ready_and_stays_so_over_a_rebase() {
+    let h = harness(
+        "verification:\n  loop: { enabled: true, max_rounds: always_escalate, review: { enabled: false } }\n",
+    )
+    .await;
+    h.result(GateState::Failed);
+    h.rounds.pass().await;
+    assert!(h.told().is_empty());
+    assert_eq!(h.pr().state, PullRequestState::Draft);
+    assert!(quarkd::review_loop::holds(&h.store, &h.pr()).await);
+
+    answer(&h, "Accept it as it is").await;
+    let pr = h.pr();
+    assert_eq!(pr.state, PullRequestState::Open);
+    assert_eq!(pr.rounds[0].state, RoundState::Failed);
+    assert_eq!(pr.rounds[0].accepted_by.as_deref(), Some("matt"));
+    assert!(!quarkd::review_loop::holds(&h.store, &pr).await);
+    assert_eq!(h.statuses().last().unwrap().1, StatusState::Success);
+    let comment = h.comments().pop().unwrap();
+    assert!(comment.contains("Accepted after round 1") && !comment.contains("matt"));
+
+    h.push("bbb2222", &DIFF.replace("@@ -1 +1 @@", "@@ -9 +9 @@"))
+        .await;
+    h.rounds.pass().await;
+    assert_eq!(h.engine.verified().len(), 1);
+    assert!(!quarkd::review_loop::holds(&h.store, &h.pr()).await);
+    assert!(questions(&h).is_empty() && h.told().is_empty());
+}
+
+#[tokio::test]
+async fn a_worker_that_disagrees_gets_a_person_to_decide() {
+    let h = harness(ON).await;
+    h.result(GateState::Failed);
+    h.rounds.pass().await;
+    assert!(h.told()[0].contains("disputed: <why>"));
+    let task = h.pr().task_id.unwrap();
+    let say = |kind: &str, note: &str, at: u64| {
+        let line = StatusEntry {
+            kind: kind.into(),
+            decision_key: None,
+            note: note.into(),
+            raw: format!("{kind}: {note}"),
+        };
+        h.store.apply_status(&task, at, &[line], at + 1).unwrap();
+    };
+    // A `done` may only be ahead of its push.
+    say("done", "pushed", 0);
+    h.rounds.pass().await;
+    assert!(questions(&h).is_empty());
+    say("disputed", "the test is wrong", 1);
+    // It pushed after all, and the pull request was not read again yet.
+    h.forge.set(URL, forge_pr("ccc", PullRequestState::Draft));
+    h.rounds.pass().await;
+    assert!(questions(&h).is_empty());
+    h.forge
+        .set(URL, forge_pr("aaa1111", PullRequestState::Draft));
+    h.rounds.pass().await;
+    let d = &questions(&h)[0];
+    assert!(d.question.starts_with("The worker disagrees with round 1"));
+    assert!((d.brief.context.as_deref().unwrap()).starts_with("The worker says: the test is wrong"));
+    assert_eq!(d.brief.recommended, None);
+
+    answer(&h, "Keep fixing").await;
+    assert!(h.told()[1].ends_with("wants it fixed."));
+    h.rounds.pass().await;
+    assert!(questions(&h).is_empty());
+
+    // Turned off, the loop asks nothing more.
+    say("disputed", "still wrong", 2);
+    h.rounds.pass().await;
+    assert_eq!(questions(&h).len(), 1);
+    declare(h.dir.path(), "schema: \"quark.project.v1\"\n");
+    h.rounds.pass().await;
+    assert!(questions(&h).is_empty());
 }

@@ -10,6 +10,8 @@ export interface Throughput { done: number; failed: number; per_day: DayCount[] 
 export interface LeadTime { tasks: number; median_s?: number | null; p90_s?: number | null }
 /** Rates are 0 to 1, absent when there is nothing to divide by. */
 export interface GateMetrics { pass_rate?: number | null; first_time_green: number; first_time_green_rate?: number | null }
+/** Pull requests whose first passed round of the review loop was in the window. */
+export interface ReviewLoopMetrics { pull_requests: number; rounds_per_pull_request?: number | null; first_time_green: number; first_time_green_rate?: number | null }
 export interface Interventions { decisions: number; blockers: number; per_finished_task?: number | null; relaunches: number }
 export interface Failovers { relaunched: number; no_healthy_account: number; relaunch_failed: number }
 export interface AccountUse { account_id: string; harness: string; label: string; tasks: number; quota: AccountQuota }
@@ -44,7 +46,9 @@ export interface ProjectMetrics {
   project_id: string; days: number; from: string; to: string;
   /** The Project's first event in the log; numbers reach no further back. */
   log_started_at?: string | null;
-  throughput: Throughput; lead_time: LeadTime; gates: GateMetrics; interventions: Interventions;
+  throughput: Throughput; lead_time: LeadTime; gates: GateMetrics;
+  /** Absent from an older daemon. */
+  review_loop?: ReviewLoopMetrics; interventions: Interventions;
   failovers: Failovers; accounts: AccountUse[]; unavailable: UnavailableMetric[];
   /** Absent from daemons older than the native coordinator. */
   coordinator?: CoordinatorMetrics;

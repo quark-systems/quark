@@ -65,6 +65,7 @@ verification:
     enabled: true
     post_to_pr: true
     draft: true
+    max_rounds: 3                    # or always_escalate, which is 1
     review:
       enabled: true
       reviewer: { harness: codex }   # leave out for one of the Project's own agents
@@ -81,16 +82,27 @@ A source's own `verification.loop` overrides it field by field. Every 30 seconds
 2. runs the repo's gates on exactly that head, without rebasing it;
 3. when they pass, has another agent review the change (`review`, below);
 4. posts the review, a report comment with the end of each failed log and the statuses (`post_to_pr`), and records `verify.round`;
-5. marks the pull request ready when it passed, else sends the worker what failed. Its next push gets the next round.
+5. marks the pull request ready when it passed, else sends the worker what failed, until `max_rounds` rounds failed in a row. Its next push gets the next round.
 
 - **Rebases.** A head that makes the same change as one that passed, whatever its line numbers, keeps that verdict and runs nothing. Whitespace counts as a change. A rebase that resolved a conflict changes the diff, so it gets a round of its own.
 - **Rounds that cannot run** (the clone cannot fetch, say) blame nobody: the status is `error`, the worker is not told, and the head is tried again after 5, 10 and 15 minutes.
-- **Merging.** Standing approval waits for a passed round on the head. A person can still merge without one; the app asks twice, and Quark marks the draft ready first. The merge runs the gates again on the head it merges.
+- **Merging.** Standing approval waits for a round on the head that passed or was accepted. A person can still merge without one; the app asks twice, and Quark marks the draft ready first. The merge runs the gates again on the head it merges.
 - **Holdout tests.** The report and the message name only each category and whether it passed.
 - **Logs** in a report go through the redactor, and only their end is quoted. They are as public as the pull request.
 - **One at a time.** A task has one round running at a time. A push meanwhile gets its round after that.
 - A passed draft that GitHub does not mark ready is tried again until it does.
 - Turning the loop off marks the drafts it made ready.
+
+### When a person decides
+
+A person gets one decision about a pull request, with its rounds and what blocks the last one, when:
+
+- **the worker had its tries**: `max_rounds` rounds failed since one passed. The worker is not sent the last one. With 1 (or `always_escalate`) every failed round is asked about;
+- **the worker disagrees**: it reports `disputed: <why>` instead of pushing, or reports done and five minutes later has pushed nothing.
+
+`crates/quarkd/src/review_loop/escalate.rs` asks and acts on the answer. *Keep fixing*, or any answer in their own words, sends the worker what failed with those words, and the count starts over. *Accept it as it is* keeps the round's verdict but lets the change through: its statuses turn to success, a comment says a person accepted it (not who), the draft is marked ready, and a rebase that changes nothing keeps that. Without an answer nothing more happens to the pull request until someone pushes. The question closes by itself when a round passes, a newer round goes to the worker, the pull request is merged or closed, or the loop is turned off.
+
+The Metrics tab counts how many rounds pull requests took to pass, and how many passed the first.
 
 ### The review
 

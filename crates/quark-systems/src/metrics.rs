@@ -27,6 +27,8 @@ pub struct ProjectMetrics {
     pub throughput: Throughput,
     pub lead_time: LeadTime,
     pub gates: GateMetrics,
+    #[serde(default)]
+    pub review_loop: ReviewLoopMetrics,
     pub interventions: Interventions,
     pub failovers: Failovers,
     /// Accounts this Project's tasks ran under, with their quota now.
@@ -81,6 +83,19 @@ pub struct GateMetrics {
     /// relaunched.
     pub first_time_green: u32,
     /// `first_time_green` over done tasks, 0 to 1; absent when none were done.
+    pub first_time_green_rate: Option<f64>,
+}
+
+/// How many rounds the review loop took, over the pull requests whose first
+/// passed round was in the window.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ReviewLoopMetrics {
+    pub pull_requests: u32,
+    /// Mean rounds up to and with the first that passed.
+    pub rounds_per_pull_request: Option<f64>,
+    /// Pull requests that passed their first round.
+    pub first_time_green: u32,
+    /// `first_time_green` over `pull_requests`, 0 to 1.
     pub first_time_green_rate: Option<f64>,
 }
 

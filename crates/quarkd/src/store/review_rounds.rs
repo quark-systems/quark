@@ -11,7 +11,8 @@ use crate::now_rfc3339;
 const ROUND_SELECT: &str = "SELECT id, number, head_sha, carried, state, stages, report_url, error,
     started_at, completed_at, review,
     (SELECT t.id FROM tasks t JOIN pull_requests p ON p.project_id = t.project_id
-      WHERE p.id = pull_request_id AND t.engine_id = review_task) FROM review_rounds";
+      WHERE p.id = pull_request_id AND t.engine_id = review_task),
+    accepted_by FROM review_rounds";
 
 fn round_from_row(r: &Row) -> rusqlite::Result<ReviewRound> {
     let mut review: Option<RoundReview> = r
@@ -32,6 +33,7 @@ fn round_from_row(r: &Row) -> rusqlite::Result<ReviewRound> {
         started_at: r.get(8)?,
         completed_at: r.get(9)?,
         review,
+        accepted_by: r.get(12)?,
     })
 }
 
@@ -44,7 +46,7 @@ pub(super) fn rounds_of(c: &Connection, pull_request_id: &str) -> Result<Vec<Rev
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-fn get_round(c: &Connection, id: &str) -> Result<ReviewRound> {
+pub(super) fn get_round(c: &Connection, id: &str) -> Result<ReviewRound> {
     c.query_row(
         &format!("{ROUND_SELECT} WHERE id = ?1"),
         [id],
@@ -159,7 +161,7 @@ impl Store {
         })
     }
 
-    /// The newest round that passed on the same change as `patch_id`.
+    /// The newest round that cleared the same change as `patch_id`.
     pub fn passed_round(
         &self,
         pull_request_id: &str,
@@ -169,7 +171,7 @@ impl Store {
             Ok(c.query_row(
                 &format!(
                     "{ROUND_SELECT} WHERE pull_request_id = ?1 AND patch_id = ?2
-                       AND state = 'passed' ORDER BY started_at DESC, rowid DESC LIMIT 1"
+                       AND (state = 'passed' OR accepted_by IS NOT NULL) ORDER BY started_at DESC, rowid DESC LIMIT 1"
                 ),
                 [pull_request_id, patch_id],
                 round_from_row,
@@ -178,7 +180,7 @@ impl Store {
         })
     }
 
-    /// Records that `head` has the change `round` passed: its verdict holds
+    /// Records that `head` has the change `round` cleared: its verdict holds
     /// and nothing runs again.
     pub fn carry_round(
         &self,
@@ -193,15 +195,16 @@ impl Store {
             tx.execute(
                 "INSERT INTO review_rounds (id, pull_request_id, number, head_sha, patch_id,
                      carried, state, stages, report_url, started_at, completed_at,
-                     review, review_task)
-                 SELECT ?1, ?2, ?3, ?4, ?5, 1, 'passed', ?6, ?7, ?8, ?8, review, review_task
+                     review, review_task, accepted_by)
+                 SELECT ?1, ?2, ?3, ?4, ?5, 1, state, ?6, ?7, ?8, ?8, review, review_task,
+                     accepted_by
                  FROM review_rounds WHERE id = ?9
                  ON CONFLICT (pull_request_id, head_sha) DO UPDATE SET
                      number = excluded.number, patch_id = excluded.patch_id, carried = 1,
-                     state = 'passed', stages = excluded.stages, error = NULL,
+                     state = excluded.state, stages = excluded.stages, error = NULL,
                      report_url = excluded.report_url, started_at = excluded.started_at,
                      completed_at = excluded.completed_at, review = excluded.review,
-                     review_task = excluded.review_task",
+                     review_task = excluded.review_task, accepted_by = excluded.accepted_by",
                 params![
                     id,
                     pull_request_id,

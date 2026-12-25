@@ -104,6 +104,17 @@ impl From<crate::failover::FailoverError> for ApiError {
     }
 }
 
+impl From<crate::review_loop::AnswerError> for ApiError {
+    fn from(e: crate::review_loop::AnswerError) -> Self {
+        use crate::review_loop::AnswerError;
+        match e {
+            AnswerError::Store(e) => e.into(),
+            AnswerError::Engine(e) => e.into(),
+            AnswerError::Stale(m) => ApiError::new(StatusCode::CONFLICT, "stale_answer", m),
+        }
+    }
+}
+
 impl From<EngineError> for ApiError {
     fn from(e: EngineError) -> Self {
         match e {

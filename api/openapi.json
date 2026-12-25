@@ -2037,7 +2037,7 @@
             }
           },
           "409": {
-            "description": "`already_answered`, or `workspace_missing`",
+            "description": "`already_answered`, `stale_answer` (the pull request it is about has changed) or `workspace_missing`",
             "content": {
               "application/json": {
                 "schema": {
@@ -23184,6 +23184,9 @@
           "project_id": {
             "type": "string"
           },
+          "review_loop": {
+            "$ref": "#/components/schemas/ReviewLoopMetrics"
+          },
           "spend": {
             "$ref": "#/components/schemas/SpendMetrics",
             "description": "Tokens and their cost, from every worker and coordinator turn in\nthe window."
@@ -24658,6 +24661,43 @@
           }
         }
       },
+      "ReviewLoopMetrics": {
+        "type": "object",
+        "description": "How many rounds the review loop took, over the pull requests whose first\npassed round was in the window.",
+        "required": [
+          "pull_requests",
+          "first_time_green"
+        ],
+        "properties": {
+          "first_time_green": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Pull requests that passed their first round.",
+            "minimum": 0
+          },
+          "first_time_green_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`first_time_green` over `pull_requests`, 0 to 1."
+          },
+          "pull_requests": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rounds_per_pull_request": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Mean rounds up to and with the first that passed."
+          }
+        }
+      },
       "ReviewLoopSettings": {
         "type": "object",
         "description": "How the review loop runs. Kept in the Project repo's `project.yaml` under\n`verification.loop`; a source's own `verification.loop` overrides it.",
@@ -24674,6 +24714,12 @@
           "enabled": {
             "type": "boolean",
             "description": "Off until someone turns it on: each round costs machine time."
+          },
+          "max_rounds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Failed rounds in a row before a person decides, instead of the worker\ngetting the findings again; at least 1. With 1, every failed round is\ntheirs to decide.",
+            "minimum": 1
           },
           "post_to_pr": {
             "type": "boolean",
@@ -24698,6 +24744,13 @@
           "started_at"
         ],
         "properties": {
+          "accepted_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who accepted the change although this round failed; the loop then\nholds it back no more."
+          },
           "carried": {
             "type": "boolean",
             "description": "Nothing ran: this head has the change an earlier round judged (it was\nonly rebased), so that verdict holds."
