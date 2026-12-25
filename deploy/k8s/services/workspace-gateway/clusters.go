@@ -74,6 +74,12 @@ func clusterRef(dp string) actorRef {
 	return actorRef{atespace: "dp-" + strings.TrimPrefix(dp, "dp_"), name: coreActor}
 }
 
+// dataPlaneOf is the data plane whose core ref is; false for any other actor.
+func dataPlaneOf(ref actorRef) (string, bool) {
+	id, ok := strings.CutPrefix(ref.atespace, "dp-")
+	return "dp_" + id, ok && ref.name == coreActor
+}
+
 // clusterKeyStore keeps each Cluster's 32-byte sealed-secrets key outside its actor.
 type clusterKeyStore interface {
 	Key(ctx context.Context, dp string) ([]byte, error) // nil, nil: none yet
@@ -115,6 +121,7 @@ type clusters struct {
 	own          ownAccount         // roles in this Quark Cluster's own account (aws_roles.go); zero allows none
 	workers      *clusterWorkers    // worker hosts (cluster_workers.go); nil runs none
 	nodes        *nodeHolds         // nodes that take no new wakes (nodes.go); nil holds none
+	capacity     *capacity          // what the worker autoscaler asks (capacity.go); nil: no autoscaler
 	egressSynced map[string]bool    // dp -> its egress policy was put since this gateway started
 	upgrading    map[string]bool    // dp -> an upgrade of it is running (upgrade)
 	// active records that someone is using a Cluster's app (activePath); nil records nothing. activeAt throttles it.
@@ -259,6 +266,8 @@ func (c *clusters) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		c.serveFleet(w, r)
 	case r.URL.Path == nodesPath || strings.HasPrefix(r.URL.Path, nodesPath+"/"):
 		c.serveNodes(w, r)
+	case c.capacity != nil && (r.URL.Path == capacityPath || strings.HasPrefix(r.URL.Path, capacityPath+"/")):
+		c.capacity.ServeHTTP(w, r)
 	case strings.HasPrefix(r.URL.Path, "/_clusters/"):
 		c.manage(w, r)
 	case strings.HasPrefix(r.URL.Path, "/dp/"):
@@ -1013,10 +1022,14 @@ var errCoreStarting = errors.New("quark is starting")
 // than reloads) can say so.
 const wakeHeaderErr = "X-Quark-Wake-Error"
 
-// wakeProblem is a failed wake as people read it: a full Quark Cluster says so (it wakes once another runtime sleeps).
+// noRoomProblem is a full Quark Cluster as people read it. Where workers are autoscaled (autoscale.go) another machine
+// may be on its way.
+const noRoomProblem = "The Quark Cluster has no room for it right now: other runtimes are awake. It keeps trying, and wakes as soon as a machine is added, which takes a few minutes, or another runtime goes to sleep."
+
+// wakeProblem is a failed wake as people read it.
 func wakeProblem(err error) string {
 	if status.Code(err) == codes.ResourceExhausted {
-		return "The Quark Cluster has no room for it right now: other runtimes are awake. It keeps trying, and wakes as soon as one goes to sleep."
+		return noRoomProblem
 	}
 	return "The last try failed (" + shortErr(err) + "). Trying again."
 }

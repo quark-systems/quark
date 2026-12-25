@@ -48,6 +48,9 @@ spec:
             - name: CLUSTER_API_TOKEN
               valueFrom:
                 secretKeyRef: { name: quark-cluster-api, key: token }
+            - name: CAPACITY_API_TOKEN # worker-autoscaler's (autoscaler.yaml): who waits for room, and retiring a worker
+              valueFrom:
+                secretKeyRef: { name: worker-autoscaler, key: token }
             - name: QUARK_CLOUD_URL
               value: EKS_PUBLIC_URL
             - name: QUARK_CLOUD_INTERNAL_URL

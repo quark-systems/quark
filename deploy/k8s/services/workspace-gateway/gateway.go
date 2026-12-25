@@ -52,9 +52,11 @@ type gateway struct {
 	// template-<persona>.yaml files that say what each persona pins now. nil, "": no versions.
 	liveTemplate func(context.Context, actorRef) (string, error)
 	templateDir  string
-	changes      *changelog        // what's new per image version (changelog.go); nil: none
-	upgrader     workspaceUpgrader // a user's own update from the dashboard (dashboard.go); nil: admins migrate
-	updateDrain  time.Duration     // defaultUpdateDrain (dashboard.go); tests shorten it
+	changes      *changelog // what's new per image version (changelog.go); nil: none
+	// retryWake (may be nil) has the idle controller wake a Cluster's core that found no room, with nobody's tab open.
+	retryWake   func(ctx context.Context, dp string, at time.Time) error
+	upgrader    workspaceUpgrader // a user's own update from the dashboard (dashboard.go); nil: admins migrate
+	updateDrain time.Duration     // defaultUpdateDrain (dashboard.go); tests shorten it
 
 	mu    sync.Mutex
 	ready map[string]cachedWorkspace // email (or "USER#<id>") -> ready workspace, so proxied requests skip DynamoDB

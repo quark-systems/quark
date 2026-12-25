@@ -12,6 +12,7 @@ resources:
   - ../../kind/base/clusters.yaml # the gateway's :8090 cluster listener and its Quark Cloud peers
   - networkpolicy.yaml
   - workerpool.yaml
+  - autoscaler.yaml
 patches:
   - path: gateway-patch.yaml
   - path: provider-patch.yaml

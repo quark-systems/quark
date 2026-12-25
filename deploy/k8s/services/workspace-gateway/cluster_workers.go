@@ -59,6 +59,10 @@ var workerHostSuspendTimeout = 30 * time.Minute
 // linkBootWait bounds how long a link waits for a just-woken worker's relay to listen.
 var linkBootWait = 2 * time.Minute
 
+// noMachineRoom is the answer to waking a worker host while every machine is full. The core tells it by its first words
+// from a host that needs repair, and waits (quarkd worker_hosts.rs NO_ROOM).
+const noMachineRoom = "no machine has room for the worker host yet; ask again: it starts once one is added or has room"
+
 // machineName is a worker's name as the core gives it (a hosts.yaml machine).
 var machineName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$`)
 
@@ -197,6 +201,10 @@ func (c *clusters) serveMachines(w http.ResponseWriter, r *http.Request, dp, res
 		}
 		if err := c.g.prov.Provision(r.Context(), ref, workerTemplate, opts); err != nil {
 			slog.Error("worker provision", "dp", dp, "machine", name, "err", err)
+			if status.Code(err) == codes.ResourceExhausted {
+				clusterError(w, http.StatusServiceUnavailable, "no_room", noMachineRoom)
+				return
+			}
 			clusterError(w, http.StatusBadGateway, "provision_failed", err.Error())
 			return
 		}

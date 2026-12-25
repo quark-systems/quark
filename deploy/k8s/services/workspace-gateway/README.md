@@ -163,13 +163,25 @@ browser ─▶ Envoy Gateway `edge` ─▶ oauth2-proxy (SSO) ─▶ workspace-g
   due within 5 min; a wake that fails, e.g. pool full, retries for an hour). `creating`, `failed` and `updating`
   workspaces are left alone. Suspends and wakes go to the request log (`idle-suspend`, `scheduled-wake`, shown on
   `/quark8s/admin`); `idle_suspended` is shown as "Last paused" on the settings page. Suspending only frees the actor's
-  worker; worker pods and nodes don't scale down with it yet ([roadmap](../../ROADMAP.md)).
+  worker; the worker pods and nodes go with it only where the autoscaler (below) runs.
 * **Nodes that take no new wakes** (`nodes.go`). A Quark Cloud instance admin can stop new wakes on a node (`PUT
   /_nodes/<node>/hold`, `DELETE` to allow them again, `GET /_nodes` to list). Every Worker on it is marked UNAVAILABLE
   in Substrate, so nothing new is placed there; what runs there is left alone and wakes elsewhere next time. Substrate
   marks a Ready pod's Worker ACTIVE again whenever the pod changes, so one replica at a time, under a lease, puts holds back every 15 seconds. A
   wake already under way on a Worker is waited for, at most 2 minutes. Kept in the users table (`META#held-nodes`), with
   the Workers the hold took out, so a release gives back only those.
+* **Worker autoscaling** (`autoscale.go`, `capacity.go`; EKS for Quark Cloud). An actor without room makes no pending
+  pod: `ResumeActor` just fails, so Karpenter never sees it. The gateway records each such refusal for 3 minutes
+  (`META#waiting-actors` in the users table; whoever wants the actor keeps asking, and a core is retried each minute for
+  an hour with no tab open). The same image run as `workspace-gateway autoscale` (`k8s/eks/platform/autoscaler.yaml`)
+  reads that and every Worker's room each 15 seconds from `GET /_capacity` on :8090, and scales the WorkerPool between
+  `AUTOSCALE_MIN` and `AUTOSCALE_MAX`. Up: by as many workers as those waiting need beyond the ones already starting.
+  Down: one at a time, a worker empty for `AUTOSCALE_IDLE` (10 min) while nobody waits. "Empty" means no actor on it and
+  none whose last snapshot is still only on its node. It marks that pod to be the one Kubernetes deletes, has the gateway
+  retire it (`POST /_capacity/<worker>/retire`: no new actors, look again, then drain it for good; 409 and given back if
+  something landed there), and only then lowers the pool, so no running actor is ever evicted. A worker with even one
+  small actor stays: nothing is moved to pack nodes tighter. `CAPACITY_API_TOKEN` opens only these two paths; without it
+  they are off. The autoscaler has no Substrate rights, and the gateway none on the kube API.
 * **Eviction suspend** (`idle.go`, always on, even with `IDLE_TIMEOUT=0`). When a worker goes away (WorkerPool roll or
   scale-down, node drain), Substrate sends SIGTERM to each of its actors, which then has 30 min to be suspended or is
   killed and loses everything since its last snapshot. The workspace's PID1 (`workspace-entrypoint`) traps it without

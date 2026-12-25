@@ -111,13 +111,16 @@ func routerDialerFromEnv(resumeWait time.Duration) *routerDialer {
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(redactedLog(os.Stdout), nil)))
-	if len(os.Args) > 1 { // the same image runs the SSH gateway (ssh_gateway.go)
+	if len(os.Args) > 1 { // the same image runs the SSH gateway (ssh_gateway.go) and the autoscaler
 		err := fmt.Errorf("unknown command %q", os.Args[1])
-		if os.Args[1] == "ssh" {
+		switch os.Args[1] {
+		case "ssh":
 			err = sshMain()
+		case "autoscale": // autoscale.go
+			err = autoscaleMain()
 		}
 		if err != nil {
-			slog.Error("ssh gateway", "err", err)
+			slog.Error(os.Args[1], "err", err)
 			os.Exit(2)
 		}
 		return
@@ -285,6 +288,12 @@ func main() {
 	if g.sshKeys != nil && g.sshMode != sshDisabled {
 		ctl.onAwake = g.pushSSHKeysOnWake
 	}
+	// Before anything resumes an actor.
+	var room *capacity
+	if tok := os.Getenv("CAPACITY_API_TOKEN"); tok != "" {
+		room = &capacity{token: tok, actors: prov, store: &ddbWaiting{ddb: dynamodb.NewFromConfig(cfg), table: users}, now: time.Now}
+		prov.noRoom = room.refused
+	}
 	ctlDone := make(chan struct{})
 	go func() { defer close(ctlDone); ctl.run(ctx) }()
 
@@ -334,6 +343,8 @@ func main() {
 			cl.nodes.ready = g.resources.nodeReady
 		}
 		go cl.nodes.run(ctx)
+		g.retryWake = idleStore.RetryWake
+		cl.capacity = room
 		var snaps snapshotConfig
 		snaps.every, err1 = time.ParseDuration(env("CLUSTER_SNAPSHOT_EVERY", "4h"))
 		snaps.force, err2 = time.ParseDuration(env("CLUSTER_SNAPSHOT_FORCE_AFTER", "4h"))

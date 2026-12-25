@@ -12,6 +12,10 @@ page lists every merged pull request.
 
 - The welcome in a new project, Setup, system health and project secrets no longer call the machine Quark runs on
   "this Mac": it may be a Linux server.
+- Quark Cloud on EKS adds a machine when a runtime or worker host finds no room, up to `worker_max_nodes`, and removes
+  one that has been empty for 10 minutes. Until now it stayed at the number of warm machines, however full they were.
+- A worker host that only waits for a machine with room is no longer reset and replaced as if it were broken. It says
+  what it waits for, and starts once there is room.
 
 ## 0.5.0-beta.3
 

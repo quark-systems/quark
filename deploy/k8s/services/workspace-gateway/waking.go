@@ -17,6 +17,8 @@ import (
 	"time"
 
 	ateapi "go.ate.dev/substrate/api/ateapi/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // actorWaker is the part of the ATE API the gateway needs to wake a workspace (ateProvisioner).
@@ -135,11 +137,24 @@ func (g *gateway) resume(ref actorRef) {
 			since = start
 		}
 		g.wakes[ref] = wake{started: start, ended: time.Now(), err: err, failingSince: since}
+		if dp, ok := dataPlaneOf(ref); ok && g.retryWake != nil && status.Code(err) == codes.ResourceExhausted {
+			go g.keepWaking(dp)
+		}
 		return
 	}
 	slog.Info("wake", "actor", ref.atespace+"/"+ref.name, "took", time.Since(start).Round(time.Millisecond))
 	delete(g.wakes, ref)
 	g.running[ref] = time.Now().Add(runningTTL)
+}
+
+// keepWaking hands a core that found no room to the idle controller, which tries each minute for an hour (idle.go
+// wakeGiveUp): whoever asked may have closed the tab before a machine was added.
+func (g *gateway) keepWaking(dp string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := g.retryWake(ctx, dp, time.Now()); err != nil {
+		slog.Warn("wake: keep trying", "dp", dp, "err", err)
+	}
 }
 
 // forgetOnSuspend is the idle controller's actors: after it suspends one, the next request checks the state again
