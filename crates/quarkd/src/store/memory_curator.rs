@@ -1,6 +1,8 @@
 //! The curator's settings, charter and proposals (`memory_curator`,
 //! `memory_curation`). `crate::memory_curator` decides what to propose.
 
+use std::collections::BTreeMap;
+
 use quark_systems::{CurationAction, CurationItem, CurationState, MemoryCharter, MemoryCurator};
 use rusqlite::{params, OptionalExtension, Row, Transaction};
 
@@ -206,11 +208,14 @@ impl Store {
     }
 
     /// Records a run: its proposals take the place of the ones still
-    /// waiting. Returns them with their ids.
+    /// waiting. `texts` is what the memories said when it read them, by key,
+    /// with the charter under an empty one. Returns the proposals with their
+    /// ids.
     pub fn record_curation(
         &self,
         project_id: &str,
         items: &[NewCuration],
+        texts: &BTreeMap<String, String>,
         note: &str,
         seen: &str,
     ) -> Result<Vec<CurationItem>> {
@@ -236,10 +241,18 @@ impl Store {
                     decided_at: None,
                     decided_by: None,
                 };
+                let charter = (item.action == CurationAction::Charter).then(String::new);
+                let read: BTreeMap<&String, &String> = item
+                    .keys
+                    .iter()
+                    .chain(&item.keep)
+                    .chain(&charter)
+                    .filter_map(|k| texts.get_key_value(k))
+                    .collect();
                 tx.execute(
                     "INSERT INTO memory_curation (id, project_id, action, keys, keep, text, why,
-                         created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                         created_at, read_texts)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     params![
                         item.id,
                         project_id,
@@ -248,7 +261,8 @@ impl Store {
                         item.keep,
                         item.text,
                         item.why,
-                        now
+                        now,
+                        serde_json::to_string(&read)?
                     ],
                 )?;
                 out.push(item);
@@ -259,6 +273,23 @@ impl Store {
                 params![project_id, now, note, seen],
             )?;
             Ok(out)
+        })
+    }
+
+    /// What the proposal's memories said when the curator read them, by key.
+    pub fn curation_texts(&self, project_id: &str, id: &str) -> Result<BTreeMap<String, String>> {
+        let texts: Option<String> = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT read_texts FROM memory_curation WHERE project_id = ?1 AND id = ?2",
+                params![project_id, id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+        })?;
+        Ok(match texts {
+            Some(t) => serde_json::from_str(&t)?,
+            None => BTreeMap::new(),
         })
     }
 

@@ -1203,7 +1203,7 @@ test("memory: the atlas, the river, a memory's lineage, the curator's proposals 
   // A person corrects what Quark takes a memory to be.
   await detail.getByLabel("Topic").fill("tests");
   await detail.getByLabel("Topic").press("Enter");
-  await expect(page.getByTestId("memory-atlas").locator("text.mem-topic", { hasText: "tests" })).toBeVisible();
+  await expect(page.getByTestId("memory-atlas").getByTestId("atlas-topic").filter({ hasText: "tests" })).toBeVisible();
 
   await page.getByTestId("memory-view-river").click();
   await expect(page.getByTestId("memory-river")).toContainText(`${kept + archived} memories since`);
@@ -1233,6 +1233,23 @@ test("memory: the atlas, the river, a memory's lineage, the curator's proposals 
   await page.getByTestId("memory-restore").click();
   await expect(page.getByRole("button", { name: `Archive ${archived}` })).toBeVisible();
   await expect(page.getByRole("button", { name: `This project ${kept}` })).toBeVisible();
+
+  // A proposal says which memories accepting it archives, with their text.
+  const text = "Run the app's e2e suite with one worker on CI.";
+  await page.request.post("http://127.0.0.1:7392/mock/projects/quark/memory/proposals", { data: { text, replaces: ["e2e-serially-on-ci"] } });
+  await page.getByRole("button", { name: /^To review/ }).click();
+  await page.getByTestId("memory-row").filter({ hasText: text }).click();
+  await expect(detail.getByTestId("memory-replaces")).toContainText("the demo daemon is shared between tests");
+
+  // Going back from the Atlas to something only the list has shows the list.
+  await page.getByTestId("memory-view-atlas").click();
+  await page.getByRole("button", { name: /^e2e-serially-on-ci/ }).click();
+  await expect(detail.getByTestId("memory-lineage")).toBeVisible();
+  await page.goBack();
+  await expect(detail.getByTestId("memory-replaces")).toBeVisible();
+  await page.getByTestId("memory-reject").click();
+  await page.getByTestId("memory-reject").click();
+  await expect(page.getByTestId("memory-row").filter({ hasText: text })).toHaveCount(0);
 });
 
 test("dispatch: edit rules, test them, save them as a commit and test again", async ({ page }) => {

@@ -104,13 +104,19 @@ export function Memory({ project: pid, id }: { project: string; id?: string }) {
 
   // Arriving with a row in the URL shows the list it is in.
   const loaded = `${entries !== null}${memories !== null}${shared.length}${decisions.length}${archive !== null}`;
+  const placed = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (!id) return;
-    if (proposed.some((m) => m.id === id)) setTab("proposed");
-    else if (projectList.some((e) => e.id === id)) setTab("project");
-    else if (shared.some((u) => u.id === id)) setTab("user");
-    else if (decisions.some((d) => d.id === id)) setTab("decisions");
-    else if (archive?.some((a) => a.key === id)) setTab("archive");
+    const at: Tab | null = !id ? null
+      : proposed.some((m) => m.id === id) ? "proposed"
+      : projectList.some((e) => e.id === id) ? "project"
+      : shared.some((u) => u.id === id) ? "user"
+      : decisions.some((d) => d.id === id) ? "decisions"
+      : archive?.some((a) => a.key === id) ? "archive" : null;
+    if (at) setTab(at);
+    // The Atlas shows a memory in force itself; anything else is only in the list. Once for each row,
+    // so a list that arrives later does not close the view someone has switched to.
+    if (at && placed.current !== id) setView((v) => (v === "atlas" && at === "project" ? v : "list"));
+    if (at || !id) placed.current = id;
     // Only when the URL changes or a list arrives, so switching lists by hand is not undone.
   }, [id, loaded]);
 
@@ -292,7 +298,7 @@ export function Memory({ project: pid, id }: { project: string; id?: string }) {
         <div className="issue-detail">
           {projectUnavailable ? <Unavailable what="Project memory" endpoint={`GET /v1/projects/${pid}/memory`} />
             : tab === "project" && err && !entries && !memories ? <div className="empty bad">{err}</div>
-            : proposal ? <ProposalDetail key={proposal.id} m={proposal} beadsReady={beadsReady} scopes={scopeChoices(beads)} actions={actions} armed={armed} onReject={reject} onDecided={onDecided} />
+            : proposal ? <ProposalDetail key={proposal.id} m={proposal} memories={memories} beadsReady={beadsReady} scopes={scopeChoices(beads)} actions={actions} armed={armed} onReject={reject} onDecided={onDecided} />
             : memory ? beadsDetail(memory)
             : archived ? <ArchivedDetail key={archived.key} pid={pid} a={archived} onRestored={() => { setReread((n) => n + 1); select(undefined); }} />
             : entry ? <EntryDetail key={entry.id} e={entry} promoted={promotedCopy(shared, entry)} actions={actions} onPromoted={onPromoted} />
@@ -350,8 +356,8 @@ function changeLabel(m: MemoryProposal): string {
   return "";
 }
 
-function ProposalDetail({ m, beadsReady, scopes, actions, armed, onReject, onDecided }: {
-  m: MemoryProposal; beadsReady: boolean; scopes: ReturnType<typeof scopeChoices>; actions: React.MutableRefObject<Actions>; armed: boolean;
+function ProposalDetail({ m, memories, beadsReady, scopes, actions, armed, onReject, onDecided }: {
+  m: MemoryProposal; memories: BeadsMemory[] | null; beadsReady: boolean; scopes: ReturnType<typeof scopeChoices>; actions: React.MutableRefObject<Actions>; armed: boolean;
   onReject: () => void; onDecided: (m: MemoryProposal) => void;
 }) {
   const [text, setText] = useState(m.text);
@@ -413,6 +419,12 @@ function ProposalDetail({ m, beadsReady, scopes, actions, armed, onReject, onDec
         <p className="small-text">
           {change === "revise" ? "Replaces the text of" : "Removes"} the memory <code>{m.target}</code>.{m.reason ? <> Why: {m.reason}</> : null}
         </p>
+      )}
+      {change === "add" && beadsReady && scope !== "user" && !!m.replaces?.length && (
+        <div className="small-text" data-testid="memory-replaces">
+          Accepting this moves {m.replaces.length === 1 ? "a memory" : `${m.replaces.length} memories`} to the archive:
+          <ul>{m.replaces.map((k) => <li key={k}><code>{k}</code> <BeadText text={memories?.find((x) => x.key === k)?.value ?? "(no longer in memory)"} project={m.project_id} /></li>)}</ul>
+        </div>
       )}
       {unavailable ? (
         <Unavailable what="Reviewing memory" endpoint={`POST /v1/projects/${m.project_id}/memory/proposals/${m.id}:accept`} />

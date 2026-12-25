@@ -82,7 +82,7 @@ It also fills in the topic of memories that have none. Nothing else changes unti
 | `GET /v1/projects/{id}/memory/curator` | the curator's settings, the charter, what it proposes and what was decided of late | |
 | `PATCH .../memory/curator` | sets `enabled` or `auto_archive` | |
 | `POST .../memory/curator/run` | runs it now, in the background | `beads.changed` when done |
-| `POST .../memory/curator/decide` | accepts and declines proposals by id | `beads.changed` |
+| `POST .../memory/curator/decide` | accepts and declines proposals by id; one whose memories, or charter, changed since the curator read them lapses with `memory_changed` | `beads.changed` |
 | `PUT .../memory/charter` | writes the charter; empty removes it | `beads.changed` |
 | `GET /v1/projects/{id}/memory` | the entries in the Project repo's `memory/`, each with the commit that added it | |
 | `GET .../memory/commits/{commit}` | shows that commit | |

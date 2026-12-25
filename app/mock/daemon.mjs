@@ -2654,6 +2654,7 @@ const server = http.createServer(async (req, res) => {
     const mp = {
       id: `mp-${memoryProposals.size + 1}-${Date.now()}`, project_id: pid, text: String(b.text ?? ""), source: "worker", state: "proposed",
       proposed_at: now(), decided_at: null, decided_by: null, entry: null, evidence: { task_id: null, task_title: null, pull_request_url: null, files: [] },
+      ...(b.replaces ? { replaces: b.replaces } : {}),
     };
     memoryProposals.set(mp.id, mp);
     emit("memory.proposed", { ...mp }, pid);

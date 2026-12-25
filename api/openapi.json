@@ -7747,7 +7747,7 @@
             }
           },
           "409": {
-            "description": "`conflict`: already decided; `memory_changed`: a memory it names is gone",
+            "description": "`conflict`: already decided; `memory_changed`: a memory it names, or the charter, is gone or changed since",
             "content": {
               "application/json": {
                 "schema": {

@@ -24,6 +24,8 @@ export interface MemoryProposal {
   /** What accepting does: add a memory, revise the memory `target` to `text`, or forget `target`. */
   change?: MemoryChange;
   target?: string | null;
+  /** The memories accepting it moves to the archive, by key. */
+  replaces?: string[];
   /** Why the coordinator proposed a revision or a forget. */
   reason?: string | null;
 }

@@ -10,7 +10,7 @@
 .mem-atlas-key { grid-area: key; display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 10px 16px; min-width: 0; }
 .mem-dot { cursor: pointer; outline: none; transition: opacity var(--motion-feedback-duration) var(--motion-ease-out); }
 .mem-dot:focus-visible circle:last-child { stroke: var(--fg); stroke-width: 3; }
-.mem-topic { font: 600 12px var(--sans); fill: var(--fg); stroke: var(--bg); stroke-width: 4; paint-order: stroke; pointer-events: none; }
+.mem-topic { position: absolute; transform: translateX(-50%); font: 600 12px/18px var(--sans); color: var(--fg); -webkit-text-stroke: 4px var(--bg); paint-order: stroke; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mem-topic-mark { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 220px; color: var(--fg-dim); }
 .mem-topic-mark i { flex: none; width: 9px; height: 9px; border-radius: 3px; }
 

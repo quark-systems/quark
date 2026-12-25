@@ -101,12 +101,16 @@ export function Atlas({ pid, memories, topics, proposals, selected, onSelect, de
                 </g>
               );
             })}
-            {/* Last, so a name is never under a dot; the outline keeps it readable over one. */}
-            {map.topics.map((t) => (
-              <text key={t.topic} x={Math.min(w - 70, Math.max(70, X(t.x)))} y={Math.max(14, Y(Math.min(t.y, top(t.topic))) - 14)} textAnchor="middle" className="mem-topic">{t.topic.length > 28 ? `${t.topic.slice(0, 27)}…` : t.topic}</text>
-            ))}
           </svg>
         )}
+        {/* After the dots, so a name is never under one; its outline keeps it readable over one. */}
+        {w > 0 && map?.topics.map((t) => {
+          const x = Math.min(w - 70, Math.max(70, X(t.x)));
+          return (
+            <span key={t.topic} className="mem-topic" title={t.topic} data-testid="atlas-topic"
+              style={{ left: x, top: Math.max(2, Y(Math.min(t.y, top(t.topic))) - 30), maxWidth: Math.min(220, 2 * Math.min(x, w - x) - 8) }}>{t.topic}</span>
+          );
+        })}
       </div>
       <aside className="mem-atlas-detail">{detail ?? <div className="empty">Select a memory.</div>}</aside>
       <div className="mem-atlas-key faint small-text">
