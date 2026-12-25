@@ -938,7 +938,7 @@ async fn a_repo_gets_its_driver_asked_for_once_and_checked_every_week() {
     assert_eq!(rules.len(), 1);
     assert_eq!(
         rules[0].rule.id.as_str(),
-        "verification-driver.quark-systems.quark"
+        "verification-driver.quark-systems.quark.6dc785968122"
     );
 
     // It is made once; turning the step off ends it.

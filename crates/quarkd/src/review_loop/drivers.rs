@@ -10,6 +10,7 @@ use quark_core::{CoreError, ProjectId};
 use quark_supervisor::skills;
 use quark_systems::PullRequest;
 use quark_triggers::{Action, Condition, Inbound, Rule, RuleId};
+use sha2::{Digest, Sha256};
 
 use super::{rules_of, ReviewLoop};
 use crate::store::{DRIVER_CREATE, DRIVER_MAINTAIN};
@@ -132,13 +133,30 @@ fn maintain_note(repo: &str) -> String {
     )
 }
 
-/// The rule for `repo` (`owner/name`): rule ids take no slash and 64
-/// characters.
+/// The rule for `repo` (`owner/name`). Rule ids take no slash and 64
+/// characters, so the digest of the whole name tells two repos apart.
 fn rule_id(repo: &str) -> RuleId {
-    let id: String = format!("verification-driver.{}", repo.replace('/', "."))
+    let name: String = repo
+        .replace('/', ".")
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .take(64)
+        .take(30)
         .collect();
-    RuleId::new(id)
+    let digest = format!("{:x}", Sha256::digest(repo.as_bytes()));
+    RuleId::new(format!("verification-driver.{name}.{}", &digest[..12]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_repos_never_share_a_rule() {
+        let long = format!("quark-systems/{}", "a".repeat(80));
+        let ids = [&long, &format!("{long}b"), "a/b.c", "a.b/c"].map(|r| rule_id(r).0);
+        for (i, id) in ids.iter().enumerate() {
+            assert!(id.len() <= 64, "{id}");
+            assert!(!ids[..i].contains(id), "{id}");
+        }
+    }
 }
