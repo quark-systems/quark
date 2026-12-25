@@ -45,6 +45,10 @@ output "cluster_worker_hosts" {
   value = var.cluster_worker_hosts
 }
 
+output "cluster_snapshot_every" {
+  value = var.cluster_snapshot_every
+}
+
 output "worker_disk_gib" {
   value = var.worker_disk_gib
 }

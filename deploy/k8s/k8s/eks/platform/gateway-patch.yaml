@@ -41,6 +41,8 @@ spec:
               value: "EKS_WORKSPACE_CAP"
             - name: CLUSTER_WORKER_HOSTS # eks.py: Terraform cluster_worker_hosts (general worker hosts per runtime)
               value: "EKS_CLUSTER_WORKER_HOSTS"
+            - name: CLUSTER_SNAPSHOT_EVERY # eks.py: Terraform cluster_snapshot_every (0 turns scheduled snapshots off)
+              value: "EKS_CLUSTER_SNAPSHOT_EVERY"
             - name: PERSONA_GROUPS
               value: ""
             - name: CLUSTER_API_TOKEN
