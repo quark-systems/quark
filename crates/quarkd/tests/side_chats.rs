@@ -10,7 +10,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt;
-use quark_systems::CreateProject;
+use quark_systems::{CreateProject, SideChatRole};
 use quarkd::api::{self, AppState};
 use quarkd::chat::RecordingInput;
 use quarkd::engine::StubEngine;
@@ -303,6 +303,24 @@ async fn a_message_to_the_coordinator_carries_attached_briefs() {
     let sent = h.chat.sent().last().unwrap().1.clone();
     assert!(sent.starts_with("Brief from side chat"), "{sent}");
     assert!(sent.contains("Ask: Fix Safari export"));
+
+    // One drafted before the latest answer and sent after it leaves that answer untold.
+    let (_, b) = call(&h.app, "POST", &format!("/v1/side-chats/{id}/briefs"), None).await;
+    let late = b["id"].as_str().unwrap().to_string();
+    h.store
+        .add_side_chat_message(
+            &id,
+            SideChatRole::Assistant,
+            "Firefox too",
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+    let send = json!({"text": "", "briefs": [{"chat_id": id, "brief_id": late}]});
+    let (status, m) = call(&h.app, "POST", &messages, Some(send)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{m}");
+    let (_, d) = call(&h.app, "GET", &format!("/v1/side-chats/{id}"), None).await;
+    assert_eq!(d["chat"]["answers_since_brief"], 1, "{d}");
 
     // Only this Project's side chats, and never an empty message.
     let other = json!({"text": "x", "briefs": [{"chat_id": "sc_none", "brief_id": bid}]});

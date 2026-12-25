@@ -817,9 +817,12 @@ pub fn brief_message(chat: &SideChat, b: &SideChatBrief) -> String {
     out
 }
 
-/// Whether a coordinator message is a brief and nothing else before it.
+/// Whether a coordinator message is one brief and nothing else: no typed text
+/// before it, no other brief after it.
 fn is_brief(text: &str) -> bool {
-    text.starts_with("Brief from side chat ") || text.starts_with("Update from side chat ")
+    let head =
+        |l: &str| l.starts_with("Brief from side chat ") || l.starts_with("Update from side chat ");
+    head(text) && text.lines().filter(|l| head(l)).count() == 1
 }
 
 /// `v` trimmed, without blank lines.
@@ -1990,6 +1993,15 @@ pub fn chat_dir(home: &Path, id: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_message_of_one_brief_is_withdrawn_with_it() {
+        let one = "Brief from side chat sc_1 \"A\" [For context]\nAsk: x";
+        let two = "Update from side chat sc_2 \"B\" [For context]\nAsk: y";
+        assert!(is_brief(one) && is_brief(two));
+        assert!(!is_brief(&format!("Start\n\n{one}")));
+        assert!(!is_brief(&format!("{one}\n\n{two}")));
+    }
 
     fn req(harness: &str, session: Option<&str>) -> AskRequest {
         AskRequest {

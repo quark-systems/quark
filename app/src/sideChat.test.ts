@@ -107,6 +107,8 @@ describe("briefs attached with @", () => {
     expect(briefToAttach({ messages: [answer("1")], briefs: [] })).toBeNull();
     expect(briefToAttach({ messages: [answer("1")], briefs: [b("a", "delivered", "2", "3")] })?.id).toBe("a");
     expect(briefToAttach({ messages: [answer("1"), answer("4")], briefs: [b("a", "delivered", "2", "3")] })).toBeNull();
+    // Drafted before the last answer, sent after it: it says nothing of that answer.
+    expect(briefToAttach({ messages: [answer("1"), answer("3")], briefs: [b("a", "delivered", "2", "4")] })).toBeNull();
     expect(briefToAttach({ messages: [answer("1")], briefs: [b("a", "delivered", "2", "3"), b("b", "draft", "4")] })?.id).toBe("b");
     expect(briefToAttach({ messages: [answer("1")], briefs: [b("a", "withdrawn", "2", "3")] })).toBeNull();
     expect(briefNote({ brief_sent_at: null }, () => "")).toContain("No brief yet");

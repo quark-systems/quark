@@ -25547,7 +25547,7 @@
           "answers_since_brief": {
             "type": "integer",
             "format": "int64",
-            "description": "Answers since that brief: what an update would tell. Counts every\nanswer when no brief was sent."
+            "description": "Answers since that brief was drafted: what an update would tell. Counts every\nanswer when no brief was sent."
           },
           "archived": {
             "type": "boolean"

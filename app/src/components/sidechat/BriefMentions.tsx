@@ -9,7 +9,7 @@ import { briefNote, matchesChat, mentionAt } from "../../sideChat";
 import { useStore } from "../../store";
 import { ago, isActive } from "../../util";
 import { useLabels } from "../../persona";
-import { BriefCard, Button, Icon, IconButton, StatePill, TextArea, TextInput, cx, type IconName } from "../../ui";
+import { BriefCard, Button, Fit, Icon, IconButton, StatePill, TextArea, TextInput, cx, type IconName } from "../../ui";
 import { href } from "../../nav";
 import { useSideChats } from "./ChatsPanel";
 
@@ -102,7 +102,7 @@ export function MentionMenu({ m }: { m: ReturnType<typeof useMentions> }) {
             <button type="button" tabIndex={-1} role="option" id={`${MENTIONS_ID}-${i}`} aria-selected={i === m.active}
               className={cx("mention-item", i === m.active && "on")} onMouseDown={(e) => { e.preventDefault(); m.pick(p); }}>
               <Icon name={p.icon} size={14} className={p.chat ? "text-violet" : "text-dim"} />
-              <span className="mention-title">{p.title}</span><span className="mention-note">{p.note}</span>
+              <Fit className="mention-title">{p.title}</Fit><Fit className="mention-note">{p.note}</Fit>
             </button>
           </div>
         );

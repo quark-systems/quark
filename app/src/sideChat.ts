@@ -159,13 +159,13 @@ export function briefNote(c: Pick<SideChat, "brief_sent_at" | "answers_since_bri
 
 /**
  * The brief to attach from a side chat, when it needs no drafting: an unsent draft, or the last one
- * sent, as long as the chat has not answered since. Null when one has to be drafted.
+ * sent, as long as the chat has not answered since it was drafted. Null when one has to be drafted.
  */
 export function briefToAttach(d: { messages: SideChatMessage[]; briefs: SideChatBrief[] }): SideChatBrief | null {
   const answered = d.messages.filter((m) => m.role === "assistant").at(-1)?.created_at ?? "";
   const draft = d.briefs.filter((b) => b.state === "draft").at(-1);
   if (draft && draft.created_at >= answered) return draft;
   const sent = d.briefs.filter((b) => b.sent_at && (b.state === "queued" || b.state === "delivered"))
-    .sort((a, b) => a.sent_at!.localeCompare(b.sent_at!)).at(-1);
-  return sent && sent.sent_at! >= answered ? sent : null;
+    .sort((a, b) => a.created_at.localeCompare(b.created_at)).at(-1);
+  return sent && sent.created_at >= answered ? sent : null;
 }

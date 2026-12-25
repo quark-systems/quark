@@ -12,14 +12,16 @@ use serde::{Deserialize, Serialize};
 use super::{append_event, without_secrets, Event, Result, Store, StoreError};
 use crate::now_rfc3339;
 
+// Answers count against when the brief was drafted, not when it went: one sent
+// late says nothing of the answers in between.
 const CHAT: &str = "SELECT id, project_id, title, anchor_kind, anchor_id, anchor_title, state,
     harness, model, error, last_line, archived, created_at, updated_at,
     (SELECT MAX(b.sent_at) FROM side_chat_briefs b
       WHERE b.chat_id = side_chats.id AND b.state NOT IN ('withdrawn', 'failed')),
     (SELECT COUNT(*) FROM side_chat_messages m
       WHERE m.chat_id = side_chats.id AND m.role = 'assistant' AND m.created_at > COALESCE(
-        (SELECT MAX(b.sent_at) FROM side_chat_briefs b
-          WHERE b.chat_id = side_chats.id AND b.state NOT IN ('withdrawn', 'failed')), ''))
+        (SELECT MAX(b.created_at) FROM side_chat_briefs b
+          WHERE b.chat_id = side_chats.id AND b.sent_at IS NOT NULL AND b.state NOT IN ('withdrawn', 'failed')), ''))
     FROM side_chats";
 const MESSAGE: &str =
     "SELECT id, chat_id, role, text, extra, brief_id, created_at FROM side_chat_messages";

@@ -834,7 +834,7 @@ const sideChats = new Map(); // id -> { chat, messages, briefs }
 function briefFacts(c) {
   const sent = c.briefs.filter((b) => b.sent_at && !["withdrawn", "failed"].includes(b.state)).at(-1);
   c.chat.brief_sent_at = sent?.sent_at ?? null;
-  c.chat.answers_since_brief = c.messages.filter((x) => x.role === "assistant" && (!sent || x.created_at > sent.sent_at)).length;
+  c.chat.answers_since_brief = c.messages.filter((x) => x.role === "assistant" && (!sent || x.created_at > sent.created_at)).length;
 }
 /** A brief as the coordinator reads it (quarkd's brief_message). */
 function briefText(c, brief, word) {

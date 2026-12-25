@@ -78,7 +78,7 @@ pub struct SideChat {
     /// When the coordinator was last sent a brief from it, if ever.
     #[serde(default)]
     pub brief_sent_at: Option<String>,
-    /// Answers since that brief: what an update would tell. Counts every
+    /// Answers since that brief was drafted: what an update would tell. Counts every
     /// answer when no brief was sent.
     #[serde(default)]
     pub answers_since_brief: i64,
