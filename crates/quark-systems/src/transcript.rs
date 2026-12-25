@@ -182,6 +182,11 @@ pub struct CoordinatorMessage {
     /// turn ends. Without it the message is typed in at once.
     #[serde(default)]
     pub queue: bool,
+    /// Side chat briefs the message carries (`@` in the app's message box).
+    /// Each is added after the text, never the side chat's transcript, and a
+    /// draft among them counts as sent once the message goes.
+    #[serde(default)]
+    pub briefs: Vec<crate::AttachedBrief>,
 }
 
 /// Where a message sent to a coordinator is.

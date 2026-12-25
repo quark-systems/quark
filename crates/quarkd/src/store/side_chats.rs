@@ -13,7 +13,14 @@ use super::{append_event, without_secrets, Event, Result, Store, StoreError};
 use crate::now_rfc3339;
 
 const CHAT: &str = "SELECT id, project_id, title, anchor_kind, anchor_id, anchor_title, state,
-    harness, model, error, last_line, archived, created_at, updated_at FROM side_chats";
+    harness, model, error, last_line, archived, created_at, updated_at,
+    (SELECT MAX(b.sent_at) FROM side_chat_briefs b
+      WHERE b.chat_id = side_chats.id AND b.state NOT IN ('withdrawn', 'failed')),
+    (SELECT COUNT(*) FROM side_chat_messages m
+      WHERE m.chat_id = side_chats.id AND m.role = 'assistant' AND m.created_at > COALESCE(
+        (SELECT MAX(b.sent_at) FROM side_chat_briefs b
+          WHERE b.chat_id = side_chats.id AND b.state NOT IN ('withdrawn', 'failed')), ''))
+    FROM side_chats";
 const MESSAGE: &str =
     "SELECT id, chat_id, role, text, extra, brief_id, created_at FROM side_chat_messages";
 const BRIEF: &str = "SELECT id, chat_id, project_id, intent, ask, body, state, is_update,
@@ -85,6 +92,8 @@ fn chat_row(r: &Row) -> rusqlite::Result<SideChat> {
         archived: r.get::<_, i64>(11)? != 0,
         created_at: r.get(12)?,
         updated_at: r.get(13)?,
+        brief_sent_at: r.get(14)?,
+        answers_since_brief: r.get(15)?,
     })
 }
 
@@ -507,12 +516,14 @@ impl Store {
         })
     }
 
-    /// The last brief a side chat sent, if any.
+    /// The last brief a side chat sent that the coordinator has or will
+    /// get, if any: one withdrawn or not delivered told it nothing.
     pub fn last_sent_side_chat_brief(&self, chat_id: &str) -> Result<Option<SideChatBrief>> {
         self.read(|c| {
             Ok(c.query_row(
                 &format!(
-                    "{BRIEF} WHERE chat_id = ?1 AND sent_at IS NOT NULL ORDER BY sent_at DESC, id DESC LIMIT 1"
+                    "{BRIEF} WHERE chat_id = ?1 AND sent_at IS NOT NULL
+                       AND state NOT IN ('withdrawn', 'failed') ORDER BY sent_at DESC, id DESC LIMIT 1"
                 ),
                 [chat_id],
                 brief_row,

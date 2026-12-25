@@ -67,11 +67,11 @@
 .na-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .na-count { font: 600 11px var(--sans); color: var(--fg-dim); }
 
-/* The coordinator dock, at the bottom of the center region. */
+/* The dock: asks on the side about what is on screen, at the bottom of the center region. */
 .dock { flex: none; padding: 10px 16px 12px; border-top: 1px solid var(--line); background: var(--background); }
 .dock-box { display: flex; align-items: center; gap: 10px; min-height: 48px; box-sizing: border-box; padding: 6px 8px 6px 12px; border-radius: var(--radius-l);
-  border: 1px solid color-mix(in srgb, var(--tone-needs-you) 40%, transparent); background: color-mix(in srgb, var(--tone-needs-you) 5%, var(--surface-1)); }
-.dock-box:focus-within { border-color: var(--tone-needs-you); }
+  border: 1px solid color-mix(in srgb, var(--violet) 40%, transparent); background: color-mix(in srgb, var(--violet) 5%, var(--surface-1)); }
+.dock-box:focus-within { border-color: var(--violet); }
 .dock-about { flex: 0 1 auto; min-width: 0; max-width: 40%; font-size: 12px; color: var(--fg-dim); border: 1px solid var(--line-2); background: var(--surface-2); border-radius: 999px; padding: 3px 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dock-project { flex: 0 1 auto; min-width: 96px; max-width: 40%; text-overflow: ellipsis; font: 12px var(--sans); color: var(--fg-dim); background: var(--surface-2); border: 1px solid var(--line-2); border-radius: 999px; padding: 3px 8px; }
 .dock-input { flex: 1; min-width: 0; border: none; outline: none; background: transparent; color: var(--fg); font: 14px var(--sans); }

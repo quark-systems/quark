@@ -8,7 +8,7 @@ import { useLabels } from "../persona";
 import { addProject, setIssueSeed, loadAccounts, loadBeads, useStore } from "../store";
 import { cloud, cloudControl, consoleUrl, onCluster } from "../cloud";
 import { Button, ButtonLink, CoordinatorMark, Kbd, ProjectLabel, cx } from "../ui";
-import { MOD } from "../shell/Dock";
+import { MOD, SHIFT } from "../shell/askContext";
 import { Icon } from "./transcript/Icon";
 import { errText } from "../util";
 
@@ -232,6 +232,7 @@ export function Welcome({ project, onSuggest }: { project: Project; onSuggest: (
       <footer className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line pt-3 text-s text-faint">
         <span className="inline-flex items-center gap-1.5"><Kbd keys={`${MOD}J`} /> next thing that needs you</span>
         <span className="inline-flex items-center gap-1.5"><Kbd keys={`${MOD}P`} /> go anywhere</span>
+        <span className="inline-flex items-center gap-1.5"><Kbd keys={`${SHIFT}K`} /> ask on the side</span>
         <span className="inline-flex items-center gap-1.5"><Kbd keys="/" /> commands like /status</span>
       </footer>
     </section>

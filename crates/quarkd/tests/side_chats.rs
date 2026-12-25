@@ -228,9 +228,9 @@ async fn a_side_chat_answers_with_sources_then_briefs_the_coordinator() {
     assert_eq!(status, StatusCode::OK, "{w}");
     assert_eq!(w["state"], "withdrawn");
 
-    // The next brief is an update.
+    // The coordinator never got it, so the next brief is a whole one.
     let (_, b2) = call(&h.app, "POST", &format!("/v1/side-chats/{id}/briefs"), None).await;
-    assert_eq!(b2["update"], true);
+    assert_eq!(b2["update"], false);
 
     // Archived chats leave the list.
     call(
@@ -248,6 +248,68 @@ async fn a_side_chat_answers_with_sources_then_briefs_the_coordinator() {
     )
     .await;
     assert_eq!(list.as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn a_message_to_the_coordinator_carries_attached_briefs() {
+    let h = harness();
+    let (_, chat) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/projects/{}/side-chats", h.pid),
+        Some(json!({"text": "Why does export fail?"})),
+    )
+    .await;
+    let id = chat["id"].as_str().unwrap().to_string();
+    let d = answered(&h, &id).await;
+    assert_eq!(d["chat"]["brief_sent_at"], Value::Null);
+    assert_eq!(d["chat"]["answers_since_brief"], 1);
+    let (_, b) = call(&h.app, "POST", &format!("/v1/side-chats/{id}/briefs"), None).await;
+    let bid = b["id"].as_str().unwrap().to_string();
+
+    // The person's text first, then the draft as they edited it.
+    let messages = format!("/v1/coordinators/{}/messages", h.pid);
+    let (status, m) = call(
+        &h.app,
+        "POST",
+        &messages,
+        Some(json!({"text": "Start on this", "briefs": [
+            {"chat_id": id, "brief_id": bid, "ask": "Fix Safari export", "because": ["It drops the click", " "]}
+        ]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{m}");
+    let sent = h.chat.sent().last().unwrap().1.clone();
+    assert!(
+        sent.starts_with(&format!("Start on this\n\nBrief from side chat {id}")),
+        "{sent}"
+    );
+    assert!(sent.contains(
+        "[For context]\nAsk: Fix Safari export\nBecause:\n- It drops the click\nSources:"
+    ));
+    assert!(!sent.contains("It is Safari"), "never the transcript");
+
+    // The draft counts as sent, so the chat is up to date until it answers again.
+    let (_, d) = call(&h.app, "GET", &format!("/v1/side-chats/{id}"), None).await;
+    assert_eq!(d["briefs"][0]["state"], "delivered", "{d}");
+    assert_eq!(d["briefs"][0]["ask"], "Fix Safari export");
+    assert!(d["chat"]["brief_sent_at"].is_string());
+    assert_eq!(d["chat"]["answers_since_brief"], 0);
+
+    // Sent before, it goes again as it was, even with nothing typed.
+    let again = json!({"text": "", "briefs": [{"chat_id": id, "brief_id": bid, "ask": "Changed"}]});
+    let (status, m) = call(&h.app, "POST", &messages, Some(again)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{m}");
+    let sent = h.chat.sent().last().unwrap().1.clone();
+    assert!(sent.starts_with("Brief from side chat"), "{sent}");
+    assert!(sent.contains("Ask: Fix Safari export"));
+
+    // Only this Project's side chats, and never an empty message.
+    let other = json!({"text": "x", "briefs": [{"chat_id": "sc_none", "brief_id": bid}]});
+    let (status, _) = call(&h.app, "POST", &messages, Some(other)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&h.app, "POST", &messages, Some(json!({"text": " "}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SideChat, SideChatBrief, SideChatMessage } from "./api";
-import { briefPill, briefTrail, chatsAbout, groupChats, markCites, matchesChat, parseBriefMessage, sideCommand } from "./sideChat";
+import { briefPill, briefTrail, chatsAbout, groupChats, markCites, matchesChat, parseBriefMessage, sideCommand, briefNote, briefToAttach, mentionAt, splitBriefs } from "./sideChat";
 
 const chat = (id: string, over: Partial<SideChat> = {}): SideChat => ({
   id, project_id: "p1", title: id, anchor: null, state: "idle", archived: false,
@@ -80,5 +80,37 @@ describe("/side", () => {
     expect(sideCommand("/side")).toBe("");
     expect(sideCommand("/sidebar")).toBeNull();
     expect(sideCommand("start /side")).toBeNull();
+  });
+});
+
+describe("briefs attached with @", () => {
+  const brief = (id: string, ask: string) => `Brief from side chat ${id} "Is \\"FTS\\" enough?" about decision d1 (Search) [For context]\nAsk: ${ask}\nBecause:\n- Fine to 5M docs\n(Ask it for more with read_side_chat id ${id}; report what you do about it with side_chat_status.)`;
+  it("splits a message from the briefs after it", () => {
+    const text = `Start on search\n\n${brief("sc_1", "Use FTS")}\n\n${brief("sc_2", "Skip vectors")}`;
+    const s = splitBriefs(text);
+    expect(s.body).toBe("Start on search");
+    expect(s.briefs.map((b) => [b.chatId, b.ask, b.because])).toEqual([["sc_1", "Use FTS", ["Fine to 5M docs"]], ["sc_2", "Skip vectors", ["Fine to 5M docs"]]]);
+    expect(`${s.body}\n\n${s.tail}`).toBe(text);
+    expect(splitBriefs(brief("sc_1", "x"))).toMatchObject({ body: "", briefs: [{ ask: "x" }] });
+    expect(splitBriefs("See the Brief from side chat sc_1")).toEqual({ body: "See the Brief from side chat sc_1", briefs: [], tail: "" });
+  });
+  it("finds the @ word at the caret", () => {
+    expect(mentionAt("as in @Is Po", 12)).toEqual({ start: 6, query: "Is Po" });
+    expect(mentionAt("@", 1)).toEqual({ start: 0, query: "" });
+    expect(mentionAt("mail me@example.com", 19)).toBeNull();
+    expect(mentionAt("3 @ 4", 5)).toBeNull();
+    expect(mentionAt("@Is Po\nnext", 11)).toBeNull();
+  });
+  it("attaches the latest brief unless the chat has answered since", () => {
+    const answer = (at: string) => ({ role: "assistant", created_at: at }) as SideChatMessage;
+    const b = (id: string, state: string, created_at: string, sent_at: string | null = null) => ({ id, state, created_at, sent_at }) as SideChatBrief;
+    expect(briefToAttach({ messages: [answer("1")], briefs: [] })).toBeNull();
+    expect(briefToAttach({ messages: [answer("1")], briefs: [b("a", "delivered", "2", "3")] })?.id).toBe("a");
+    expect(briefToAttach({ messages: [answer("1"), answer("4")], briefs: [b("a", "delivered", "2", "3")] })).toBeNull();
+    expect(briefToAttach({ messages: [answer("1")], briefs: [b("a", "delivered", "2", "3"), b("b", "draft", "4")] })?.id).toBe("b");
+    expect(briefToAttach({ messages: [answer("1")], briefs: [b("a", "withdrawn", "2", "3")] })).toBeNull();
+    expect(briefNote({ brief_sent_at: null }, () => "")).toContain("No brief yet");
+    expect(briefNote({ brief_sent_at: "3", answers_since_brief: 1 }, () => "2m ago")).toBe("Brief sent 2m ago · 1 new answer, an update is drafted");
+    expect(briefNote({ brief_sent_at: "3", answers_since_brief: 0 }, () => "2m ago")).toBe("Brief sent 2m ago · up to date");
   });
 });

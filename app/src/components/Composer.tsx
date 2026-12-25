@@ -2,11 +2,11 @@
 // Claude desktop, Cursor and T3 Code lay theirs out. It grows with its text up to a limit;
 // Enter sends, Shift+Enter adds a line. With `attachments`, images can be pasted and files
 // picked or dropped onto it. With `onStop`, Send turns into Stop while the box is empty.
-import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
+import { useLayoutEffect, useRef, type ReactNode, type RefObject, type TextareaHTMLAttributes } from "react";
 import type { Attachments } from "../attachments";
 import { AttachButton, AttachmentList, cx } from "../ui";
 
-export function Composer({ value, onChange, onSend, sending, label, placeholder, attachments, tools, hint, onSendNow, onStop, stopping, className, above }: {
+export function Composer({ value, onChange, onSend, sending, label, placeholder, attachments, tools, hint, onSendNow, onStop, stopping, className, above, input, carries }: {
   value: string; onChange: (v: string) => void; onSend: () => void; sending: boolean; label: string; placeholder: string;
   attachments?: Attachments;
   /** More tools after the attach button, such as the commands button. */
@@ -22,19 +22,25 @@ export function Composer({ value, onChange, onSend, sending, label, placeholder,
   className?: string;
   /** Shown inside the card above the text, such as what the agent is asking. */
   above?: ReactNode;
+  /** More for the text field, such as a list's keys: its onKeyDown runs first, and one it handles (preventDefault) goes no further. */
+  input?: Pick<TextareaHTMLAttributes<HTMLTextAreaElement>, "onKeyDown" | "onSelect" | "aria-controls" | "aria-activedescendant">;
+  /** The message holds something besides its text and files (a side chat's brief), so it can be sent empty. */
+  carries?: boolean;
 }) {
   const ref = useRef<HTMLTextAreaElement>(null);
   useAutoGrow(ref, value);
   const a = attachments;
-  const ready = !!value.trim() || !!a?.items.length;
+  const ready = !!value.trim() || !!a?.items.length || !!carries;
   const stop = onStop && !ready;
   return (
     <div className={cx("composer", className, a?.dragging && "dropping")} {...a?.dropProps}>
       {above}
       {a && <AttachmentList items={a.items} uploading={a.uploading} error={a.error} onRemove={a.remove} />}
-      <textarea ref={ref} rows={1} value={value} placeholder={placeholder} aria-label={label}
+      <textarea {...input} ref={ref} rows={1} value={value} placeholder={placeholder} aria-label={label}
         onChange={(e) => onChange(e.target.value)} onPaste={a?.onPaste}
         onKeyDown={(e) => {
+          input?.onKeyDown?.(e);
+          if (e.defaultPrevented) return;
           if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
             e.preventDefault();
             if (onSendNow && (e.metaKey || e.ctrlKey)) onSendNow(); else onSend();

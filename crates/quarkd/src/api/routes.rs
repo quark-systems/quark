@@ -9,8 +9,8 @@ use quark_systems::{
     ActOnDecision, AgentRole, AnswerDecision, CoordinatorCommand, CoordinatorCommandRequest,
     CoordinatorMessage, CoordinatorMessageAccepted, CreateProject, Decision, DecisionState,
     DispatchRecord, EditOutboxMessage, ErrorBody, Health, OutboxMessage, OutboxState, Project,
-    ProjectStatus, RelaunchTask, SendTaskMessage, Task, TaskBrief, TaskChanges, TaskDiff,
-    TaskEvent, TaskMessage, TranscriptItem, UpdateProject,
+    ProjectStatus, RelaunchTask, SendTaskMessage, SideChatBrief, Task, TaskBrief, TaskChanges,
+    TaskDiff, TaskEvent, TaskMessage, TranscriptItem, UpdateProject,
 };
 use std::path::PathBuf;
 
@@ -1590,6 +1590,10 @@ pub async fn coordinator_messages(
 /// `queued` (202 with `state: queued`) until its turn ends; it can be
 /// edited, cancelled or sent at once until then. `coordinator.outbox`
 /// events follow it.
+///
+/// `briefs` adds side chat briefs after the text; the text may be empty
+/// then. A draft among them is recorded as sent once the message goes, and
+/// stays a draft when it does not.
 #[utoipa::path(
     post,
     path = "/v1/coordinators/{id}/messages",
@@ -1611,9 +1615,18 @@ pub async fn send_coordinator_message(
     Path(id): Path<String>,
     Json(input): Json<CoordinatorMessage>,
 ) -> Result<(StatusCode, Json<CoordinatorMessageAccepted>), ApiError> {
-    chat::validate(&input.text).map_err(ApiError::invalid)?;
+    let (text, drafts) = if input.briefs.is_empty() {
+        (input.text, Vec::new())
+    } else {
+        let (briefs, drafts) = super::side_chats::chats(&state)?
+            .attach(&id, &input.briefs)
+            .await?;
+        let text = format!("{}\n\n{briefs}", input.text.trim());
+        (text.trim_start().to_string(), drafts)
+    };
+    chat::validate(&text).map_err(ApiError::invalid)?;
     rt.activity.record_activity();
-    if let Some(command) = CoordinatorCommand::from_slash(&input.text) {
+    if let Some(command) = CoordinatorCommand::from_slash(&text) {
         return run_command(&state, &id, command).await;
     }
     let project_id = id.clone();
@@ -1637,7 +1650,7 @@ pub async fn send_coordinator_message(
                 || crate::coordinator_prompt::waiting(&pid))
         })
         .await?;
-    let (pid, text) = (project.id.clone(), input.text.clone());
+    let pid = project.id.clone();
     let state_now = if wait {
         OutboxState::Queued
     } else {
@@ -1648,6 +1661,7 @@ pub async fn send_coordinator_message(
     })
     .await?;
     if wait {
+        briefs_went(&state, drafts, &m).await;
         return Ok((StatusCode::ACCEPTED, Json(accepted(&m))));
     }
     let (m, error) = crate::outbox::deliver(state.store.clone(), state.chat.clone(), m).await?;
@@ -1657,7 +1671,19 @@ pub async fn send_coordinator_message(
         db(&state, move |s| s.abandon_outbox_message(&mid, &why)).await?;
         return Err(chat_error(&id, e));
     }
+    briefs_went(&state, drafts, &m).await;
     Ok((StatusCode::ACCEPTED, Json(accepted(&m))))
+}
+
+/// Records the drafts message `m` carried as sent. The message went either
+/// way, so a failure here is only logged.
+async fn briefs_went(state: &AppState, drafts: Vec<SideChatBrief>, m: &OutboxMessage) {
+    let Some(chats) = state.side_chats.as_ref().filter(|_| !drafts.is_empty()) else {
+        return;
+    };
+    if let Err(e) = chats.attached(drafts, &m.id).await {
+        tracing::warn!(message = %m.id, error = %e, "attached briefs not recorded as sent");
+    }
 }
 
 fn accepted(m: &OutboxMessage) -> CoordinatorMessageAccepted {

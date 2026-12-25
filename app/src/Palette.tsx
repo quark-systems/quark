@@ -11,6 +11,8 @@ import { stateMeta } from "./util";
 import { setThemePreference, themePreference, ThemePreference } from "./theme";
 import { BeadText } from "./ui/BeadText";
 import { useShowHidden } from "./shell/reveal";
+import { SHIFT } from "./shell/askContext";
+import { toggleQuickAsk } from "./shell/QuickAsk";
 import { ProjectLabel, projectName } from "./ui";
 import { officeOf, teamsOf } from "./projectGroups";
 
@@ -53,6 +55,7 @@ export function Palette({ onClose }: { onClose: () => void }) {
             <Command.Group heading="Go to">
               <Command.Item value="all projects" onSelect={() => pick(() => go({ name: "projects" }))}>All projects</Command.Item>
               <Command.Item value="new project create" onSelect={() => pick(() => go({ name: "new" }))}>New project</Command.Item>
+              <Command.Item value="quick ask side chat question" onSelect={() => pick(() => window.setTimeout(toggleQuickAsk))}>Quick ask<span className="sub">{SHIFT}K · a side chat about what's on screen</span></Command.Item>
               {caps.import && <Command.Item value="import projects firstmate" onSelect={() => pick(() => go({ name: "import" }))}>Import projects</Command.Item>}
               <Command.Item value="inbox needs you waiting answer" onSelect={() => pick(() => go({ name: "inbox" }))}>
                 Inbox<span className="sub">{open.length} {open.length === 1 ? "decision" : "decisions"} open</span>

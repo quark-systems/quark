@@ -1229,7 +1229,7 @@
           "coordinators"
         ],
         "summary": "Send a message to a Project's coordinator.",
-        "description": "The coordinator id is the Project id. The daemon records the message\n(its `message_id`), then types it into the coordinator's live session and\nadds it to the transcript where it was sent: a `coordinator.message`\n`user` entry carrying the `message_id`. The harness's own copy of it is\nnot shown again. The reply arrives as later `coordinator.message` events.\n\nWith `queue`, a message sent while the coordinator is working waits as\n`queued` (202 with `state: queued`) until its turn ends; it can be\nedited, cancelled or sent at once until then. `coordinator.outbox`\nevents follow it.",
+        "description": "The coordinator id is the Project id. The daemon records the message\n(its `message_id`), then types it into the coordinator's live session and\nadds it to the transcript where it was sent: a `coordinator.message`\n`user` entry carrying the `message_id`. The harness's own copy of it is\nnot shown again. The reply arrives as later `coordinator.message` events.\n\nWith `queue`, a message sent while the coordinator is working waits as\n`queued` (202 with `state: queued`) until its turn ends; it can be\nedited, cancelled or sent at once until then. `coordinator.outbox`\nevents follow it.\n\n`briefs` adds side chat briefs after the text; the text may be empty\nthen. A draft among them is recorded as sent once the message goes, and\nstays a draft when it does not.",
         "operationId": "send_coordinator_message",
         "parameters": [
           {
@@ -15177,6 +15177,38 @@
           }
         }
       },
+      "AttachedBrief": {
+        "type": "object",
+        "description": "A side chat's brief carried by a message to the coordinator. A draft\ngoes as the person edited it here; one sent before goes as it was sent.",
+        "required": [
+          "chat_id",
+          "brief_id"
+        ],
+        "properties": {
+          "ask": {
+            "type": "string",
+            "description": "A draft's text as edited; left empty, the draft's own."
+          },
+          "because": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "brief_id": {
+            "type": "string"
+          },
+          "chat_id": {
+            "type": "string"
+          },
+          "still_open": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "Attachment": {
         "type": "object",
         "required": [
@@ -16433,6 +16465,13 @@
           "text"
         ],
         "properties": {
+          "briefs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AttachedBrief"
+            },
+            "description": "Side chat briefs the message carries (`@` in the app's message box).\nEach is added after the text, never the side chat's transcript, and a\ndraft among them counts as sent once the message goes."
+          },
           "queue": {
             "type": "boolean",
             "description": "Hold the message while the coordinator is busy: it waits as\n`queued`, editable and cancellable, and is typed in when the current\nturn ends. Without it the message is typed in at once."
@@ -25505,8 +25544,20 @@
               }
             ]
           },
+          "answers_since_brief": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Answers since that brief: what an update would tell. Counts every\nanswer when no brief was sent."
+          },
           "archived": {
             "type": "boolean"
+          },
+          "brief_sent_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the coordinator was last sent a brief from it, if ever."
           },
           "created_at": {
             "type": "string"

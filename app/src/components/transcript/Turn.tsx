@@ -17,7 +17,7 @@ import { Work } from "./Work";
 import { BeadMarkdown, BeadText } from "../../ui/BeadText";
 import { ObjectRef } from "../../ui/ObjectRef";
 import { aboutLine, parseAbout, resolveRef, type AboutLine } from "../../objectRefs";
-import { parseBriefMessage } from "../../sideChat";
+import { splitBriefs, type BriefLine } from "../../sideChat";
 import { BriefCard } from "../../ui";
 
 export const TurnView = memo(function TurnView({ turn }: { turn: Turn }) {
@@ -152,22 +152,25 @@ export function UserMessage({ item, pending, note, tone, onEdit, actions, fresh 
   const [draft, setDraft] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const { project } = useTranscript();
-  // A side chat's brief shows as its card, not its text.
-  const brief = draft === null ? parseBriefMessage(item.text) : null;
+  // A side chat's brief shows as its card, not its text: alone, or after the message it came with.
+  const carried = splitBriefs(item.text);
+  const brief = draft === null && !carried.body && carried.briefs.length > 0;
+  const said = carried.body || item.text;
   // A message sent about a decision, worker or PR shows that object as a card, not its link.
-  const parsed = parseAbout(item.text);
-  const body = parsed ? parsed.body : item.text;
+  const parsed = parseAbout(said);
+  const body = parsed ? parsed.body : said;
   const save = async () => {
     if (draft === null || !onEdit) return;
     const text = draft.trim();
     if (!text || text === body.trim()) return setDraft(null);
     setSaving(true);
-    const ok = await onEdit(parsed ? `${aboutLine(parsed.about)}\n${text}` : text);
+    const mine = parsed ? `${aboutLine(parsed.about)}\n${text}` : text;
+    const ok = await onEdit(carried.body && carried.tail ? `${mine}\n\n${carried.tail}` : mine);
     setSaving(false);
     if (ok) setDraft(null);
   };
   return (
-    <div className={"tx-user msg" + (brief ? " tx-brief" : "") + (pending ? " pending" : "") + (tone === "error" ? " failed" : "") + (pending || fresh ? " tx-rise" : "")}>
+    <div className={"tx-user msg" + (draft === null && carried.briefs.length ? " tx-brief" : "") + (pending ? " pending" : "") + (tone === "error" ? " failed" : "") + (pending || fresh ? " tx-rise" : "")}>
       {draft !== null ? (
         <div className="tx-edit" data-testid="queued-edit">
           <textarea aria-label="Edit queued message" value={draft} autoFocus rows={Math.min(8, draft.split("\n").length + 1)}
@@ -181,16 +184,13 @@ export function UserMessage({ item, pending, note, tone, onEdit, actions, fresh 
             <Button kind="primary" disabled={saving || !draft.trim()} onClick={() => void save()}>{saving ? "Saving…" : "Save"}</Button>
           </div>
         </div>
-      ) : brief ? (
-        <BriefCard intent={brief.intent} ask={brief.ask} because={brief.because} open={brief.stillOpen.join("; ") || undefined}
-          from={project ? <a href={href({ name: "sidechat", project, chat: brief.chatId })}>{brief.update ? "Update from" : "From"} side chat: {brief.title}</a> : `Side chat: ${brief.title}`}
-          state={pending ? { state: "queued", label: "Queued" } : { state: "done", label: "Delivered" }} testid="transcript-brief" className="w-full min-w-0" />
-      ) : parsed ? (
+      ) : brief ? null : parsed ? (
         <div className="tx-bubble tx-about" data-testid="about-message">
           <AboutCard about={parsed.about} />
           {body.trim() && <div className="tx-about-body">{body}</div>}
         </div>
-      ) : <div className="tx-bubble">{item.text}</div>}
+      ) : <div className="tx-bubble">{body}</div>}
+      {draft === null && carried.briefs.map((b, i) => <SentBriefCard key={i} brief={b} pending={pending} />)}
       {draft === null && (
         <div className="tx-meta">
           {note ?? ago(item.ts)}{item.truncated && " · truncated"}
@@ -199,6 +199,16 @@ export function UserMessage({ item, pending, note, tone, onEdit, actions, fresh 
         </div>
       )}
     </div>
+  );
+}
+
+/** A side chat's brief as the coordinator got it. */
+function SentBriefCard({ brief, pending }: { brief: BriefLine; pending?: boolean }) {
+  const { project } = useTranscript();
+  return (
+    <BriefCard intent={brief.intent} ask={brief.ask} because={brief.because} open={brief.stillOpen.join("; ") || undefined}
+      from={project ? <a href={href({ name: "sidechat", project, chat: brief.chatId })}>{brief.update ? "Update from" : "From"} side chat: {brief.title}</a> : `Side chat: ${brief.title}`}
+      state={pending ? { state: "queued", label: "Queued" } : { state: "done", label: "Delivered" }} testid="transcript-brief" className="w-full min-w-0" />
   );
 }
 

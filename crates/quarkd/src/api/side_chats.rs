@@ -7,9 +7,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
-    BriefIntent, BriefState, ErrorBody, NewBrief, NewSideChat, SendBrief, SideChat, SideChatAnchor,
-    SideChatAsk, SideChatBrief, SideChatDetail, SideChatMessage, SideChatRole, SideChatSource,
-    SideChatState, SideChatSuggestion, UpdateSideChat,
+    AttachedBrief, BriefIntent, BriefState, ErrorBody, NewBrief, NewSideChat, SendBrief, SideChat,
+    SideChatAnchor, SideChatAsk, SideChatBrief, SideChatDetail, SideChatMessage, SideChatRole,
+    SideChatSource, SideChatState, SideChatSuggestion, UpdateSideChat,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -323,7 +323,8 @@ pub async fn live(
         NewBrief,
         SideChatAsk,
         UpdateSideChat,
-        SendBrief
+        SendBrief,
+        AttachedBrief
     ))
 )]
 pub(super) struct Api;

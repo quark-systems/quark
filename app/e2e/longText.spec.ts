@@ -186,3 +186,32 @@ for (const width of [1400, 1024]) for (const view of ["map", "tree", "host drawe
     expect(found, JSON.stringify(found, null, 1)).toEqual([]);
   });
 }
+
+for (const width of [1400, 1024]) test(`long text stays inside its box at ${width}px: dock, quick ask and @ briefs`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 900 });
+  const check = async (name: string) => {
+    await page.waitForTimeout(300);
+    const found = await findOverflows(page);
+    await page.screenshot({ path: `test-results/long-text-${width}-${name}.png` });
+    expect(found, `${name}: ${JSON.stringify(found, null, 1)}`).toEqual([]);
+  };
+  await open(page, "#/p/longtext/decisions/d-long");
+  const dock = page.getByTestId("dock");
+  await expect(dock.getByTestId("dock-about")).toBeVisible();
+  await dock.getByLabel("Ask on the side").fill("What does the release need from me before it can go out to everyone?");
+  await check("dock");
+  await page.keyboard.press("Control+Shift+K");
+  await expect(page.getByTestId("quick-ask-about")).toBeVisible();
+  await check("quick-ask");
+
+  await open(page, "#/p/longtext");
+  const chat = page.getByTestId("coordinator-chat");
+  const box = chat.getByRole("textbox", { name: "Message the coordinator" });
+  await box.pressSequentially("@");
+  await expect(page.getByTestId("mention-menu").getByRole("option").first()).toBeVisible();
+  await check("mentions");
+  await box.press("Enter");
+  await expect(chat.getByTestId("attached-brief-ask")).toBeVisible();
+  await check("attached-brief");
+  await chat.getByTestId("attached-brief-remove").click();
+});
