@@ -6,7 +6,7 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
-## Unreleased
+## 0.5.0-beta.3
 
 ### Added
 
@@ -63,49 +63,6 @@ page lists every merged pull request.
   each memory's strength and lineage, the curator's proposals to accept or decline, the charter, and the archive.
 - A curator looks over each Project's memory at night and proposes what to merge, replace, retire, confirm or move to the
   docs, and a short charter every session reads first. It changes nothing until you accept, unless you let it archive.
-
-### Changed
-
-- The box at the bottom of every screen starts a side chat about what you are looking at, instead of messaging the
-  coordinator. ⌘↩ or **Send to coordinator** still sends it there, and it now waits for the coordinator's turn to end.
-
-### Security
-
-- Tokens, keys and passwords no longer reach Quark's logs. Everything `quarkd`, Quark Cloud and its services log, the
-  findings `quarkd diagnose` and `triage` report, and the logs of gate checks go through a redactor first. It removes
-  what looks like a secret, and the exact values of the secrets Quark holds.
-- Secrets that agents print or people paste are redacted in the transcripts, side chats, questions and delivered
-  messages Quark keeps. What was saved before stays as it is, and so do saved terminal screens and the agents' own
-  session files.
-- The desktop app no longer puts its sign-in token in the address of its live updates and shells, where any server on
-  the way may log it. It still does with a Quark Cloud that is not updated yet.
-- QuarkBar no longer keeps replies in a file under `~/Library/Caches`, where Quark Cloud's sign-in tokens ended up, and
-  deletes the file older versions left. Quark Cloud also tells clients to keep none of its API's answers.
-- On AWS, invitation codes stay out of the edge's access log, and the firewall no longer keeps samples of requests.
-
-### Fixed
-
-- After a Quark Cluster is restored from a snapshot, open apps show its changes again. They took its events for ones
-  they had already seen, so a project that was set up since still showed "Setup failed", outside its program office.
-- Moving a project with many decisions no longer stops on "serialization failure" while its issues are imported: the
-  decisions follow the issues, and an import that meets another writer runs again (quark#614).
-- A message sent to a working coordinator no longer shows twice for a moment.
-- Quark Cloud's edge and gateway keep the desktop app's sign-in token out of their access logs. The app sends it in its
-  live updates' address, and each token works for 15 minutes.
-- The app notices when its live updates have stopped without the connection closing, and catches up by itself. Before,
-  messages and worker status could stay hours out of date until the app was relaunched.
-- A program office sees which teams have not reported since it last messaged them, and asks again instead of waiting for
-  an answer that is not coming (quark#614).
-- On a Quark Cluster, a second project with the same repo could not be set up ("already cloned from https://…, not
-  git@…"), which stopped a group from moving there. Moving again now also retries a project whose setup failed
-  (quark#614).
-- A device that loses its connection while Quark Cloud renews its sign-in stays signed in. Before, the next renewal
-  counted as a stolen sign-in, and the person had to sign in again.
-
-## 0.5.0-beta.3
-
-### Added
-
 - A program office and its teams show together: teams sit under their office in the left list, the project header says
   which one you are in and switches between them, All projects frames them, and the office's Overview says which teams
   wait for which (quark#614).
@@ -540,8 +497,38 @@ page lists every merged pull request.
 - The `quark-subcoordinator` crate (slice 7 sub-coordinator homes, never wired into quarkd): Project groups
   replace firstmate's second mates. `docs/engine/sub-coordinators.md` is now `runtimes.md` (quark#614).
 
+### Security
+
+- Tokens, keys and passwords no longer reach Quark's logs. Everything `quarkd`, Quark Cloud and its services log, the
+  findings `quarkd diagnose` and `triage` report, and the logs of gate checks go through a redactor first. It removes
+  what looks like a secret, and the exact values of the secrets Quark holds.
+- Secrets that agents print or people paste are redacted in the transcripts, side chats, questions and delivered
+  messages Quark keeps. What was saved before stays as it is, and so do saved terminal screens and the agents' own
+  session files.
+- The desktop app no longer puts its sign-in token in the address of its live updates and shells, where any server on
+  the way may log it. It still does with a Quark Cloud that is not updated yet.
+- QuarkBar no longer keeps replies in a file under `~/Library/Caches`, where Quark Cloud's sign-in tokens ended up, and
+  deletes the file older versions left. Quark Cloud also tells clients to keep none of its API's answers.
+- On AWS, invitation codes stay out of the edge's access log, and the firewall no longer keeps samples of requests.
+
 ### Fixed
 
+- After a Quark Cluster is restored from a snapshot, open apps show its changes again. They took its events for ones
+  they had already seen, so a project that was set up since still showed "Setup failed", outside its program office.
+- Moving a project with many decisions no longer stops on "serialization failure" while its issues are imported: the
+  decisions follow the issues, and an import that meets another writer runs again (quark#614).
+- A message sent to a working coordinator no longer shows twice for a moment.
+- Quark Cloud's edge and gateway keep the desktop app's sign-in token out of their access logs. The app sends it in its
+  live updates' address, and each token works for 15 minutes.
+- The app notices when its live updates have stopped without the connection closing, and catches up by itself. Before,
+  messages and worker status could stay hours out of date until the app was relaunched.
+- A program office sees which teams have not reported since it last messaged them, and asks again instead of waiting for
+  an answer that is not coming (quark#614).
+- On a Quark Cluster, a second project with the same repo could not be set up ("already cloned from https://…, not
+  git@…"), which stopped a group from moving there. Moving again now also retries a project whose setup failed
+  (quark#614).
+- A device that loses its connection while Quark Cloud renews its sign-in stays signed in. Before, the next renewal
+  counted as a stolen sign-in, and the person had to sign in again.
 - Moving a large project or a group to Quark Cloud no longer fails when it takes longer than a minute, and moving again
   after it stopped part way also finishes the settings and dispatch rules (quark#614).
 - Messages to a coordinator arrive whole: a program office's message to a team, a team's status report and any other
@@ -653,6 +640,8 @@ page lists every merged pull request.
 
 ### Changed
 
+- The box at the bottom of every screen starts a side chat about what you are looking at, instead of messaging the
+  coordinator. ⌘↩ or **Send to coordinator** still sends it there, and it now waits for the coordinator's turn to end.
 - Accounts and the messages about them are named by who is signed in, such as "Claude Code · dana@example.com", and Quark
   Cloud sign-ins by agent and owner (quark#623, quark#628).
 - Project Settings has a Connections group for issue tracking and the cloud account, and one-word section names. The
