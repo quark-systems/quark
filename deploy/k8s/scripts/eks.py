@@ -757,6 +757,7 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
         "EKS_WORKSPACE_CAP": str(int(o["worker_max_nodes"]) * ACTORS_PER_WORKER),
         # Older Terraform state has no such output until the next apply: keep the gateway's default of 1.
         "EKS_CLUSTER_WORKER_HOSTS": str(int(o.get("cluster_worker_hosts", 1))),
+        "EKS_CLUSTER_SNAPSHOT_EVERY": str(o.get("cluster_snapshot_every", "4h")),
         "EKS_ECR_REGISTRY": o["ecr_registry"],
         "WORKSPACE_GATEWAY_IMAGE": pinned["platform/workspace-gateway"],
         "GITHUB_PROVIDER_IMAGE": pinned["platform/github-credential-provider"],

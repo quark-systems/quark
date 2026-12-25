@@ -73,6 +73,16 @@ variable "cluster_worker_hosts" {
   }
 }
 
+variable "cluster_snapshot_every" {
+  description = "How often the gateway snapshots each running runtime core (CLUSTER_SNAPSHOT_EVERY, a Go duration such as 4h); 0 turns scheduled snapshots off. A snapshot pauses the core briefly."
+  type        = string
+  default     = "4h"
+  validation {
+    condition     = can(regex("^(0|([0-9]+(h|m|s))+)$", var.cluster_snapshot_every))
+    error_message = "cluster_snapshot_every is 0 or a duration such as 4h or 90m."
+  }
+}
+
 variable "worker_disk_gib" {
   description = "Root volume for gVisor workers; holds /var/lib/ate (live durableDirs + node-local snapshots), sized for ~19 actors x (20 GiB live + 20 GiB snapshot) + headroom."
   type        = number
