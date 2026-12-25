@@ -227,7 +227,7 @@ impl ReviewLoop {
                 Ok(Some(round)) => {
                     tracing::info!(pr = %pr.url, round = round.number, "rebased only; its round still holds");
                     self.set_status(pr, settings, &round).await;
-                    self.mark_ready(pr).await;
+                    self.cleared(pr, &round).await;
                     self.record(owner, &round).await;
                     return None;
                 }
@@ -371,9 +371,7 @@ impl ReviewLoop {
             return;
         }
         if round.state == RoundState::Passed {
-            self.withdraw(&pr.id, "a newer round passed").await;
-            self.dismiss_requests(pr, round.number).await;
-            self.mark_ready(pr).await;
+            self.cleared(pr, &round).await;
             return;
         }
         if self.escalated(pr, &round, settings).await {
@@ -383,6 +381,14 @@ impl ReviewLoop {
         if let Err(e) = self.engine.send_message(&ws, &task, &message).await {
             tracing::warn!(pr = %pr.url, error = %e, "worker not told of a failed round");
         }
+    }
+
+    /// Lets go of what earlier rounds held against the pull request: `round`
+    /// passed, or was accepted, on its head.
+    async fn cleared(&self, pr: &PullRequest, round: &ReviewRound) {
+        self.withdraw(&pr.id, "a newer round passed").await;
+        self.dismiss_requests(pr, round.number).await;
+        self.mark_ready(pr).await;
     }
 
     /// Ends a round that says nothing about the change.

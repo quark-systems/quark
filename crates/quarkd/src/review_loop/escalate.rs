@@ -14,6 +14,8 @@ use crate::store::{Dispute, StoreError};
 
 const KEEP_FIXING: &str = "Keep fixing";
 const ACCEPT: &str = "Accept it as it is";
+const CHANGED: &str =
+    "The pull request has changed since. Its next round decides, and asks again if it has to.";
 /// Most rounds listed in a question, the latest.
 const ROUNDS: usize = 10;
 /// Most findings listed, and most of each.
@@ -216,14 +218,21 @@ impl ReviewLoop {
         let owner = self.db(move |s| s.pull_request_owner(&id)).await?;
         let pr = &owner.pull_request;
         let Some(round) = judged(pr) else {
-            return Err(AnswerError::Stale(
-                "The pull request has changed since. Its next round decides, and asks again if it has to."
-                    .into(),
-            ));
+            return Err(AnswerError::Stale(CHANGED.into()));
         };
         let settings = settings_for(&self.store, pr).await;
         let said = answer.trim().trim_end_matches('.');
         if said.eq_ignore_ascii_case(ACCEPT) {
+            // Nobody accepts a push that Quark has not read yet.
+            match self.forge.pull_request_head(&pr.url).await {
+                Ok(h) if h.sha.as_deref() == Some(round.head_sha.as_str()) => {}
+                Ok(_) => return Err(AnswerError::Stale(CHANGED.into())),
+                Err(e) => {
+                    return Err(AnswerError::Stale(format!(
+                        "GitHub could not say whether the pull request has changed since. Try again in a moment. ({e})"
+                    )))
+                }
+            }
             let (id, by) = (round.id.clone(), by.to_string());
             let round = self.db(move |s| s.accept_round(&id, &by)).await?;
             self.set_status(pr, &settings, &round).await;

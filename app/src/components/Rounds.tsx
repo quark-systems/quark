@@ -5,6 +5,7 @@ import { ago } from "../util";
 import { externalLink } from "../links";
 import { href } from "../nav";
 import { evidenceOutcome, GATE_LABEL } from "../prs";
+import { BeadText } from "../ui/BeadText";
 
 /** Rounds shown before "Show all": the latest says where the PR stands. */
 const SHOWN = 3;
@@ -19,7 +20,7 @@ export function RoundsPanel({ pr }: { pr: PullRequest }) {
     <>
       <div className="panel-head">Review loop</div>
       <div className="evidence-summary" data-testid="pr-rounds">
-        {(all ? rounds : rounds.slice(0, SHOWN)).map((r, i) => <Round key={r.id} r={r} open={i === 0} current={r.head_sha === pr.head_sha} />)}
+        {(all ? rounds : rounds.slice(0, SHOWN)).map((r, i) => <Round key={r.id} r={r} project={pr.project_id} open={i === 0} current={r.head_sha === pr.head_sha} />)}
         {!all && rounds.length > SHOWN && (
           <div className="side-note"><button className="link" onClick={() => setAll(true)}>Show all {rounds.length}</button></div>
         )}
@@ -28,7 +29,7 @@ export function RoundsPanel({ pr }: { pr: PullRequest }) {
   );
 }
 
-function Round({ r, open, current }: { r: ReviewRound; open: boolean; current: boolean }) {
+function Round({ r, project, open, current }: { r: ReviewRound; project: string; open: boolean; current: boolean }) {
   const o = evidenceOutcome(r.state);
   return (
     <div data-testid="pr-round">
@@ -55,7 +56,7 @@ function Round({ r, open, current }: { r: ReviewRound; open: boolean; current: b
               </span>
             );
           })}
-          {r.review && <Review r={r.review} />}
+          {r.review && <Review r={r.review} project={project} />}
         </div>
       )}
     </div>
@@ -63,7 +64,7 @@ function Round({ r, open, current }: { r: ReviewRound; open: boolean; current: b
 }
 
 /** Who reviews or reviewed, and what they found: the blocking findings first. */
-function Review({ r }: { r: RoundReview }) {
+function Review({ r, project }: { r: RoundReview; project: string }) {
   const findings = [...r.findings].sort((a, b) => Number(b.severity === "blocking") - Number(a.severity === "blocking"));
   const who = [r.harness, r.model].filter(Boolean).join(" · ") || "another agent";
   return (
@@ -79,7 +80,7 @@ function Review({ r }: { r: RoundReview }) {
             <li key={i} className="line-clamp-4 wrap-anywhere" title={f.message}>
               <span className={f.severity === "blocking" ? "text-red" : "text-dim"}>{f.severity === "blocking" ? "Blocking" : "Suggestion"}</span>
               {f.path && <span className="font-mono text-dim"> {f.path}{f.line ? `:${f.line}` : ""}</span>}
-              <span className="text-fg">: {f.message}</span>
+              <span className="text-fg">: <BeadText text={f.message} project={project} link /></span>
             </li>
           ))}
         </ul>

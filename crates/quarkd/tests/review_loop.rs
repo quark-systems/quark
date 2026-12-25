@@ -616,6 +616,22 @@ async fn after_the_last_round_a_person_decides_and_may_send_the_worker_on() {
 }
 
 #[tokio::test]
+async fn going_back_to_a_change_that_passed_closes_the_question() {
+    let h = harness(
+        "verification:\n  loop: { enabled: true, max_rounds: 1, review: { enabled: false } }\n",
+    )
+    .await;
+    h.result(GateState::Passed);
+    h.rounds.pass().await;
+    fail(&h, "bbb1111").await;
+    assert_eq!(questions(&h).len(), 1);
+    h.push("bbb2222", DIFF).await;
+    h.rounds.pass().await;
+    assert!(questions(&h).is_empty());
+    assert_eq!(h.engine.verified().len(), 2);
+}
+
+#[tokio::test]
 async fn an_accepted_change_is_ready_and_stays_so_over_a_rebase() {
     let h = harness(
         "verification:\n  loop: { enabled: true, max_rounds: always_escalate, review: { enabled: false } }\n",
@@ -626,6 +642,15 @@ async fn an_accepted_change_is_ready_and_stays_so_over_a_rebase() {
     assert!(h.told().is_empty());
     assert_eq!(h.pr().state, PullRequestState::Draft);
     assert!(quarkd::review_loop::holds(&h.store, &h.pr()).await);
+
+    // A push that Quark has not read yet is not what was asked about.
+    h.forge.set(URL, forge_pr("ccc", PullRequestState::Draft));
+    let id = h.pr().id;
+    let refused = h.rounds.answer(&id, "Accept it as it is", None, "matt");
+    assert!(refused.await.is_err());
+    assert_eq!(h.pr().rounds[0].accepted_by, None);
+    h.forge
+        .set(URL, forge_pr("aaa1111", PullRequestState::Draft));
 
     answer(&h, "Accept it as it is").await;
     let pr = h.pr();
