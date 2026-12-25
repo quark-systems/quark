@@ -63,6 +63,16 @@ variable "worker_max_nodes" {
   default     = 3
 }
 
+variable "cluster_worker_hosts" {
+  description = "General worker hosts each person's runtime may wake (the gateway's CLUSTER_WORKER_HOSTS, 0 to 8). Each is a 24 GiB sandbox; a runtime's core reads the count when it boots fresh."
+  type        = number
+  default     = 1
+  validation {
+    condition     = var.cluster_worker_hosts >= 0 && var.cluster_worker_hosts <= 8 && floor(var.cluster_worker_hosts) == var.cluster_worker_hosts
+    error_message = "cluster_worker_hosts is a whole number from 0 to 8."
+  }
+}
+
 variable "worker_disk_gib" {
   description = "Root volume for gVisor workers; holds /var/lib/ate (live durableDirs + node-local snapshots), sized for ~19 actors x (20 GiB live + 20 GiB snapshot) + headroom."
   type        = number

@@ -116,7 +116,7 @@ data "aws_iam_policy_document" "provider" {
       test     = "StringEquals"
       variable = "kms:EncryptionContext:purpose"
       # Projects' custom secrets too: served only to a worker host pinned to the project (provider cluster.go).
-      values   = [local.org_agent_purpose, local.person_agent_purpose, local.project_secret_purpose]
+      values = [local.org_agent_purpose, local.person_agent_purpose, local.project_secret_purpose]
     }
   }
   # People's GitHub, ChatGPT and Kiro sign-ins (person_github.go, person_chatgpt.go, person_kiro_sso.go): the provider refreshes them, so it
