@@ -39,6 +39,8 @@ spec:
               value: EKS_SEALED_KMS_KEY
             - name: WORKSPACE_CAP # eks.py: WorkerPool max x actors per worker
               value: "EKS_WORKSPACE_CAP"
+            - name: CLUSTER_WORKER_HOSTS # eks.py: Terraform cluster_worker_hosts (general worker hosts per runtime)
+              value: "EKS_CLUSTER_WORKER_HOSTS"
             - name: PERSONA_GROUPS
               value: ""
             - name: CLUSTER_API_TOKEN

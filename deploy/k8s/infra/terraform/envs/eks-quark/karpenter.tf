@@ -41,6 +41,10 @@ output "worker_max_nodes" {
   value = var.worker_max_nodes
 }
 
+output "cluster_worker_hosts" {
+  value = var.cluster_worker_hosts
+}
+
 output "worker_disk_gib" {
   value = var.worker_disk_gib
 }

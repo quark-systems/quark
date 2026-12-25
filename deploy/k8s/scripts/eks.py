@@ -755,6 +755,8 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
         "EKS_SEALED_KMS_KEY": o["sealed_kms_key_arn"],
         "EKS_AGENT_GUARD_POLICY_ARN": o.get("agent_guard_policy_arn") or "",
         "EKS_WORKSPACE_CAP": str(int(o["worker_max_nodes"]) * ACTORS_PER_WORKER),
+        # Older Terraform state has no such output until the next apply: keep the gateway's default of 1.
+        "EKS_CLUSTER_WORKER_HOSTS": str(int(o.get("cluster_worker_hosts", 1))),
         "EKS_ECR_REGISTRY": o["ecr_registry"],
         "WORKSPACE_GATEWAY_IMAGE": pinned["platform/workspace-gateway"],
         "GITHUB_PROVIDER_IMAGE": pinned["platform/github-credential-provider"],

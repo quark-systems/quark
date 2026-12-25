@@ -12,6 +12,7 @@ extra_tags = {
 # One warm worker node keeps the first wake fast (0: nothing runs while idle); Karpenter adds nodes up to the cap.
 worker_warm_nodes = 1
 worker_max_nodes  = 3
+# cluster_worker_hosts = 1 # general worker hosts per runtime (0-8); a runtime core reads it on a fresh boot
 
 # AWS region agents default to in other orgs' accounts (empty: region). Projects may choose another.
 # agents_default_aws_region = "us-east-1"
