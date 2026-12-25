@@ -555,7 +555,6 @@ fn machine(i: &Inputs, out: &mut Vec<HealthCheck>) {
         if !missing_required && !low_disk {
             continue;
         }
-        let what = if i.hosted { "Quark" } else { "This Mac" };
         out.push(HealthCheck {
             id: format!("machine.{}", c.id),
             area: "machine".into(),
@@ -567,12 +566,12 @@ fn machine(i: &Inputs, out: &mut Vec<HealthCheck>) {
             blocks_work: missing_required,
             title: if missing_required {
                 format!(
-                    "{what} is missing {}: {}.",
+                    "Quark is missing {}: {}.",
                     c.title,
                     c.why.trim_end_matches('.')
                 )
             } else {
-                format!("{what} is low on disk space.")
+                "Quark is low on disk space.".into()
             },
             summary: match &c.fix {
                 Some(f) if !f.command.is_empty() => format!("Fix: {}.", f.label),
@@ -989,7 +988,7 @@ mod tests {
         assert_eq!(h.level, HealthLevel::Down);
         assert_eq!(
             h.checks[0].title,
-            "This Mac is missing tmux: Quark runs agents in tmux."
+            "Quark is missing tmux: Quark runs agents in tmux."
         );
     }
 }

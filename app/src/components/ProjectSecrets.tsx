@@ -181,7 +181,7 @@ function SecretDialog({ pid, projectName, secret, preset, valueOnly, data, onClo
             </Field>
           </div>
           {local ? (
-            <Banner tone="info" title="On this Mac, workers get the real value.">
+            <Banner tone="info" title="Workers get the real value.">
               Local projects have no edge to add the key on the way out, so the agent can read it. Quark keeps it in your Keychain and hides it in transcripts.
             </Banner>
           ) : (

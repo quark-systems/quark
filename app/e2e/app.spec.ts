@@ -52,6 +52,9 @@ test("creates a project and lands on its board", async ({ page }) => {
   // A new project's empty conversation opens on the welcome, with what the coordinator has to work with.
   const welcome = page.getByTestId("welcome");
   await expect(welcome).toContainText("Welcome to Parser rewrite");
+  // Quark may run on any machine, so its setup step never names one.
+  await expect(welcome.getByTestId("welcome-setup")).toContainText("Tools and sign-ins");
+  await expect(welcome).not.toContainText("Mac");
   await expect(welcome.getByTestId("welcome-sources")).toContainText("quark");
   await expect(welcome.getByTestId("welcome-sources")).toContainText("/Users/matt/work/parser");
   await welcome.getByRole("button", { name: "Get your bearings" }).click();

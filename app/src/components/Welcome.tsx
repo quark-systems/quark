@@ -1,4 +1,4 @@
-// The welcome in a new project's empty coordinator conversation: whether this Mac and the
+// The welcome in a new project's empty coordinator conversation: whether Quark and the
 // project are ready, what the coordinator has to work with (repositories, folder, issues), and
 // first messages to send. It goes away once the conversation has its first turn.
 import { useEffect, useState } from "react";
@@ -158,11 +158,11 @@ export function Welcome({ project, onSuggest }: { project: Project; onSuggest: (
             On your team's Quark Cluster, which keeps working after you close this tab.
           </Step>
         )}
-        {!cluster && <Step testid="welcome-setup" title="Set up this Mac"
+        {!cluster && <Step testid="welcome-setup" title="Tools and sign-ins"
           state={!setup ? "todo" : missing.length ? (setup.ready ? "done" : "waiting") : "done"}
           action={setup && missing.length > 0 ? <ButtonLink kind="secondary" href={href({ name: "setup" })}>Open Setup</ButtonLink> : undefined}>
-          {!setup ? "Checking tools and sign-ins…"
-            : !missing.length ? "Tools and sign-ins are in place."
+          {!setup ? "Checking…"
+            : !missing.length ? "Everything Quark needs is in place."
             : `${missing.length} ${missing.length === 1 ? "thing" : "things"} to look at: ${missing.map((c) => c.title).join(", ")}.`}
         </Step>}
 
