@@ -21,8 +21,8 @@ use quark_harness::ManifestRegistry;
 use quark_sessions::pty::PtySupervisor;
 use quark_systems::{
     AgentConfig, CreateProject, DeliveryPolicy, DispatchStatus, EventType, ProjectStatus,
-    SwitchKind, SwitchState, TaskState, TerminalChunkKind, TerminalOutput, TranscriptEntry,
-    TranscriptRole,
+    SwitchKind, SwitchState, TaskKind, TaskState, TerminalChunkKind, TerminalOutput,
+    TranscriptEntry, TranscriptRole,
 };
 use quark_transcript::SessionRoots;
 use quarkd::accounts::{Accounts, StubQuota};
@@ -31,8 +31,8 @@ use quarkd::engine::native::NativeEngine;
 use quarkd::engine::native_dispatch_engine::{DispatchParts, NativeDispatch};
 use quarkd::engine::native_project::{ProjectSetup, WINDOW_PREFIX};
 use quarkd::engine::{
-    EngineAdapter, EngineError, NewTask, SourceRepo, StartOutcome, TaskControl, WorkspacePlan,
-    WorkspaceRef,
+    EngineAdapter, EngineError, NewTask, ReviewRequest, ReviewStage, ReviewerChoice, SourceRepo,
+    StartOutcome, TaskControl, WorkspacePlan, WorkspaceRef,
 };
 use quarkd::harness::HarnessRegistry;
 use quarkd::projector::Projector;
@@ -437,6 +437,120 @@ async fn starts_tasks_through_native_dispatch() {
         )
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn a_reviewer_reads_the_pull_requests_branch_and_leaves_nothing_behind() {
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let hosts = Arc::new(MemoryHosts::default());
+    hosts
+        .register(Host {
+            capacity: Capacity {
+                max_workers: 4,
+                ..one_worker_host().capacity
+            },
+            ..one_worker_host()
+        })
+        .await
+        .unwrap();
+    let dispatch = NativeDispatch::open(
+        DispatchParts {
+            log: env.log(),
+            host: "h".into(),
+            hosts,
+            classifier: Arc::new(Given(Classification::Failed {
+                reason: "never asked".into(),
+            })),
+            quota: Arc::new(FixedQuota(Some(Default::default()))),
+            families: ProviderFamilies::builtin(),
+            settings: Settings::default(),
+            pool: None,
+            hold: None,
+        },
+        sup.clone(),
+    )
+    .await
+    .unwrap();
+    let engine = NativeEngine::new(env.log(), sup.clone()).with_dispatch(dispatch);
+    let ws = ws(&env);
+    // The first agent that is not the author's has no account in its pool.
+    engine
+        .set_crew_dispatch(
+            &ws,
+            r#"{"rules":[],"default":[{"harness":"fake"},{"harness":"esc","pool":"none"},{"harness":"plain"}]}"#,
+        )
+        .await
+        .unwrap();
+    let p = ProjectId::from("p");
+    sup.spawn(env.request("ship")).await.unwrap();
+    common::git(&env.repo, &["branch", "feature"]);
+    common::git(&env.repo, &["checkout", "-q", "feature"]);
+    common::git(
+        &env.repo,
+        &["commit", "-q", "--allow-empty", "-m", "change"],
+    );
+    let head = sha(&env.repo, "feature");
+    common::git(&env.repo, &["checkout", "-q", "main"]);
+
+    let request = ReviewRequest {
+        title: "Review PR #1".into(),
+        brief: "Read the change.".into(),
+        branch: "feature".into(),
+        reviewer: ReviewerChoice::Any { cross_model: true },
+    };
+    let id = engine.start_review(&ws, "ship", &request).await.unwrap();
+    assert_eq!(id, "review.ship.1");
+    let (_, w) = sup.task(&p, &id.as_str().into()).unwrap();
+    assert_eq!(w.assignment.harness, "plain");
+    assert_eq!(sha(&w.worktree.unwrap().path, "HEAD"), head);
+    let task =
+        |snap: quarkd::engine::FleetSnapshot| snap.tasks.into_iter().find(|t| t.id == id).unwrap();
+    let snap = engine.snapshot(&ws).await.unwrap();
+    assert_eq!(task(snap).kind, Some(TaskKind::Review));
+    assert!(matches!(
+        engine.review(&ws, &id).await.unwrap(),
+        ReviewStage::Running { harness: Some(h), .. } if h == "plain"
+    ));
+
+    // It names a pull request in passing, then reports.
+    let status = w.current.unwrap().dir.join("status");
+    let report = r#"{"tool":"review","summary":"One bug.","findings":[{"severity":"blocking","path":"a","line":2,"message":"Off by one."}]}"#;
+    std::fs::write(
+        &status,
+        format!("working: reading https://github.com/o/r/pull/7\n{report}\n"),
+    )
+    .unwrap();
+    let mut done = None;
+    for _ in 0..100 {
+        sup.tick().await.unwrap();
+        if let ReviewStage::Done { review, .. } = engine.review(&ws, &id).await.unwrap() {
+            done = Some(review);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let review = done.expect("a review");
+    assert_eq!(review.findings[0].line, Some(2));
+    engine.end_review(&ws, &id).await.unwrap();
+    let t = task(engine.snapshot(&ws).await.unwrap());
+    assert_eq!((t.state.is_finished(), t.pull_request_url), (true, None));
+    assert!(t.terminal.is_none());
+
+    // The next review ends one still running.
+    let second = engine.start_review(&ws, "ship", &request).await.unwrap();
+    let third = engine.start_review(&ws, "ship", &request).await.unwrap();
+    assert_eq!(
+        (second.as_str(), third.as_str()),
+        ("review.ship.2", "review.ship.3")
+    );
+    assert!(matches!(
+        engine.review(&ws, &second).await.unwrap(),
+        ReviewStage::Failed(_)
+    ));
+    engine.end_review(&ws, &third).await.unwrap();
+    assert!(engine.end_review(&ws, "ship").await.is_err());
+    assert_eq!(state(&engine, &ws, "ship").await, TaskState::Running);
 }
 
 fn sha(dir: &std::path::Path, rev: &str) -> String {

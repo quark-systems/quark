@@ -142,6 +142,15 @@ impl ActivityModel {
             return;
         };
         let p = &e.payload;
+        // The review loop's reviewers are its rounds' to tell about.
+        let task = p.get("task").unwrap_or(p);
+        if matches!(
+            e.event_type,
+            EventType::TaskCreated | EventType::TaskStateChanged
+        ) && s(task, "kind") == Some("review")
+        {
+            return;
+        }
         if e.event_type == EventType::TaskCreated {
             if let Some(id) = s(p, "id") {
                 self.tasks.insert(

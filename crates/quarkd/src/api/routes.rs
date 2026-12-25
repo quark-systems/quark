@@ -495,6 +495,9 @@ pub async fn list_tasks(
     Query(q): Query<TaskListQuery>,
 ) -> Result<Json<Vec<Task>>, ApiError> {
     let mut tasks = db(&state, move |s| s.list_tasks(&id)).await?;
+    // A round of the review loop names its review task; `GET /v1/tasks/{id}`
+    // has it.
+    tasks.retain(|t| t.kind != Some(quark_systems::TaskKind::Review));
     if !q.include_cleared {
         tasks.retain(|t| t.cleared_at.is_none());
     }

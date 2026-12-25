@@ -4,8 +4,13 @@
 use std::path::{Path, PathBuf};
 
 use quark_systems::{
-    Evidence, GateState, PullRequest, ReviewRound, RoundStage, RoundStageKind, RoundState,
+    Evidence, GateState, PullRequest, ReviewRound, ReviewSettings, RoundStage, RoundStageKind,
+    RoundState,
 };
+use quark_verify::health::{REVIEW_STATUS, VERIFY_STATUS};
+
+use super::review;
+use crate::forge::{NewStatus, StatusState};
 
 /// Hidden in everything the loop posts, so the PR center does not send it to
 /// the worker as a reviewer's comment.
@@ -30,6 +35,7 @@ pub fn name(kind: RoundStageKind) -> &'static str {
         RoundStageKind::Checks => "Checks",
         RoundStageKind::Journeys => "Journeys",
         RoundStageKind::Holdout => "Holdout tests",
+        RoundStageKind::Review => "Review",
     }
 }
 
@@ -47,25 +53,64 @@ fn short(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
-/// The commit status's description.
-pub fn status_line(round: &ReviewRound) -> String {
+/// The commit statuses a round stands for: `quark/verify` for the gates and,
+/// when the loop has a review, `quark/review`.
+pub fn statuses(round: &ReviewRound, review: bool) -> Vec<NewStatus> {
+    let is_review = |s: &&RoundStage| s.kind == RoundStageKind::Review;
+    let (reviews, gates): (Vec<_>, Vec<_>) = round.stages.iter().partition(is_review);
+    let mut out = vec![NewStatus {
+        context: VERIFY_STATUS.into(),
+        // The gates ran, though what came after them did not.
+        ..status(round, &gates, "Checks")
+    }];
+    if review || !reviews.is_empty() {
+        out.push(NewStatus {
+            context: REVIEW_STATUS.into(),
+            ..status(round, &reviews, "Review")
+        });
+    }
+    out
+}
+
+fn status(round: &ReviewRound, stages: &[&RoundStage], what: &str) -> NewStatus {
     let n = round.number;
-    match round.state {
-        RoundState::Running => format!("Round {n} is running"),
-        RoundState::Passed if round.carried => {
-            format!("Round {n} passed; this commit only rebases it")
-        }
-        RoundState::Passed => format!("Round {n} passed"),
-        RoundState::Failed => {
-            let failed: Vec<&str> = round
-                .stages
-                .iter()
-                .filter(|s| s.state == GateState::Failed)
-                .map(|s| name(s.kind))
-                .collect();
-            format!("Round {n} failed: {}", failed.join(", "))
-        }
-        RoundState::Error => format!("Round {n} could not run"),
+    let failed: Vec<&RoundStage> = (stages.iter().copied())
+        .filter(|s| s.state == GateState::Failed)
+        .collect();
+    let settled = !stages.is_empty()
+        && (stages.iter()).all(|s| !matches!(s.state, GateState::Pending | GateState::Running));
+    let skipped = settled && stages.iter().all(|s| s.state == GateState::Skipped);
+    let (state, description) = if !failed.is_empty() {
+        let names: Vec<&str> = failed.iter().map(|s| name(s.kind)).collect();
+        let why = match failed[..] {
+            [s] if s.kind == RoundStageKind::Review => s.summary.clone().unwrap_or_default(),
+            _ => names.join(", "),
+        };
+        (
+            StatusState::Failure,
+            format!("Round {n} failed: {}", quark_redact::redact(&why)),
+        )
+    } else if (skipped || stages.is_empty()) && round.state == RoundState::Failed {
+        // GitHub has no "skipped" for a commit status.
+        (
+            StatusState::Error,
+            format!("{what} not run in round {n}: an earlier step failed"),
+        )
+    } else if round.state == RoundState::Passed || settled {
+        let carried = match round.carried {
+            true => "; this commit only rebases it",
+            false => "",
+        };
+        (StatusState::Success, format!("Round {n} passed{carried}"))
+    } else if round.state == RoundState::Error {
+        (StatusState::Error, format!("Round {n} could not run"))
+    } else {
+        (StatusState::Pending, format!("Round {n} is running"))
+    };
+    NewStatus {
+        context: String::new(),
+        state,
+        description,
     }
 }
 
@@ -116,7 +161,7 @@ fn details(s: &RoundStage, evidence: Option<&Evidence>) -> String {
 }
 
 /// What the worker is told about a failed round.
-pub fn worker_message(pr: &PullRequest, round: &ReviewRound) -> String {
+pub fn worker_message(pr: &PullRequest, round: &ReviewRound, settings: &ReviewSettings) -> String {
     let mut out = format!(
         "Round {} of Quark's review loop failed on your pull request {} at {}:\n",
         round.number,
@@ -129,6 +174,14 @@ pub fn worker_message(pr: &PullRequest, round: &ReviewRound) -> String {
             name(s.kind),
             s.summary.as_deref().unwrap_or("failed")
         ));
+    }
+    if let Some(r) = &round.review {
+        for f in review::blocking(r, settings) {
+            out.push_str(&format!("\n  - {}", review::line(f)));
+        }
+        if let Some(url) = &r.url {
+            out.push_str(&format!("\n\nThe review is at {url}."));
+        }
     }
     if let Some(url) = &round.report_url {
         out.push_str(&format!("\n\nThe report with the logs is at {url}."));
@@ -145,6 +198,13 @@ fn cell(s: &str) -> String {
     html(&quark_redact::redact(s))
         .replace('|', "\\|")
         .replace(['\n', '\r'], " ")
+}
+
+/// A reviewer's Markdown, with no secrets, mentions or hidden comments.
+pub(super) fn prose(s: &str) -> String {
+    quark_redact::redact(s.trim())
+        .replace("<!--", "&lt;!--")
+        .replace('@', "@\u{200b}")
 }
 
 fn html(s: &str) -> String {
@@ -206,6 +266,7 @@ mod tests {
             carried: false,
             state,
             stages,
+            review: None,
             report_url: None,
             error: None,
             started_at: String::new(),
@@ -237,7 +298,11 @@ mod tests {
         assert!(text.contains("FAIL &lt;/pre&gt; @\u{200b}matt"), "{text}");
         assert!(!text.contains(&secret), "{text}");
         assert!(is_ours(&text));
-        assert_eq!(status_line(&r), "Round 2 failed: Checks");
+        let [verify, review] = &statuses(&r, true)[..] else {
+            panic!("two statuses")
+        };
+        assert_eq!(verify.description, "Round 2 failed: Checks");
+        assert_eq!(review.state, StatusState::Error);
     }
 
     #[test]

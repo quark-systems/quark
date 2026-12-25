@@ -1,7 +1,7 @@
 //! The review loop's rounds ([`crate::review_loop`]). Each change emits
 //! `pr.updated`, whose pull request lists them.
 
-use quark_systems::{PullRequest, ReviewRound, RoundStage, RoundState};
+use quark_systems::{PullRequest, ReviewRound, RoundReview, RoundStage, RoundState};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::pull_requests::{emit_pr, parse_enum, PrOwner};
@@ -9,9 +9,17 @@ use super::{new_id, Result, Store, StoreError};
 use crate::now_rfc3339;
 
 const ROUND_SELECT: &str = "SELECT id, number, head_sha, carried, state, stages, report_url, error,
-    started_at, completed_at FROM review_rounds";
+    started_at, completed_at, review,
+    (SELECT t.id FROM tasks t JOIN pull_requests p ON p.project_id = t.project_id
+      WHERE p.id = pull_request_id AND t.engine_id = review_task) FROM review_rounds";
 
 fn round_from_row(r: &Row) -> rusqlite::Result<ReviewRound> {
+    let mut review: Option<RoundReview> = r
+        .get::<_, Option<String>>(10)?
+        .and_then(|j| serde_json::from_str(&j).ok());
+    if let Some(review) = &mut review {
+        review.task_id = r.get(11)?;
+    }
     Ok(ReviewRound {
         id: r.get(0)?,
         number: r.get(1)?,
@@ -23,6 +31,7 @@ fn round_from_row(r: &Row) -> rusqlite::Result<ReviewRound> {
         error: r.get(7)?,
         started_at: r.get(8)?,
         completed_at: r.get(9)?,
+        review,
     })
 }
 
@@ -133,6 +142,7 @@ impl Store {
                                   WHERE pull_request_id = ?2), ?3, ?4, 'running', ?5)
                  ON CONFLICT (pull_request_id, head_sha) DO UPDATE SET
                      state = 'running', tries = tries + 1, error = NULL, completed_at = NULL,
+                     stages = '[]', review = NULL, review_task = NULL,
                      patch_id = excluded.patch_id, started_at = excluded.started_at
                  RETURNING id",
                 params![
@@ -182,13 +192,16 @@ impl Store {
             let now = now_rfc3339();
             tx.execute(
                 "INSERT INTO review_rounds (id, pull_request_id, number, head_sha, patch_id,
-                     carried, state, stages, report_url, started_at, completed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 1, 'passed', ?6, ?7, ?8, ?8)
+                     carried, state, stages, report_url, started_at, completed_at,
+                     review, review_task)
+                 SELECT ?1, ?2, ?3, ?4, ?5, 1, 'passed', ?6, ?7, ?8, ?8, review, review_task
+                 FROM review_rounds WHERE id = ?9
                  ON CONFLICT (pull_request_id, head_sha) DO UPDATE SET
                      number = excluded.number, patch_id = excluded.patch_id, carried = 1,
                      state = 'passed', stages = excluded.stages, error = NULL,
                      report_url = excluded.report_url, started_at = excluded.started_at,
-                     completed_at = excluded.completed_at",
+                     completed_at = excluded.completed_at, review = excluded.review,
+                     review_task = excluded.review_task",
                 params![
                     id,
                     pull_request_id,
@@ -197,7 +210,8 @@ impl Store {
                     patch_id,
                     serde_json::to_string(&round.stages)?,
                     round.report_url,
-                    now
+                    now,
+                    round.id
                 ],
             )?;
             emit_pr(tx, events, pull_request_id)?;
@@ -253,6 +267,64 @@ impl Store {
                 Some(pr) => emit_pr(tx, events, &pr),
                 None => Ok(()),
             }
+        })
+    }
+
+    /// Records how far a running round got: its steps so far, and its review
+    /// with the reviewer's engine task.
+    pub fn set_round_review(
+        &self,
+        id: &str,
+        stages: &[RoundStage],
+        review: &RoundReview,
+        task: Option<&str>,
+    ) -> Result<()> {
+        self.write(|tx, events| {
+            let pr: Option<String> = tx
+                .query_row(
+                    "UPDATE review_rounds SET stages = ?2, review = ?3,
+                         review_task = COALESCE(?4, review_task)
+                     WHERE id = ?1 RETURNING pull_request_id",
+                    params![
+                        id,
+                        serde_json::to_string(stages)?,
+                        serde_json::to_string(review)?,
+                        task
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match pr {
+                Some(pr) => emit_pr(tx, events, &pr),
+                None => Ok(()),
+            }
+        })
+    }
+
+    /// Records that the review posted for a round asks for changes, by its
+    /// forge id; `None` once it was dismissed.
+    pub fn set_change_request(&self, round_id: &str, review: Option<u64>) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "UPDATE review_rounds SET review_request = ?2 WHERE id = ?1",
+                params![round_id, review.map(|r| r as i64)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The reviews that still ask for changes on a pull request, as each
+    /// round's id and the review's forge id.
+    pub fn change_requests(&self, pull_request_id: &str) -> Result<Vec<(String, u64)>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id, review_request FROM review_rounds
+                 WHERE pull_request_id = ?1 AND review_request IS NOT NULL ORDER BY rowid",
+            )?;
+            let rows = stmt.query_map([pull_request_id], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)? as u64))
+            })?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
         })
     }
 

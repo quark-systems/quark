@@ -39,13 +39,26 @@ export interface Evidence {
 }
 /** One round of the review loop: Quark's verdict on one head of a pull request. */
 export type RoundState = "running" | "passed" | "failed" | "error";
-export type RoundStageKind = "checks" | "journeys" | "holdout";
+export type RoundStageKind = "checks" | "journeys" | "holdout" | "review";
+export type FindingSeverity = "blocking" | "suggestion";
+export interface ReviewFinding { severity: FindingSeverity; path?: string | null; line?: number | null; message: string }
+/** Another agent's review of the change, in a round. */
+export interface RoundReview {
+  /** The reviewer's worker, which can be opened; it is on no list. */
+  task_id?: string | null;
+  harness?: string | null; model?: string | null;
+  summary?: string | null; findings: ReviewFinding[];
+  /** The review on the pull request. */
+  url?: string | null;
+}
 export interface RoundStage { kind: RoundStageKind; state: GateState; summary?: string | null }
 export interface ReviewRound {
   id: string; number: number; head_sha: string;
   /** Nothing ran: this head only rebases a change an earlier round passed. */
   carried: boolean;
   state: RoundState; stages: RoundStage[];
+  /** Set from the moment the reviewer starts; absent from an older daemon. */
+  review?: RoundReview | null;
   /** The report on the pull request. */
   report_url?: string | null;
   /** Why it could not run (`error`). */

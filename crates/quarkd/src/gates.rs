@@ -24,7 +24,16 @@
 //!
 //! ```yaml
 //! verification:
-//!   loop: { enabled: true, post_to_pr: true, draft: true }
+//!   loop:
+//!     enabled: true
+//!     post_to_pr: true
+//!     draft: true
+//!     review:
+//!       enabled: true
+//!       reviewer: { harness: codex }   # absent: one of the Project's agents
+//!       cross_model: true
+//!       block_on: [blocking]
+//!       rules: review-rules.md         # in the Project repo
 //! ```
 //!
 //! Holdout tests live in the Project repo under `holdout/<source>/`, one
@@ -41,7 +50,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
-use quark_systems::ReviewLoopSettings;
+use quark_systems::{AgentConfig, FindingSeverity, ReviewLoopSettings, ReviewSettings};
 use serde::{Deserialize, Serialize};
 
 pub const CONFIG_SCHEMA: &str = quark_verify::GATES_SCHEMA;
@@ -75,6 +84,36 @@ struct LoopYaml {
     post_to_pr: Option<bool>,
     #[serde(default)]
     draft: Option<bool>,
+    #[serde(default)]
+    review: Option<ReviewYaml>,
+}
+
+/// `verification.loop.review`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewYaml {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    reviewer: Option<AgentConfig>,
+    #[serde(default)]
+    cross_model: Option<bool>,
+    #[serde(default)]
+    block_on: Option<Vec<FindingSeverity>>,
+    #[serde(default)]
+    rules: Option<String>,
+}
+
+impl ReviewYaml {
+    fn over(&self, base: ReviewSettings) -> ReviewSettings {
+        ReviewSettings {
+            enabled: self.enabled.unwrap_or(base.enabled),
+            reviewer: self.reviewer.clone().or(base.reviewer),
+            cross_model: self.cross_model.unwrap_or(base.cross_model),
+            block_on: self.block_on.clone().unwrap_or(base.block_on),
+            rules: self.rules.clone().or(base.rules),
+        }
+    }
 }
 
 impl LoopYaml {
@@ -83,6 +122,10 @@ impl LoopYaml {
             enabled: self.enabled.unwrap_or(base.enabled),
             post_to_pr: self.post_to_pr.unwrap_or(base.post_to_pr),
             draft: self.draft.unwrap_or(base.draft),
+            review: match &self.review {
+                Some(r) => r.over(base.review),
+                None => base.review,
+            },
         }
     }
 }
@@ -267,7 +310,8 @@ impl LoopRules {
             .iter()
             .find(cloned)
             .or_else(|| self.sources.iter().find(|s| s.name.to_lowercase() == name))
-            .map_or(self.project, |s| s.settings)
+            .map_or(&self.project, |s| &s.settings)
+            .clone()
     }
 }
 
@@ -279,14 +323,14 @@ pub fn loop_rules(project_yaml: &str) -> Result<LoopRules, String> {
     let project = doc
         .verification
         .and_then(|v| v.review_loop)
-        .map_or(default, |l| l.over(default));
+        .map_or(default.clone(), |l| l.over(default));
     let sources = doc
         .workspace
         .map(|w| w.sources)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|s| {
-            let settings = s.verification?.review_loop?.over(project);
+            let settings = s.verification?.review_loop?.over(project.clone());
             Some(SourceLoop {
                 name: s.name?,
                 url: s.url,

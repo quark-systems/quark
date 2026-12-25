@@ -319,6 +319,51 @@ pub struct HeadToVerify {
     pub base: String,
 }
 
+/// A review of a task's pull request, for [`EngineAdapter::start_review`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewRequest {
+    pub title: String,
+    pub brief: String,
+    /// The pull request's branch: the reviewer's worktree starts there.
+    pub branch: String,
+    pub reviewer: ReviewerChoice,
+}
+
+/// Who reviews.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewerChoice {
+    Agent(AgentConfig),
+    /// One of the Project's own agents. `cross_model` prefers another
+    /// harness than the author's, then another model.
+    Any {
+        cross_model: bool,
+    },
+}
+
+/// What a reviewer said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Review {
+    pub summary: String,
+    pub findings: Vec<quark_core::Finding>,
+}
+
+/// Where a review stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewStage {
+    /// With no harness, it waits for a host.
+    Running {
+        harness: Option<String>,
+        model: Option<String>,
+    },
+    Done {
+        review: Review,
+        harness: String,
+        model: Option<String>,
+    },
+    /// It ended with no review; why.
+    Failed(String),
+}
+
 #[async_trait]
 pub trait EngineAdapter: Send + Sync {
     /// Short name reported by `GET /v1/health`.
@@ -598,6 +643,30 @@ pub trait EngineAdapter: Send + Sync {
         Err(EngineError::Invalid(
             "this engine cannot run a repo's gates".into(),
         ))
+    }
+
+    /// Start an agent that reviews `task_id`'s pull request, ending any
+    /// earlier review of it still running. Returns the review task's id.
+    async fn start_review(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _request: &ReviewRequest,
+    ) -> Result<String, EngineError> {
+        Err(EngineError::Invalid(
+            "this engine cannot start a reviewer".into(),
+        ))
+    }
+
+    /// Where the review task `review` stands.
+    async fn review(&self, _ws: &WorkspaceRef, review: &str) -> Result<ReviewStage, EngineError> {
+        Err(EngineError::TaskNotFound(review.into()))
+    }
+
+    /// Stop the review task `review` and give its worktree back, with
+    /// whatever the reviewer left in it. Done already is fine.
+    async fn end_review(&self, _ws: &WorkspaceRef, _review: &str) -> Result<(), EngineError> {
+        Ok(())
     }
 
     /// The task's verification gate results, if its gates have run. Each
@@ -1033,6 +1102,11 @@ pub struct StubEngine {
     evidence: Mutex<HashMap<String, (Evidence, PathBuf)>>,
     /// Heads verified, in order.
     verified: Mutex<Vec<HeadToVerify>>,
+    /// Reviews asked for, in order.
+    reviews: Mutex<Vec<ReviewRequest>>,
+    /// What [`EngineAdapter::review`] answers next; the last one stays.
+    review_stages: Mutex<Vec<ReviewStage>>,
+    reviews_ended: Mutex<Vec<String>>,
     /// Current worker spawn per engine task id.
     spawns: Mutex<HashMap<String, EngineSpawn>>,
     /// Dispatch resolution per engine task id, or the error to fail with.
@@ -1090,13 +1164,25 @@ impl StubEngine {
             .push(entry);
     }
 
-    /// Gate results for an engine task, with artifacts under `dir`.
+    /// What each next look at a review finds, the last one from then on.
+    /// Without any, a review finds nothing wrong.
+    pub fn set_review(&self, stages: Vec<ReviewStage>) {
+        *self.review_stages.lock().unwrap() = stages;
+    }
+
+    /// The reviews started, and the ids of those ended.
+    pub fn reviews(&self) -> (Vec<ReviewRequest>, Vec<String>) {
+        let ended = self.reviews_ended.lock().unwrap().clone();
+        (self.reviews.lock().unwrap().clone(), ended)
+    }
+
     /// The heads [`EngineAdapter::verify_head`] ran on, in order. It answers
     /// with the evidence [`StubEngine::set_evidence`] set.
     pub fn verified(&self) -> Vec<HeadToVerify> {
         self.verified.lock().unwrap().clone()
     }
 
+    /// Gate results for an engine task, with artifacts under `dir`.
     pub fn set_evidence(&self, task_id: &str, evidence: Evidence, dir: PathBuf) {
         self.evidence
             .lock()
@@ -1357,6 +1443,38 @@ impl EngineAdapter for StubEngine {
         }
         self.verified.lock().unwrap().push(head.clone());
         self.gate_evidence(ws, task_id).await
+    }
+
+    async fn start_review(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        request: &ReviewRequest,
+    ) -> Result<String, EngineError> {
+        let mut reviews = self.reviews.lock().unwrap();
+        reviews.push(request.clone());
+        Ok(format!("review.{task_id}.{}", reviews.len()))
+    }
+
+    async fn review(&self, _ws: &WorkspaceRef, _review: &str) -> Result<ReviewStage, EngineError> {
+        let mut stages = self.review_stages.lock().unwrap();
+        Ok(match stages.len() {
+            0 => ReviewStage::Done {
+                review: Review {
+                    summary: "Fine.".into(),
+                    findings: Vec::new(),
+                },
+                harness: "codex".into(),
+                model: None,
+            },
+            1 => stages[0].clone(),
+            _ => stages.remove(0),
+        })
+    }
+
+    async fn end_review(&self, _ws: &WorkspaceRef, review: &str) -> Result<(), EngineError> {
+        self.reviews_ended.lock().unwrap().push(review.into());
+        Ok(())
     }
 
     async fn gate_evidence(

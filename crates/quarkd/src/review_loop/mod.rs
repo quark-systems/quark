@@ -7,8 +7,9 @@
 //!
 //! 1. makes the pull request a draft and sets `quark/verify` to pending;
 //! 2. runs the repo's gates on exactly that head;
-//! 3. posts the report and the status, and records `verify.round`;
-//! 4. marks the pull request ready when it passed, else tells the worker.
+//! 3. when they pass, has another agent review the change ([`review`]);
+//! 4. posts the report and the statuses, and records `verify.round`;
+//! 5. marks the pull request ready when it passed, else tells the worker.
 //!
 //! A head that has the change an earlier round passed (it was only rebased)
 //! keeps that verdict without running anything. A round that cannot run says
@@ -18,6 +19,7 @@
 mod claim;
 mod patch;
 pub mod report;
+mod review;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,11 +30,10 @@ use quark_systems::{
     Evidence, GateKind, GateState, PullRequest, PullRequestState, ReviewLoopSettings, ReviewRound,
     RoundStage, RoundStageKind, RoundState,
 };
-use quark_verify::health::VERIFY_STATUS;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::engine::{EngineAdapter, HeadToVerify, WorkspaceRef};
-use crate::forge::{Forge, NewStatus, StatusState};
+use crate::forge::Forge;
 use crate::gates::{self, LoopRules};
 use crate::pr_center::{owner_target, PrError};
 use crate::store::{PrOwner, Store, StoreError};
@@ -49,6 +50,9 @@ pub struct ReviewLoop {
     slots: Arc<Semaphore>,
     /// Tasks with a round running.
     claims: claim::Claims,
+    /// How often a running review is looked at, and how long it may take.
+    review_every: Duration,
+    review_for: Duration,
 }
 
 impl ReviewLoop {
@@ -64,6 +68,8 @@ impl ReviewLoop {
             log: None,
             slots: Arc::new(Semaphore::new(AT_ONCE)),
             claims: claim::Claims::default(),
+            review_every: review::EVERY,
+            review_for: review::AT_MOST,
         })
     }
 
@@ -72,6 +78,17 @@ impl ReviewLoop {
         let me = Arc::into_inner(self).expect("set up before it is shared");
         Arc::new(Self {
             log: Some((log, host)),
+            ..me
+        })
+    }
+
+    /// Look at a running review every `every`, and give up on it after
+    /// `at_most`.
+    pub fn with_review_times(self: Arc<Self>, every: Duration, at_most: Duration) -> Arc<Self> {
+        let me = Arc::into_inner(self).expect("set up before it is shared");
+        Arc::new(Self {
+            review_every: every,
+            review_for: at_most,
             ..me
         })
     }
@@ -102,13 +119,13 @@ impl ReviewLoop {
                     break;
                 };
                 // Claimed here, so the next tick does not start it again.
-                let Some(round) = self.begin(&owner, settings).await else {
+                let Some(round) = self.begin(&owner, &settings).await else {
                     continue;
                 };
                 let me = self.clone();
                 rounds.spawn(async move {
-                    me.round(&owner, settings, round).await;
-                    drop((claim, slot));
+                    me.round(&owner, &settings, round, Some(slot)).await;
+                    drop(claim);
                 });
             }
         }
@@ -118,8 +135,8 @@ impl ReviewLoop {
     pub async fn pass(&self) {
         self.release_drafts().await;
         for (owner, settings) in self.due().await {
-            if let Some(round) = self.begin(&owner, settings).await {
-                self.round(&owner, settings, round).await;
+            if let Some(round) = self.begin(&owner, &settings).await {
+                self.round(&owner, &settings, round, None).await;
             }
         }
     }
@@ -181,7 +198,7 @@ impl ReviewLoop {
 
     /// Starts the round on the pull request's head, unless its change
     /// already passed: then that verdict is carried to the head.
-    async fn begin(&self, owner: &PrOwner, settings: ReviewLoopSettings) -> Option<ReviewRound> {
+    async fn begin(&self, owner: &PrOwner, settings: &ReviewLoopSettings) -> Option<ReviewRound> {
         let pr = &owner.pull_request;
         let head = pr.head_sha.clone()?;
         let patch = self.patch_id(&pr.url, &head).await;
@@ -226,7 +243,15 @@ impl ReviewLoop {
         (!cut && now.sha.as_deref() == Some(head)).then(|| patch::id(&diff))
     }
 
-    async fn round(&self, owner: &PrOwner, settings: ReviewLoopSettings, round: ReviewRound) {
+    /// `slot` is given back once the gates ran: a review waits on another
+    /// machine, and dispatch has its own limits.
+    async fn round(
+        &self,
+        owner: &PrOwner,
+        settings: &ReviewLoopSettings,
+        round: ReviewRound,
+        slot: Option<OwnedSemaphorePermit>,
+    ) {
         let pr = &owner.pull_request;
         let (ws, task) = match owner_target(owner) {
             Ok(t) => t,
@@ -247,30 +272,71 @@ impl ReviewLoop {
             branch: pr.head_ref.clone().unwrap_or_default(),
             base: pr.base_ref.clone().unwrap_or_else(|| "main".into()),
         };
-        let evidence = match self.engine.verify_head(&ws, &task, &head).await {
+        let evidence = self.engine.verify_head(&ws, &task, &head).await;
+        drop(slot);
+        let evidence = match evidence {
             Ok(e) => e,
             Err(e) => {
-                tracing::warn!(pr = %pr.url, error = %e, "a review loop round could not run");
-                if let Some(round) = self
-                    .finish(&round, RoundState::Error, Vec::new(), Some(e.to_string()))
-                    .await
-                {
-                    self.set_status(pr, settings, &round).await;
-                }
+                self.could_not_run(pr, settings, &round, Vec::new(), e.to_string())
+                    .await;
                 return;
             }
         };
-        let stages = stages(evidence.as_ref());
+        let mut stages = stages(evidence.as_ref());
+        let mut found = None;
+        if settings.review.enabled {
+            let gates_passed = verdict(&stages) == RoundState::Passed;
+            let stage = |state, summary: Option<String>| RoundStage {
+                kind: RoundStageKind::Review,
+                state,
+                summary,
+            };
+            if gates_passed {
+                stages.push(stage(GateState::Running, None));
+                let run = review::Run {
+                    owner,
+                    ws: &ws,
+                    task: &task,
+                    head: &head,
+                    round: &round,
+                    stages: &stages,
+                };
+                let result = self.review(&run, &settings.review).await;
+                stages.pop();
+                match result {
+                    Ok(r) => {
+                        let blocking = review::blocking(&r, &settings.review).count();
+                        let state = match blocking {
+                            0 => GateState::Passed,
+                            _ => GateState::Failed,
+                        };
+                        stages.push(stage(state, Some(review::counts(&r, blocking))));
+                        found = Some(r);
+                    }
+                    Err(e) => {
+                        self.could_not_run(pr, settings, &round, stages, e).await;
+                        return;
+                    }
+                }
+            } else {
+                stages.push(stage(GateState::Skipped, None));
+            }
+        }
         let state = verdict(&stages);
         let Some(mut round) = self.finish(&round, state, stages, None).await else {
             return;
         };
-        self.set_status(pr, settings, &round).await;
         // A push while it ran: the next round judges the change as it is now.
         let current = match self.forge.pull_request_head(&pr.url).await {
             Ok(h) => h.sha.as_deref() == Some(round.head_sha.as_str()),
             Err(_) => true,
         };
+        if current && settings.post_to_pr {
+            if let Some(r) = &found {
+                self.post_review(pr, &mut round, r, &settings.review).await;
+            }
+        }
+        self.set_status(pr, settings, &round).await;
         if current && settings.post_to_pr {
             let logs = self.logs(&ws, &task, evidence.as_ref());
             match self
@@ -293,12 +359,31 @@ impl ReviewLoop {
             return;
         }
         if round.state == RoundState::Passed {
+            self.dismiss_requests(pr, round.number).await;
             self.mark_ready(pr).await;
             return;
         }
-        let message = report::worker_message(pr, &round);
+        let message = report::worker_message(pr, &round, &settings.review);
         if let Err(e) = self.engine.send_message(&ws, &task, &message).await {
             tracing::warn!(pr = %pr.url, error = %e, "worker not told of a failed round");
+        }
+    }
+
+    /// Ends a round that says nothing about the change.
+    async fn could_not_run(
+        &self,
+        pr: &PullRequest,
+        settings: &ReviewLoopSettings,
+        round: &ReviewRound,
+        stages: Vec<RoundStage>,
+        why: String,
+    ) {
+        tracing::warn!(pr = %pr.url, error = %why, "a review loop round could not run");
+        if let Some(round) = self
+            .finish(round, RoundState::Error, stages, Some(why))
+            .await
+        {
+            self.set_status(pr, settings, &round).await;
         }
     }
 
@@ -373,28 +458,20 @@ impl ReviewLoop {
     async fn set_status(
         &self,
         pr: &PullRequest,
-        settings: ReviewLoopSettings,
+        settings: &ReviewLoopSettings,
         round: &ReviewRound,
     ) {
         if !settings.post_to_pr {
             return;
         }
-        let status = NewStatus {
-            context: VERIFY_STATUS.into(),
-            state: match round.state {
-                RoundState::Running => StatusState::Pending,
-                RoundState::Passed => StatusState::Success,
-                RoundState::Failed => StatusState::Failure,
-                RoundState::Error => StatusState::Error,
-            },
-            description: report::status_line(round),
-        };
-        if let Err(e) = self
-            .forge
-            .set_status(&pr.url, &round.head_sha, &status)
-            .await
-        {
-            tracing::warn!(pr = %pr.url, error = %e, "commit status not set");
+        for status in report::statuses(round, settings.review.enabled) {
+            if let Err(e) = self
+                .forge
+                .set_status(&pr.url, &round.head_sha, &status)
+                .await
+            {
+                tracing::warn!(pr = %pr.url, error = %e, "commit status not set");
+            }
         }
     }
 

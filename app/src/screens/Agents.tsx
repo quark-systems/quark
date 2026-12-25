@@ -5,7 +5,7 @@
 import React, { KeyboardEvent, PointerEvent as ReactPointerEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Task } from "../api";
 import { go, href } from "../nav";
-import { refreshTask, useStore } from "../store";
+import { refreshTask, useStore, taskOf } from "../store";
 import { ago, isActive, STATES } from "../util";
 import { useLabels } from "../persona";
 import { CoordinatorMark, CountBadge, cx, StatusDot, taskTone } from "../ui";
@@ -45,7 +45,7 @@ export function Agents({ pid, worker, artifact, sideChat }: { pid: string; worke
 
   const open = worker && !panel.workers.includes(worker) ? [...panel.workers, worker] : panel.workers;
   const expanded = !!worker && panel.expanded;
-  const task = worker ? tasks[worker] : undefined;
+  const task = useStore((s) => (worker ? taskOf(s, worker) : undefined));
   const about = useMemo(() => worker ? { key: worker, title: task?.title ?? `this ${l.role("worker")}`, link: href({ name: "task", id: worker }) }
     : artifact ? { key: `artifact:${artifact}`, title: shownArtifact?.title ?? artifact, link: href({ name: "artifact", project: pid, slug: artifact }) }
     : null,
@@ -127,7 +127,7 @@ function TabCount({ pid, tab }: { pid: string; tab: PanelTab }) {
 
 /** An open worker's tab: its state, its title, and a close button. */
 function WorkerTab({ id, pid, on, onClose }: { id: string; pid: string; on: boolean; onClose: () => void }) {
-  const task = useStore((s) => s.tasks[id]);
+  const task = useStore((s) => taskOf(s, id));
   // Cleared workers are not in the store; fetch the title once.
   const [cleared, setCleared] = useState<Task | null>(null);
   useEffect(() => { if (!task) refreshTask(id).then((t) => setCleared(t), () => setCleared(null)); }, [id, task]);
@@ -274,7 +274,7 @@ function PanelResizer({ width, onWidth }: { width: number | null; onWidth: (w: n
 
 /** A worker's own link (`#/t/<id>`): its project's Agents tab with the worker open in the panel. */
 export function WorkerRoute({ id, children }: { id: string; children: (project: string) => React.ReactNode }) {
-  const task = useStore((s) => s.tasks[id]);
+  const task = useStore((s) => taskOf(s, id));
   const connected = useStore((s) => s.connected);
   const [found, setFound] = useState<null | "missing" | string>(null);
   useEffect(() => {

@@ -368,7 +368,7 @@ const verification = new Map(); // project id -> VerificationSettings
 function verificationOf(proj) {
   if (!verification.has(proj.id)) {
     verification.set(proj.id, {
-      revision: hex40(), error: null, review_loop: { enabled: false, post_to_pr: true, draft: true },
+      revision: hex40(), error: null, review_loop: { enabled: false, post_to_pr: true, draft: true, review: { enabled: true, reviewer: null, cross_model: true, block_on: ["blocking"], rules: null } },
       sources: proj.repos.map((r) => ({
         source: r.name,
         checks: r.name === "quark" ? [{ name: "test", run: "cargo test --workspace", timeout_s: 1800 }] : [],
@@ -421,7 +421,7 @@ function metricsOf(proj, days) {
   days = Math.min(90, Math.max(1, days));
   const day = 86400000, end = new Date(), start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate()) - (days - 1) * day);
   const per_day = Array.from({ length: days }, (_, i) => ({ date: new Date(start.getTime() + i * day).toISOString().slice(0, 10), done: 0, failed: 0 }));
-  const mine = [...tasks.values()].filter((t) => t.project_id === proj.id);
+  const mine = [...tasks.values()].filter((t) => t.project_id === proj.id && t.kind !== "review");
   let done = 0, failed = 0, i = 0;
   for (const t of mine) {
     if (t.state !== "done" && t.state !== "failed") continue;
@@ -681,7 +681,7 @@ function overviewOf(proj, since) {
   const counts = { working: 0, needs_decision: 0, blocked: 0, paused: 0, done: 0, failed: 0, cancelled: 0 };
   const open = new Set([...decisions.values()].filter((d) => d.project_id === proj.id && d.state === "open" && d.task_id).map((d) => d.task_id));
   const day = Date.now() - 86_400_000;
-  const list = [...tasks.values()].filter((t) => t.project_id === proj.id)
+  const list = [...tasks.values()].filter((t) => t.project_id === proj.id && t.kind !== "review")
     .map((t) => ({ t, state: open.has(t.id) ? "needs_decision" : PULSE[t.state] ?? "working" }))
     .filter(({ t, state }) => !(state === "done" || state === "failed" || state === "cancelled") || Date.parse(t.updated_at) > day);
   const live = list.map(({ t, state }) => {
@@ -1376,6 +1376,8 @@ function seed() {
     ["app/src-tauri/icons/32x32.png:head", fs.readFileSync(path.join(icons, "64x64.png"))],
     ["docs/flow.svg:head", Buffer.from(DIAGRAM.join("\n"))],
   ]));
+  // The review loop's reviewer: a worker on no list, opened from its round.
+  const reviewer = addTask(quark.id, { id: "t-reviewer", title: "Review PR #2 (round 2)", kind: "review", state: "done", harness: "codex", model: "gpt-5.5", state_note: "The check does what the task asked." }, { silent: true });
   PR("pr-1", quark, inReview, {
     number: 2, title: "OpenAPI check in CI", head_ref: "quark/openapi-check", base_ref: "main", diff: DIFFS[0] + IMAGES_DIFF + TREE_DIFF,
     body: "Fails CI when `api/openapi.json` is stale, so the app's types never drift from the daemon.",
@@ -1386,7 +1388,9 @@ function seed() {
         stages: [{ kind: "checks", state: "failed", summary: "test: failed (exit 101)" }, { kind: "holdout", state: "skipped", summary: null }],
         started_at: minutesAgo(70), completed_at: minutesAgo(65) },
       { id: "rnd-2", number: 2, head_sha: "9f1e2d3c4b", carried: false, state: "passed", error: null, report_url: "https://github.com/quark-systems/quark/pull/2#issuecomment-2",
-        stages: [{ kind: "checks", state: "passed", summary: "test: passed" }, { kind: "holdout", state: "passed", summary: "daemon-api: passed" }],
+        stages: [{ kind: "checks", state: "passed", summary: "test: passed" }, { kind: "holdout", state: "passed", summary: "daemon-api: passed" }, { kind: "review", state: "passed", summary: "1 suggestion" }],
+        review: { task_id: reviewer.id, harness: "codex", model: "gpt-5.5", summary: "The check does what the task asked.", url: "https://github.com/quark-systems/quark/pull/2#pullrequestreview-2",
+          findings: [{ severity: "suggestion", path: "scripts/openapi-check.sh", line: 12, message: "Print the diff when the file is stale, so the fix is clear from the log." }] },
         started_at: minutesAgo(50), completed_at: minutesAgo(45) },
     ],
   });
@@ -2371,7 +2375,7 @@ const server = http.createServer(async (req, res) => {
     const id = decodeURIComponent(r[1]);
     if (!projects.has(id)) return notFound(res);
     const all = url.searchParams.get("include_cleared") === "true";
-    return send(res, 200, [...tasks.values()].filter((t) => t.project_id === id && (all || !t.cleared_at)));
+    return send(res, 200, [...tasks.values()].filter((t) => t.project_id === id && t.kind !== "review" && (all || !t.cleared_at)));
   }
   // Like quarkd: clear each finished worker; one whose title mentions "unpushed" keeps its worktree.
   if ((r = m(/^\/v1\/projects\/([^/]+)\/tasks:clear$/)) && req.method === "POST") {

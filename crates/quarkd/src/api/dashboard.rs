@@ -124,8 +124,8 @@ async fn set_verification(
     let _one = crate::project_repo::COMMITTING.lock().await;
     let (bare, checkout) = (PathBuf::from(bare), PathBuf::from(root).join("project"));
     let (changes, revision) = (input.holdout.clone(), input.revision.clone());
-    let review_loop = input.review_loop;
-    let message = match (changes.is_empty(), review_loop) {
+    let review_loop = input.review_loop.clone();
+    let message = match (changes.is_empty(), &review_loop) {
         (true, _) => "Change the review loop",
         (false, None) => "Change holdout tests",
         (false, Some(_)) => "Change verification",
@@ -149,8 +149,8 @@ async fn set_verification(
                     ));
                 }
                 let mut body = settings::set_holdout(text, &changes).map_err(invalid)?;
-                if let Some(l) = review_loop {
-                    body = settings::set_review_loop(&body, l).map_err(invalid)?;
+                if let Some(l) = &review_loop {
+                    body = settings::set_review_loop(&body, l.clone()).map_err(invalid)?;
                 }
                 gates::compile(&body, &bare, &[]).map_err(invalid)?;
                 Ok(body)

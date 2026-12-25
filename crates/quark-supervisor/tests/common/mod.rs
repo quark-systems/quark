@@ -261,6 +261,7 @@ impl WorktreeProvider for GitWorktrees {
                 "-b",
                 &r.branch,
                 path.to_str().unwrap(),
+                r.base.as_deref().unwrap_or("HEAD"),
             ],
         );
         let wt = Worktree {

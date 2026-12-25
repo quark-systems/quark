@@ -2,6 +2,7 @@
 
 import { enc, req } from "./client";
 import { AgentConfig, DeliveryPolicy } from "./projects";
+import type { FindingSeverity } from "./pullRequests";
 import type { NewSecret, ProjectSecret, ProjectSecrets } from "../secrets";
 
 export interface GateCheck { name: string; run: string; timeout_s?: number | null }
@@ -9,7 +10,19 @@ export interface GateJourneys { start: string; url: string; dir?: string | null 
 /** Holdout tests run when `enabled` and there is at least one category under `holdout/<source>/`. */
 export interface HoldoutSettings { enabled: boolean; categories: string[]; timeout_s?: number | null }
 /** `project.yaml`'s `verification.loop`. */
-export interface ReviewLoopSettings { enabled: boolean; post_to_pr: boolean; draft: boolean }
+export interface ReviewLoopSettings {
+  enabled: boolean; post_to_pr: boolean; draft: boolean;
+  /** Absent from an older daemon. */
+  review?: ReviewSettings;
+}
+export interface ReviewSettings {
+  enabled: boolean;
+  /** Null: one of the project's own agents. */
+  reviewer?: AgentConfig | null;
+  /** Without a `reviewer`, prefer another agent than the author. */
+  cross_model: boolean;
+  block_on: FindingSeverity[]; rules?: string | null;
+}
 export interface SourceVerification {
   source: string; checks: GateCheck[]; journeys?: GateJourneys | null; holdout: HoldoutSettings;
   /** Set when the source overrides the project's. */

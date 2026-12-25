@@ -86,7 +86,9 @@ pub fn compute(
     let mut tasks: BTreeMap<&TaskId, TaskStory> = BTreeMap::new();
     let mut interventions = Interventions::default();
     for e in events {
-        let Some(task) = &e.task else { continue };
+        let Some(task) = e.task.as_ref().filter(|t| !t.is_review()) else {
+            continue;
+        };
         let story = tasks.entry(task).or_default();
         story.first_event.get_or_insert(e.ts);
         match e.kind.as_str() {

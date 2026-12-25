@@ -11,7 +11,7 @@
 use std::path::Path;
 
 use quark_systems::{
-    GateCheck, GateJourneys, HoldoutChange, HoldoutSettings, ReviewLoopSettings,
+    GateCheck, GateJourneys, HoldoutChange, HoldoutSettings, ReviewLoopSettings, ReviewSettings,
     SourceVerification, VerificationSettings,
 };
 use serde::Deserialize;
@@ -121,7 +121,7 @@ pub fn verification(bare: &Path) -> VerificationSettings {
                     .sources
                     .iter()
                     .find(|s| s.name == name)
-                    .map(|s| s.settings),
+                    .map(|s| s.settings.clone()),
                 source: name,
             })
         })
@@ -203,6 +203,19 @@ pub fn set_review_loop(project_yaml: &str, to: ReviewLoopSettings) -> Result<Str
         if value != default {
             l.insert(Value::from(key), Value::Bool(value));
         }
+    }
+    let mapping = |r: &ReviewSettings| match serde_yaml_ng::to_value(r) {
+        Ok(Value::Mapping(m)) => Ok(m),
+        Ok(_) => Err("review settings are not a mapping".to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    let (mut review, unset) = (mapping(&to.review)?, mapping(&default.review)?);
+    review.retain(|key, value| unset.get(key) != Some(value));
+    if let Some(Value::Mapping(agent)) = review.get_mut("reviewer") {
+        agent.retain(|_, value| !value.is_null());
+    }
+    if !review.is_empty() {
+        l.insert(Value::from("review"), Value::Mapping(review));
     }
     if l.is_empty() {
         v.remove("loop");
@@ -318,13 +331,26 @@ workspace:
         let on = ReviewLoopSettings {
             enabled: true,
             draft: false,
+            review: ReviewSettings {
+                reviewer: Some(quark_systems::AgentConfig {
+                    harness: "codex".into(),
+                    model: None,
+                    effort: None,
+                    pool: None,
+                }),
+                ..Default::default()
+            },
             ..Default::default()
         };
-        let text = set_review_loop(YAML, on).unwrap();
+        let text = set_review_loop(YAML, on.clone()).unwrap();
         assert_eq!(gates::loop_rules(&text).unwrap().project, on);
         assert!(!text.contains("post_to_pr"), "{text}");
+        assert!(
+            !text.contains("cross_model") && !text.contains("null"),
+            "{text}"
+        );
         assert!(text.contains("npm test"));
-        assert_eq!(set_review_loop(&text, on).unwrap(), text);
+        assert_eq!(set_review_loop(&text, on.clone()).unwrap(), text);
         let off = set_review_loop(&text, ReviewLoopSettings::default()).unwrap();
         assert!(!off.contains("loop"), "{off}");
     }

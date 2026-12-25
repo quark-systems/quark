@@ -18,6 +18,8 @@ export interface AppState {
   health: Health | null;
   projects: Record<string, Project>;
   tasks: Record<string, Task>;
+  /** The review loop's reviewers by id. On no list; a round links to its own. Read either kind with `taskOf`. */
+  reviewers: Record<string, Task>;
   decisions: Record<string, Decision>;
   /** Standing rules by id, revoked ones included, so the log can show what each decision was decided under. */
   rules: Record<string, StandingRule>;
@@ -78,7 +80,7 @@ export const NOTICES_KEPT = 50;
 
 export const initialState: AppState = {
   connected: false, asleep: false, saving: false, authExpired: false, instanceId: null, lastSeq: 0, error: null, health: null,
-  projects: {}, tasks: {}, decisions: {}, rules: {}, memoryProposals: {}, artifacts: {}, artifactComments: {}, chat: {}, outbox: {}, transcripts: {}, taskActivity: {}, dispatch: {},
+  projects: {}, tasks: {}, reviewers: {}, decisions: {}, rules: {}, memoryProposals: {}, artifacts: {}, artifactComments: {}, chat: {}, outbox: {}, transcripts: {}, taskActivity: {}, dispatch: {},
   pullRequests: {}, prsAvailable: null, prActivity: {}, merges: {},
   accounts: {}, accountOrder: [], accountsAvailable: null,
   collections: [], collectionsAvailable: null, preferences: { group_by_collection: true },
@@ -126,13 +128,18 @@ export function isPaused(): boolean {
   return state.asleep || state.authExpired;
 }
 
+/** A worker by id, the review loop's reviewers included. */
+export function taskOf(s: Pick<AppState, "tasks" | "reviewers">, id: string): Task | undefined {
+  return s.tasks[id] ?? s.reviewers[id];
+}
+
 /** The state without a deleted project and its workers, decisions and pull requests. */
 function withoutProject(s: AppState, id: unknown): AppState {
   if (typeof id !== "string" || !(id in s.projects)) return s;
   const keep = <T extends { project_id?: string | null }>(r: Record<string, T>) =>
     Object.fromEntries(Object.entries(r).filter(([, v]) => v.project_id !== id));
   const { [id]: _gone, ...projects } = s.projects;
-  return { ...s, projects, tasks: keep(s.tasks), decisions: keep(s.decisions), pullRequests: keep(s.pullRequests), artifacts: keep(s.artifacts) };
+  return { ...s, projects, tasks: keep(s.tasks), reviewers: keep(s.reviewers), decisions: keep(s.decisions), pullRequests: keep(s.pullRequests), artifacts: keep(s.artifacts) };
 }
 
 function upsertById<T extends { id: string | number }>(list: T[] | undefined, item: T): T[] {
@@ -155,11 +162,13 @@ export function applyEvent(s: AppState, e: DaemonEvent): AppState {
     case "project.deleted":
       return withoutProject(s, p?.id);
     case "task.created":
+      if (p.kind === "review") return { ...s, reviewers: { ...s.reviewers, [p.id]: p } };
       return { ...s, tasks: { ...s.tasks, [p.id]: { ...s.tasks[p.id], ...p } } };
     case "task.state_changed": {
       // quarkd sends `{ task, previous_state }`.
       const t = p?.task as Task | undefined;
       if (typeof t?.id !== "string") return s;
+      if (t.kind === "review") return { ...s, reviewers: { ...s.reviewers, [t.id]: t } };
       // A cleared worker leaves every list; the daemon keeps its history.
       if (t.cleared_at) {
         if (!(t.id in s.tasks)) return s;
@@ -447,7 +456,8 @@ export async function loadArchivedArtifacts(pid?: string): Promise<"ok" | "unava
 /** Loads one task. A cleared one is not added to the lists, but is returned. */
 export async function refreshTask(id: string): Promise<Task> {
   const t = await api.task(id);
-  if (!t.cleared_at) set({ tasks: { ...state.tasks, [t.id]: t } });
+  if (t.kind === "review") set({ reviewers: { ...state.reviewers, [t.id]: t } });
+  else if (!t.cleared_at) set({ tasks: { ...state.tasks, [t.id]: t } });
   return t;
 }
 

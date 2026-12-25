@@ -104,7 +104,8 @@ impl PrDiscovery {
             .retain(|(p, t, _), _| live.contains(&(p.clone(), t.clone())));
         for w in workers {
             // A worker host's worktree is not on this machine.
-            if w.assignment.host.is_some() || w.is_released() {
+            // A review task's branch starts at the pull request it reads.
+            if w.assignment.host.is_some() || w.is_released() || w.task.is_review() {
                 continue;
             }
             let Some(wt) = w.worktree.as_ref() else {

@@ -35,6 +35,9 @@ page lists every merged pull request.
 - A review loop for workers' pull requests. On each push Quark runs the project's verification gates, reports on the
   pull request and with a `quark/verify` status, keeps it a draft until a round passes, and sends a failure back to the
   worker. It is off until you turn it on in a project's Settings under Merging, because every push uses machine time.
+- In the review loop, another agent reviews each change once its checks pass. It posts its findings on the lines they
+  are about, and a blocking one fails the round and goes to the worker. By default it is a different agent than the one
+  that wrote the change; the project's Settings pick another, or turn the review off.
 - Coordinators are asked to link issues when one team waits on another: an issue that names another team's open issue,
   or a status report that names a team, says what is not linked yet and how to link it. A team can now read the other
   teams' issues to find the one it waits for, and `group` shows each team's links (quark#614).

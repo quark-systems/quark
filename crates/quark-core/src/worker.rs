@@ -11,6 +11,30 @@ use serde::{Deserialize, Serialize};
 
 use crate::{EventId, Result, TaskId};
 
+/// How much a review finding matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// Must be fixed before the change merges.
+    Blocking,
+    /// Worth doing; the change can merge without it.
+    Suggestion,
+}
+
+/// One thing a reviewer found in a change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finding {
+    pub severity: Severity,
+    /// Relative to the repo's root; `None` for the change as a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// In the file as the change leaves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// What is wrong and when it goes wrong.
+    pub message: String,
+}
+
 /// What a worker can say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tool", rename_all = "snake_case")]
@@ -55,6 +79,12 @@ pub enum WorkerMessage {
         /// stack's next one up comes next.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         more_pull_requests: Vec<String>,
+    },
+    /// A review task's whole result: what it found in the change.
+    Review {
+        summary: String,
+        #[serde(default)]
+        findings: Vec<Finding>,
     },
     /// A harness signal from hooks (`busy`, `turn_end`).
     Signal { signal: String },

@@ -2,7 +2,7 @@
 // newest first. Records stay after the task ends.
 import React, { useEffect, useState } from "react";
 import { DispatchRecord, DispatchStatus } from "../api";
-import { getState, loadAccounts, loadDispatch, useStore } from "../store";
+import { getState, loadAccounts, loadDispatch, useStore, taskOf } from "../store";
 import { href } from "../nav";
 import { ago, errText } from "../util";
 import { Unavailable } from "./Unavailable";
@@ -27,7 +27,7 @@ const STATUS: Record<DispatchStatus, { label: string; cls: string }> = {
 
 export function WhyThisAgent({ taskId }: { taskId: string }) {
   const records = useStore((s) => s.dispatch[taskId]) ?? NONE;
-  const projectId = useStore((s) => s.tasks[taskId]?.project_id);
+  const projectId = useStore((s) => taskOf(s, taskId)?.project_id);
   const [status, setStatus] = useState<"loading" | "ok" | "unavailable" | "error">("loading");
   const [err, setErr] = useState<string | null>(null);
 

@@ -1,8 +1,9 @@
 // The review loop's rounds on a PR: Quark's verdict on each head, newest first, for the side panel.
 import React, { useState } from "react";
-import type { PullRequest, ReviewRound } from "../api";
+import type { PullRequest, ReviewRound, RoundReview } from "../api";
 import { ago } from "../util";
 import { externalLink } from "../links";
+import { href } from "../nav";
 import { evidenceOutcome, GATE_LABEL } from "../prs";
 
 /** Rounds shown before "Show all": the latest says where the PR stands. */
@@ -53,7 +54,34 @@ function Round({ r, open, current }: { r: ReviewRound; open: boolean; current: b
               </span>
             );
           })}
+          {r.review && <Review r={r.review} />}
         </div>
+      )}
+    </div>
+  );
+}
+
+/** Who reviews or reviewed, and what they found: the blocking findings first. */
+function Review({ r }: { r: RoundReview }) {
+  const findings = [...r.findings].sort((a, b) => Number(b.severity === "blocking") - Number(a.severity === "blocking"));
+  const who = [r.harness, r.model].filter(Boolean).join(" · ") || "another agent";
+  return (
+    <div className="flex min-w-0 flex-col gap-1" data-testid="round-review">
+      <span className="break-words text-dim">
+        {r.summary ? "Reviewed by " : "Reviewing: "}
+        {r.task_id ? <a href={href({ name: "task", id: r.task_id })}>{who}</a> : who}
+        {r.url && <> · <a {...externalLink(r.url)}>Review</a></>}
+      </span>
+      {findings.length > 0 && (
+        <ul className="m-0 flex list-none flex-col gap-1 p-0">
+          {findings.map((f, i) => (
+            <li key={i} className="line-clamp-4 wrap-anywhere" title={f.message}>
+              <span className={f.severity === "blocking" ? "text-red" : "text-dim"}>{f.severity === "blocking" ? "Blocking" : "Suggestion"}</span>
+              {f.path && <span className="font-mono text-dim"> {f.path}{f.line ? `:${f.line}` : ""}</span>}
+              <span className="text-fg">: {f.message}</span>
+            </li>
+          ))}
+        </ul>
       )}
     </div>
   );

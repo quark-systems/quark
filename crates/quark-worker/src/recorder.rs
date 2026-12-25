@@ -317,6 +317,12 @@ fn validate(message: &WorkerMessage) -> Result<()> {
         WorkerMessage::Artifact { path, .. } => empty("path", path),
         WorkerMessage::Done { summary, .. } => empty("summary", summary),
         WorkerMessage::Signal { signal } => empty("signal", signal),
+        WorkerMessage::Review { summary, findings } => {
+            empty("summary", summary)?;
+            findings
+                .iter()
+                .try_for_each(|f| empty("message", &f.message))
+        }
     }
 }
 

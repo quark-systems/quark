@@ -37,8 +37,8 @@ use super::native_project::ProjectSetup;
 use super::native_verify::NativeVerify;
 use super::{
     EngineAdapter, EngineBrief, EngineError, EngineResolution, EngineSpawn, EngineTask,
-    FleetSnapshot, Hold, NewTask, SourceRepo, StatusEntry, StatusTail, TaskControl, TaskStart,
-    WorkspacePlan, WorkspaceRef, WorktreeRelease,
+    FleetSnapshot, Hold, NewTask, Review, ReviewRequest, ReviewStage, SourceRepo, StatusEntry,
+    StatusTail, TaskControl, TaskStart, WorkspacePlan, WorkspaceRef, WorktreeRelease,
 };
 
 /// `state_source` of every task this engine reports.
@@ -174,6 +174,16 @@ fn engine_error(e: CoreError) -> EngineError {
 pub const PARKED_NOTE: &str =
     "Parked while it waits. A message, failed checks or an answer wakes it.";
 
+/// Native tasks have no scout kind yet: all but the review loop's deliver a
+/// change.
+pub(super) fn kind_of(task: &TaskId) -> TaskKind {
+    if task.is_review() {
+        TaskKind::Review
+    } else {
+        TaskKind::Ship
+    }
+}
+
 fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>) -> EngineTask {
     let current = worker.current.as_ref();
     EngineTask {
@@ -182,8 +192,7 @@ fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>)
             .title
             .clone()
             .unwrap_or_else(|| worker.assignment.title.clone()),
-        // Native tasks have no scout kind yet: every one delivers a change.
-        kind: Some(TaskKind::Ship),
+        kind: Some(kind_of(&worker.task)),
         state: record.state,
         // An unhealthy worker's reason says more than its last message,
         // which it wrote before it stopped; so does a parked one's.
@@ -665,6 +674,53 @@ impl EngineAdapter for NativeEngine {
             .await
     }
 
+    async fn start_review(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+        request: &ReviewRequest,
+    ) -> Result<String, EngineError> {
+        self.dispatch()?
+            .start_review(ws, &task_id(task)?, request)
+            .await
+    }
+
+    async fn review(&self, ws: &WorkspaceRef, review: &str) -> Result<ReviewStage, EngineError> {
+        let (p, t) = (project(ws), task_id(review)?);
+        self.catch_up().await?;
+        let Some((record, worker)) = self.supervisor.task(&p, &t) else {
+            // Waiting for a host, or never dispatched.
+            return self.dispatch()?.review_waits(&p, &t).await;
+        };
+        let (harness, model) = match worker.current {
+            Some(g) => (g.harness, g.model),
+            None => (worker.assignment.harness, worker.assignment.model),
+        };
+        if let Some(review) = self.lines.review(&p, &t) {
+            return Ok(ReviewStage::Done {
+                review,
+                harness,
+                model,
+            });
+        }
+        Ok(if record.state.is_finished() {
+            let last = self.lines.last(&p, &t).map(|e| e.note);
+            ReviewStage::Failed(match last.filter(|n| !n.trim().is_empty()) {
+                Some(note) => format!("the reviewer ended without a review: {note}"),
+                None => "the reviewer ended without a review".into(),
+            })
+        } else {
+            ReviewStage::Running {
+                harness: Some(harness),
+                model,
+            }
+        })
+    }
+
+    async fn end_review(&self, ws: &WorkspaceRef, review: &str) -> Result<(), EngineError> {
+        self.dispatch()?.end_review(ws, &task_id(review)?).await
+    }
+
     async fn gate_evidence(
         &self,
         ws: &WorkspaceRef,
@@ -863,6 +919,7 @@ struct LinesInner {
     applied: Seq,
     lines: HashMap<Key, Vec<StatusEntry>>,
     questions: HashMap<(Key, String), String>,
+    reviews: HashMap<Key, Review>,
 }
 
 impl WorkerLines {
@@ -884,6 +941,14 @@ impl WorkerLines {
             .lines
             .get(&(project.clone(), task.clone()))?
             .last()
+            .cloned()
+    }
+
+    /// What the review task `task` found, once it said so.
+    pub fn review(&self, project: &ProjectId, task: &TaskId) -> Option<Review> {
+        self.lock()
+            .reviews
+            .get(&(project.clone(), task.clone()))
             .cloned()
     }
 
@@ -942,6 +1007,7 @@ pub fn status_entry(message: &WorkerMessage) -> Option<StatusEntry> {
                     .to_string(),
             },
         ),
+        WorkerMessage::Review { summary, .. } => ("review".into(), None, summary.clone()),
         WorkerMessage::Signal { .. } => return None,
     };
     let raw = match &key {
@@ -980,6 +1046,15 @@ impl ReadModel for WorkerLines {
             inner
                 .questions
                 .insert((key.clone(), k.clone()), question.clone());
+        }
+        if let WorkerMessage::Review { summary, findings } = &envelope.message {
+            inner.reviews.insert(
+                key.clone(),
+                Review {
+                    summary: summary.clone(),
+                    findings: findings.clone(),
+                },
+            );
         }
         if let Some(entry) = status_entry(&envelope.message) {
             inner.lines.entry(key).or_default().push(entry);

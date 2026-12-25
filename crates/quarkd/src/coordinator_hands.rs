@@ -937,6 +937,7 @@ fn group_text(
         let working = store
             .list_tasks(&p.id)?
             .iter()
+            .filter(|t| t.kind != Some(quark_systems::TaskKind::Review))
             .filter(|t| {
                 matches!(
                     t.state,

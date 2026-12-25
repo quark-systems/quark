@@ -115,6 +115,9 @@ pub struct WakeItem {
 
 /// The wake item `e` becomes, or `None` when it needs no judgment.
 pub fn judgment(e: &Event, away: &AwayState) -> Option<WakeItem> {
+    if e.task.as_ref().is_some_and(|t| t.is_review()) {
+        return None;
+    }
     let task_prefix = e
         .task
         .as_ref()

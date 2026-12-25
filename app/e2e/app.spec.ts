@@ -570,6 +570,13 @@ test("PR center: the review loop's rounds, newest first with its steps", async (
   await expect(rounds.nth(1)).toContainText("Round 1 failed");
   await expect(rounds.nth(1).getByRole("link", { name: "Report" })).toHaveAttribute("href", /issuecomment-1$/);
   if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/pr-rounds.png` });
+  // The round links to its reviewer, which is on no list of workers.
+  const review = rounds.first().getByTestId("round-review");
+  await expect(review).toContainText("scripts/openapi-check.sh:12");
+  await expect(page.getByText("Review PR #2 (round 2)")).toHaveCount(0);
+  await review.getByRole("link", { name: /codex/ }).click();
+  await expect(page).toHaveURL(/#\/t\/t-reviewer/);
+  await expect(page.getByText("Review PR #2 (round 2)").first()).toBeVisible();
   // A PR the loop never judged has no such panel.
   await open(page, "#/pr/pr-2");
   await expect(page.getByTestId("pr-evidence")).toBeVisible();
@@ -1535,7 +1542,9 @@ test("settings: grouped, searchable, filterable; a suggestion jumps to its setti
   await page.getByTestId("review-loop-draft").getByRole("switch").click();
   await expect(page.getByTestId("review-loop-draft").getByRole("switch")).toHaveAttribute("aria-checked", "false");
   s = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/settings")).json());
-  expect(s.verification.review_loop).toEqual({ enabled: true, post_to_pr: true, draft: false });
+  expect(s.verification.review_loop).toMatchObject({ enabled: true, post_to_pr: true, draft: false, review: { enabled: true, reviewer: null } });
+  const reviewer = page.getByLabel("Reviewer", { exact: true });
+  await expect(reviewer).toContainText("A different agent than the author");
   if (process.env.SHOTS) await page.getByTestId("setting-review-loop").screenshot({ path: `${process.env.SHOTS}/review-loop.png` });
   await page.getByTestId("review-loop-draft").getByRole("switch").click();
   await loop.click();
