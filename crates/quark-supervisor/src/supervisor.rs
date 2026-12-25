@@ -1735,12 +1735,16 @@ impl Supervisor {
     }
 
     /// Whether a done task's worktree should be offered back now: always the
-    /// first time, then once every [`RETRY_KEPT`].
-    fn give_back_due(&self, key: &Key, first: bool) -> bool {
+    /// first time, unless `later`, then once every [`RETRY_KEPT`].
+    fn give_back_due(&self, key: &Key, first: bool, later: bool) -> bool {
         let now = std::time::Instant::now();
         let mut tried = self.give_backs.lock().unwrap();
         match tried.get(key) {
-            Some(at) if !first && now.duration_since(*at) < RETRY_KEPT => false,
+            Some(at) if (!first || later) && now.duration_since(*at) < RETRY_KEPT => false,
+            None if later => {
+                tried.insert(key.clone(), now);
+                false
+            }
             _ => {
                 tried.insert(key.clone(), now);
                 true
@@ -2384,7 +2388,9 @@ impl Supervisor {
             // Done tasks are never relaunched, so their worktree goes back
             // to the pool. One with work that has not landed is kept, and
             // tried again every RETRY_KEPT; clearing the task asks at once.
-            if !self.give_back_due(key, w.released.is_none()) {
+            // A review's goes back only after that long: whoever asked for
+            // it reads the files it shows, then clears it.
+            if !self.give_back_due(key, w.released.is_none(), task.is_review()) {
                 return Ok(());
             }
             if let ReturnOutcome::Returned = self.give_back_locked(project, task, false).await? {

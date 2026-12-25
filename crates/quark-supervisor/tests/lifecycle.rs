@@ -569,6 +569,23 @@ async fn a_merged_task_gives_back_its_pre_squash_worktree_by_itself() {
 }
 
 #[tokio::test]
+async fn a_finished_reviews_worktree_waits_until_it_is_cleared() {
+    let env = Env::new();
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let (p, t) = ids("review.t1.1");
+    let w = sup.spawn(env.request("review.t1.1")).await.unwrap();
+    let path = w.worktree.unwrap().path;
+    sup.complete(&p, &t).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(sup.tick().await.unwrap().released, 0);
+    }
+    // The files it shows are still there to be read.
+    assert!(path.exists());
+    sup.discard_teardown(&p, &t).await.unwrap();
+    assert!(!path.exists());
+}
+
+#[tokio::test]
 async fn relaunch_switches_effort_and_tells_the_new_worker() {
     let env = Env::new();
     let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
