@@ -24,8 +24,8 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: inspector, drawer, details panel.
 - **Dock**: the box at the bottom of every screen but the Agents tab. It asks about what you are looking at: Enter starts a **side chat** about it, answered over the screen; ⌘↩ or **Send to coordinator** sends the coordinator a message about it instead, which waits for its turn to end.
   _Avoid_: chat bar, omnibox, prompt bar.
-- **Setup**: the page listing what this Mac still needs before Quark can run a project (tools, sign-ins), with a button for each fix Quark can make itself. It opens on its own the first time something is missing; the app menu reaches it after that.
-  _Avoid_: onboarding, wizard, doctor (in copy).
+- **Setup**: the page listing what Quark still needs before it can run a project (tools, sign-ins), with a button for each fix Quark can make itself. It opens on its own the first time something is missing; the app menu reaches it after that.
+  _Avoid_: onboarding, wizard, doctor (in copy), naming the machine (this Mac): Quark may run anywhere.
 - **System health**: whether Quark can do work right now: the light in the status bar (Healthy, a count of problems, or Workers can't start), the list of problems it opens, and a banner over the screen while something stops new workers, waits on you, or is being repaired. Each problem says what it means for your workers first; host names are only in its detail. The coordinator reads the same list.
   _Avoid_: status page, incidents, outage, doctor (in copy), disconnected (for a worker host being repaired).
 - **App menu**: the gear in the left list's head, for what belongs to the whole app rather than one project: Appearance, Group by collection, Show hidden projects, Connections, Updates and Setup.
@@ -91,9 +91,9 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
 - **Changes**: what a worker changed in its working copy, file by file.
   _Avoid_: diff (as a tab name), patch.
 
-- **Worker host**: a machine other than this Mac that workers can run on (a cloud machine or an SSH host), listed under Hosts.
+- **Worker host**: a machine other than Quark's own that workers can run on (a cloud machine or an SSH host), listed under Hosts.
   _Avoid_: remote, node, server, box, sandbox.
-- **Host token**: the token an account's workers sign in with on a worker host, where the account's login on this Mac does not reach. Set on Accounts; for Claude Code it comes from `claude setup-token`.
+- **Host token**: the token an account's workers sign in with on a worker host, where the account's login on this computer does not reach. Set on Accounts; for Claude Code it comes from `claude setup-token`.
   _Avoid_: setup token (except when naming the command), OAuth token, credential.
 - **GitHub token**: the token a project's workers on worker hosts clone, push and open PRs with, set in the project's Settings and used by no other project. Only its last four characters are shown.
   _Avoid_: PAT, access token, credential.

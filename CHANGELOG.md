@@ -6,6 +6,13 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
+## Unreleased
+
+### Fixed
+
+- The welcome in a new project, Setup, system health and project secrets no longer call the machine Quark runs on
+  "this Mac": it may be a Linux server.
+
 ## 0.5.0-beta.3
 
 ### Added
