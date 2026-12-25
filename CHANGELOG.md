@@ -43,6 +43,8 @@ page lists every merged pull request.
   the rest by words with `recall`, and a wake names the few memories that bear on it.
 - A memory proposal can say which memories it replaces. Replaced and forgotten memories go to an archive with their text,
   and can be put back.
+- The Memory screen shows what a project knows: an Atlas of memories by what they say, a River of what was learned when,
+  each memory's strength and lineage, the curator's proposals to accept or decline, the charter, and the archive.
 - A curator looks over each Project's memory at night and proposes what to merge, replace, retire, confirm or move to the
   docs, and a short charter every session reads first. It changes nothing until you accept, unless you let it archive.
 

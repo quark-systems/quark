@@ -2,7 +2,7 @@
 //! memories, shows what it proposes, and carries out what the user accepts.
 //! What it looks for is in [`crate::memory_curator`].
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
@@ -233,10 +233,12 @@ async fn look(state: &AppState, project_id: &str) -> Result<(), ApiError> {
         );
     }
     let seen = curator::fingerprint(&book);
+    let mut texts: BTreeMap<String, String> = book.into_iter().map(|e| (e.key, e.text)).collect();
+    texts.insert(String::new(), charter.unwrap_or_default().to_string());
     let pid = project_id.to_string();
     let made = db(state, move |s| {
         s.fill_memory_topics(&pid, &topics)?;
-        s.record_curation(&pid, &items, &note, &seen)
+        s.record_curation(&pid, &items, &texts, &note, &seen)
     })
     .await?;
     if status.auto_archive {
@@ -272,12 +274,33 @@ async fn accept(
 ) -> Result<(), ApiError> {
     let home = &state.layout.home;
     let live = state.beads.raw_memories(home, project_id).await?;
-    if let Some(k) = item
+    let (pid, id) = (project_id.to_string(), item.id.clone());
+    let (read, charter) = db(state, move |s| {
+        Ok((
+            s.curation_texts(&pid, &id)?,
+            s.memory_curator(&pid)?.charter,
+        ))
+    })
+    .await?;
+    let gone = item
         .keys
         .iter()
-        .chain(item.keep.iter())
+        .chain(&item.keep)
         .find(|k| !live.contains_key(*k))
-    {
+        .map(|k| format!("{k} is no longer one of the Project's memories"));
+    // A merge would write over what was corrected since, and the rest were
+    // judged on what the memory no longer says.
+    let changed = || {
+        read.iter().find_map(|(k, was)| {
+            if k.is_empty() {
+                let now = charter.as_ref().map_or("", |c| c.text.as_str());
+                return (now != was)
+                    .then(|| "the charter changed since the curator read it".into());
+            }
+            (live.get(k) != Some(was)).then(|| format!("{k} changed since the curator read it"))
+        })
+    };
+    if let Some(message) = gone.or_else(changed) {
         let (pid, id) = (project_id.to_string(), item.id.clone());
         db(state, move |s| {
             s.decide_curation(&pid, &id, CurationState::Lapsed, "curator")
@@ -286,7 +309,7 @@ async fn accept(
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "memory_changed",
-            format!("{k} is no longer one of the Project's memories"),
+            message,
         ));
     }
     let reason = match item.action {
@@ -340,7 +363,7 @@ async fn graduate(
     state: &AppState,
     project_id: &str,
     item: &CurationItem,
-    live: &std::collections::BTreeMap<String, String>,
+    live: &BTreeMap<String, String>,
 ) {
     let pid = project_id.to_string();
     let Ok(project) = db(state, move |s| s.get_project(&pid)).await else {
@@ -474,7 +497,7 @@ pub async fn run_curator(
     responses(
         (status = 200, body = MemoryCurator),
         (status = 404, body = ErrorBody),
-        (status = 409, body = ErrorBody, description = "`conflict`: already decided; `memory_changed`: a memory it names is gone")
+        (status = 409, body = ErrorBody, description = "`conflict`: already decided; `memory_changed`: a memory it names, or the charter, is gone or changed since")
     )
 )]
 pub async fn decide(

@@ -1111,7 +1111,7 @@ impl Beads {
     }
 
     /// Stores `text` as a new memory and returns its key, unique among the
-    /// Project's memories.
+    /// Project's memories and the ones in its archive, which stay as they were.
     pub async fn remember(
         &self,
         store: &Store,
@@ -1121,7 +1121,12 @@ impl Beads {
     ) -> Result<String, BeadsError> {
         let dir = Self::ready_dir(home, project_id)?;
         let raw: BTreeMap<String, serde_json::Value> = self.json(&dir, &["memories"]).await?;
-        let key = memory_key(text, |k| raw.contains_key(k));
+        let book = store
+            .memory_book(project_id)
+            .map_err(|e| BeadsError::Invalid(e.to_string()))?;
+        let key = memory_key(text, |k| {
+            raw.contains_key(k) || book.iter().any(|e| e.key == k)
+        });
         self.bd(&dir, &["remember", "--key", &key, "--", text], &[])
             .await?;
         self.commit(&dir).await;

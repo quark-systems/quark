@@ -1,0 +1,52 @@
+/* The Memory screen's Atlas, River and Curator, and a memory's standing and lineage. */
+.mem-views { flex: none; padding: 10px 16px; border-bottom: 1px solid var(--line); overflow-x: auto; }
+
+.mem-atlas { height: 100%; display: grid; grid-template: "tools tools" auto "sky detail" minmax(0, 1fr) "key detail" auto / minmax(0, 1fr) 360px; }
+.mem-atlas-tools { grid-area: tools; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+.mem-atlas-tools .mem-search { width: 200px; }
+.mem-atlas-sky { grid-area: sky; position: relative; overflow: hidden; min-height: 0; }
+.mem-atlas-sky > svg { position: absolute; inset: 0; }
+.mem-atlas-detail { grid-area: detail; border-left: 1px solid var(--line); overflow-y: auto; min-width: 0; }
+.mem-atlas-key { grid-area: key; display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 10px 16px; min-width: 0; }
+.mem-dot { cursor: pointer; outline: none; transition: opacity var(--motion-feedback-duration) var(--motion-ease-out); }
+.mem-dot:focus-visible circle:last-child { stroke: var(--fg); stroke-width: 3; }
+.mem-topic { position: absolute; transform: translateX(-50%); font: 600 12px/18px var(--sans); color: var(--fg); -webkit-text-stroke: 4px var(--bg); paint-order: stroke; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mem-topic-mark { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 220px; color: var(--fg-dim); }
+.mem-topic-mark i { flex: none; width: 9px; height: 9px; border-radius: 3px; }
+
+.mem-river { height: 100%; display: flex; flex-direction: column; padding: 14px 16px; gap: 8px; }
+.mem-river > p { margin: 0; color: var(--fg-dim); }
+.mem-river-chart { flex: 1; min-height: 160px; max-height: 460px; position: relative; overflow: hidden; }
+.mem-river-chart > svg { position: absolute; inset: 0; }
+.mem-river .mem-atlas-key { padding: 0; }
+.mem-axis { font: 11px var(--sans); fill: var(--fg-dim); }
+
+.mem-curator { max-width: 780px; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+.mem-card { border: 1px solid var(--line); border-radius: 12px; background: var(--surface-1); padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.mem-card.agent { border-color: color-mix(in srgb, var(--violet) 35%, var(--line)); }
+.mem-card p { margin: 0; overflow-wrap: anywhere; }
+.mem-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.mem-setting { display: flex; gap: 10px; align-items: center; }
+.mem-change { border-top: 1px solid var(--line); padding-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.mem-change-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
+.mem-change-foot > .small-text { flex: 1 1 200px; overflow-wrap: anywhere; }
+.mem-said { display: flex; flex-direction: column; gap: 2px; padding-left: 10px; border-left: 2px solid var(--line-2); overflow-wrap: anywhere; }
+.mem-said.gone { border-left-style: dashed; color: var(--fg-dim); }
+.mem-charter { overflow-wrap: anywhere; }
+.mem-decided { display: grid; grid-template-columns: 70px minmax(0, 1fr) auto; gap: 10px; }
+
+.mem-strength { height: 6px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
+.mem-strength i { display: block; height: 100%; border-radius: 999px; background: var(--blue); }
+.mem-standing-edit { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 4px; }
+.mem-standing-edit label { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 12px; color: var(--fg-dim); }
+.mem-lineage { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.mem-lineage li { display: flex; flex-direction: column; gap: 2px; padding: 0 0 12px 16px; border-left: 2px solid var(--line-2); position: relative; overflow-wrap: anywhere; }
+.mem-lineage li::before { content: ""; position: absolute; left: -5px; top: 5px; width: 8px; height: 8px; border-radius: 50%; background: var(--bg); border: 1px solid var(--fg-dim); box-sizing: border-box; }
+.mem-lineage li.now { border-left-color: transparent; padding-bottom: 0; }
+.mem-lineage li.now::before { background: var(--accent); border-color: var(--accent); }
+.mem-lineage li.old { color: var(--fg-dim); }
+
+@media (max-width: 900px) {
+  .mem-atlas { grid-template: "tools" auto "sky" minmax(240px, 1fr) "key" auto "detail" minmax(0, 1fr) / minmax(0, 1fr); }
+  .mem-atlas-detail { border-left: 0; border-top: 1px solid var(--line); }
+}

@@ -24,6 +24,8 @@ export interface MemoryProposal {
   /** What accepting does: add a memory, revise the memory `target` to `text`, or forget `target`. */
   change?: MemoryChange;
   target?: string | null;
+  /** The memories accepting it moves to the archive, by key. */
+  replaces?: string[];
   /** Why the coordinator proposed a revision or a forget. */
   reason?: string | null;
 }
@@ -47,6 +49,37 @@ export interface UserMemoryEntry {
   promoted_at?: string | null; promoted_by?: string | null;
 }
 
+/** Rules never fade; facts, gotchas and snapshots do, the last within weeks. */
+export type MemoryKind = "rule" | "fact" | "gotcha" | "snapshot";
+export interface MemoryDetails {
+  kind: MemoryKind; topic: string | null;
+  /** 0 to 1: how much it still counts. */
+  strength: number;
+  valid_from: string; verified_at: string | null; reads: number; last_read: string | null;
+  used_in: string[]; replaced: string[];
+}
+export type MemoryArchiveReason = "superseded" | "merged" | "expired" | "moved_to_docs" | "forgotten";
+/** A memory no agent gets any more, kept with its text. */
+export interface ArchivedMemory {
+  key: string; value: string; kind: MemoryKind; topic: string | null; reason: MemoryArchiveReason;
+  superseded_by: string | null; valid_from: string; valid_to: string; reads: number;
+}
+/** Where the memories stand on the Atlas; x and y run from 0 to 1. */
+export interface MemoryMap {
+  points: { key: string; x: number; y: number }[];
+  topics: { topic: string; memories: number; x: number; y: number }[];
+}
+export type CurationAction = "supersede" | "merge" | "expire" | "verify" | "graduate" | "charter";
+export interface CurationItem {
+  id: string; action: CurationAction; keys: string[]; keep: string | null; text: string | null; why: string;
+  state: "proposed" | "accepted" | "declined" | "lapsed"; created_at: string; decided_at: string | null; decided_by: string | null;
+}
+export interface MemoryCurator {
+  enabled: boolean; auto_archive: boolean; running: boolean; last_run: string | null; last_note: string | null;
+  charter: { text: string; updated_at: string; updated_by: string } | null;
+  items: CurationItem[];
+}
+
 export const memoryApi = {
   memoryProposals: (pid: string, state?: MemoryProposalState) =>
     req<MemoryProposal[]>("GET", `/v1/projects/${enc(pid)}/memory/proposals` + (state ? `?state=${state}` : "")),
@@ -64,5 +97,17 @@ export const memoryApi = {
   /** Copies the entry into user-level memory; promoting it again returns the same copy. */
   promoteMemoryEntry: (pid: string, entryId: string, promoted_by?: string | null) =>
     req<UserMemoryEntry>("POST", `/v1/projects/${enc(pid)}/memory/${enc(entryId)}:promote`, { promoted_by: promoted_by ?? null }),
+  memoryArchive: (pid: string) => req<ArchivedMemory[]>("GET", `/v1/projects/${enc(pid)}/memory/archive`),
+  restoreMemory: (pid: string, key: string) => req<void>("POST", `/v1/projects/${enc(pid)}/memory/archive/${enc(key)}/restore`),
+  memoryMap: (pid: string) => req<MemoryMap>("GET", `/v1/projects/${enc(pid)}/memory/map`),
+  memoryCurator: (pid: string) => req<MemoryCurator>("GET", `/v1/projects/${enc(pid)}/memory/curator`),
+  updateMemoryCurator: (pid: string, body: { enabled?: boolean; auto_archive?: boolean }) =>
+    req<MemoryCurator>("PATCH", `/v1/projects/${enc(pid)}/memory/curator`, body),
+  /** Starts a run in the background; `beads.changed` follows when it is done. */
+  runMemoryCurator: (pid: string) => req<MemoryCurator>("POST", `/v1/projects/${enc(pid)}/memory/curator/run`),
+  decideCuration: (pid: string, body: { accept?: string[]; decline?: string[] }) =>
+    req<MemoryCurator>("POST", `/v1/projects/${enc(pid)}/memory/curator/decide`, body),
+  /** At most 8 KB; empty removes it. */
+  writeMemoryCharter: (pid: string, text: string) => req<MemoryCurator>("PUT", `/v1/projects/${enc(pid)}/memory/charter`, { text }),
   userMemory: () => req<UserMemoryEntry[]>("GET", "/v1/memory"),
 };

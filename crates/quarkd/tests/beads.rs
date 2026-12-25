@@ -747,6 +747,10 @@ async fn the_curator_proposes_and_only_the_user_changes_memory() {
     let (_, mems) = call(&h.app, "GET", &list, None).await;
     assert_eq!(mems.as_array().unwrap().len(), 4);
     assert_eq!(mems[0]["details"]["topic"], "ci", "{mems}");
+    let map = format!("/v1/projects/{pid}/memory/map");
+    let (_, map) = call(&h.app, "GET", &map, None).await;
+    assert_eq!(map["points"].as_array().unwrap().len(), 4, "{map}");
+    assert_eq!(map["topics"][0]["topic"], "ci");
 
     let decide = format!("/v1/projects/{pid}/memory/curator/decide");
     let id = |i: usize| items[i]["id"].clone();
@@ -796,6 +800,33 @@ async fn the_curator_proposes_and_only_the_user_changes_memory() {
         .map(|i| i["action"].as_str().unwrap())
         .collect();
     assert_eq!(open, ["graduate"], "{s}");
+
+    // One corrected since the curator read it is not decided on its old text.
+    let stale = s["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["state"] == "proposed")
+        .unwrap()["id"]
+        .clone();
+    let fixed = "Run the gates before every push.";
+    h.state
+        .beads
+        .put_memory(&h.store, h.home.path(), &pid, "gates", fixed)
+        .await
+        .unwrap();
+    let (status, e) = call(&h.app, "POST", &decide, Some(json!({"accept": [stale]}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{e}");
+    assert_eq!(e["error"]["code"], "memory_changed", "{e}");
+
+    // A new memory never takes the key, and so the text, of an archived one.
+    let key = h
+        .state
+        .beads
+        .remember(&h.store, h.home.path(), &pid, "Port B")
+        .await
+        .unwrap();
+    assert_eq!(key, "port-b-2");
 }
 
 /// `bd --json` in the Project's database.

@@ -116,8 +116,17 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: verification loop, auto-review, CI (that is the repository's own).
 - **Round**: one pass of the review loop on one push, numbered from 1 on each pull request. It passed, failed or could not run.
   _Avoid_: run, iteration, attempt.
-- **Memory**: what the project learned and every agent reads.
+- **Memory**: what the project learned and agents are told when it bears on their work. Each has a kind (rule, how it works, gotcha, snapshot), a topic and a strength that fades with age, except a rule's.
   _Avoid_: learnings, notes, knowledge base.
+- **Charter**: the few rules and facts every coordinator and worker of a project is told first. At most 8 KB; a team reads its program office's before its own.
+  _Avoid_: core memory, system prompt, preamble.
+- **Curator**: what looks after a project's memory at night: it proposes what to replace, merge, retire, confirm or move to the docs, and a charter. Nothing changes until you accept.
+  _Avoid_: cleaner, dreaming, garbage collection.
+- **Archive**: the memories agents no longer get, each with why and what took its place. Any of them can be restored.
+  _Avoid_: trash, deleted, history.
+- **Atlas**: the project's memories as dots, those that say similar things near each other.
+- **River**: what the project learned over time, by topic.
+- **Lineage**: what one memory took the place of, oldest first.
 - **Library**: a project's tab of artifacts, as a grid of cards, pinned first.
   _Avoid_: files, documents (as the tab's name), assets, canvas.
 - **Artifact**: a document, page, diagram, image, data or other file that the coordinator, a worker or you put in the library for people to read. It opens beside the coordinator; Expand shows it at full width. Its types: Document, Page (an interactive HTML page, shown sandboxed), Diagram, Image, Data, File.

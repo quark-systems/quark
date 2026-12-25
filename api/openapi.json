@@ -7747,7 +7747,7 @@
             }
           },
           "409": {
-            "description": "`conflict`: already decided; `memory_changed`: a memory it names is gone",
+            "description": "`conflict`: already decided; `memory_changed`: a memory it names, or the charter, is gone or changed since",
             "content": {
               "application/json": {
                 "schema": {
@@ -7798,6 +7798,56 @@
           },
           "409": {
             "description": "`no_beads`, or `running` already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/memory/map": {
+      "get": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "Where the Project's memories stand on a map of what they say, for the\napp's Atlas.",
+        "operationId": "memory_map",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryMap"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`no_beads`",
             "content": {
               "application/json": {
                 "schema": {
@@ -21233,6 +21283,49 @@
           "snapshot"
         ]
       },
+      "MemoryMap": {
+        "type": "object",
+        "description": "Where the memories in force stand on a map of what they say. Both ways\nrun from 0 to 1.",
+        "required": [
+          "points",
+          "topics"
+        ],
+        "properties": {
+          "points": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemoryPoint"
+            }
+          },
+          "topics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemoryTopicPlace"
+            }
+          }
+        }
+      },
+      "MemoryPoint": {
+        "type": "object",
+        "required": [
+          "key",
+          "x",
+          "y"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "x": {
+            "type": "number",
+            "format": "double"
+          },
+          "y": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
       "MemoryProposal": {
         "type": "object",
         "description": "A learning from a finished task, waiting for review before it becomes\nProject memory.",
@@ -21373,6 +21466,34 @@
             "format": "int32",
             "description": "Proposals waiting for review.",
             "minimum": 0
+          }
+        }
+      },
+      "MemoryTopicPlace": {
+        "type": "object",
+        "description": "The middle of a topic's memories.",
+        "required": [
+          "topic",
+          "memories",
+          "x",
+          "y"
+        ],
+        "properties": {
+          "memories": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "topic": {
+            "type": "string"
+          },
+          "x": {
+            "type": "number",
+            "format": "double"
+          },
+          "y": {
+            "type": "number",
+            "format": "double"
           }
         }
       },

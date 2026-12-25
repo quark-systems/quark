@@ -63,6 +63,7 @@ pub mod memory_book;
 pub mod memory_curator;
 pub mod memory_embed;
 pub mod memory_guard;
+pub mod memory_map;
 pub mod metrics;
 pub mod native;
 pub mod native_coordinator;

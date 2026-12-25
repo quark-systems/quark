@@ -12,9 +12,9 @@ use quark_systems::{
     AcceptIssueDraft, ArchivedMemory, BeadsMemory, BeadsState, BeadsStatus, DraftMessage,
     DraftRole, DraftText, ErrorBody, Issue, IssueDetail, IssueDraft, IssueDraftState, IssueLink,
     IssueMigration, IssueMigrationReport, IssuePatch, IssueProviderKind, IssueRelabel,
-    IssueRelabelReport, IssueTracking, IssueTrackingStatus, MemoryArchiveReason, NewIssue,
-    NewIssueComment, SyncDirection, SyncRule, TrackerHealth, UpdateMemoryDetails, WriteIssueDraft,
-    WriteSyncRules,
+    IssueRelabelReport, IssueTracking, IssueTrackingStatus, MemoryArchiveReason, MemoryMap,
+    NewIssue, NewIssueComment, SyncDirection, SyncRule, TrackerHealth, UpdateMemoryDetails,
+    WriteIssueDraft, WriteSyncRules,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -750,6 +750,42 @@ pub async fn memory_archive(
     ))
 }
 
+/// Where the Project's memories stand on a map of what they say, for the
+/// app's Atlas.
+#[utoipa::path(
+    get,
+    path = "/v1/projects/{id}/memory/map",
+    tag = "memory",
+    params(("id" = String, Path, description = "Project id")),
+    responses(
+        (status = 200, body = MemoryMap),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody, description = "`no_beads`")
+    )
+)]
+pub async fn memory_map(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<MemoryMap>, ApiError> {
+    project(&state, &id).await?;
+    // Also answers `no_beads`, and brings the book up to what Beads holds.
+    state
+        .beads
+        .memories(&state.store, &state.layout.home, &id)
+        .await?;
+    let entries = db(&state, move |s| s.memory_book(&id)).await?;
+    let map = tokio::task::spawn_blocking(move || {
+        let live: Vec<_> = entries
+            .into_iter()
+            .filter(|e| e.archived.is_none())
+            .collect();
+        crate::memory_map::place(&live)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(map))
+}
+
 /// Put an archived memory back in force, as it was.
 #[utoipa::path(
     post,
@@ -1238,6 +1274,7 @@ pub(super) async fn ready(state: &AppState, project_id: &str) -> bool {
         forget_memory,
         update_memory,
         memory_archive,
+        memory_map,
         restore_memory,
         list_drafts,
         start_draft,
@@ -1305,6 +1342,7 @@ pub(super) fn router() -> axum::Router<AppState> {
             delete(forget_memory).patch(update_memory),
         )
         .route("/v1/projects/{id}/memory/archive", get(memory_archive))
+        .route("/v1/projects/{id}/memory/map", get(memory_map))
         .route(
             "/v1/projects/{id}/memory/archive/{key}/restore",
             post(restore_memory),

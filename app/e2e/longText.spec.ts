@@ -50,6 +50,24 @@ for (const width of [1400, 1024]) for (const [name, hash, ready] of SCREENS) {
   });
 }
 
+for (const width of [1400, 1024]) test(`long text stays inside its box at ${width}px: memory atlas, river and curator`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 900 });
+  const topic = "iris-gateway-agentic-presign-route-release-and-rollout-to-development";
+  await page.request.post(`${DAEMON}/mock/projects/longtext/memory/curated`, { data: {
+    memories: [0, 3, 9].map((days) => ({ key: `the-iris-gateway-presign-route-needs-a-bearer-token-${width}-${days}`, value: `${topic} `.repeat(4), topic: `${topic}-${days}`, days })),
+    items: [{ action: "expire", keys: [`the-iris-gateway-presign-route-needs-a-bearer-token-${width}-9`], why: `${topic} `.repeat(4) }],
+  } });
+  await open(page, "#/p/longtext/memory");
+  for (const [view, ready] of [["atlas", "atlas-topic"], ["river", "memory-river"], ["curator", "memory-curator"]]) {
+    await page.getByTestId(`memory-view-${view}`).click();
+    await expect(page.getByTestId(ready).first()).toBeVisible();
+    await page.waitForTimeout(300);
+    const found = await findOverflows(page);
+    await page.screenshot({ path: `test-results/long-text-${width}-memory-${view}.png` });
+    expect(found, JSON.stringify(found, null, 1)).toEqual([]);
+  }
+});
+
 test("long text stays inside its box: merge plan", async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 900 });
   await page.route(`${DAEMON}/v1/projects/longtext/transfer`, async (r) => {
