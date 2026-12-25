@@ -15,6 +15,7 @@
 //! nothing about the change: its status says so, and it is tried again a few
 //! times.
 
+mod claim;
 mod patch;
 pub mod report;
 
@@ -46,6 +47,8 @@ pub struct ReviewLoop {
     forge: Arc<dyn Forge>,
     log: Option<(Arc<dyn EventLog>, HostId)>,
     slots: Arc<Semaphore>,
+    /// Tasks with a round running.
+    claims: claim::Claims,
 }
 
 impl ReviewLoop {
@@ -60,6 +63,7 @@ impl ReviewLoop {
             forge,
             log: None,
             slots: Arc::new(Semaphore::new(AT_ONCE)),
+            claims: claim::Claims::default(),
         })
     }
 
@@ -89,6 +93,11 @@ impl ReviewLoop {
             }
             self.release_drafts().await;
             for (owner, settings) in self.due().await {
+                // The rounds of one task share its files and its evidence, so
+                // a push meanwhile waits for the round that runs.
+                let Some(claim) = self.claims.claim(&owner.pull_request) else {
+                    continue;
+                };
                 let Ok(slot) = self.slots.clone().try_acquire_owned() else {
                     break;
                 };
@@ -99,7 +108,7 @@ impl ReviewLoop {
                 let me = self.clone();
                 rounds.spawn(async move {
                     me.round(&owner, settings, round).await;
-                    drop(slot);
+                    drop((claim, slot));
                 });
             }
         }
@@ -144,7 +153,7 @@ impl ReviewLoop {
     }
 
     /// Marks ready the drafts the loop left when it, or its drafts, were
-    /// turned off.
+    /// turned off, and the ones that passed when the forge did not answer.
     async fn release_drafts(&self) {
         let drafts = match self.db(|s| s.drafts_with_rounds()).await {
             Ok(d) => d,
@@ -159,6 +168,14 @@ impl ReviewLoop {
             if !(settings.enabled && settings.draft) {
                 self.set_draft(pr, false).await;
             }
+        }
+        match self.db(|s| s.drafts_owed_ready()).await {
+            Ok(owed) => {
+                for pr in &owed {
+                    self.mark_ready(pr).await;
+                }
+            }
+            Err(e) => tracing::error!(error = %e, "listing passed drafts failed"),
         }
     }
 
@@ -308,8 +325,11 @@ impl ReviewLoop {
     }
 
     /// Marks a passed pull request ready, whoever made it a draft: its
-    /// worker said it is done, and its round passed.
+    /// worker said it is done, and its round passed. Tried again on the next
+    /// pass until the forge does it; after that a person may make it a draft
+    /// again.
     async fn mark_ready(&self, pr: &PullRequest) {
+        self.owe_ready(pr, true).await;
         let id = pr.id.clone();
         // The draft may have been made in this very round.
         let draft = match self.forge.pull_request(&pr.url).await {
@@ -319,14 +339,21 @@ impl ReviewLoop {
                 .await
                 .is_ok_and(|p| p.state == PullRequestState::Draft),
         };
-        if draft {
-            self.set_draft(pr, false).await;
+        if !draft || self.set_draft(pr, false).await {
+            self.owe_ready(pr, false).await;
+        }
+    }
+
+    async fn owe_ready(&self, pr: &PullRequest, owed: bool) {
+        let id = pr.id.clone();
+        if let Err(e) = self.db(move |s| s.set_ready_owed(&id, owed)).await {
+            tracing::warn!(pr = %pr.url, error = %e, "a passed draft was not noted");
         }
     }
 
     /// Not every repository has drafts (a private one on GitHub's free plan
-    /// does not); the round goes on without.
-    async fn set_draft(&self, pr: &PullRequest, draft: bool) {
+    /// does not); the round goes on without. Whether the forge did it.
+    async fn set_draft(&self, pr: &PullRequest, draft: bool) -> bool {
         match self.forge.set_draft(&pr.url, draft).await {
             Ok(()) => {
                 if let Err(e) =
@@ -334,9 +361,11 @@ impl ReviewLoop {
                 {
                     tracing::debug!(pr = %pr.url, error = %e, "pull request not read back");
                 }
+                true
             }
             Err(e) => {
                 tracing::info!(pr = %pr.url, draft, error = %e, "draft state not changed");
+                false
             }
         }
     }

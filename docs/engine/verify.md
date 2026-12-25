@@ -71,11 +71,13 @@ A source's own `verification.loop` overrides it field by field. Every 30 seconds
 3. posts a report comment with the end of each failed log, sets the status (`post_to_pr`), and records `verify.round`;
 4. marks the pull request ready when it passed, else sends the worker what failed. Its next push gets the next round.
 
-- **Rebases.** A head that makes the same change as one that passed, whatever its line numbers, keeps that verdict and runs nothing. A rebase that resolved a conflict changes the diff, so it gets a round of its own.
+- **Rebases.** A head that makes the same change as one that passed, whatever its line numbers, keeps that verdict and runs nothing. Whitespace counts as a change. A rebase that resolved a conflict changes the diff, so it gets a round of its own.
 - **Rounds that cannot run** (the clone cannot fetch, say) blame nobody: the status is `error`, the worker is not told, and the head is tried again after 5, 10 and 15 minutes.
 - **Merging.** Standing approval waits for a passed round on the head. A person can still merge without one; the app asks twice, and Quark marks the draft ready first. The merge runs the gates again on the head it merges.
 - **Holdout tests.** The report and the message name only each category and whether it passed.
 - **Logs** in a report go through the redactor, and only their end is quoted. They are as public as the pull request.
+- **One at a time.** A task has one round running at a time. A push meanwhile gets its round after that.
+- A passed draft that GitHub does not mark ready is tried again until it does.
 - Turning the loop off marks the drafts it made ready.
 
 ## Pieces

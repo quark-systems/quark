@@ -1,7 +1,7 @@
 //! The review loop's rounds ([`crate::review_loop`]). Each change emits
 //! `pr.updated`, whose pull request lists them.
 
-use quark_systems::{ReviewRound, RoundStage, RoundState};
+use quark_systems::{PullRequest, ReviewRound, RoundStage, RoundState};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::pull_requests::{emit_pr, parse_enum, PrOwner};
@@ -86,6 +86,36 @@ impl Store {
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         })?;
         ids.iter().map(|id| self.pull_request_owner(id)).collect()
+    }
+
+    /// Drafts that passed on their head and that the forge has not marked
+    /// ready yet.
+    pub fn drafts_owed_ready(&self) -> Result<Vec<PullRequest>> {
+        let ids: Vec<String> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT pr.id FROM pull_requests pr
+                 JOIN review_rounds r ON r.pull_request_id = pr.id AND r.head_sha = pr.head_sha
+                 WHERE pr.state = 'draft' AND r.ready_owed = 1
+                 ORDER BY pr.created_at, pr.id",
+            )?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })?;
+        ids.iter().map(|id| self.get_pull_request(id)).collect()
+    }
+
+    /// Notes whether the pull request, on its current head, is still to be
+    /// marked ready.
+    pub fn set_ready_owed(&self, pull_request_id: &str, owed: bool) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "UPDATE review_rounds SET ready_owed = ?2
+                 WHERE pull_request_id = ?1 AND head_sha =
+                     (SELECT head_sha FROM pull_requests WHERE id = ?1)",
+                params![pull_request_id, owed],
+            )?;
+            Ok(())
+        })
     }
 
     /// Starts the round on `head`, or tries it again after an error.

@@ -344,6 +344,27 @@ async fn a_round_that_cannot_run_blames_nobody() {
 }
 
 #[tokio::test]
+async fn a_passed_draft_is_marked_ready_once_github_answers_again() {
+    let h = harness(ON).await;
+    h.result(GateState::Passed);
+    h.forge.set_stuck_drafts(true);
+    h.rounds.pass().await;
+    assert_eq!(h.pr().rounds[0].state, RoundState::Passed);
+    assert_eq!(h.pr().state, PullRequestState::Draft);
+    h.forge.set_stuck_drafts(false);
+    h.rounds.pass().await;
+    assert_eq!(h.pr().state, PullRequestState::Open);
+    assert_eq!(h.engine.verified().len(), 1);
+
+    // Made a draft by a person since: it stays one.
+    h.forge
+        .set(URL, forge_pr("aaa1111", PullRequestState::Draft));
+    h.center.refresh().await;
+    h.rounds.pass().await;
+    assert_eq!(h.pr().state, PullRequestState::Draft);
+}
+
+#[tokio::test]
 async fn turning_the_loop_off_makes_its_drafts_ready() {
     let h = harness(ON).await;
     h.result(GateState::Failed);

@@ -1031,6 +1031,7 @@ pub struct StubForge {
     branches: Mutex<HashMap<(String, String), Vec<String>>>,
     missing: Mutex<HashSet<String>>,
     posts: Mutex<Vec<StubPost>>,
+    stuck_drafts: Mutex<bool>,
 }
 
 /// A write the [`StubForge`] received besides closing.
@@ -1066,6 +1067,11 @@ impl StubForge {
 
     pub fn set(&self, url: &str, pr: ForgePr) {
         self.prs.lock().unwrap().insert(url.into(), pr);
+    }
+
+    /// While set, marking a draft ready fails.
+    pub fn set_stuck_drafts(&self, stuck: bool) {
+        *self.stuck_drafts.lock().unwrap() = stuck;
     }
 
     pub fn set_diff(&self, url: &str, patch: &str) {
@@ -1157,6 +1163,9 @@ impl Forge for StubForge {
     }
 
     async fn set_draft(&self, url: &str, draft: bool) -> Result<(), ForgeError> {
+        if !draft && *self.stuck_drafts.lock().unwrap() {
+            return Err(ForgeError::Command("GitHub did not answer".into()));
+        }
         if let Some(pr) = self.prs.lock().unwrap().get_mut(url) {
             pr.state = if draft {
                 PullRequestState::Draft
