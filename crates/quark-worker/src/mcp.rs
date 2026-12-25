@@ -298,6 +298,11 @@ fn tool_message(name: &str, args: &Value) -> Result<WorkerMessage, ToolError> {
                 Some(f) => serde_json::from_value(f.clone())
                     .map_err(|e| ToolError::Arguments(format!("`findings`: {e}")))?,
             },
+            features: match args.get("features") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(f) => serde_json::from_value(f.clone())
+                    .map_err(|e| ToolError::Arguments(format!("`features`: {e}")))?,
+            },
         },
         _ => return Err(ToolError::Unknown),
     })
@@ -331,7 +336,7 @@ fn tools_for(who: &WorkerIdentity) -> Value {
 fn review_tool() -> Value {
     json!({
         "name": "review",
-        "description": "Report your review of the change, once, when you have read all of it. Quark posts it on the pull request and sends the blocking findings to the change's author.",
+        "description": "Report what you found, once, when you are done. Quark posts it on the pull request and sends what must be fixed to the change's author.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -349,9 +354,23 @@ fn review_tool() -> Value {
                         },
                         "required": ["severity", "message"]
                     }
+                },
+                "features": {
+                    "type": "array",
+                    "description": "Only when you were asked to verify the running app: each feature you tried",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "feature": { "type": "string", "description": "Its name in the driver's feature map" },
+                            "result": { "type": "string", "enum": ["passed", "failed", "skipped"], "description": "`skipped` when it could not be tried here" },
+                            "note": { "type": "string", "description": "What you did and what came of it" },
+                            "evidence": { "type": "array", "items": { "type": "string" }, "description": "Files in your worktree that show it" }
+                        },
+                        "required": ["feature", "result"]
+                    }
                 }
             },
-            "required": ["summary", "findings"]
+            "required": ["summary"]
         }
     })
 }

@@ -18239,6 +18239,14 @@
           }
         }
       },
+      "DriverScope": {
+        "type": "string",
+        "description": "Which features a verification tries.",
+        "enum": [
+          "touched",
+          "all"
+        ]
+      },
       "EditOutboxMessage": {
         "type": "object",
         "description": "New text for a queued message.",
@@ -18898,7 +18906,8 @@
         "enum": [
           "checks",
           "journeys",
-          "holdout"
+          "holdout",
+          "verify"
         ]
       },
       "GateMetrics": {
@@ -24728,6 +24737,10 @@
           "review": {
             "$ref": "#/components/schemas/ReviewSettings",
             "description": "The step where another agent reads the change."
+          },
+          "verify": {
+            "$ref": "#/components/schemas/VerifySettings",
+            "description": "The step where an agent uses the running app."
           }
         }
       },
@@ -24810,6 +24823,13 @@
           },
           "state": {
             "$ref": "#/components/schemas/RoundState"
+          },
+          "verifications": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoundVerification"
+            },
+            "description": "What agents found using the running app, one entry for each driver,\nfrom the moment it starts."
           }
         }
       },
@@ -24968,7 +24988,8 @@
           "checks",
           "journeys",
           "holdout",
-          "review"
+          "review",
+          "verify"
         ]
       },
       "RoundState": {
@@ -24980,6 +25001,59 @@
           "failed",
           "error"
         ]
+      },
+      "RoundVerification": {
+        "type": "object",
+        "description": "One driver's part of a round's Verify step.",
+        "required": [
+          "skill",
+          "features"
+        ],
+        "properties": {
+          "features": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VerifiedFeature"
+            }
+          },
+          "harness": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Absent while it waits for a host."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "skill": {
+            "type": "string",
+            "description": "The driver's skill directory in the repo."
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The verifier's summary; absent while it runs."
+          },
+          "surface": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The verifier's task; read it with `GET /v1/tasks/{id}`."
+          }
+        }
       },
       "RuleKind": {
         "type": "string",
@@ -25798,6 +25872,13 @@
               "$ref": "#/components/schemas/GateCheck"
             },
             "description": "Repo checks, in order."
+          },
+          "drivers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VerificationDriver"
+            },
+            "description": "The verification drivers `project.yaml` declares. With none, the\nreview loop looks for the repo's own `verify-*` skills."
           },
           "holdout": {
             "$ref": "#/components/schemas/HoldoutSettings"
@@ -28414,6 +28495,39 @@
           }
         }
       },
+      "VerificationDriver": {
+        "type": "object",
+        "description": "How to launch and use a repo's app the way a person does: a skill in the\nrepo. Declared under a source's `verification.drivers`, or found as\n`.agents/skills/verify-*` in the repo.",
+        "required": [
+          "skill"
+        ],
+        "properties": {
+          "scope": {
+            "$ref": "#/components/schemas/DriverScope"
+          },
+          "skill": {
+            "type": "string",
+            "description": "The skill's directory in the repo."
+          },
+          "surface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What it drives, such as `web`, `cli` or `k8s-service`."
+          },
+          "timeout_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Most seconds one verification takes.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "VerificationSettings": {
         "type": "object",
         "description": "The verification gates `project.yaml` on the Project repo's `main`\ndeclares, per workspace source.",
@@ -28445,6 +28559,51 @@
               "$ref": "#/components/schemas/SourceVerification"
             },
             "description": "One per workspace source, in `project.yaml` order."
+          }
+        }
+      },
+      "VerifiedFeature": {
+        "type": "object",
+        "description": "A feature a verifier tried.",
+        "required": [
+          "name",
+          "state"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/GateState",
+            "description": "`passed`, `failed`, or `skipped` when it could not be tried."
+          }
+        }
+      },
+      "VerifySettings": {
+        "type": "object",
+        "description": "How a round's Verify step runs: `verification.loop.verify` in\n`project.yaml`. It needs a [`VerificationDriver`]; a repo without one\nskips it.",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "verifier": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentConfig",
+                "description": "The agent that verifies; one of the Project's own when absent."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         }
       },

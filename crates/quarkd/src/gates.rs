@@ -16,6 +16,8 @@
 //!           start: "npm run dev -- --port 5173"
 //!           url: "http://127.0.0.1:5173/"
 //!         holdout: { timeout_s: 600 }   # or false to turn it off
+//!         drivers:                      # absent: the repo's verify-* skills
+//!           - { surface: web, skill: ".agents/skills/verify-app" }
 //! ```
 //!
 //! The top-level `verification.loop` sets the review loop
@@ -35,6 +37,9 @@
 //!       cross_model: true
 //!       block_on: [blocking]
 //!       rules: review-rules.md         # in the Project repo
+//!     verify:
+//!       enabled: true
+//!       verifier: { harness: claude }  # absent: one of the Project's agents
 //! ```
 //!
 //! Holdout tests live in the Project repo under `holdout/<source>/`, one
@@ -51,7 +56,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
-use quark_systems::{AgentConfig, FindingSeverity, ReviewLoopSettings, ReviewSettings};
+use quark_systems::{
+    AgentConfig, FindingSeverity, ReviewLoopSettings, ReviewSettings, VerificationDriver,
+    VerifySettings,
+};
 use serde::{Deserialize, Serialize};
 
 pub const CONFIG_SCHEMA: &str = quark_verify::GATES_SCHEMA;
@@ -89,6 +97,18 @@ struct LoopYaml {
     max_rounds: Option<MaxRounds>,
     #[serde(default)]
     review: Option<ReviewYaml>,
+    #[serde(default)]
+    verify: Option<VerifyYaml>,
+}
+
+/// `verification.loop.verify`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyYaml {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    verifier: Option<AgentConfig>,
 }
 
 /// `max_rounds`: a number, or `always_escalate`, which is 1.
@@ -153,6 +173,13 @@ impl LoopYaml {
                 Some(r) => r.over(base.review),
                 None => base.review,
             },
+            verify: match &self.verify {
+                Some(v) => VerifySettings {
+                    enabled: v.enabled.unwrap_or(base.verify.enabled),
+                    verifier: v.verifier.clone().or(base.verify.verifier),
+                },
+                None => base.verify,
+            },
         }
     }
 }
@@ -184,6 +211,9 @@ struct Verification {
     holdout: Option<HoldoutSetting>,
     #[serde(default, rename = "loop")]
     review_loop: Option<LoopYaml>,
+    /// Read by the review loop, not part of the compiled gates.
+    #[serde(default)]
+    drivers: Vec<VerificationDriver>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -305,25 +335,40 @@ pub fn compile(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoopRules {
     pub project: ReviewLoopSettings,
-    /// Sources that set their own.
-    pub sources: Vec<SourceLoop>,
+    pub sources: Vec<SourceRules>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SourceLoop {
+pub struct SourceRules {
     pub name: String,
     pub url: Option<String>,
-    pub settings: ReviewLoopSettings,
+    /// Set when the source has its own `verification.loop`.
+    pub settings: Option<ReviewLoopSettings>,
+    pub drivers: Vec<VerificationDriver>,
 }
 
 impl LoopRules {
-    /// The settings for pull requests of `repo` (`owner/name`): those of the
-    /// source cloned from it, else of the source with its name, else the
-    /// Project's.
+    /// The settings for pull requests of `repo` (`owner/name`): those of its
+    /// source, else the Project's.
     pub fn for_repo(&self, repo: &str) -> ReviewLoopSettings {
+        self.source(repo)
+            .and_then(|s| s.settings.as_ref())
+            .unwrap_or(&self.project)
+            .clone()
+    }
+
+    /// The verification drivers declared for `repo`.
+    pub fn drivers(&self, repo: &str) -> Vec<VerificationDriver> {
+        self.source(repo)
+            .map(|s| s.drivers.clone())
+            .unwrap_or_default()
+    }
+
+    /// The source cloned from `repo`, else the one with its name.
+    fn source(&self, repo: &str) -> Option<&SourceRules> {
         let repo = repo.to_lowercase();
         let name = repo.rsplit('/').next().unwrap_or(&repo);
-        let cloned = |s: &&SourceLoop| {
+        let cloned = |s: &&SourceRules| {
             s.url.as_deref().is_some_and(|u| {
                 let u = u
                     .trim_end_matches('/')
@@ -337,8 +382,6 @@ impl LoopRules {
             .iter()
             .find(cloned)
             .or_else(|| self.sources.iter().find(|s| s.name.to_lowercase() == name))
-            .map_or(&self.project, |s| &s.settings)
-            .clone()
     }
 }
 
@@ -351,21 +394,32 @@ pub fn loop_rules(project_yaml: &str) -> Result<LoopRules, String> {
         .verification
         .and_then(|v| v.review_loop)
         .map_or(default.clone(), |l| l.over(default));
-    let sources = doc
-        .workspace
-        .map(|w| w.sources)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|s| {
-            let settings = s.verification?.review_loop?.over(project.clone());
-            Some(SourceLoop {
-                name: s.name?,
-                url: s.url,
-                settings,
-            })
-        })
-        .collect();
+    let mut sources = Vec::new();
+    for s in doc.workspace.map(|w| w.sources).unwrap_or_default() {
+        let Some(name) = s.name else { continue };
+        let v = s.verification.unwrap_or_default();
+        if let Some(d) = v.drivers.iter().find(|d| !in_repo(&d.skill)) {
+            return Err(format!(
+                "project.yaml: a driver's skill is a directory in the repo, not {:?}",
+                d.skill
+            ));
+        }
+        sources.push(SourceRules {
+            settings: v.review_loop.map(|l| l.over(project.clone())),
+            drivers: v.drivers,
+            url: s.url,
+            name,
+        });
+    }
     Ok(LoopRules { project, sources })
+}
+
+/// Whether `path` is relative and stays inside its root.
+fn in_repo(path: &str) -> bool {
+    !path.is_empty()
+        && Path::new(path)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
 /// What `main` of a bare Project repo declares: its `project.yaml` blob id
@@ -508,6 +562,15 @@ delivery:
         assert_eq!((app.enabled, app.draft), (false, false));
         assert!(rules.for_repo("other/lib").draft);
         assert!(rules.for_repo("acme/webapp").enabled);
+        let driver = |skill: &str| {
+            loop_rules(&format!(
+                "workspace: {{ sources: [ {{ name: app, url: 'git@h:acme/app.git', \
+                 verification: {{ drivers: [ {{ skill: {skill} }} ] }} }} ] }}"
+            ))
+            .map(|r| r.drivers("acme/app").len())
+        };
+        assert_eq!(driver(".agents/skills/verify-app"), Ok(1));
+        assert!(driver("../verify-app").is_err() && driver("/verify-app").is_err());
         let cap = |v: &str| {
             loop_rules(&format!("verification: {{ loop: {{ max_rounds: {v} }} }}"))
                 .map(|r| r.project.max_rounds)

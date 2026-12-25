@@ -153,6 +153,9 @@ pub enum GateKind {
     /// Holdout tests from the Project repo, never shown to workers. Cases
     /// carry only a category and pass or fail.
     Holdout,
+    /// The review loop's Verify step: an agent used the running app through
+    /// the repo's verification driver. One case for each feature it tried.
+    Verify,
 }
 
 /// What a gate artifact is.

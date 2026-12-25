@@ -513,6 +513,41 @@ impl NativeVerify {
             .map_err(|e| EngineError::Parse(format!("{}: {e}", path.display())))
     }
 
+    /// Adds a gate that ran elsewhere to the evidence of `task`'s round, with
+    /// the files of its artifacts.
+    pub fn keep_evidence(
+        &self,
+        ws: &WorkspaceRef,
+        task: &TaskId,
+        head: &str,
+        mut gate: Gate,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> Result<Evidence, EngineError> {
+        let dir = task_dir(ws, task);
+        let mut e = match self.gate_evidence(ws, task) {
+            Ok(Some(e)) if e.head_sha.as_deref() == Some(head) => e,
+            _ => super::new_evidence(head),
+        };
+        let scratch = dir.join(ROUND_DIR);
+        for (id, bytes) in files {
+            if !safe_relative(&id) {
+                return Err(EngineError::Invalid(format!("no gate artifact {id:?}")));
+            }
+            let path = scratch.join(&id);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, bytes)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+        for a in gate.cases.iter_mut().flat_map(|c| c.artifacts.iter_mut()) {
+            a.id = format!("{ROUND_DIR}/{}", a.id);
+        }
+        super::add_gate(&mut e, gate);
+        write_atomic(&dir.join(EVIDENCE), &serde_json::to_vec_pretty(&e).unwrap())?;
+        Ok(e)
+    }
+
     /// The file of an artifact `task`'s evidence lists.
     pub fn gate_artifact(
         &self,

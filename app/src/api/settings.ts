@@ -16,7 +16,16 @@ export interface ReviewLoopSettings {
   max_rounds?: number;
   /** Absent from an older daemon. */
   review?: ReviewSettings;
+  /** Absent from an older daemon. */
+  verify?: VerifySettings;
 }
+/** An agent uses the running app through the repo's verification driver. */
+export interface VerifySettings {
+  enabled: boolean;
+  /** Null: one of the project's own agents. */
+  verifier?: AgentConfig | null;
+}
+export interface VerificationDriver { surface?: string | null; skill: string; scope: "touched" | "all"; timeout_s?: number | null }
 export interface ReviewSettings {
   enabled: boolean;
   /** Null: one of the project's own agents. */
@@ -29,6 +38,8 @@ export interface SourceVerification {
   source: string; checks: GateCheck[]; journeys?: GateJourneys | null; holdout: HoldoutSettings;
   /** Set when the source overrides the project's. */
   review_loop?: ReviewLoopSettings | null;
+  /** Absent from an older daemon. */
+  drivers?: VerificationDriver[];
 }
 /** `project.yaml` on the Project repo's `main`. `revision` goes back with a holdout or review loop change. */
 export interface VerificationSettings {

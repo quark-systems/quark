@@ -7,7 +7,7 @@ use quark_systems::{
     ReviewLoopSettings, ReviewRound, RoundState,
 };
 
-use super::{report, review, settings_for, ReviewLoop};
+use super::{report, review, settings_for, verify, ReviewLoop};
 use crate::engine::EngineError;
 use crate::pr_center::owner_target;
 use crate::store::{Dispute, StoreError};
@@ -311,17 +311,18 @@ fn context(
             false => format!("\n- Round {} failed: {}", r.number, failed.join(", ")),
         });
     }
-    if let Some(r) = &round.review {
-        let found: Vec<_> = review::blocking(r, &settings.review).collect();
-        if !found.is_empty() {
-            out.push_str(&format!("\n\nWhat blocks round {}:\n", round.number));
-        }
-        for f in found.iter().take(FINDINGS) {
-            out.push_str(&format!("\n- {}", clip(&review::line(f))));
-        }
-        if found.len() > FINDINGS {
-            out.push_str(&format!("\n- and {} more", found.len() - FINDINGS));
-        }
+    let mut found: Vec<String> = (round.review.iter())
+        .flat_map(|r| review::blocking(r, &settings.review).map(review::line))
+        .collect();
+    found.extend(verify::failed(&round.verifications));
+    if !found.is_empty() {
+        out.push_str(&format!("\n\nWhat blocks round {}:\n", round.number));
+    }
+    for f in found.iter().take(FINDINGS) {
+        out.push_str(&format!("\n- {}", clip(f)));
+    }
+    if found.len() > FINDINGS {
+        out.push_str(&format!("\n- and {} more", found.len() - FINDINGS));
     }
     out
 }

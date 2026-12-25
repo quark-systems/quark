@@ -256,11 +256,11 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
 
 /// How a review task reports: its findings, once.
 fn review_report(status: &Path, tools: bool) -> String {
-    let mut out = String::from("\nWhen you have read the whole change, report once and stop. ");
+    let mut out = String::from("\nWhen you are done, report once and stop. ");
     if tools {
         out.push_str(
             "If you have the tool `review` (from the MCP server `quark`), call it with your \
-             `summary` and `findings`. Without it, append",
+             `summary` and what you found. Without it, append",
         );
     } else {
         out.push_str("Append");

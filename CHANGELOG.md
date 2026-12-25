@@ -41,6 +41,9 @@ page lists every merged pull request.
 - The review loop asks you when it cannot settle a change: after three failed rounds in a row (Settings can say another
   number, or every failed round), or when the worker disagrees with a verdict. You send the worker on, with advice if
   you like, or accept the change as it is. Metrics shows how many rounds pull requests take.
+- Once a change passes its review, the review loop has an agent launch the app and use what the change touches, as a
+  person would. A feature that does not work fails the round, and its screenshots and logs show under Evidence. The
+  repository says how to launch and use its app in a `.agents/skills/verify-*` skill; without one the step is skipped.
 - Coordinators are asked to link issues when one team waits on another: an issue that names another team's open issue,
   or a status report that names a team, says what is not linked yet and how to link it. A team can now read the other
   teams' issues to find the one it waits for, and `group` shows each team's links (quark#614).

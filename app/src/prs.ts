@@ -146,7 +146,7 @@ export const prTitle = (pr: PullRequest) => pr.title ?? `${pr.repo}#${pr.number}
 
 // ---- verification evidence (ADR-15) ----
 
-export const GATE_LABEL: Record<string, string> = { checks: "Repository checks", journeys: "Playwright journeys", holdout: "Holdout tests", review: "Review" };
+export const GATE_LABEL: Record<string, string> = { checks: "Repository checks", journeys: "Playwright journeys", holdout: "Holdout tests", review: "Review", verify: "Use of the app" };
 
 /** Colors an evidence state (run, gate or case); unknown states read as in progress. */
 export function evidenceOutcome(state: string): { cls: string; glyph: string; label: string } {

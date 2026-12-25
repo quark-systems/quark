@@ -721,6 +721,18 @@ impl EngineAdapter for NativeEngine {
         self.dispatch()?.end_review(ws, &task_id(review)?).await
     }
 
+    async fn keep_evidence(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+        head: &str,
+        gate: quark_systems::Gate,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> Result<Evidence, EngineError> {
+        self.verify
+            .keep_evidence(ws, &task_id(task)?, head, gate, files)
+    }
+
     async fn gate_evidence(
         &self,
         ws: &WorkspaceRef,
@@ -1047,12 +1059,18 @@ impl ReadModel for WorkerLines {
                 .questions
                 .insert((key.clone(), k.clone()), question.clone());
         }
-        if let WorkerMessage::Review { summary, findings } = &envelope.message {
+        if let WorkerMessage::Review {
+            summary,
+            findings,
+            features,
+        } = &envelope.message
+        {
             inner.reviews.insert(
                 key.clone(),
                 Review {
                     summary: summary.clone(),
                     findings: findings.clone(),
+                    features: features.clone(),
                 },
             );
         }

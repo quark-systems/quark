@@ -11,12 +11,14 @@ use std::time::Duration;
 
 use quark_systems::{
     FindingSeverity, PullRequest, PullRequestState, ReviewFinding, ReviewRound, ReviewSettings,
-    RoundReview, RoundStage,
+    RoundReview, RoundStage, RoundVerification,
 };
 
 use super::report;
 use super::ReviewLoop;
-use crate::engine::{HeadToVerify, ReviewRequest, ReviewStage, ReviewerChoice, WorkspaceRef};
+use crate::engine::{
+    HeadToVerify, Review, ReviewRequest, ReviewStage, ReviewerChoice, WorkspaceRef,
+};
 use crate::forge::{NewInlineComment, NewReview};
 use crate::gates;
 use crate::store::PrOwner;
@@ -28,6 +30,27 @@ pub(super) const AT_MOST: Duration = Duration::from_secs(60 * 60);
 const BRIEF_MAX: usize = 12_000;
 const RULES_MAX: usize = 12_000;
 
+/// What a review task said, and who said it.
+pub(super) struct Said {
+    pub review: Review,
+    pub harness: String,
+    pub model: Option<String>,
+}
+
+/// A review task still at work.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Working {
+    pub task_id: Option<String>,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+}
+
+/// What a round shows of a task still at work.
+pub(super) enum Shown {
+    Review(RoundReview),
+    Verifications(Vec<RoundVerification>),
+}
+
 /// The round a review belongs to.
 pub(super) struct Run<'a> {
     pub owner: &'a PrOwner,
@@ -36,7 +59,7 @@ pub(super) struct Run<'a> {
     pub task: &'a str,
     pub head: &'a HeadToVerify,
     pub round: &'a ReviewRound,
-    /// The round's steps so far, the review running.
+    /// The round's steps so far, the running one last.
     pub stages: &'a [RoundStage],
 }
 
@@ -72,18 +95,43 @@ impl ReviewLoop {
             .start_review(run.ws, run.task, &request)
             .await
             .map_err(|e| format!("the reviewer did not start: {e}"))?;
-        let result = self.wait(run, &reviewer).await;
+        let show = |now: Working| {
+            Shown::Review(RoundReview {
+                harness: now.harness,
+                model: now.model,
+                ..Default::default()
+            })
+        };
+        let result = self.wait(run, &reviewer, self.review_for, &show).await;
         if let Err(e) = self.engine.end_review(run.ws, &reviewer).await {
             tracing::warn!(task = %reviewer, error = %e, "a reviewer was not cleaned up");
         }
-        let review = result?;
+        let said = result?;
+        let review = RoundReview {
+            harness: Some(said.harness),
+            model: said.model,
+            summary: Some(said.review.summary),
+            findings: said.review.findings.into_iter().map(finding).collect(),
+            ..Default::default()
+        };
         self.keep(run, &review, &reviewer).await;
         Ok(review)
     }
 
-    async fn wait(&self, run: &Run<'_>, reviewer: &str) -> Result<RoundReview, String> {
-        let until = tokio::time::Instant::now() + self.review_for;
+    /// Waits for what the review task `reviewer` says. `show` keeps which
+    /// agent it runs, once that is known.
+    pub(super) async fn wait(
+        &self,
+        run: &Run<'_>,
+        reviewer: &str,
+        at_most: Duration,
+        show: &(dyn Fn(Working) -> Shown + Sync),
+    ) -> Result<Said, String> {
+        let until = tokio::time::Instant::now() + at_most;
         let mut shown = None;
+        // Known once the daemon's next snapshot has it, a moment after it
+        // starts.
+        let mut task_id = None;
         loop {
             match self.engine.review(run.ws, reviewer).await {
                 Ok(ReviewStage::Done {
@@ -91,32 +139,36 @@ impl ReviewLoop {
                     harness,
                     model,
                 }) => {
-                    return Ok(RoundReview {
-                        harness: Some(harness),
+                    return Ok(Said {
+                        review,
+                        harness,
                         model,
-                        summary: Some(review.summary),
-                        findings: review.findings.into_iter().map(finding).collect(),
-                        ..Default::default()
                     })
                 }
                 Ok(ReviewStage::Failed(why)) => return Err(why),
                 Ok(ReviewStage::Running { harness, model }) => {
-                    let now = RoundReview {
+                    if task_id.is_none() {
+                        task_id = self.task_id(run, reviewer).await;
+                    }
+                    let now = Working {
+                        task_id: task_id.clone(),
                         harness,
                         model,
-                        ..Default::default()
                     };
                     if shown.as_ref() != Some(&now) {
-                        self.keep(run, &now, reviewer).await;
-                        shown = Some(now);
+                        shown = Some(now.clone());
+                        match show(now) {
+                            Shown::Review(r) => self.keep(run, &r, reviewer).await,
+                            Shown::Verifications(v) => self.keep_verifications(run, &v).await,
+                        }
                     }
                 }
                 Err(e) => return Err(e.to_string()),
             }
             self.still_wanted(run).await?;
             if tokio::time::Instant::now() >= until {
-                let mins = self.review_for.as_secs() / 60;
-                return Err(format!("the reviewer did not finish in {mins} minutes"));
+                let mins = at_most.as_secs() / 60;
+                return Err(format!("the agent did not finish in {mins} minutes"));
             }
             tokio::time::sleep(self.review_every).await;
         }
@@ -279,9 +331,9 @@ pub(super) fn line(f: &ReviewFinding) -> String {
     }
 }
 
-/// Who reviewed, as a person reads it.
-fn reviewer(review: &RoundReview) -> String {
-    match (&review.harness, &review.model) {
+/// The agent, as a person reads it.
+pub(super) fn agent(harness: &Option<String>, model: &Option<String>) -> String {
+    match (harness, model) {
         (Some(h), Some(m)) => format!("{h} ({m})"),
         (Some(h), None) => h.clone(),
         _ => "another agent".into(),
@@ -299,7 +351,7 @@ fn post(round: &ReviewRound, review: &RoundReview, settings: &ReviewSettings) ->
         "### Review, round {}\n\n{}\n\nReviewed by {} at {}: {}.",
         round.number,
         report::prose(review.summary.as_deref().unwrap_or_default()),
-        report::prose(&reviewer(review)),
+        report::prose(&agent(&review.harness, &review.model)),
         round.head_sha,
         counts(review, blocking(review, settings).count()),
     );
@@ -394,7 +446,7 @@ fn brief(run: &Run<'_>, task_brief: &str, rules: Option<&str>) -> String {
     out
 }
 
-fn cut(s: &str, max: usize) -> String {
+pub(super) fn cut(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
         Some((i, _)) => format!("{}\n[cut here]", &s[..i]),
         None => s.to_string(),

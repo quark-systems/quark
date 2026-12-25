@@ -409,7 +409,8 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     let pr_task = tokio::spawn(pr_center.run(config.pr_refresh_interval));
     let review_loop_task = native.as_ref().map(|n| {
         let rounds = review_loop::ReviewLoop::new(store.clone(), engine.clone(), forge.clone())
-            .with_log(Arc::new(events.clone()), n.supervisor.config().host.clone());
+            .with_log(Arc::new(events.clone()), n.supervisor.config().host.clone())
+            .with_files(n.files.clone());
         tokio::spawn(rounds.run())
     });
     let housekeeping_task = tokio::spawn(

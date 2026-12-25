@@ -9,7 +9,7 @@ use quark_systems::{
 };
 use quark_verify::health::{REVIEW_STATUS, VERIFY_STATUS};
 
-use super::review;
+use super::{review, verify};
 use crate::forge::{NewStatus, StatusState};
 
 /// Hidden in everything the loop posts, so the PR center does not send it to
@@ -20,6 +20,9 @@ pub const MARKER: &str = "<!-- quark:review-loop -->";
 const LOG_TAIL: usize = 6_000;
 /// Most logs quoted. GitHub takes 65,536 characters in a comment.
 const LOGS: usize = 4;
+
+/// Most of what a verifier says about one feature.
+const NOTE_MAX: usize = 1_000;
 
 /// Whether the loop posted `body`.
 pub fn is_ours(body: &str) -> bool {
@@ -36,6 +39,7 @@ pub fn name(kind: RoundStageKind) -> &'static str {
         RoundStageKind::Journeys => "Journeys",
         RoundStageKind::Holdout => "Holdout tests",
         RoundStageKind::Review => "Review",
+        RoundStageKind::Verify => "Verify",
     }
 }
 
@@ -53,7 +57,8 @@ fn short(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
-/// The commit statuses a round stands for: `quark/verify` for the gates and,
+/// The commit statuses a round stands for: `quark/verify` for the gates and
+/// the use of the app and,
 /// when the loop has a review, `quark/review`.
 pub fn statuses(round: &ReviewRound, review: bool) -> Vec<NewStatus> {
     let is_review = |s: &&RoundStage| s.kind == RoundStageKind::Review;
@@ -141,6 +146,34 @@ pub fn comment(
             cell(&details(s, evidence))
         ));
     }
+    for v in &round.verifications {
+        out.push_str(&format!(
+            "\n#### Verified {} by {}\n\n{}\n",
+            html(&verify::label(&v.surface, &v.skill)),
+            prose(&verify::who(v)),
+            prose(v.summary.as_deref().unwrap_or_default()),
+        ));
+        if !v.features.is_empty() {
+            out.push_str("\n| Feature | Result | Details |\n|---|---|---|\n");
+        }
+        for f in &v.features {
+            out.push_str(&format!(
+                "| {} | {} | {} |\n",
+                cell(&f.name),
+                match f.state {
+                    GateState::Skipped => "not tried",
+                    s => outcome(s),
+                },
+                cell(&review::cut(
+                    f.note.as_deref().unwrap_or_default(),
+                    NOTE_MAX
+                ))
+            ));
+        }
+    }
+    if round.verifications.iter().any(|v| !v.features.is_empty()) {
+        out.push_str("\nThe screenshots and logs are on this pull request's page in Quark.\n");
+    }
     for (file, path) in logs.iter().take(LOGS) {
         if let Some(tail) = tail(path) {
             out.push_str(&format!(
@@ -196,6 +229,9 @@ pub fn worker_message(pr: &PullRequest, round: &ReviewRound, settings: &ReviewSe
         if let Some(url) = &r.url {
             out.push_str(&format!("\n\nThe review is at {url}."));
         }
+    }
+    for f in verify::failed(&round.verifications) {
+        out.push_str(&format!("\n  - {f}"));
     }
     if let Some(url) = &round.report_url {
         out.push_str(&format!("\n\nThe report with the logs is at {url}."));
@@ -283,6 +319,7 @@ mod tests {
             state,
             stages,
             review: None,
+            verifications: Vec::new(),
             report_url: None,
             error: None,
             started_at: String::new(),

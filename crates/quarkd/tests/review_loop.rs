@@ -5,15 +5,15 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use quark_core::{Finding, Severity};
+use quark_core::{FeatureOutcome, FeatureResult, Finding, Severity};
 use quark_systems::{
     CheckStatus, CreateProject, DecisionState, Evidence, Gate, GateKind, GateState, Mergeability,
     ProjectStatus, PullRequest, PullRequestState, RepoSource, ReviewDecision, RoundStageKind,
     RoundState, TaskKind, TaskState,
 };
 use quarkd::engine::{
-    EngineTask, FleetSnapshot, Review, ReviewStage, ReviewerChoice, StatusEntry, StubEngine,
-    StubWrite,
+    EngineAdapter, EngineTask, FleetSnapshot, Review, ReviewStage, ReviewerChoice, StatusEntry,
+    StubEngine, StubWrite,
 };
 use quarkd::forge::{ForgePr, NewReview, StatusState, StubForge, StubPost};
 use quarkd::pr_center::PrCenter;
@@ -151,28 +151,35 @@ async fn harness(yaml: &str) -> Harness {
     h
 }
 
+fn engine_task(id: &str, state: TaskState) -> EngineTask {
+    EngineTask {
+        id: id.into(),
+        title: "Ship".into(),
+        kind: Some(TaskKind::Ship),
+        state,
+        state_note: None,
+        state_source: None,
+        harness: Some("claude".into()),
+        pull_request_url: Some(URL.into()),
+        pull_request_urls: Vec::new(),
+        terminal: None,
+        worktree: None,
+        worktree_at: None,
+        host: None,
+        unhealthy: None,
+        unanswered_since: None,
+        parked_at: None,
+    }
+}
+
 impl Harness {
     fn task(&self, state: TaskState) {
-        let task = EngineTask {
-            id: "ship".into(),
-            title: "Ship".into(),
-            kind: Some(TaskKind::Ship),
-            state,
-            state_note: None,
-            state_source: None,
-            harness: Some("claude".into()),
-            pull_request_url: Some(URL.into()),
-            pull_request_urls: Vec::new(),
-            terminal: None,
-            worktree: None,
-            worktree_at: None,
-            host: None,
-            unhealthy: None,
-            unanswered_since: None,
-            parked_at: None,
-        };
+        self.tasks(vec![engine_task("ship", state)]);
+    }
+
+    fn tasks(&self, tasks: Vec<EngineTask>) {
         self.store
-            .apply_snapshot(&self.project_id, &FleetSnapshot { tasks: vec![task] })
+            .apply_snapshot(&self.project_id, &FleetSnapshot { tasks })
             .unwrap();
     }
 
@@ -387,6 +394,7 @@ async fn turning_the_loop_off_makes_its_drafts_ready() {
 fn found(findings: Vec<Finding>) -> ReviewStage {
     ReviewStage::Done {
         review: Review {
+            features: Vec::new(),
             summary: "Read it all.".into(),
             findings,
         },
@@ -448,7 +456,7 @@ async fn a_blocking_finding_fails_the_round_until_it_is_fixed() {
         (round.state, pr.state),
         (RoundState::Failed, PullRequestState::Draft)
     );
-    let stage = round.stages.last().unwrap();
+    let stage = &round.stages[1];
     assert_eq!(stage.kind, RoundStageKind::Review);
     assert_eq!(
         stage.summary.as_deref(),
@@ -715,4 +723,173 @@ async fn a_worker_that_disagrees_gets_a_person_to_decide() {
     declare(h.dir.path(), "schema: \"quark.project.v1\"\n");
     h.rounds.pass().await;
     assert!(questions(&h).is_empty());
+}
+
+fn tried(name: &str, result: FeatureOutcome, note: &str, evidence: &[&str]) -> FeatureResult {
+    FeatureResult {
+        feature: name.into(),
+        result,
+        note: note.into(),
+        evidence: evidence.iter().map(|e| e.to_string()).collect(),
+    }
+}
+
+fn verified(features: Vec<FeatureResult>) -> ReviewStage {
+    ReviewStage::Done {
+        review: Review {
+            summary: "Used it.".into(),
+            findings: Vec::new(),
+            features,
+        },
+        harness: "claude".into(),
+        model: None,
+    }
+}
+
+#[tokio::test]
+async fn a_feature_that_does_not_work_fails_the_round_with_its_evidence() {
+    let h = harness(ON).await;
+    h.result(GateState::Passed);
+    h.forge
+        .set_directories(".agents/skills", &["verify-app", "beads", "verify-"]);
+    // The verifier is the round's second review task.
+    let tree = h.dir.path().join("tree");
+    std::fs::create_dir_all(tree.join(".quark-evidence")).unwrap();
+    std::fs::write(tree.join(".quark-evidence/a.png"), b"\x89PNG").unwrap();
+    let secret = format!("ghp_{}", "a1B2".repeat(9));
+    std::fs::write(
+        tree.join(".quark-evidence/out.log"),
+        format!("500 {secret}"),
+    )
+    .unwrap();
+    h.tasks(vec![
+        engine_task("ship", TaskState::InReview),
+        EngineTask {
+            kind: Some(TaskKind::Review),
+            pull_request_url: None,
+            worktree: Some(tree.to_str().unwrap().into()),
+            ..engine_task("review.ship.2", TaskState::Running)
+        },
+    ]);
+    h.engine.set_review(vec![
+        found(vec![]),
+        ReviewStage::Running {
+            harness: Some("claude".into()),
+            model: None,
+        },
+        verified(vec![
+            tried(
+                "sign-in",
+                FeatureOutcome::Passed,
+                "",
+                &[".quark-evidence/a.png"],
+            ),
+            tried(
+                "search",
+                FeatureOutcome::Failed,
+                "An empty query answers 500.",
+                &[".quark-evidence/out.log", "../../etc/passwd"],
+            ),
+        ]),
+    ]);
+    h.rounds.pass().await;
+
+    let pr = h.pr();
+    let round = &pr.rounds[0];
+    assert_eq!(round.state, RoundState::Failed);
+    let stage = round.stages.last().unwrap();
+    assert_eq!(
+        (stage.kind, stage.summary.as_deref()),
+        (RoundStageKind::Verify, Some("1 of 2 features failed"))
+    );
+    let v = &round.verifications[0];
+    assert_eq!(v.skill, ".agents/skills/verify-app");
+    assert!(v.task_id.is_some() && v.features.len() == 2);
+    let (asked, ended) = h.engine.reviews();
+    assert!(asked[1]
+        .brief
+        .contains("`.agents/skills/verify-app/SKILL.md`"));
+    assert_eq!(ended.len(), 2);
+
+    // Its files are kept with the gates' evidence, without secrets.
+    let ws = quarkd::engine::WorkspaceRef {
+        project_id: h.project_id.clone(),
+        root: h.dir.path().into(),
+    };
+    let e = h.engine.gate_evidence(&ws, "ship").await.unwrap().unwrap();
+    assert_eq!(
+        e.gates.iter().map(|g| g.kind).collect::<Vec<_>>(),
+        [GateKind::Checks, GateKind::Verify]
+    );
+    let search = &e.gates[1].cases[1];
+    assert!(search
+        .message
+        .as_deref()
+        .unwrap()
+        .contains("passwd was not kept"));
+    let log = h
+        .engine
+        .gate_artifact(&ws, "ship", &search.artifacts[0].id)
+        .unwrap();
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(log.starts_with("500") && !log.contains(&secret), "{log}");
+
+    let comment = h.comments().remove(0);
+    assert!(comment.contains("| search | failed | An empty query answers 500."));
+    assert!(comment.contains("out.log") && !comment.contains(&secret));
+    assert_eq!(h.statuses().last().unwrap().1, StatusState::Failure);
+    assert_eq!(h.review_status().unwrap().0, StatusState::Success);
+    assert!(h.told()[0].contains("search (app): An empty query answers 500."));
+
+    // The next verifier tries it again.
+    h.push("bbb2222", &DIFF.replace("+y", "+z")).await;
+    h.result(GateState::Passed);
+    h.engine.set_review(vec![
+        found(vec![]),
+        verified(vec![tried("search", FeatureOutcome::Passed, "", &[])]),
+    ]);
+    h.rounds.pass().await;
+    assert!(h.engine.reviews().0[3].brief.contains("- search (app)"));
+    assert_eq!(h.pr().rounds[1].state, RoundState::Passed);
+}
+
+#[tokio::test]
+async fn declared_drivers_run_one_after_the_other_and_a_broken_one_blames_nobody() {
+    let h = harness(ON).await;
+    declare(
+        h.dir.path(),
+        "verification: { loop: { enabled: true, review: { enabled: false } } }\n\
+         workspace:\n  sources:\n    - name: quark\n      verification:\n        drivers:\n\
+         \x20         - { surface: web, skill: tools/verify-web, scope: all }\n\
+         \x20         - { surface: cli, skill: tools/verify-cli }\n",
+    );
+    h.result(GateState::Passed);
+    h.engine.set_review(vec![
+        verified(vec![tried("home", FeatureOutcome::Skipped, "no port", &[])]),
+        verified(vec![tried("run", FeatureOutcome::Passed, "", &[])]),
+    ]);
+    h.rounds.pass().await;
+    let round = h.pr().rounds.remove(0);
+    assert_eq!(round.state, RoundState::Passed);
+    assert_eq!(
+        round.stages.last().unwrap().summary.as_deref(),
+        Some("1 feature passed, 1 not tried")
+    );
+    let briefs = h.engine.reviews().0;
+    assert!(briefs[0].brief.contains("driver for `web`"));
+    assert!(briefs[0].brief.contains("Try every feature") && briefs.len() == 2);
+    assert!(h.comments()[0].contains("| home | not tried | no port |"));
+
+    h.push("bbb2222", &DIFF.replace("+y", "+z")).await;
+    h.engine
+        .set_review(vec![ReviewStage::Failed("it crashed".into())]);
+    h.rounds.pass().await;
+    let round = h.pr().rounds.remove(1);
+    assert_eq!(round.state, RoundState::Error);
+    assert!(round
+        .error
+        .unwrap()
+        .contains("tools/verify-web did not work: it crashed"));
+    assert_eq!(h.statuses().last().unwrap().1, StatusState::Error);
+    assert!(h.told().is_empty());
 }

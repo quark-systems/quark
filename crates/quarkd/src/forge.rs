@@ -188,6 +188,18 @@ pub trait Forge: Send + Sync {
         max: usize,
     ) -> Result<Option<(Vec<u8>, bool)>, ForgeError>;
 
+    /// The names of the directories in `path` at commit `sha` of the
+    /// repository the pull request at `url` belongs to; none when there is
+    /// no such path.
+    async fn directories(
+        &self,
+        _url: &str,
+        _sha: &str,
+        _path: &str,
+    ) -> Result<Vec<String>, ForgeError> {
+        Ok(Vec::new())
+    }
+
     /// Close the pull request at `url` without merging it. Closing one that
     /// is already closed is a no-op.
     async fn close(&self, _url: &str) -> Result<(), ForgeError> {
@@ -924,6 +936,29 @@ impl Forge for GhForge {
         Ok(Some(name))
     }
 
+    async fn directories(
+        &self,
+        url: &str,
+        sha: &str,
+        path: &str,
+    ) -> Result<Vec<String>, ForgeError> {
+        Self::github(url)?;
+        let r = PrRef::parse(url).ok_or_else(|| ForgeError::Parse(url.into()))?;
+        let path: Vec<String> = path.split('/').map(path_escape).collect();
+        let api = format!("repos/{}/contents/{}?ref={sha}", r.repo, path.join("/"));
+        // A file answers with an object, which has no directories.
+        let jq = r#"if type == "array" then .[] | select(.type == "dir") | .name else empty end"#;
+        let args = ["api", "--hostname", &r.host, &api, "--jq", jq];
+        match self.run(&args, 64 * 1024).await {
+            Ok((out, _)) => Ok(String::from_utf8_lossy(&out)
+                .lines()
+                .map(str::to_string)
+                .collect()),
+            Err(ForgeError::Command(m)) if m.contains("HTTP 404") => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn diff(&self, url: &str) -> Result<(String, bool), ForgeError> {
         Self::github(url)?;
         let (out, cut) = self
@@ -1032,6 +1067,7 @@ pub struct StubForge {
     missing: Mutex<HashSet<String>>,
     posts: Mutex<Vec<StubPost>>,
     stuck_drafts: Mutex<bool>,
+    directories: Mutex<HashMap<String, Vec<String>>>,
 }
 
 /// A write the [`StubForge`] received besides closing.
@@ -1072,6 +1108,14 @@ impl StubForge {
     /// While set, marking a draft ready fails.
     pub fn set_stuck_drafts(&self, stuck: bool) {
         *self.stuck_drafts.lock().unwrap() = stuck;
+    }
+
+    /// The directories in `path`, at every commit.
+    pub fn set_directories(&self, path: &str, names: &[&str]) {
+        self.directories
+            .lock()
+            .unwrap()
+            .insert(path.into(), names.iter().map(|n| n.to_string()).collect());
     }
 
     pub fn set_diff(&self, url: &str, patch: &str) {
@@ -1245,6 +1289,16 @@ impl Forge for StubForge {
             .get(&(repo.to_string(), branch.to_string()))
             .cloned()
             .unwrap_or_default())
+    }
+
+    async fn directories(
+        &self,
+        _url: &str,
+        _sha: &str,
+        path: &str,
+    ) -> Result<Vec<String>, ForgeError> {
+        let dirs = self.directories.lock().unwrap();
+        Ok(dirs.get(path).cloned().unwrap_or_default())
     }
 
     async fn diff(&self, url: &str) -> Result<(String, bool), ForgeError> {

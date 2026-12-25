@@ -24,7 +24,7 @@ Traces, screenshots and logs are served at `/v1/pull-requests/{id}/evidence/arti
 
 ## Rounds of the review loop
 
-`rounds` lists the [review loop](../engine/verify.md#the-review-loop)'s verdicts, oldest first: each has its `number`, the `head_sha` it judged, its `state` (`running`, `passed`, `failed`, or `error` when it could not run), its `stages` and the `report_url` of its report. `review` has the reviewer (`task_id`, which `GET /v1/tasks/{id}` answers though no list has it, `harness` and `model`), its `summary` and `findings`, and the `url` of the review on the pull request. `accepted_by` names who accepted the change although the round failed. `rounds` is empty where the loop is off.
+`rounds` lists the [review loop](../engine/verify.md#the-review-loop)'s verdicts, oldest first: each has its `number`, the `head_sha` it judged, its `state` (`running`, `passed`, `failed`, or `error` when it could not run), its `stages` and the `report_url` of its report. `review` has the reviewer (`task_id`, which `GET /v1/tasks/{id}` answers though no list has it, `harness` and `model`), its `summary` and `findings`, and the `url` of the review on the pull request. `verifications` has one entry for each verification driver: its `skill` and `surface`, the verifier (`task_id`, `harness` and `model`), its `summary`, and the `features` it tried, each `passed`, `failed` or `skipped` with a `note`. `accepted_by` names who accepted the change although the round failed. `rounds` is empty where the loop is off.
 
 ## Comments and merges
 

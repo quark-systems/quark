@@ -120,6 +120,10 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: critic, judge, second opinion.
 - **Finding**: one thing a reviewer found. A blocking one fails the round; a suggestion is only posted.
   _Avoid_: issue (that is tracked work), comment, violation.
+- **Verification driver**: a skill in a repository that says how to launch its app and use it, so an agent can try what a change touches.
+  _Avoid_: test script, harness (that is an agent's program), journey (those run without an agent).
+- **Verifier**: the agent that uses the app in a round, through a verification driver. Like a reviewer it is on no list of workers.
+  _Avoid_: tester, QA, validator.
 - **Memory**: what the project learned and agents are told when it bears on their work. Each has a kind (rule, how it works, gotcha, snapshot), a topic and a strength that fades with age, except a rule's.
   _Avoid_: learnings, notes, knowledge base.
 - **Charter**: the few rules and facts every coordinator and worker of a project is told first. At most 8 KB; a team reads its program office's before its own.

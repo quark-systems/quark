@@ -15,8 +15,8 @@ export interface Review {
   id: string; author?: string | null; state: "approved" | "changes_requested" | "commented" | "dismissed" | "pending";
   body: string; submitted_at?: string | null; commit?: string | null;
 }
-// Verification evidence (ADR-15): repo-native checks, Playwright journeys and holdout tests.
-export type GateKind = "checks" | "journeys" | "holdout";
+// Verification evidence (ADR-15): repo-native checks, Playwright journeys, holdout tests, and an agent's use of the app.
+export type GateKind = "checks" | "journeys" | "holdout" | "verify";
 export type GateState = "pending" | "running" | "passed" | "failed" | "skipped";
 export type ArtifactKind = "trace" | "screenshot" | "video" | "log" | "report";
 export interface EvidenceArtifact {
@@ -39,7 +39,7 @@ export interface Evidence {
 }
 /** One round of the review loop: Quark's verdict on one head of a pull request. */
 export type RoundState = "running" | "passed" | "failed" | "error";
-export type RoundStageKind = "checks" | "journeys" | "holdout" | "review";
+export type RoundStageKind = "checks" | "journeys" | "holdout" | "review" | "verify";
 export type FindingSeverity = "blocking" | "suggestion";
 export interface ReviewFinding { severity: FindingSeverity; path?: string | null; line?: number | null; message: string }
 /** Another agent's review of the change, in a round. */
@@ -51,6 +51,17 @@ export interface RoundReview {
   /** The review on the pull request. */
   url?: string | null;
 }
+/** What an agent found using the running app through one of the repo's verification drivers. */
+export interface RoundVerification {
+  /** The driver's skill directory in the repo. */
+  skill: string; surface?: string | null;
+  /** The verifier's worker, which can be opened; it is on no list. */
+  task_id?: string | null;
+  harness?: string | null; model?: string | null;
+  summary?: string | null; features: VerifiedFeature[];
+}
+/** `skipped` when it could not be tried. */
+export interface VerifiedFeature { name: string; state: GateState; note?: string | null }
 export interface RoundStage { kind: RoundStageKind; state: GateState; summary?: string | null }
 export interface ReviewRound {
   id: string; number: number; head_sha: string;
@@ -59,6 +70,8 @@ export interface ReviewRound {
   state: RoundState; stages: RoundStage[];
   /** Set from the moment the reviewer starts; absent from an older daemon. */
   review?: RoundReview | null;
+  /** One for each driver, from the moment its verifier starts; absent from an older daemon. */
+  verifications?: RoundVerification[];
   /** The report on the pull request. */
   report_url?: string | null;
   /** Why it could not run (`error`). */

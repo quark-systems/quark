@@ -3,7 +3,7 @@
 // passes the tags (Changed, Needs attention, Commits to project repo).
 import React, { useEffect, useState } from "react";
 import {
-  api, ApiError, CompactionSettings, HarnessInfo, NotAvailable, Project, ProjectAutomation, ProjectCloudAccount, ProjectSettings, ReviewLoopSettings, ReviewSettings, SourceVerification,
+  AgentConfig, api, ApiError, CompactionSettings, HarnessInfo, NotAvailable, Project, ProjectAutomation, ProjectCloudAccount, ProjectSettings, ReviewLoopSettings, ReviewSettings, SourceVerification, VerifySettings,
 } from "../../api";
 import { href } from "../../nav";
 import { addProject, useStore } from "../../store";
@@ -296,6 +296,12 @@ function GateSource({ v }: { v: SourceVerification }) {
         ) : <span className="text-dim">none</span>}
         <span className="text-dim">Journeys</span>
         {v.journeys ? <span className="font-mono text-dim">{v.journeys.start} → {v.journeys.url}</span> : <span className="text-dim">none</span>}
+        {!!v.drivers?.length && <>
+          <span className="text-dim">Drivers</span>
+          <ul className="m-0 flex list-none flex-col gap-0.5 p-0">{v.drivers.map((d) => (
+            <li key={d.skill} className="break-words"><span className="font-mono text-fg">{d.surface ?? d.skill}</span>{d.surface && <span className="font-mono text-dim"> {d.skill}</span>}</li>
+          ))}</ul>
+        </>}
       </div>
     </div>
   );
@@ -327,16 +333,11 @@ function ReviewLoop({ ctx }: { ctx: SettingsCtx }) {
   return (
     <>
       {LOOP_SWITCHES.filter((w) => w.key === "enabled" || loop.enabled).map((w) => (
-        <div key={w.key} className="flex items-start gap-2.5 font-sans text-control" data-testid={`review-loop-${w.key}`}>
-          <Toggle checked={loop[w.key]} disabled={busy} label={w.label} onCheckedChange={(on) => void set({ [w.key]: on })} />
-          <div className="flex min-w-0 flex-col gap-0.5">
-            <span className="text-fg">{w.label}</span>
-            <span className="text-s text-dim">{w.help}</span>
-          </div>
-        </div>
+        <StepToggle key={w.key} id={w.key} label={w.label} help={w.help} on={loop[w.key]} busy={busy} onChange={(on) => void set({ [w.key]: on })} />
       ))}
       {loop.enabled && loop.max_rounds != null && <MaxRounds value={loop.max_rounds} busy={busy} onChange={(max_rounds) => void set({ max_rounds })} />}
       {loop.enabled && loop.review && <Reviewer review={loop.review} busy={busy} onChange={(review) => void set({ review })} />}
+      {loop.enabled && loop.verify && <Verifier verify={loop.verify} busy={busy} onChange={(verify) => void set({ verify })} />}
       {own.map((v) => (
         <FieldHint key={v.source}><span className="font-mono">{v.source}</span> sets its own in project.yaml: {v.review_loop!.enabled ? "on" : "off"}.</FieldHint>
       ))}
@@ -359,38 +360,67 @@ function MaxRounds({ value, busy, onChange }: { value: number; busy: boolean; on
   );
 }
 
-/** Values of the reviewer choice that name no agent. */
+/** Values of the agent choice that name no agent. */
 const OTHER = ":other", ANY = ":any";
 
-function Reviewer({ review, busy, onChange }: { review: ReviewSettings; busy: boolean; onChange: (r: ReviewSettings) => void }) {
+/** One of the harnesses that can do the work, or `none`: the choices that leave it to Quark. */
+function AgentChoice({ label, hint, agent, none, value, busy, onChange }: {
+  label: string; hint: React.ReactNode; agent?: AgentConfig | null; none: { value: string; label: string }[]; value: string;
+  busy: boolean; onChange: (agent: AgentConfig | null, value: string) => void;
+}) {
   const [harnesses, setHarnesses] = useState<HarnessInfo[]>([]);
   useEffect(() => { api.harnesses().then(setHarnesses).catch(() => setHarnesses([])); }, []);
-  const chosen = review.reviewer?.harness;
+  const chosen = agent?.harness;
   const workers = harnesses.filter((h) => h.id === chosen || (h.roles.includes("worker") && h.install.installed));
-  const pick = (v: string) => {
-    if (v === OTHER || v === ANY) onChange({ ...review, reviewer: null, cross_model: v === OTHER });
-    else onChange({ ...review, reviewer: { harness: v } });
-  };
+  return (
+    <Field group label={label} hint={hint}>
+      <Select value={chosen ?? value} onValueChange={(v) => onChange(none.some((n) => n.value === v) ? null : { harness: v }, v)} disabled={busy} aria-label={label}>
+        {none.map((n) => <option key={n.value} value={n.value}>{n.label}</option>)}
+        {chosen && !workers.some((h) => h.id === chosen) && <option value={chosen}>{chosen}</option>}
+        {workers.map((h) => <option key={h.id} value={h.id}>{h.name}{h.id === chosen && agent?.model ? ` (${agent.model})` : ""}</option>)}
+      </Select>
+    </Field>
+  );
+}
+
+function StepToggle({ id, label, help, on, busy, onChange }: { id: string; label: string; help: string; on: boolean; busy: boolean; onChange: (on: boolean) => void }) {
+  return (
+    <div className="flex items-start gap-2.5 font-sans text-control" data-testid={`review-loop-${id}`}>
+      <Toggle checked={on} disabled={busy} label={label} onCheckedChange={onChange} />
+      <div className="flex min-w-0 flex-col gap-0.5">
+        <span className="text-fg">{label}</span>
+        <span className="text-s text-dim">{help}</span>
+      </div>
+    </div>
+  );
+}
+
+function Reviewer({ review, busy, onChange }: { review: ReviewSettings; busy: boolean; onChange: (r: ReviewSettings) => void }) {
   return (
     <>
-      <div className="flex items-start gap-2.5 font-sans text-control" data-testid="review-loop-review">
-        <Toggle checked={review.enabled} disabled={busy} label="Have another agent review the change" onCheckedChange={(enabled) => onChange({ ...review, enabled })} />
-        <div className="flex min-w-0 flex-col gap-0.5">
-          <span className="text-fg">Have another agent review the change</span>
-          <span className="text-s text-dim">Once its checks pass. A blocking finding fails the round. Every review uses tokens.</span>
-        </div>
-      </div>
+      <StepToggle id="review" label="Have another agent review the change" help="Once its checks pass. A blocking finding fails the round. Every review uses tokens."
+        on={review.enabled} busy={busy} onChange={(enabled) => onChange({ ...review, enabled })} />
       {review.enabled && (
-        <Field group label="Reviewer" hint={review.rules
-          ? <>Follows <span className="font-mono">{review.rules}</span> in the project repo.</>
-          : <>Give it rules of your own with <span className="font-mono">verification.loop.review.rules</span> in project.yaml.</>}>
-          <Select value={chosen ?? (review.cross_model ? OTHER : ANY)} onValueChange={pick} disabled={busy} aria-label="Reviewer">
-            <option value={OTHER}>A different agent than the author</option>
-            <option value={ANY}>Any of the project's agents</option>
-            {chosen && !workers.some((h) => h.id === chosen) && <option value={chosen}>{chosen}</option>}
-            {workers.map((h) => <option key={h.id} value={h.id}>{h.name}{h.id === chosen && review.reviewer?.model ? ` (${review.reviewer.model})` : ""}</option>)}
-          </Select>
-        </Field>
+        <AgentChoice label="Reviewer" agent={review.reviewer} value={review.cross_model ? OTHER : ANY} busy={busy}
+          none={[{ value: OTHER, label: "A different agent than the author" }, { value: ANY, label: "Any of the project's agents" }]}
+          hint={review.rules
+            ? <>Follows <span className="font-mono">{review.rules}</span> in the project repo.</>
+            : <>Give it rules of your own with <span className="font-mono">verification.loop.review.rules</span> in project.yaml.</>}
+          onChange={(reviewer, v) => onChange({ ...review, reviewer, cross_model: reviewer ? review.cross_model : v === OTHER })} />
+      )}
+    </>
+  );
+}
+
+function Verifier({ verify, busy, onChange }: { verify: VerifySettings; busy: boolean; onChange: (v: VerifySettings) => void }) {
+  return (
+    <>
+      <StepToggle id="verify" label="Have an agent use the app" help="Once the review passes. It launches the app and tries what the change touches. A feature that does not work fails the round."
+        on={verify.enabled} busy={busy} onChange={(enabled) => onChange({ ...verify, enabled })} />
+      {verify.enabled && (
+        <AgentChoice label="Verifier" agent={verify.verifier} value={ANY} none={[{ value: ANY, label: "Any of the project's agents" }]} busy={busy}
+          hint={<>It needs a verification driver: a skill named <span className="font-mono">verify-…</span> under <span className="font-mono">.agents/skills</span> in the repo that says how to launch and use the app. A repo without one skips this step.</>}
+          onChange={(verifier) => onChange({ ...verify, verifier })} />
       )}
     </>
   );
