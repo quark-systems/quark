@@ -1,5 +1,6 @@
 // Coordinator chat and worker transcripts.
 
+import type { AttachBrief } from "./sideChats";
 import { enc, req } from "./client";
 import type { AgentConfig } from "./projects";
 import type { CompactionSettings } from "./settings";
@@ -108,9 +109,9 @@ export interface CoordinatorSwitch {
 
 export const transcriptsApi = {
   chat: (cid: string) => req<TranscriptItem[]>("GET", `/v1/coordinators/${enc(cid)}/messages?limit=1000`),
-  /** `queue`: hold it while the coordinator works, editable and cancellable, until its turn ends. */
-  sendChat: (cid: string, text: string, queue = false) =>
-    req<MessageAccepted | undefined>("POST", `/v1/coordinators/${enc(cid)}/messages`, queue ? { text, queue } : { text }, true),
+  /** `queue`: hold it while the coordinator works, editable and cancellable, until its turn ends. `briefs`: side chat briefs it carries after the text. */
+  sendChat: (cid: string, text: string, queue = false, briefs: AttachBrief[] = []) =>
+    req<MessageAccepted | undefined>("POST", `/v1/coordinators/${enc(cid)}/messages`, { text, ...(queue ? { queue } : {}), ...(briefs.length ? { briefs } : {}) }, true),
   outbox: (cid: string) => req<OutboxMessage[]>("GET", `/v1/coordinators/${enc(cid)}/outbox`),
   editQueued: (cid: string, mid: string, text: string) =>
     req<OutboxMessage>("PATCH", `/v1/coordinators/${enc(cid)}/messages/${enc(mid)}`, { text }),

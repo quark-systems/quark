@@ -151,7 +151,7 @@ export const CATALOGUE: CatalogueEntry[] = [
   },
   {
     name: "ObjectRef",
-    when: "Show a decision, worker, pull request or artifact that a message is about, such as a message to the coordinator sent from the dock. Never show the object's id or link as text.",
+    when: "Show a decision, worker, pull request or artifact that a message is about, such as a message to the coordinator sent from the dock with ⌘↩. Never show the object's id or link as text.",
     contract: "kind: decision | worker | pull-request | artifact | page; tag is its short handle (D-14, #95); title (text or BeadText); status is its state word and tone; href opens it in its project. objectRefs.ts resolves an About line to these from the store.",
     example: () => <div className="cat-inline" style={{ flexDirection: "column", alignItems: "stretch", maxWidth: 480 }}>
       <ObjectRef kind="decision" tag="D-14" title="Switch slice 2 (dispatch) to the native engine?" status={{ label: "Needs you", tone: "needs-you" }} href="#/catalogue" />

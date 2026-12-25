@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- **Quick ask**: ⌘⇧K on any screen asks about what you are looking at and answers there, in a side chat, without
+  interrupting the coordinator.
+- `@` in the coordinator's message box lists side chats, workers and issues. A side chat adds its latest brief to your
+  message, never its transcript; when it has none, or has answered since, one is drafted for you to check first.
 - On Quark Cloud, an instance admin can open a runtime from Fleet and see it as a live map: its coordinators, its
   worker hosts with their CPU and memory, and the workers on each, coloured by project. They can also stop new wakes on
   a node, and allow them again: what runs there stays until it sleeps, then wakes on another node.
@@ -59,6 +63,11 @@ page lists every merged pull request.
   each memory's strength and lineage, the curator's proposals to accept or decline, the charter, and the archive.
 - A curator looks over each Project's memory at night and proposes what to merge, replace, retire, confirm or move to the
   docs, and a short charter every session reads first. It changes nothing until you accept, unless you let it archive.
+
+### Changed
+
+- The box at the bottom of every screen starts a side chat about what you are looking at, instead of messaging the
+  coordinator. ⌘↩ or **Send to coordinator** still sends it there, and it now waits for the coordinator's turn to end.
 
 ### Security
 

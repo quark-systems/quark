@@ -26,8 +26,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use quark_systems::{
-    AgentConfig, BriefIntent, BriefState, DecisionBrief, DecisionOption, DecisionState,
-    OutboxState, SendBrief, SideChat, SideChatAnchor, SideChatBrief, SideChatDetail,
+    AgentConfig, AttachedBrief, BriefIntent, BriefState, DecisionBrief, DecisionOption,
+    DecisionState, OutboxState, SendBrief, SideChat, SideChatAnchor, SideChatBrief, SideChatDetail,
     SideChatMessage, SideChatRole, SideChatSource, SideChatState, SideChatSuggestion,
     TranscriptRole, SIDE_CHAT_ACTIONS, SIDE_CHAT_ANCHORS,
 };
@@ -817,6 +817,22 @@ pub fn brief_message(chat: &SideChat, b: &SideChatBrief) -> String {
     out
 }
 
+/// Whether a coordinator message is one brief and nothing else: no typed text
+/// before it, no other brief after it.
+fn is_brief(text: &str) -> bool {
+    let head =
+        |l: &str| l.starts_with("Brief from side chat ") || l.starts_with("Update from side chat ");
+    head(text) && text.lines().filter(|l| head(l)).count() == 1
+}
+
+/// `v` trimmed, without blank lines.
+fn clean(v: Vec<String>) -> Vec<String> {
+    v.into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SideChatError {
     #[error("{0}")]
@@ -1557,12 +1573,6 @@ impl SideChats {
         if ask.is_empty() {
             return Err(SideChatError::Invalid("the brief's ask is empty".into()));
         }
-        let clean = |v: Vec<String>| -> Vec<String> {
-            v.into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        };
         let options: Vec<DecisionOption> = input
             .options
             .into_iter()
@@ -1722,6 +1732,81 @@ impl SideChats {
         .await
     }
 
+    /// The briefs a message to `pid`'s coordinator carries, as the text to
+    /// add after it, and the drafts among them as edited. Nothing is
+    /// recorded yet: [`SideChats::attached`] does that once the message went.
+    pub async fn attach(
+        &self,
+        pid: &str,
+        briefs: &[AttachedBrief],
+    ) -> Res<(String, Vec<SideChatBrief>)> {
+        let (s, pid, briefs) = (self.store.clone(), pid.to_string(), briefs.to_vec());
+        blocking(move || {
+            let mut texts = Vec::new();
+            let mut drafts = Vec::new();
+            for a in briefs {
+                let chat = s.side_chat(&a.chat_id)?;
+                let mut b = s.side_chat_brief(&a.brief_id)?;
+                if chat.project_id != pid || b.chat_id != chat.id {
+                    return Err(StoreError::NotFound);
+                }
+                if b.state == BriefState::Withdrawn {
+                    return Err(StoreError::Invalid(format!(
+                        "the brief from \"{}\" was withdrawn; attach the side chat again",
+                        chat.title
+                    )));
+                }
+                let draft = b.state == BriefState::Draft;
+                if draft && !a.ask.trim().is_empty() {
+                    b.ask = a.ask.trim().to_string();
+                    b.because = clean(a.because);
+                    b.still_open = clean(a.still_open);
+                }
+                // The message says what to do; the brief is what it rests on.
+                b.intent = BriefIntent::Context;
+                texts.push(brief_message(&chat, &b));
+                if draft {
+                    drafts.push(b);
+                }
+            }
+            Ok((texts.join("\n\n"), drafts))
+        })
+        .await
+    }
+
+    /// Records drafts as sent with the coordinator message `outbox_id`.
+    pub async fn attached(&self, drafts: Vec<SideChatBrief>, outbox_id: &str) -> Res<()> {
+        let (s, oid) = (self.store.clone(), outbox_id.to_string());
+        blocking(move || {
+            for b in drafts {
+                let body = BriefBody {
+                    because: b.because,
+                    still_open: b.still_open,
+                    options: Vec::new(),
+                    sources: b.sources,
+                };
+                s.send_side_chat_brief(
+                    &b.id,
+                    BriefIntent::Context,
+                    &b.ask,
+                    &body,
+                    BriefState::Queued,
+                    Some(&oid),
+                    None,
+                )?;
+                s.add_side_chat_message(
+                    &b.chat_id,
+                    SideChatRole::Status,
+                    "Attached to your message to the coordinator",
+                    &MessageExtra::default(),
+                    Some(&b.id),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Withdraws a brief still queued for the coordinator.
     pub async fn withdraw_brief(&self, chat_id: &str, brief_id: &str) -> Res<SideChatBrief> {
         let (s, cid, bid) = (
@@ -1737,6 +1822,13 @@ impl SideChats {
             match (b.state, &b.outbox_id) {
                 (BriefState::Draft, _) => {}
                 (BriefState::Queued, Some(oid)) => {
+                    // One attached to the person's own message goes or stays with it.
+                    if !is_brief(&s.outbox_message(oid)?.text) {
+                        return Err(StoreError::Invalid(
+                            "this brief is part of a message you sent; cancel that message instead"
+                                .into(),
+                        ));
+                    }
                     s.cancel_outbox_message(oid)?;
                 }
                 _ => {
@@ -1901,6 +1993,15 @@ pub fn chat_dir(home: &Path, id: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_message_of_one_brief_is_withdrawn_with_it() {
+        let one = "Brief from side chat sc_1 \"A\" [For context]\nAsk: x";
+        let two = "Update from side chat sc_2 \"B\" [For context]\nAsk: y";
+        assert!(is_brief(one) && is_brief(two));
+        assert!(!is_brief(&format!("Start\n\n{one}")));
+        assert!(!is_brief(&format!("{one}\n\n{two}")));
+    }
 
     fn req(harness: &str, session: Option<&str>) -> AskRequest {
         AskRequest {

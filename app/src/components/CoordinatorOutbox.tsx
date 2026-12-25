@@ -7,6 +7,7 @@ import { api, OutboxMessage, TranscriptItem } from "../api";
 import { lastId, PendingMessage, PendingPrompt } from "./transcript";
 import { noteOutbox } from "../store";
 import { errText } from "../util";
+import { splitBriefs } from "../sideChat";
 
 /** Text compared without its spacing, as the transcript's pending messages are. */
 const same = (a: string) => a.replace(/\s+/g, " ").trim();
@@ -26,7 +27,9 @@ export function waitingMessages(outbox: Record<string, OutboxMessage> | undefine
     .filter((m) => !m.text.startsWith("Engine note: "))
     .filter((m) => {
       if (m.state === "failed") return true;
-      const i = mine.indexOf(same(m.text));
+      // Briefs the message carries follow its text, which is all this window holds.
+      const { body, briefs } = splitBriefs(m.text);
+      const i = mine.indexOf(same(body || `Brief from "${briefs[0]?.title}"`));
       if (i < 0) return true;
       mine.splice(i, 1);
       return false;

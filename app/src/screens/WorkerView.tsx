@@ -27,7 +27,7 @@ import { WorkerBrief } from "../components/WorkerBrief";
 import { WorkerArtifacts } from "../components/artifacts/ArtifactView";
 import { HarnessLogo, harnessMark } from "../components/WorkerCard";
 import { useLabels } from "../persona";
-import { MOD } from "../shell/Dock";
+import { MOD } from "../shell/askContext";
 import { cx, StatusDot, taskTone, TONE_LABEL } from "../ui";
 import { useDraft } from "../drafts";
 import { useAttachments, withAttachments } from "../attachments";

@@ -7,7 +7,9 @@ import { ConnectionDownBar, ConnectionDownPage } from "./shell/ConnectionDown";
 import { useDown } from "./shell/connectionStatus";
 import { watchDeviceLinks } from "./shell/deviceCode";
 import { LeftList } from "./shell/LeftList";
-import { Dock, MOD } from "./shell/Dock";
+import { Dock } from "./shell/Dock";
+import { MOD } from "./shell/askContext";
+import { closeQuickAsk, QuickAsk, toggleQuickAsk } from "./shell/QuickAsk";
 import { ShellDrawer, ShellToggle, toggleShellDrawer } from "./shell/ShellDrawer";
 import { goNextAttention, useAttention } from "./shell/NextAttention";
 import { parseRoute, useRoute } from "./nav";
@@ -32,7 +34,7 @@ export function App() {
   const route = useRoute();
   const queue = useAttention();
   const dock = useRef<HTMLInputElement>(null);
-  // The Agents tab (the project route, or a worker open in it) has the coordinator's own box; every other screen has the dock.
+  // The Agents tab (the project route, or a worker open in it) has the coordinator's own box; every other screen has the dock, which asks on the side.
   const hasDock = route.name !== "project" && route.name !== "task" && route.name !== "sidechat";
   const health = useStore((s) => s.health);
   const caps = useCapabilities();
@@ -49,20 +51,25 @@ export function App() {
     // Capture phase, so shortcuts work even when a terminal has focus.
     const onKey = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
-      if (!mod || e.shiftKey || e.altKey) return;
+      if (!mod || e.altKey) return;
       const k = e.key.toLowerCase();
+      if (e.shiftKey) {
+        if (k !== "k") return;
+        e.preventDefault(); e.stopPropagation(); setPalette(false);
+        return toggleQuickAsk();
+      }
       if (k === "`" || e.code === "Backquote") {
         // Ctrl+` only: Cmd+` is the Mac's own "next window".
         if (!latest.current.shells || !e.ctrlKey || e.metaKey) return;
         e.preventDefault(); e.stopPropagation();
         toggleShellDrawer();
-      } else if (k === "p") { e.preventDefault(); e.stopPropagation(); setPalette((p) => !p); }
+      } else if (k === "p") { e.preventDefault(); e.stopPropagation(); closeQuickAsk(); setPalette((p) => !p); }
       else if (k === "k") {
-        e.preventDefault(); e.stopPropagation(); setPalette(false);
+        e.preventDefault(); e.stopPropagation(); setPalette(false); closeQuickAsk();
         const box = dock.current ?? document.querySelector<HTMLElement>('[data-testid="dock"] input, [data-testid="coordinator-chat"] textarea');
         box?.focus();
       } else if (k === "j") {
-        e.preventDefault(); e.stopPropagation();
+        e.preventDefault(); e.stopPropagation(); closeQuickAsk();
         // Read the route from the URL: a key pressed right after navigating can beat the re-render.
         goNextAttention(latest.current.queue, parseRoute(location.hash));
       }
@@ -84,10 +91,11 @@ export function App() {
           {caps.shells !== false && <ShellToggle />}
           <ScreenBoundary resetKey={JSON.stringify(route)}>{downPage ? <ConnectionDownPage why={downPage} /> : <RouteView />}</ScreenBoundary>
         </div>
-        {hasDock && !down && <Dock ref={dock} mod={MOD} />}
+        {hasDock && !down && <Dock ref={dock} />}
         {caps.shells !== false && <ShellDrawer />}
       </main>
       <StatusBar />
+      {!down && <QuickAsk />}
       {palette && <Palette onClose={() => setPalette(false)} />}
     </div>
   );

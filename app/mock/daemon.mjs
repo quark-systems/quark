@@ -830,8 +830,22 @@ function chat(projectId, role, text, extra) {
 
 // Side chats (quarkd's side_chats): each answers on its own; briefs go to the coordinator's outbox.
 const sideChats = new Map(); // id -> { chat, messages, briefs }
+/** When its last brief went, and the answers since. */
+function briefFacts(c) {
+  const sent = c.briefs.filter((b) => b.sent_at && !["withdrawn", "failed"].includes(b.state)).at(-1);
+  c.chat.brief_sent_at = sent?.sent_at ?? null;
+  c.chat.answers_since_brief = c.messages.filter((x) => x.role === "assistant" && (!sent || x.created_at > sent.created_at)).length;
+}
+/** A brief as the coordinator reads it (quarkd's brief_message). */
+function briefText(c, brief, word) {
+  return [`${brief.update ? "Update" : "Brief"} from side chat ${c.chat.id} "${c.chat.title}" [${word}]`, `Ask: ${brief.ask}`,
+    ...(brief.because.length ? ["Because:", ...brief.because.map((x) => `- ${x}`)] : []),
+    ...(brief.still_open.length ? ["Still open:", ...brief.still_open.map((x) => `- ${x}`)] : []),
+    `(Ask it for more with read_side_chat id ${c.chat.id}; report what you do about it with side_chat_status.)`].join("\n");
+}
 function sideChanged(c) {
   c.chat.updated_at = now();
+  briefFacts(c);
   emit("side_chat.updated", { ...c.chat }, c.chat.project_id);
 }
 function sideMessage(c, role, text, extra = {}) {
@@ -1674,6 +1688,7 @@ function seedLongText() {
       { kind: "memory", id: null, title: "Deliverable and runbooks land as PRs in prism-deploy", meta: "runbooks land as PRs" },
     ],
     follow_ups: [long("Which cluster"), "Since when?"], suggestions: [{ action: "send_to_coordinator", text: long("Ask the coordinator") }], brief_id: null, created_at: at });
+  briefFacts(sc);
   publishArtifact(proj.id, { name: "runbook.md", title: long("Runbook"), summary: long("Summary") + " " + LONG_URL, body: `# Runbook\n\n${LONG_URL}\n\n\`${LONG_PATH}\`\n`, created_by: "coordinator", at });
   const counts = { issues: 2, open_issues: 2, memories: 1, decisions: 0, open_decisions: 0, memory_proposals: 0, artifacts: 1, lfs_objects: 0 };
   const teams = [long("Engine"), LONG_PATH.replace(/\//g, "-")].map((name, i) => ({ name, dir: `team-${i}`, counts }));
@@ -2984,10 +2999,7 @@ const server = http.createServer(async (req, res) => {
     if (b.intent === "decide" && (b.options ?? []).length < 2) return invalid(res, "a decision needs at least two options");
     Object.assign(brief, { intent: b.intent, ask: b.ask.trim(), because: b.because ?? [], still_open: b.still_open ?? [], options: b.options ?? [], sent_at: now() });
     const word = { do: "Do this", context: "For context", remember: "Remember", decide: "Needs a decision" }[brief.intent];
-    const text = [`${brief.update ? "Update" : "Brief"} from side chat ${c.chat.id} "${c.chat.title}" [${word}]`, `Ask: ${brief.ask}`,
-      ...(brief.because.length ? ["Because:", ...brief.because.map((x) => `- ${x}`)] : []),
-      ...(brief.still_open.length ? ["Still open:", ...brief.still_open.map((x) => `- ${x}`)] : []),
-      `(Ask it for more with read_side_chat id ${c.chat.id}; report what you do about it with side_chat_status.)`].join("\n");
+    const text = briefText(c, brief, word);
     if (brief.intent === "do" || brief.intent === "context") {
       const msg = outboxMessage(c.chat.project_id, text, "queued");
       brief.outbox_id = msg.id;
@@ -3324,8 +3336,19 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET") return send(res, 200, chats.get(cid));
     if (req.method === "POST") {
       const b = await readJson(req);
-      if (!b?.text?.trim()) return invalid(res, "text is required");
-      const text = b.text.trim();
+      // Side chat briefs the message carries, after its text; a draft among them counts as sent.
+      const carried = (b?.briefs ?? []).map((a) => {
+        const c = sideChats.get(a.chat_id), brief = c?.briefs.find((x) => x.id === a.brief_id);
+        return brief && c.chat.project_id === cid ? { c, brief, a } : null;
+      });
+      if (carried.includes(null)) return notFound(res);
+      if (!b?.text?.trim() && !carried.length) return invalid(res, "text is required");
+      for (const { c, brief, a } of carried) {
+        if (brief.state !== "draft") continue;
+        Object.assign(brief, { ask: a.ask || brief.ask, because: a.because.filter((x) => x.trim()), still_open: a.still_open.filter((x) => x.trim()), state: "delivered", intent: "context", sent_at: now() });
+        sideStatus(c, "Attached to your message to the coordinator", brief.id);
+      }
+      const text = [b.text?.trim(), ...carried.map(({ c, brief }) => briefText(c, brief, "For context"))].filter(Boolean).join("\n\n");
       // Like quarkd: recorded at once; one sent with `queue` while the coordinator works waits.
       if (b.queue && coordWorking.has(cid)) {
         const msg = outboxMessage(cid, text, "queued");

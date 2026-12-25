@@ -22,7 +22,7 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: sidebar, side panel, inspector.
 - **Work pane**: a worker's views beside its terminal when it is expanded to the full width: Transcript, Changes, PR, Brief, Why this agent. In the project panel the same views, and Terminal, are tabs over the worker.
   _Avoid_: inspector, drawer, details panel.
-- **Dock**: the coordinator box at the bottom of every screen that is not the coordinator's own conversation. It carries what you are looking at as its context.
+- **Dock**: the box at the bottom of every screen but the Agents tab. It asks about what you are looking at: Enter starts a **side chat** about it, answered over the screen; ⌘↩ or **Send to coordinator** sends the coordinator a message about it instead, which waits for its turn to end.
   _Avoid_: chat bar, omnibox, prompt bar.
 - **Setup**: the page listing what this Mac still needs before Quark can run a project (tools, sign-ins), with a button for each fix Quark can make itself. It opens on its own the first time something is missing; the app menu reaches it after that.
   _Avoid_: onboarding, wizard, doctor (in copy).
@@ -144,9 +144,11 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
 - **Comment**: what you write on a version of an artifact, on words you selected, an element you pinned, or the whole thing. Press **Comment** and Quark answers it at once, making the change itself as a new version; you never pick who answers.
   _Avoid_: annotation, note (for the comment itself), feedback.
 - **Comment thread**: a comment and Quark's replies, in the artifact's margin level with its spot. Its states: Working, Queued (another thread is rewriting that spot), Done (with the version it made, or Answered), Needs you, Failed, Resolved (folded). You **Reply**, **Resolve**, **Undo** (a new version without its change), **Stop** or **Reopen**.
-- **Side chat**: a separate conversation with the coordinator about one thing (a decision, issue, worker, pull request or artifact) or nothing in particular. It never enters or interrupts the coordinator's own conversation. It reads and suggests; anything it wants done is a suggestion you press. Start one with **Discuss** on the object, `/side` in the coordinator's box, or New side chat in the **Chats** panel tab. Its tab opens beside the coordinator.
+- **Side chat**: a separate conversation with the coordinator about one thing (a decision, issue, worker, pull request or artifact) or nothing in particular. It never enters or interrupts the coordinator's own conversation. It reads and suggests; anything it wants done is a suggestion you press. Start one with **Discuss** on the object, `/side` in the coordinator's box, the **dock**, a **Quick ask**, or New side chat in the **Chats** panel tab. Its tab opens beside the coordinator.
   _Avoid_: thread, fork, DM, sidebar, branch.
-- **Brief**: what a side chat hands the coordinator: an Ask, the facts behind it (Because), what is still open, and its sources, never the transcript. You edit it before it goes. **Do this** waits for the coordinator's next turn; **For context** goes to its inbox; **Remember** proposes a memory; **Needs a decision** opens a decision. **Send update** sends only what changed. What the coordinator does about it shows on the brief's **trail**.
+- **Quick ask**: ⌘⇧K on any screen: a question about what you are looking at, answered in a side chat over the screen. **Open in Chats** moves it beside the coordinator; it stays in the Chats tab either way.
+  _Avoid_: spotlight, ask AI, popup chat.
+- **Brief**: what a side chat hands the coordinator: an Ask, the facts behind it (Because), what is still open, and its sources, never the transcript. You edit it before it goes. **Do this** waits for the coordinator's next turn; **For context** goes to its inbox; **Remember** proposes a memory; **Needs a decision** opens a decision. **Send update** sends only what changed. What the coordinator does about it shows on the brief's **trail**. `@` in the coordinator's box attaches a side chat's latest brief to your own message; one that has none, or has answered since, drafts one for you to check first.
   _Avoid_: summary, handoff (that is a coordinator's), digest.
 - **Catch up**: ask the coordinator what happened since your last message, then go through open decisions one at a time. A button on Since you looked, or `/catchup`.
   _Avoid_: recap, digest (as the button), ahoy (outside the nautical persona).
