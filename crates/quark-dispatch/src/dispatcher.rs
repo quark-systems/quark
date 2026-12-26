@@ -141,6 +141,9 @@ pub struct Parts {
     /// sandbox is almost out of memory); `None` never holds.
     pub hold: Option<Hold>,
     pub pool: Option<Arc<dyn IdlePool>>,
+    /// This machine's overload signal (`/proc/pressure` on Linux);
+    /// `None` never holds new workers for pressure.
+    pub pressure: Option<Arc<dyn crate::machine_pressure::PressureSource>>,
 }
 
 /// Tunables.
@@ -460,6 +463,9 @@ pub struct Dispatcher {
     parts: Parts,
     settings: Settings,
     state: Mutex<State>,
+    /// Holds new placements while this machine is overloaded; recovery
+    /// and wakes never consult it.
+    pressure_gate: Arc<crate::machine_pressure::PressureGate>,
 }
 
 impl Dispatcher {
@@ -469,6 +475,7 @@ impl Dispatcher {
             parts,
             settings,
             state: Mutex::new(State::default()),
+            pressure_gate: Arc::new(crate::machine_pressure::PressureGate::default()),
         };
         d.refresh(&mut *d.state.lock().await).await?;
         Ok(d)
@@ -552,11 +559,37 @@ impl Dispatcher {
             .and_then(|c| c.max_workers)
     }
 
+    /// Lift the machine-overload hold for [`crate::machine_pressure::OVERRIDE`].
+    /// Only new placements wait while overloaded; running workers,
+    /// recovery and user answers are never held. The gate re-arms on
+    /// the next reading above the entry lines.
+    pub fn start_anyway(&self) {
+        self.pressure_gate.start_anyway();
+    }
+
+    /// Whether new workers currently wait on machine overload, and
+    /// the reason if so (a fresh reading).
+    pub fn pressure_hold(&self) -> Option<String> {
+        self.parts
+            .pressure
+            .as_ref()
+            .and_then(|p| self.pressure_gate.check(p.read()))
+    }
+
+    /// The engine-wide machine limit, when one is set.
+    pub async fn machine_max_workers(&self) -> Option<u32> {
+        let mut s = self.state.lock().await;
+        self.refresh(&mut s).await.ok()?;
+        s.controls
+            .get(&ProjectId::engine())
+            .and_then(|c| c.machine_max_workers)
+    }
+
     /// Set what holds dispatch back for `project`, or for every Project
     /// when it is [`ProjectId::engine`]. Takes effect at the next
     /// [`Dispatcher::tick`]; workers already running carry on.
     pub async fn set_controls(&self, project: &ProjectId, controls: Controls) -> Result<()> {
-        if controls.max_workers == Some(0) {
+        if controls.max_workers == Some(0) || controls.machine_max_workers == Some(0) {
             return Err(CoreError::Invalid(
                 "workers at once must be at least 1; pause dispatch to start none".into(),
             ));
@@ -985,12 +1018,26 @@ impl Dispatcher {
                 own.max_workers = c.max_workers;
                 limits.projects.insert(project.clone(), own);
             }
+            if *project == ProjectId::engine() && c.machine_max_workers.is_some() {
+                limits.machine_max_workers = c.machine_max_workers;
+            }
         }
+        // One reading per pass: every waiting task sees the same hold,
+        // and the gate's hysteresis is not re-rolled per task.
+        let pressure = self
+            .parts
+            .pressure
+            .as_ref()
+            .and_then(|p| self.pressure_gate.check(p.read()));
         for (_, key, held) in chosen {
             let (project, task) = &key;
-            // A person's pause, then what quarkd itself has no room for.
+            // A person's pause, then machine overload, then what
+            // quarkd itself has no room for. Recovery and wakes never
+            // reach this loop, so they are never held.
             let hold = if s.paused(project) {
                 Some(PAUSED.to_string())
+            } else if let Some(reason) = &pressure {
+                Some(reason.clone())
             } else {
                 self.parts.hold.as_ref().and_then(|h| h())
             };

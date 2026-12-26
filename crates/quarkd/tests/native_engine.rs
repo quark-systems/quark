@@ -415,6 +415,7 @@ async fn starts_tasks_through_native_dispatch() {
     let paused = QueueControls {
         paused: true,
         max_workers: None,
+        ..QueueControls::default()
     };
     assert!(engine.set_queue(None, paused).await.unwrap());
     let q = engine.queue(Some("p")).await.unwrap().unwrap();

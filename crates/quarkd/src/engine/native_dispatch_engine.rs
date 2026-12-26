@@ -193,6 +193,13 @@ impl quark_supervisor::WorkerLimit for NativeDispatch {
             .await
             .map(|n| n as usize)
     }
+
+    async fn machine_max_workers(&self) -> Option<usize> {
+        self.dispatcher
+            .machine_max_workers()
+            .await
+            .map(|n| n as usize)
+    }
 }
 
 impl NativeDispatch {
@@ -223,6 +230,7 @@ impl NativeDispatch {
                 guard: None,
                 hold: parts.hold,
                 pool: parts.pool,
+                pressure: Some(Arc::new(quark_dispatch::FilePressureSource::default())),
             },
             parts.settings,
         )
@@ -277,6 +285,8 @@ impl NativeDispatch {
         let rfc3339 = time::format_description::well_known::Rfc3339;
         Ok(quark_systems::DispatchQueue {
             paused: q.paused,
+            machine_max_workers: self.dispatcher.machine_max_workers().await,
+            pressure_hold: self.dispatcher.pressure_hold(),
             projects: q
                 .projects
                 .into_iter()
@@ -305,15 +315,26 @@ impl NativeDispatch {
         controls: quark_systems::QueueControls,
     ) -> Result<(), EngineError> {
         let project = project_id.map_or_else(ProjectId::engine, ProjectId::from);
+        if project_id.is_some() && controls.machine_max_workers.is_some() {
+            return Err(EngineError::Invalid(
+                "machine_max_workers is set for every Project".into(),
+            ));
+        }
         let controls = Controls {
             paused: controls.paused,
             max_workers: controls.max_workers,
+            machine_max_workers: controls.machine_max_workers,
         };
         self.dispatcher
             .set_controls(&project, controls)
             .await
             .map_err(engine_error)?;
         self.place().await
+    }
+
+    /// Lift the overload hold for a while, then place what may start.
+    pub fn start_anyway(&self) {
+        self.dispatcher.start_anyway();
     }
 
     /// Create the task, resolve its agent, and start it if a host has room.

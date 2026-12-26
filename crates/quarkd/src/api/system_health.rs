@@ -35,6 +35,7 @@ pub fn probe(state: &AppState, rt: &DaemonRuntime) -> Probe {
         memory: rt.memory.clone(),
         github_connect_url: rt.github_connect_url.clone(),
         places: rt.places.clone(),
+        pressure: Some(Arc::new(quark_dispatch::FilePressureSource::default())),
     }
 }
 
