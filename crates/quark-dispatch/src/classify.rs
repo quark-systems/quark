@@ -174,45 +174,126 @@ pub fn parse_answer(body: &Value, rule_count: usize) -> Result<Answer, String> {
 }
 
 /// Calls the settings' System One endpoint with `curl`. The key comes from
-/// the keychain credential when the settings name one (macOS `security`),
-/// else from [`KEY_ENV`]; it reaches curl on stdin as a config line, never
-/// on argv, and is never logged. An Ollama server needs no key unless a
-/// credential is named (ollama.com cloud models).
-#[derive(Debug, Clone)]
+/// the keychain credential when the settings name one, else from
+/// [`KEY_ENV`]; it reaches curl on stdin as a config line, never on argv,
+/// and is never logged. An Ollama server needs no key unless a credential
+/// is named (ollama.com cloud models).
+///
+/// On macOS a `keychain:<service>` credential is read with `security`,
+/// exactly as before, so an item the user stored themselves under that
+/// service name (any account) keeps working. Elsewhere it is read from
+/// Quark's own secret store ([`quark_supervisor::Secrets`], the store
+/// quarkd chose at startup: the system keyring when usable, else its
+/// sealed file), never from the macOS tool. That store never prompts and
+/// already bounds its own keyring calls; the read here is bounded again
+/// so a locked or unanswering keyring cannot hold up starting a task.
+/// A failed read is a classifier failure, so `on_failure` decides.
 pub struct SystemOne {
     pub curl: String,
+    security: String,
+    /// Read `keychain:` credentials with `security` instead of the store.
+    use_security: bool,
+    secrets: Option<std::sync::Arc<dyn quark_supervisor::Secrets>>,
+    credential_timeout: Duration,
+}
+
+impl std::fmt::Debug for SystemOne {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SystemOne")
+            .field("curl", &self.curl)
+            .field("security", &self.security)
+            .field("use_security", &self.use_security)
+            .field("has_secrets", &self.secrets.is_some())
+            .field("credential_timeout", &self.credential_timeout)
+            .finish()
+    }
 }
 
 impl Default for SystemOne {
     fn default() -> Self {
         Self {
             curl: "curl".into(),
+            security: "security".into(),
+            use_security: cfg!(target_os = "macos"),
+            secrets: None,
+            credential_timeout: Duration::from_secs(10),
         }
     }
 }
 
 impl SystemOne {
+    /// Read `keychain:` credentials from this secret store (quarkd's
+    /// default store) instead of the macOS `security` tool.
+    pub fn with_secrets(mut self, secrets: std::sync::Arc<dyn quark_supervisor::Secrets>) -> Self {
+        // `use_security` stays as built: on macOS the `security` read
+        // (any account) wins, elsewhere this store is used.
+        self.secrets = Some(secrets);
+        self
+    }
+
+    /// Read `keychain:` credentials with this `security` stand-in (tests,
+    /// and the macOS path).
+    pub fn with_security(mut self, security: impl Into<String>) -> Self {
+        self.security = security.into();
+        self.use_security = true;
+        self
+    }
+
+    pub fn with_credential_timeout(mut self, timeout: Duration) -> Self {
+        self.credential_timeout = timeout;
+        self
+    }
+
+    async fn key_from_security(&self, service: &str) -> Result<String, String> {
+        let out = tokio::time::timeout(
+            self.credential_timeout,
+            tokio::process::Command::new(&self.security)
+                .args(["find-generic-password", "-s", service, "-w"])
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| "keychain read timed out".to_string())?
+        .map_err(|e| format!("keychain read: {e}"))?;
+        let key = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !out.status.success() || key.is_empty() {
+            return Err(format!("no keychain item for service {service}"));
+        }
+        Ok(key)
+    }
+
+    async fn key_from_store(&self, service: &str) -> Result<String, String> {
+        let Some(secrets) = &self.secrets else {
+            return Err(format!(
+                "classifier credential keychain:{service} cannot be read here: Quark has no \
+                 secret store on this platform. Drop the credential and set {KEY_ENV} instead"
+            ));
+        };
+        // The store never prompts (its keyring client dismisses prompts
+        // and bounds every call); this bound is the backstop, so a locked
+        // or silent keyring fails the classification, not the task start.
+        let key = tokio::time::timeout(self.credential_timeout, secrets.get(service))
+            .await
+            .map_err(|_| format!("classifier credential for {service} did not answer in time"))?
+            .map_err(|e| format!("classifier credential for {service} could not be read: {e}"))?;
+        if key.is_empty() {
+            return Err(format!("no secret is saved for {service}"));
+        }
+        Ok(key)
+    }
+
     async fn key(&self, settings: &ClassifierSettings) -> Result<Option<String>, String> {
         if let Some(service) = settings
             .credential
             .as_deref()
             .and_then(|c| c.strip_prefix("keychain:"))
         {
-            let out = tokio::time::timeout(
-                Duration::from_secs(10),
-                tokio::process::Command::new("security")
-                    .args(["find-generic-password", "-s", service, "-w"])
-                    .stdin(Stdio::null())
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await
-            .map_err(|_| "keychain read timed out".to_string())?
-            .map_err(|e| format!("keychain read: {e}"))?;
-            let key = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !out.status.success() || key.is_empty() {
-                return Err(format!("no keychain item for service {service}"));
-            }
+            let key = if self.use_security {
+                self.key_from_security(service).await?
+            } else {
+                self.key_from_store(service).await?
+            };
             return Ok(Some(key));
         }
         if settings.provider == OLLAMA {
@@ -410,6 +491,7 @@ mod tests {
         let settings = ClassifierSettings::from_config(&c, false);
         let s = SystemOne {
             curl: curl.display().to_string(),
+            ..SystemOne::default()
         };
         let Classification::Answered { answer } = s.classify(None, "Fix it.", &c, &settings).await
         else {
@@ -423,5 +505,149 @@ mod tests {
             "{seen}"
         );
         assert!(!seen.contains("Authorization"), "{seen}");
+    }
+
+    fn credential_settings() -> (DispatchConfig, ClassifierSettings) {
+        let c = DispatchConfig::parse(
+            r#"{"classifier":{"provider":"system1","model":"jev-1",
+                "credential":"keychain:quark/classifier"},
+                "rules":[{"when":"a","use":{"harness":"claude"}},{"when":"b","use":{"harness":"codex"}}]}"#,
+        )
+        .unwrap();
+        let settings = ClassifierSettings::from_config(&c, false);
+        (c, settings)
+    }
+
+    // A store that answers from a fixed map, or hangs, without any real
+    // keyring or sealed file.
+    struct FakeSecrets {
+        value: Option<&'static str>,
+        err: Option<&'static str>,
+        hang: bool,
+    }
+
+    #[async_trait]
+    impl quark_supervisor::Secrets for FakeSecrets {
+        async fn get(&self, service: &str) -> Result<String, String> {
+            assert_eq!(service, "quark/classifier");
+            if self.hang {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            match (self.value, self.err) {
+                (Some(v), _) => Ok(v.into()),
+                (_, Some(e)) => Err(e.into()),
+                _ => Err(format!("no secret is saved for {service}")),
+            }
+        }
+    }
+
+    fn fake(value: Option<&'static str>, err: Option<&'static str>, hang: bool) -> SystemOne {
+        // Force the store path on every platform: on macOS the default
+        // would read the real Keychain through `security` instead.
+        let mut s = SystemOne::default().with_secrets(std::sync::Arc::new(FakeSecrets {
+            value,
+            err,
+            hang,
+        }));
+        s.use_security = false;
+        s
+    }
+
+    #[tokio::test]
+    async fn a_credential_is_resolved_from_the_secret_store() {
+        let (_, settings) = credential_settings();
+        let s = fake(Some("sk-store-secret"), None, false);
+        assert_eq!(
+            s.key(&settings).await.unwrap().as_deref(),
+            Some("sk-store-secret")
+        );
+        // A value that is never in an error: the missing case below.
+        let s = fake(None, None, false);
+        let err = s.key(&settings).await.unwrap_err();
+        assert!(err.contains("quark/classifier"), "{err}");
+        assert!(!err.contains("sk-store-secret"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_locked_keyring_is_a_classifier_failure_not_a_wait() {
+        let (_, settings) = credential_settings();
+        let s = fake(
+            None,
+            Some("the system keyring is locked. Unlock it by signing in to this machine's desktop"),
+            false,
+        );
+        let err = s.key(&settings).await.unwrap_err();
+        assert!(err.contains("locked"), "{err}");
+        assert!(!err.contains("sk-store-secret"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_store_that_does_not_answer_is_cut_off() {
+        let (_, settings) = credential_settings();
+        let s = fake(None, None, true).with_credential_timeout(Duration::from_millis(50));
+        let started = Instant::now();
+        let err = s.key(&settings).await.unwrap_err();
+        assert!(err.contains("did not answer"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_store_linux_names_the_environment_variable() {
+        let (_, settings) = credential_settings();
+        // A store present but empty is the missing case above; with no
+        // store at all the message must point at the env fallback.
+        let no_store = SystemOne {
+            secrets: None,
+            use_security: false,
+            ..SystemOne::default()
+        };
+        let err = no_store.key(&settings).await.unwrap_err();
+        assert!(err.contains(KEY_ENV), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_macos_path_reads_through_a_stand_in_security() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("seen");
+        let security = dir.path().join("security");
+        crate::local::support::write_script(
+            &security,
+            format!(
+                "#!/bin/sh\necho \"$@\" > '{}'\nprintf 'sk-from-keychain\\n'\n",
+                seen.display()
+            ),
+        );
+        let (_, settings) = credential_settings();
+        let s = SystemOne::default().with_security(security.display().to_string());
+        assert_eq!(
+            s.key(&settings).await.unwrap().as_deref(),
+            Some("sk-from-keychain")
+        );
+        let seen = std::fs::read_to_string(&seen).unwrap();
+        assert_eq!(seen.trim(), "find-generic-password -s quark/classifier -w");
+        assert!(!seen.contains("sk-from-keychain"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_macos_item_is_a_classifier_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let security = dir.path().join("security");
+        crate::local::support::write_script(
+            &security,
+            "#!/bin/sh\necho 'not found' >&2\nexit 44\n",
+        );
+        let (_, settings) = credential_settings();
+        let s = SystemOne::default().with_security(security.display().to_string());
+        let err = s.key(&settings).await.unwrap_err();
+        assert!(
+            err.contains("no keychain item for service quark/classifier"),
+            "{err}"
+        );
     }
 }
