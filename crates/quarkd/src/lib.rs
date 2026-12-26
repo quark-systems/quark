@@ -1025,10 +1025,14 @@ pub(crate) fn test_telemetry() -> quark_telemetry::Telemetry {
 #[cfg(unix)]
 fn tighten_home(home: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
-    if std::fs::symlink_metadata(home).is_ok_and(|m| m.file_type().is_symlink()) {
+    // Resolve the home itself once: a person may keep `~/.quark` on
+    // another disk through a link, and that real folder still needs
+    // tightening. Links *inside* the resolved home are still never
+    // followed or changed.
+    let Ok(home) = std::fs::canonicalize(home) else {
         return;
-    }
-    let _ = std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700));
+    };
+    let _ = std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700));
     for sub in ["workers", "logs"] {
         let root = home.join(sub);
         if !root.is_dir() {
@@ -1121,6 +1125,29 @@ mod tighten_home_tests {
         assert_eq!(
             std::fs::metadata(&brief).unwrap().permissions().mode() & 0o777,
             0o600
+        );
+    }
+
+    #[test]
+    fn tightening_follows_the_home_link_once_to_its_real_folder() {
+        let real = tempfile::tempdir().unwrap();
+        let link = tempfile::tempdir().unwrap();
+        let workers = real.path().join("workers");
+        std::fs::create_dir_all(&workers).unwrap();
+        let brief = workers.join("brief.md");
+        std::fs::write(&brief, "hi").unwrap();
+        std::fs::set_permissions(&brief, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let via_link = link.path().join(".quark");
+        std::os::unix::fs::symlink(real.path(), &via_link).unwrap();
+        tighten_home(&via_link);
+        assert_eq!(
+            std::fs::metadata(&brief).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the real folder behind the home link is tightened"
+        );
+        assert_eq!(
+            std::fs::metadata(real.path()).unwrap().permissions().mode() & 0o777,
+            0o700
         );
     }
 

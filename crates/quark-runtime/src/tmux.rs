@@ -193,6 +193,17 @@ impl SessionBackend for TmuxSessions {
                 )));
             }
         }
+        // Clear env files left by a launch that died before its pane
+        // shell could remove one (a killed daemon, a lost link). Only
+        // this naming, regular files, owned by this user, older than a
+        // few minutes: a live session's file is always fresh.
+        let _ = self
+            .exec
+            .run(&Cmd::sh(
+                "find /tmp -maxdepth 1 -type f -name 'quark-env-*' -user \"$(id -u)\" -mmin +5 -delete 2>/dev/null",
+                Vec::<String>::new(),
+            ))
+            .await;
         // Every variable goes in a private file written through the
         // command's stdin -- never in `new-session -e` arguments, which
         // would show every value in the tmux client's `ps` line (and,
@@ -255,13 +266,54 @@ impl SessionBackend for TmuxSessions {
             &cwd,
             &command,
         ];
-        let mut out = self.tmux(&args, None).await?;
+        // Every error path removes the env file first: a lost link or a
+        // failed `new-session` must not leave a file holding all of the
+        // session's secrets behind. (A cancellation cannot run this --
+        // that is what the sweep on the next `create` is for.)
+        let mut out = match self.tmux(&args, None).await {
+            Ok(out) => out,
+            Err(e) => {
+                if let Some(path) = &env_file {
+                    self.remove_env_file(path).await;
+                }
+                return Err(e);
+            }
+        };
         // `remain-on-exit` keeps an ended session under its name; a
         // relaunch with that name replaces it. A live one is never touched.
-        if out.stderr_str().contains("duplicate session") && self.dead(&spec.name).await? {
-            self.tmux(&["kill-session", "-t", &format!("={}", spec.name)], None)
-                .await?;
-            out = self.tmux(&args, None).await?;
+        if out.stderr_str().contains("duplicate session") {
+            let dead = match self.dead(&spec.name).await {
+                Ok(dead) => dead,
+                Err(e) => {
+                    if let Some(path) = &env_file {
+                        self.remove_env_file(path).await;
+                    }
+                    return Err(e);
+                }
+            };
+            if dead {
+                match self
+                    .tmux(&["kill-session", "-t", &format!("={}", spec.name)], None)
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(e) => {
+                        if let Some(path) = &env_file {
+                            self.remove_env_file(path).await;
+                        }
+                        return Err(e);
+                    }
+                }
+                match self.tmux(&args, None).await {
+                    Ok(o) => out = o,
+                    Err(e) => {
+                        if let Some(path) = &env_file {
+                            self.remove_env_file(path).await;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
         }
         if let Err(e) = out.check(&format!("starting session {}", spec.name)) {
             if let Some(path) = &env_file {
@@ -629,5 +681,66 @@ mod tests {
         let pane = new_session.argv.last().unwrap();
         assert!(pane.contains("set -a; . /tmp/quark-env-"), "{pane}");
         assert!(pane.contains("rm -f -- /tmp/quark-env-"), "{pane}");
+        // The sweep ran before any session command.
+        assert!(
+            cmds.first()
+                .is_some_and(|c| c.argv.join(" ").contains("quark-env-*")),
+            "stale env files are swept first: {cmds:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_removes_the_env_file_when_new_session_errors() {
+        struct Failing {
+            cmds: std::sync::Mutex<Vec<Cmd>>,
+        }
+        #[async_trait]
+        impl Runtime for Failing {
+            fn kind(&self) -> RuntimeKind {
+                RuntimeKind::Local
+            }
+            fn host(&self) -> &HostId {
+                static HOST: std::sync::OnceLock<HostId> = std::sync::OnceLock::new();
+                HOST.get_or_init(|| HostId::from("fake"))
+            }
+            async fn health(&self) -> Result<quark_core::host::Health> {
+                Ok(quark_core::host::Health::Healthy)
+            }
+        }
+        #[async_trait]
+        impl Exec for Failing {
+            async fn run(&self, cmd: &Cmd) -> Result<Output> {
+                let is_session = cmd.argv.iter().any(|a| a == "new-session");
+                self.cmds.lock().unwrap().push(cmd.clone());
+                if is_session {
+                    return Err(CoreError::Backend("lost link".into()));
+                }
+                Ok(Output {
+                    code: Some(0),
+                    stdout: vec![],
+                    stderr: vec![],
+                })
+            }
+        }
+        let fake = Arc::new(Failing {
+            cmds: std::sync::Mutex::new(Vec::new()),
+        });
+        let sessions = TmuxSessions::new(fake.clone());
+        let spec = SessionSpec {
+            name: "sub-1".into(),
+            argv: vec!["agent".into()],
+            cwd: std::path::PathBuf::from("/tmp/work"),
+            size: TermSize { cols: 80, rows: 24 },
+            env: BTreeMap::from([("QUARK_WORKER_TOKEN".to_string(), "tok-xyz".to_string())]),
+            task: None,
+            host: None,
+        };
+        assert!(sessions.create(&spec).await.is_err());
+        let cmds = fake.cmds.lock().unwrap();
+        let removed = cmds.iter().any(|c| {
+            c.argv.iter().any(|a| a.starts_with("/tmp/quark-env-"))
+                && c.argv.join(" ").contains("rm -f -- \"$1\"")
+        });
+        assert!(removed, "env file must be removed on error: {cmds:?}");
     }
 }
