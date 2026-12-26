@@ -71,6 +71,76 @@ fn lost(w: &Worker, code: Option<i32>) -> bool {
     code.is_none() || lost_worktree(w, code)
 }
 
+/// Whether a `done` summary says no pull request is meant: a report, an
+/// investigation, or local-only work, rather than a change left unpushed.
+fn says_no_pr_meant(summary: &str) -> bool {
+    let s = summary.to_ascii_lowercase();
+    [
+        "no pull request",
+        "no pr",
+        "no push",
+        "none is meant",
+        "local only",
+        "local-only",
+        "report only",
+        "no code change",
+        "nothing to push",
+    ]
+    .iter()
+    .any(|phrase| s.contains(phrase))
+}
+
+/// Commits in `w`'s worktree that are on no remote, for a local worker:
+/// ahead of its upstream when it has one, else ahead of the merge base
+/// with the repository's default branch. `None` when git cannot say, or
+/// the worker is on a worker host (its clone is not this machine's).
+fn unpushed_commits(w: &Worker) -> Option<u32> {
+    let wt = w.worktree.as_ref()?;
+    if w.assignment.host.is_some() {
+        return None;
+    }
+    let git = |dir: &Path, args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let count = |base: &str| -> Option<u32> {
+        git(&wt.path, &["rev-list", "--count", &format!("{base}..HEAD")])?
+            .parse()
+            .ok()
+    };
+    if let Some(upstream) = git(
+        &wt.path,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    )
+    .filter(|u| !u.is_empty() && u != "@{upstream}")
+    {
+        return count(&upstream);
+    }
+    // The default branch is read from the primary checkout: in the
+    // worktree, `branch --show-current` names the task's own branch.
+    let default = git(
+        &w.assignment.repo,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    )
+    .and_then(|s| s.strip_prefix("origin/").map(str::to_string))
+    .or_else(|| git(&w.assignment.repo, &["branch", "--show-current"]))
+    .filter(|d| !d.is_empty() && d != &wt.branch)?;
+    let base = git(&wt.path, &["merge-base", "HEAD", &default])?;
+    count(&base)
+}
+
 /// How a [`Supervisor::launch`] failed. A failed `prepare` on a worker
 /// host is its own case: the host is connected and the harness is not
 /// ready to start there, so callers that would otherwise retry on the
@@ -224,6 +294,10 @@ pub struct Config {
     /// parked: stopped, its worktree kept, and woken with its conversation
     /// resumed when it is next sent a message. `None` never parks.
     pub park_after: Option<Duration>,
+    /// Most workers running at once in one Project. A message or relaunch
+    /// that would start a finished task's worker again is refused while
+    /// this many already run. `None` leaves the count to dispatch.
+    pub max_workers: Option<usize>,
 }
 
 impl Config {
@@ -250,12 +324,22 @@ impl Config {
             harness_defaults: None,
             consents: None,
             park_after: Some(PARK_AFTER),
+            max_workers: None,
         }
     }
 }
 
 /// How long a waiting worker idles before it is parked, by default.
 pub const PARK_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// The per-Project limit on workers running at once, read by
+/// [`Supervisor::check_restartable`] so a message or relaunch that would
+/// start a finished task's worker again respects the same limit dispatch
+/// enforces on new tasks. `None` means no limit is set for the Project.
+#[async_trait::async_trait]
+pub trait WorkerLimit: Send + Sync {
+    async fn max_workers(&self, project: &ProjectId) -> Option<usize>;
+}
 
 /// Whether a harness has a conversation to continue in a directory, read
 /// from the harness's own session logs. With one, a worker the supervisor
@@ -459,6 +543,7 @@ pub struct Supervisor {
     memory: Option<Arc<dyn quark_worker::ProjectMemory>>,
     artifacts: Option<Arc<dyn quark_worker::ArtifactSink>>,
     hosts: Option<Arc<dyn crate::hosts::WorkerHosts>>,
+    worker_limit: Mutex<Option<Arc<dyn WorkerLimit>>>,
     lookup: Option<Arc<dyn PullRequestLookup>>,
     locks: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
     /// Harness permission requests asked as decisions, by task and
@@ -474,6 +559,9 @@ pub struct Supervisor {
     /// When a done task's worktree was last offered back to the pool, so
     /// one kept for its work is retried every [`RETRY_KEPT`], not every tick.
     give_backs: Mutex<HashMap<Key, std::time::Instant>>,
+    /// Generations already asked once to push and open a pull request
+    /// before reporting done with unpushed commits.
+    unpushed_nudged: Mutex<HashSet<(ProjectId, TaskId, String)>>,
     handling: tokio::sync::Mutex<Seq>,
 }
 
@@ -517,6 +605,7 @@ impl Supervisor {
             memory: None,
             artifacts: None,
             hosts: None,
+            worker_limit: Mutex::default(),
             lookup: None,
             locks: Mutex::default(),
             permissions: Mutex::default(),
@@ -524,6 +613,7 @@ impl Supervisor {
             watches: Mutex::default(),
             clock: Mutex::default(),
             give_backs: Mutex::default(),
+            unpushed_nudged: Mutex::default(),
             handling: tokio::sync::Mutex::new(handled),
         })
     }
@@ -542,6 +632,13 @@ impl Supervisor {
     pub fn with_hosts(mut self, hosts: Arc<dyn crate::hosts::WorkerHosts>) -> Self {
         self.hosts = Some(hosts);
         self
+    }
+
+    /// The per-Project worker limit, set once dispatch exists. It can be
+    /// set after [`Supervisor::open`] because dispatch is built over the
+    /// supervisor, not the other way round.
+    pub fn with_worker_limit(&self, limit: Arc<dyn WorkerLimit>) {
+        *self.worker_limit.lock().unwrap() = Some(limit);
     }
 
     /// Where pull requests workers give by number are looked up. Without it
@@ -1424,7 +1521,11 @@ impl Supervisor {
 
     /// Send `text` to the task's worker. The message is recorded first and
     /// delivered now if the worker is running, otherwise to the next
-    /// generation; either way it is never lost. Returns the message id.
+    /// generation. A finished task whose worktree is still there gets its
+    /// worker started again with the message (resumed when it can be,
+    /// fresh with its brief otherwise); a finished task that cannot be
+    /// started is refused at once, so a caller never sees "sent" for a
+    /// message no worker will read. Returns the message id.
     pub async fn steer(&self, project: &ProjectId, task: &TaskId, text: &str) -> Result<String> {
         if text.trim().is_empty() {
             return Err(CoreError::Invalid("message is empty".into()));
@@ -1432,7 +1533,12 @@ impl Supervisor {
         let key = (project.clone(), task.clone());
         let _guard = self.lock(&key).await;
         self.refresh().await?;
-        self.worker(project, task)?;
+        let w = self.worker(project, task)?;
+        if self.state(project, task).is_finished()
+            && w.current.as_ref().is_none_or(|g| g.exited.is_some())
+        {
+            return self.steer_finished(project, task, text).await;
+        }
         let id = uuid::Uuid::new_v4().simple().to_string();
         self.record(
             project,
@@ -1446,6 +1552,159 @@ impl Supervisor {
         self.deliver(project, task).await?;
         self.wake(project, task).await?;
         Ok(id)
+    }
+
+    /// Start a finished task's worker again for a message: resume its
+    /// conversation when it can be resumed, else start fresh in the same
+    /// worktree with its brief, the message and a note on the worktree.
+    /// Refuses, recording nothing, when the task was cancelled or its
+    /// work landed, its worktree is gone, or there is no room for a worker.
+    async fn steer_finished(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        text: &str,
+    ) -> Result<String> {
+        let state = self.state(project, task);
+        let record = self.ledger.states().get(project, task);
+        if state == TaskState::Cancelled {
+            return Err(CoreError::Refused(format!(
+                "task {task} is cancelled; start a new task for this work"
+            )));
+        }
+        if state == TaskState::Done && record.as_ref().is_some_and(|r| !r.pull_requests.is_empty())
+        {
+            return Err(CoreError::Refused(format!(
+                "task {task} is done and its work has landed; start a new task for this work"
+            )));
+        }
+        let w = self.worker(project, task)?;
+        self.check_restartable(project, task, &w).await?;
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        self.record(
+            project,
+            task,
+            SupervisorEvent::Steer {
+                id: id.clone(),
+                text: text.to_string(),
+            },
+        )
+        .await?;
+        self.restart_finished(project, task, &w, None).await?;
+        Ok(id)
+    }
+
+    /// Why a finished task cannot be started again, if it cannot: its
+    /// worktree was given back or is gone, or no worker slot is free.
+    async fn check_restartable(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        w: &Worker,
+    ) -> Result<()> {
+        if w.is_released() || w.worktree.is_none() {
+            return Err(CoreError::Refused(format!(
+                "task {task} has given its worktree back; start a new task for this work"
+            )));
+        }
+        if w.assignment.host.is_none() && w.worktree.as_ref().is_some_and(|wt| !wt.path.exists()) {
+            return Err(CoreError::Refused(format!(
+                "task {task}'s worktree is gone; start a new task for this work"
+            )));
+        }
+        if let Some(h) = &w.assignment.host {
+            match &self.hosts {
+                Some(hosts) if !hosts.may_restart(h) => {
+                    return Err(CoreError::Refused(format!(
+                        "no room on worker host {h} for task {task} yet; try again when a worker finishes"
+                    )));
+                }
+                None => {
+                    return Err(CoreError::Refused(format!(
+                        "worker host {h} is not connected, so task {task} cannot be started"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let limit = self.worker_limit.lock().unwrap().clone();
+        let max = match limit {
+            Some(limit) => limit.max_workers(project).await,
+            None => self.config.max_workers,
+        };
+        if let Some(max) = max {
+            let running = self
+                .fleet
+                .all()
+                .iter()
+                .filter(|o| &o.project == project && &o.task != task)
+                .filter(|o| o.current.as_ref().is_some_and(|g| g.exited.is_none()))
+                .count();
+            if running >= max {
+                return Err(CoreError::Refused(format!(
+                    "no room for another worker in this Project ({running} of {max} running); stop a worker or raise the limit, then try again"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Launch a finished task's worker again in its worktree. The caller
+    /// holds the task's lock and has checked it is restartable.
+    async fn restart_finished(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        w: &Worker,
+        over: Option<&Relaunch>,
+    ) -> Result<Generation> {
+        if let Some(h) = &w.assignment.host {
+            self.host_ready(h).await?;
+        }
+        // A relaunch can arrive after `done` was recorded but before
+        // supervision stopped the session: never launch beside a live
+        // generation.
+        if let Some(g) = w.current.clone().filter(|g| g.exited.is_none()) {
+            self.stop(project, task, &g).await?;
+        }
+        let on_host = self.retake_host_worktree(project, task, w).await?;
+        self.bring_back_conversation(w).await;
+        // Resuming continues the previous generation's conversation, so
+        // it only fits the same harness and model: a replacement agent
+        // starts fresh, as a relaunch onto another agent always has.
+        let same_agent = over.is_none_or(|r| {
+            let current = w.current.as_ref();
+            r.harness
+                .as_ref()
+                .is_none_or(|h| current.is_some_and(|g| &g.harness == h))
+                && r.model
+                    .as_ref()
+                    .is_none_or(|m| current.is_some_and(|g| g.model.as_deref() == Some(m)))
+        });
+        let resume = same_agent && self.resumable(w).await?;
+        let note = match (resume, on_host) {
+            (true, _) => "This resumes your conversation in the same worktree. ".to_string(),
+            (false, false) => {
+                "This is a new session in the same worktree, which still has all of your work: \
+                 check `git status` and the log before carrying on. "
+                    .to_string()
+            }
+            (false, true) => {
+                "This is a new session. If your worker host restarted, your worktree was \
+                 restored from Quark's last checkpoint of it, taken every few minutes, so the \
+                 newest changes may be missing: check `git status` and the log before carrying on. "
+                    .to_string()
+            }
+        };
+        let mut note = Some(note.as_str()).filter(|n| !n.trim().is_empty());
+        if let Some(r) = over {
+            if !r.note.trim().is_empty() {
+                note = Some(&r.note);
+            }
+        }
+        self.launch(project, task, Cause::Relaunch, note, over, resume)
+            .await
+            .map_err(LaunchError::into_core)
     }
 
     /// Take back the message `id` while no worker has received it. One the
@@ -1843,11 +2102,23 @@ impl Supervisor {
         let w = self.worker(project, task)?;
         if w.is_released() {
             return Err(CoreError::Refused(format!(
-                "task {task} has given its worktree back"
+                "task {task} has given its worktree back; start a new task for this work"
             )));
         }
         if self.state(project, task) == TaskState::Done {
-            return Err(CoreError::Refused(format!("task {task} is done")));
+            // A finished task restarts only while its worktree is still
+            // there and its work has not landed; a merged task's worktree
+            // is given back, and a landed one is a new task's work.
+            let record = self.ledger.states().get(project, task);
+            if record.as_ref().is_some_and(|r| !r.pull_requests.is_empty()) {
+                return Err(CoreError::Refused(format!(
+                    "task {task} is done and its work has landed; start a new task for this work"
+                )));
+            }
+            self.check_restartable(project, task, &w).await?;
+            return self
+                .restart_finished(project, task, &w, Some(&relaunch))
+                .await;
         }
         // Refused here, not in the launch: by then the worker is stopped and
         // recovery brings it back on its old harness.
@@ -2950,6 +3221,66 @@ impl Supervisor {
         let Some(record) = self.ledger.states().get(project, &env.task) else {
             return 0;
         };
+        // A `done` with commits on no remote and no pull request has not
+        // landed: ask once to push and open one (or say none is meant),
+        // instead of marking the task done and closing its issue as if
+        // the work had landed. A second `done` still unpushed fails the
+        // task plainly. Tasks that never meant to change code say so, and
+        // finish normally.
+        if !review
+            && !record.state.is_finished()
+            && matches!(&message, WorkerMessage::Done { .. })
+            && message.pull_requests().is_empty()
+            && record.pull_requests.is_empty()
+        {
+            if let WorkerMessage::Done { summary, .. } = &message {
+                if !says_no_pr_meant(summary) {
+                    if let Some(n) = unpushed_commits(&w) {
+                        if n > 0 {
+                            let gen = env.generation.clone();
+                            let nudged_key = (project.clone(), env.task.clone(), gen.clone());
+                            let first = !self.unpushed_nudged.lock().unwrap().contains(&nudged_key);
+                            if first {
+                                self.unpushed_nudged.lock().unwrap().insert(nudged_key);
+                                let _ = self
+                                    .steer(
+                                        project,
+                                        &env.task,
+                                        &format!(
+                                            "You reported done, but {n} commit{} on this branch \
+                                             are on no remote and no pull request is open. Push \
+                                             the branch and open a pull request, then report done \
+                                             again. If no pull request is meant, say so plainly \
+                                             (for example, that this was a report or an \
+                                             investigation with nothing to push) and report done again.",
+                                            if n == 1 { "" } else { "s" }
+                                        ),
+                                    )
+                                    .await;
+                                return 0;
+                            }
+                            return match self
+                                .transition(
+                                    project,
+                                    &env.task,
+                                    TaskEvent::Failed {
+                                        reason: format!(
+                                            "its work is not pushed: {n} commit{} are on no remote \
+                                             and no pull request was opened",
+                                            if n == 1 { "" } else { "s" }
+                                        ),
+                                    },
+                                )
+                                .await
+                            {
+                                Ok(()) => 1,
+                                Err(_) => 0,
+                            };
+                        }
+                    }
+                }
+            }
+        }
         let events = if review {
             crate::rules::review_transitions(record.state, &message)
         } else {

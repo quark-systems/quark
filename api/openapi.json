@@ -12797,7 +12797,7 @@
           "tasks"
         ],
         "summary": "Steer a task's worker.",
-        "description": "The message is durably recorded for the worker before this returns; the\nworker reads it on its next turn.",
+        "description": "The message is durably recorded for the worker before this returns; the\nworker reads it on its next turn. A finished task whose worktree is\nstill there gets its worker started again with the message; a\ncancelled, landed or cleared task, or one with no room for a worker,\nis refused (400) with what to do instead, and nothing is recorded.",
         "operationId": "send_task_message",
         "parameters": [
           {

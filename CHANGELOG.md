@@ -34,6 +34,7 @@ page lists every merged pull request.
 
 ### Fixed
 
+
 - When the `gh` and `git` scripts fall back to the real programs because quarkd or `quark-relay` cannot run, the real program's error messages, input, output and exit code now pass through unchanged, instead of its errors being hidden.
 - An image preview in a pull request's diff no longer shows a 300 × 150 placeholder and a wrong fit when its
   load event reaches the page before the image has decoded: it now waits for the decode and measures the real
@@ -41,7 +42,11 @@ page lists every merged pull request.
 - Choosing Reject on a rewritten OpenCode permission question no longer allows the action. A rewrite of a permission question must keep each option mapped to an original choice (`Allow once`, `Allow always` only when offered, `Reject` always there), checked when the question is asked, and the answer is sent to OpenCode as the decision's name (`once`, `always`, `reject`), never as a position in the rewritten list. A rewritten question already open whose options cannot be mapped is refused at answer time and left open.
 - Git started by Quark now uses the credential helpers of the repository it will really use — `git -C`, `--git-dir`, `--work-tree`, `-c` and `GIT_DIR` included — instead of those of the directory it was started in, which could override a repository's own helpers with `gh`'s. The `gh` and `git` scripts in `~/.quark/shims` also fall back to the real `gh` and `git` (with `gh` still off the session bus) when quarkd or `quark-relay` cannot run, for example while it is being rebuilt.
 - A hosted Quark serves the app as it is on disk now, not the page it read at start. Rebuilding the app under a running quarkd is picked up by the next load, with no restart; while a build has emptied the folder, the listener answers temporarily instead of serving a page that names files that are gone.
+
 - A worker's access token is no longer its generation id: each generation gets a random token, kept only as a hash in the event log and passed to the worker through its environment, so the generation id in folder names, log lines and command lines no longer lets anyone report as that worker or read the Project's memory. Generations already running keep reporting until they end, and `~/.quark` worker files, logs and databases are tightened to the user only on start.
+- A message to a finished worker no longer waits forever and looks sent. While its worktree is still there, Quark starts its worker again with the message, resuming its conversation when it can and starting fresh with its brief otherwise; a cancelled, landed or cleared task, or one with no room for a worker, is refused at once with what to do instead. `relaunch` works for a finished task whose worktree is still there too.
+- A worker reporting done with commits on no remote and no pull request no longer finishes as if its work had landed: Quark asks it once to push and open a pull request (or say that none is meant), and if it stays unpushed the task fails plainly instead of closing its issue.
+
 - OpenCode's spinner no longer shows as an empty box in the terminal. Its `mini` interface draws the spinner with U+1FBE6 and U+1FBE7, which no font on a headless Linux host covers; the app now bundles a two-glyph fallback font for just those characters, after the user's terminal font, so ordinary text keeps its size.
 - Merge-conflict file listing and squash-merge (landed-work) detection work on git before 2.38, not only with `git merge-tree --write-tree`: on older git the same trial merge is staged in a throwaway index and content-merged with `git merge-file` there, touching no branch, index or working tree. When git cannot answer, work counts as not landed rather than landed. Setup warns on git older than 2.34, the version Quark is checked against.
 - Starting a coordinator just after the last tmux window closed no longer fails with "server exited unexpectedly".

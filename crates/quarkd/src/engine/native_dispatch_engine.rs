@@ -177,6 +177,16 @@ pub struct NativeDispatch {
     recorded: Recorded,
 }
 
+#[async_trait::async_trait]
+impl quark_supervisor::WorkerLimit for NativeDispatch {
+    async fn max_workers(&self, project: &ProjectId) -> Option<usize> {
+        self.dispatcher
+            .max_workers(project)
+            .await
+            .map(|n| n as usize)
+    }
+}
+
 impl NativeDispatch {
     /// A dispatcher over `parts.log`, caught up with it, spawning on
     /// `supervisor`.

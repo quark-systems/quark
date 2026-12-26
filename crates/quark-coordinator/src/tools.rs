@@ -1072,7 +1072,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "steer",
-            description: "Send a running worker a message. It is delivered even if the worker is replaced, and waits while a prompt is on the worker's screen (typed text would answer it). A worker reads a message sent while it works only at its next safe point, after the command it is running finishes, which can take minutes; set `interrupt` when the message must change what it is doing now. `task` shows whether the worker reacted; one that leaves a steer unanswered may be stuck: read its screen with `screen`, or relaunch it.",
+            description: "Send a worker a message. It is delivered even if the worker is replaced, and waits while a prompt is on the worker's screen (typed text would answer it). A worker reads a message sent while it works only at its next safe point, after the command it is running finishes, which can take minutes; set `interrupt` when the message must change what it is doing now. A finished task whose worktree is still there gets its worker started again with the message; a cancelled, landed or cleared task, or one with no room for a worker, is refused, and the refusal says what to do instead. `task` shows whether the worker reacted; one that leaves a steer unanswered may be stuck: read its screen with `screen`, or relaunch it.",
             input_schema: object(
                 json!({
                     "task": text("Task id."),

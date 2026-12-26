@@ -545,7 +545,10 @@ async fn engine_target(state: &AppState, id: String) -> Result<(WorkspaceRef, St
 /// Steer a task's worker.
 ///
 /// The message is durably recorded for the worker before this returns; the
-/// worker reads it on its next turn.
+/// worker reads it on its next turn. A finished task whose worktree is
+/// still there gets its worker started again with the message; a
+/// cancelled, landed or cleared task, or one with no room for a worker,
+/// is refused (400) with what to do instead, and nothing is recorded.
 #[utoipa::path(
     post,
     path = "/v1/tasks/{id}/messages",

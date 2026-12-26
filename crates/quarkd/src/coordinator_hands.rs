@@ -1296,7 +1296,7 @@ impl Hands for EngineHands {
                         .send_message_now(&ws, task.as_str(), text)
                         .await
                         .map_err(core)?;
-                    return Ok(format!("Interrupted {task} and sent it the message."));
+                    return Ok(format!("Sent to {task}."));
                 }
                 self.engine
                     .send_message(&ws, task.as_str(), text)
