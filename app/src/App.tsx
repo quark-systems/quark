@@ -25,6 +25,7 @@ import { UpdateBannerView } from "./screens/Updates";
 import { Banner, Button } from "./ui";
 import { ScreenBoundary } from "./shell/ScreenBoundary";
 import { HealthBanner } from "./shell/SystemHealth";
+import { UpdatedBar } from "./shell/UpdatedBar";
 
 /** Screens that say something without the window's connection. */
 const APART = new Set(["connections", "about", "updates", "catalogue"]);
@@ -84,6 +85,7 @@ export function App() {
       <main className="main">
         <ConnectionDownBar />
         <WorkspaceAsleepBar />
+        <UpdatedBar />
         {health && <HealthBanner />}
         {health && caps.updates && <UpdateBar />}
         {health && <TelemetryAsk />}

@@ -326,4 +326,4 @@ button.since-item { width: 100%; font: inherit; text-align: left; cursor: pointe
 .privacy .header-row { display: flex; align-items: center; gap: 8px; }
 .telemetry-events { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .telemetry-events li { overflow-wrap: anywhere; }
-.telemetry-ask { padding: 8px 12px 0; }
+.telemetry-ask, .updated-bar { padding: 8px 12px 0; }

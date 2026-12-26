@@ -5,7 +5,6 @@ import { FitAddon } from "@xterm/addon-fit";
 // betas before 0.20.0-beta.333 reuse the shared glyph atlas wiped by a GPU process restart. Move
 // back to a stable release once 6.1 ships.
 import { WebglAddon } from "@xterm/addon-webgl";
-import "@xterm/xterm/css/xterm.css";
 import { AdapterCallbacks, AdapterOptions, TermAdapter, minimumContrast, terminalTheme } from "./types";
 import { cssColor, isLight, SCHEME_EVENT } from "../theme";
 

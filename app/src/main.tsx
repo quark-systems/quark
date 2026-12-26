@@ -11,7 +11,9 @@ import { initConnections, reportConnectionState } from "./connections";
 import { connectionKind } from "./api/client";
 import { startActivityPings } from "./activity";
 import { startAwayWatch } from "./away";
+import { watchParts } from "./parts";
 
+watchParts();
 initTheme();
 initRemote();
 initConnections();
