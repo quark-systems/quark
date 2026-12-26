@@ -399,6 +399,38 @@ mod tests {
         );
     }
 
+    /// A resumed OpenCode worker is the same command with the id it already
+    /// has and the model it was given; never `--continue`, which could pick
+    /// up the user's own last session.
+    #[test]
+    fn opencode_resumes_by_its_exact_session_id() {
+        let reg = ManifestRegistry::builtin();
+        let m = reg.get("opencode").unwrap();
+        assert!(m.launch.can_resume());
+        let mut v = vars(Some("genesis/glimmer"), None);
+        v.agent_session = Some("ses_42".into());
+        assert_eq!(
+            resume_argv(m, &v).unwrap(),
+            [
+                "opencode",
+                "mini",
+                "--standalone",
+                "--model",
+                "genesis/glimmer",
+                "--session",
+                "ses_42",
+                "--prompt=do it"
+            ]
+        );
+        // Without the id there is nothing exact to resume.
+        v.agent_session = None;
+        assert!(!resume_argv(m, &v)
+            .unwrap()
+            .iter()
+            .any(|a| a == "--session" || a == "--continue"));
+    }
+    }
+
     #[test]
     fn an_optional_group_never_splits_a_flag_from_the_prompt() {
         let reg = ManifestRegistry::builtin();

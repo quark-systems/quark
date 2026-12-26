@@ -273,6 +273,15 @@ pub trait Conversations: Send + Sync {
         env: &BTreeMap<String, String>,
         since: Option<SystemTime>,
     ) -> bool;
+
+    /// Whether a conversation with exactly `session` still exists, for a
+    /// harness that resumes by an id Quark chose (`launch.session_id`, such
+    /// as OpenCode's `ses_…`). The id names one worker's conversation, so
+    /// no worktree or time check applies, and a harness that cannot tell
+    /// says no: `--session` would create a fresh one under that id.
+    fn session_exists(&self, _manifest: &HarnessManifest, _session: &str) -> bool {
+        false
+    }
 }
 
 /// A new task for the supervisor.
@@ -955,6 +964,21 @@ impl Supervisor {
         }
         let urls = place.as_ref().map(|p| p.worker_urls());
         let steers: Vec<_> = w.undelivered().cloned().collect();
+        // A resumed worker goes on with the conversation it already has, so
+        // its id is carried over from the previous generation: a second
+        // resume, and anything reading the conversation by that id, needs
+        // it. A new conversation takes a fresh id. With no previous id
+        // there is nothing exact to resume, so start fresh.
+        let carried = w
+            .current
+            .as_ref()
+            .filter(|g| g.harness == harness)
+            .and_then(|g| g.agent_session.clone());
+        let mut resume = resume;
+        if resume && manifest.launch.session_id.is_some() && carried.is_none() {
+            tracing::warn!(%project, %task, harness = %manifest.id, "no conversation id to resume; starting a new conversation");
+            resume = false;
+        }
         // A resumed conversation already has its brief, memory included.
         let memory = match resume {
             true => None,
@@ -967,8 +991,8 @@ impl Supervisor {
                 .filter_map(|(name, _)| name.into_string().ok())
                 .collect(),
         };
-        // A resumed worker goes on with a conversation that has its id.
         let agent_session = match resume {
+            true if carried.is_some() => carried,
             true => None,
             false => manifest.launch.new_session_id(),
         };
@@ -3470,7 +3494,12 @@ impl Supervisor {
     /// its harness resumes, and has logged a conversation in the worktree
     /// since this task took it. A worker host is asked; one that is not
     /// connected is an error, to try again, rather than a worker started
-    /// without a conversation it has.
+    /// without a conversation it has. A harness that resumes by an id
+    /// Quark chose (`launch.session_id`) instead needs the previous
+    /// generation's id and proof that id still exists on this machine:
+    /// `--session` creates a missing session, so resuming a gone one
+    /// would silently start a new conversation under the old id. A
+    /// worker host has no such proof yet, so its workers start fresh.
     async fn resumable(&self, w: &Worker) -> Result<bool> {
         let Some(worktree) = &w.worktree else {
             return Ok(false);
@@ -3484,6 +3513,23 @@ impl Supervisor {
         };
         if !m.launch.can_resume() {
             return Ok(false);
+        }
+        if m.launch.session_id.is_some() {
+            let Some(id) = w
+                .current
+                .as_ref()
+                .filter(|g| g.harness == *harness)
+                .and_then(|g| g.agent_session.as_deref())
+            else {
+                return Ok(false);
+            };
+            if w.assignment.host.is_some() {
+                return Ok(false);
+            }
+            return Ok(self
+                .conversations
+                .as_ref()
+                .is_some_and(|c| c.session_exists(m, id)));
         }
         match &w.assignment.host {
             None => Ok(self

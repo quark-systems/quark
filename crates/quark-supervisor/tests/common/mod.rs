@@ -97,6 +97,33 @@ exit = "/exit"
             ))
             .unwrap()
         };
+        // Like OpenCode: Quark picks the conversation's id, and a resume
+        // is the same command with that id and the model.
+        let ses = quark_harness::parse(&format!(
+            r#"
+schema = 1
+id = "ses"
+name = "Fake session agent"
+[detect]
+bins = ["sh"]
+[launch]
+argv = ["sh", "{agent}", "--prompt={{prompt}}"]
+prompt_via = "argv"
+resume_argv = ["sh", "{agent}", "--prompt={{prompt}}"]
+optional = [["--model", "{{model}}"], ["--session", "{{agent_session}}"]]
+session_id = "ses_{{uuid}}"
+[turn_signals]
+busy = "none"
+turn_end = "none"
+idle_patterns = ["fake agent ready"]
+stall_patterns = ["connection was interrupted"]
+[keys]
+interrupt = ["C-c"]
+exit = "/exit"
+"#,
+            agent = agent.display()
+        ))
+        .unwrap();
         let worktrees = Arc::new(GitWorktrees::new(dir.path().join("pool")));
         Self {
             manifests: Arc::new(ManifestRegistry::with([
@@ -105,6 +132,7 @@ exit = "/exit"
                 manifest("plain", "[]", "C-c"),
                 // Like Kiro: Escape interrupts a turn and leaves it running.
                 manifest("esc", r#"["low", "high"]"#, "Escape"),
+                ses,
             ])),
             dir,
             repo,

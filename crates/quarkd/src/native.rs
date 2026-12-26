@@ -187,16 +187,28 @@ impl NativeSupervision {
 /// `~/.gemini/antigravity-cli/brain`.
 pub struct Transcripts {
     pub bob_db: PathBuf,
+    /// OpenCode's database (`$XDG_DATA_HOME/opencode/opencode.db`, else
+    /// `~/.local/share/opencode/opencode.db`), where its sessions live.
+    pub opencode_db: PathBuf,
     /// Each harness's default session roots.
     pub roots: SessionRoots,
 }
 
 impl Transcripts {
-    /// Bob's database under `$HOME`.
+    /// The databases and roots under `$HOME` (and `$XDG_DATA_HOME`).
     pub fn from_env() -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
         Self {
-            bob_db: std::env::var_os("HOME")
-                .map(|h| PathBuf::from(h).join(".bob").join("db").join("bob.db"))
+            bob_db: home
+                .clone()
+                .map(|h| h.join(".bob").join("db").join("bob.db"))
+                .unwrap_or_default(),
+            opencode_db: std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(|d| PathBuf::from(d).join("opencode").join("opencode.db"))
+                .or_else(|| {
+                    home.map(|h| h.join(".local").join("share").join("opencode").join("opencode.db"))
+                })
                 .unwrap_or_default(),
             roots: SessionRoots::from_env(),
         }
@@ -241,6 +253,13 @@ impl Conversations for Transcripts {
         }
         locate_since(format, cwd, &roots, since).is_some()
     }
+
+    fn session_exists(&self, m: &HarnessManifest, session: &str) -> bool {
+        if quark_harness::engine_name(m) != "opencode" {
+            return false;
+        }
+        quark_harness::opencode::session_exists(&self.opencode_db, session)
+    }
 }
 
 /// The session log format `m`'s conversations are found by. Kiro CLI has no
@@ -284,6 +303,7 @@ mod tests {
         let account = dir.path().join("account");
         let t = Transcripts {
             bob_db: dir.path().join("bob.db"),
+            opencode_db: dir.path().join("opencode.db"),
             roots: SessionRoots::default(),
         };
         let env = BTreeMap::from([(
@@ -306,6 +326,37 @@ mod tests {
         let mut none = (**claude).clone();
         none.transcript = None;
         assert!(!t.exists(&none, &worktree, &env, None));
+    }
+
+    #[test]
+    fn opencode_resumes_only_an_id_its_database_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = quark_harness::builtin()
+            .iter()
+            .find(|m| m.id == "opencode")
+            .unwrap();
+        assert!(m.launch.can_resume());
+        let t = Transcripts {
+            bob_db: dir.path().join("bob.db"),
+            opencode_db: dir.path().join("opencode.db"),
+            roots: SessionRoots::default(),
+        };
+        assert!(!t.session_exists(m, "ses_known"));
+        let con = rusqlite::Connection::open(&t.opencode_db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY); \
+             INSERT INTO session_v2 VALUES ('ses_known');",
+        )
+        .unwrap();
+        drop(con);
+        assert!(t.session_exists(m, "ses_known"));
+        assert!(!t.session_exists(m, "ses_missing"));
+        // Another harness never resumes by OpenCode's id.
+        let claude = quark_harness::builtin()
+            .iter()
+            .find(|m| m.id == "claude-code")
+            .unwrap();
+        assert!(!t.session_exists(claude, "ses_known"));
     }
 
     /// The agents Quark is built around: whichever one a worker runs on, it
@@ -415,6 +466,7 @@ mod tests {
         assert!(!bob.launch.resume.is_empty());
         let t = Transcripts {
             bob_db: dir.path().join("bob.db"),
+            opencode_db: dir.path().join("opencode.db"),
             roots: SessionRoots::default(),
         };
         let wt = dir.path().join("wt");
@@ -453,6 +505,7 @@ mod tests {
         let home = dir.path().join(".kiro");
         let t = Transcripts {
             bob_db: dir.path().join("bob.db"),
+            opencode_db: dir.path().join("opencode.db"),
             roots: SessionRoots {
                 kiro: vec![home.clone()],
                 ..Default::default()
