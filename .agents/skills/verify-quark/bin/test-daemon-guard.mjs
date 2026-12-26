@@ -183,7 +183,7 @@ try {
           await item.click();
           await page.getByTestId("connection-down").waitFor({ timeout: 15000 });
           const downText = await page.getByTestId("connection-down").innerText();
-          check("switching says the run will not use another daemon", /won't use another daemon/.test(downText), downText.replace(/\n+/g, " ").slice(0, 200));
+          check("switching says the run will not use another connection", /won't use another connection/.test(downText), downText.replace(/\n+/g, " ").slice(0, 200));
           check("switching shows the guard refusal, not a dead daemon", /quark-verify: blocked/.test(downText), downText.replace(/\n+/g, " ").slice(0, 200));
           check("switching sends nothing to the other quarkd", !hits.some((h) => h.startsWith("other ")), hits.join("; "));
           // The way back has to work, and the run's daemon has to answer again.

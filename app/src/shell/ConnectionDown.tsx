@@ -41,12 +41,12 @@ export function ConnectionDownPage({ why }: { why: "down" | "signed_out" }) {
       <div role="alert" className="flex w-full max-w-[480px] min-w-0 flex-col gap-3.5 font-sans text-control text-dim">
         <StateShape state={out ? "needs" : "warn"} className="scale-150" />
         <h1 className="m-0 font-sans text-[22px] leading-[1.3] font-semibold text-fg wrap-anywhere">
-          {out ? `Signed out of ${c.name}` : blocked ? "This run won't use another daemon" : `Can't reach ${c.name}`}
+          {out ? `Signed out of ${c.name}` : blocked ? "This run won't use another connection" : `Can't reach ${c.name}`}
         </h1>
         <p className="m-0 leading-normal wrap-anywhere">
           {waiting ? "Finish signing in in your browser. This page opens your projects when you're done."
             : out ? "Sign in through your browser to see its projects. Your other connections are not affected."
-              : blocked ? <>This verify-quark page may only talk to its own run's daemon, so it refused <span className="font-mono text-fg">{where(c)}</span>. Relaunch with <span className="font-mono text-fg">--allow-daemon {c.address}</span> to use it, or switch back.</>
+              : blocked ? <>This verify-quark page may only talk to its own run's connection, so it refused <span className="font-mono text-fg">{where(c)}</span>. Relaunch with <span className="font-mono text-fg">--allow-daemon {c.address}</span> to use it, or switch back.</>
               : <>Nothing answered at <span className="font-mono text-fg">{where(c)}</span>. Quark keeps trying while this window is open.</>}
         </p>
         {blocked && <p className="m-0 font-mono leading-normal wrap-anywhere">{blocked}</p>}
