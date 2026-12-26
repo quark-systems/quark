@@ -22,12 +22,17 @@ final class GlanceTests: XCTestCase {
         g.settle("dec_1")
         XCTAssertEqual(g.waiting, 0)
         XCTAssertEqual(g.items, [])
+        XCTAssertEqual(g.projects, [.init(id: "prj_1", name: "Orchard", tone: .busy, line: "1 busy", lastActive: nil, attention: 0)])
     }
 
     func testCountsWhatItLeavesOut() {
-        let g = Glance(readAt: day, items: (0..<20).map(item), projects: [])
+        var g = Glance(readAt: day, items: (0..<20).map(item), projects: [])
         XCTAssertEqual(g.waiting, 20)
         XCTAssertEqual(g.items.count, Glance.most)
+        g.add(PushNote(about: .decision, id: "dec_19", project: "prj_1"), at: day)
+        XCTAssertEqual(g.waiting, 20)
+        g.settle("dec_19")
+        XCTAssertEqual(g.waiting, 19)
     }
 
     func testALinkSaysWhereItLeads() {

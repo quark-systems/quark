@@ -14,6 +14,13 @@ public struct Glance: Codable, Equatable, Sendable {
         public var lastActive: Date?
         /// How many things there wait on the person.
         public var attention: Int
+        /// What it was doing before a notification said that it needs the person.
+        var before: Before?
+
+        struct Before: Codable, Equatable, Sendable {
+            var tone: Tone
+            var line: String?
+        }
 
         public init(id: String, name: String, tone: Tone, line: String?, lastActive: Date?, attention: Int) {
             self.id = id
@@ -28,7 +35,9 @@ public struct Glance: Codable, Equatable, Sendable {
     public var readAt: Date
     /// What waits on the person, oldest first: the first few of `waiting`.
     public private(set) var items: [AttentionItem]
-    public private(set) var waiting: Int
+    public var waiting: Int { projectOf.count }
+    /// The Project of everything that waits, by its id: `items` may leave some out.
+    private var projectOf: [String: String]
     public private(set) var projects: [Row]
 
     /// More than the largest widget shows; the Keychain is no place for more.
@@ -37,7 +46,7 @@ public struct Glance: Codable, Equatable, Sendable {
     public init(readAt: Date, items: [AttentionItem], projects: [Row]) {
         self.readAt = readAt
         self.items = items.prefix(Self.most).map(Self.short)
-        waiting = items.count
+        projectOf = Dictionary(items.map { ($0.targetId, $0.projectId) }, uniquingKeysWith: { a, _ in a })
         self.projects = Array(projects.prefix(Self.most))
     }
 
@@ -49,9 +58,14 @@ public struct Glance: Codable, Equatable, Sendable {
 
     /// Takes away what is settled.
     public mutating func settle(_ id: String) {
-        guard items.contains(where: { $0.targetId == id }) else { return }
+        guard let project = projectOf.removeValue(forKey: id) else { return }
         items.removeAll { $0.targetId == id }
-        waiting -= 1
+        guard let i = projects.firstIndex(where: { $0.id == project }) else { return }
+        projects[i].attention = max(0, projects[i].attention - 1)
+        guard projects[i].attention == 0, projects[i].tone == .needsYou else { return }
+        projects[i].tone = projects[i].before?.tone ?? .idle
+        projects[i].line = projects[i].before?.line
+        projects[i].before = nil
     }
 
     /// The app's own link to where `item` is dealt with.
@@ -70,20 +84,21 @@ public struct Glance: Codable, Equatable, Sendable {
 extension Glance {
     /// Adds what a notification says needs the person.
     public mutating func add(_ note: PushNote, at date: Date) {
-        guard let id = note.id, !items.contains(where: { $0.targetId == id }) else { return }
+        guard let id = note.id, projectOf[id] == nil else { return }
         let kind: AttentionKind
         switch note.about {
         case .decision: kind = .decision
         case .worker where note.failed == true: kind = .worker
         default: return
         }
-        waiting += 1
+        projectOf[id] = note.project
         if items.count < Self.most {
             items.append(Self.short(AttentionItem(key: "\(kind.rawValue):\(id)", kind: kind, targetId: id, title: note.body ?? "", projectId: note.project,
                                                   projectName: note.title ?? "", since: ISO8601DateFormatter().string(from: date))))
         }
         if let i = projects.firstIndex(where: { $0.id == note.project }) {
             projects[i].attention += 1
+            if projects[i].tone != .needsYou { projects[i].before = .init(tone: projects[i].tone, line: projects[i].line) }
             projects[i].tone = .needsYou
             projects[i].line = "Needs you"
         }
