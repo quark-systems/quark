@@ -1027,9 +1027,14 @@ mod tests {
             .unwrap();
         assert!(!a.ok);
         assert!(!a.rate_limited);
-        // The sign-out words stay visible (help itself depends on
-        // whether a token is in the environment, as in CI).
-        assert!(a.error().contains("not logged in"), "{}", a.error());
+        // Sign-in help when the keyring is the issue, else gh's own
+        // words (help is suppressed when a token is in the
+        // environment, as in CI).
+        assert!(
+            a.help.is_some() || a.error().contains("not logged in"),
+            "{}",
+            a.error()
+        );
         assert!(wants_sign_in(&answer(
             false,
             "You are not logged in to GitHub, run gh auth login"
