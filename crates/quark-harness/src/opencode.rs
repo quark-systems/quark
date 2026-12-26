@@ -30,10 +30,76 @@ const CONFIG_FILE: &str = "opencode.json";
 
 /// The configuration itself. OpenCode reads it after the person's and the
 /// project's files.
-const CONTENT_ENV: &str = "OPENCODE_CONFIG_CONTENT";
+pub const CONTENT_ENV: &str = "OPENCODE_CONFIG_CONTENT";
 /// The path of a configuration file. OpenCode reads it between the
 /// person's files and the project's, so a project can override it.
-const FILE_ENV: &str = "OPENCODE_CONFIG";
+pub const FILE_ENV: &str = "OPENCODE_CONFIG";
+
+/// Whether OpenCode is the harness `m` is for.
+pub fn is_opencode(m: &HarnessManifest) -> bool {
+    m.hooks.as_ref().is_some_and(|h| h.install == OPENCODE)
+}
+
+/// Whether each of the two variables carrying an OpenCode configuration
+/// is set in the environment a worker's session starts with. Only the
+/// whether, never a value: a value can hold API keys.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConfigPresence {
+    pub content: bool,
+    pub file: bool,
+}
+
+impl ConfigPresence {
+    /// The variable names [`wire`] must treat as taken.
+    pub fn inherited(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        if self.content {
+            names.insert(CONTENT_ENV.into());
+        }
+        if self.file {
+            names.insert(FILE_ENV.into());
+        }
+        names
+    }
+}
+
+/// A `sh` script printing, for a session, whether each configuration
+/// variable is set there: `content=1` or `0`, `file=1` or `0`. Run in a
+/// session made exactly as a worker's, so what it reports is what the
+/// worker inherits — a relay process's environment can differ from a
+/// tmux session's. `${VAR+x}` is the presence test, as on this machine:
+/// set to empty still counts as set.
+pub fn config_probe_script() -> &'static str {
+    "printf 'content=%s\\n' \"$([ -n \"${OPENCODE_CONFIG_CONTENT+x}\" ] && echo 1 || echo 0)\"; \
+     printf 'file=%s\\n' \"$([ -n \"${OPENCODE_CONFIG+x}\" ] && echo 1 || echo 0)\""
+}
+
+/// The [`ConfigPresence`] of `probe`'s output, `None` when it does not
+/// say both. No value is ever read from it.
+pub fn parse_config_probe(output: &str) -> Option<ConfigPresence> {
+    let mut got = ConfigPresence::default();
+    let mut seen = [false, false];
+    for line in output.lines() {
+        // A tmux screen's first line carries repaint escapes before it.
+        for (slot, name) in [(0, "content"), (1, "file")] {
+            if let Some(v) = line.split(&format!("{name}=")).nth(1) {
+                match v.split_whitespace().next().unwrap_or("") {
+                    "1" => {
+                        if slot == 0 {
+                            got.content = true
+                        } else {
+                            got.file = true
+                        }
+                        seen[slot] = true;
+                    }
+                    "0" => seen[slot] = true,
+                    _ => return None,
+                }
+            }
+        }
+    }
+    seen.into_iter().all(|s| s).then_some(got)
+}
 
 /// The file Quark's plugin says in, inside the worker's tools folder, why
 /// OpenCode has no Quark tools.
@@ -370,6 +436,67 @@ mod tests {
         assert_eq!(session_state(&db, "ses_known"), SessionState::Unknown);
         drop(holder);
         assert_eq!(session_state(&db, "ses_known"), SessionState::Present);
+    }
+
+    #[test]
+    fn a_probe_reports_only_whether_each_variable_is_set() {
+        assert_eq!(
+            parse_config_probe("content=1\nfile=0\n"),
+            Some(ConfigPresence {
+                content: true,
+                file: false
+            })
+        );
+        assert_eq!(
+            parse_config_probe("content=0\nfile=1\n"),
+            Some(ConfigPresence {
+                content: false,
+                file: true
+            })
+        );
+        assert_eq!(
+            parse_config_probe("content=0\nfile=0\n"),
+            Some(ConfigPresence::default())
+        );
+        // A value, not a yes/no, or a half answer, tells nothing.
+        assert_eq!(
+            parse_config_probe("content={\"key\":\"x\"}\nfile=0\n"),
+            None
+        );
+        assert_eq!(parse_config_probe("content=1\n"), None);
+        assert_eq!(parse_config_probe(""), None);
+        // The script tests presence, never the value.
+        let script = config_probe_script();
+        assert!(script.contains("${OPENCODE_CONFIG_CONTENT+x}"));
+        assert!(script.contains("${OPENCODE_CONFIG+x}"));
+        assert!(!script.contains("echo \"$OPENCODE"));
+        // Presence names the variables `wire` leaves alone.
+        assert_eq!(
+            ConfigPresence {
+                content: true,
+                file: false
+            }
+            .inherited(),
+            BTreeSet::from([CONTENT_ENV.into()])
+        );
+        assert_eq!(
+            ConfigPresence {
+                content: true,
+                file: true
+            }
+            .inherited(),
+            BTreeSet::from([CONTENT_ENV.into(), FILE_ENV.into()])
+        );
+        // The probe's answers wire the same as the same names inherited.
+        assert_eq!(
+            wired(&[], &[CONTENT_ENV])
+                .unwrap()
+                .env
+                .keys()
+                .collect::<Vec<_>>(),
+            [FILE_ENV]
+        );
+        assert!(wired(&[], &[CONTENT_ENV, FILE_ENV]).is_err());
     }
 
     #[test]

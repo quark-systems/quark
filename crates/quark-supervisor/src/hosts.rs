@@ -104,6 +104,17 @@ pub trait HostPlace: Send + Sync {
         Ok(None)
     }
 
+    /// Whether each OpenCode configuration variable is set in the
+    /// environment a worker's session there starts with, as a session
+    /// made exactly as a worker's reports it — never a value, which can
+    /// hold API keys. `None` when it could not be told (the probe did
+    /// not run or did not answer); an `Err` means the link ended. Both
+    /// are "not proven", so the caller starts OpenCode without Quark's
+    /// tools rather than take over a variable the person may use.
+    async fn opencode_config_set(&self) -> Result<Option<quark_harness::opencode::ConfigPresence>> {
+        Ok(None)
+    }
+
     /// Prepare the harness's own config there for `folder` as
     /// `quark_harness::prepare_folder` does here. `Some(true)` when the
     /// harness's hooks reach quarkd, as `quark_harness::hooks_reach_quark`.

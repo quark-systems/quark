@@ -114,6 +114,10 @@ pub struct Inputs<'a> {
     /// The names of the variables the session starts with anyway, which the
     /// launch must not take over from the person.
     pub inherited: &'a BTreeSet<String>,
+    /// Whether the host's variables could not be told at all (a worker
+    /// host whose probe did not run): OpenCode starts without Quark's
+    /// tools, so nothing the person set can be taken over.
+    pub config_unknown: bool,
     /// The id a new conversation of the agent gets
     /// (`Launch::new_session_id`).
     pub agent_session: Option<&'a str>,
@@ -198,7 +202,13 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
         None => Vec::new(),
     };
     let mut warning = None;
-    if i.urls.is_some() {
+    if i.urls.is_some() && i.config_unknown && quark_harness::opencode::is_opencode(m) {
+        warning = Some(format!(
+            "could not tell whether {} or {} is set on this worker host, so OpenCode \
+             starts without Quark's tools and turn signals; the worker reports through its status file",
+            quark_harness::opencode::CONTENT_ENV, quark_harness::opencode::FILE_ENV
+        ));
+    } else if i.urls.is_some() {
         match quark_harness::opencode::wire(m, &worker_dir, &env, i.inherited) {
             Some(Ok(w)) => {
                 env.extend(w.env);
@@ -387,6 +397,7 @@ mod tests {
             steers,
             extra_env: env,
             inherited: &NOTHING,
+            config_unknown: false,
             agent_session: None,
             urls,
             token: Some("tok-g1"),
@@ -570,6 +581,15 @@ mod tests {
         assert!(!p.env.contains_key("OPENCODE_CONFIG_CONTENT"));
         assert!(p.files.is_empty());
         assert!(p.brief.contains("/state/p/t1/g1/status"));
+
+        // A worker host that could not be told starts without Quark's,
+        // and says so, rather than risk taking over a person's variable.
+        i.config_unknown = true;
+        let p = plan(&i).unwrap();
+        assert!(p.warning.as_deref().unwrap().contains("could not tell"));
+        assert!(!p.env.contains_key("OPENCODE_CONFIG_CONTENT"));
+        assert!(p.files.is_empty());
+        i.config_unknown = false;
 
         // Without worker routes there is nothing to add.
         i.inherited = &NOTHING;

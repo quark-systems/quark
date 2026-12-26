@@ -384,6 +384,7 @@ mod tests {
             steers: &[],
             extra_env: &none,
             inherited: &Default::default(),
+            config_unknown: false,
             agent_session: None,
             urls: Some(&urls),
             token: Some("test-token"),
