@@ -107,6 +107,52 @@ impl Store {
                 }
             }
             if let Some(old) = worker {
+                // A permission request's rewrite must keep every shown
+                // option mapped to an original choice (Reject always
+                // there, `Allow always` only when offered), or the
+                // person's pick could be read as a different choice.
+                let engine_id: Option<String> = tx
+                    .query_row(
+                        "SELECT engine_id FROM decisions WHERE id = ?1",
+                        params![old.id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if engine_id.as_deref().is_some_and(|id| {
+                    id.rsplit(':')
+                        .next()
+                        .is_some_and(quark_supervisor::prompt::is_permission_key)
+                }) {
+                    let original =
+                        quark_supervisor::prompt::permission_original_decisions(&old.question)
+                            .or_else(|| {
+                                // Already rewritten once: the decisions its
+                                // options map to are the original choices.
+                                if old.brief.options.is_empty() {
+                                    None
+                                } else {
+                                    let labels: Vec<String> =
+                                        old.brief.options.iter().map(|o| o.label.clone()).collect();
+                                    quark_supervisor::prompt::map_permission_options(
+                                        &labels,
+                                        &["once", "always", "reject"],
+                                    )
+                                    .ok()
+                                }
+                            });
+                    let Some(original) = original else {
+                        return Err(StoreError::Conflict(format!(
+                            "this permission question's original choices cannot be read \
+                             from its question ({}), so its options cannot be checked; \
+                             answer the worker with `answer` instead",
+                            old.question.lines().next().unwrap_or("")
+                        )));
+                    };
+                    let labels: Vec<String> =
+                        brief.options.iter().map(|o| o.label.clone()).collect();
+                    quark_supervisor::prompt::map_permission_options(&labels, &original)
+                        .map_err(StoreError::Conflict)?;
+                }
                 let mut d = Decision {
                     question: question.to_string(),
                     brief: DecisionBrief {
@@ -455,6 +501,98 @@ mod tests {
             )
             .unwrap();
         assert_ne!(next.id, d.id);
+    }
+
+    #[test]
+    fn framing_a_permission_question_checks_its_options_against_the_original() {
+        use crate::engine::Hold;
+        use quark_systems::{DecisionBrief, DecisionOption};
+
+        let store = Store::open_in_memory().unwrap();
+        let p = project(&store);
+        let hold = |key: &str, prompt: quark_supervisor::prompt::PermissionPrompt| Hold {
+            id: format!("a:{key}"),
+            task_id: Some("a".into()),
+            question: prompt.question("read", &["*.env".to_string()]),
+            answer: None,
+            answered_by: None,
+            brief: crate::engine::worker_brief("a"),
+        };
+        store
+            .apply_holds(
+                &p,
+                &[
+                    hold(
+                        "opencode-perm-per_1",
+                        quark_supervisor::prompt::permission("per_1", true),
+                    ),
+                    hold(
+                        "opencode-perm-per_2",
+                        quark_supervisor::prompt::permission("per_2", false),
+                    ),
+                ],
+                &now_rfc3339(),
+            )
+            .unwrap();
+        let brief = |labels: &[&str]| DecisionBrief {
+            options: labels
+                .iter()
+                .map(|l| DecisionOption {
+                    label: (*l).into(),
+                    consequence: None,
+                })
+                .collect(),
+            asked_by: Some("coordinator".into()),
+            ..Default::default()
+        };
+        // A rewrite with no Reject, an unmapped option, a duplicate,
+        // or a negated label is refused and leaves the hold as it was.
+        for bad in [
+            &["Allow once", "Allow always"][..],
+            &["Allow once", "Yes please", "Reject"][..],
+            &["Reject", "Reject"][..],
+            &["Allow once is not safe: reject", "Reject"][..],
+        ] {
+            let err = store
+                .ask_from_coordinator(
+                    &p,
+                    "perm",
+                    "Read .env?",
+                    brief(bad),
+                    Some("a:opencode-perm-per_1"),
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("original choices"),
+                "{bad:?}: {err}"
+            );
+            assert_eq!(
+                store.pending_for_coordinator(&p).unwrap().len(),
+                2,
+                "{bad:?} must leave the hold open"
+            );
+        }
+        // Offering `always` when the original did not offer it is refused.
+        assert!(store
+            .ask_from_coordinator(
+                &p,
+                "perm",
+                "Read .env?",
+                brief(&["Allow always", "Reject"]),
+                Some("a:opencode-perm-per_2"),
+            )
+            .is_err());
+        // Reordered and renamed, `always` dropped: opens.
+        let d = store
+            .ask_from_coordinator(
+                &p,
+                "perm",
+                "Read .env?",
+                brief(&["Reject (recommended)", "Allow once — reads .env this time"]),
+                Some("a:opencode-perm-per_1"),
+            )
+            .unwrap();
+        assert_eq!(d.state, DecisionState::Open);
     }
 
     #[test]

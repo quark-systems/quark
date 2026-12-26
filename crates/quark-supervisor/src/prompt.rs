@@ -260,6 +260,126 @@ impl PermissionPrompt {
     }
 }
 
+/// The decision a label stands for, when the label starts with a choice's
+/// short name (`Allow once`, `Allow always`, `Reject`) and what follows is
+/// only an annotation: nothing, or a separator (`(`, `—`, `-`, `:`, `;`,
+/// `,`, terminal punctuation) and the annotation after it. A longer word
+/// (`Rejecting`), a sentence (`Allow once is not safe: reject`) or any
+/// other word after the name counts for nothing, so a negated or longer
+/// label can never map to a choice. Case-insensitive.
+pub fn decision_for_label(label: &str) -> Option<&'static str> {
+    let (decision, short) = [
+        ("once", "Allow once"),
+        ("always", "Allow always"),
+        ("reject", "Reject"),
+    ]
+    .into_iter()
+    .find(|(_, name)| {
+        label
+            .get(..name.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(name))
+    })?;
+    let rest = label[short.len()..].trim_start();
+    if rest.is_empty() {
+        return Some(decision);
+    }
+    let sep = rest.chars().next()?;
+    if !matches!(
+        sep,
+        '(' | '[' | '—' | '–' | '-' | ':' | ';' | ',' | '.' | '!' | '?'
+    ) {
+        return None;
+    }
+    if matches!(sep, '.' | '!' | '?') {
+        return rest[sep.len_utf8()..].trim().is_empty().then_some(decision);
+    }
+    // An annotation must say something after its separator.
+    (!rest[sep.len_utf8()..].trim().is_empty()).then_some(decision)
+}
+
+/// The decision each shown label maps to, against the decisions the
+/// original question offered (`original`, e.g. `["once", "always",
+/// "reject"]` or `["once", "reject"]`). Every label must map to exactly
+/// one original choice, no two to the same one, and `Reject` must be
+/// there; `Allow always` only when the original offered it. Dropping
+/// `once` or `always` is allowed. `Err` lists the original choices.
+pub fn map_permission_options(
+    labels: &[String],
+    original: &[&'static str],
+) -> Result<Vec<&'static str>, String> {
+    let original_list: Vec<String> = original
+        .iter()
+        .map(|d| match *d {
+            "once" => "Allow once",
+            "always" => "Allow always",
+            _ => "Reject",
+        })
+        .map(str::to_string)
+        .collect();
+    let refusal = |why: &str| {
+        format!(
+            "{why}; the original choices are: {}",
+            original_list.join("; ")
+        )
+    };
+    if labels.is_empty() {
+        return Err(refusal("a permission question shows no options"));
+    }
+    let mut mapped = Vec::with_capacity(labels.len());
+    for label in labels {
+        let Some(d) = decision_for_label(label) else {
+            return Err(refusal(&format!(
+                "option {label:?} does not start with a choice's name (Allow once, \
+                 Allow always, Reject) followed only by an annotation"
+            )));
+        };
+        if !original.contains(&d) {
+            return Err(refusal(&format!(
+                "option {label:?} offers {d}, which the original question did not"
+            )));
+        }
+        if mapped.contains(&d) {
+            return Err(refusal(&format!(
+                "two options map to {d}: {label:?} repeats an earlier choice"
+            )));
+        }
+        mapped.push(d);
+    }
+    if !mapped.contains(&"reject") {
+        return Err(refusal("the options have no Reject"));
+    }
+    Ok(mapped)
+}
+
+/// The decisions a permission question's `Choices:` list offered, in
+/// order, when `question` is one the supervisor raised for OpenCode.
+/// `None` when it is not (or its choices do not map cleanly).
+pub fn permission_original_decisions(question: &str) -> Option<Vec<&'static str>> {
+    if !question.contains("OpenCode asks before:") {
+        return None;
+    }
+    let at = question.find("\n\nChoices:")? + "\n\nChoices:".len();
+    let mut decisions = Vec::new();
+    for line in question[at..].lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if !decisions.is_empty() {
+                break;
+            }
+            continue;
+        }
+        let (num, label) = line.split_once(". ")?;
+        if num.parse::<usize>().ok()? != decisions.len() + 1 {
+            return None;
+        }
+        decisions.push(decision_for_label(label.trim())?);
+    }
+    if decisions.len() < 2 || !decisions.contains(&"reject") {
+        return None;
+    }
+    Some(decisions)
+}
+
 /// `text` without surrounding quotes or one final full stop, for an
 /// answer written as `"Allow once."` or `'2.'`.
 fn strip_wrapper(text: &str) -> String {
@@ -1028,6 +1148,70 @@ Antigravity CLI requires permission to read, edit, and execute files here.
         assert!(no_save.decision("3").is_err());
         assert!(no_save.decision("always").is_err());
         assert!(no_save.decision("allow").is_err());
+    }
+
+    #[test]
+    fn rewritten_permission_options_map_by_short_name() {
+        let original: &[&'static str] = &["once", "always", "reject"];
+        let labels = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Reordered, renamed with annotations, one dropped.
+        assert_eq!(
+            map_permission_options(
+                &labels(&["Reject (recommended)", "Allow once — reads .env this time"]),
+                original
+            ),
+            Ok(vec!["reject", "once"])
+        );
+        assert_eq!(
+            map_permission_options(
+                &labels(&[
+                    "Allow always: saves for the project",
+                    "Reject",
+                    "Allow once"
+                ]),
+                original
+            ),
+            Ok(vec!["always", "reject", "once"])
+        );
+        // Duplicated, extra, `always` not offered, no Reject.
+        for bad in [
+            vec!["Reject", "reject"],
+            vec!["Reject", "Deny it"],
+            vec!["Allow always", "Reject"],
+            vec!["Allow once", "Allow always"],
+            vec!["Allow once"],
+            vec![],
+        ] {
+            assert!(
+                map_permission_options(&labels(&bad), &["once", "reject"]).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        // A longer word or a sentence never maps, however plainly worded.
+        for bad in [
+            "Allow once is not safe: reject",
+            "Rejecting is wrong, allow",
+            "Reject is wrong",
+            "Allow onces",
+            "Reject —",
+        ] {
+            assert_eq!(decision_for_label(bad), None, "{bad} must not map");
+        }
+        assert_eq!(decision_for_label("Allow once."), Some("once"));
+        assert_eq!(decision_for_label("Reject (recommended)"), Some("reject"));
+        assert_eq!(decision_for_label("reject"), Some("reject"));
+        assert_eq!(decision_for_label("Allow always — saves"), Some("always"));
+        // The original question's own list maps back to itself.
+        let p = permission("per_9", true);
+        assert_eq!(
+            permission_original_decisions(&p.question("read", &[])),
+            Some(vec!["once", "always", "reject"])
+        );
+        let no_save = permission("per_10", false);
+        assert_eq!(
+            permission_original_decisions(&no_save.question("read", &[])),
+            Some(vec!["once", "reject"])
+        );
     }
 
     #[test]
