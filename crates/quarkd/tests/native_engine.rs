@@ -436,6 +436,66 @@ async fn starts_tasks_through_native_dispatch() {
         waits.unwrap().state_note.as_deref(),
         Some("Dispatch is paused")
     );
+    // A machine limit survives a pause and a resume that do not
+    // mention it, and an explicit null clears it.
+    assert!(engine
+        .set_queue(
+            None,
+            QueueControls {
+                machine_max_workers: Some(Some(2)),
+                ..QueueControls::default()
+            },
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        engine
+            .queue(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .machine_max_workers,
+        Some(2)
+    );
+    assert!(engine
+        .set_queue(
+            None,
+            QueueControls {
+                paused: true,
+                ..QueueControls::default()
+            },
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        engine
+            .queue(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .machine_max_workers,
+        Some(2)
+    );
+    assert!(engine
+        .set_queue(
+            None,
+            QueueControls {
+                machine_max_workers: Some(None),
+                ..QueueControls::default()
+            },
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        engine
+            .queue(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .machine_max_workers,
+        None
+    );
+
     let resumed = QueueControls::default();
     assert!(engine.set_queue(None, resumed).await.unwrap());
     assert!(sup.task(&"p".into(), &"fix-the-parser-2".into()).is_some());

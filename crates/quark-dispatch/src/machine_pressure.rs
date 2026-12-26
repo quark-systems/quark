@@ -136,11 +136,20 @@ struct Inner {
 }
 
 /// Entry lines, in percent: a 10 s burst or a minute of sustained
-/// stalls. Leaving needs half these on both averages.
+/// stalls. Memory holds at modest stall fractions because the
+/// kernel OOM-kills on memory pressure; disk holds only when the
+/// machine is really stuck: eight workers building in turn keep
+/// I/O avg60 between 5% and 10% for hours on a machine that is
+/// fine, so a disk hold needs avg10 >= 60% or avg60 >= 40%.
 pub const HOLD_MEMORY_AVG10: f64 = 15.0;
 pub const HOLD_MEMORY_AVG60: f64 = 10.0;
-pub const HOLD_IO_AVG10: f64 = 25.0;
-pub const HOLD_IO_AVG60: f64 = 10.0;
+pub const HOLD_IO_AVG10: f64 = 60.0;
+pub const HOLD_IO_AVG60: f64 = 40.0;
+/// Release lines, in percent: below these on both averages.
+pub const RELEASE_MEMORY_AVG10: f64 = 10.0;
+pub const RELEASE_MEMORY_AVG60: f64 = 6.0;
+pub const RELEASE_IO_AVG10: f64 = 40.0;
+pub const RELEASE_IO_AVG60: f64 = 25.0;
 /// Below this much free memory, hold; at least this much to release.
 pub const HOLD_AVAILABLE: f64 = 0.08;
 pub const RELEASE_AVAILABLE: f64 = 0.12;
@@ -200,10 +209,10 @@ fn holds(s: &PressureSample) -> bool {
 }
 
 fn releases(s: &PressureSample) -> bool {
-    s.memory_avg10 < HOLD_MEMORY_AVG10 / 2.0
-        && s.memory_avg60 < HOLD_MEMORY_AVG60 / 2.0
-        && s.io_avg10 < HOLD_IO_AVG10 / 2.0
-        && s.io_avg60 < HOLD_IO_AVG60 / 2.0
+    s.memory_avg10 < RELEASE_MEMORY_AVG10
+        && s.memory_avg60 < RELEASE_MEMORY_AVG60
+        && s.io_avg10 < RELEASE_IO_AVG10
+        && s.io_avg60 < RELEASE_IO_AVG60
         && s.available_fraction.is_none_or(|f| f >= RELEASE_AVAILABLE)
 }
 
@@ -269,24 +278,36 @@ mod tests {
     }
 
     #[test]
-    fn holds_on_burst_or_sustained_and_releases_only_below_half() {
+    fn holds_on_burst_or_sustained_and_releases_only_below_the_release_lines() {
         let gate = PressureGate::default();
         assert!(gate
             .check(Some(sample(16.0, 0.0, 0.0, 0.0, Some(0.5))))
             .is_some());
         // Still above the release line on avg10: no flapping.
         assert!(gate
-            .check(Some(sample(8.0, 0.0, 0.0, 0.0, Some(0.5))))
+            .check(Some(sample(12.0, 0.0, 0.0, 0.0, Some(0.5))))
             .is_some());
         assert!(gate
-            .check(Some(sample(7.0, 0.0, 0.0, 0.0, Some(0.5))))
+            .check(Some(sample(9.0, 0.0, 0.0, 0.0, Some(0.5))))
             .is_none());
-        // Sustained IO holds even with a quiet burst.
+        // Sustained IO holds only when really stuck, and a steady
+        // 8% avg60 (eight workers building in turn) releases after
+        // a burst.
         assert!(gate
-            .check(Some(sample(0.0, 0.0, 0.0, 11.0, Some(0.5))))
+            .check(Some(sample(0.0, 0.0, 0.0, 45.0, Some(0.5))))
             .is_some());
         assert!(gate
-            .check(Some(sample(0.0, 0.0, 0.0, 4.0, Some(0.5))))
+            .check(Some(sample(0.0, 0.0, 0.0, 8.0, Some(0.5))))
+            .is_none());
+        assert!(gate
+            .check(Some(sample(0.0, 0.0, 61.0, 0.0, Some(0.5))))
+            .is_some());
+        assert!(gate
+            .check(Some(sample(0.0, 0.0, 39.0, 24.0, Some(0.5))))
+            .is_none());
+        // Ordinary build noise never holds.
+        assert!(gate
+            .check(Some(sample(0.0, 0.0, 19.5, 8.4, Some(0.6))))
             .is_none());
         // Low free memory holds and needs more to release.
         assert!(gate

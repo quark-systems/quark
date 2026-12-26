@@ -324,10 +324,16 @@ impl NativeDispatch {
                 "machine_max_workers is set for every Project".into(),
             ));
         }
+        // A field absent from the request keeps the stored limit;
+        // only an explicit value or `null` changes it, so an older
+        // app that never sends the field cannot clear it.
+        let existing = self.dispatcher.controls(&project).await;
         let controls = Controls {
             paused: controls.paused,
-            max_workers: controls.max_workers,
-            machine_max_workers: controls.machine_max_workers,
+            max_workers: controls.max_workers.unwrap_or(existing.max_workers),
+            machine_max_workers: controls
+                .machine_max_workers
+                .unwrap_or(existing.machine_max_workers),
         };
         self.dispatcher
             .set_controls(&project, controls)

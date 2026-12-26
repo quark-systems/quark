@@ -1,7 +1,7 @@
 // The dispatch queue as the app shows it: which tasks wait and why, who is running on which account,
 // what finished today, and how many waited over the last hours. The daemon serves the holds and the
 // backlog; the tasks and accounts are the store's.
-import type { Account, DispatchQueue, ProjectQueue, Task } from "./api";
+import type { Account, DispatchQueue, ProjectQueue, QueueControls, Task } from "./api";
 import type { Slot, SparkBar } from "./ui";
 import type { PillState } from "./ui";
 import { harnessMark } from "./components/WorkerCard";
@@ -97,3 +97,10 @@ export function backlogBars(backlog: DispatchQueue["backlog"]): { bars: SparkBar
 
 export const controlsOf = (q: DispatchQueue | null, pid: string): ProjectQueue =>
   q?.projects.find((p) => p.project_id === pid) ?? { project_id: pid, paused: false, max_workers: null };
+
+/** Pause or resume every project, keeping the machine limit the
+ * queue already knows. Absent (an older daemon's answer) stays
+ * absent, so the server keeps its stored limit. */
+export function globalPauseControls(q: DispatchQueue): QueueControls {
+  return { paused: !q.paused, machine_max_workers: q.machine_max_workers ?? undefined };
+}

@@ -78,15 +78,17 @@ pub struct BacklogPoint {
 pub struct QueueControls {
     /// No new worker starts while this is on; running workers carry on.
     pub paused: bool,
-    /// The most workers the Project runs at once, at least 1; absent
-    /// leaves it to the hosts. Not allowed for every Project together.
+    /// The most workers the Project runs at once, at least 1.
+    /// Absent leaves the stored limit unchanged; `null` clears it.
+    /// Not allowed for every Project together.
     #[serde(default)]
-    pub max_workers: Option<u32>,
+    pub max_workers: Option<Option<u32>>,
     /// The most workers this machine runs at once, across every
-    /// Project, at least 1; absent is no machine limit. Only allowed
-    /// for every Project together.
+    /// Project, at least 1. Absent leaves the stored limit
+    /// unchanged; `null` clears it. Only allowed for every Project
+    /// together.
     #[serde(default)]
-    pub machine_max_workers: Option<u32>,
+    pub machine_max_workers: Option<Option<u32>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
