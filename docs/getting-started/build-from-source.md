@@ -93,7 +93,9 @@ them (see [Supervision](../engine/supervision.md#memory-pressure-one-workers-cgr
 quarkd itself under memory pressure. It is a recommendation, not a
 requirement: Quark works without it, it just loses the tie-break. A
 scope cannot take `OOMScoreAdjust` on systemd 249, so this unit is the
-only place it can go. Keep `DBUS_SESSION_BUS_ADDRESS=disabled:` on the
+only place it can go. Do not set `ManagedOOMPreference` instead: on
+systemd 249 it is ignored for cgroups not owned by root, which a user
+service's cgroups are not. Keep `DBUS_SESSION_BUS_ADDRESS=disabled:` on the
 service when `gh` would otherwise wait on a locked keyring: scope
 creation still works through `$XDG_RUNTIME_DIR/systemd/private`, and
 workers get no session bus they did not have.

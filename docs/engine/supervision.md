@@ -111,7 +111,9 @@ already kept the direct children; the scope keeps the rest).
 `systemd-run --scope` is used, not the D-Bus `StartTransientUnit` API: it
 forks, waits for the program and returns its exit code, so the supervisor's
 existing child-waiting, exit codes, signals and kill paths keep working, and
-the program still gets its own session and controlling terminal. A scope
+the program still gets its own session and controlling terminal: it runs
+under `setsid -c` inside the scope, because `systemd-run` alone execs it
+in the caller's process group. A scope
 kill signals the program's process group, with `systemctl --user kill` on
 the scope as backup; `--collect` removes the scope once its program exits,
 so stopping, parking and recovering a worker leaves no empty scope. A scope
@@ -131,7 +133,10 @@ cached, so isolation never fails or delays a launch.
 Scopes cannot take `OOMScoreAdjust` on systemd 249 (`systemd-run` rejects
 it for `--scope`), so quarkd's own protection is its unit: the WSL
 installer sets `OOMScoreAdjust=-500` on `quarkd.service`, and a
-self-hosted service can add the same drop-in. See
+self-hosted service can add the same drop-in. Do not rely on
+`ManagedOOMPreference` for a user service: on systemd 249 it is ignored
+for cgroups not owned by root, which a user manager's cgroups are not.
+The scopes are the protection; the unit setting is only a tie-break. See
 [Build from source](../getting-started/build-from-source.md#running-quarkd-as-a-systemd-user-service-linux).
 
 ## What each agent's workers get

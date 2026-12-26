@@ -76,6 +76,11 @@ impl PtyClient {
             cmd.args(super::scope::scope_args(&super::scope::ptyd_unit_name(
                 &client.socket,
             )));
+            // `systemd-run` execs in the caller's session; `setsid`
+            // gives ptyd its own, so it truly outlives quarkd.
+            if super::scope::has_program("setsid") {
+                cmd.arg("setsid");
+            }
             cmd.arg(program).args(args);
             cmd
         } else {

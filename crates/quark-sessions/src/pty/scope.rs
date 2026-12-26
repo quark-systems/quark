@@ -10,9 +10,10 @@
 //! Mechanism: `systemd-run --user --scope --collect`, not the D-Bus
 //! `StartTransientUnit` API. `systemd-run` forks, waits for the program
 //! and returns its exit code, so the PTY supervisor's existing
-//! child-waiting, exit codes, signals and `kill` paths keep working, and
-//! the program still gets its own session and controlling terminal
-//! (`systemd-run` does the `setsid`/`TIOCSCTTY` itself). The D-Bus API
+//! child-waiting, exit codes, signals and `kill` paths keep working. The
+//! program still gets its own session and controlling terminal: it runs
+//! under `setsid -c` inside the scope, because `systemd-run` itself just
+//! execs the program in the caller's process group. The D-Bus API
 //! would make the program a child of PID 1, which would need a second
 //! exit-detection path and a MainPID lookup for every session.
 //!
@@ -39,6 +40,11 @@ use std::time::{Duration, Instant};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Time allowed for a `systemctl --user kill` of a scope.
 const KILL_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long to wait for a scope unit to become active after spawning
+/// `systemd-run`: it execs at once, but the unit only appears when it
+/// has talked to the manager, so a kill issued before that would find
+/// no unit. Sessions that exit before the unit appears do not wait.
+pub(crate) const UNIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 static AVAILABLE: OnceLock<(bool, Option<String>)> = OnceLock::new();
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -68,7 +74,7 @@ fn decide() -> Result<(), String> {
     if !cfg!(target_os = "linux") {
         return Err("not Linux".into());
     }
-    if !find_in_path("systemd-run") {
+    if !has_program("systemd-run") {
         return Err("systemd-run is not on PATH".into());
     }
     if !manager_reachable(
@@ -102,7 +108,7 @@ fn manager_reachable(
     }
 }
 
-fn find_in_path(name: &str) -> bool {
+pub fn has_program(name: &str) -> bool {
     std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
         .unwrap_or(false)
@@ -136,10 +142,10 @@ pub fn scope_args(unit: &str) -> Vec<String> {
 }
 
 /// The full argv for `systemd-run` running `program <args...>` in `unit`.
-pub fn scope_command(unit: &str, program: &std::path::Path, args: &[&str]) -> Vec<String> {
+pub fn scope_command(unit: &str, program: &std::path::Path, args: &[String]) -> Vec<String> {
     let mut argv = scope_args(unit);
     argv.push(program.to_string_lossy().into_owned());
-    argv.extend(args.iter().map(|a| a.to_string()));
+    argv.extend(args.iter().cloned());
     argv
 }
 
@@ -167,6 +173,37 @@ pub fn ptyd_unit_name(socket: &std::path::Path) -> String {
     format!("quark-ptyd-{hash:x}")
 }
 
+/// Waits until `unit`'s scope is active, or `child` exits, or `timeout`
+/// passes. `systemd-run` execs the program at once and only then asks
+/// the manager for the scope, so without this a kill could run before
+/// the unit exists. Every `systemctl` call is time-limited.
+pub fn wait_active(unit: &str, child: &mut std::process::Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child.try_wait().ok().flatten().is_some() {
+            return false;
+        }
+        if run_with_timeout(
+            "systemctl",
+            &[
+                "--user".to_string(),
+                "is-active".to_string(),
+                format!("{unit}.scope"),
+            ],
+            Duration::from_millis(400),
+        )
+        .map(|status| status.success())
+        .unwrap_or(false)
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// The argv after `systemctl` for signalling a scope's programs.
 pub fn kill_scope_args(unit: &str, signal: &str) -> Vec<String> {
     vec![
@@ -189,7 +226,8 @@ pub fn kill_scope(unit: &str, signal: &str) {
 #[cfg(target_os = "linux")]
 pub fn child_pids(parent: rustix::process::Pid) -> Vec<rustix::process::Pid> {
     let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(format!("/proc/{}/task", parent.as_raw_nonzero().get())) else {
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{}/task", parent.as_raw_nonzero().get()))
+    else {
         return out;
     };
     for entry in entries.flatten() {
@@ -216,10 +254,7 @@ pub fn child_pids(_parent: rustix::process::Pid) -> Vec<rustix::process::Pid> {
 /// holds everything it started. `systemctl kill` on a scope does not
 /// reliably reach the program in systemd 249 (the scope reports no
 /// MainPID), so this is the primary path; `kill_scope` is the backup.
-pub fn kill_scoped_program(
-    wrapper: rustix::process::Pid,
-    signal: rustix::process::Signal,
-) -> bool {
+pub fn kill_scoped_program(wrapper: rustix::process::Pid, signal: rustix::process::Signal) -> bool {
     let children = child_pids(wrapper);
     if children.is_empty() {
         // systemd-run --scope execs the program in place on systemd 249,
@@ -273,7 +308,7 @@ mod tests {
         let argv = scope_command(
             "quark-session-1-2",
             std::path::Path::new("/bin/sh"),
-            &["-c", "echo hi"],
+            &["-c".to_string(), "echo hi".to_string()],
         );
         assert_eq!(
             argv,
@@ -338,6 +373,21 @@ mod tests {
             None,
             Some(OsStr::new("unix:path=/run/user/1000/bus"))
         ));
+    }
+
+    #[test]
+    fn wait_active_is_false_for_a_unit_that_never_appears() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        assert!(!wait_active(
+            "quark-scope-no-such-unit-xyz",
+            &mut child,
+            Duration::from_millis(200)
+        ));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

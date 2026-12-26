@@ -63,16 +63,27 @@ pub fn spawn(spec: &SessionSpec, scope: Option<&str>) -> std::io::Result<Spawned
         ));
     }
     // Builds the command for one mode. The scoped build runs through
-    // systemd-run, which does setsid/TIOCSCTTY itself; the direct build
-    // does them in pre_exec. A scoped build that cannot even start
-    // (systemd-run vanished, or the manager went away since the probe)
-    // retries directly, so isolation never fails a launch.
+    // systemd-run, under `setsid -c` so the program gets its own
+    // session, process group and controlling terminal (systemd-run
+    // alone execs it in the caller's group, which would make a
+    // process-group kill hit the wrong processes); the direct build
+    // does setsid/TIOCSCTTY in pre_exec. A scoped build that cannot
+    // even start (systemd-run vanished, or the manager went away
+    // since the probe) retries directly, so isolation never fails a
+    // launch.
     let build = |scoped: bool| -> std::io::Result<Command> {
         let mut cmd = match scope.filter(|_| scoped) {
             Some(unit) => {
+                let argv = if super::scope::has_program("setsid") {
+                    let mut argv = super::scope::scope_args(unit);
+                    argv.extend(["setsid".into(), "-c".into(), program.clone()]);
+                    argv.extend(args.iter().cloned());
+                    argv
+                } else {
+                    super::scope::scope_command(unit, std::path::Path::new(&program), &args)
+                };
                 let mut cmd = Command::new("systemd-run");
-                cmd.args(super::scope::scope_args(unit));
-                cmd.arg(&program).args(&args);
+                cmd.args(argv);
                 cmd
             }
             None => {
@@ -104,13 +115,24 @@ pub fn spawn(spec: &SessionSpec, scope: Option<&str>) -> std::io::Result<Spawned
         }
         Ok(cmd)
     };
-    let (child, scoped) = match build(scope.is_some())?.spawn() {
+    let (mut child, scoped) = match build(scope.is_some())?.spawn() {
         Ok(child) => (child, scope.is_some()),
         Err(e) if scope.is_some() => {
             tracing::warn!(error = %e, "starting in a systemd scope failed: starting the program directly");
             (build(false)?.spawn()?, false)
         }
         Err(e) => return Err(e),
+    };
+    // A scoped start only counts once the unit is actually active:
+    // `systemd-run` execs before the manager creates it, so a kill
+    // issued in between would find no unit. When the wait fails the
+    // session still runs (under `setsid`, so process-group kills work);
+    // only the scope backup is dropped.
+    let scoped = match (scoped, scope) {
+        (true, Some(unit)) => {
+            super::scope::wait_active(unit, &mut child, super::scope::UNIT_TIMEOUT)
+        }
+        _ => scoped,
     };
     // The command holds the last copies of the terminal's program side;
     // drop them so reads on the master end once the program exits.
