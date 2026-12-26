@@ -4,6 +4,8 @@ import { expect, type Page, test } from "@playwright/test";
 
 const open = (page: Page, hash: string) => page.goto("/?daemon=http://127.0.0.1:7392" + hash);
 const XTERM = /\/src\/term\/xterm\.ts/;
+// The worker's screen; app.spec.ts, on the same demo daemon, may have relaunched it before.
+const DRAWN = /writing the failing test|relaunched on Event stream/;
 const terminalText = (page: Page) => () =>
   page.evaluate(() => (window as any).__quark?.terminalText(decodeURIComponent(location.hash.split("/")[2] ?? "")) ?? "");
 
@@ -41,7 +43,7 @@ test("a tab left open across an update offers a reload, which keeps the draft an
 
   await page.unrouteAll();
   await page.getByTestId("quark-updated").getByRole("button", { name: "Reload" }).click();
-  await expect.poll(terminalText(page)).toContain("writing the failing test");
+  await expect.poll(terminalText(page)).toMatch(DRAWN);
   await expect(box).toHaveValue("keep this half-written thought");
   await expect(page.getByTestId("quark-updated")).toHaveCount(0);
   expect(loads).toBe(2);
@@ -55,7 +57,7 @@ test("a terminal whose code didn't load opens with Retry, and claims no update",
   await expect(page.getByTestId("quark-updated")).toHaveCount(0);
   await page.unrouteAll();
   await failed.getByRole("button", { name: "Retry" }).click();
-  await expect.poll(terminalText(page)).toContain("writing the failing test");
+  await expect.poll(terminalText(page)).toMatch(DRAWN);
   await expect(failed).toHaveCount(0);
 });
 
@@ -85,7 +87,7 @@ test("a terminal whose screen can't be read, or never comes, says so and opens w
 
   await page.unrouteAll();
   await failed.getByRole("button", { name: "Retry" }).click();
-  await expect.poll(terminalText(page)).toContain("writing the failing test");
+  await expect.poll(terminalText(page)).toMatch(DRAWN);
 });
 
 test("terminal drawer: a shell whose code didn't load says so and opens with Retry", async ({ page }) => {
