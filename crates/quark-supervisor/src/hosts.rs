@@ -166,15 +166,21 @@ pub fn env_file(env: &BTreeMap<String, String>) -> Result<String> {
 /// it from its checkpoint) before the next launch.
 pub const NO_WORKTREE: i32 = 97;
 
+/// Under a worker host's home: runs a command so that its `gh` never waits
+/// on a keyring prompt there (`quark_gh::shim`). `quark-relay prepare`
+/// writes it.
+pub const GH_LAUNCHER: &str = ".quark/gh-env";
+
 /// `argv` started in `cwd` after sourcing and removing `env_file`. A
 /// missing `cwd` ends it with [`NO_WORKTREE`]: tmux would otherwise start
 /// it in the host's home, where the worker would carry on without its work.
+/// It starts through [`GH_LAUNCHER`] where the host's relay left one.
 pub fn sourced(env_file: &Path, cwd: &Path, argv: Vec<String>) -> Vec<String> {
     let mut v = vec![
         "/bin/sh".to_string(),
         "-c".to_string(),
         format!(
-            r#"f=$1; d=$2; shift 2; cd "$d" 2>/dev/null || {{ echo "Quark: this worker's worktree $d is not on this worker host" >&2; exit {NO_WORKTREE}; }}; . "$f" && rm -f "$f" && exec "$@""#
+            r#"f=$1; d=$2; shift 2; cd "$d" 2>/dev/null || {{ echo "Quark: this worker's worktree $d is not on this worker host" >&2; exit {NO_WORKTREE}; }}; . "$f" && rm -f "$f" || exit; g=$HOME/{GH_LAUNCHER}; [ -x "$g" ] && set -- "$g" "$@"; exec "$@""#
         ),
         "sh".to_string(),
         env_file.to_string_lossy().into_owned(),
@@ -299,6 +305,41 @@ mod tests {
             format!("v w {}", pwd.display())
         );
         assert!(!f.exists());
+    }
+
+    #[test]
+    fn a_host_with_the_gh_launcher_starts_workers_through_it() {
+        let d = tempfile::tempdir().unwrap();
+        let launcher = d.path().join(GH_LAUNCHER);
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        // Written by a child: another test's fork would keep it busy.
+        let made = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\nQ=guarded exec "$@"\n' >"$1" && chmod 755 "$1""#,
+                "sh",
+            ])
+            .arg(&launcher)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let started = |home: &Path| {
+            let f = d.path().join(ENV_FILE);
+            std::fs::write(&f, "export Q=plain\n").unwrap();
+            let argv = sourced(
+                &f,
+                d.path(),
+                vec!["sh".into(), "-c".into(), "printf %s \"$Q\"".into()],
+            );
+            let out = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .env("HOME", home)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert_eq!(started(d.path()), "guarded");
+        assert_eq!(started(&d.path().join("no-relay-yet")), "plain");
     }
 
     #[test]

@@ -871,10 +871,10 @@ impl Beads {
 
     async fn sync_rule(&self, dir: &Path, rule: &SyncRule) -> Result<String, BeadsError> {
         let SyncTracker::Github = rule.tracker;
-        let token = github_token().await.ok_or_else(|| {
-            BeadsError::Unavailable(
-                "no GitHub token: set GITHUB_TOKEN or sign in with `gh auth login`".into(),
-            )
+        let token = github_token().await.map_err(|why| {
+            BeadsError::Unavailable(format!(
+                "no GitHub token: set GITHUB_TOKEN or sign in with `gh auth login` ({why})"
+            ))
         })?;
         let (owner, repo) = rule
             .repository
@@ -2045,21 +2045,26 @@ fn write_sidecar(dir: &Path, side: &Sidecar) -> Result<(), String> {
     std::fs::rename(&tmp, dir.join(SIDECAR)).map_err(|e| e.to_string())
 }
 
-/// `GITHUB_TOKEN`, else the token `gh` is signed in with.
-pub(crate) async fn github_token() -> Option<String> {
+/// Longest `gh auth token` may take.
+const GH_TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `GITHUB_TOKEN`, else the token `gh` is signed in with, else why there is
+/// none.
+pub(crate) async fn github_token() -> Result<String, String> {
     if let Ok(t) = std::env::var("GITHUB_TOKEN") {
         if !t.trim().is_empty() {
-            return Some(t.trim().to_string());
+            return Ok(t.trim().to_string());
         }
     }
-    let out = Command::new("gh")
-        .args(["auth", "token"])
-        .stdin(Stdio::null())
-        .output()
+    let out = quark_gh::Gh::default()
+        .run(&["auth", "token"], GH_TOKEN_TIMEOUT)
         .await
-        .ok()?;
+        .map_err(|e| e.to_string())?;
     let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !t.is_empty()).then_some(t)
+    if out.ok && !t.is_empty() {
+        return Ok(t);
+    }
+    Err(out.help.unwrap_or_else(|| "gh is not signed in".into()))
 }
 
 fn last_line(s: &str) -> Option<String> {

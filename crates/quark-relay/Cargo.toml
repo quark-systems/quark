@@ -15,6 +15,7 @@ path = "src/bin/quark-relay.rs"
 [dependencies]
 quark-redact.workspace = true
 quark-core.workspace = true
+quark-gh.workspace = true
 quark-runtime.workspace = true
 quark-harness.workspace = true
 quark-transcript.workspace = true
@@ -30,3 +31,7 @@ tracing-subscriber.workspace = true
 rusqlite.workspace = true
 tempfile = "3"
 tokio = { workspace = true }
+
+# The fake Secret Service of quark-gh's tests.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { version = "5.13", default-features = false, features = ["tokio"] }

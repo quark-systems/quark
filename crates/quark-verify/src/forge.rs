@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use quark_core::{CoreError, Result};
+use quark_gh::Gh;
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 
 use crate::health::{CheckRun, CommitStatus};
 
@@ -152,20 +152,14 @@ pub fn parse_pull_url(url: &str) -> Result<(String, u64)> {
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// GitHub through `gh api`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct GhForge {
-    gh: String,
-}
-
-impl Default for GhForge {
-    fn default() -> Self {
-        Self { gh: "gh".into() }
-    }
+    gh: Gh,
 }
 
 impl GhForge {
     pub fn new(gh: impl Into<String>) -> Self {
-        Self { gh: gh.into() }
+        Self { gh: Gh::new(gh) }
     }
 
     async fn api<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -176,17 +170,15 @@ impl GhForge {
     /// Run `gh` with `args`: its stdout, or its first stderr line as the
     /// error, prefixed with `gh api <path>`.
     async fn gh(&self, args: &[&str], path: &str) -> Result<Vec<u8>> {
-        let mut cmd = Command::new(&self.gh);
-        cmd.args(args).kill_on_drop(true);
-        let out = tokio::time::timeout(GH_TIMEOUT, cmd.output())
+        let out = self
+            .gh
+            .run(args, GH_TIMEOUT)
             .await
-            .map_err(|_| CoreError::Backend(format!("gh api {path}: timed out")))?
-            .map_err(|e| CoreError::Backend(format!("gh: {e}")))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
+            .map_err(|e| CoreError::Backend(format!("gh api {path}: {e}")))?;
+        if !out.ok {
             return Err(CoreError::Backend(format!(
                 "gh api {path}: {}",
-                err.lines().next().unwrap_or("failed")
+                out.error().lines().next().unwrap_or("failed")
             )));
         }
         Ok(out.stdout)

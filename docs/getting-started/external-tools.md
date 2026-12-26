@@ -20,13 +20,39 @@ Account quota for every harness with a quota reader (Claude Code, Codex, IBM Bob
 | `git` | Repos, worktrees, branches, rebases and merges, Project memory | `crates/quark-worktree`, `crates/quark-verify`, `crates/quarkd` (`project_repo.rs`, `worktree.rs`, `gates.rs`, `memory.rs`) | System or Homebrew | Yes |
 | `git-lfs` ([Git LFS](https://git-lfs.com)) | The library keeps images, binary files and files over 5 MB through LFS in each Project repo (`git lfs install --local` in the checkout, objects in the bare repo's `lfs/objects`), so every version stays in history | `crates/quarkd/src/project_repo.rs`, `crates/quarkd/src/artifacts.rs` | `brew install git-lfs` | No: without it those files go into git as they are |
 | `tmux` 3.2+ | Coordinator terminals, over one shared server in control mode | `crates/quark-sessions/src/tmux/`, `crates/quark-runtime/src/tmux.rs` | `brew install tmux`; `--tmux` or `QUARKD_TMUX` picks the binary | Yes |
-| `gh` (GitHub CLI) | The PR center and merges (`gh api`), cloning, the GitHub token for Beads sync (`gh auth token` when `GITHUB_TOKEN` is unset), and GitHub Copilot's quota when no other Copilot sign-in is found | `crates/quarkd/src/forge.rs`, `crates/quark-verify/src/forge.rs`, `crates/quarkd/src/beads.rs`, `crates/quark-dispatch/src/local/copilot.rs` | `brew install gh`, then `gh auth login` | Yes |
+| `gh` (GitHub CLI) | [Never waits on a locked keyring](#gh-on-a-linux-machine-nobody-signs-in-to). The PR center and merges (`gh api`), cloning, the GitHub token for Beads sync (`gh auth token` when `GITHUB_TOKEN` is unset), and GitHub Copilot's quota when no other Copilot sign-in is found | `crates/quark-gh` (every call goes through it), `crates/quarkd/src/forge.rs`, `crates/quark-verify/src/forge.rs`, `crates/quarkd/src/beads.rs`, `crates/quark-dispatch/src/local/copilot.rs` | `brew install gh`, then `gh auth login` | Yes |
 | `bd` ([Beads](https://beads.gascity.com)) | The Issues tab, decisions and Beads memory; `quarkd triage` files issues with it | `crates/quarkd/src/beads.rs`, `crates/quarkd/src/beads/`, `crates/quarkd/src/triage.rs` | Latest bd from beads.gascity.com; `QUARKD_BD` picks the binary | Yes (Setup requires it for 0.1) |
 | `dolt` | The SQL server Beads runs each Project's database on (server mode) | `crates/quarkd/src/beads.rs` (checked before Beads starts) | [Dolt install](https://docs.dolthub.com/introduction/installation), e.g. `brew install dolt`; `BEADS_DOLT_BIN` overrides | With `bd` |
 | `curl` | The providers' usage APIs (Claude Code, Codex, IBM Bob, Grok, Kimi Code, Cursor, Muse, Gemini CLI, GitHub Copilot and the key-based providers), and the dispatch classifier's HTTP calls (System One or Ollama); the key goes on stdin, never argv | `crates/quark-dispatch/src/local/`, `crates/quark-dispatch/src/classify.rs` | System | For quota and the classifier |
 | `bl` (Alibaba Cloud CLI) | Alibaba Coding Plan's quota (`bl usage token-plan --output json`) | `crates/quark-dispatch/src/local/alibaba.rs` | Alibaba Cloud's installer, then `bl login` | For Alibaba quota only |
 | `ssh` | Remote runtimes for SSH hosts | `crates/quark-runtime/src/exec.rs`, `crates/quark-runtime/src/ssh.rs` | System OpenSSH; `QUARK_SSH` overrides | For SSH hosts only |
 | `bash`, `sh` | Verification gate checks, trigger commands, login-shell PATH and quoting probes | `crates/quark-verify/src/pipeline.rs`, `crates/quark-triggers/src/commands.rs`, `crates/quark-runtime/src/quote.rs`, `app/src-tauri/src/release.rs` | System | Yes |
+
+## gh on a Linux machine nobody signs in to
+
+`gh` keeps its login in the system keyring when there is one. A desktop unlocks its keyring when you sign in to it; over SSH, or after an unattended restart, it stays locked. `gh` then asks for a password on a screen nobody looks at, and hangs. Quark never lets it wait for that prompt, and never unlocks a keyring itself.
+
+**Sign in without the keyring**, on the machine Quark runs on and as the same user:
+
+```sh
+DBUS_SESSION_BUS_ADDRESS=disabled: gh auth login --insecure-storage
+```
+
+The token then goes to `~/.config/gh/hosts.yml`, which only that user can read. Setting `GH_TOKEN` in quarkd's environment works too. Setup and `quarkd doctor` say when this is needed.
+
+Before each `gh`, Quark looks at the keyring `gh` would use, which never shows a prompt:
+
+| The keyring | What `gh` does |
+| :--- | :--- |
+| unlocked | runs as it does for you, with the login in the keyring |
+| locked | runs without the session bus, with `GH_TOKEN` or the login in its own file |
+| not there, or silent for 5 seconds (2 for a worker's `gh`) | the same |
+
+When neither has a login, the error says that it may be in the keyring, and how to sign in without it. A keyring that locks is noticed at the next call, one that you unlock within 30 seconds, and at once in Setup. quarkd's own calls each have a time limit (10 to 60 seconds), after which `gh` and what it started are stopped.
+
+Workers, coordinators, rules and git get the same through a small `gh` in `~/.quark/shims`, first on their `PATH` (on a worker host, `quark-relay` puts it there). Only `gh` loses the session bus, not the agent. If `gh auth setup-git` made `gh` git's credential helper, git started by Quark uses the wrapper as well (git 2.31 or later; restart Quark after running it), and your git config is not changed. The wrapper sets no time limit, because commands such as `gh run watch` are meant to run long. It is not used by a command that names `gh` by its full path, or by a login shell other than bash that sets `PATH` anew.
+
+On macOS nothing changes: `gh` runs as it is.
 
 ## Agent harnesses
 

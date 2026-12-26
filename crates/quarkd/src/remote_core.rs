@@ -1629,9 +1629,8 @@ async fn keep_github(
         // token; `gh auth login` refuses to run while GH_TOKEN is set.
         return Ok(());
     }
-    run(
+    run_gh(
         &[
-            "gh",
             "auth",
             "login",
             "--hostname",
@@ -1646,12 +1645,9 @@ async fn keep_github(
     .await
     .context("gh auth login")?;
     if !*git_set_up {
-        run(
-            &["gh", "auth", "setup-git", "--hostname", "github.com"],
-            None,
-        )
-        .await
-        .context("gh auth setup-git")?;
+        run_gh(&["auth", "setup-git", "--hostname", "github.com"], None)
+            .await
+            .context("gh auth setup-git")?;
         for from in ["git@github.com:", "ssh://git@github.com/"] {
             let pattern = format!("^{}$", from.replace('.', "\\."));
             run(
@@ -1689,6 +1685,20 @@ async fn keep_github(
     Ok(())
 }
 
+/// Longest one of the commands here may take.
+const RUN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Run `gh`, the secret (if any) on its stdin, never its arguments.
+async fn run_gh(args: &[&str], stdin: Option<&str>) -> anyhow::Result<()> {
+    let out = quark_gh::Gh::default()
+        .run_with(args, stdin.map(str::as_bytes), usize::MAX, RUN_TIMEOUT)
+        .await?;
+    if !out.ok {
+        anyhow::bail!("{}", out.error());
+    }
+    Ok(())
+}
+
 /// Run a command, the secret (if any) on its stdin, never its arguments.
 async fn run(argv: &[&str], stdin: Option<&str>) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
@@ -1707,7 +1717,7 @@ async fn run(argv: &[&str], stdin: Option<&str>) -> anyhow::Result<()> {
         pipe.write_all(s.as_bytes()).await?;
         drop(pipe);
     }
-    let out = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await??;
+    let out = tokio::time::timeout(RUN_TIMEOUT, child.wait_with_output()).await??;
     if !out.status.success() {
         anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }

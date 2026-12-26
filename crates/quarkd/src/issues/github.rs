@@ -139,11 +139,13 @@ impl GithubIssues {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, IssueError> {
-        let token = self.tokens.token().await.ok_or_else(|| {
-            IssueError::Unavailable(
-                "no GitHub token: add the Project's GitHub token in its Settings, set GITHUB_TOKEN, or sign in with `gh auth login`".into(),
-            )
-        })?;
+        let Some(token) = self.tokens.token().await else {
+            let mut why = "no GitHub token: add the Project's GitHub token in its Settings, set GITHUB_TOKEN, or sign in with `gh auth login`".to_string();
+            if let Some(help) = quark_gh::Gh::default().locked_out().await {
+                why = format!("{why} ({help})");
+            }
+            return Err(IssueError::Unavailable(why));
+        };
         let url = format!("{}{path}", self.api);
         let mut req = self
             .http

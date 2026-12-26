@@ -6,10 +6,10 @@ import type { PullRequest, PullRequestState } from "../api";
 import { go, href, Route } from "../nav";
 import { loadPullRequests, useStore } from "../store";
 import { ago, errText } from "../util";
-import { checksMeta, countByState, filterPrs, PR_STATES, prStateMeta, prTitle, reviewMeta } from "../prs";
+import { checksMeta, countByState, filterPrs, outOfDate, PR_STATES, prStateMeta, prTitle, reviewMeta } from "../prs";
 import { Unavailable } from "../components/Unavailable";
 import { StandingApproval } from "../components/StandingApproval";
-import { ProjectLabel } from "../ui";
+import { Banner, ProjectLabel } from "../ui";
 import { WaitingForQuark } from "../ui/QuarkLoader";
 import { onCluster } from "../cloud";
 
@@ -31,6 +31,7 @@ export function PullRequests({ project: scope }: { project?: string } = {}) {
   const prs = useMemo(() => Object.values(prsMap), [prsMap]);
   const counts = useMemo(() => countByState(prs, projectId), [prs, projectId]);
   const rows = useMemo(() => filterPrs(prs, state, projectId), [prs, state, projectId]);
+  const old = useMemo(() => outOfDate(rows), [rows]);
   const sortedProjects = useMemo(() => Object.values(projects).sort((a, b) => a.name.localeCompare(b.name)), [projects]);
   const approvals = scope ? sortedProjects.filter((p) => p.id === scope) : sortedProjects;
   const idx = Math.min(sel, Math.max(0, rows.length - 1));
@@ -82,6 +83,9 @@ export function PullRequests({ project: scope }: { project?: string } = {}) {
         <div className="screen prs-layout">
           <div className="pr-list" ref={list} data-testid="pr-list">
             {err && <div className="form-error">{err}</div>}
+            {old && (
+              <div className="px-3 pb-2"><Banner tone="warn" title={old.title} testid="prs-out-of-date">{old.reason}</Banner></div>
+            )}
             {rows.map((pr, i) => (
               <PrRow key={pr.id} pr={pr} selected={i === idx} to={open(pr.id)}
                 project={scope ? null : pr.project_id} onHover={() => setSel(i)} />

@@ -18,6 +18,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use quark_gh::Gh;
 use quark_harness::HostEnv;
 use quark_systems::{AgentRole, AuthState};
 use serde::Serialize;
@@ -178,7 +179,7 @@ pub async fn check_with(
         }
     };
     let gh_auth = match &gh {
-        Some((path, _)) => Some(gh_auth_probe(path).await),
+        Some((path, _)) => Some(gh_auth_probe(&Gh::new(path.to_string_lossy())).await),
         None => None,
     };
     let infos = harnesses.list(true).await;
@@ -366,6 +367,11 @@ enum GhAuth {
     Accounts(Vec<GhAccount>),
     /// An older gh: `gh auth status --hostname github.com`.
     Plain(Ran),
+    /// It did not answer, so nothing is known about signing in.
+    NoAnswer(String),
+    /// It works, but the login may be in a system keyring that can't be
+    /// read now: why, and what to do.
+    LockedOut(String),
 }
 
 /// Asks gh about each account. Plain `gh auth status` exits 1 when any
@@ -375,9 +381,26 @@ enum GhAuth {
 /// account. github.com is asked on its own so a host that hangs until the
 /// probe times out cannot hide it; the full listing only names other
 /// accounts.
-async fn gh_auth_probe(gh: &Path) -> GhAuth {
+async fn gh_auth_probe(gh: &Gh) -> GhAuth {
+    // Someone may have unlocked the keyring just now.
+    gh.look_again().await;
+    let found = gh_auth_answer(gh).await;
+    let signed_out = match &found {
+        GhAuth::Accounts(a) => !a
+            .iter()
+            .any(|a| a.host == GITHUB_HOST && a.active && a.state != "error"),
+        GhAuth::Plain(r) => !r.ok,
+        _ => false,
+    };
+    match gh.locked_out().await {
+        Some(help) if signed_out => GhAuth::LockedOut(help),
+        _ => found,
+    }
+}
+
+async fn gh_auth_answer(gh: &Gh) -> GhAuth {
     let (github, all) = tokio::join!(
-        run(
+        run_gh(
             gh,
             &[
                 "auth",
@@ -388,18 +411,38 @@ async fn gh_auth_probe(gh: &Path) -> GhAuth {
                 "hosts"
             ]
         ),
-        run(gh, &["auth", "status", "--json", "hosts"]),
+        run_gh(gh, &["auth", "status", "--json", "hosts"]),
     );
+    let github = match github {
+        Ok(r) => r,
+        Err(e) => return GhAuth::NoAnswer(e),
+    };
     let Some(mut accounts) = parse_gh_status(&github.output) else {
-        return GhAuth::Plain(run(gh, &["auth", "status", "--hostname", GITHUB_HOST]).await);
+        return match run_gh(gh, &["auth", "status", "--hostname", GITHUB_HOST]).await {
+            Ok(r) => GhAuth::Plain(r),
+            Err(e) => GhAuth::NoAnswer(e),
+        };
     };
     accounts.extend(
-        parse_gh_status(&all.output)
+        all.ok()
+            .and_then(|r| parse_gh_status(&r.output))
             .unwrap_or_default()
             .into_iter()
             .filter(|a| a.host != GITHUB_HOST),
     );
     GhAuth::Accounts(accounts)
+}
+
+/// Runs gh as a probe: what it printed, or why it did not answer.
+async fn run_gh(gh: &Gh, args: &[&str]) -> Result<Ran, String> {
+    let a = gh
+        .run(args, PROBE_TIMEOUT)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Ran {
+        ok: a.ok,
+        output: format!("{}{}", String::from_utf8_lossy(&a.stdout), a.stderr),
+    })
 }
 
 /// Every account from `gh auth status --json hosts`, or `None` when the
@@ -481,6 +524,26 @@ fn gh_auth_check(probe: Option<&GhAuth>, connect_url: Option<&str>) -> Check {
                 None,
             )
         }
+        Some(GhAuth::NoAnswer(why)) => {
+            return check(CheckStatus::Warn, format!("couldn't check: {why}"), None)
+        }
+        Some(GhAuth::LockedOut(why)) => {
+            let fix = connect_url.map_or_else(
+                || {
+                    Some(Fix {
+                        label: "Sign in without the keyring".into(),
+                        command: quark_gh::SIGN_IN.into(),
+                        runnable: false,
+                        url: None,
+                    })
+                },
+                |_| login(),
+            );
+            // The command is the fix, shown beside it.
+            let command = format!(": {}", quark_gh::SIGN_IN);
+            let why = why.strip_suffix(&command).unwrap_or(why);
+            return check(CheckStatus::Missing, why.into(), fix);
+        }
         Some(GhAuth::Plain(r)) if r.ok => {
             let detail =
                 first_line_with(&r.output, "Logged in").unwrap_or_else(|| "signed in".into());
@@ -523,6 +586,15 @@ fn gh_auth_check(probe: Option<&GhAuth>, connect_url: Option<&str>) -> Check {
         Some(a) if works(a) => check(
             CheckStatus::Ok,
             format!("{GITHUB_HOST} as {}{also}", a.login),
+            None,
+        ),
+        Some(a) if a.state == "timeout" => check(
+            CheckStatus::Warn,
+            format!(
+                "couldn't check {GITHUB_HOST} account {}: {}",
+                a.login,
+                why(a)
+            ),
             None,
         ),
         Some(a) => {
@@ -853,12 +925,26 @@ async fn detect_vscodium(env: &HostEnv) -> Option<(PathBuf, String)> {
     None
 }
 
+/// The binary `name` on PATH; for `gh`, the one behind Quark's own wrapper.
+fn which(env: &HostEnv, name: &str) -> Option<PathBuf> {
+    match name {
+        "gh" => quark_gh::find(env.path.as_deref()),
+        _ => env.which(name),
+    }
+}
+
 /// The binary `name` on PATH and the first line of its version output.
 async fn version_of(env: &HostEnv, name: &str, args: &[&str]) -> Option<(PathBuf, String)> {
-    let path = env.which(name)?;
-    let r = run(&path, args).await;
-    let line = r
-        .output
+    let path = which(env, name)?;
+    let output = match name {
+        // An old config is migrated by whatever runs first, which reads
+        // the keyring.
+        "gh" => run_gh(&Gh::new(path.to_string_lossy()), args)
+            .await
+            .map_or_else(|e| e, |r| r.output),
+        _ => run(&path, args).await.output,
+    };
+    let line = output
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
@@ -958,15 +1044,19 @@ pub async fn fix_with(
     };
     let env = harnesses.env();
     let ran = if id == "github_ssh" {
-        let Some(gh) = env.which("gh") else {
+        let Some(gh) = which(env, "gh") else {
             return Err("gh is not on PATH".into());
         };
         let Some(known_hosts) = env.home_join(".ssh/known_hosts") else {
             return Err("no home directory".into());
         };
-        let mut cmd = tokio::process::Command::new(gh);
-        cmd.args(["api", "meta", "--jq", ".ssh_keys[]"]);
-        let meta = run_with(&mut cmd, PROBE_TIMEOUT).await;
+        let gh = Gh::new(gh.to_string_lossy());
+        let meta = run_gh(&gh, &["api", "meta", "--jq", ".ssh_keys[]"])
+            .await
+            .unwrap_or_else(|e| Ran {
+                ok: false,
+                output: e,
+            });
         if !meta.ok {
             meta
         } else {
@@ -1164,6 +1254,27 @@ mod tests {
         assert_eq!(fix.label, "Connect GitHub");
         assert_eq!(fix.url.as_deref(), Some("/settings/github"));
         assert!(!fix.runnable);
+    }
+
+    /// Not knowing is never "not signed in".
+    #[test]
+    fn gh_auth_that_could_not_be_checked_says_so() {
+        let slow = GhAuth::Accounts(vec![acct("github.com", "matt", true, "timeout")]);
+        let stuck = GhAuth::NoAnswer("gh gave no answer in 10 s".into());
+        for probe in [slow, stuck] {
+            let c = gh_auth_check(Some(&probe), None);
+            assert_eq!(c.status, CheckStatus::Warn);
+            assert!(c.detail.starts_with("couldn't check"), "{}", c.detail);
+            assert!(!c.detail.contains("signed in"), "{}", c.detail);
+            assert!(c.fix.is_none());
+        }
+        let help = format!("sign in without it: {}", quark_gh::SIGN_IN);
+        let locked = GhAuth::LockedOut(help);
+        let c = gh_auth_check(Some(&locked), None);
+        assert_eq!(c.detail, "sign in without it");
+        assert_eq!(c.fix.unwrap().command, quark_gh::SIGN_IN);
+        let hosted = gh_auth_check(Some(&locked), Some("/settings/github"));
+        assert_eq!(hosted.fix.unwrap().label, "Connect GitHub");
     }
 
     #[test]

@@ -556,16 +556,60 @@ impl ServeArgs {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Quark's `gh` and `git` wrappers run this for every `gh` and `git`
+    // of a worker.
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new(quark_gh::shim::COMMAND)) {
+        let code = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(quark_gh::shim::run(args.collect()));
+        std::process::exit(code);
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new(quark_gh::shim::GIT_COMMAND)) {
+        let Some(dir) = args.next() else {
+            std::process::exit(2);
+        };
+        std::process::exit(quark_gh::shim::git_run(
+            std::path::Path::new(&dir),
+            args.collect(),
+        ));
+    }
     // Before any thread starts (setting the environment is only sound then):
     // the Node version managers' bin directories, so harness CLIs installed
     // under a Node version other than nvm's default are found by detection
     // and by every worker quarkd launches.
     let widened = widen_path();
     leave_root_dir();
+    let cli = Cli::parse();
+    let command = cli.command.unwrap_or(Command::Serve(Box::new(cli.serve)));
+    let guarded = match &command {
+        Command::Serve(args) => guard_gh(&args.home.clone().unwrap_or_else(config::default_home)),
+        _ => Ok(()),
+    };
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run(widened))
+        .block_on(run(command, widened, guarded))
+}
+
+/// Makes `gh` Quark's wrapper for everything quarkd starts, so none of it
+/// waits on a keyring prompt ([`quark_gh::shim`]). Linux only: elsewhere
+/// `gh` has no such prompt.
+fn guard_gh(home: &std::path::Path) -> std::io::Result<()> {
+    if !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    let dir = std::path::absolute(home)?.join("shims");
+    quark_gh::shim::install(&dir, &std::env::current_exe()?)?;
+    // Only the `PATH` and shell variables: git's helpers are read where git
+    // runs, by the `git` script, so a helper read here does not override a
+    // repository's own helpers.
+    for (k, v) in quark_gh::shim::base_env(&dir) {
+        std::env::set_var(k, v);
+    }
+    Ok(())
 }
 
 /// launchd (and an app bundle) start quarkd in `/`, and every program it
@@ -601,9 +645,11 @@ fn widen_path() -> Vec<PathBuf> {
     extra.into_iter().filter(|d| !had.contains(d)).collect()
 }
 
-async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
-    let cli = Cli::parse();
-    let command = cli.command.unwrap_or(Command::Serve(Box::new(cli.serve)));
+async fn run(
+    command: Command,
+    widened: Vec<PathBuf>,
+    guarded: std::io::Result<()>,
+) -> anyhow::Result<()> {
     // The daemon also logs to <home>/logs, so a daemon the app launched
     // (whose stderr goes nowhere) still leaves a log to diagnose from.
     let log_dir = match &command {
@@ -626,6 +672,9 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
     if !widened.is_empty() && log_dir.is_some() {
         let dirs: Vec<String> = widened.iter().map(|d| d.display().to_string()).collect();
         tracing::info!(dirs = %dirs.join(":"), "added tool directories to PATH");
+    }
+    if let Err(e) = guarded {
+        tracing::warn!(error = %e, "could not install the gh wrapper: a worker's gh may wait on a locked system keyring");
     }
 
     match command {

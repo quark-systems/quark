@@ -1,0 +1,479 @@
+//! The one way Quark runs the GitHub CLI.
+//!
+//! `gh` keeps its login in the system keyring when it can. On Linux, reading
+//! it from a locked keyring asks the keyring to unlock, and on a machine
+//! nobody sits at that prompt is never answered: every `gh` command hangs.
+//! So before `gh` runs, Quark looks whether the keyring can be read without
+//! a prompt ([`keyring::Keyring::check_gh`], which never asks to unlock):
+//!
+//! - it can: `gh` runs as it would for the person;
+//! - it can't (locked, not running, not answering): `gh` runs without a
+//!   session bus ([`NO_BUS`]) and uses the login in its own config file or
+//!   in `GH_TOKEN`. When it has neither, the error says where the login may
+//!   be and how to sign in without the keyring.
+//!
+//! [`Gh`] is that for quarkd's own calls, each with a time limit. [`shim`]
+//! is the same for everyone else who runs `gh` under quarkd: workers,
+//! coordinators, and git through its credential helper. Other systems than
+//! Linux have no such keyring; there `gh` runs as it is.
+
+pub mod keyring;
+pub mod shim;
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+
+use keyring::{Keyring, Trouble};
+
+const BUS: &str = "DBUS_SESSION_BUS_ADDRESS";
+/// An address no D-Bus client can connect to. Unsetting [`BUS`] is not
+/// enough: `gh` then finds the bus in `/run/user/<uid>`.
+const NO_BUS: &str = "disabled:";
+/// How to sign `gh` in on a machine whose keyring nobody unlocks: the token
+/// goes to `gh`'s own config file, readable by its user only.
+pub const SIGN_IN: &str = "DBUS_SESSION_BUS_ADDRESS=disabled: gh auth login --insecure-storage";
+/// How long a keyring that can't be used is taken to stay so. One that can
+/// be used is looked at again before every call (a few milliseconds): it may
+/// lock at any time, and a `gh` that meets that hangs.
+const RECHECK: Duration = Duration::from_secs(30);
+/// Longest a killed `gh` is waited for.
+const REAP: Duration = Duration::from_secs(5);
+/// `ETXTBSY` on Linux and macOS.
+const TEXT_FILE_BUSY: i32 = 26;
+
+/// The keyring as `gh` would meet it, and what was found last.
+#[derive(Debug, Clone, Default)]
+struct Gate {
+    keyring: Keyring,
+    last: Arc<Mutex<Option<(Instant, Trouble)>>>,
+}
+
+impl Gate {
+    fn shared() -> &'static Gate {
+        static SHARED: OnceLock<Gate> = OnceLock::new();
+        SHARED.get_or_init(Gate::default)
+    }
+
+    /// Why `gh` must stay off the keyring now; `None` when it can use it.
+    /// Calls at the same time wait for one look.
+    async fn trouble(&self) -> Option<Trouble> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let mut last = self.last.lock().await;
+        if let Some((at, t)) = &*last {
+            if at.elapsed() < RECHECK {
+                return Some(t.clone());
+            }
+        }
+        let now = self.keyring.check_gh().await.err();
+        *last = now.clone().map(|t| (Instant::now(), t));
+        now
+    }
+}
+
+/// What a `gh` command answered.
+#[derive(Debug, Clone, Default)]
+pub struct Answer {
+    /// It exited with 0.
+    pub ok: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+    /// The output was longer than asked for and is cut there.
+    pub cut: bool,
+    status: String,
+    /// What to do about a login `gh` could not get at, when it failed.
+    pub help: Option<String>,
+}
+
+impl Answer {
+    /// Why the command failed, in words.
+    pub fn error(&self) -> String {
+        if let Some(help) = &self.help {
+            return help.clone();
+        }
+        match self.stderr.trim() {
+            "" => self.status.clone(),
+            e => e.to_string(),
+        }
+    }
+}
+
+/// Why `gh` gave no answer at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// There is no `gh` on `PATH`.
+    Missing,
+    Failed(String),
+    /// It was still running at its time limit, and is stopped.
+    TimedOut {
+        limit: Duration,
+        /// What is wrong with the keyring, when that may be why.
+        keyring: Option<Trouble>,
+    },
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => write!(f, "gh is not installed or not on PATH"),
+            Self::Failed(e) => write!(f, "{e}"),
+            Self::TimedOut { limit, keyring } => {
+                write!(f, "gh gave no answer in {} s", limit.as_secs_f32())?;
+                match keyring {
+                    Some(t) => write!(
+                        f,
+                        "; it may have waited for the system keyring to be unlocked ({t})"
+                    ),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// The GitHub CLI, run by quarkd.
+#[derive(Debug, Clone)]
+pub struct Gh {
+    bin: String,
+    gate: Gate,
+    env: BTreeMap<String, String>,
+}
+
+impl Default for Gh {
+    fn default() -> Self {
+        Self::new("gh")
+    }
+}
+
+impl Gh {
+    /// `gh` from `PATH`, or the program at a path.
+    pub fn new(bin: impl Into<String>) -> Self {
+        Self {
+            bin: bin.into(),
+            gate: Gate::shared().clone(),
+            env: BTreeMap::new(),
+        }
+    }
+
+    /// With the keyring on the bus at `address`, for `gh` too (tests).
+    pub fn on_bus(mut self, address: &str, timeout: Duration) -> Self {
+        self.gate = Gate {
+            keyring: Keyring::at(address).with_timeout(timeout),
+            last: Arc::default(),
+        };
+        self.env(BUS, address)
+    }
+
+    /// With a variable set for `gh`.
+    pub fn env(mut self, key: &str, value: &str) -> Self {
+        self.env.insert(key.into(), value.into());
+        self
+    }
+
+    /// Look at the keyring again before the next call, whatever was found
+    /// last: a person just changed something and asks whether it helped.
+    pub async fn look_again(&self) {
+        *self.gate.last.lock().await = None;
+    }
+
+    /// Run `gh` with `args` for at most `limit`.
+    pub async fn run(&self, args: &[&str], limit: Duration) -> Result<Answer, Error> {
+        self.run_with(args, None, usize::MAX, limit).await
+    }
+
+    /// As [`Gh::run`], with `input` on its stdin, and at most `max` bytes of
+    /// its stdout.
+    pub async fn run_with(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        max: usize,
+        limit: Duration,
+    ) -> Result<Answer, Error> {
+        let trouble = self.gate.trouble().await;
+        let mut cmd = Command::new(self.program()?);
+        cmd.args(args)
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .env("NO_COLOR", "1")
+            .envs(&self.env)
+            .stdin(match input {
+                Some(_) => Stdio::piped(),
+                None => Stdio::null(),
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if trouble.is_some() {
+            cmd.env(BUS, NO_BUS);
+        }
+        let mut running = Running::start(&mut cmd).await?;
+        let mut answer = match tokio::time::timeout(limit, running.answer(input, max)).await {
+            Ok(a) => {
+                let a = a.map_err(|e| Error::Failed(e.to_string()))?;
+                if a.cut {
+                    running.stop().await;
+                }
+                a
+            }
+            Err(_) => {
+                running.stop().await;
+                // It was let at the keyring: did that lock meanwhile?
+                let keyring = match trouble {
+                    Some(_) => None,
+                    None => self.gate.trouble().await,
+                };
+                return Err(Error::TimedOut { limit, keyring });
+            }
+        };
+        // `gh auth` says itself what it could not do.
+        let lacks_login = match args.first() {
+            Some(&"auth") => wants_sign_in(&answer),
+            _ => wants_sign_in(&answer) || refused(&answer),
+        };
+        if !answer.ok && lacks_login {
+            answer.help = trouble.and_then(|t| self.help(&t));
+        }
+        Ok(answer)
+    }
+
+    /// What to say when `gh` is kept off the keyring now and its login may
+    /// be in there; `None` when it isn't, or the keyring can be read.
+    pub async fn locked_out(&self) -> Option<String> {
+        self.gate.trouble().await.and_then(|t| self.help(&t))
+    }
+
+    fn program(&self) -> Result<PathBuf, Error> {
+        if self.bin.contains('/') {
+            return Ok(self.bin.clone().into());
+        }
+        find(std::env::var_os("PATH").as_deref()).ok_or(Error::Missing)
+    }
+
+    fn var(&self, name: &str) -> Option<String> {
+        let own = self.env.get(name).cloned();
+        own.or_else(|| std::env::var(name).ok())
+            .filter(|v| !v.trim().is_empty())
+    }
+
+    fn help(&self, t: &Trouble) -> Option<String> {
+        if self.var("GH_TOKEN").is_some() || self.var("GITHUB_TOKEN").is_some() {
+            return None;
+        }
+        let maybe = match (self.logins(), t) {
+            (Logins::NotInFile, _) => true,
+            (Logins::InFile, _) => false,
+            // No trace of a login. A keyring that isn't there has none.
+            (Logins::None, Trouble::Absent(_)) => false,
+            (Logins::None, _) => true,
+        };
+        let first = match t {
+            Trouble::Locked => "Unlock the keyring",
+            Trouble::Absent(_) => "Start the keyring",
+            Trouble::Failing(_) => "Check the keyring",
+        };
+        maybe.then(|| {
+            format!(
+                "gh has no sign-in Quark can use: it may be in the system keyring, but {t}, and \
+                 Quark never waits for someone to answer a keyring prompt. {first} on this \
+                 machine, or sign in without it: {SIGN_IN}"
+            )
+        })
+    }
+
+    /// Where `gh`'s config file says its logins are. The tokens themselves
+    /// are never kept.
+    fn logins(&self) -> Logins {
+        #[derive(serde::Deserialize)]
+        struct Host {
+            oauth_token: Option<serde::de::IgnoredAny>,
+        }
+        let hosts: BTreeMap<String, Host> = self
+            .config_dir()
+            .and_then(|d| std::fs::read_to_string(d.join("hosts.yml")).ok())
+            .and_then(|s| serde_yaml_ng::from_str(&s).ok())
+            .unwrap_or_default();
+        let in_file = |h: &Host| h.oauth_token.is_some();
+        if hosts.is_empty() {
+            Logins::None
+        } else if hosts
+            .get("github.com")
+            .map_or_else(|| hosts.values().all(in_file), in_file)
+        {
+            Logins::InFile
+        } else {
+            Logins::NotInFile
+        }
+    }
+
+    fn config_dir(&self) -> Option<PathBuf> {
+        let dir = |name| self.var(name).map(PathBuf::from);
+        dir("GH_CONFIG_DIR")
+            .or_else(|| dir("XDG_CONFIG_HOME").map(|d| d.join("gh")))
+            .or_else(|| dir("HOME").map(|d| d.join(".config/gh")))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Logins {
+    None,
+    /// The token for github.com is in the file, or, when `gh` doesn't know
+    /// that host, those of every host it does know.
+    InFile,
+    NotInFile,
+}
+
+/// Whether GitHub answered as it does to someone without a login, for whom
+/// a private repository is "not found": that must not pass for there being
+/// nothing. Any other refusal (a 422) says something about the request.
+fn refused(a: &Answer) -> bool {
+    let e = a.stderr.to_lowercase();
+    ["http 401", "http 403", "http 404", "could not resolve to a"]
+        .iter()
+        .any(|s| e.contains(s))
+}
+
+/// Whether `gh` failed for want of a login.
+fn wants_sign_in(a: &Answer) -> bool {
+    let e = a.stderr.to_lowercase();
+    e.contains("gh auth login") || e.contains("oauth token") || e.contains("not logged in")
+}
+
+/// A `gh` that is running, with whatever it started. Dropped, it is killed.
+struct Running {
+    child: Child,
+    #[cfg(unix)]
+    group: Option<rustix::process::Pid>,
+}
+
+impl Running {
+    async fn start(cmd: &mut Command) -> Result<Self, Error> {
+        // A group of its own, so stopping it stops what it started too.
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut tries = 0u64;
+        let child = loop {
+            match cmd.spawn() {
+                // A program written just now (as tests do) can be busy while
+                // another thread's freshly forked child holds it open.
+                Err(e) if e.raw_os_error() == Some(TEXT_FILE_BUSY) && tries < 20 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(10 * tries)).await;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::Missing),
+                Err(e) => return Err(Error::Failed(e.to_string())),
+                Ok(c) => break c,
+            }
+        };
+        Ok(Self {
+            #[cfg(unix)]
+            group: child
+                .id()
+                .and_then(|id| rustix::process::Pid::from_raw(id as i32)),
+            child,
+        })
+    }
+
+    async fn answer(&mut self, input: Option<&[u8]>, max: usize) -> std::io::Result<Answer> {
+        let stdin = self.child.stdin.take();
+        let mut stdout = self.child.stdout.take().expect("piped");
+        let mut stderr = self.child.stderr.take().expect("piped");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let read_out = async {
+            // On the heap, so it isn't part of every future that awaits this.
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = stdout.read(&mut buf).await?;
+                if n == 0 || out.len() > max {
+                    return Ok::<_, std::io::Error>(());
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+        };
+        let write_in = async {
+            if let (Some(mut stdin), Some(input)) = (stdin, input) {
+                // gh that exits before reading it all says why on stderr.
+                let _ = stdin.write_all(input).await;
+            }
+        };
+        let (r1, r2, ()) = tokio::join!(read_out, stderr.read_to_end(&mut err), write_in);
+        r1?;
+        r2?;
+        if out.len() > max {
+            out.truncate(max);
+            return Ok(Answer {
+                ok: true,
+                stdout: out,
+                cut: true,
+                ..Answer::default()
+            });
+        }
+        let status = self.child.wait().await?;
+        #[cfg(unix)]
+        {
+            self.group = None;
+        }
+        Ok(Answer {
+            ok: status.success(),
+            stdout: out,
+            stderr: String::from_utf8_lossy(&err).into_owned(),
+            status: status.to_string(),
+            ..Answer::default()
+        })
+    }
+
+    fn kill(&mut self) {
+        #[cfg(unix)]
+        if let Some(group) = self.group.take() {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+    }
+
+    /// Kill it and wait until it is gone, so no process is left behind.
+    async fn stop(&mut self) {
+        self.kill();
+        let _ = self.child.start_kill();
+        if tokio::time::timeout(REAP, self.child.wait()).await.is_err() {
+            tracing::warn!("a gh that ran out of time is killed but not gone yet");
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// The first `gh` on `path` that isn't Quark's own wrapper ([`shim`]).
+pub fn find(path: Option<&OsStr>) -> Option<PathBuf> {
+    std::env::split_paths(path?)
+        .map(|dir| dir.join("gh"))
+        .find(|p| is_executable(p) && !shim::is_shim(p))
+}
+
+fn is_executable(p: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}

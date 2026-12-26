@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use quark_systems::{SecretPlace, SecretStorage, SecretsOff};
 use tokio::io::AsyncWriteExt;
 
-pub mod keyring;
+pub use quark_gh::keyring;
 pub mod local;
 
 /// The Keychain account name every item is stored under.

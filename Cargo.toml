@@ -33,6 +33,7 @@ quark-client = { path = "crates/quark-client" }
 quark-coordinator = { path = "crates/quark-coordinator" }
 quark-telemetry = { path = "crates/quark-telemetry" }
 quark-redact = { path = "crates/quark-redact" }
+quark-gh = { path = "crates/quark-gh" }
 quark-build = { path = "crates/quark-build" }
 anyhow = "1.0"
 async-trait = "0.1"

@@ -30,6 +30,7 @@ quark-auth.workspace = true
 quark-client.workspace = true
 quark-telemetry.workspace = true
 quark-build.workspace = true
+quark-gh.workspace = true
 toml = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 url = "2"
@@ -68,8 +69,8 @@ ring = "0.17"
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs", "process"] }
 
-# The system keyring (src/secrets/keyring.rs). MIT, no C library.
-[target.'cfg(target_os = "linux")'.dependencies]
+# The fake Secret Service of the tests.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 zbus = { version = "5.13", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]

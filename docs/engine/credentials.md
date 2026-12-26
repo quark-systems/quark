@@ -120,7 +120,9 @@ and sets a credential helper for `https://github.com` in that clone's own
 config that reads the file while it exists. The file is refreshed on every
 clone and removed when the Project's token is forgotten. Workers also get
 `GH_TOKEN` (`HostPlace::env`). Workers on this machine keep using its own git
-and `gh` sign-in.
+and `gh` sign-in. On Linux that sign-in may be in a locked keyring, which
+Quark never waits for: see
+[gh on a Linux machine nobody signs in to](../getting-started/external-tools.md#gh-on-a-linux-machine-nobody-signs-in-to).
 
 ## API
 

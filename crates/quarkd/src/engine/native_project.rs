@@ -307,7 +307,8 @@ impl ProjectSetup {
                 &env,
             )?,
             cwd: Some(ws.root.clone()),
-            env,
+            // The tmux server may be an earlier quarkd's, with its variables.
+            env: quark_gh::shim::inherited().into_iter().chain(env).collect(),
         };
         let target = self
             .sessions
