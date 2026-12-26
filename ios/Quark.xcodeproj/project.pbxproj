@@ -1,0 +1,477 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		51A5C0DE0000000000000001 /* QuarkKit in Frameworks */ = {isa = PBXBuildFile; productRef = 51A5C0DE0000000000000002 /* QuarkKit */; };
+		51A5C0DE0000000000000003 /* QuarkUI in Frameworks */ = {isa = PBXBuildFile; productRef = 51A5C0DE0000000000000004 /* QuarkUI */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		51A5C0DE0000000000000005 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 51A5C0DE0000000000000006 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 51A5C0DE0000000000000007;
+			remoteInfo = Quark;
+		};
+		51A5C0DE0000000000000008 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 51A5C0DE0000000000000006 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 51A5C0DE0000000000000007;
+			remoteInfo = Quark;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		51A5C0DE0000000000000009 /* Quark.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Quark.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		51A5C0DE000000000000000A /* QuarkTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = QuarkTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		51A5C0DE000000000000000B /* QuarkUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = QuarkUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		51A5C0DE000000000000000C /* Quark-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Quark-Info.plist"; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		51A5C0DE000000000000000D /* Quark */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Quark;
+			sourceTree = "<group>";
+		};
+		51A5C0DE000000000000000E /* QuarkTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = QuarkTests;
+			sourceTree = "<group>";
+		};
+		51A5C0DE000000000000000F /* QuarkUITests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = QuarkUITests;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		51A5C0DE0000000000000010 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				51A5C0DE0000000000000001 /* QuarkKit in Frameworks */,
+				51A5C0DE0000000000000003 /* QuarkUI in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		51A5C0DE0000000000000011 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		51A5C0DE0000000000000012 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		51A5C0DE0000000000000013 = {
+			isa = PBXGroup;
+			children = (
+				51A5C0DE000000000000000D /* Quark */,
+				51A5C0DE000000000000000E /* QuarkTests */,
+				51A5C0DE000000000000000F /* QuarkUITests */,
+				51A5C0DE000000000000000C /* Quark-Info.plist */,
+				51A5C0DE0000000000000014 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		51A5C0DE0000000000000014 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				51A5C0DE0000000000000009 /* Quark.app */,
+				51A5C0DE000000000000000A /* QuarkTests.xctest */,
+				51A5C0DE000000000000000B /* QuarkUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		51A5C0DE0000000000000007 /* Quark */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 51A5C0DE0000000000000015;
+			buildPhases = (
+				51A5C0DE0000000000000016 /* Sources */,
+				51A5C0DE0000000000000010 /* Frameworks */,
+				51A5C0DE0000000000000017 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				51A5C0DE000000000000000D /* Quark */,
+			);
+			name = Quark;
+			packageProductDependencies = (
+				51A5C0DE0000000000000002 /* QuarkKit */,
+				51A5C0DE0000000000000004 /* QuarkUI */,
+			);
+			productName = Quark;
+			productReference = 51A5C0DE0000000000000009 /* Quark.app */;
+			productType = "com.apple.product-type.application";
+		};
+		51A5C0DE0000000000000019 /* QuarkTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 51A5C0DE000000000000001A;
+			buildPhases = (
+				51A5C0DE000000000000001B /* Sources */,
+				51A5C0DE0000000000000011 /* Frameworks */,
+				51A5C0DE000000000000001C /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				51A5C0DE0000000000000018 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				51A5C0DE000000000000000E /* QuarkTests */,
+			);
+			name = QuarkTests;
+			packageProductDependencies = (
+			);
+			productName = QuarkTests;
+			productReference = 51A5C0DE000000000000000A /* QuarkTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		51A5C0DE000000000000001E /* QuarkUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 51A5C0DE000000000000001F;
+			buildPhases = (
+				51A5C0DE0000000000000020 /* Sources */,
+				51A5C0DE0000000000000012 /* Frameworks */,
+				51A5C0DE0000000000000021 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				51A5C0DE000000000000001D /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				51A5C0DE000000000000000F /* QuarkUITests */,
+			);
+			name = QuarkUITests;
+			packageProductDependencies = (
+			);
+			productName = QuarkUITests;
+			productReference = 51A5C0DE000000000000000B /* QuarkUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		51A5C0DE0000000000000006 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2600;
+				LastUpgradeCheck = 2600;
+				TargetAttributes = {
+					51A5C0DE0000000000000019 = {
+						TestTargetID = 51A5C0DE0000000000000007;
+					};
+					51A5C0DE000000000000001E = {
+						TestTargetID = 51A5C0DE0000000000000007;
+					};
+				};
+			};
+			buildConfigurationList = 51A5C0DE0000000000000022;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 51A5C0DE0000000000000013;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				51A5C0DE0000000000000023 /* XCLocalSwiftPackageReference "../apple" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 51A5C0DE0000000000000014 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				51A5C0DE0000000000000007 /* Quark */,
+				51A5C0DE0000000000000019 /* QuarkTests */,
+				51A5C0DE000000000000001E /* QuarkUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		51A5C0DE0000000000000017 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		51A5C0DE000000000000001C = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		51A5C0DE0000000000000021 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		51A5C0DE0000000000000016 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		51A5C0DE000000000000001B = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		51A5C0DE0000000000000020 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		51A5C0DE0000000000000018 = {
+			isa = PBXTargetDependency;
+			target = 51A5C0DE0000000000000007 /* Quark */;
+			targetProxy = 51A5C0DE0000000000000005;
+		};
+		51A5C0DE000000000000001D = {
+			isa = PBXTargetDependency;
+			target = 51A5C0DE0000000000000007 /* Quark */;
+			targetProxy = 51A5C0DE0000000000000008;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		51A5C0DE0000000000000024 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_NO_COMMON_BLOCKS = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		51A5C0DE0000000000000025 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_NO_COMMON_BLOCKS = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 5.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		51A5C0DE0000000000000026 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Quark-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = systems.quark.ios;
+				PRODUCT_NAME = Quark;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		51A5C0DE0000000000000027 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "Quark-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = systems.quark.ios;
+				PRODUCT_NAME = Quark;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		51A5C0DE0000000000000028 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = systems.quark.ios.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Quark.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Quark";
+			};
+			name = Debug;
+		};
+		51A5C0DE0000000000000029 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = systems.quark.ios.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Quark.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Quark";
+			};
+			name = Release;
+		};
+		51A5C0DE000000000000002A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = systems.quark.ios.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Quark;
+			};
+			name = Debug;
+		};
+		51A5C0DE000000000000002B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = systems.quark.ios.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Quark;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		51A5C0DE0000000000000022 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				51A5C0DE0000000000000024 /* Debug */,
+				51A5C0DE0000000000000025 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		51A5C0DE0000000000000015 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				51A5C0DE0000000000000026 /* Debug */,
+				51A5C0DE0000000000000027 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		51A5C0DE000000000000001A = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				51A5C0DE0000000000000028 /* Debug */,
+				51A5C0DE0000000000000029 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		51A5C0DE000000000000001F = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				51A5C0DE000000000000002A /* Debug */,
+				51A5C0DE000000000000002B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		51A5C0DE0000000000000023 /* XCLocalSwiftPackageReference "../apple" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../apple;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		51A5C0DE0000000000000002 /* QuarkKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = QuarkKit;
+		};
+		51A5C0DE0000000000000004 /* QuarkUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = QuarkUI;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 51A5C0DE0000000000000006 /* Project object */;
+}

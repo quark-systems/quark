@@ -136,10 +136,14 @@ public struct ConnectionStore: Sendable {
     /// `QUARK_CONNECTIONS_DIR`, else `~/Library/Application Support/Quark`, as the desktop app.
     public static func defaultDir(_ env: [String: String] = ProcessInfo.processInfo.environment) -> URL {
         if let d = env["QUARK_CONNECTIONS_DIR"], !d.isEmpty { return URL(fileURLWithPath: d, isDirectory: true) }
-        let home = FileManager.default.homeDirectoryForCurrentUser
         #if os(macOS)
-        return home.appendingPathComponent("Library/Application Support/Quark", isDirectory: true)
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Quark", isDirectory: true)
+        #elseif os(iOS)
+        // The app's own container; nothing else reads it.
+        return URL.applicationSupportDirectory.appendingPathComponent("Quark", isDirectory: true)
         #else
+        let home = FileManager.default.homeDirectoryForCurrentUser
         if let x = env["XDG_CONFIG_HOME"], x.hasPrefix("/") { return URL(fileURLWithPath: x).appendingPathComponent("quark") }
         return home.appendingPathComponent(".config/quark", isDirectory: true)
         #endif
@@ -339,6 +343,10 @@ public struct KeychainSecrets: ConnectionSecrets {
         if status == errSecItemNotFound {
             var add = query(account)
             add[kSecValueData as String] = data
+            #if os(iOS)
+            // This phone only: never in a backup, never on another device.
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            #endif
             let s = SecItemAdd(add as CFDictionary, nil)
             guard s == errSecSuccess else { throw ConnectionStoreError.io("Keychain write failed (\(s))") }
         } else if status != errSecSuccess {
@@ -422,6 +430,8 @@ public func defaultSecrets(store: ConnectionStore, env: [String: String] = Proce
         return FileSecrets(dir: store.dir)
     }
     return KeychainSecrets()
+    #elseif os(iOS)
+    return KeychainSecrets()
     #else
     return FileSecrets(dir: store.dir)
     #endif
@@ -443,9 +453,17 @@ public enum CloudError: Error, Equatable, LocalizedError {
     case notSignedIn
     case signedOut
     case status(Int, String)
+    /// Not an address a Quark Cloud can have.
+    case badAddress
+    /// The sign-in page said no: `access_denied`, `not_invited` or another code.
+    case refused(String)
 
     public var errorDescription: String? {
         switch self {
+        case .badAddress: return "Enter your Quark Cloud's address, such as https://quark.example.com."
+        case .refused("access_denied"): return "The sign-in was cancelled."
+        case .refused("not_invited"): return "This Quark Cloud is invite only. Ask its admin to invite your GitHub account."
+        case .refused: return "The sign-in did not finish. Try again."
         case .notSignedIn: return "not signed in to this Quark Cloud"
         case .signedOut: return "signed out by Quark Cloud; sign in again"
         case let .status(code, m): return "Quark Cloud answered \(code): \(m)"
@@ -453,9 +471,10 @@ public enum CloudError: Error, Equatable, LocalizedError {
     }
 }
 
-/// QuarkBar's side of a Quark Cloud sign-in made in the desktop app. It never signs in
-/// itself; it refreshes the shared token under the store's lock, re-reading it first,
-/// because the app may have just rotated it (a reused token revokes the sign-in).
+/// A Quark Cloud sign-in: QuarkBar uses the one the desktop app made, the iPhone and iPad app
+/// makes its own (`signIn`, CloudAccount.swift). The token is refreshed under the store's lock,
+/// re-reading it first, because another app may have just rotated it (a reused token revokes
+/// the sign-in).
 public actor QuarkCloud {
     let store: ConnectionStore
     let secrets: ConnectionSecrets

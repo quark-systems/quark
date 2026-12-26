@@ -3,7 +3,7 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// The quarkd HTTP API, as the menubar uses it.
+/// The quarkd HTTP API, as Quark's Apple apps use it.
 public struct QuarkClient: Sendable {
     /// Where the desktop app also looks for quarkd unless `QUARK_DAEMON` says otherwise.
     public static let defaultBase = URL(string: "http://127.0.0.1:7380")!
@@ -26,8 +26,8 @@ public struct QuarkClient: Sendable {
         return defaultBase
     }
 
-    public func health() async throws -> Health {
-        try await get("/v1/health")
+    public func health(timeout: TimeInterval = 30) async throws -> Health {
+        try await get("/v1/health", timeout: timeout)
     }
 
     /// What needs you and every Project's agents.
@@ -98,43 +98,102 @@ public struct QuarkClient: Sendable {
         return c.url!
     }
 
+    /// The request that opens the event stream. The token goes in a header, never in the
+    /// URL, which every proxy on the way may log.
+    func eventsRequest(cursor: Int64?) async throws -> URLRequest {
+        var req = URLRequest(url: eventsURL(cursor: cursor))
+        if let bearer { req.setValue("Bearer \(try await bearer())", forHTTPHeaderField: "authorization") }
+        return req
+    }
+
     func get<T: Decodable>(_ path: String, query: [URLQueryItem] = [], timeout: TimeInterval = 30) async throws -> T {
         try await send("GET", path, query: query, timeout: timeout)
     }
 
-    func send<T: Decodable>(_ method: String, _ path: String, query: [URLQueryItem] = [], timeout: TimeInterval = 30) async throws -> T {
-        var c = URLComponents(url: base.appendingPathComponent(String(path.dropFirst())), resolvingAgainstBaseURL: false)!
+    func send<T: Decodable>(_ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil,
+                            headers: [String: String] = [:], timeout: TimeInterval = 30) async throws -> T {
+        let data = try await data(method, path, query: query, body: body, headers: headers, timeout: timeout)
+        return try JSONDecoder.quark.decode(T.self, from: data)
+    }
+
+    /// The answer's body, or the refusal as a `QuarkError`.
+    @discardableResult
+    func data(_ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil,
+              headers: [String: String] = [:], timeout: TimeInterval = 30) async throws -> Data {
+        // `path` is already escaped where it holds an id (`segment`).
+        var c = URLComponents(url: base, resolvingAgainstBaseURL: false)!
+        while c.percentEncodedPath.hasSuffix("/") { c.percentEncodedPath.removeLast() }
+        c.percentEncodedPath += path
         if !query.isEmpty { c.queryItems = query }
-        var req = URLRequest(url: c.url!)
+        guard let url = c.url else { throw QuarkError.notHTTP }
+        var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = timeout
-        if let bearer {
-            let token = try await bearer()
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
+        if let body {
+            req.httpBody = body
+            req.setValue("application/json", forHTTPHeaderField: "content-type")
         }
+        for (name, value) in headers { req.setValue(value, forHTTPHeaderField: name) }
+        if let bearer { req.setValue("Bearer \(try await bearer())", forHTTPHeaderField: "authorization") }
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse else { throw QuarkError.notHTTP }
-        guard (200..<300).contains(http.statusCode) else {
-            let body = try? JSONDecoder().decode(ErrorBody.self, from: data)
-            throw QuarkError.status(http.statusCode, body?.error.message ?? String(decoding: data, as: UTF8.self))
-        }
-        return try JSONDecoder.quark.decode(T.self, from: data)
+        guard (200..<300).contains(http.statusCode) else { throw QuarkError(http, data) }
+        return data
+    }
+
+    /// `id` as one path segment.
+    static func segment(_ id: String) -> String {
+        id.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_.~"))) ?? id
     }
 }
 
 struct ErrorBody: Decodable {
-    struct Detail: Decodable { var message: String }
+    struct Detail: Decodable {
+        var code: String?
+        var message: String
+    }
     var error: Detail
 }
 
 public enum QuarkError: Error, Equatable, LocalizedError {
     case notHTTP
     case status(Int, String)
+    /// Quark Cloud put this Quark to sleep. Reading never wakes it; a request with
+    /// `wake` does.
+    case asleep
+    /// It is waking; ask again in a few seconds. Holds why the last try failed, if it did.
+    case waking(String?)
+    /// It is saving a snapshot and answers again in about a second.
+    case saving
+
+    /// What the gateway in front of a Quark on Quark Cloud says with a 503
+    /// (deploy/k8s/services/workspace-gateway/clusters.go).
+    init(_ http: HTTPURLResponse, _ data: Data) {
+        let detail = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error
+        if http.statusCode == 503 {
+            if http.value(forHTTPHeaderField: "x-quark-workspace-asleep") == "1" { self = .asleep; return }
+            if http.value(forHTTPHeaderField: "x-quark-saving") == "1" { self = .saving; return }
+            if detail?.code == "waking" { self = .waking(http.value(forHTTPHeaderField: "x-quark-wake-error")); return }
+        }
+        self = .status(http.statusCode, detail?.message ?? String(decoding: data.prefix(300), as: UTF8.self))
+    }
+
+    /// Whether the same request can succeed later with nothing changed.
+    public var isTemporary: Bool {
+        switch self {
+        case .asleep, .waking, .saving: return true
+        case let .status(code, _): return code == 408 || code == 429 || code >= 502
+        case .notHTTP: return false
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
         case .notHTTP: return "quarkd sent something other than HTTP"
         case let .status(code, message): return "quarkd answered \(code): \(message)"
+        case .asleep: return "Quark is asleep"
+        case let .waking(why): return why.map { "Quark is still waking: \($0)" } ?? "Quark is waking"
+        case .saving: return "Quark is saving a snapshot"
         }
     }
 }

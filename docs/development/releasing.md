@@ -99,7 +99,7 @@ says what it speaks:
   `features` (`FEATURES`), all in `crates/quark-systems/src/service.rs`. A client built
   for contract `c` works when `api_min <= c <= api_version`: the app checks with
   `apiMismatch` (`app/src/api/client.ts`), QuarkBar with `Health.apiMismatch`
-  (`mac/Sources/QuarkKit/Models.swift`), and each says which side to update. Add fields
+  (`apple/Sources/QuarkKit/Models.swift`), and each says which side to update. Add fields
   and endpoints freely. A change an older client can't handle bumps `API_CONTRACT` (and
   `API_VERSION` / `Health.apiContract` in the clients); quarkd keeps serving the old shape
   for one minor release, then `API_CONTRACT_MIN` moves up. CI's `packaging/api-compat.sh`

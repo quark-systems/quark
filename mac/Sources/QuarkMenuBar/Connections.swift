@@ -69,6 +69,8 @@ final class RemoteConnections: ObservableObject {
             return .ok(needsYou: status.withoutHidden().attention.count)
         } catch CloudError.signedOut, CloudError.notSignedIn {
             return .signedOut
+        } catch QuarkError.asleep, QuarkError.waking, QuarkError.saving {
+            return .asleep
         } catch let QuarkError.status(code, _) where code == 503 {
             return .asleep
         } catch {

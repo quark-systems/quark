@@ -12,9 +12,12 @@ page lists every merged pull request.
 
 - Groundwork for the iPhone and iPad app: a message or an answer sent again after a lost connection arrives once, and one
   sent to a sleeping Quark Cloud runtime can wait for it to wake.
+- An iPhone and iPad app, to build from source for now (`ios/`): sign in to Quark Cloud, see your projects, answer what
+  needs you, talk to coordinators and follow workers. Looking never wakes a sleeping Quark; answering does.
 
 ### Fixed
 
+- QuarkBar notices when its live connection has gone quiet, and reconnects.
 - The welcome in a new project, Setup, system health and project secrets no longer call the machine Quark runs on
   "this Mac": it may be a Linux server.
 - Quark Cloud on EKS adds a machine when a runtime or worker host finds no room, up to `worker_max_nodes`, and removes

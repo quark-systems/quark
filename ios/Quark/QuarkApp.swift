@@ -1,0 +1,65 @@
+import QuarkKit
+import SwiftUI
+import UIKit.UIGestureRecognizerSubclass
+
+@main
+struct QuarkApp: App {
+    @State private var model = AppModel()
+    @Environment(\.scenePhase) private var scene
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environment(model)
+                .background(TouchSensor { model.touched() })
+                #if DEBUG
+                .task { await model.signInForTests() }
+                #endif
+        }
+        .onChange(of: scene, initial: true) { model.setActive(scene != .background) }
+    }
+}
+
+struct RootView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let live = model.live {
+            MainView().environment(live).id(live.home.id)
+        } else {
+            NavigationStack { SignInView() }
+        }
+    }
+}
+
+/// Notes that the person touched the app, without taking the touch.
+private struct TouchSensor: UIViewRepresentable {
+    let touched: () -> Void
+
+    final class Recognizer: UIGestureRecognizer {
+        var touched: () -> Void = {}
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            touched()
+            state = .failed
+        }
+    }
+
+    final class Sensor: UIView {
+        let recognizer = Recognizer()
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            recognizer.view?.removeGestureRecognizer(recognizer)
+            recognizer.cancelsTouchesInView = false
+            window?.addGestureRecognizer(recognizer)
+        }
+    }
+
+    func makeUIView(context: Context) -> Sensor {
+        let v = Sensor()
+        v.isUserInteractionEnabled = false
+        v.recognizer.touched = touched
+        return v
+    }
+
+    func updateUIView(_ v: Sensor, context: Context) { v.recognizer.touched = touched }
+}

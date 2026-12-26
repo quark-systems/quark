@@ -1,0 +1,102 @@
+import XCTest
+
+/// Drives the app against ios/scripts/stub.mjs, which must be running on this machine and
+/// freshly started: the tests answer its decisions.
+@MainActor
+final class QuarkUITests: XCTestCase {
+    let cloud = "http://localhost:7399"
+    var app: XCUIApplication!
+
+    override func setUp() async throws {
+        continueAfterFailure = false
+        app = XCUIApplication()
+    }
+
+    private func shot(_ name: String) {
+        let a = XCTAttachment(screenshot: app.screenshot())
+        a.name = name
+        a.lifetime = .keepAlways
+        add(a)
+    }
+
+    private func find(_ text: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
+    }
+
+    private func see(_ text: String, _ seconds: TimeInterval = 15, line: UInt = #line) {
+        let shown = find(text).waitForExistence(timeout: seconds)
+        if !shown { shot("not shown: \(text)") }
+        XCTAssertTrue(shown, "not shown: \(text)", line: line)
+    }
+
+    private func tab(_ name: String) { app.buttons[name].firstMatch.tap() }
+
+    func test1AsksForAnAddress() {
+        app.launch()
+        see("Sign in to Quark Cloud")
+        shot("01 Sign in")
+        app.textFields.firstMatch.tap()
+        app.textFields.firstMatch.typeText("http://quark.example.com\n")
+        see("Enter your Quark Cloud's address")
+    }
+
+    func test2AnswersChatsAndWakes() async throws {
+        app.launchEnvironment["QUARK_TEST_CLOUD"] = cloud
+        app.launch()
+
+        see("Index personal notes")
+        see("Draw the small widget")
+        see("From the Search team")
+        shot("02 Needs you")
+
+        // A decision, with its reasons.
+        find("Index personal notes").tap()
+        see("Nobody has asked for notes yet")
+        shot("03 Decision")
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Shared only'")).firstMatch.tap()
+        see("answered: Shared only")
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(find("Index personal notes").waitForNonExistence(timeout: 10))
+
+        // Projects, and one of them.
+        tab("Projects")
+        see("Atlas Lead")
+        shot("04 Projects")
+        find("Orchard").tap()
+        see("Opened a pull request")
+        shot("05 Project activity")
+        app.segmentedControls.buttons["Chat"].tap()
+        see("The calendar now reads")
+        shot("06 Chat")
+        let box = app.descendants(matching: .any)["composer"].firstMatch
+        box.tap()
+        box.typeText("Merge the sorting one")
+        app.buttons["Send"].tap()
+        // The reply arrives over the live connection.
+        see("I will tell you when it is done")
+        shot("07 Chat, answered")
+        app.segmentedControls.buttons["Workers"].tap()
+        see("Sort varieties")
+        shot("08 Workers")
+        find("Read the harvest calendar").tap()
+        see("running the whole suite")
+        shot("09 Worker")
+
+        tab("Activity")
+        see("Stopped: the build failed")
+        shot("10 Activity")
+
+        // Asleep: what was read stays, and an answer wakes it.
+        _ = try await URLSession.shared.data(from: URL(string: "\(cloud)/stub/sleep")!)
+        tab("Needs you")
+        see("Quark is asleep")
+        see("Keep the old import format")
+        shot("11 Asleep")
+        app.buttons["Yes, one more"].firstMatch.tap()
+        see("You answered: Yes, one more")
+        shot("12 Waking to send")
+        XCTAssertTrue(find("Keep the old import format").waitForNonExistence(timeout: 30))
+        XCTAssertTrue(find("Quark is asleep").waitForNonExistence(timeout: 15))
+        shot("13 Awake again")
+    }
+}

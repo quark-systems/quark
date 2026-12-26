@@ -53,7 +53,7 @@ something quarkd doesn't answer yet, add it to quarkd, not here.
 
 ```sh
 cd mac
-swift build && swift test         # QuarkKit's models and client
+swift build
 swift run QuarkMenuBar            # menu only: no notifications or quarkd management
 scripts/package.sh                # dist/QuarkBar.app with quarkd inside
 open dist/QuarkBar.app
@@ -64,11 +64,8 @@ environment. The default is `--engine native`.
 
 ## Layout
 
-- `Sources/QuarkKit`: API models, client, event stream, links, formatting. No
-  AppKit; tested in `Tests/QuarkKitTests` against JSON fixtures shaped like
-  quarkd's answers.
-- `Sources/QuarkUI`: how state words look (tone colors, summaries, meters),
-  shared by the menubar and the widgets.
+- [`../apple`](../apple): the Swift package shared with the iPhone and iPad app: the client, event
+  stream, connections and formatting (`QuarkKit`) and how state words look (`QuarkUI`).
 - `Sources/QuarkWidgets`: the WidgetKit extension. `scripts/package.sh` wraps
   it as `Contents/PlugIns/QuarkWidgets.appex`, sandboxed with network access to
   reach quarkd. Widgets show up in the gallery after QuarkBar.app has run once.
