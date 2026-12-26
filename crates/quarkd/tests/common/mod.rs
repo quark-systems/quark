@@ -109,10 +109,10 @@ pub fn stop_dolt_for_home(home: &Path, bd: &str) {
     }
 }
 
-/// `ps -eo pid=,user=,etime=,args=` output, or empty when `ps` cannot run.
+/// `ps -eo pid=,uid=,etime=,args=` output, or empty when `ps` cannot run.
 fn ps_table() -> String {
     std::process::Command::new("ps")
-        .args(["-eo", "pid=,user=,etime=,args="])
+        .args(["-eo", "pid=,uid=,etime=,args="])
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
         .unwrap_or_default()
@@ -164,7 +164,7 @@ fn test_home_of(config: &str, temp: &Path) -> Option<PathBuf> {
 }
 
 /// Pids of `dolt sql-server` processes the sweep may stop, parsed from
-/// `ps -eo pid=,user=,etime=,args=` output: the process is ours, its
+/// `ps -eo pid=,uid=,etime=,args=` output: the process is ours, its
 /// `--config` names a Beads database under a test home in `temp`, that
 /// home no longer exists, and the server is at least `min_age_secs` old.
 /// A live home, another user's server, a path outside `temp`, and a
@@ -176,7 +176,7 @@ fn test_home_of(config: &str, temp: &Path) -> Option<PathBuf> {
 pub fn orphaned_dolt_pids(
     ps_output: &str,
     temp: &Path,
-    current_user: &str,
+    current_uid: u32,
     min_age_secs: u64,
     exists: &dyn Fn(&Path) -> bool,
 ) -> Vec<u32> {
@@ -186,7 +186,7 @@ pub fn orphaned_dolt_pids(
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             let pid: u32 = fields.next()?.parse().ok()?;
-            if pid == own_pid || fields.next()? != current_user {
+            if pid == own_pid || fields.next()?.parse::<u32>().ok()? != current_uid {
                 return None;
             }
             if parse_etime(fields.next()?)? < min_age_secs {
@@ -229,17 +229,16 @@ fn sweep_dead_test_homes_once() {
     if !cfg!(unix) {
         return;
     }
-    let Some(user) = current_user() else { return };
+    let Some(uid) = current_uid() else { return };
     let temp = std::env::temp_dir();
-    let stopped = orphaned_dolt_pids(&ps_table(), &temp, &user, SWEEP_MIN_AGE_SECS, &Path::exists);
+    let stopped = orphaned_dolt_pids(&ps_table(), &temp, uid, SWEEP_MIN_AGE_SECS, &Path::exists);
     if stopped.is_empty() {
         return;
     }
     signal(&stopped, "-TERM");
     for _ in 0..25 {
         std::thread::sleep(Duration::from_millis(200));
-        let still =
-            orphaned_dolt_pids(&ps_table(), &temp, &user, SWEEP_MIN_AGE_SECS, &Path::exists);
+        let still = orphaned_dolt_pids(&ps_table(), &temp, uid, SWEEP_MIN_AGE_SECS, &Path::exists);
         // The home is gone, so `still` only shrinks as servers exit;
         // signal again only the ones that remain.
         let remaining: Vec<u32> = still
@@ -251,7 +250,7 @@ fn sweep_dead_test_homes_once() {
         }
         signal(&remaining, "-TERM");
     }
-    let still = orphaned_dolt_pids(&ps_table(), &temp, &user, SWEEP_MIN_AGE_SECS, &Path::exists);
+    let still = orphaned_dolt_pids(&ps_table(), &temp, uid, SWEEP_MIN_AGE_SECS, &Path::exists);
     let remaining: Vec<u32> = still
         .into_iter()
         .filter(|pid| stopped.contains(pid))
@@ -261,23 +260,23 @@ fn sweep_dead_test_homes_once() {
     }
 }
 
-fn current_user() -> Option<String> {
-    for var in ["USER", "LOGNAME"] {
-        if let Ok(user) = std::env::var(var) {
-            if !user.is_empty() {
-                return Some(user);
+fn current_uid() -> Option<u32> {
+    // `ps` truncates long login names in its `user` column, so the
+    // sweep compares numeric UIDs. `/proc/self/status` on Linux,
+    // `id -u` elsewhere.
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                return rest.split_whitespace().next()?.parse().ok();
             }
         }
     }
     std::process::Command::new("id")
-        .arg("-un")
+        .arg("-u")
         .output()
         .ok()
         .filter(|out| out.status.success())
-        .and_then(|out| {
-            let user = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            (!user.is_empty()).then_some(user)
-        })
+        .and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse().ok())
 }
 
 /// A host with Claude Code installed and signed in, under `dir`: a Project
@@ -323,27 +322,27 @@ mod tests {
         let temp = Path::new("/tmp");
         let live = Path::new("/tmp/quarkd-test-home-live");
         let ps = "\
-  201 msanchez 01:00:00 /home/u/.local/bin/dolt sql-server --config /tmp/quarkd-test-home-dead/beads/prj_a/.beads/dolt-server-config.yaml
-  202 msanchez 01:00:00 /home/u/.local/bin/dolt sql-server --config /tmp/quarkd-test-home-live/beads/prj_a/.beads/dolt-server-config.yaml
-  203 other 01:00:00 /home/u/.local/bin/dolt sql-server --config /tmp/quarkd-test-home-dead2/beads/prj_a/.beads/dolt-server-config.yaml
-  204 msanchez 01:00:00 /home/u/.local/bin/dolt sql-server --config /home/u/quarkd-test-home-dead3/beads/prj_a/.beads/dolt-server-config.yaml
-  205 msanchez 01:00:00 /home/u/.local/bin/dolt sql-server --config /tmp/quarkd-test-homeX/beads/prj_a/.beads/dolt-server-config.yaml
-  206 msanchez 01:00:00 /home/u/.local/bin/dolt sql-server --config /tmp/quarkd-test/beads/prj_a/.beads/dolt-server-config.yaml
-  207 msanchez 02:00 /home/u/.local/bin/dolt sql-server --config /tmp/quarkd-test-home-young/beads/prj_a/.beads/dolt-server-config.yaml
-  208 msanchez 01:00:00 /home/u/.local/bin/dolt sql-server --config=/tmp/quarkd-test-home-dead4/beads/prj_a/.beads/dolt-server-config.yaml
-  209 msanchez 1-02:00:00 /home/u/.local/bin/dolt sql-server --config /tmp/quarkd-test-home-dead5/beads/prj_a/.beads/dolt-server-config.yaml
-  210 msanchez 01:00:00 /home/u/.local/bin/dolt version
-  211 msanchez 01:00:00 /home/u/.local/bin/dolt sql-server --config /tmp/quarkd-test-home-dead6/other/prj_a/.beads/dolt-server-config.yaml
-  212 msanchez 01:00:00 /usr/bin/dolt sql-server --config /tmp/quarkd-test-home-dead7/beads/prj_a/.beads/dolt-server-config.yaml";
+  201 1000 01:00:00 /home/u/.local/bin/dolt sql-server --config /tmp/quarkd-test-home-dead/beads/prj_a/.beads/dolt-server-config.yaml
+  202 1000 01:00:00 /home/u/.local/bin/dolt sql-server --config /tmp/quarkd-test-home-live/beads/prj_a/.beads/dolt-server-config.yaml
+  203 2000 01:00:00 /home/u/.local/bin/dolt sql-server --config /tmp/quarkd-test-home-dead2/beads/prj_a/.beads/dolt-server-config.yaml
+  204 1000 01:00:00 /home/u/.local/bin/dolt sql-server --config /home/u/quarkd-test-home-dead3/beads/prj_a/.beads/dolt-server-config.yaml
+  205 1000 01:00:00 /home/u/.local/bin/dolt sql-server --config /tmp/quarkd-test-homeX/beads/prj_a/.beads/dolt-server-config.yaml
+  206 1000 01:00:00 /home/u/.local/bin/dolt sql-server --config /tmp/quarkd-test/beads/prj_a/.beads/dolt-server-config.yaml
+  207 1000 02:00 /home/u/.local/bin/dolt sql-server --config /tmp/quarkd-test-home-young/beads/prj_a/.beads/dolt-server-config.yaml
+  208 1000 01:00:00 /home/u/.local/bin/dolt sql-server --config=/tmp/quarkd-test-home-dead4/beads/prj_a/.beads/dolt-server-config.yaml
+  209 1000 1-02:00:00 /home/u/.local/bin/dolt sql-server --config /tmp/quarkd-test-home-dead5/beads/prj_a/.beads/dolt-server-config.yaml
+  210 1000 01:00:00 /home/u/.local/bin/dolt version
+  211 1000 01:00:00 /home/u/.local/bin/dolt sql-server --config /tmp/quarkd-test-home-dead6/other/prj_a/.beads/dolt-server-config.yaml
+  212 1000 01:00:00 /usr/bin/dolt sql-server --config /tmp/quarkd-test-home-dead7/beads/prj_a/.beads/dolt-server-config.yaml";
         // Only `live` still exists; `min_age` is 5 minutes.
         let exists = |path: &Path| path == live;
         assert_eq!(
-            orphaned_dolt_pids(ps, temp, "msanchez", 300, &exists),
+            orphaned_dolt_pids(ps, temp, 1000, 300, &exists),
             vec![201, 208, 209, 212]
         );
         // A bar just above an hour leaves every one-hour server behind.
         assert_eq!(
-            orphaned_dolt_pids(ps, temp, "msanchez", 3_601, &exists),
+            orphaned_dolt_pids(ps, temp, 1000, 3_601, &exists),
             vec![209]
         );
     }
@@ -351,10 +350,10 @@ mod tests {
     #[test]
     fn the_sweep_never_picks_a_home_that_still_exists() {
         let temp = Path::new("/tmp");
-        let ps = "  301 msanchez 01:00:00 /bin/dolt sql-server --config /tmp/quarkd-test-home-here/beads/p/.beads/dolt-server-config.yaml";
-        assert!(orphaned_dolt_pids(ps, temp, "msanchez", 300, &|_| true).is_empty());
+        let ps = "  301 1000 01:00:00 /bin/dolt sql-server --config /tmp/quarkd-test-home-here/beads/p/.beads/dolt-server-config.yaml";
+        assert!(orphaned_dolt_pids(ps, temp, 1000, 300, &|_| true).is_empty());
         assert_eq!(
-            orphaned_dolt_pids(ps, temp, "msanchez", 300, &|_| false),
+            orphaned_dolt_pids(ps, temp, 1000, 300, &|_| false),
             vec![301]
         );
     }
