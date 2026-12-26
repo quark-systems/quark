@@ -542,7 +542,12 @@ mod tests {
     }
 
     fn fake(value: Option<&'static str>, err: Option<&'static str>, hang: bool) -> SystemOne {
-        SystemOne::default().with_secrets(std::sync::Arc::new(FakeSecrets { value, err, hang }))
+        // Force the store path on every platform: on macOS the default
+        // would read the real Keychain through `security` instead.
+        let mut s =
+            SystemOne::default().with_secrets(std::sync::Arc::new(FakeSecrets { value, err, hang }));
+        s.use_security = false;
+        s
     }
 
     #[tokio::test]
