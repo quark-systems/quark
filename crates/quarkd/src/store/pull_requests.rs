@@ -862,6 +862,33 @@ impl Store {
         })
     }
 
+    /// Whether the coordinator was told that pull request `pr_id`'s
+    /// worker host could not be asked about unpushed commits.
+    pub fn host_unasked_told(&self, pr_id: &str) -> Result<bool> {
+        self.read(|c| -> Result<bool> {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM host_unasked_tells WHERE pull_request_id = ?1)",
+                [pr_id],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+    }
+
+    /// Records that the coordinator was told pull request `pr_id`'s
+    /// worker host could not be asked, so a restart does not tell it
+    /// again.
+    pub fn mark_host_unasked_told(&self, pr_id: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "INSERT OR IGNORE INTO host_unasked_tells (pull_request_id, told_at)
+                 VALUES (?1, ?2)",
+                params![pr_id, now_rfc3339()],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Forgets every telling of pull request `pr_id`, so clearing its
     /// leftovers tells the engine again, cleanly.
     pub fn forget_merge_tells(&self, pr_id: &str) -> Result<()> {

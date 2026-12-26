@@ -86,10 +86,6 @@ pub struct PrCenter {
     /// `(pull request id, head sha)` whose unanswered messages the
     /// coordinator was told would never be answered.
     told_unanswered: Mutex<HashSet<(String, String)>>,
-    /// Pull request ids whose host-unasked check was already told to
-    /// the coordinator, so the leftovers check does not report it
-    /// a second time.
-    host_unasked_told: Mutex<HashSet<String>>,
     /// When leftovers were first seen still unknown, by pull request id:
     /// a merge that cannot be told is let finish after the report limit.
     leftovers_unknown_since: Mutex<HashMap<String, Instant>>,
@@ -181,7 +177,6 @@ impl PrCenter {
             retry_after: RETRY_AFTER,
             flagged: Mutex::default(),
             holds: Mutex::default(),
-            host_unasked_told: Mutex::default(),
             mentioned_uncommitted: Mutex::default(),
             told_unanswered: Mutex::default(),
             leftovers_unknown_since: Mutex::default(),
@@ -351,6 +346,72 @@ impl PrCenter {
                 Err(e) => {
                     tracing::warn!(pr = %pr.url, error = %e, "engine not told of a merge")
                 }
+            }
+        }
+    }
+
+    /// Whether the coordinator was already told this pull request's
+    /// worker host could not be asked. In the store, so a restart
+    /// does not tell it again. A read error is treated as "not told
+    /// yet" only by the caller logging it: here it is `false`, and
+    /// the telling is retried next pass.
+    async fn host_unasked_told(&self, pr_id: &str) -> bool {
+        let store = self.store.clone();
+        let id = pr_id.to_string();
+        match tokio::task::spawn_blocking(move || store.host_unasked_told(&id)).await {
+            Ok(Ok(told)) => told,
+            Ok(Err(e)) => {
+                tracing::warn!(pr = %pr_id, error = %e, "host-unasked telling not read");
+                false
+            }
+            Err(e) => {
+                tracing::warn!(pr = %pr_id, error = %e, "host-unasked telling read panicked");
+                false
+            }
+        }
+    }
+
+    /// Whether `owner`'s task has another synced open pull request,
+    /// or this pull request merged before the hold rules (see
+    /// [`Store::merge_tell_state`]): nothing is said about its
+    /// leftovers while either holds.
+    async fn has_open_sibling_or_pre_feature(&self, owner: &PrOwner) -> bool {
+        let Some(t) = owner.task.as_ref() else {
+            return false;
+        };
+        let store = self.store.clone();
+        let (project_id, engine_id, pr_id) = (
+            t.project_id.clone(),
+            t.engine_id.clone(),
+            owner.pull_request.id.clone(),
+        );
+        let Ok(Ok(Some(task_id))) =
+            tokio::task::spawn_blocking(move || store.task_id_for_engine(&project_id, &engine_id))
+                .await
+        else {
+            return false;
+        };
+        let store = self.store.clone();
+        match tokio::task::spawn_blocking(move || store.merge_tell_state(&pr_id, &task_id, false))
+            .await
+        {
+            Ok(Ok(state)) => state.has_open_sibling || state.pre_feature,
+            _ => false,
+        }
+    }
+
+    /// Records that the coordinator was told this pull request's
+    /// worker host could not be asked.
+    async fn mark_host_unasked_told(&self, pr_id: &str) {
+        let store = self.store.clone();
+        let id = pr_id.to_string();
+        match tokio::task::spawn_blocking(move || store.mark_host_unasked_told(&id)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(pr = %pr_id, error = %e, "host-unasked telling not recorded")
+            }
+            Err(e) => {
+                tracing::warn!(pr = %pr_id, error = %e, "host-unasked telling not recorded")
             }
         }
     }
@@ -813,6 +874,11 @@ impl PrCenter {
         // (unanswered messages, known commits, an unknown on this
         // machine) still waits after the report.
         if found.host_only() {
+            // Told already (before a restart, or by the leftovers
+            // check): go on without telling again.
+            if self.host_unasked_told(&pr.id).await {
+                return true;
+            }
             let elapsed = {
                 let mut holds = self.holds.lock().unwrap();
                 let entry = holds.entry(key.clone()).or_insert(Hold {
@@ -839,7 +905,7 @@ impl PrCenter {
                         }
                         // One report per pull request: the leftovers
                         // check must not tell it again.
-                        self.host_unasked_told.lock().unwrap().insert(pr.id.clone());
+                        self.mark_host_unasked_told(&pr.id).await;
                         tracing::info!(pr = %pr.url, "told the coordinator the host check was not made; merging anyway");
                     }
                     // Untold is not merged: wait for the next pass.
@@ -1002,13 +1068,23 @@ impl PrCenter {
                         continue;
                     }
                     LeftoversState::HostUnasked => {
-                        // The merge already told the coordinator once:
-                        // let the task finish at once, with no second
-                        // report and no wait. Otherwise the host could
-                        // not be asked and no kept answer exists: let
-                        // the task finish after the report limit,
+                        // The merge already told the coordinator once
+                        // (the store remembers, across restarts): let
+                        // the task finish at once, with no second
+                        // report and no wait. A task with another
+                        // synced open pull request, or a merge from
+                        // before the hold rules, is not said about
+                        // either. Otherwise the host could not be
+                        // asked and no kept answer exists: let the
+                        // task finish after the report limit,
                         // telling the coordinator once.
-                        if !self.host_unasked_told.lock().unwrap().contains(&id) {
+                        if self.has_open_sibling_or_pre_feature(&owner).await {
+                            // Not said about while the task has
+                            // another open pull request, or this
+                            // merge predates the hold rules.
+                            continue;
+                        }
+                        if !self.host_unasked_told(&id).await {
                             let first_seen = *self
                                 .leftovers_unknown_since
                                 .lock()
@@ -1032,10 +1108,19 @@ impl PrCenter {
                                      matters.",
                                     owner.pull_request.url
                                 );
-                                let _ = self
+                                match self
                                     .engine
                                     .merge_held(&ws, &task, &owner.pull_request.url, &reason)
-                                    .await;
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        self.mark_host_unasked_told(&id).await;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(pr = %owner.pull_request.url, error = %e, "coordinator not told the host check was not made");
+                                        continue;
+                                    }
+                                }
                                 self.leftovers_unknown_reported
                                     .lock()
                                     .unwrap()
