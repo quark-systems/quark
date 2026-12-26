@@ -615,11 +615,9 @@ impl PrCenter {
         if report {
             match self.engine.merge_held(&ws, &task, &pr.url, &reason).await {
                 Ok(()) => {
-                    self.holds
-                        .lock()
-                        .unwrap()
-                        .get_mut(&key)
-                        .map(|h| h.reported = true);
+                    if let Some(h) = self.holds.lock().unwrap().get_mut(&key) {
+                        h.reported = true;
+                    }
                     tracing::info!(pr = %pr.url, "told the coordinator what holds its automatic merge");
                 }
                 Err(e) => {

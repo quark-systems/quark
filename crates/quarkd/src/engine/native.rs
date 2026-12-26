@@ -597,7 +597,7 @@ impl EngineAdapter for NativeEngine {
             .await
             .map_err(engine_error)?
             .into_iter()
-            .find(|(_, w)| &w.task == &wanted)
+            .find(|(_, w)| w.task == wanted)
         else {
             return Ok(Vec::new());
         };
