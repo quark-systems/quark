@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 quark-redact.workspace = true
 quark-core.workspace = true
+quark-gh.workspace = true
 async-trait.workspace = true
 libc = "0.2"
 serde.workspace = true

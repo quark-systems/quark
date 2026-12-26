@@ -121,22 +121,14 @@ impl CopilotUsage {
     }
 
     async fn gh_token(&self) -> Option<String> {
-        let gh = self.gh.as_ref()?;
-        let argv = [
-            gh.clone(),
-            "auth".into(),
-            "token".into(),
-            "--hostname".into(),
-            "github.com".into(),
-        ];
-        match super::run_with(&argv, None, &[], Duration::from_secs(10)).await {
-            Ok((true, out)) => out
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty() && !l.contains(' '))
-                .map(str::to_string),
-            _ => None,
-        }
+        let args = ["auth", "token", "--hostname", "github.com"];
+        let gh = quark_gh::Gh::new(self.gh.as_ref()?);
+        let out = gh.run(&args, Duration::from_secs(10)).await.ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|l| out.ok && !l.is_empty() && !l.contains(' '))
+            .map(str::to_string)
     }
 
     pub async fn reading(&self, grant: bool) -> Value {

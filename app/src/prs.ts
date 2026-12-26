@@ -186,3 +186,14 @@ export function formatMs(ms: number): string {
 
 /** Playwright's hosted trace viewer loads a trace.zip by URL, in the browser. */
 export const traceViewerUrl = (traceUrl: string) => `https://trace.playwright.dev/?trace=${encodeURIComponent(traceUrl)}`;
+
+/** What to say above a list when GitHub couldn't be read for some of it: how many PRs may show an old state, and the
+ *  reason most of them share. A PR that GitHub says doesn't exist was read. */
+export function outOfDate(prs: PullRequest[]): { title: string; reason: string } | null {
+  const reasons = new Map<string, number>();
+  for (const pr of prs) if (pr.sync_error && !pr.missing) reasons.set(pr.sync_error, (reasons.get(pr.sync_error) ?? 0) + 1);
+  const n = [...reasons.values()].reduce((a, b) => a + b, 0);
+  if (!n) return null;
+  const [reason] = [...reasons].sort((a, b) => b[1] - a[1])[0];
+  return { title: n === 1 ? "1 PR may be out of date." : `${n} PRs may be out of date.`, reason: `Quark couldn't read GitHub: ${reason}` };
+}

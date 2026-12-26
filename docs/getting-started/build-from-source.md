@@ -13,7 +13,7 @@ macOS is the main target. Linux runs the daemon and the app's web build; the des
 | Node 22 | builds the app | |
 | git | repos and worktrees | |
 | tmux 3.2 or newer | coordinator terminals | `--tmux` or `QUARKD_TMUX` picks the binary |
-| GitHub CLI (`gh`) | cloning, the PR center, merges | run `gh auth login` first |
+| GitHub CLI (`gh`) | cloning, the PR center, merges | run `gh auth login` first; on a Linux machine without a desktop, [sign in without the keyring](external-tools.md#gh-on-a-linux-machine-nobody-signs-in-to) |
 | Claude Code, Codex, Pi, Kiro, Antigravity CLI or IBM Bob | the coordinator, and workers | signed in; Claude Code is the default; other harnesses are optional for workers |
 | `bd` and `dolt` ([Beads](https://github.com/gastownhall/beads)) | issues, decisions and memory | quarkd sets up one Beads database per Project under `~/.quark/beads/` |
 

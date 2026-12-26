@@ -1,6 +1,6 @@
 //! The system keyring: the freedesktop Secret Service (GNOME Keyring,
-//! KeePassXC, KWallet) over the session bus. One of the two places
-//! [`super::local::LocalSecrets`] keeps a secret on Linux.
+//! KeePassXC, KWallet) over the session bus. One of the two places quarkd
+//! keeps a secret on Linux, and where `gh` keeps its logins.
 //!
 //! It never waits for a person. The Secret Service unlocks a collection by
 //! showing a prompt, which a quarkd nobody is looking at would wait on
@@ -92,6 +92,18 @@ impl Keyring {
         .await
     }
 
+    /// Whether `gh` can read its logins here now without anyone being asked
+    /// for a password. It keeps them in the collection named `login`, else
+    /// in the default one (go-keyring's `GetLoginCollection`), which can be
+    /// locked while the other isn't.
+    pub async fn check_gh(&self) -> Result<(), Trouble> {
+        self.limited(async {
+            let bus = dbus::Service::connect(self.address.as_deref()).await?;
+            bus.login_unlocked().await
+        })
+        .await
+    }
+
     /// Keep `secret` as `version` of `item`, and read it back.
     pub async fn put(&self, item: Item<'_>, version: &str, secret: &str) -> Result<(), Trouble> {
         self.limited(async {
@@ -141,6 +153,7 @@ mod dbus {
     const ITEM: &str = "org.freedesktop.Secret.Item";
     const PROMPT: &str = "org.freedesktop.Secret.Prompt";
     const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+    const LOGIN: &str = "/org/freedesktop/secrets/collection/login";
     /// GNOME Keyring's collection in memory, gone at sign-out.
     const VOLATILE: &str = "/org/freedesktop/secrets/collection/session";
 
@@ -227,14 +240,31 @@ mod dbus {
             if path.as_str() == "/" || path.as_str() == VOLATILE {
                 return Err(Trouble::Absent("it has no default keyring".into()));
             }
+            self.unlocked(path.as_str()).await?;
+            Ok(path)
+        }
+
+        async fn unlocked(&self, collection: &str) -> Result<(), Trouble> {
             let locked: OwnedValue = self
-                .call(path.as_str(), PROPERTIES, "Get", &(COLLECTION, "Locked"))
+                .call(collection, PROPERTIES, "Get", &(COLLECTION, "Locked"))
                 .await?;
             match bool::try_from(locked) {
-                Ok(false) => Ok(path),
+                Ok(false) => Ok(()),
                 Ok(true) => Err(Trouble::Locked),
                 Err(e) => Err(e.into()),
             }
+        }
+
+        /// The collection named `login`, else the default one, is unlocked.
+        pub async fn login_unlocked(&self) -> Result<(), Trouble> {
+            let all: OwnedValue = self
+                .call(ROOT, PROPERTIES, "Get", &(SERVICE, "Collections"))
+                .await?;
+            let all = Vec::<OwnedObjectPath>::try_from(all)?;
+            if all.iter().any(|c| c.as_str() == LOGIN) {
+                return self.unlocked(LOGIN).await;
+            }
+            self.collection().await.map(|_| ())
         }
 
         /// A call answered with a prompt wants a person: call it off.
@@ -355,6 +385,9 @@ mod dbus {
             Err(Trouble::Absent("Quark uses it on Linux only".into()))
         }
         pub async fn collection(&self) -> Result<(), Trouble> {
+            match *self {}
+        }
+        pub async fn login_unlocked(&self) -> Result<(), Trouble> {
             match *self {}
         }
         pub async fn create(&self, _: Item<'_>, _: &str, _: &str) -> Result<(), Trouble> {

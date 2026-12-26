@@ -13,6 +13,9 @@
 //! stdin, see `quark_relay::bob`).
 //! `quark-relay opencode`: what OpenCode wrote in one session (JSON on stdin,
 //! see `quark_relay::opencode`).
+//! `quark-relay gh-shim <gh arguments>`: a worker's `gh` (see
+//! `quark_gh::shim`), and `quark-relay gh-env <command>`: a command whose
+//! `gh` is that one.
 //! `quark-relay version`: print the version.
 
 const USAGE: &str =
@@ -24,8 +27,18 @@ const USAGE: &str =
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let raw = || std::env::args_os().skip(2).collect::<Vec<_>>();
     match args.first().map(String::as_str) {
+        Some(quark_gh::shim::COMMAND) => std::process::exit(quark_gh::shim::run(raw()).await),
+        Some(quark_gh::shim::ENV_COMMAND) => {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let shims = home.unwrap_or_default().join(quark_relay::prepare::SHIMS);
+            std::process::exit(quark_gh::shim::run_with_env(&shims, raw()))
+        }
         Some("version") | Some("--version") => println!("{}", env!("CARGO_PKG_VERSION")),
         Some("prepare") => {
             let req: quark_relay::prepare::Request =

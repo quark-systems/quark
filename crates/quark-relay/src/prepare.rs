@@ -30,6 +30,10 @@ pub struct Answer {
 
 /// Prepare `req.folder` for the harness under `home`.
 pub fn run(req: &Request, home: Option<&Path>) -> Answer {
+    // Without it a worker still starts; its `gh` is the host's own.
+    if let Some(Err(e)) = home.map(guard_gh) {
+        eprintln!("quark-relay prepare: no gh wrapper: {e}");
+    }
     let mut error = quark_harness::prepare_folder(&req.manifest, &req.folder, &req.env, home)
         .err()
         .map(|e| e.to_string());
@@ -44,6 +48,20 @@ pub fn run(req: &Request, home: Option<&Path>) -> Answer {
         error,
         hooks_reach_quark: quark_harness::hooks_reach_quark(&req.manifest, &req.env, home),
     }
+}
+
+/// Where the host's `gh` wrapper is, under the login's home.
+pub const SHIMS: &str = ".quark/shims";
+
+/// Put the `gh` wrapper on this host, for workers started through
+/// `quark_supervisor::hosts::GH_LAUNCHER` (`.quark/gh-env`).
+fn guard_gh(home: &Path) -> std::io::Result<()> {
+    if !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?;
+    quark_gh::shim::install(&home.join(SHIMS), &exe)?;
+    quark_gh::shim::install_launcher(&home.join(".quark/gh-env"), &exe)
 }
 
 fn is_claude(m: &HarnessManifest) -> bool {

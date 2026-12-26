@@ -7,7 +7,7 @@
 
 #[path = "../../quark-supervisor/tests/common/mod.rs"]
 mod common;
-#[path = "secrets/fake.rs"]
+#[path = "../../quark-gh/tests/fake/mod.rs"]
 mod fake;
 
 use std::os::unix::fs::PermissionsExt as _;

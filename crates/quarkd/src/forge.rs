@@ -7,18 +7,16 @@
 //! and for running the daemon without `gh`.
 
 use std::collections::{HashMap, HashSet};
-use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use quark_gh::Gh;
 use quark_systems::{
     Check, CheckStatus, ChecksState, DiffSide, ForgeRepository, Mergeability, PrComment,
     PrCommentKind, PrFileSide, PullRequestState, Review, ReviewDecision, ReviewState,
 };
 use serde::Deserialize;
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 
 /// Largest diff returned, in bytes; the rest is cut and flagged.
 pub const MAX_PATCH_BYTES: usize = 2 * 1024 * 1024;
@@ -436,7 +434,7 @@ fn is_app_token_refusal(e: &ForgeError) -> bool {
 /// GitHub through the `gh` CLI.
 #[derive(Debug, Clone)]
 pub struct GhForge {
-    gh: String,
+    gh: Gh,
     repos: std::sync::Arc<Mutex<Option<CachedRepos>>>,
     /// Default branches by `host/owner/repo`; a repository's rarely changes.
     default_branches: std::sync::Arc<Mutex<HashMap<String, String>>>,
@@ -483,7 +481,7 @@ impl GhForge {
 
     pub fn new(gh: impl Into<String>) -> Self {
         Self {
-            gh: gh.into(),
+            gh: Gh::new(gh),
             repos: Default::default(),
             default_branches: Default::default(),
         }
@@ -509,73 +507,18 @@ impl GhForge {
         input: Option<&[u8]>,
         max: usize,
     ) -> Result<(Vec<u8>, bool), ForgeError> {
-        let mut child = Command::new(&self.gh)
-            .args(args)
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("GH_NO_UPDATE_NOTIFIER", "1")
-            .env("NO_COLOR", "1")
-            .stdin(match input {
-                Some(_) => Stdio::piped(),
-                None => Stdio::null(),
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => ForgeError::Missing,
-                _ => ForgeError::Command(e.to_string()),
+        let answer = self
+            .gh
+            .run_with(args, input, max, GH_TIMEOUT)
+            .await
+            .map_err(|e| match e {
+                quark_gh::Error::Missing => ForgeError::Missing,
+                e => ForgeError::Command(e.to_string()),
             })?;
-        let stdin = child.stdin.take();
-        let mut stdout = child.stdout.take().expect("piped");
-        let mut stderr = child.stderr.take().expect("piped");
-        let work = async {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let read_out = async {
-                // On the heap, so it isn't part of every future that awaits this.
-                let mut buf = vec![0u8; 64 * 1024];
-                loop {
-                    let n = stdout.read(&mut buf).await?;
-                    if n == 0 || out.len() > max {
-                        return Ok::<_, std::io::Error>(());
-                    }
-                    out.extend_from_slice(&buf[..n]);
-                }
-            };
-            let write_in = async {
-                if let (Some(mut stdin), Some(input)) = (stdin, input) {
-                    // gh that exits before reading it all says why on stderr.
-                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stdin, input).await;
-                }
-            };
-            let (r1, r2, ()) = tokio::join!(read_out, stderr.read_to_end(&mut err), write_in);
-            r1.map_err(|e| ForgeError::Command(e.to_string()))?;
-            r2.map_err(|e| ForgeError::Command(e.to_string()))?;
-            Ok::<_, ForgeError>((out, err))
-        };
-        let (mut out, err) = tokio::time::timeout(GH_TIMEOUT, work)
-            .await
-            .map_err(|_| ForgeError::Command("timed out".into()))??;
-        let cut = out.len() > max;
-        if cut {
-            let _ = child.start_kill();
-            out.truncate(max);
-            return Ok((out, true));
+        if !answer.ok {
+            return Err(ForgeError::Command(answer.error()));
         }
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| ForgeError::Command(e.to_string()))?;
-        if !status.success() {
-            let msg = String::from_utf8_lossy(&err).trim().to_string();
-            return Err(ForgeError::Command(if msg.is_empty() {
-                format!("exit {status}")
-            } else {
-                msg
-            }));
-        }
-        Ok((out, false))
+        Ok((answer.stdout, answer.cut))
     }
 }
 

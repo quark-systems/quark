@@ -425,7 +425,10 @@ impl github::TokenSource for ProjectGithubToken {
                 return Some(t);
             }
         }
-        crate::beads::github_token().await
+        crate::beads::github_token()
+            .await
+            .inspect_err(|e| tracing::debug!(error = %e, "no GitHub token from gh"))
+            .ok()
     }
 
     async fn installation(&self) -> bool {

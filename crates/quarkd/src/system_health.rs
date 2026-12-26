@@ -607,7 +607,9 @@ fn machine(i: &Inputs, out: &mut Vec<HealthCheck>) {
     for c in &setup.checks {
         let missing_required = c.required && c.status == CheckStatus::Missing;
         let low_disk = c.id == "disk" && c.status != CheckStatus::Ok;
-        if !missing_required && !low_disk {
+        // Not signed in is `Missing`; this is gh or GitHub not answering.
+        let github_unsure = c.id == "gh_auth" && c.status == CheckStatus::Warn;
+        if !missing_required && !low_disk && !github_unsure {
             continue;
         }
         out.push(HealthCheck {
@@ -625,6 +627,8 @@ fn machine(i: &Inputs, out: &mut Vec<HealthCheck>) {
                     c.title,
                     c.why.trim_end_matches('.')
                 )
+            } else if github_unsure {
+                "Quark couldn't check its GitHub sign-in, so PRs may be out of date.".into()
             } else {
                 "Quark is low on disk space.".into()
             },
@@ -1092,6 +1096,36 @@ mod tests {
         let full = at(90);
         assert_eq!(full.level, HealthLevel::Down);
         assert_eq!(full.checks[0].id, "memory.full");
+    }
+
+    #[test]
+    fn a_github_sign_in_that_could_not_be_checked_is_shown_and_blocks_nothing() {
+        let setup = SetupReport {
+            ready: true,
+            checks: vec![setup::Check {
+                id: "gh_auth".into(),
+                title: "Signed in to GitHub".into(),
+                status: CheckStatus::Warn,
+                required: true,
+                detail: "couldn't check: gh gave no answer in 10 s".into(),
+                why: "Quark reads and merges pull requests as you.".into(),
+                fix: None,
+            }],
+        };
+        let h = fold(Inputs {
+            now: Some(now()),
+            setup: Some(setup),
+            ..Default::default()
+        });
+        let c = h.checks.iter().find(|c| c.id == "machine.gh_auth").unwrap();
+        assert_eq!(c.state, HealthState::Watching);
+        assert!(!c.blocks_work);
+        assert!(c.title.contains("couldn't check"), "{}", c.title);
+        assert!(!c.title.contains("missing"), "{}", c.title);
+        assert_eq!(
+            c.detail.as_deref(),
+            Some("couldn't check: gh gave no answer in 10 s")
+        );
     }
 
     #[test]

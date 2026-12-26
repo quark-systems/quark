@@ -38,6 +38,12 @@ page lists every merged pull request.
   "does not parse".
 - The unsent message in a side chat is kept when you leave it or reload.
 - Dispatch rules for Pi, OpenCode and OMP no longer silently skip a candidate whose provider Quark cannot read quota for: the reason now says to mark it `pricing: "budget"` (no quota to check), the rule test judges it as dispatch does, and the rule editor has a “No quota to check” toggle with a warning on a candidate dispatch can never choose. “Why this agent” now shows how the chosen candidate was picked, including candidates passed over.
+- GitHub no longer stalls when Quark runs on Linux with a locked system keyring, as after an unattended restart. The
+  GitHub CLI waited there for a password prompt nobody could see, for Quark and for its workers. Now it uses the
+  sign-in in its own config file, or Quark says that the sign-in may be in the locked keyring and
+  [how to sign in without it](docs/getting-started/external-tools.md#gh-on-a-linux-machine-nobody-signs-in-to).
+- Setup says it couldn't check your GitHub sign-in when GitHub doesn't answer, instead of "not signed in", and the PR
+  center says above the list when it couldn't read GitHub and PRs may be out of date.
 - QuarkBar notices when its live connection has gone quiet, and reconnects.
 - Project secrets, account API keys and project tokens can be saved when Quark runs on Linux, also hosted. They go to
   the system keyring when it is unlocked, otherwise to a sealed file in Quark's home, and the app shows where each one

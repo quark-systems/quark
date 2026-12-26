@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PullRequest } from "./api";
 import { applyEvent, initialState } from "./store";
-import { caseCounts, closedBelow, countByState, evidenceOutcome, filterPrs, formatBytes, formatMs, mergeBlocker, sortCases, sortChecks, stackedOn, stackOrder, traceViewerUrl } from "./prs";
+import { caseCounts, closedBelow, countByState, evidenceOutcome, filterPrs, formatBytes, formatMs, mergeBlocker, outOfDate, sortCases, sortChecks, stackedOn, stackOrder, traceViewerUrl } from "./prs";
 import { anchorOf } from "./components/diff/model";
 
 const pr = (over: Partial<PullRequest> = {}): PullRequest => ({
@@ -122,5 +122,18 @@ describe("evidence helpers", () => {
     expect(formatMs(30000)).toBe("30 s");
     expect(formatMs(95000)).toBe("1m 35s");
     expect(traceViewerUrl("http://127.0.0.1:7380/a b.zip")).toBe("https://trace.playwright.dev/?trace=http%3A%2F%2F127.0.0.1%3A7380%2Fa%20b.zip");
+  });
+});
+
+describe("PRs GitHub couldn't be read for", () => {
+  it("says how many may be out of date, and the reason most share", () => {
+    const locked = "the system keyring is locked";
+    expect(outOfDate([pr(), pr({ sync_error: null })])).toBeNull();
+    expect(outOfDate([pr({ sync_error: "o/r#1 does not exist", missing: true })])).toBeNull();
+    expect(outOfDate([pr({ sync_error: locked }), pr()])).toEqual({
+      title: "1 PR may be out of date.", reason: `Quark couldn't read GitHub: ${locked}`,
+    });
+    const many = outOfDate([pr({ sync_error: "HTTP 502" }), pr({ sync_error: locked }), pr({ sync_error: locked })]);
+    expect(many).toEqual({ title: "3 PRs may be out of date.", reason: `Quark couldn't read GitHub: ${locked}` });
   });
 });

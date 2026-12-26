@@ -1,0 +1,25 @@
+[package]
+name = "quark-gh"
+description = "The one way Quark runs the GitHub CLI: never waiting on a keyring prompt, always with a time limit, for quarkd and for its workers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_yaml_ng.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
+# The system keyring (src/keyring.rs). MIT, no C library.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5.13", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+tempfile = "3"

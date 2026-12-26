@@ -53,6 +53,11 @@ link:
   (plain mode; `--json` merges stderr into stdout);
 - SSH host: `ssh -T <host> ~/.quark/bin/quark-relay serve`.
 
+On a Linux host, readying a worker's folder (`quark-relay prepare`) also
+writes `~/.quark/shims/gh` and `~/.quark/gh-env`. Workers start through the
+second, so their `gh` never waits on a locked keyring there
+([gh on a Linux machine nobody signs in to](../getting-started/external-tools.md#gh-on-a-linux-machine-nobody-signs-in-to)).
+
 Over that link the relay multiplexes numbered channels with
 length-prefixed frames:
 
