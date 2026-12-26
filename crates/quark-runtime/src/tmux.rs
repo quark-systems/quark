@@ -16,7 +16,6 @@
 //! pane shell sources and deletes (see [`TmuxSessions::create`]), never
 //! in `new-session -e` arguments.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -146,7 +145,7 @@ fn valid_shell_name(k: &str) -> bool {
 /// pane shell can source the file with `.` and read every value exactly,
 /// whatever it holds: quotes, newlines, `$` and backticks stay inside
 /// the single quotes.
-fn env_file_content(env: &BTreeMap<String, String>) -> String {
+fn env_file_content(env: &[(String, String)]) -> String {
     env.iter()
         .map(|(k, v)| format!("{}='{}'\n", k, v.replace('\'', "'\\''")))
         .collect()
@@ -186,7 +185,15 @@ impl SessionBackend for TmuxSessions {
         if spec.argv.is_empty() {
             return Err(CoreError::Invalid("empty command".into()));
         }
-        for k in spec.env.keys() {
+        // `BASH_FUNC_*` exported bash functions (Quark's `gh` shim) are
+        // the one fixed exception: they cannot be sourced by the pane
+        // shell, and their value is a function definition, not a secret.
+        let (via_e, filed): (Vec<_>, Vec<_>) = spec
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .partition(|(k, _)| k.starts_with("BASH_FUNC_"));
+        for (k, _) in &filed {
             if !valid_shell_name(k) {
                 return Err(CoreError::Invalid(format!(
                     "environment name {k:?} is not a valid shell name"
@@ -209,12 +216,12 @@ impl SessionBackend for TmuxSessions {
         // would show every value in the tmux client's `ps` line (and,
         // over SSH, in the ssh command line). The pane shell sources
         // the file and deletes it before running the program.
-        let env_file = if spec.env.is_empty() {
+        let env_file = if filed.is_empty() {
             None
         } else {
             let path = format!("/tmp/quark-env-{}", uuid::Uuid::new_v4().simple());
             let write = Cmd::sh("umask 077; cat > \"$1\"; chmod 600 \"$1\"", [path.clone()])
-                .stdin(env_file_content(&spec.env).into_bytes());
+                .stdin(env_file_content(&filed).into_bytes());
             match self.exec.run(&write).await {
                 Ok(out) if out.success() => Some(path),
                 Ok(out) => {
@@ -236,41 +243,46 @@ impl SessionBackend for TmuxSessions {
         let cols = spec.size.cols.to_string();
         let rows = spec.size.rows.to_string();
         let cwd = spec.cwd.to_string_lossy().into_owned();
-        let args: Vec<&str> = vec![
-            "start-server",
-            ";",
-            "set-option",
-            "-g",
-            "remain-on-exit",
-            "on",
-            ";",
-            "set-option",
-            "-g",
-            "exit-empty",
-            "off",
-            ";",
-            "set-option",
-            "-g",
-            "default-shell",
-            "/bin/sh",
-            ";",
-            "new-session",
-            "-d",
-            "-s",
-            &spec.name,
-            "-x",
-            &cols,
-            "-y",
-            &rows,
-            "-c",
-            &cwd,
-            &command,
+        let mut args: Vec<String> = vec![
+            "start-server".into(),
+            ";".into(),
+            "set-option".into(),
+            "-g".into(),
+            "remain-on-exit".into(),
+            "on".into(),
+            ";".into(),
+            "set-option".into(),
+            "-g".into(),
+            "exit-empty".into(),
+            "off".into(),
+            ";".into(),
+            "set-option".into(),
+            "-g".into(),
+            "default-shell".into(),
+            "/bin/sh".into(),
+            ";".into(),
+            "new-session".into(),
+            "-d".into(),
+            "-s".into(),
+            spec.name.clone(),
+            "-x".into(),
+            cols,
+            "-y".into(),
+            rows,
+            "-c".into(),
+            cwd,
         ];
+        for (k, v) in &via_e {
+            args.push("-e".into());
+            args.push(format!("{k}={v}"));
+        }
+        args.push(command);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         // Every error path removes the env file first: a lost link or a
         // failed `new-session` must not leave a file holding all of the
         // session's secrets behind. (A cancellation cannot run this --
         // that is what the sweep on the next `create` is for.)
-        let mut out = match self.tmux(&args, None).await {
+        let mut out = match self.tmux(&arg_refs, None).await {
             Ok(out) => out,
             Err(e) => {
                 if let Some(path) = &env_file {
@@ -304,7 +316,7 @@ impl SessionBackend for TmuxSessions {
                         return Err(e);
                     }
                 }
-                match self.tmux(&args, None).await {
+                match self.tmux(&arg_refs, None).await {
                     Ok(o) => out = o,
                     Err(e) => {
                         if let Some(path) = &env_file {
@@ -592,10 +604,10 @@ mod tests {
             "{cmd}"
         );
         assert_eq!(pane_command(&["agent".into()], None), "exec agent");
-        let content = env_file_content(&BTreeMap::from([(
+        let content = env_file_content(&[(
             "DATABASE_PASSWORD".to_string(),
             "p'w $HOME `id`\nsecond".to_string(),
-        )]));
+        )]);
         assert_eq!(content, "DATABASE_PASSWORD='p'\\''w $HOME `id`\nsecond'\n");
         assert!(valid_shell_name("DATABASE_PASSWORD"));
         assert!(!valid_shell_name("BAD'; rm -rf /; echo '"));
@@ -642,6 +654,10 @@ mod tests {
             env: BTreeMap::from([
                 ("DATABASE_PASSWORD".to_string(), "pw-'$HOME`id`".to_string()),
                 ("QUARK_WORKER_TOKEN".to_string(), "tok-xyz".to_string()),
+                (
+                    "BASH_FUNC_gh%%".to_string(),
+                    "() { /tmp/shim/gh \"$@\"; }".to_string(),
+                ),
             ]),
             task: None,
             host: None,
@@ -655,13 +671,26 @@ mod tests {
                     "argv holds the password: {arg}"
                 );
                 assert!(!arg.contains("tok-xyz"), "argv holds the token: {arg}");
-                assert!(arg != "-e", "tmux got -e: {cmd:?}");
+            }
+            // `-e` is only for the fixed BASH_FUNC_* shim exception.
+            for (i, arg) in cmd.argv.iter().enumerate() {
+                if arg == "-e" {
+                    assert!(
+                        cmd.argv[i + 1].starts_with("BASH_FUNC_"),
+                        "-e for a non-shim variable: {cmd:?}"
+                    );
+                }
             }
             assert!(!cmd
                 .env
                 .values()
                 .any(|v| v.contains("pw-") || v.contains("tok-")));
         }
+        assert!(
+            cmds.iter()
+                .any(|c| c.argv.iter().any(|a| a.starts_with("BASH_FUNC_gh%%="))),
+            "shim function must ride in -e"
+        );
         // The values went in one command's stdin, as shell assignments.
         let stdin = cmds
             .iter()
