@@ -231,7 +231,9 @@ impl TaskFold {
             WorkerMessage::Learned { .. }
             | WorkerMessage::Artifact { .. }
             | WorkerMessage::Review { .. }
-            | WorkerMessage::Signal { .. } => return,
+            | WorkerMessage::Signal { .. }
+            | WorkerMessage::PermissionAsked { .. }
+            | WorkerMessage::PermissionReplied { .. } => return,
         };
         if !note.is_empty() {
             self.note = clip(note);

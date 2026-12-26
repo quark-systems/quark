@@ -86,7 +86,9 @@ pub fn message_transitions(
         WorkerMessage::Learned { .. }
         | WorkerMessage::Artifact { .. }
         | WorkerMessage::Review { .. }
-        | WorkerMessage::Signal { .. } => {}
+        | WorkerMessage::Signal { .. }
+        | WorkerMessage::PermissionAsked { .. }
+        | WorkerMessage::PermissionReplied { .. } => {}
     }
     events
 }

@@ -1023,7 +1023,9 @@ pub fn status_entry(message: &WorkerMessage) -> Option<StatusEntry> {
             },
         ),
         WorkerMessage::Review { summary, .. } => ("review".into(), None, summary.clone()),
-        WorkerMessage::Signal { .. } => return None,
+        WorkerMessage::Signal { .. }
+        | WorkerMessage::PermissionAsked { .. }
+        | WorkerMessage::PermissionReplied { .. } => return None,
     };
     let raw = match &key {
         Some(k) => format!("{kind}: [{k}] {note}"),

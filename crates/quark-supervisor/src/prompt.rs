@@ -99,8 +99,8 @@ pub fn choose_in(options: &[String], answer: &str) -> Result<usize, String> {
     let digits: String = a.chars().take_while(char::is_ascii_digit).collect();
     let rest = a[digits.len()..].trim_start();
     if !digits.is_empty() && (rest.is_empty() || rest.starts_with(['.', ')', ' ', ':'])) {
-        let n: usize = digits.parse().map_err(&refusal)?;
-        return (1..=options.len()).contains(&n).then(|| n - 1).ok_or_else(&refusal);
+        let n: usize = digits.parse().map_err(|_| refusal())?;
+        return (1..=options.len()).contains(&n).then(|| n - 1).ok_or_else(|| refusal());
     }
     let lower = a.to_lowercase();
     if let Some(i) = options.iter().position(|o| o.to_lowercase() == lower) {
@@ -134,6 +134,7 @@ pub fn permission_key(request_id: &str) -> String {
 /// acted on. `has_save` is whether the harness would let `always` approve
 /// anything (OpenCode offers it only when its `save` patterns are
 /// non-empty); the `always` choice says what that approval changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionPrompt {
     pub key: String,
     pub options: Vec<String>,
@@ -142,14 +143,9 @@ pub struct PermissionPrompt {
     pub decisions: Vec<&'static str>,
 }
 
-/// The prompt for a permission request `request_id` asking for `action`
-/// on `resources`, with an `always` choice when `has_save`.
-pub fn permission(
-    request_id: &str,
-    action: &str,
-    resources: &[String],
-    has_save: bool,
-) -> PermissionPrompt {
+/// The prompt for a permission request `request_id`, with an `always`
+/// choice when `has_save`.
+pub fn permission(request_id: &str, has_save: bool) -> PermissionPrompt {
     let mut options = vec!["Allow once".to_string()];
     let mut decisions = vec!["once"];
     if has_save {
@@ -198,8 +194,16 @@ impl PermissionPrompt {
         q
     }
 
-    /// The harness decision `answer` names, by number or label.
+    /// The harness decision `answer` names, by number, label or the
+    /// decision's own name (`once`, `always`, `reject`).
     pub fn decision(&self, answer: &str) -> Result<&'static str, String> {
+        if let Some(d) = self
+            .decisions
+            .iter()
+            .find(|d| answer.trim().eq_ignore_ascii_case(d))
+        {
+            return Ok(d);
+        }
         let i = choose_in(&self.options, answer)?;
         Ok(self.decisions[i])
     }
@@ -891,6 +895,54 @@ Antigravity CLI requires permission to read, edit, and execute files here.
             .choice("approve it")
             .unwrap_err()
             .contains("1. Yes, allow once"));
+    }
+
+    #[test]
+    fn a_permission_request_asks_with_the_harnesses_choices() {
+        let p = permission("per_1", true);
+        assert_eq!(p.key, "opencode-perm-per_1");
+        assert!(is_permission_key(&p.key));
+        assert_eq!(p.decisions, ["once", "always", "reject"]);
+        assert!(p.options[1].starts_with("Allow always"));
+        assert!(p.options[1].contains("saves an approval for this project"));
+        assert_eq!(p.decision("1"), Ok("once"));
+        assert_eq!(p.decision("2. Allow always"), Ok("always"));
+        assert_eq!(p.decision("reject"), Ok("reject"));
+        assert!(p.decision("maybe").is_err());
+        let q = p.question("read", &["*.env".to_string()]);
+        assert!(q.starts_with("My terminal shows a prompt waiting for a keypress"));
+        assert!(q.contains("OpenCode asks before: read"));
+        assert!(q.contains("*.env"));
+        assert!(q.contains("\n1. Allow once\n2. Allow always"));
+        assert!(q.contains("sends it to OpenCode"));
+
+        // Without `save` patterns OpenCode offers no `always`.
+        let no_save = permission("per_2", false);
+        assert_eq!(no_save.options.len(), 2);
+        assert_eq!(no_save.decision("2"), Ok("reject"));
+        assert!(no_save.decision("3").is_err());
+    }
+
+    #[test]
+    fn a_permission_question_truncates_untrusted_resources() {
+        let long = "x".repeat(300);
+        let p = permission("per_3", false);
+        let q = p.question(
+            "read",
+            &[
+                long.clone(),
+                "a".into(),
+                "b".into(),
+                "c".into(),
+                "d".into(),
+                "e".into(),
+                "f".into(),
+            ],
+        );
+        assert!(!q.contains(&long));
+        assert!(q.contains(&format!("{}…", "x".repeat(200))));
+        assert!(q.contains("… and 2 more"));
+        assert!(!q.contains("\nf"));
     }
 
     #[test]

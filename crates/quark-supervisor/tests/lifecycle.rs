@@ -8,9 +8,13 @@ use std::sync::Arc;
 use common::{eventually, git, received, Env};
 use quark_core::session::{SessionBackend, SessionSpec};
 use quark_core::worktree::ReturnOutcome;
+use quark_core::worker::{Transport, WorkerMessage};
 use quark_core::{CoreError, NewEvent, ProjectId, Seq, TaskEvent, TaskId, WorkerProtocol};
+use quark_worker::WorkerIdentity;
 use quark_sessions::pty::PtySupervisor;
-use quark_supervisor::{Cause, Conversations, Nudge, Relaunch, SteerStatus, SupervisorEvent};
+use quark_supervisor::{
+    Cause, Conversations, Nudge, Relaunch, SteerStatus, Supervisor, SupervisorEvent,
+};
 use quark_systems::TaskState;
 
 fn ids(task: &str) -> (ProjectId, TaskId) {
@@ -1641,6 +1645,191 @@ async fn a_permission_prompt_on_screen_is_asked_and_answered_there() {
     assert!(!received(&env, "t1", &g.id)
         .iter()
         .any(|l| l == "never mind"));
+}
+
+/// What a harness plugin reports when the harness asks for permission.
+fn asked(id: &str, save: bool) -> WorkerMessage {
+    WorkerMessage::PermissionAsked {
+        request_id: id.into(),
+        session_id: "ses_1".into(),
+        action: "read".into(),
+        resources: vec!["*.env".into()],
+        save: save.then(|| "*.env".to_string()).into_iter().collect(),
+    }
+}
+
+fn replied(id: &str, reply: &str) -> WorkerMessage {
+    WorkerMessage::PermissionReplied {
+        request_id: id.into(),
+        session_id: "ses_1".into(),
+        reply: reply.into(),
+    }
+}
+
+async fn say(sup: &Supervisor, gen: &str, message: WorkerMessage) {
+    sup.recorder()
+        .receive(WorkerIdentity::new("t1", gen).envelope(Transport::Hook, message))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_opencode_permission_request_is_asked_and_answered_through_the_plugin() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+
+    say(&sup, &g.id, asked("per_1", true)).await;
+    eventually("the request asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
+    })
+    .await;
+    let record = sup.task(&p, &t).unwrap().0;
+    assert!(record.open_decisions.contains("opencode-perm-per_1"));
+
+    // A steer waits while the request is open.
+    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        SteerStatus::Queued
+    );
+
+    // An answer that names no choice is refused; `once` waits for the
+    // harness to reply before the question closes.
+    assert!(sup
+        .answer(&p, &t, "opencode-perm-per_1", "maybe")
+        .await
+        .is_err());
+    sup.answer(&p, &t, "opencode-perm-per_1", "1").await.unwrap();
+    assert_eq!(
+        sup.recorder().permission_answer(&t, &g.id, "per_1").as_deref(),
+        Some("once")
+    );
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::NeedsDecision);
+    say(&sup, &g.id, replied("per_1", "once")).await;
+    eventually("the reply closes it and the steer goes", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::Running && w.steers[0].status() != SteerStatus::Queued
+    })
+    .await;
+    assert!(sup.recorder().permission_answer(&t, &g.id, "per_1").is_none());
+
+    // Without `save` patterns there is no `always`; `2` rejects.
+    say(&sup, &g.id, asked("per_2", false)).await;
+    eventually("the second request asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
+    })
+    .await;
+    assert!(sup
+        .answer(&p, &t, "opencode-perm-per_2", "3")
+        .await
+        .is_err());
+    sup.answer(&p, &t, "opencode-perm-per_2", "2").await.unwrap();
+    assert_eq!(
+        sup.recorder().permission_answer(&t, &g.id, "per_2").as_deref(),
+        Some("reject")
+    );
+    say(&sup, &g.id, replied("per_2", "reject")).await;
+
+    // With `save` patterns, `always` is the person's choice alone.
+    say(&sup, &g.id, asked("per_3", true)).await;
+    eventually("the third request asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
+    })
+    .await;
+    sup.answer(&p, &t, "opencode-perm-per_3", "always")
+        .await
+        .unwrap();
+    assert_eq!(
+        sup.recorder().permission_answer(&t, &g.id, "per_3").as_deref(),
+        Some("always")
+    );
+    say(&sup, &g.id, replied("per_3", "always")).await;
+    eventually("the third reply closes it", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Running
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_permission_answered_in_the_terminal_closes_its_question() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+
+    // Two requests in a row, both answered in the terminal: the first
+    // reply closes only the first.
+    say(&sup, &g.id, asked("per_1", false)).await;
+    eventually("the first request asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
+    })
+    .await;
+    say(&sup, &g.id, asked("per_2", false)).await;
+    say(&sup, &g.id, replied("per_1", "reject")).await;
+    eventually("only the first closes", async || {
+        sup.tick().await.unwrap();
+        let record = sup.task(&p, &t).unwrap().0;
+        record.state == TaskState::NeedsDecision
+            && !record.open_decisions.contains("opencode-perm-per_1")
+            && record.open_decisions.contains("opencode-perm-per_2")
+    })
+    .await;
+    say(&sup, &g.id, replied("per_2", "once")).await;
+    eventually("the second closes", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Running
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_worker_ending_while_asking_closes_its_permission_question() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    say(&sup, &g.id, asked("per_1", false)).await;
+    eventually("the request asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
+    })
+    .await;
+    pty.input(&g.session, b"/exit\r").await.unwrap();
+    eventually("the question closed when the worker ended", async || {
+        sup.tick().await.unwrap();
+        !sup.task(&p, &t).unwrap().0.open_decisions.contains("opencode-perm-per_1")
+    })
+    .await;
 }
 
 #[tokio::test]

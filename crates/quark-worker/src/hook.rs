@@ -149,8 +149,8 @@ mod tests {
                 request_id: "per_1".into(),
                 session_id: "ses_1".into(),
                 action: "read".into(),
-                resources: ["*.env".into()],
-                save: ["*.env".into()],
+                resources: vec!["*.env".into()],
+                save: vec!["*.env".into()],
             }
         );
         let replied = json!({
