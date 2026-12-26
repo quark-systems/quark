@@ -1032,8 +1032,13 @@ fn tighten_home(home: &std::path::Path) {
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for entry in entries.flatten() {
+                    // Never follow or change a link: it may point outside
+                    // the home, or back to an ancestor.
+                    if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                        continue;
+                    }
                     let path = entry.path();
-                    if path.is_dir() {
+                    if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
                         stack.push(path);
                     } else {
                         let _ =
@@ -1045,8 +1050,11 @@ fn tighten_home(home: &std::path::Path) {
     }
     if let Ok(entries) = std::fs::read_dir(home) {
         for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                continue;
+            }
             let path = entry.path();
-            if path.is_file()
+            if entry.file_type().is_ok_and(|ft| ft.is_file())
                 && path
                     .extension()
                     .is_some_and(|e| e == "db" || e == "db-wal" || e == "db-shm")
@@ -1059,3 +1067,35 @@ fn tighten_home(home: &std::path::Path) {
 
 #[cfg(not(unix))]
 fn tighten_home(_home: &std::path::Path) {}
+
+#[cfg(all(test, unix))]
+mod tighten_home_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn tightening_skips_symlinks_outside_the_home() {
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let script = outside.path().join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let workers = home.path().join("workers");
+        std::fs::create_dir_all(&workers).unwrap();
+        std::os::unix::fs::symlink(outside.path(), workers.join("escape")).unwrap();
+        let real = workers.join("gen");
+        std::fs::create_dir_all(&real).unwrap();
+        let brief = real.join("brief.md");
+        std::fs::write(&brief, "hi").unwrap();
+        tighten_home(home.path());
+        assert_eq!(
+            std::fs::metadata(&script).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "a link into the home must not change the target"
+        );
+        assert_eq!(
+            std::fs::metadata(&brief).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}

@@ -32,7 +32,7 @@ optional = [["--model", "{model}"], ["-c", "model_reasoning_effort=\"{effort}\""
   # and the turn end. For this run only, so `config.toml` is left alone.
   # Codex's hooks would also say when a turn starts, but ask for trust first.
   ["-c", "mcp_servers.quark={ url = \"{env:QUARK_MCP_URL}\", env_http_headers={ Authorization = \"QUARK_WORKER_AUTHORIZATION\" } }"],
-  ["-c", '''notify=["/bin/sh", "-c", "auth=\"\"; [ -n \"$QUARK_WORKER_TOKEN\" ] && auth=\"-H Authorization: Bearer $QUARK_WORKER_TOKEN\"; [ -n \"$QUARK_HOOK_URL\" ] && curl -fsS -m 5 $auth -X POST -d '' \"$QUARK_HOOK_URL/notify\" >/dev/null 2>&1 </dev/null; exit 0 # QUARK WORKER HOOK", "quark-notify"]{if:env:QUARK_HOOK_URL}''']]
+  ["-c", '''notify=["/bin/sh", "-c", "if [ -n \"$QUARK_WORKER_TOKEN\" ] && [ -n \"$QUARK_HOOK_URL\" ]; then printf 'Authorization: Bearer %s\n' \"$QUARK_WORKER_TOKEN\" | curl -fsS -m 5 -H @- -X POST -d '' \"$QUARK_HOOK_URL/notify\" >/dev/null 2>&1; elif [ -n \"$QUARK_HOOK_URL\" ]; then curl -fsS -m 5 -X POST -d '' \"$QUARK_HOOK_URL/notify\" >/dev/null 2>&1 </dev/null; fi; exit 0 # QUARK WORKER HOOK", "quark-notify"]{if:env:QUARK_HOOK_URL}''']]
 prompt_via = "argv"
 # `codex resume --last` continues the newest conversation logged in the
 # working directory; the prompt comes after the subcommand.
