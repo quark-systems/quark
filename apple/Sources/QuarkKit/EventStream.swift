@@ -87,7 +87,7 @@ public actor EventFollower {
                 out.yield(.connected(health))
                 if try await follow(request, out) { delay = 1 }
                 if let end = verdict, end == .asleep || end == .signedOut { out.yield(end); return }
-                out.yield(.disconnected("Lost the connection"))
+                out.yield(verdict ?? .disconnected("Lost the connection"))
             } catch QuarkError.asleep {
                 out.yield(.asleep)
                 return
