@@ -106,7 +106,9 @@ fn unpushed_commits(w: &Worker) -> Option<u32> {
             .args(args)
             .output()
             .ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
     let count = |base: &str| -> Option<u32> {
         git(&wt.path, &["rev-list", "--count", &format!("{base}..HEAD")])?
@@ -115,7 +117,12 @@ fn unpushed_commits(w: &Worker) -> Option<u32> {
     };
     if let Some(upstream) = git(
         &wt.path,
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
     )
     .filter(|u| !u.is_empty() && u != "@{upstream}")
     {
@@ -123,10 +130,13 @@ fn unpushed_commits(w: &Worker) -> Option<u32> {
     }
     // The default branch is read from the primary checkout: in the
     // worktree, `branch --show-current` names the task's own branch.
-    let default = git(&w.assignment.repo, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-        .and_then(|s| s.strip_prefix("origin/").map(str::to_string))
-        .or_else(|| git(&w.assignment.repo, &["branch", "--show-current"]))
-        .filter(|d| !d.is_empty() && d != &wt.branch)?;
+    let default = git(
+        &w.assignment.repo,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    )
+    .and_then(|s| s.strip_prefix("origin/").map(str::to_string))
+    .or_else(|| git(&w.assignment.repo, &["branch", "--show-current"]))
+    .filter(|d| !d.is_empty() && d != &wt.branch)?;
     let base = git(&wt.path, &["merge-base", "HEAD", &default])?;
     count(&base)
 }
@@ -1579,11 +1589,7 @@ impl Supervisor {
                 "task {task} has given its worktree back; start a new task for this work"
             )));
         }
-        if w.assignment.host.is_none()
-            && w.worktree
-                .as_ref()
-                .is_some_and(|wt| !wt.path.exists())
-        {
+        if w.assignment.host.is_none() && w.worktree.as_ref().is_some_and(|wt| !wt.path.exists()) {
             return Err(CoreError::Refused(format!(
                 "task {task}'s worktree is gone; start a new task for this work"
             )));
@@ -1639,7 +1645,8 @@ impl Supervisor {
             (true, _) => "This resumes your conversation in the same worktree. ".to_string(),
             (false, false) => {
                 "This is a new session in the same worktree, which still has all of your work: \
-                 check `git status` and the log before carrying on. ".to_string()
+                 check `git status` and the log before carrying on. "
+                    .to_string()
             }
             (false, true) => {
                 "This is a new session. If your worker host restarted, your worktree was \
@@ -2068,7 +2075,9 @@ impl Supervisor {
                 )));
             }
             self.check_restartable(project, task, &w).await?;
-            return self.restart_finished(project, task, &w, Some(&relaunch)).await;
+            return self
+                .restart_finished(project, task, &w, Some(&relaunch))
+                .await;
         }
         // Refused here, not in the launch: by then the worker is stopped and
         // recovery brings it back on its old harness.
@@ -3188,21 +3197,10 @@ impl Supervisor {
                     if let Some(n) = unpushed_commits(&w) {
                         if n > 0 {
                             let gen = env.generation.clone();
-                            let nudged_key = (
-                                project.clone(),
-                                env.task.clone(),
-                                gen.clone(),
-                            );
-                            let first = !self
-                                .unpushed_nudged
-                                .lock()
-                                .unwrap()
-                                .contains(&nudged_key);
+                            let nudged_key = (project.clone(), env.task.clone(), gen.clone());
+                            let first = !self.unpushed_nudged.lock().unwrap().contains(&nudged_key);
                             if first {
-                                self.unpushed_nudged
-                                    .lock()
-                                    .unwrap()
-                                    .insert(nudged_key);
+                                self.unpushed_nudged.lock().unwrap().insert(nudged_key);
                                 let _ = self
                                     .steer(
                                         project,
