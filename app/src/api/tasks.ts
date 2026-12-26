@@ -25,6 +25,8 @@ export interface Task {
   parked_at?: string | null;
   /** A non-fatal launch warning for the current worker, such as a harness that may stop to ask before work outside its worktree, or a prepare being retried. */
   warning?: string | null;
+  /** What the warning is: a launch that may pause, or a prepare being retried before any worker started. */
+  warning_kind?: "launch" | "retry" | null;
 }
 
 /** What clearing a project's finished workers did (`POST /v1/projects/{id}/tasks:clear`). */

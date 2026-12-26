@@ -123,6 +123,10 @@ pub struct EngineTask {
     /// or a prepare being retried. `None` while the launch had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// What the warning is: a launch that may pause, or a prepare being
+    /// retried before any worker started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning_kind: Option<quark_systems::WarningKind>,
     /// When the newest steering message the current worker got was
     /// delivered, while the worker has not answered it.
     #[serde(skip)]

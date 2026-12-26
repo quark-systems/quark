@@ -111,6 +111,7 @@ async fn harness() -> Harness {
                     unanswered_since: None,
                     parked_at: None,
                     warning: None,
+                    warning_kind: None,
                     session_ended: false,
                 }],
             },
@@ -1679,6 +1680,7 @@ async fn a_merge_is_handed_to_every_task_that_reported_the_pull_request() {
         unanswered_since: None,
         parked_at: None,
         warning: None,
+        warning_kind: None,
         session_ended: false,
     };
     h.forge
@@ -1919,6 +1921,7 @@ async fn stacked() -> Harness {
         unanswered_since: None,
         parked_at: None,
         warning: None,
+        warning_kind: None,
         session_ended: false,
     };
     h.store
@@ -2271,6 +2274,7 @@ async fn with_stray() -> (Harness, FleetSnapshot) {
             unanswered_since: None,
             parked_at: None,
             warning: None,
+            warning_kind: None,
             session_ended: false,
         }],
     };

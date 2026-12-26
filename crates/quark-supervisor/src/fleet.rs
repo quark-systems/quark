@@ -229,12 +229,24 @@ pub struct Worker {
     pub released: Option<ReturnOutcome>,
 }
 
+/// What a launch warning is about: the worker started but may pause,
+/// or a prepare is being retried before any worker started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarningKind {
+    #[default]
+    Launch,
+    Retry,
+}
+
 /// A launch warning shown on the task: what may pause the worker, or
 /// that a prepare is being retried and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerWarning {
     pub generation: String,
     pub reason: String,
+    #[serde(default)]
+    pub kind: WarningKind,
 }
 
 impl Worker {
@@ -440,10 +452,19 @@ impl Worker {
                 reason,
                 attempt,
             } => {
-                if let Some(n) = attempt {
-                    self.prepare_retries = n;
-                }
-                self.warning = Some(WorkerWarning { generation, reason });
+                let kind = if attempt.is_some() {
+                    if let Some(n) = attempt {
+                        self.prepare_retries = n;
+                    }
+                    WarningKind::Retry
+                } else {
+                    WarningKind::Launch
+                };
+                self.warning = Some(WorkerWarning {
+                    generation,
+                    reason,
+                    kind,
+                });
             }
         }
     }
