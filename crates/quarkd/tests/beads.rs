@@ -67,10 +67,11 @@ fn harness() -> Harness {
 
 /// With `auto_setup` off, a new Project has no database until `:setup`.
 fn harness_with(auto_setup: bool) -> Harness {
+    common::sweep_dead_test_homes();
     let store = Arc::new(Store::open_in_memory().unwrap());
     let engine = Arc::new(StubEngine::new());
     let chat = Arc::new(RecordingInput::new());
-    let home = tempfile::tempdir().unwrap();
+    let home = common::test_home();
     let harnesses = Arc::new(HarnessRegistry::new(
         quarkd::harness::builtin(),
         common::agent_host(home.path()),

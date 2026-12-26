@@ -63,8 +63,9 @@ fn harness() -> Harness {
 
 /// A Quark whose memory reads `memory`: a hosted one, when given.
 fn harness_with(memory: Option<quarkd::memory_guard::Memory>) -> Harness {
+    common::sweep_dead_test_homes();
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let home = tempfile::tempdir().unwrap();
+    let home = common::test_home();
     let harnesses = Arc::new(HarnessRegistry::new(
         quarkd::harness::builtin(),
         common::agent_host(home.path()),
