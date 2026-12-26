@@ -29,6 +29,8 @@ Every other refusal (failed gates or checks, a conflict, a closed pull request, 
 
 Standing approval (the PR center) tries a head once and logs a lasting refusal as a warning. A refusal that ends on its own, and a failed read or write, is logged as information and the head is tried again: after a minute, doubling up to fifteen. From the third such try of one head each is logged as a warning, so trouble that does not pass is still reported. A rebased head is a new head, tried as soon as the forge shows it mergeable and green.
 
+**Held merges.** An automatic merge waits while its worker still has a message from the coordinator or a person that it has not answered (delivered or read, but not answered), or local commits past the pull request's head. Quark's own automatic messages about checks, conflicts or review comments do not hold a merge once the head is green and mergeable. A hold lasting thirty minutes tells the coordinator once what holds the merge, and the merge still waits. A person's own Merge click is never held. If a pull request lands anyway — a person merged it, or it merged on the forge — while a message or commits are left, the task is not completed: its worker and branch stay, and the coordinator is told which messages and which commits were left, so nothing the worker was asked to do is lost with the merge.
+
 ### Landing on the default branch
 
 A merge counts as landed only when its change reaches the repository's default branch, which the PR center reads from the forge. A pull request stacked on another branch lands when that branch's own pull request merges into the default branch at or after it. Until then its task stays open and nothing tells the coordinator it merged.
