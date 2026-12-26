@@ -36,7 +36,8 @@ pub const RETRY: Duration = Duration::from_secs(60);
 /// How soon after its host connects a worktree is first checkpointed.
 const FIRST: Duration = Duration::from_secs(30);
 /// How often [`Checkpoints::keep`] looks for what is due.
-const LOOK_EVERY: Duration = Duration::from_secs(10);
+/// Between a turn's end and its checkpoint a crash still loses the turn.
+const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// Checkpoints made at once on one host.
 const AT_ONCE: usize = 2;
 
@@ -215,6 +216,8 @@ impl SavedAt {
 /// One host's checkpoints while it is connected.
 pub struct Checkpoints {
     started: Instant,
+    /// The same moment, to compare with when a worker's turn ended.
+    started_when: SystemTime,
     tried: Mutex<HashMap<TaskId, Tried>>,
     /// Told to checkpoint everyone now.
     now: tokio::sync::Notify,
@@ -228,6 +231,7 @@ impl Default for Checkpoints {
     fn default() -> Self {
         Self {
             started: Instant::now(),
+            started_when: SystemTime::now(),
             tried: Mutex::default(),
             now: tokio::sync::Notify::new(),
             conversations: None,
@@ -257,10 +261,11 @@ impl Checkpoints {
     /// connected, soon after one failed, at the end of its turn, and every
     /// [`EVERY`] whatever it does.
     fn due(&self, w: &HostWorktree, now: Instant) -> bool {
+        let rested_since = |t: SystemTime| w.rested_at.is_some_and(|r| r > t);
         match self.tried.lock().unwrap().get(&w.task) {
-            None => now.duration_since(self.started) >= FIRST,
+            None => now.duration_since(self.started) >= FIRST || rested_since(self.started_when),
             Some(t) if t.failed => now.duration_since(t.at) >= RETRY,
-            Some(t) => now.duration_since(t.at) >= EVERY || w.rested_at.is_some_and(|r| r > t.when),
+            Some(t) => now.duration_since(t.at) >= EVERY || rested_since(t.when),
         }
     }
 
@@ -591,6 +596,11 @@ mod tests {
         };
         assert!(!c.due(&w(None), t0));
         assert!(c.due(&w(None), t0 + FIRST));
+        assert!(!c.due(&w(Some(c.started_when - RETRY)), t0));
+        assert!(
+            c.due(&w(Some(c.started_when + RETRY)), t0),
+            "its first turn since the host connected ended"
+        );
         let tried = |failed| {
             c.tried.lock().unwrap().insert(
                 "t-1".into(),
