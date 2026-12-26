@@ -40,7 +40,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context};
 use flate2::read::MultiGzDecoder;
@@ -476,14 +476,26 @@ impl StateCopy {
     }
 }
 
+/// How long one that starts waits for one that ends.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
 /// Held while a part is packed or the copy is restored: one process at a time.
 fn only_one(home: &Path) -> anyhow::Result<File> {
     let dir = home.join(DIR);
     fs::create_dir_all(&dir)?;
     let lock = File::create(dir.join("lock"))?;
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-        .context("another process is copying or restoring the state")?;
-    Ok(lock)
+    let until = Instant::now() + LOCK_WAIT;
+    loop {
+        match rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Err(rustix::io::Errno::WOULDBLOCK) if Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            held => {
+                held.context("another process is copying or restoring the state")?;
+                return Ok(lock);
+            }
+        }
+    }
 }
 
 fn write_index(home: &Path, name: &str, index: &Index) -> anyhow::Result<()> {
@@ -1141,6 +1153,16 @@ mod tests {
         assert_eq!(e.read(".quark/logs/quarkd.log"), "x");
     }
 
+    /// Stops a thread of a scope also when an assertion fails, or the scope
+    /// never ends.
+    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     #[test]
     fn a_database_copied_while_it_is_written_opens_whole() {
         let mut e = Env::new();
@@ -1168,13 +1190,6 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(2));
                 }
             });
-            // Also when an assertion fails, or the scope never ends.
-            struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
-            impl Drop for Stop<'_> {
-                fn drop(&mut self) {
-                    self.0.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
             let _stop = Stop(stop);
             for round in 0..8 {
                 let before = writes.load(std::sync::atomic::Ordering::Relaxed);
@@ -1262,6 +1277,7 @@ mod tests {
                     git(&repo, &["commit", "-q", "-m", "n"]);
                 }
             });
+            let _stop = Stop(&stop);
             let copies: Vec<_> = (0..6)
                 .map(|_| {
                     e.save();
