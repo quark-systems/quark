@@ -128,13 +128,17 @@ extension AttentionKind {
 extension ProjectSummary {
     /// The project's second line: setup state, workers by tone, red PRs.
     public func line(now: Date = Date()) -> String {
+        doing ?? lastActivity.map { "Quiet · \(ago($0, now: now))" } ?? "Quiet"
+    }
+
+    /// The same, or nil when it is quiet.
+    var doing: String? {
         var parts: [String] = []
         if status == "provisioning" { parts.append("Setting up") }
         if status == "failed" { parts.append("Setup failed") }
         if !counts.summary.isEmpty { parts.append(counts.summary) }
         if failingPullRequests > 0 { parts.append("\(failingPullRequests) PR\(failingPullRequests == 1 ? "" : "s") red") }
-        if parts.isEmpty { parts.append(lastActivity.map { "Quiet · \(ago($0, now: now))" } ?? "Quiet") }
-        return parts.joined(separator: " · ")
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     public var tone: Tone { status == "failed" ? .failed : counts.lead }

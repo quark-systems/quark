@@ -2,6 +2,7 @@ import Observation
 import QuarkKit
 import UIKit
 import UserNotifications
+import WidgetKit
 
 /// Notifications on this device: asking for them, having each Quark Cloud send them, and
 /// doing what their buttons say.
@@ -70,6 +71,10 @@ final class Notifications: NSObject {
     func cleared(by userInfo: [AnyHashable: Any]) async {
         guard let sealed = userInfo[PushNote.sealedKey] as? String, let key = PushKey.saved(),
               let note = try? PushNote.open(sealed, with: key), note.about == .clear, let id = note.id else { return }
+        if var glance = Glance.saved() {
+            glance.settle(id)
+            if glance.save() { WidgetCenter.shared.reloadAllTimelines() }
+        }
         let old = await center.deliveredNotifications().filter { PushNote(userInfo: $0.request.content.userInfo)?.id == id }
         center.removeDeliveredNotifications(withIdentifiers: old.map(\.request.identifier))
     }

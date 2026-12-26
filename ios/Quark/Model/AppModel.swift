@@ -4,6 +4,7 @@ import Network
 import Observation
 import QuarkKit
 import UIKit
+import WidgetKit
 
 /// The connections this app has and the one it shows.
 @MainActor
@@ -73,6 +74,14 @@ final class AppModel {
         }
         if let place { opening = place }
         return live
+    }
+
+    /// A widget was tapped.
+    func follow(_ url: URL) async {
+        guard url.scheme == "quark", url.host() == "open", let link = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+        let said = { (name: String) in link.queryItems?.first { $0.name == name }?.value }
+        guard let project = said("project"), let place = Place(link: link.percentEncodedPath, title: said("title") ?? "", project: project) else { return }
+        _ = await show(project: project, opening: place)
     }
 
     /// Looks in what was read on this device, then asks each Quark Cloud: a Project may be new,
@@ -151,6 +160,7 @@ final class AppModel {
         }
         live = next
         save()
+        next.share()
         if isActive { next.start() }
     }
 
@@ -173,6 +183,10 @@ final class AppModel {
             files.remove(Files.name("outbox", h))
         }
         if let next = homes.first, live == nil { open(next) } else { save() }
+        if homes.isEmpty {
+            Glance.forget()
+            WidgetCenter.shared.reloadAllTimelines()
+        }
     }
 
     private func save() {
