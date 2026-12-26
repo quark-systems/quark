@@ -471,9 +471,13 @@ fn is_signed_out_text(text: &str) -> bool {
     let t = text.to_ascii_lowercase();
     t.contains("401")
         || t.contains("not logged in")
+        || t.contains("failed to log in")
         || t.contains("no accounts")
         || t.contains("no active account")
         || t.contains("authentication failed")
+        // Plain `gh auth status` on a revoked/expired token: "The token in
+        // GH_TOKEN is invalid." (Transient causes are classified first.)
+        || (t.contains("token") && t.contains("invalid"))
 }
 
 /// When the last probe confirmed signing in, so a warning can say the last
@@ -1581,6 +1585,9 @@ mod tests {
         );
         assert_eq!(classify_unavailable("HTTP 401: Bad credentials"), None);
         assert!(is_signed_out_text("HTTP 401: Bad credentials"));
+        assert!(is_signed_out_text(
+            "Failed to log in to github.com\n  The token in GH_TOKEN is invalid."
+        ));
         assert!(!is_signed_out_text("HTTP 403: API rate limit exceeded"));
     }
 
