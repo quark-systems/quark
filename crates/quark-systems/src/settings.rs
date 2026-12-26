@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::{AgentConfig, DeliveryPolicy, ReviewLoopSettings, VerificationDriver};
+use crate::{AgentConfig, DeliveryPolicy, MergeRecheck, ReviewLoopSettings, VerificationDriver};
 
 /// Every per-Project switch, read in one call.
 ///
@@ -16,6 +16,10 @@ pub struct ProjectSettings {
     /// Merge this Project's pull requests as soon as they are green, without
     /// asking.
     pub standing_approval: bool,
+    /// When a merge re-checks a finished pull request whose base moved on.
+    pub merge_recheck: MergeRecheck,
+    /// Files left out of the `same_files` comparison.
+    pub merge_recheck_exempt: Vec<String>,
     /// How changes reach a pull request. Chosen when the Project is created;
     /// the engine cannot change it afterwards yet, so it is read-only here.
     pub delivery: DeliveryPolicy,
@@ -125,6 +129,10 @@ pub struct MemorySummary {
 pub struct UpdateProjectSettings {
     /// Turn standing approval on or off.
     pub standing_approval: Option<bool>,
+    /// When a merge re-checks a finished pull request whose base moved on.
+    pub merge_recheck: Option<MergeRecheck>,
+    /// Files left out of the `same_files` comparison, replacing the list.
+    pub merge_recheck_exempt: Option<Vec<String>>,
     /// Turn holdout tests on or off per source. Written to `project.yaml`
     /// in one commit on the Project repo's `main`; the engine takes the new
     /// gates on the daemon's next refresh.

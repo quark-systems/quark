@@ -570,6 +570,50 @@ async fn conflicts_are_listed_only_for_a_conflicting_pr_with_a_clone() {
 }
 
 #[tokio::test]
+async fn a_persons_merge_click_carries_the_recheck_setting() {
+    // A person's Merge click goes through pr_center::merge, which reads
+    // the Project's setting fresh: `same_files` applies there too, not
+    // only to standing approval.
+    let h = harness().await;
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let id = list[0]["id"].as_str().unwrap().to_string();
+    h.store
+        .update_project(
+            &h.project_id,
+            quark_systems::UpdateProject {
+                merge_recheck: Some(quark_systems::MergeRecheck::SameFiles),
+                merge_recheck_exempt: Some(vec!["CHANGELOG.md".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/pull-requests/{id}:merge"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        h.engine.writes(),
+        vec![StubWrite::MergePullRequest {
+            task_id: "ship-pr-center".into(),
+            url: URL.into(),
+            method: None,
+            recheck: quark_systems::MergeRecheck::SameFiles,
+            exempt: vec!["CHANGELOG.md".into()],
+        }]
+    );
+}
+
+#[tokio::test]
 async fn comments_reach_the_owning_worker() {
     let h = harness().await;
     h.center.refresh().await;
@@ -676,6 +720,8 @@ async fn merge_goes_through_the_engine_and_reads_back() {
             task_id: "ship-pr-center".into(),
             url: URL.into(),
             method: Some(MergeMethod::Rebase),
+            recheck: quark_systems::MergeRecheck::Always,
+            exempt: quark_systems::default_merge_recheck_exempt(),
         }]
     );
 
@@ -2241,6 +2287,8 @@ async fn a_pull_request_no_task_owns_merges_through_the_engine() {
             project_id: h.project_id.clone(),
             url: own.into(),
             method: None,
+            recheck: quark_systems::MergeRecheck::Always,
+            exempt: quark_systems::default_merge_recheck_exempt(),
         }]
     );
     h.center.refresh().await;

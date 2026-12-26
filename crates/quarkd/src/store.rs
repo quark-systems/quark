@@ -553,6 +553,8 @@ impl Store {
                 delivery: input.delivery,
                 project_repo_path: None,
                 standing_approval: false,
+                merge_recheck: Default::default(),
+                merge_recheck_exempt: quark_systems::default_merge_recheck_exempt(),
                 merge_targets: Default::default(),
                 archived_at: None,
                 hidden: false,
@@ -730,6 +732,16 @@ impl Store {
             }
             if let Some(on) = input.standing_approval {
                 project.standing_approval = on;
+            }
+            if let Some(mode) = input.merge_recheck {
+                project.merge_recheck = mode;
+            }
+            if let Some(exempt) = input.merge_recheck_exempt {
+                project.merge_recheck_exempt = exempt
+                    .into_iter()
+                    .map(|f| f.trim().to_string())
+                    .filter(|f| !f.is_empty())
+                    .collect();
             }
             if let Some(on) = input.hidden {
                 project.hidden = on;
@@ -2406,6 +2418,21 @@ struct ProjectSpec {
     delivery: Option<DeliveryPolicy>,
     #[serde(default, skip_serializing_if = "is_default")]
     merge_targets: MergeTargets,
+    #[serde(default, skip_serializing_if = "is_default")]
+    merge_recheck: quark_systems::MergeRecheck,
+    #[serde(
+        default = "default_merge_recheck_exempt_spec",
+        skip_serializing_if = "is_default_exempt"
+    )]
+    merge_recheck_exempt: Vec<String>,
+}
+
+fn default_merge_recheck_exempt_spec() -> Vec<String> {
+    quark_systems::default_merge_recheck_exempt()
+}
+
+fn is_default_exempt(v: &[String]) -> bool {
+    *v == default_merge_recheck_exempt_spec()
 }
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
@@ -2419,6 +2446,8 @@ fn spec_json(p: &Project) -> Result<String> {
         dispatch_preset: p.dispatch_preset,
         delivery: p.delivery,
         merge_targets: p.merge_targets.clone(),
+        merge_recheck: p.merge_recheck,
+        merge_recheck_exempt: p.merge_recheck_exempt.clone(),
     })?)
 }
 
@@ -2471,6 +2500,8 @@ fn project_from_row(r: &Row) -> rusqlite::Result<Project> {
         merge_targets: spec.merge_targets,
         project_repo_path: r.get(9)?,
         standing_approval: r.get(10)?,
+        merge_recheck: spec.merge_recheck,
+        merge_recheck_exempt: spec.merge_recheck_exempt,
         archived_at: r.get(11)?,
         hidden: r.get(12)?,
         icon: r.get(13)?,

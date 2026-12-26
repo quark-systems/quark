@@ -165,6 +165,35 @@ impl NativePipeline {
         self.targets.lock().unwrap().insert(project, target);
     }
 
+    /// Fetch the target's base branch and `change.branch` into its checkout,
+    /// as [`Self::worktree`] does, with a time limit and no prompt, so a
+    /// hanging fetch fails instead of blocking the merge that waits on it.
+    /// Used to make the objects a file comparison needs readable locally.
+    pub async fn fetch_target(&self, project: &ProjectId, branch: &str) -> Result<()> {
+        let t = self.target(project)?;
+        let args: [&str; 5] = ["fetch", "--quiet", &t.remote, &t.base, branch];
+        let fetch = git(&t.checkout, &args);
+        // The shared `git` helper has no timeout of its own; bound the fetch
+        // here and keep its stdin closed so a sign-in prompt cannot stall it.
+        match tokio::time::timeout(Duration::from_secs(120), fetch).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(CoreError::Backend(format!(
+                "could not fetch {} and {} from {} into {}: {e}",
+                t.base,
+                branch,
+                t.remote,
+                t.checkout.display()
+            ))),
+            Err(_) => Err(CoreError::Backend(format!(
+                "could not fetch {} and {} from {} into {}: timed out",
+                t.base,
+                branch,
+                t.remote,
+                t.checkout.display()
+            ))),
+        }
+    }
+
     fn target(&self, project: &ProjectId) -> Result<PipelineTarget> {
         self.targets
             .lock()
@@ -793,6 +822,8 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String> {
         // A rebase writes commits; it must not depend on the host's identity.
         .env("GIT_COMMITTER_NAME", "quark")
         .env("GIT_COMMITTER_EMAIL", "quark@localhost")
+        // Never wait on a sign-in prompt: a fetch or rebase fails instead.
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output()

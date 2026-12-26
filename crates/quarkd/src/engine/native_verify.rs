@@ -21,8 +21,8 @@ use quark_systems::{
     TaskState,
 };
 use quark_verify::{
-    Forge, GatesConfig, GuardedMerge, LandRequest, NativePipeline, Outcome, PipelineTarget,
-    RepoGates, StandingApproval,
+    default_recheck_exempt, Forge, GatesConfig, GuardedMerge, LandRequest, MergeRecheck,
+    NativePipeline, Outcome, PipelineTarget, RepoGates, StandingApproval,
 };
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -64,6 +64,30 @@ impl NativeVerify {
         url: &str,
         method: Option<MergeMethod>,
     ) -> Result<(), EngineError> {
+        self.merge_with_recheck(
+            supervisor,
+            ws,
+            task,
+            url,
+            method,
+            MergeRecheck::Always,
+            default_recheck_exempt(),
+        )
+        .await
+    }
+
+    /// [`Self::merge`] with the Project's re-check setting.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn merge_with_recheck(
+        &self,
+        supervisor: &Supervisor,
+        ws: &WorkspaceRef,
+        task: &TaskId,
+        url: &str,
+        method: Option<MergeMethod>,
+        recheck: MergeRecheck,
+        exempt: Vec<String>,
+    ) -> Result<(), EngineError> {
         let project = ProjectId::new(ws.project_id.clone());
         let (record, worker) = supervisor
             .tasks(&project)
@@ -84,7 +108,15 @@ impl NativeVerify {
             )));
         }
         let outcome = self
-            .land(ws, Some(task), worker.assignment.repo.clone(), url, method)
+            .land(
+                ws,
+                Some(task),
+                worker.assignment.repo.clone(),
+                url,
+                method,
+                recheck,
+                exempt,
+            )
             .await?;
         match outcome {
             Outcome::Merged { .. } => {
@@ -116,8 +148,30 @@ impl NativeVerify {
         url: &str,
         method: Option<MergeMethod>,
     ) -> Result<(), EngineError> {
+        self.merge_untasked_with_recheck(
+            ws,
+            url,
+            method,
+            MergeRecheck::Always,
+            default_recheck_exempt(),
+        )
+        .await
+    }
+
+    /// [`Self::merge_untasked`] with the Project's re-check setting.
+    pub async fn merge_untasked_with_recheck(
+        &self,
+        ws: &WorkspaceRef,
+        url: &str,
+        method: Option<MergeMethod>,
+        recheck: MergeRecheck,
+        exempt: Vec<String>,
+    ) -> Result<(), EngineError> {
         let checkout = untasked_checkout(ws, url)?;
-        match self.land(ws, None, checkout.clone(), url, method).await? {
+        match self
+            .land(ws, None, checkout.clone(), url, method, recheck, exempt)
+            .await?
+        {
             Outcome::Merged { .. } | Outcome::AlreadyMerged => {
                 crate::clone_sync::after_merge(checkout);
                 Ok(())
@@ -129,6 +183,7 @@ impl NativeVerify {
     /// One guarded merge of `url` from `checkout`, with the repo's gates,
     /// keeping the run's evidence under the task's (or the coordinator's)
     /// verify directory.
+    #[allow(clippy::too_many_arguments)]
     async fn land(
         &self,
         ws: &WorkspaceRef,
@@ -136,6 +191,8 @@ impl NativeVerify {
         checkout: PathBuf,
         url: &str,
         method: Option<MergeMethod>,
+        recheck: MergeRecheck,
+        recheck_exempt: Vec<String>,
     ) -> Result<Outcome, EngineError> {
         let project = ProjectId::new(ws.project_id.clone());
         let repo_name = checkout
@@ -175,6 +232,8 @@ impl NativeVerify {
                 repo_name,
                 gates: gates.clone(),
                 scratch: dir.clone(),
+                recheck,
+                recheck_exempt,
             })
             .await
             .map_err(core)?;

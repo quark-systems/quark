@@ -2463,6 +2463,7 @@ dependencies = [
  "quark-core",
  "quark-gh",
  "quark-redact",
+ "quark-worktree",
  "serde",
  "serde_json",
  "tempfile",

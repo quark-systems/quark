@@ -55,6 +55,10 @@ export interface Project {
   agent_config?: AgentConfig | null; dispatch_preset?: DispatchPreset | null; delivery?: DeliveryPolicy | null;
   /** PR center: merge this Project's green PRs without asking (the engine's yolo posture). */
   standing_approval?: boolean | null;
+  /** When a merge re-checks a finished PR whose base moved on; absent is `always`. */
+  merge_recheck?: MergeRecheck | null;
+  /** Files left out of the `same_files` comparison; absent is `CHANGELOG.md`. */
+  merge_recheck_exempt?: string[] | null;
   /** Repos whose PRs may merge into branches other than their default (quark#373); absent on older daemons. */
   merge_targets?: MergeTargets | null;
   /** When it was archived: its agents are stopped and it is hidden until unarchived. */
@@ -71,6 +75,8 @@ export interface Project {
 
 /** Repos, by forge path (`owner/repo`), whose PRs may merge into any branch, not only the default (quark#373). */
 export interface MergeTargets { any_branch?: string[] }
+/** When a merge re-checks a finished PR whose base moved on. */
+export type MergeRecheck = "always" | "same_files";
 /** One of a project's repos as its merge settings show it. */
 export interface RepoMergeTarget {
   name: string;

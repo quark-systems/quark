@@ -130,6 +130,7 @@ const PARTS: Record<string, (p: RowProps) => Parts> = {
   holdout: ({ ctx }) => ({ children: <Holdout ctx={ctx} /> }),
   "review-loop": ({ ctx }) => ({ children: <ReviewLoop ctx={ctx} /> }),
   "merge-when-green": ({ ctx }) => ({ control: <MergeWhenGreen project={ctx.project} /> }),
+  "recheck-before-merge": ({ ctx }) => ({ children: <RecheckBeforeMerge ctx={ctx} /> }),
   "merge-targets": ({ ctx }) => ({ children: <MergeTargets project={ctx.project} /> }),
 
   away: ({ ctx }) => ({
@@ -249,6 +250,47 @@ function MergeWhenGreen({ project }: { project: Project }) {
       <Toggle checked={on} disabled={busy} onCheckedChange={(next) => void set(next)} label="Merge pull requests when checks pass"
         testid="merge-when-green-toggle" />
     </span>
+  );
+}
+
+const RECHECK_CHOICES = [
+  { value: "always" as const, label: "Always", help: "Bring the pull request up to date with main and run its checks again before merging. Safest, and the most check rounds." },
+  { value: "same_files" as const, label: "Only when main changed the same files", help: "Merge on the checks the pull request already passed when main changed no file it changes. Files left out, such as CHANGELOG.md, do not count when they merge cleanly. Fewer check rounds; a file in common still gets checked again." },
+];
+
+function RecheckBeforeMerge({ ctx }: { ctx: SettingsCtx }) {
+  const s = ctx.settings;
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [exempt, setExempt] = useState("");
+  const mode = s?.merge_recheck ?? ctx.project.merge_recheck ?? "always";
+  const exemptList = s?.merge_recheck_exempt ?? ctx.project.merge_recheck_exempt ?? ["CHANGELOG.md"];
+  useEffect(() => { setExempt(exemptList.join(", ")); }, [exemptList.join(", ")]);
+  if (!s) return <Loading />;
+  const save = async (change: { merge_recheck?: typeof mode; merge_recheck_exempt?: string[] }) => {
+    setBusy(true); setErr(null);
+    try { ctx.setSettings(await api.updateProjectSettings(ctx.pid, change)); }
+    catch (e) { setErr(errText(e)); } finally { setBusy(false); }
+  };
+  const parsed = exempt.split(",").map((f) => f.trim()).filter(Boolean);
+  const exemptChanged = parsed.join() !== exemptList.join();
+  return (
+    <div className="flex flex-col gap-2" data-testid="recheck-before-merge">
+      {err && <FormError>{err}</FormError>}
+      <Field label="Re-check before a merge" hint={RECHECK_CHOICES.find((c) => c.value === mode)?.help}>
+        <Select value={mode} onValueChange={(v) => void save({ merge_recheck: v as typeof mode })} disabled={busy} aria-label="Re-check before a merge" testid="recheck-before-merge-select">
+          {RECHECK_CHOICES.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
+        </Select>
+      </Field>
+      {mode === "same_files" && (
+        <div className="flex flex-wrap items-center gap-2">
+          <TextInput value={exempt} onChange={(e) => setExempt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && exemptChanged) void save({ merge_recheck_exempt: parsed }); }}
+            aria-label="Files left out of the comparison" data-testid="recheck-before-merge-exempt" className="w-72" placeholder="CHANGELOG.md" />
+          <span className="font-sans text-s text-dim">Files left out of the comparison, separated by commas. They do not count as the same file when they merge cleanly.</span>
+          {exemptChanged && <Button disabled={busy} onClick={() => void save({ merge_recheck_exempt: parsed })} data-testid="recheck-before-merge-exempt-save">Save</Button>}
+        </div>
+      )}
+    </div>
   );
 }
 

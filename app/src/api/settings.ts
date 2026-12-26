@@ -1,7 +1,7 @@
 // The Project dashboard's Settings tab: every per-Project switch in one read.
 
 import { enc, req } from "./client";
-import { AgentConfig, DeliveryPolicy } from "./projects";
+import { AgentConfig, DeliveryPolicy, MergeRecheck } from "./projects";
 import type { FindingSeverity } from "./pullRequests";
 import type { NewSecret, ProjectSecret, ProjectSecrets } from "../secrets";
 
@@ -56,6 +56,10 @@ export interface MemorySummary { entries: number; proposals_to_review: number }
 export interface CompactionSettings { auto: boolean; at_percent: number }
 export interface ProjectSettings {
   project_id: string; standing_approval: boolean;
+  /** Absent from an older daemon: `always`. */
+  merge_recheck?: MergeRecheck;
+  /** Absent from an older daemon: `CHANGELOG.md`. */
+  merge_recheck_exempt?: string[];
   /** Chosen at creation; read-only for now. */
   delivery: DeliveryPolicy;
   agent_config?: AgentConfig | null;
@@ -70,7 +74,8 @@ export interface CloudAccountChoice { id: string; name: string; account: string;
 export interface ProjectCloudAccount { account: string | null; accounts: CloudAccountChoice[]; unavailable?: unknown; region?: string | null }
 export interface HoldoutChange { source: string; enabled: boolean }
 export interface UpdateProjectSettings {
-  standing_approval?: boolean; holdout?: HoldoutChange[]; review_loop?: ReviewLoopSettings; revision?: string | null; compaction?: CompactionSettings;
+  standing_approval?: boolean; merge_recheck?: MergeRecheck; merge_recheck_exempt?: string[];
+  holdout?: HoldoutChange[]; review_loop?: ReviewLoopSettings; revision?: string | null; compaction?: CompactionSettings;
 }
 
 export const settingsApi = {

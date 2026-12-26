@@ -120,6 +120,10 @@ async fn settings_read_every_switch_and_change_holdout_and_standing_approval() {
     let (status, s) = call(&app, "GET", &uri, None).await;
     assert_eq!(status, 200, "{s}");
     assert_eq!(s["standing_approval"], false);
+    // A Project created before the setting existed starts on `always`,
+    // with CHANGELOG.md left out.
+    assert_eq!(s["merge_recheck"], "always");
+    assert_eq!(s["merge_recheck_exempt"], json!(["CHANGELOG.md"]));
     assert_eq!(s["delivery"], "gated");
     assert_eq!(s["agent_config"]["pool"], "max");
     assert_eq!(s["dispatch"]["rules"], 1);
@@ -207,6 +211,27 @@ async fn settings_read_every_switch_and_change_holdout_and_standing_approval() {
         StubWrite::StandingApproval { repos, on: true } if repos == &["app".to_string()]
     )));
     assert!(store.get_project(&project.id).unwrap().standing_approval);
+
+    // The re-check setting round-trips through the settings read.
+    let (status, s) = call(
+        &app,
+        "PATCH",
+        &uri,
+        Some(json!({"merge_recheck": "same_files", "merge_recheck_exempt": ["CHANGELOG.md", "docs/CHANGELOG.md"]})),
+    )
+    .await;
+    assert_eq!(status, 200, "{s}");
+    assert_eq!(s["merge_recheck"], "same_files");
+    assert_eq!(
+        s["merge_recheck_exempt"],
+        json!(["CHANGELOG.md", "docs/CHANGELOG.md"])
+    );
+    let stored = store.get_project(&project.id).unwrap();
+    assert_eq!(stored.merge_recheck, quark_systems::MergeRecheck::SameFiles);
+    assert_eq!(
+        stored.merge_recheck_exempt,
+        vec!["CHANGELOG.md", "docs/CHANGELOG.md"]
+    );
 
     let (status, _) = call(&app, "GET", "/v1/projects/prj_missing/settings", None).await;
     assert_eq!(status, 404);
