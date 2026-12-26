@@ -36,7 +36,7 @@ use quark_dispatch::local::LocalReading;
 use quark_systems::{
     Account, AccountAvailability, AccountChange, AccountChanged, AccountOwner, AccountQuota,
     AccountSource, AgentConfig, AuthState, CreateAccount, EventType, ProviderQuota, QuotaState,
-    QuotaWindow, UpdateAccount,
+    QuotaWindow, SecretPlace, UpdateAccount,
 };
 use serde::Deserialize;
 use time::format_description::well_known::Rfc3339;
@@ -509,12 +509,13 @@ impl Accounts {
                 h.host_token_env()
                     .and_then(|_| host_tokens.get(id).cloned())
             };
+            let key_place = |id: &str| self.secrets.kept(&key_service(id)).map(|k| k.place);
             let default_id = default_account_id(h.id());
             // A kept key signs the default login in wherever quarkd runs.
             let keyed = h.key_env().is_some() && kept.contains(&default_id);
             let (health, launchable) = if keyed {
                 (
-                    kept_key_health(),
+                    kept_key_health(key_place(&default_id)),
                     account_env(h.as_ref(), &default_id, None, true, None)
                         .iter()
                         .all(|(v, _)| self.forwarded.contains(&v.as_str())),
@@ -531,6 +532,7 @@ impl Accounts {
                     availability,
                     removing,
                     health,
+                    key_kept_in: keyed.then(|| key_place(&default_id)).flatten(),
                     quota: quota_for(&default_id),
                     pools: pools.get(&default_id).cloned().unwrap_or_default(),
                     active_tasks: leases.get(&default_id).copied().unwrap_or(0),
@@ -576,7 +578,7 @@ impl Accounts {
                 } else if keyed {
                     (
                         None,
-                        kept_key_health(),
+                        kept_key_health(key_place(&r.id)),
                         account_env(h.as_ref(), &r.id, None, true, r.team_id.as_deref())
                             .iter()
                             .all(|(v, _)| self.forwarded.contains(&v.as_str())),
@@ -619,6 +621,7 @@ impl Accounts {
                     ),
                     config_dir,
                     api_key: keyed,
+                    key_kept_in: keyed.then(|| key_place(&r.id)).flatten(),
                     team_id: r.team_id.clone(),
                     default: false,
                     pools: pools.get(&r.id).cloned().unwrap_or_default(),
@@ -845,9 +848,10 @@ impl Accounts {
         };
         let pools = pools(&input.pools)?;
         let service = key_service(&id);
-        self.secrets.set(&service, &key).await.map_err(|e| {
-            AccountError::Invalid(format!("could not keep the key in the Keychain: {e}"))
-        })?;
+        self.secrets
+            .set(&service, &key)
+            .await
+            .map_err(|e| AccountError::Invalid(format!("could not keep the key: {e}")))?;
         let row = AccountRow {
             id: id.clone(),
             harness: h.id().into(),
@@ -876,9 +880,7 @@ impl Accounts {
         self.secrets
             .set(&key_service(id), &key)
             .await
-            .map_err(|e| {
-                AccountError::Invalid(format!("could not keep the key in the Keychain: {e}"))
-            })?;
+            .map_err(|e| AccountError::Invalid(format!("could not keep the key: {e}")))?;
         let (store, id2, at) = (self.store.clone(), id.to_string(), now_rfc3339());
         blocking(move || store.set_default_account_key(&id2, true, &at)).await?;
         tracing::info!(account = %id, harness = %h, "kept an API key for the default account");
@@ -894,7 +896,7 @@ impl Accounts {
         let (store, id2, at) = (self.store.clone(), id.to_string(), now_rfc3339());
         blocking(move || store.set_default_account_key(&id2, false, &at)).await?;
         if let Err(e) = self.secrets.delete(&key_service(id)).await {
-            tracing::warn!(account = %id, error = %e, "could not remove the account's key from the Keychain");
+            tracing::warn!(account = %id, error = %e, "could not remove the account's key from where it is kept");
         }
         self.announce(id, AccountChange::Updated).await;
         self.get(id).await
@@ -1021,7 +1023,7 @@ impl Accounts {
                 .find(|r| &r.id == id && r.key_service().is_some())
             {
                 if let Err(e) = self.secrets.delete(&key_service(&r.id)).await {
-                    tracing::warn!(account = %id, error = %e, "could not remove the account's key from the Keychain");
+                    tracing::warn!(account = %id, error = %e, "could not remove the account's key from where it is kept");
                 }
             }
         }
@@ -1056,7 +1058,7 @@ impl Accounts {
             .await;
         if account.api_key && !account.default {
             if let Err(e) = self.secrets.delete(&key_service(&account.id)).await {
-                tracing::warn!(account = %account.id, error = %e, "could not remove the account's key from the Keychain");
+                tracing::warn!(account = %account.id, error = %e, "could not remove the account's key from where it is kept");
             }
         }
     }
@@ -1633,10 +1635,17 @@ fn keep_last_reading(last: &AccountQuota, new: AccountQuota, now: OffsetDateTime
 }
 
 /// The health of an account that signs in with a key Quark keeps.
-fn kept_key_health() -> quark_systems::HarnessAuth {
+fn kept_key_health(place: Option<SecretPlace>) -> quark_systems::HarnessAuth {
+    let place = match place {
+        Some(SecretPlace::Keyring) => " in the system keyring",
+        Some(SecretPlace::File) => " in Quark's sealed file",
+        Some(SecretPlace::Managed) => " in the Quark Cluster's secret store",
+        Some(SecretPlace::Keychain) => " in the Keychain",
+        None => "",
+    };
     quark_systems::HarnessAuth {
         state: AuthState::Configured,
-        detail: "API key kept in the Keychain".into(),
+        detail: format!("API key kept{place}"),
     }
 }
 

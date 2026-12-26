@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use utoipa::{IntoParams, ToSchema};
 
-use super::{db, ApiError, AppState};
+use super::{db, ensure_secrets, ApiError, AppState};
 use crate::account_change::{self, ProjectProfiles};
 use crate::runtime::DaemonRuntime;
 use crate::{classifier, crew_dispatch, project_repo};
@@ -101,17 +101,6 @@ fn ensure_kept_here(harness: &str) -> Result<(), ApiError> {
             StatusCode::CONFLICT,
             crate::person_agents::KEPT_WITH_ACCOUNT,
             "on Quark Cloud this sign-in is kept with your account: connect it under Your agents",
-        ));
-    }
-    Ok(())
-}
-
-fn ensure_keychain(rt: &DaemonRuntime) -> Result<(), ApiError> {
-    if !rt.capabilities.keychain {
-        return Err(ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "keychain_disabled",
-            "local Keychain storage is disabled in this environment",
         ));
     }
     Ok(())
@@ -220,7 +209,7 @@ pub async fn create(
         ensure_kept_here(input.harness.trim())?;
     }
     if keyed {
-        ensure_keychain(&rt)?;
+        ensure_secrets(&rt)?;
     }
     let mut account = state.accounts.create(input).await?;
     // On a Quark Cluster the sign-in is the caller's own: only their
@@ -309,7 +298,7 @@ pub async fn keychain_grant(
     claims: Option<Extension<Claims>>,
     Path(id): Path<String>,
 ) -> Result<Json<Account>, ApiError> {
-    ensure_keychain(&rt)?;
+    ensure_secrets(&rt)?;
     ensure_may_change(&state, claims.as_deref(), &id).await?;
     Ok(Json(state.accounts.grant_keychain(&id).await?))
 }
@@ -339,7 +328,7 @@ pub async fn set_key(
     Json(input): Json<SetAccountKey>,
 ) -> Result<Json<Account>, ApiError> {
     ensure_may_change(&state, claims.as_deref(), &id).await?;
-    ensure_keychain(&rt)?;
+    ensure_secrets(&rt)?;
     let harness = state.accounts.get(&id).await?.harness;
     ensure_allowed(&harness, crate::agent_policies::Way::ApiKey)?;
     ensure_kept_here(&harness)?;
@@ -373,7 +362,7 @@ pub async fn clear_key(
     claims: Option<Extension<Claims>>,
 ) -> Result<Json<Account>, ApiError> {
     ensure_may_change(&state, claims.as_deref(), &id).await?;
-    ensure_keychain(&rt)?;
+    ensure_secrets(&rt)?;
     Ok(Json(state.accounts.clear_default_key(&id).await?))
 }
 
@@ -401,7 +390,7 @@ pub async fn set_host_token(
     Json(input): Json<quark_systems::SetCredential>,
 ) -> Result<Json<Account>, ApiError> {
     ensure_may_change(&state, claims.as_deref(), &id).await?;
-    ensure_keychain(&rt)?;
+    ensure_secrets(&rt)?;
     let harness = state.accounts.get(&id).await?.harness;
     ensure_allowed(&harness, crate::agent_policies::Way::Subscription)?;
     ensure_kept_here(&harness)?;
@@ -430,7 +419,7 @@ pub async fn clear_host_token(
     claims: Option<Extension<Claims>>,
 ) -> Result<Json<Account>, ApiError> {
     ensure_may_change(&state, claims.as_deref(), &id).await?;
-    ensure_keychain(&rt)?;
+    ensure_secrets(&rt)?;
     Ok(Json(state.accounts.clear_host_token(&id).await?))
 }
 
@@ -802,6 +791,7 @@ mod tests {
             label: "Mine".into(),
             config_dir: None,
             api_key: true,
+            key_kept_in: None,
             team_id: None,
             default: false,
             pools: vec![],

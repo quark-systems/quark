@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { api, ApiError } from "../api";
 import {
-  clashWith, envProblem, hostMatches, hostProblem, PRESETS, SENT_AS, sentAsOf, usedLine, workerSees,
+  clashWith, envProblem, hostMatches, hostProblem, oldCopiesText, PLACE, PRESETS, secretsOffText, SENT_AS, sentAsOf, usedLine, workerSees,
   type NewSecret, type ProjectSecret, type ProjectSecrets as Data, type SentAs,
 } from "../secrets";
 import { Banner, Button, Dialog, Field, Icon, IconButton, Menu, OptionCards, SecretField, Select, StatePill, TextInput, TokenInput, useToast } from "../ui";
@@ -44,11 +44,17 @@ export function ProjectSecrets({ pid, projectName }: { pid: string; projectName:
   if (failed) return <span className="font-sans text-s text-dim">This Quark can't keep secrets yet.</span>;
   if (!data) return <span className="font-sans text-s text-dim">Loading…</span>;
   const local = data.where === "local";
+  const { storage } = data;
+  // A secret at the edge needs no store here, but the daemon takes none while its own is off.
+  const off = !!storage && !storage.place;
+  const oldCopies = oldCopiesText(storage?.old_copies);
 
   return (
     <div className="flex flex-col gap-2.5 font-sans" data-testid="project-secrets">
       {!data.rules.allowed && <Banner tone="neutral" title="Your org doesn't allow custom secrets.">An admin can turn them on in the console, under Connections.</Banner>}
-      {data.rules.allowed && data.secrets.length === 0 && (
+      {off && <Banner tone="neutral" title="This Quark doesn't store secrets." testid="secrets-off">{secretsOffText(storage.off)}</Banner>}
+      {storage?.problem && <Banner tone="warn" title="Workers that need a secret Quark can't read don't start." testid="secrets-problem">{`${storage.problem[0].toUpperCase()}${storage.problem.slice(1)}.`}</Banner>}
+      {data.rules.allowed && !off && data.secrets.length === 0 && (
         <div className={box}>
           <div className={rowClass} data-testid="secrets-empty">
             <span className="grid size-7 flex-none place-items-center text-dim"><Icon name="lock" size={18} /></span>
@@ -70,25 +76,26 @@ export function ProjectSecrets({ pid, projectName }: { pid: string; projectName:
               <span className="grid size-7 flex-none place-items-center text-dim"><Icon name="lock" size={18} /></span>
               <div className="flex min-w-[200px] flex-1 flex-col">
                 <span className="flex min-w-0 items-baseline gap-2"><span className="truncate font-semibold">{s.name}</span><span className="truncate font-mono text-s text-dim">{s.env}</span></span>
-                <span className="text-s text-dim wrap-anywhere">{[usedLine(s), usedAgo(s.last_used)].join(" · ")}</span>
+                <span className="text-s text-dim wrap-anywhere">{[usedLine(s), s.kept_in ? `kept in ${PLACE[s.kept_in]}` : null, usedAgo(s.last_used)].filter(Boolean).join(" · ")}</span>
               </div>
-              <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
+              {!off && <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
                 {s.mode === "edge" ? <StatePill state="done" label="Added at the edge" /> : <StatePill state="warn" label={local || data.rules.value_mode ? "Real value" : "Off: real value not allowed"} />}
                 <Button kind="quiet" onClick={() => setEditing({ secret: s, valueOnly: true })} aria-label={`Replace the value of ${s.name}`}>Replace value</Button>
                 <Menu label={`More for ${s.name}`} align="end" groups={[
                   { actions: [{ label: "Edit…", testid: "secret-edit", onSelect: () => setTimeout(() => setEditing({ secret: s }), 0) }] },
                   { actions: [{ label: `Remove ${s.name}…`, danger: true, testid: "secret-remove", onSelect: () => setTimeout(() => setRemoving(s), 0) }] },
                 ]} trigger={<IconButton label={`More for ${s.name}`}><Icon name="more" size={16} /></IconButton>} />
-              </div>
+              </div>}
             </div>
           ))}
-          {data.rules.allowed && (
+          {data.rules.allowed && !off && (
             <div className="flex items-center px-3 py-2">
               <Button kind="quiet" onClick={() => setEditing({ secret: null })} data-testid="secret-add"><Icon name="plus" size={14} />Add a secret</Button>
             </div>
           )}
         </div>
       )}
+      {oldCopies && <span className="text-s text-dim" data-testid="secrets-old-copies">{oldCopies}</span>}
       {editing && (
         <SecretDialog pid={pid} projectName={projectName} secret={editing.secret} preset={editing.preset} valueOnly={editing.valueOnly} data={data}
           onClose={() => setEditing(null)}
@@ -109,6 +116,7 @@ function SecretDialog({ pid, projectName, secret, preset, valueOnly, data, onClo
 }) {
   const { rules, secrets: all } = data;
   const local = data.where === "local";
+  const keptIn = PLACE[data.storage?.place ?? "keychain"];
   const start = PRESETS.find((p) => p.id === preset);
   const [from, setFrom] = useState(start?.id ?? (secret ? "custom" : ""));
   const [name, setName] = useState(secret?.name ?? start?.name ?? "");
@@ -182,7 +190,7 @@ function SecretDialog({ pid, projectName, secret, preset, valueOnly, data, onClo
           </div>
           {local ? (
             <Banner tone="info" title="Workers get the real value.">
-              Local projects have no edge to add the key on the way out, so the agent can read it. Quark keeps it in your Keychain and hides it in transcripts.
+              Local projects have no edge to add the key on the way out, so the agent can read it. Quark keeps it in {keptIn} and hides it in transcripts.
             </Banner>
           ) : (
             <Field label="How agents get it" group>
@@ -222,7 +230,7 @@ function SecretDialog({ pid, projectName, secret, preset, valueOnly, data, onClo
       <div className="flex flex-col gap-1.5">
         <span className="font-medium">{secret ? "New value" : "Value"}</span>
         <SecretField label={`The value of ${name || "the secret"}`} value={value} onChange={(v) => { setValue(v); setRefused(null); }} state={refused ? "error" : "idle"} error={refused} testid="secret-value" />
-        <span className="text-s text-dim">{secret && !valueOnly ? "Leave it empty to keep the saved value. " : ""}{local ? "Kept in your Keychain for this project only." : (edge ? "Sealed at your Quark Cluster's edge, for this project only." : "Kept sealed by your Quark Cluster, for this project only.")} You won't see it again.</span>
+        <span className="text-s text-dim">{secret && !valueOnly ? "Leave it empty to keep the saved value. " : ""}{local ? `Kept in ${keptIn}, for this project only.` : (edge ? "Sealed at your Quark Cluster's edge, for this project only." : "Kept sealed by your Quark Cluster, for this project only.")} You won't see it again.</span>
       </div>
       {!valueOnly && (
         <div className="flex flex-col gap-1 rounded-m border border-line bg-surface-1 px-3 py-2.5" data-testid="secret-preview">

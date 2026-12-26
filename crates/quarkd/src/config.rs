@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use quark_systems::{Capabilities, SecretsKind};
+use quark_systems::{Capabilities, SecretsKind, SecretsOff};
 
 use crate::engine::{EngineAdapter, StubEngine};
 
@@ -87,15 +87,48 @@ impl Config {
         self.hosted || self.hosted_listen.is_some()
     }
 
+    /// Where this daemon keeps secrets, or why it keeps none. `os` is
+    /// `std::env::consts::OS`.
+    ///
+    /// A core keeps them in its managed store. Elsewhere `disable_keychain`
+    /// decides when it is set. By default secrets are kept on macOS (the
+    /// Keychain) and Linux (the system keyring or a sealed file), except:
+    ///
+    /// - A hosted listener that checks no caller: whoever reaches it could
+    ///   set a Project's secrets.
+    /// - A hosted quarkd on macOS: the Keychain can ask on the Mac's screen,
+    ///   where nobody may be looking, so it takes an explicit choice.
+    fn secrets(&self, os: &str) -> Result<SecretsKind, SecretsOff> {
+        let kind = match os {
+            _ if self.remote.is_some() => Ok(SecretsKind::Managed),
+            "macos" => Ok(SecretsKind::Keychain),
+            "linux" => Ok(SecretsKind::Local),
+            _ => Err(SecretsOff::Unsupported),
+        };
+        match self.disable_keychain {
+            Some(true) => return Err(SecretsOff::Disabled),
+            Some(false) => return kind,
+            None if self.remote.is_some() => return kind,
+            None => {}
+        }
+        let unchecked = self.hosted_listen.is_some()
+            && self.hosted_auth == crate::hosted_auth::HostedAuth::Unset;
+        match kind {
+            Ok(_) if unchecked => Err(SecretsOff::HostedUnchecked),
+            Ok(SecretsKind::Keychain) if self.is_hosted() => Err(SecretsOff::HostedMacos),
+            kind => kind,
+        }
+    }
+
     /// Effective feature capabilities advertised on `/v1/health` and enforced by `quarkd`.
     pub fn capabilities(&self) -> Capabilities {
+        self.capabilities_on(std::env::consts::OS)
+    }
+
+    fn capabilities_on(&self, os: &str) -> Capabilities {
         let hosted = self.is_hosted();
         let core = self.remote.is_some();
-        // Cores use Secrets Manager. Otherwise, the Keychain is only
-        // available by default for local macOS installs.
-        let keychain_disabled = self
-            .disable_keychain
-            .unwrap_or(!core && (hosted || !cfg!(target_os = "macos")));
+        let secrets = self.secrets(os);
         let sandbox_disabled = self.disable_sandbox.unwrap_or(hosted);
         // A core's app and QuarkBar update from the Mac they run on, and a
         // core has no local tool to import from.
@@ -114,15 +147,8 @@ impl Config {
                 DEFAULT_DESKTOP_EDITOR_URL.to_string()
             }),
         };
-        let secrets = if keychain_disabled {
-            SecretsKind::None
-        } else if core {
-            SecretsKind::Managed
-        } else {
-            SecretsKind::Keychain
-        };
         Capabilities {
-            keychain: !keychain_disabled,
+            keychain: secrets.is_ok(),
             sandbox: !sandbox_disabled,
             updates: !updates_disabled,
             hosts: !hosts_disabled,
@@ -132,7 +158,8 @@ impl Config {
             // core (in an actor) keeps them, admin-only.
             shells: !core || hosted,
             local_paths: !hosted && !core,
-            secrets,
+            secrets: secrets.unwrap_or(SecretsKind::None),
+            secrets_off: secrets.err(),
         }
     }
 
@@ -298,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hosted_workspace_has_shells_but_no_local_paths_or_secrets() {
+    fn a_hosted_workspace_has_shells_but_no_local_paths() {
         let c = Config {
             hosted: true,
             ..config()
@@ -306,11 +333,59 @@ mod tests {
         .capabilities();
         assert!(c.shells);
         assert!(!c.local_paths);
-        assert_eq!(c.secrets, SecretsKind::None);
         assert_eq!(
             c.editor_url_template.as_deref(),
             Some(DEFAULT_HOSTED_EDITOR_URL)
         );
+    }
+
+    #[test]
+    fn where_secrets_are_kept_per_system_and_mode() {
+        use crate::hosted_auth::HostedAuth;
+        let local = config();
+        let hosted = Config {
+            hosted: true,
+            hosted_listen: Some(SocketAddr::from(([0, 0, 0, 0], 8080))),
+            hosted_auth: HostedAuth::TrustGateway,
+            ..config()
+        };
+        let unchecked = Config {
+            hosted_auth: HostedAuth::Unset,
+            ..hosted.clone()
+        };
+        let core = Config {
+            remote: Some(remote()),
+            ..config()
+        };
+        let set = |c: &Config, disable: bool| Config {
+            disable_keychain: Some(disable),
+            ..c.clone()
+        };
+        let kept = Ok::<_, SecretsOff>;
+        for (c, os, want) in [
+            (&local, "linux", kept(SecretsKind::Local)),
+            (&hosted, "linux", kept(SecretsKind::Local)),
+            (&unchecked, "linux", Err(SecretsOff::HostedUnchecked)),
+            (&local, "macos", kept(SecretsKind::Keychain)),
+            (&hosted, "macos", Err(SecretsOff::HostedMacos)),
+            (&local, "windows", Err(SecretsOff::Unsupported)),
+            (&core, "linux", kept(SecretsKind::Managed)),
+            (&core, "macos", kept(SecretsKind::Managed)),
+            // The setting wins either way.
+            (&set(&local, true), "linux", Err(SecretsOff::Disabled)),
+            (&set(&hosted, true), "linux", Err(SecretsOff::Disabled)),
+            (&set(&local, true), "macos", Err(SecretsOff::Disabled)),
+            (&set(&core, true), "linux", Err(SecretsOff::Disabled)),
+            (&set(&unchecked, false), "linux", kept(SecretsKind::Local)),
+            (&set(&hosted, false), "macos", kept(SecretsKind::Keychain)),
+            (&set(&local, false), "windows", Err(SecretsOff::Unsupported)),
+        ] {
+            assert_eq!(c.secrets(os), want, "{os} {c:?}");
+            let caps = c.capabilities_on(os);
+            assert_eq!(caps.keychain, want.is_ok());
+            assert_eq!(caps.secrets, want.unwrap_or(SecretsKind::None));
+            assert_eq!(caps.secrets_off, want.err());
+        }
     }
 
     #[test]

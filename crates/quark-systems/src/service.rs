@@ -28,7 +28,8 @@ pub const FEATURES: &[&str] = &["compat", "idempotency_key", "update"];
 /// variables, and the web app reads these flags to hide unavailable controls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Capabilities {
-    /// Whether API keys and tokens can be stored in the local Keychain.
+    /// Whether this daemon stores API keys, tokens and Projects' secrets;
+    /// `secrets` says where. Named for the first store, the macOS Keychain.
     #[serde(default = "default_true")]
     pub keychain: bool,
     /// Whether the loopback HTML artifact preview sandbox is running.
@@ -58,10 +59,14 @@ pub struct Capabilities {
     /// hosted workspace and on a Quark Cluster core.
     #[serde(default = "default_true")]
     pub local_paths: bool,
-    /// Where API keys and tokens are kept: the macOS Keychain, a managed
-    /// secret store (a Quark Cluster's Secrets Manager), or nowhere.
+    /// Where API keys and tokens are kept: the macOS Keychain, this Linux
+    /// machine, a managed secret store (a Quark Cluster's Secrets Manager),
+    /// or nowhere.
     #[serde(default)]
     pub secrets: SecretsKind,
+    /// Why nothing is kept, when `secrets` is `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets_off: Option<SecretsOff>,
 }
 
 /// Where a daemon keeps API keys and tokens ([`Capabilities::secrets`]).
@@ -70,8 +75,99 @@ pub struct Capabilities {
 pub enum SecretsKind {
     #[default]
     Keychain,
+    /// On this Linux machine: the system keyring when it is unlocked, else
+    /// a sealed file in the Quark home.
+    Local,
     Managed,
     None,
+}
+
+/// Why a daemon keeps no secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretsOff {
+    /// `--disable-keychain` (`QUARKD_DISABLE_KEYCHAIN`).
+    Disabled,
+    /// The hosted listener checks no caller, so anyone who reaches it could
+    /// set secrets.
+    HostedUnchecked,
+    /// A hosted quarkd on macOS uses the Keychain only when told to.
+    HostedMacos,
+    /// Quark has no secret store on this system.
+    Unsupported,
+}
+
+impl std::fmt::Display for SecretsOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Disabled => {
+                "this Quark is set not to store secrets (--disable-keychain or \
+                 QUARKD_DISABLE_KEYCHAIN)"
+            }
+            Self::HostedUnchecked => {
+                "this Quark stores no secrets because its hosted listener checks no caller; start \
+                 quarkd with --hosted-oidc-issuer, or with --hosted-trust-gateway when a gateway \
+                 checks them"
+            }
+            Self::HostedMacos => {
+                "a hosted Quark on macOS stores no secrets unless quarkd starts with \
+                 --disable-keychain=false, which uses the login Keychain"
+            }
+            Self::Unsupported => "Quark can't store secrets on this system",
+        })
+    }
+}
+
+/// Which store has a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretPlace {
+    /// The macOS login Keychain.
+    Keychain,
+    /// The Linux system keyring (the freedesktop Secret Service).
+    Keyring,
+    /// The sealed file in the Quark home.
+    File,
+    /// A Quark Cluster's secret store.
+    Managed,
+}
+
+/// The system keyring as Quark finds it, never asking for it to be unlocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyringState {
+    Unlocked,
+    Locked,
+    /// No session bus, no keyring service on it, or no default keyring.
+    Absent,
+    /// It is there but doesn't answer as it should.
+    Failing,
+}
+
+/// Where a daemon keeps secrets now.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SecretStorage {
+    /// Where a value saved now goes; none when storage is off.
+    pub place: Option<SecretPlace>,
+    /// Why storage is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off: Option<SecretsOff>,
+    /// On Linux, the system keyring's state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring: Option<KeyringState>,
+    /// On Linux, the sealed file's path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// How many secrets of this Quark are in the system keyring.
+    #[serde(default)]
+    pub in_keyring: usize,
+    /// How many replaced or removed values may still be in the system
+    /// keyring, because it couldn't be reached. Quark deletes them once it can.
+    #[serde(default)]
+    pub old_copies: usize,
+    /// Why some saved secrets can't be read now, and what to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 impl Default for Capabilities {
@@ -86,6 +182,7 @@ impl Default for Capabilities {
             shells: true,
             local_paths: true,
             secrets: SecretsKind::Keychain,
+            secrets_off: None,
         }
     }
 }

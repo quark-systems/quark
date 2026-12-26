@@ -4,19 +4,61 @@
 // Cluster's edge swaps in the real value on requests to the allowed hosts only, so the agent never
 // holds it. For a tool the edge can't serve (it signs with the key, or sends it in a URL), the
 // project can use the weaker "real value" mode; an org can forbid that. A local project has no
-// edge: its workers get the real value from the Keychain. The rules and helpers here are shared by
+// edge: its workers get the real value from where Quark keeps it. The rules and helpers here are shared by
 // project Settings (components/ProjectSecrets) and the console's org policy.
+
+import type { SecretPlace, SecretsKind, SecretsOff } from "./api/projects";
 
 /** One of a project's secrets. Quark keeps the rules and the last 4 characters, never shows the value. */
 export interface ProjectSecret {
   id: string; name: string; env: string; hosts: string[]; header: string; prefix: string;
   mode: "edge" | "value"; hint: string; since: string; last_used?: string | null;
+  /** Which store has the value; null at the edge, or when the store has lost it. */
+  kept_in?: SecretPlace | null;
+  /** An earlier value may still be in the system keyring; Quark deletes it once it can. */
+  old_copy?: boolean;
+}
+/** Where Quark keeps values now; `place` null when it keeps none. Absent from an older Quark. */
+export interface SecretStorage {
+  place: SecretPlace | null; off?: SecretsOff | null;
+  keyring?: "unlocked" | "locked" | "absent" | "failing" | null; file?: string | null;
+  in_keyring?: number; old_copies?: number;
+  /** Why some saved secrets can't be read now, and what to do. */
+  problem?: string | null;
 }
 /** What the project's org allows. hosts null = any host. */
 export interface SecretRules { allowed: boolean; value_mode: boolean; hosts: string[] | null; blocked: string[] }
 /** GET /v1/projects/{id}/secrets. where: "cloud" has the edge; "local" gives workers the value. */
-export interface ProjectSecrets { secrets: ProjectSecret[]; rules: SecretRules; where: "local" | "cloud" }
-export type NewSecret = Omit<ProjectSecret, "id" | "hint" | "since" | "last_used"> & { value?: string };
+export interface ProjectSecrets { secrets: ProjectSecret[]; rules: SecretRules; where: "local" | "cloud"; storage?: SecretStorage }
+export type NewSecret = Omit<ProjectSecret, "id" | "hint" | "since" | "last_used" | "kept_in" | "old_copy"> & { value?: string };
+
+/** A store as copy names it, after "in". */
+export const PLACE: Record<SecretPlace, string> = {
+  keychain: "your Keychain",
+  keyring: "the system keyring on Quark's machine",
+  file: "a sealed file on Quark's machine",
+  managed: "the Quark Cluster's secret store",
+};
+
+/** Where a new key or token goes, after "in", from what the daemon says it has. */
+export function secretsHome(kind: SecretsKind | undefined): string {
+  if (kind === "managed") return PLACE.managed;
+  return kind === "local" ? "the system keyring or a sealed file on Quark's machine" : PLACE.keychain;
+}
+
+/** Why this Quark stores no secrets, and who can change that. */
+export function secretsOffText(why: SecretsOff | null | undefined): string {
+  if (why === "hosted_unchecked") return "Nothing checks who opens it, so anyone who reaches its address could change them. Whoever runs it can set up sign-in.";
+  if (why === "hosted_macos") return "A hosted Quark on a Mac stores none until whoever runs it turns that on.";
+  if (why === "unsupported") return "Quark can't store them on this system.";
+  return "Whoever runs it turned that off, and can turn it on again.";
+}
+
+/** What is left of replaced and removed values, or null. */
+export function oldCopiesText(n: number | undefined): string | null {
+  if (!n) return null;
+  return `${n === 1 ? "One replaced or removed value" : `${n} replaced or removed values`} may still be in the system keyring, which Quark can't open now. Quark deletes ${n === 1 ? "it" : "them"} once the keyring is unlocked.`;
+}
 
 /** Ways a tool sends its key, as the edge can put it back: a whole header, after a prefix. */
 export const SENT_AS = [

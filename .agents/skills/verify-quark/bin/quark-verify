@@ -189,6 +189,9 @@ EOF
       if [ "$engine" = native ]; then
         printf 'export TREEHOUSE_ROOT=%q\n' "$inst/treehouse"
       fi
+      # No session bus, so secrets go to the run's home and never to the
+      # person's own keyring. --env DBUS_SESSION_BUS_ADDRESS=... names another.
+      printf 'export DBUS_SESSION_BUS_ADDRESS=%q\n' "unix:path=$inst/no-session-bus"
       # --env settings are part of the script, so a restart keeps them.
       local e
       for e in ${envs[@]+"${envs[@]}"}; do printf 'export %s=%q\n' "${e%%=*}" "${e#*=}"; done

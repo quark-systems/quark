@@ -58,6 +58,23 @@ mod update;
 
 use std::sync::Arc;
 
+/// Refuses a change to a kept secret while this daemon keeps none, saying
+/// why. The code is from when the Keychain was the only store.
+fn ensure_secrets(rt: &crate::runtime::DaemonRuntime) -> Result<(), ApiError> {
+    if rt.capabilities.keychain {
+        return Ok(());
+    }
+    let why = rt
+        .capabilities
+        .secrets_off
+        .unwrap_or(quark_systems::SecretsOff::Disabled);
+    Err(ApiError::new(
+        axum::http::StatusCode::NOT_IMPLEMENTED,
+        "keychain_disabled",
+        why.to_string(),
+    ))
+}
+
 use crate::chat::CoordinatorInput;
 use crate::engine::EngineAdapter;
 use crate::harness::HarnessRegistry;

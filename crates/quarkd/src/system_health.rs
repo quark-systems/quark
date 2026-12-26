@@ -14,6 +14,8 @@
 //! - **Accounts**: an enabled account that is signed out or out of quota.
 //! - **Memory** of a hosted Quark: a warning from 80%, and no new work from
 //!   90% ([`crate::memory_guard`]).
+//! - **Secrets**: saved ones that can't be read now, because the system
+//!   keyring is locked or the sealed file's key is gone.
 //! - **This machine**: a required setup check that is missing (the same
 //!   checks as Setup and `quarkd doctor`) and low disk, read at most every
 //!   [`SETUP_EVERY`].
@@ -192,6 +194,8 @@ pub struct Inputs {
     pub hosted: bool,
     /// How full a hosted Quark's memory is.
     pub memory: Option<Memory>,
+    /// Where secrets are kept, and what is wrong with it.
+    pub secrets: quark_systems::SecretStorage,
 }
 
 fn parse(ts: &str) -> Option<OffsetDateTime> {
@@ -218,6 +222,7 @@ pub fn fold(i: Inputs) -> SystemHealth {
     workers(&i, now, &mut checks);
     starts(&i, &mut checks);
     accounts(&i, &mut checks);
+    secrets(&i, &mut checks);
     machine(&i, &mut checks);
     memory(&i, &mut checks);
     fold_checks(checks, &fmt(now))
@@ -588,6 +593,33 @@ fn machine(i: &Inputs, out: &mut Vec<HealthCheck>) {
     }
 }
 
+fn secrets(i: &Inputs, out: &mut Vec<HealthCheck>) {
+    let Some(problem) = &i.secrets.problem else {
+        return;
+    };
+    out.push(HealthCheck {
+        id: "secrets.unreadable".into(),
+        area: "machine".into(),
+        state: HealthState::NeedsYou,
+        // Only what uses one of them: other workers start as always.
+        blocks_work: false,
+        title: "Quark can't read some of its saved secrets, so workers that need them don't start."
+            .into(),
+        summary: format!("{}.", capitalized(problem.trim_end_matches('.'))),
+        detail: None,
+        since: None,
+        projects: Vec::new(),
+        action: None,
+    });
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
 fn memory(i: &Inputs, out: &mut Vec<HealthCheck>) {
     let Some(m) = i.memory.filter(|m| m.share() >= memory_guard::WARN) else {
         return;
@@ -742,6 +774,7 @@ impl Probe {
             .await
             .unwrap_or_default();
         let setup = self.setup(fresh).await;
+        let secrets = self.accounts.credentials().secrets().storage().await;
         fold(Inputs {
             now: Some(now),
             hosts,
@@ -751,6 +784,7 @@ impl Probe {
             setup: Some(setup),
             hosted: self.hosted,
             memory: self.memory.as_ref().and_then(|m| m.read()),
+            secrets,
         })
     }
 }
@@ -944,6 +978,24 @@ mod tests {
             c.detail.as_deref(),
             Some("worker host not connected; no host has room")
         );
+    }
+
+    #[test]
+    fn unreadable_secrets_need_a_person_and_stop_no_one_else() {
+        let h = fold(Inputs {
+            now: Some(now()),
+            secrets: quark_systems::SecretStorage {
+                problem: Some("the system keyring is locked. Unlock it".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(h.level, HealthLevel::Degraded);
+        let c = &h.checks[0];
+        assert_eq!(c.id, "secrets.unreadable");
+        assert_eq!(c.state, HealthState::NeedsYou);
+        assert!(!c.blocks_work);
+        assert_eq!(c.summary, "The system keyring is locked. Unlock it.");
     }
 
     #[test]

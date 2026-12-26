@@ -98,7 +98,9 @@ describe("single-account and key harnesses", () => {
   });
   it("says where each login is", () => {
     expect(whereText({ ...account("acc_1", "bob"), config_dir: null, api_key: true, team_id: "t-7" }))
-      .toBe("API key in the Keychain, team t-7");
+      .toBe("API key in your Keychain, team t-7");
+    expect(whereText({ ...account("acc_1", "bob"), config_dir: null, api_key: true, key_kept_in: "file" }))
+      .toBe("API key in a sealed file on Quark's machine");
     expect(whereText({ ...account("default-kiro", "kiro"), config_dir: null })).toBe("the harness's own login");
     expect(whereText(account("acc_2", "claude-code"))).toBe("/a/acc_2");
     expect(whereText({ ...account("acc_3", "claude-code"), config_dir: null, token: true, host_token: { hint: "9876", set_at: "2026-12-10T00:00:00Z" } }))

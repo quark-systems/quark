@@ -97,6 +97,8 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: setup token (except when naming the command), OAuth token, credential.
 - **GitHub token**: the token a project's workers on worker hosts clone, push and open PRs with, set in the project's Settings and used by no other project. Only its last four characters are shown.
   _Avoid_: PAT, access token, credential.
+- **Secret**: a value Quark keeps for one project and gives its workers under a variable name. Copy says where each one is: **your Keychain** (a Mac), **the system keyring** or **a sealed file** on Quark's machine (Linux), or **the Quark Cluster's secret store**.
+  _Avoid_: credential, vault, local storage, encrypted storage; "Keychain" on Linux.
 
 - **Dispatch** (app menu, under Projects): the app-wide dispatch rules every project follows until you save rules for it; then they are the project's own until **Reset to defaults**. Until you save app-wide rules, Quark's recommended tiers apply: Trivial, Standard, Complex, Scout, and the default for any other task. **Copy from…** fills the editor with another project's rules or the app-wide ones.
   _Avoid_: default rules, global rules, template, inherited rules.

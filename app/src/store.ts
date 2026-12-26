@@ -116,6 +116,7 @@ export function effectiveCapabilities(health: Health | null, kind: ConnectionKin
     shells: c.shells ?? true,
     local_paths: (c.local_paths ?? true) && kind === "local" && !health?.hosted,
     secrets: c.secrets ?? (c.keychain === false ? "none" : "keychain"),
+    ...(c.secrets_off ? { secrets_off: c.secrets_off } : {}),
   };
 }
 

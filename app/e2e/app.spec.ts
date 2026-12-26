@@ -982,7 +982,7 @@ test("accounts: Bob and Kiro show their logins, Bob takes an API key account, Ki
   await kiro.getByTestId("set-key").click();
   await kiro.getByLabel("API key for Default").fill("ksk_secret4321");
   await kiro.getByRole("button", { name: "Save" }).click();
-  await expect(kiro.getByTestId("account-row")).toContainText("API key in the Keychain");
+  await expect(kiro.getByTestId("account-row")).toContainText("API key in your Keychain");
   await expect(kiro.getByTestId("account-health")).toHaveText("Logged in");
   await expect(page.locator("body")).not.toContainText("ksk_secret4321");
   await kiro.getByTestId("forget-key").click();
@@ -998,7 +998,7 @@ test("accounts: Bob and Kiro show their logins, Bob takes an API key account, Ki
   await form.getByRole("button", { name: "Add account" }).click();
   await expect(form.getByTestId("account-added")).toContainText("API key …9876");
   const key = bob.getByTestId("account-row").filter({ hasText: "API key …9876" });
-  await expect(key).toContainText("API key in the Keychain, team team-7");
+  await expect(key).toContainText("API key in your Keychain, team team-7");
   await expect(key.getByTestId("account-quota")).toContainText("92% left");
   await expect(page.locator("body")).not.toContainText("bob_ak_secret9876");
 });

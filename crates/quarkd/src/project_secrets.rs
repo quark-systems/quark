@@ -6,8 +6,9 @@
 //!
 //! Where the value lives decides what a worker gets:
 //!
-//! - On this machine (no Quark Cluster) the value is in the Keychain, and a
-//!   worker starts with the real value (mode `value`; the app says so).
+//! - On this machine (no Quark Cluster) the value is in quarkd's secret
+//!   store ([`crate::secrets`]: the Keychain, or on Linux the system keyring
+//!   or a sealed file), and a worker starts with the real value (mode `value`; the app says so).
 //! - On a core of a Quark Cluster, a secret at the edge (mode `edge`, the
 //!   default) goes through Quark Cloud to the Quark Cluster, which seals it.
 //!   A worker gets a stand-in, and the edge puts the real value in the

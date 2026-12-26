@@ -5737,7 +5737,7 @@
             }
           },
           "400": {
-            "description": "Not one word, or the Keychain refused it",
+            "description": "Not one word, or the secret store refused it",
             "content": {
               "application/json": {
                 "schema": {
@@ -5761,7 +5761,7 @@
         "tags": [
           "projects"
         ],
-        "summary": "Forget the Project's GitHub token, from the Keychain too.",
+        "summary": "Forget the Project's GitHub token, from where it is kept too.",
         "operationId": "clear_github_token",
         "parameters": [
           {
@@ -7010,7 +7010,7 @@
             }
           },
           "400": {
-            "description": "Not one word, or the Keychain refused it",
+            "description": "Not one word, or the secret store refused it",
             "content": {
               "application/json": {
                 "schema": {
@@ -7034,7 +7034,7 @@
         "tags": [
           "projects"
         ],
-        "summary": "Forget the Project's Jira token, from the Keychain too.",
+        "summary": "Forget the Project's Jira token, from where it is kept too.",
         "operationId": "clear_jira_token",
         "parameters": [
           {
@@ -7108,7 +7108,7 @@
             }
           },
           "400": {
-            "description": "Not one word, or the Keychain refused it",
+            "description": "Not one word, or the secret store refused it",
             "content": {
               "application/json": {
                 "schema": {
@@ -7132,7 +7132,7 @@
         "tags": [
           "projects"
         ],
-        "summary": "Forget the Project's Linear API key, from the Keychain too.",
+        "summary": "Forget the Project's Linear API key, from where it is kept too.",
         "operationId": "clear_linear_token",
         "parameters": [
           {
@@ -13816,7 +13816,7 @@
           },
           "api_key": {
             "type": "boolean",
-            "description": "True for an account that signs in with an API key kept in the\nKeychain. The key is never returned."
+            "description": "True for an account that signs in with an API key Quark keeps. The\nkey is never returned."
           },
           "availability": {
             "$ref": "#/components/schemas/AccountAvailability",
@@ -13871,6 +13871,17 @@
               "null"
             ],
             "description": "Who the agent's own sign-in says this is, e.g. the email of a\nClaude or Codex login, when Quark can read it from the login."
+          },
+          "key_kept_in": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretPlace",
+                "description": "Which store has the API key, when known."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "label": {
             "type": "string"
@@ -15866,7 +15877,7 @@
           },
           "keychain": {
             "type": "boolean",
-            "description": "Whether API keys and tokens can be stored in the local Keychain."
+            "description": "Whether this daemon stores API keys, tokens and Projects' secrets;\n`secrets` says where. Named for the first store, the macOS Keychain."
           },
           "local_paths": {
             "type": "boolean",
@@ -15878,7 +15889,18 @@
           },
           "secrets": {
             "$ref": "#/components/schemas/SecretsKind",
-            "description": "Where API keys and tokens are kept: the macOS Keychain, a managed\nsecret store (a Quark Cluster's Secrets Manager), or nowhere."
+            "description": "Where API keys and tokens are kept: the macOS Keychain, this Linux\nmachine, a managed secret store (a Quark Cluster's Secrets Manager),\nor nowhere."
+          },
+          "secrets_off": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretsOff",
+                "description": "Why nothing is kept, when `secrets` is `none`."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "shells": {
             "type": "boolean",
@@ -20909,7 +20931,7 @@
       },
       "KeptCredential": {
         "type": "object",
-        "description": "A credential Quark keeps in the Keychain, as the API shows it: never the\nsecret, only enough to recognise it.",
+        "description": "A credential Quark keeps, as the API shows it: never the secret, only enough to recognise it.",
         "required": [
           "hint",
           "set_at"
@@ -20918,6 +20940,21 @@
           "hint": {
             "type": "string",
             "description": "The secret's last four characters."
+          },
+          "kept_in": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretPlace",
+                "description": "Which store has it, when known."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "old_copy": {
+            "type": "boolean",
+            "description": "Its earlier value may still be in the system keyring, which couldn't\nbe reached; Quark deletes it once it can."
           },
           "set_at": {
             "type": "string",
@@ -20949,6 +20986,16 @@
             "type": "string"
           }
         }
+      },
+      "KeyringState": {
+        "type": "string",
+        "description": "The system keyring as Quark finds it, never asking for it to be unlocked.",
+        "enum": [
+          "unlocked",
+          "locked",
+          "absent",
+          "failing"
+        ]
       },
       "KindSize": {
         "type": "object",
@@ -23493,7 +23540,8 @@
           "prefix",
           "mode",
           "hint",
-          "since"
+          "since",
+          "old_copy"
         ],
         "properties": {
           "env": {
@@ -23515,6 +23563,17 @@
           "id": {
             "type": "string"
           },
+          "kept_in": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretPlace",
+                "description": "Which store has the value; none at the edge, or when the store has\nlost it."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "last_used": {
             "type": [
               "string",
@@ -23528,6 +23587,10 @@
           },
           "name": {
             "type": "string"
+          },
+          "old_copy": {
+            "type": "boolean",
+            "description": "Its earlier value may still be in the system keyring, which couldn't\nbe reached; Quark deletes it once it can."
           },
           "prefix": {
             "type": "string"
@@ -23544,7 +23607,8 @@
         "required": [
           "secrets",
           "rules",
-          "where"
+          "where",
+          "storage"
         ],
         "properties": {
           "rules": {
@@ -23555,6 +23619,10 @@
             "items": {
               "$ref": "#/components/schemas/ProjectSecret"
             }
+          },
+          "storage": {
+            "$ref": "#/components/schemas/SecretStorage",
+            "description": "Where this daemon keeps values now, or why it keeps none."
           },
           "where": {
             "type": "string",
@@ -25214,13 +25282,97 @@
           }
         }
       },
+      "SecretPlace": {
+        "type": "string",
+        "description": "Which store has a secret.",
+        "enum": [
+          "keychain",
+          "keyring",
+          "file",
+          "managed"
+        ]
+      },
+      "SecretStorage": {
+        "type": "object",
+        "description": "Where a daemon keeps secrets now.",
+        "properties": {
+          "file": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "On Linux, the sealed file's path."
+          },
+          "in_keyring": {
+            "type": "integer",
+            "description": "How many secrets of this Quark are in the system keyring.",
+            "minimum": 0
+          },
+          "keyring": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KeyringState",
+                "description": "On Linux, the system keyring's state."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "off": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretsOff",
+                "description": "Why storage is off."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "old_copies": {
+            "type": "integer",
+            "description": "How many replaced or removed values may still be in the system\nkeyring, because it couldn't be reached. Quark deletes them once it can.",
+            "minimum": 0
+          },
+          "place": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretPlace",
+                "description": "Where a value saved now goes; none when storage is off."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why some saved secrets can't be read now, and what to do."
+          }
+        }
+      },
       "SecretsKind": {
         "type": "string",
         "description": "Where a daemon keeps API keys and tokens ([`Capabilities::secrets`]).",
         "enum": [
           "keychain",
+          "local",
           "managed",
           "none"
+        ]
+      },
+      "SecretsOff": {
+        "type": "string",
+        "description": "Why a daemon keeps no secrets.",
+        "enum": [
+          "disabled",
+          "hosted_unchecked",
+          "hosted_macos",
+          "unsupported"
         ]
       },
       "SendArtifactComment": {

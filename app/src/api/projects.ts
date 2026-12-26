@@ -84,6 +84,11 @@ export interface CreateProject {
   name: string; goal?: string | null; workspace_path?: string | null;
   repos?: RepoSource[]; agent_config?: AgentConfig; dispatch_preset?: DispatchPreset; delivery?: DeliveryPolicy;
 }
+/** Where a daemon keeps secrets; `local`: the system keyring or a sealed file on its Linux machine. */
+export type SecretsKind = "keychain" | "local" | "managed" | "none";
+export type SecretsOff = "disabled" | "hosted_unchecked" | "hosted_macos" | "unsupported";
+/** Which store has a secret. */
+export type SecretPlace = "keychain" | "keyring" | "file" | "managed";
 export interface Capabilities {
   keychain: boolean;
   sandbox: boolean;
@@ -96,7 +101,9 @@ export interface Capabilities {
   /** Whether Project folders are on the daemon's own machine, so local apps may open them. */
   local_paths?: boolean;
   /** Where keys and tokens are kept. */
-  secrets?: "keychain" | "managed" | "none";
+  secrets?: SecretsKind;
+  /** Why none are kept, when `secrets` is `none`. */
+  secrets_off?: SecretsOff | null;
 }
 
 export interface Health {

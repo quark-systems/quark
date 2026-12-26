@@ -61,7 +61,7 @@ Shipped with the OS; listed so a port to a new platform knows what to replace.
 
 | Tool | What Quark uses it for | Where | Platform |
 | :--- | :--- | :--- | :--- |
-| `security` | Keychain: whether a harness login exists, the Claude Code, Cursor CLI, Muse and Copilot CLI logins for their quota reads, API keys for key accounts and default logins (Bob, Kiro), the classifier's `keychain:` credential | `crates/quark-harness/src/host.rs`, `crates/quarkd/src/secrets.rs`, `crates/quark-dispatch/src/classify.rs`, `crates/quark-dispatch/src/local/` (`claude.rs`, `support.rs`) | macOS |
+| `security` | Keychain (Linux needs no tool: Quark keeps secrets in the [system keyring or a sealed file](../engine/credentials.md#on-linux)): whether a harness login exists, the Claude Code, Cursor CLI, Muse and Copilot CLI logins for their quota reads, API keys for key accounts and default logins (Bob, Kiro), the classifier's `keychain:` credential | `crates/quark-harness/src/host.rs`, `crates/quarkd/src/secrets.rs`, `crates/quark-dispatch/src/classify.rs`, `crates/quark-dispatch/src/local/` (`claude.rs`, `support.rs`) | macOS |
 | `sqlite3` | Cursor's sign-in from the editor's `state.vscdb`, for its quota read (opened read-only) | `crates/quark-dispatch/src/local/cursor.rs` | macOS (Linux: `apt install sqlite3`) |
 | `sandbox-exec` | Seatbelt isolation for sandboxed workers | `crates/quark-isolation/src/seatbelt.rs` | macOS |
 | `bwrap` (bubblewrap) | Sandbox isolation for workers, when installed | `crates/quark-isolation/src/bwrap.rs` | Linux (`apt install bubblewrap`) |
