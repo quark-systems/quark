@@ -1597,7 +1597,7 @@ fn newer(new: &Check, old: &Check) -> bool {
         (true, false) => false,
         (false, true) => true,
         _ => {
-            fn stamp<'a>(t: &'a Option<String>) -> &'a str {
+            fn stamp(t: &Option<String>) -> &str {
                 match t.as_deref() {
                     Some(s) if !s.starts_with("0001-") => s,
                     _ => "",

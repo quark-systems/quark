@@ -32,8 +32,10 @@ jobs:
   # (.github/scripts/ci-already-checked.sh); a hand or scheduled run
   # always runs everything.
   # A skipped job reports `skipped`, which
-  # Quark reads as green (crates/quark-verify/src/health.rs), so skipping
-  # here only saves runner minutes.
+  # Quark reads as finished for a merge while main is clear
+  # (crates/quark-verify/src/health.rs), but never as proof that a
+  # check failing on main is fixed, so skipping here only saves runner
+  # minutes.
   changes:
     runs-on: ubuntu-latest
     permissions:
