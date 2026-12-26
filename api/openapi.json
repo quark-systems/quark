@@ -27142,6 +27142,13 @@
           },
           "updated_at": {
             "type": "string"
+          },
+          "warning": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A non-fatal launch warning for the current worker, such as a\nharness that may stop to ask before work outside its worktree,\nor a prepare being retried. Absent while the launch had none."
           }
         }
       },

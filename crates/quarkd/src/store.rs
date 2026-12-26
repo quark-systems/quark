@@ -931,15 +931,16 @@ impl Store {
                             cleared_at: None,
                             host: None,
                             parked_at,
+                            warning: et.warning.clone(),
                             created_at: now.clone(),
                             updated_at: now,
                         };
                         tx.execute(
                             "INSERT INTO tasks (id, project_id, engine_id, title, kind, state,
                                  state_note, harness, pull_request_url, created_at, updated_at,
-                                 worktree_path, account_id, worktree_at_ms, parked_at)
+                                 worktree_path, account_id, worktree_at_ms, parked_at, warning)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                                 ?15)",
+                                 ?15, ?16)",
                             params![
                                 task.id,
                                 task.project_id,
@@ -955,7 +956,8 @@ impl Store {
                                 worktree,
                                 task.account_id,
                                 worktree_at,
-                                task.parked_at
+                                task.parked_at,
+                                task.warning
                             ],
                         )?;
                         record_task_pull_requests(tx, &task.id, et)?;
@@ -985,7 +987,8 @@ impl Store {
                             || old.harness != et.harness
                             || old.pull_request_url != pull_request_url
                             || old.cleared_at != cleared_at
-                            || old.parked_at != parked_at;
+                            || old.parked_at != parked_at
+                            || old.warning != et.warning;
                         // The worktree is not part of the API's task, so a
                         // move alone updates the row without an event.
                         tx.execute(
@@ -1016,13 +1019,14 @@ impl Store {
                             pull_request_url: pull_request_url.clone(),
                             cleared_at,
                             parked_at,
+                            warning: et.warning.clone(),
                             updated_at: now,
                             ..old.clone()
                         };
                         tx.execute(
                             "UPDATE tasks SET title = ?2, kind = ?3, state = ?4, state_note = ?5,
                                  harness = ?6, pull_request_url = ?7, updated_at = ?8,
-                                 cleared_at = ?9, parked_at = ?10
+                                 cleared_at = ?9, parked_at = ?10, warning = ?11
                              WHERE id = ?1",
                             params![
                                 task.id,
@@ -1034,7 +1038,8 @@ impl Store {
                                 task.pull_request_url,
                                 task.updated_at,
                                 task.cleared_at,
-                                task.parked_at
+                                task.parked_at,
+                                task.warning
                             ],
                         )?;
                         append_event(
@@ -2457,10 +2462,10 @@ fn project_from_row(r: &Row) -> rusqlite::Result<Project> {
 
 const TASK_COLUMNS: &str = "id, project_id, title, kind, state, state_note, harness, \
                             pull_request_url, created_at, updated_at, account_id, failovers, \
-                            COALESCE(model_seen, model), branch, cleared_at, host, parked_at";
+                            COALESCE(model_seen, model), branch, cleared_at, host, parked_at, warning";
 const TASK_SELECT: &str = "SELECT id, project_id, title, kind, state, state_note, harness, \
                            pull_request_url, created_at, updated_at, account_id, failovers, \
-                           COALESCE(model_seen, model), branch, cleared_at, host, parked_at \
+                           COALESCE(model_seen, model), branch, cleared_at, host, parked_at, warning \
                            FROM tasks";
 
 fn task_from_row(r: &Row) -> rusqlite::Result<Task> {
@@ -2490,6 +2495,7 @@ fn task_from_row_at(r: &Row, i: usize) -> rusqlite::Result<Task> {
         cleared_at: r.get(i + 14)?,
         host: r.get(i + 15)?,
         parked_at: r.get(i + 16)?,
+        warning: r.get(i + 17)?,
     })
 }
 
@@ -2811,6 +2817,7 @@ mod tests {
             unhealthy: None,
             unanswered_since: None,
             parked_at: None,
+            warning: None,
             session_ended: false,
             terminal: None,
         }

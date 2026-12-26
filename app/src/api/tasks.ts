@@ -23,6 +23,8 @@ export interface Task {
   cleared_at?: string | null;
   /** When the waiting worker was parked: stopped, its working copy kept, woken when needed. */
   parked_at?: string | null;
+  /** A non-fatal launch warning for the current worker, such as a harness that may stop to ask before work outside its worktree, or a prepare being retried. */
+  warning?: string | null;
 }
 
 /** What clearing a project's finished workers did (`POST /v1/projects/{id}/tasks:clear`). */

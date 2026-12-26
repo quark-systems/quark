@@ -36,6 +36,7 @@ import { BeadText } from "../ui/BeadText";
 import { Discuss } from "../components/sidechat/ChatsPanel";
 import { WaitingForQuark } from "../ui/QuarkLoader";
 import { onCluster } from "../cloud";
+import { taskWarning } from "../taskWarning";
 
 /** How the worker sits in the project panel: `expanded` gives it the full width; `onExpand` toggles that. */
 type Fit = { expanded: boolean; onExpand: (expanded: boolean) => void };
@@ -70,6 +71,17 @@ function ExpandButton({ fit }: { fit: Fit }) {
   );
 }
 
+/** A launch warning under the task's state: the worker started, but may pause. */
+function TaskWarning({ task }: { task: Task }) {
+  const warning = taskWarning(task);
+  if (!warning) return null;
+  return (
+    <div className="px-3 pb-2">
+      <Banner tone="warn" testid="worker-warning" title={warning.title}>{warning.body}</Banner>
+    </div>
+  );
+}
+
 function LiveWorker({ task, fit }: { task: Task; fit: Fit }) {
   const id = task.id;
   const activity = useStore((s) => s.taskActivity[id] ?? 0);
@@ -91,6 +103,7 @@ function LiveWorker({ task, fit }: { task: Task; fit: Fit }) {
       <div className="worker-panel" data-testid="worker-view">
         <WorkerHead task={task}><Controls taskId={id} active={isActive(task.state)} /><ExpandButton fit={fit} /></WorkerHead>
         {task.state_note && <div className="state-note">{task.state_note} <span className="faint">· {ago(task.updated_at)}</span></div>}
+        <TaskWarning task={task} />
         <PaneTabs tab={tab} setTab={setTab} tabs={["terminal", ...views]} />
         {tab === "terminal" ? <TerminalPanel taskId={id} taskState={task.state} parkedAt={task.parked_at ?? null} /> : body(tab)}
         <WorkerComposer taskId={id} />
@@ -104,6 +117,7 @@ function LiveWorker({ task, fit }: { task: Task; fit: Fit }) {
       <section className="worker-center">
         <WorkerHead task={task}><Controls taskId={id} active={isActive(task.state)} /><ExpandButton fit={fit} /></WorkerHead>
         {task.state_note && <div className="state-note">{task.state_note} <span className="faint">· {ago(task.updated_at)}</span></div>}
+        <TaskWarning task={task} />
         <TerminalPanel taskId={id} taskState={task.state} parkedAt={task.parked_at ?? null} />
         {/* One box under the worker's terminal: to the worker, or to the coordinator about it. */}
         <WorkerComposer taskId={id} />

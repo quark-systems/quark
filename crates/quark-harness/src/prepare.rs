@@ -267,6 +267,14 @@ fn kiro_store(env: &BTreeMap<String, String>, home: &Path) -> PathBuf {
 /// store is made by running `kiro-cli whoami` once; then the two rows are
 /// written as `kiro-cli login` writes them.
 fn write_kiro_login(env: &BTreeMap<String, String>, home: Option<&Path>) -> std::io::Result<()> {
+    write_kiro_login_wait(env, home, std::time::Duration::from_secs(5))
+}
+
+fn write_kiro_login_wait(
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    busy_timeout: std::time::Duration,
+) -> std::io::Result<()> {
     use base64::Engine as _;
     let Some(raw) = env.get(KIRO_LOGIN_ENV).filter(|v| !v.is_empty()) else {
         return Ok(());
@@ -306,8 +314,7 @@ fn write_kiro_login(env: &BTreeMap<String, String>, home: Option<&Path>) -> std:
         )));
     }
     let db = rusqlite::Connection::open(&store).map_err(db_err)?;
-    db.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(db_err)?;
+    db.busy_timeout(busy_timeout).map_err(db_err)?;
     for (key, value) in [
         (KIRO_TOKEN_KEY, token),
         (KIRO_REGISTRATION_KEY, registration),
@@ -685,15 +692,39 @@ const CLAUDE_MANAGED: [&str; 2] = [
     "/etc/claude-code/managed-settings.json",
 ];
 
+/// Read `path` as text, re-reading a few times over about a second when
+/// what came back does not parse as JSON: several programs share files
+/// like `~/.claude.json`, and one read in the middle of another's write
+/// looks corrupt when the file is whole a moment later. `None` when the
+/// file is missing (or vanishes while re-reading); any other read error
+/// is returned at once.
+fn read_json_retry(path: &Path) -> std::io::Result<Option<String>> {
+    const ATTEMPTS: usize = 5;
+    const BETWEEN: std::time::Duration = std::time::Duration::from_millis(250);
+    let mut last = None;
+    for attempt in 0..ATTEMPTS {
+        match std::fs::read_to_string(path) {
+            Ok(s) => {
+                if s.trim().is_empty() || serde_json::from_str::<Value>(&s).is_ok() {
+                    return Ok(Some(s));
+                }
+                last = Some(s);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(BETWEEN);
+        }
+    }
+    Ok(last)
+}
+
 /// Apply `edit` to the JSON object at `path` (an empty object when the file
 /// is missing), writing it back atomically only when it changed. A file
 /// that is not a JSON object is left alone with an error.
 fn edit_json(path: &Path, edit: impl FnOnce(&mut Value)) -> std::io::Result<()> {
-    let old = match std::fs::read_to_string(path) {
-        Ok(s) => Some(s),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
+    let old = read_json_retry(path)?;
     let mut v: Value = match &old {
         Some(s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(|e| {
             std::io::Error::new(
@@ -1123,8 +1154,6 @@ mod tests {
     #[test]
     fn a_locked_kiro_store_is_a_busy_error_not_a_bad_login() {
         use base64::Engine as _;
-        let reg = ManifestRegistry::builtin();
-        let kiro = reg.get("kiro").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("ws");
         std::fs::create_dir_all(&folder).unwrap();
@@ -1152,18 +1181,40 @@ mod tests {
         // Another process holds the store's write lock; the prepare's
         // `busy_timeout` expires and the failure must say the file is
         // busy, so a launch retries it instead of failing the task.
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                std::thread::sleep(std::time::Duration::from_secs(6));
-            });
-            let holder = rusqlite::Connection::open(&store).unwrap();
-            holder
-                .execute_batch("BEGIN EXCLUSIVE; INSERT INTO auth_kv VALUES ('hold', '1');")
-                .unwrap();
-            let err = prepare_folder(kiro, &folder, &env, Some(&home)).unwrap_err();
-            assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy, "{err}");
-            drop(holder);
+        let holder = rusqlite::Connection::open(&store).unwrap();
+        holder
+            .execute_batch("BEGIN EXCLUSIVE; INSERT INTO auth_kv VALUES ('hold', '1');")
+            .unwrap();
+        let err = write_kiro_login_wait(&env, Some(&home), std::time::Duration::from_millis(200))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy, "{err}");
+    }
+
+    #[test]
+    fn a_state_file_half_written_then_completed_is_not_corrupt() {
+        let reg = ManifestRegistry::builtin();
+        let claude = reg.get("claude-code").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("ws");
+        std::fs::create_dir_all(&folder).unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        // Another program is writing ~/.claude.json: this read sees
+        // half a file, the next one the whole of it.
+        std::fs::write(home.join(".claude.json"), "{\"projects\":").unwrap();
+        let writer_home = home.clone();
+        let done = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::fs::write(writer_home.join(".claude.json"), "{\"theme\":\"dark\"}\n").unwrap();
         });
+        prepare_folder(claude, &folder, &BTreeMap::new(), Some(&home)).unwrap();
+        done.join().unwrap();
+        let state = read(&home.join(".claude.json"));
+        assert_eq!(state["theme"], "dark");
+        assert_eq!(
+            state["projects"][folder.display().to_string().as_str()]["hasTrustDialogAccepted"],
+            true
+        );
     }
 
     #[test]

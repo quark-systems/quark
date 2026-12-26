@@ -49,6 +49,7 @@ fn task(id: &str, terminal: Option<&str>, worktree: Option<PathBuf>) -> EngineTa
         unhealthy: None,
         unanswered_since: None,
         parked_at: None,
+        warning: None,
         session_ended: false,
     }
 }

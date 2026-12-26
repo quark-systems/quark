@@ -226,6 +226,7 @@ fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>)
         session_ended: current.is_some_and(|g| g.exited.is_some()),
         host: worker.assignment.host.as_ref().map(|h| h.to_string()),
         unhealthy: worker.health().map(|u| u.reason.clone()),
+        warning: worker.warning().map(|w| w.reason.clone()),
         unanswered_since: worker.unanswered().and_then(|s| s.delivered_at),
         parked_at: worker.parked_since(),
     }

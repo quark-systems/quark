@@ -140,6 +140,11 @@ pub struct Task {
     /// Absent while it is not parked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_at: Option<String>,
+    /// A non-fatal launch warning for the current worker, such as a
+    /// harness that may stop to ask before work outside its worktree,
+    /// or a prepare being retried. Absent while the launch had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
