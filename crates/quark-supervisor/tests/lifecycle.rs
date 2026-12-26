@@ -2703,7 +2703,10 @@ impl quark_supervisor::HostPlace for HereAsThere {
         Ok(Some(ConfigPresence {
             content: self.root.join("opencode-config-content").exists(),
             file: self.root.join("opencode-config-file").exists(),
-        }))    /// The host's unpushed check, as marker files: `unpushed-old` is a
+        }))
+    }
+
+    /// The host's unpushed check, as marker files: `unpushed-old` is a
     /// relay too old to know the question, `unpushed-lost` ends the
     /// link mid-check, `unpushed-unknown` cannot tell; otherwise the
     /// worktree's real git count, as the relay would read it.
@@ -2756,7 +2759,8 @@ impl quark_supervisor::HostPlace for HereAsThere {
         }
         Ok(Some(
             quark_worktree::checks::local_work_in(&worktree.path, head_sha).await,
-        ))    }
+        ))
+    }
 
     async fn prepare(
         &self,

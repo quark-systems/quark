@@ -951,7 +951,10 @@ impl quark_supervisor::HostPlace for Place {
     async fn opencode_config_set(
         &self,
     ) -> quark_core::Result<Option<quark_harness::opencode::ConfigPresence>> {
-        probe_opencode_config(self.exec.clone(), &self.home, TMUX_SOCKET).await    /// Asks the host's relay what `worktree` holds that is not pushed.
+        probe_opencode_config(self.exec.clone(), &self.home, TMUX_SOCKET).await
+    }
+
+    /// Asks the host's relay what `worktree` holds that is not pushed.
     async fn unpushed_commits(
         &self,
         worktree: &quark_core::worktree::Worktree,
@@ -983,7 +986,8 @@ impl quark_supervisor::HostPlace for Place {
         if let Some(error) = answer.error {
             return Err(CoreError::Backend(format!("quark-relay worktree: {error}")));
         }
-        Ok(answer.local_work)    }
+        Ok(answer.local_work)
+    }
 
     async fn prepare(
         &self,
@@ -1092,7 +1096,10 @@ async fn read_probe(
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    read().await/// Longest to wait for a worktree check on a worker host. The relay
+    read().await
+}
+
+/// Longest to wait for a worktree check on a worker host. The relay
 /// bounds each git call itself; this bounds the whole ask, so a lost
 /// link or a stuck git is an error the caller holds on, not a hang.
 const WORKTREE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
@@ -2999,7 +3006,10 @@ exit = "/exit"
         ))));
         assert!(probe_opencode_config(lost, Path::new("/"), "quark")
             .await
-            .is_err());    #[tokio::test]
+            .is_err());
+    }
+
+    #[tokio::test]
     async fn worktree_asks_the_relay_and_keeps_not_asked_apart() {
         use quark_core::{worktree::Holder, TaskId};
         let wt = quark_core::worktree::Worktree {
@@ -3042,7 +3052,8 @@ exit = "/exit"
             .await
             .unwrap()
             .unwrap();
-        assert!(got.error.is_some() && got.unpushed_commits.is_none());    }
+        assert!(got.error.is_some() && got.unpushed_commits.is_none());
+    }
 
     #[test]
     fn a_host_without_a_machine_waits_for_room() {

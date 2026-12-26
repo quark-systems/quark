@@ -124,7 +124,11 @@ pub trait HostPlace: Send + Sync {
     /// not run or did not answer); an `Err` means the link ended. Both
     /// are "not proven", so the caller starts OpenCode without Quark's
     /// tools rather than take over a variable the person may use.
-    async fn opencode_config_set(&self) -> Result<Option<quark_harness::opencode::ConfigPresence>> {    /// Commits in `worktree` that are on no remote, as the relay's
+    async fn opencode_config_set(&self) -> Result<Option<quark_harness::opencode::ConfigPresence>> {
+        Ok(None)
+    }
+
+    /// Commits in `worktree` that are on no remote, as the relay's
     /// `worktree` command reads them there (the same check as this
     /// machine's [`quark_worktree::checks::unpushed_commits_in`]).
     /// `NotAsked` when the relay is too old to know the question. An
@@ -144,7 +148,8 @@ pub trait HostPlace: Send + Sync {
         &self,
         _worktree: &quark_core::worktree::Worktree,
         _head_sha: &str,
-    ) -> Result<Option<quark_worktree::checks::LocalWork>> {        Ok(None)
+    ) -> Result<Option<quark_worktree::checks::LocalWork>> {
+        Ok(None)
     }
 
     /// Prepare the harness's own config there for `folder` as
