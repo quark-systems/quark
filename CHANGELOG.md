@@ -54,7 +54,7 @@ page lists every merged pull request.
 - Merge-conflict file listing and squash-merge (landed-work) detection work on git before 2.38, not only with `git merge-tree --write-tree`: on older git the same trial merge is staged in a throwaway index and content-merged with `git merge-file` there, touching no branch, index or working tree. When git cannot answer, work counts as not landed rather than landed. Setup warns on git older than 2.34, the version Quark is checked against.
 - On Linux with a systemd user manager, `quark-ptyd` and each worker session now run in their own transient systemd scope, so a memory kill (systemd-oomd) or a quarkd restart takes one worker instead of quarkd, the PTY supervisor and every worker at once. Without systemd, sessions start exactly as before.
 - Starting a coordinator just after the last tmux window closed no longer fails with "server exited unexpectedly".
-- New tmux windows keep the default 120x36 size on tmux 3.2, where a window added while Quark's control client is attached was sized 80x24 from that client instead of from `default-size`.
+- New tmux windows keep the default 120x36 size on tmux 3.2, where a window added while Quark's control client is attached was sized 80x24 from that client instead of from `default-size`. Resizing a terminal also reaches the program in it on tmux 3.2, where a resize through the control client did not deliver SIGWINCH.
 - A worker that had moved to a branch of its own, with changes it hadn't committed, can start again on its worker host.
   Quark leaves its files and branch as they were; until now it tried to switch branches and failed over the changes.
 - Quark Desktop connects to a Quark on your Tailscale network over plain `http`, by the machine's full name

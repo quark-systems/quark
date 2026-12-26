@@ -412,6 +412,10 @@ impl Sessions {
         client
             .run(&format!("resize-window -t {window} -x {cols} -y {rows}"))
             .await?;
+        // On tmux 3.2 a resize through a control client changes the pane but
+        // does not deliver SIGWINCH to the program in it, so it keeps the
+        // old COLUMNS/LINES. Refreshing the client makes tmux send it.
+        client.run("refresh-client").await?;
         let mut panes = hub.panes.lock().unwrap();
         let p = panes.get_mut(&pane).ok_or(SessionError::NotFound)?;
         p.terminal.cols = cols;
