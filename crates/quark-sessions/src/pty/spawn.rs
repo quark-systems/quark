@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, Stdio};
 
@@ -17,6 +17,9 @@ const DEFAULT_ENV: [(&str, &str); 2] = [("TERM", "xterm-256color"), ("COLORTERM"
 pub struct Spawned {
     pub master: File,
     pub child: Child,
+    /// Whether the program really runs in a systemd scope (false when a
+    /// scoped start fell back to a direct start).
+    pub scoped: bool,
 }
 
 /// Opens a pseudo-terminal sized `spec.size` and starts `spec.argv` on it in
@@ -49,49 +52,90 @@ pub fn spawn(spec: &SessionSpec, scope: Option<&str>) -> std::io::Result<Spawned
             Vec::new(),
         ),
     };
-    let mut cmd = match scope {
-        Some(unit) => {
-            let mut cmd = Command::new("systemd-run");
-            cmd.args(super::scope::scope_args(unit));
-            cmd.arg(&program).args(args);
-            cmd
+    if scope.is_some() && !resolvable(&program) {
+        // systemd-run checks the executable itself and exits 1 at once,
+        // which would surface as a session that exited 1 instead of the
+        // start failure a direct spawn reports. Check first, so the
+        // scoped path fails the same way.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("program not found: {program}"),
+        ));
+    }
+    // Builds the command for one mode. The scoped build runs through
+    // systemd-run, which does setsid/TIOCSCTTY itself; the direct build
+    // does them in pre_exec. A scoped build that cannot even start
+    // (systemd-run vanished, or the manager went away since the probe)
+    // retries directly, so isolation never fails a launch.
+    let build = |scoped: bool| -> std::io::Result<Command> {
+        let mut cmd = match scope.filter(|_| scoped) {
+            Some(unit) => {
+                let mut cmd = Command::new("systemd-run");
+                cmd.args(super::scope::scope_args(unit));
+                cmd.arg(&program).args(&args);
+                cmd
+            }
+            None => {
+                let mut cmd = Command::new(&program);
+                cmd.args(&args);
+                cmd
+            }
+        };
+        cmd.current_dir(&spec.cwd)
+            .stdin(Stdio::from(slave.try_clone()?))
+            .stdout(Stdio::from(slave.try_clone()?))
+            .stderr(Stdio::from(slave.try_clone()?));
+        for (k, v) in DEFAULT_ENV {
+            if !spec.env.contains_key(k) {
+                cmd.env(k, v);
+            }
         }
-        None => {
-            let mut cmd = Command::new(program);
-            cmd.args(args);
-            cmd
+        cmd.envs(&spec.env);
+        if !scoped {
+            // SAFETY: setsid and the TIOCSCTTY ioctl are single system calls, safe
+            // between fork and exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    rustix::process::setsid()?;
+                    rustix::process::ioctl_tiocsctty(BorrowedFd::borrow_raw(0))?;
+                    Ok(())
+                });
+            }
         }
+        Ok(cmd)
     };
-    cmd.current_dir(&spec.cwd)
-        .stdin(Stdio::from(slave.try_clone()?))
-        .stdout(Stdio::from(slave.try_clone()?))
-        .stderr(Stdio::from(slave));
-    for (k, v) in DEFAULT_ENV {
-        if !spec.env.contains_key(k) {
-            cmd.env(k, v);
+    let (child, scoped) = match build(scope.is_some())?.spawn() {
+        Ok(child) => (child, scope.is_some()),
+        Err(e) if scope.is_some() => {
+            tracing::warn!(error = %e, "starting in a systemd scope failed: starting the program directly");
+            (build(false)?.spawn()?, false)
         }
-    }
-    cmd.envs(&spec.env);
-    if scope.is_none() {
-        // SAFETY: setsid and the TIOCSCTTY ioctl are single system calls, safe
-        // between fork and exec. systemd-run does this itself for a scoped
-        // program, so a scoped command must not do it again.
-        unsafe {
-            cmd.pre_exec(|| {
-                rustix::process::setsid()?;
-                rustix::process::ioctl_tiocsctty(BorrowedFd::borrow_raw(0))?;
-                Ok(())
-            });
-        }
-    }
-    let child = cmd.spawn()?;
-    // `cmd` holds the last copies of the terminal's program side; drop them
-    // so reads on the master end once the program exits.
-    drop(cmd);
+        Err(e) => return Err(e),
+    };
+    // The command holds the last copies of the terminal's program side;
+    // drop them so reads on the master end once the program exits.
+    drop(slave);
     Ok(Spawned {
         master: File::from(master),
         child,
+        scoped,
     })
+}
+
+/// Whether `program` names an executable file, by path or by `PATH`.
+fn resolvable(program: &str) -> bool {
+    let executable = |p: &std::path::Path| -> bool {
+        p.is_file()
+            && std::fs::metadata(p)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+    };
+    if program.contains('/') {
+        return executable(std::path::Path::new(program));
+    }
+    std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).any(|dir| executable(&dir.join(program))))
+        .unwrap_or(false)
 }
 
 pub fn set_size(master: BorrowedFd<'_>, size: TermSize) -> std::io::Result<()> {

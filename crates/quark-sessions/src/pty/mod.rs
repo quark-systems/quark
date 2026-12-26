@@ -107,7 +107,6 @@ pub struct PtySupervisor {
 struct Inner {
     sessions: Mutex<BTreeMap<SessionId, Arc<Session>>>,
     next: AtomicU64,
-    scope_seq: AtomicU64,
 }
 
 struct Session {
@@ -213,13 +212,7 @@ impl SessionBackend for PtySupervisor {
             return Err(CoreError::Invalid("session name is empty".into()));
         }
         let spec = spec.clone();
-        let scope = if scope::available() {
-            Some(scope::session_unit_name(
-                self.inner.scope_seq.fetch_add(1, Ordering::Relaxed) + 1,
-            ))
-        } else {
-            None
-        };
+        let scope = scope::available().then(|| scope::next_session_unit_name());
         let spawned = tokio::task::spawn_blocking(move || {
             spawn::spawn(&spec, scope.as_deref()).map(|s| (s, spec, scope))
         })
@@ -227,6 +220,7 @@ impl SessionBackend for PtySupervisor {
         .map_err(|e| CoreError::Backend(e.to_string()))?
         .map_err(|e| CoreError::Backend(format!("starting the program: {e}")))?;
         let (spawned, spec, scope) = spawned;
+        let scope = scope.filter(|_| spawned.scoped);
         let n = self.inner.next.fetch_add(1, Ordering::Relaxed) + 1;
         let id = SessionId(format!("pty-{}-{n}", std::process::id()));
         let pid = Pid::from_child(&spawned.child);

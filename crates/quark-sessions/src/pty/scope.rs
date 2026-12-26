@@ -29,6 +29,7 @@
 //! failed probe is cached, so isolation never fails or delays a launch
 //! beyond one short probe.
 
+use rustix::process::kill_process_group;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -142,7 +143,14 @@ pub fn scope_command(unit: &str, program: &std::path::Path, args: &[&str]) -> Ve
     argv
 }
 
-/// Unit name for a session: unique per supervisor process and counter.
+/// Unit name for a session: unique per process and counter. The counter
+/// is process-wide, not per supervisor: two supervisors in one process
+/// reusing a name would make systemd-run refuse the second with the
+/// unit still being collected.
+pub fn next_session_unit_name() -> String {
+    session_unit_name(SEQ.fetch_add(1, Ordering::Relaxed) + 1)
+}
+
 pub fn session_unit_name(counter: u64) -> String {
     format!("quark-session-{}-{counter}", std::process::id())
 }
@@ -214,7 +222,10 @@ pub fn kill_scoped_program(
 ) -> bool {
     let children = child_pids(wrapper);
     if children.is_empty() {
-        return false;
+        // systemd-run --scope execs the program in place on systemd 249,
+        // so the child held here *is* the program, leading its own
+        // session and process group.
+        return kill_process_group(wrapper, signal).is_ok();
     }
     for child in children {
         let _ = rustix::process::kill_process_group(child, signal);
