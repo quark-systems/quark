@@ -1,0 +1,287 @@
+//! Isolating a session (or `quark-ptyd` itself) in its own transient
+//! systemd user scope on Linux.
+//!
+//! quarkd, `quark-ptyd` and every worker used to share one cgroup
+//! (`quarkd.service`). systemd-oomd kills a whole cgroup, so one overloaded
+//! build took down quarkd, ptyd and every worker. A `--scope` unit gives
+//! each program its own cgroup: a memory kill then takes one worker, and a
+//! restart of `quarkd.service` cannot take ptyd or workers with it.
+//!
+//! Mechanism: `systemd-run --user --scope --collect`, not the D-Bus
+//! `StartTransientUnit` API. `systemd-run` forks, waits for the program
+//! and returns its exit code, so the PTY supervisor's existing
+//! child-waiting, exit codes, signals and `kill` paths keep working, and
+//! the program still gets its own session and controlling terminal
+//! (`systemd-run` does the `setsid`/`TIOCSCTTY` itself). The D-Bus API
+//! would make the program a child of PID 1, which would need a second
+//! exit-detection path and a MainPID lookup for every session.
+//!
+//! `systemd-run --user` finds the user manager through
+//! `$XDG_RUNTIME_DIR/systemd/private` when `DBUS_SESSION_BUS_ADDRESS` is
+//! `disabled:` (as a self-hosted quarkd sets it, so `gh` never waits on a
+//! locked keyring), and it inherits the caller's environment, so a worker
+//! gets exactly the session bus it had before: none, when disabled.
+//! We never set `DBUS_SESSION_BUS_ADDRESS` ourselves.
+//!
+//! Without systemd (containers, no user bus, macOS) or when a scope
+//! cannot be made, the caller starts the program exactly as before and
+//! logs the reason once. Every call into systemd is time-limited and a
+//! failed probe is cached, so isolation never fails or delays a launch
+//! beyond one short probe.
+
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+/// Time allowed for the one-time availability probe.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Time allowed for a `systemctl --user kill` of a scope.
+const KILL_TIMEOUT: Duration = Duration::from_secs(3);
+
+static AVAILABLE: OnceLock<(bool, Option<String>)> = OnceLock::new();
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Whether systemd user scopes can be made here, probed once per process.
+/// Logs the reason once when they cannot.
+pub fn available() -> bool {
+    let (ok, _reason) = AVAILABLE.get_or_init(|| {
+        let decision = decide();
+        match decision {
+            Ok(()) => (true, None),
+            Err(reason) => {
+                tracing::warn!(reason = %reason, "systemd user scopes unavailable: starting sessions without isolation");
+                (false, Some(reason))
+            }
+        }
+    });
+    *ok
+}
+
+/// Pure decision over the environment facts, so the `disabled:` case is
+/// testable on machines without systemd.
+fn decide() -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Err("not Linux".into());
+    }
+    if !find_in_path("systemd-run") {
+        return Err("systemd-run is not on PATH".into());
+    }
+    if !manager_reachable(
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").as_deref(),
+    ) {
+        return Err("no user systemd manager is reachable".into());
+    }
+    if !probe() {
+        return Err("systemd-run could not start a probe scope".into());
+    }
+    Ok(())
+}
+
+/// A user manager is reachable when its private socket exists (the way
+/// `systemd-run --user` connects when the session bus is `disabled:`) or
+/// when a real session bus address is set.
+fn manager_reachable(
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    dbus: Option<&std::ffi::OsStr>,
+) -> bool {
+    if let Some(dir) = xdg_runtime_dir {
+        let socket = std::path::Path::new(dir).join("systemd/private");
+        if socket.exists() {
+            return true;
+        }
+    }
+    match dbus.and_then(|v| v.to_str()) {
+        Some(v) if !v.is_empty() && v != "disabled:" => true,
+        _ => false,
+    }
+}
+
+fn find_in_path(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
+        .unwrap_or(false)
+}
+
+/// Runs the one-time probe: a trivial program in a throwaway scope.
+/// The probe unit name is unique per process and counter.
+fn probe() -> bool {
+    let unit = format!(
+        "quark-scope-probe-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let args = scope_args(&unit);
+    run_with_timeout("systemd-run", &args, PROBE_TIMEOUT)
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// The argv after `systemd-run` for running a program in a scope.
+/// `--quiet` keeps "Running scope as unit: ..." off the worker's screen.
+pub fn scope_args(unit: &str) -> Vec<String> {
+    vec![
+        "--user".into(),
+        "--scope".into(),
+        "--collect".into(),
+        "--quiet".into(),
+        format!("--unit={unit}"),
+    ]
+}
+
+/// The full argv for `systemd-run` running `program <args...>` in `unit`.
+pub fn scope_command(unit: &str, program: &std::path::Path, args: &[&str]) -> Vec<String> {
+    let mut argv = scope_args(unit);
+    argv.push(program.to_string_lossy().into_owned());
+    argv.extend(args.iter().map(|a| a.to_string()));
+    argv
+}
+
+/// Unit name for a session: unique per supervisor process and counter.
+pub fn session_unit_name(counter: u64) -> String {
+    format!("quark-session-{}-{counter}", std::process::id())
+}
+
+/// Deterministic unit name for the `quark-ptyd` on `socket`, so a
+/// restart of quarkd finds the same scope name and a stale one is the
+/// same unit, not a leak.
+pub fn ptyd_unit_name(socket: &std::path::Path) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in socket.to_string_lossy().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("quark-ptyd-{hash:x}")
+}
+
+/// The argv after `systemctl` for signalling a scope's programs.
+pub fn kill_scope_args(unit: &str, signal: &str) -> Vec<String> {
+    vec![
+        "--user".into(),
+        "kill".into(),
+        format!("--signal={signal}"),
+        format!("{unit}.scope"),
+    ]
+}
+
+/// Signals every process in `unit`'s scope. Best effort and
+/// time-limited: the caller falls back to its own kill on failure.
+pub fn kill_scope(unit: &str, signal: &str) {
+    let _ = run_with_timeout("systemctl", &kill_scope_args(unit, signal), KILL_TIMEOUT);
+}
+
+/// Spawns `program` with `args`, waiting at most `timeout`. Returns the
+/// exit status, or `Err` when it cannot start or times out (killed then).
+fn run_with_timeout(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "systemd call timed out",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn scope_command_wraps_the_program_and_quietly() {
+        let argv = scope_command(
+            "quark-session-1-2",
+            std::path::Path::new("/bin/sh"),
+            &["-c", "echo hi"],
+        );
+        assert_eq!(
+            argv,
+            [
+                "--user",
+                "--scope",
+                "--collect",
+                "--quiet",
+                "--unit=quark-session-1-2",
+                "/bin/sh",
+                "-c",
+                "echo hi"
+            ]
+        );
+    }
+
+    #[test]
+    fn unit_names_are_unique_and_stable() {
+        assert_ne!(session_unit_name(1), session_unit_name(2));
+        let a = ptyd_unit_name(std::path::Path::new("/home/u/.quark/run/ptyd.sock"));
+        let b = ptyd_unit_name(std::path::Path::new("/home/u/.quark/run/ptyd.sock"));
+        let c = ptyd_unit_name(std::path::Path::new("/home/u/.quark/run/other.sock"));
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(a.starts_with("quark-ptyd-"));
+    }
+
+    #[test]
+    fn kill_command_names_the_scope_unit() {
+        assert_eq!(
+            kill_scope_args("quark-session-1-2", "HUP"),
+            ["--user", "kill", "--signal=HUP", "quark-session-1-2.scope"]
+        );
+    }
+
+    #[test]
+    fn disabled_bus_with_private_socket_is_reachable() {
+        // The self-hosted case: DBUS_SESSION_BUS_ADDRESS=disabled: but
+        // $XDG_RUNTIME_DIR/systemd/private exists, so systemd-run works.
+        let dir = std::env::temp_dir().join(format!("quark-scope-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("systemd"));
+        std::fs::write(dir.join("systemd/private"), b"").unwrap();
+        let reachable = manager_reachable(Some(dir.as_os_str()), Some(OsStr::new("disabled:")));
+        assert!(reachable);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabled_bus_without_private_socket_is_not_reachable() {
+        let missing = std::path::PathBuf::from("/nonexistent-quark-test-dir");
+        assert!(!manager_reachable(
+            Some(missing.as_os_str()),
+            Some(OsStr::new("disabled:"))
+        ));
+        assert!(!manager_reachable(None, Some(OsStr::new("disabled:"))));
+        assert!(!manager_reachable(None, None));
+    }
+
+    #[test]
+    fn a_real_bus_address_is_reachable() {
+        assert!(manager_reachable(
+            None,
+            Some(OsStr::new("unix:path=/run/user/1000/bus"))
+        ));
+    }
+
+    #[test]
+    fn probe_does_not_fail_without_systemd() {
+        // On machines without systemd this returns false; on a systemd
+        // host it runs /bin/true in a scope. Either way it must not panic.
+        let _ = probe();
+    }
+}

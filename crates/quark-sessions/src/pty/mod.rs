@@ -17,6 +17,7 @@
 mod client;
 mod pool;
 mod proto;
+mod scope;
 mod serve;
 mod spawn;
 
@@ -106,6 +107,7 @@ pub struct PtySupervisor {
 struct Inner {
     sessions: Mutex<BTreeMap<SessionId, Arc<Session>>>,
     next: AtomicU64,
+    scope_seq: AtomicU64,
 }
 
 struct Session {
@@ -116,6 +118,9 @@ struct Session {
     tx: broadcast::Sender<Chunk>,
     master: Mutex<std::fs::File>,
     pid: Pid,
+    /// The transient systemd user scope this session runs in, when one
+    /// was made; `None` when the session runs in this process's cgroup.
+    scope: Option<String>,
 }
 
 impl Session {
@@ -208,11 +213,20 @@ impl SessionBackend for PtySupervisor {
             return Err(CoreError::Invalid("session name is empty".into()));
         }
         let spec = spec.clone();
-        let spawned = tokio::task::spawn_blocking(move || spawn::spawn(&spec).map(|s| (s, spec)))
-            .await
-            .map_err(|e| CoreError::Backend(e.to_string()))?
-            .map_err(|e| CoreError::Backend(format!("starting the program: {e}")))?;
-        let (spawned, spec) = spawned;
+        let scope = if scope::available() {
+            Some(scope::session_unit_name(
+                self.inner.scope_seq.fetch_add(1, Ordering::Relaxed) + 1,
+            ))
+        } else {
+            None
+        };
+        let spawned = tokio::task::spawn_blocking(move || {
+            spawn::spawn(&spec, scope.as_deref()).map(|s| (s, spec, scope))
+        })
+        .await
+        .map_err(|e| CoreError::Backend(e.to_string()))?
+        .map_err(|e| CoreError::Backend(format!("starting the program: {e}")))?;
+        let (spawned, spec, scope) = spawned;
         let n = self.inner.next.fetch_add(1, Ordering::Relaxed) + 1;
         let id = SessionId(format!("pty-{}-{n}", std::process::id()));
         let pid = Pid::from_child(&spawned.child);
@@ -238,6 +252,7 @@ impl SessionBackend for PtySupervisor {
             tx: broadcast::channel(CHANNEL).0,
             master: Mutex::new(spawned.master),
             pid,
+            scope,
         });
         let weak = Arc::downgrade(&session);
         let child = spawned.child;
@@ -316,14 +331,31 @@ impl SessionBackend for PtySupervisor {
         if !s.info.lock().unwrap().alive {
             return Ok(());
         }
-        // The program leads its own session and process group.
-        let _ = kill_process_group(s.pid, Signal::HUP);
-        std::thread::spawn(move || {
-            std::thread::sleep(KILL_GRACE);
-            if s.info.lock().unwrap().alive {
-                let _ = kill_process_group(s.pid, Signal::KILL);
+        match &s.scope {
+            Some(unit) => {
+                // Signal every process in the scope, not just the
+                // program: builds it started die with it. `--collect`
+                // removes the scope unit once the program exits.
+                let unit = unit.clone();
+                scope::kill_scope(&unit, "HUP");
+                std::thread::spawn(move || {
+                    std::thread::sleep(KILL_GRACE);
+                    if s.info.lock().unwrap().alive {
+                        scope::kill_scope(&unit, "KILL");
+                    }
+                });
             }
-        });
+            None => {
+                // The program leads its own session and process group.
+                let _ = kill_process_group(s.pid, Signal::HUP);
+                std::thread::spawn(move || {
+                    std::thread::sleep(KILL_GRACE);
+                    if s.info.lock().unwrap().alive {
+                        let _ = kill_process_group(s.pid, Signal::KILL);
+                    }
+                });
+            }
+        }
         Ok(())
     }
 

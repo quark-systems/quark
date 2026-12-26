@@ -65,20 +65,60 @@ impl PtyClient {
         if client.connect().await.is_ok() {
             return Ok(client);
         }
-        let mut cmd = std::process::Command::new(program);
-        cmd.args(args)
-            .arg("--socket")
+        // In its own transient systemd user scope when one can be made,
+        // so a restart of quarkd.service (KillMode=process) cannot take
+        // ptyd and its sessions with it, and a memory kill of the
+        // quarkd cgroup does not take ptyd either. Without systemd it
+        // starts exactly as before.
+        let scoped = super::scope::available();
+        let mut cmd = if scoped {
+            let mut cmd = std::process::Command::new("systemd-run");
+            cmd.args(super::scope::scope_args(&super::scope::ptyd_unit_name(
+                &client.socket,
+            )));
+            cmd.arg(program).args(args);
+            cmd
+        } else {
+            let mut cmd = std::process::Command::new(program);
+            cmd.args(args);
+            cmd
+        };
+        cmd.arg("--socket")
             .arg(&client.socket)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // SAFETY: setsid is a single system call, safe between fork and exec.
-        unsafe {
-            cmd.pre_exec(|| rustix::process::setsid().map(drop).map_err(Into::into));
+        if !scoped {
+            // SAFETY: setsid is a single system call, safe between fork and exec.
+            unsafe {
+                cmd.pre_exec(|| rustix::process::setsid().map(drop).map_err(Into::into));
+            }
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| CoreError::Backend(format!("starting {}: {e}", program.display())))?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) if scoped => {
+                tracing::warn!(error = %e, "starting quark-ptyd in a systemd scope failed: starting it directly");
+                let mut cmd = std::process::Command::new(program);
+                cmd.args(args)
+                    .arg("--socket")
+                    .arg(&client.socket)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                unsafe {
+                    cmd.pre_exec(|| rustix::process::setsid().map(drop).map_err(Into::into));
+                }
+                cmd.spawn().map_err(|e| {
+                    CoreError::Backend(format!("starting {}: {e}", program.display()))
+                })?
+            }
+            Err(e) => {
+                return Err(CoreError::Backend(format!(
+                    "starting {}: {e}",
+                    program.display()
+                )));
+            }
+        };
         // Reap it if it exits early; otherwise it outlives us by design.
         std::thread::spawn(move || {
             let _ = child.wait();

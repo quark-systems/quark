@@ -21,8 +21,11 @@ pub struct Spawned {
 
 /// Opens a pseudo-terminal sized `spec.size` and starts `spec.argv` on it in
 /// a new session, with the terminal as its controlling terminal. An empty
-/// argv runs `$SHELL`, or `/bin/sh`.
-pub fn spawn(spec: &SessionSpec) -> std::io::Result<Spawned> {
+/// argv runs `$SHELL`, or `/bin/sh`. When `scope` names a transient
+/// systemd user scope, the program runs inside it via `systemd-run`
+/// (see `super::scope`): the program still gets its own session and
+/// controlling terminal, and `systemd-run` returns its exit code.
+pub fn spawn(spec: &SessionSpec, scope: Option<&str>) -> std::io::Result<Spawned> {
     let master: OwnedFd = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
     rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC)?;
     grantpt(&master)?;
@@ -46,9 +49,20 @@ pub fn spawn(spec: &SessionSpec) -> std::io::Result<Spawned> {
             Vec::new(),
         ),
     };
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(&spec.cwd)
+    let mut cmd = match scope {
+        Some(unit) => {
+            let mut cmd = Command::new("systemd-run");
+            cmd.args(super::scope::scope_args(unit));
+            cmd.arg(&program).args(args);
+            cmd
+        }
+        None => {
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            cmd
+        }
+    };
+    cmd.current_dir(&spec.cwd)
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave));
@@ -58,14 +72,17 @@ pub fn spawn(spec: &SessionSpec) -> std::io::Result<Spawned> {
         }
     }
     cmd.envs(&spec.env);
-    // SAFETY: setsid and the TIOCSCTTY ioctl are single system calls, safe
-    // between fork and exec.
-    unsafe {
-        cmd.pre_exec(|| {
-            rustix::process::setsid()?;
-            rustix::process::ioctl_tiocsctty(BorrowedFd::borrow_raw(0))?;
-            Ok(())
-        });
+    if scope.is_none() {
+        // SAFETY: setsid and the TIOCSCTTY ioctl are single system calls, safe
+        // between fork and exec. systemd-run does this itself for a scoped
+        // program, so a scoped command must not do it again.
+        unsafe {
+            cmd.pre_exec(|| {
+                rustix::process::setsid()?;
+                rustix::process::ioctl_tiocsctty(BorrowedFd::borrow_raw(0))?;
+                Ok(())
+            });
+        }
     }
     let child = cmd.spawn()?;
     // `cmd` holds the last copies of the terminal's program side; drop them
