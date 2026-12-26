@@ -4,8 +4,8 @@ import XCTest
 
 final class ProseTests: XCTestCase {
     func testSplitsWhatAgentsWrite() {
-        XCTAssertEqual(Prose.blocks("# Plan\nOne\ntwo\n\n```swift\nlet a = 1\n\n# not a heading\n```\n- end"), [
-            .heading("Plan"), .text("One\ntwo"), .code("let a = 1\n\n# not a heading"), .text("- end"),
+        XCTAssertEqual(Prose.blocks("# Plan\nOne\ntwo\n\n```swift\nlet a = 1\n\n# not a heading\n```\n- one\n  * 2 - 1\n---"), [
+            .heading("Plan"), .text("One\ntwo"), .code("let a = 1\n\n# not a heading"), .text("• one\n  • 2 - 1\n---"),
         ])
         // Still being written: the box shows what there is.
         XCTAssertEqual(Prose.blocks("```\nhalf"), [.code("half")])

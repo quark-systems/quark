@@ -79,11 +79,18 @@ struct Prose: View {
             } else if bare.isEmpty {
                 flush()
             } else {
-                lines.append(line)
+                lines.append(bullet(line))
             }
         }
         flush()
         return out
+    }
+
+    /// A list line with a real bullet for its dash or star.
+    private static func bullet(_ line: String) -> String {
+        let rest = line.drop { $0 == " " || $0 == "\t" }
+        guard ["- ", "* ", "+ "].contains(where: rest.hasPrefix) else { return line }
+        return line.prefix(line.count - rest.count) + "• " + rest.dropFirst(2)
     }
 
     var body: some View {
