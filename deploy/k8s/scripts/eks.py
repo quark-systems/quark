@@ -772,6 +772,7 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
         # Older Terraform state has no such output until the next apply: keep the gateway's default of 1.
         "EKS_CLUSTER_WORKER_HOSTS": str(int(o.get("cluster_worker_hosts", 1))),
         "EKS_CLUSTER_SNAPSHOT_EVERY": str(o.get("cluster_snapshot_every", "4h")),
+        "EKS_STATE_BUCKET": o.get("state_bucket") or "",  # from the next apply on: no copies until then
         "EKS_ECR_REGISTRY": o["ecr_registry"],
         "EKS_WORKER_MIN": str(warm),
         "EKS_WORKER_MAX": str(max(1, warm, int(o["worker_max_nodes"]))),

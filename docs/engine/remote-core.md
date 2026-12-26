@@ -64,7 +64,15 @@ The core instance has the same harness CLIs and `gh` as the node image, since co
 
 ## Durability (D-B)
 
-The core's SQLite databases are streamed to the data plane's S3 prefix by Litestream, a sidecar that runs beside quarkd on the instance. On a new instance, the boot script restores them before quarkd starts. The instance runs in an Auto Scaling group of one. The deploy templates set this up (see `deploy/aws`).
+On its own instance (`deploy/aws`), the core's SQLite databases are streamed to the data plane's S3 prefix by Litestream, a sidecar that runs beside quarkd on the instance. On a new instance, the boot script restores them before quarkd starts. The instance runs in an Auto Scaling group of one. The deploy templates set this up.
+
+In a Kubernetes actor the core's whole home is in memory, and Substrate saves it only by snapshot, hours apart. So the workspace gateway keeps a copy of it in object storage:
+
+- **What is copied.** The home directory: Quark's databases and event log, sealed secrets, Beads, workspaces, the coordinators' conversations and the copies of workers' conversations. Not caches, logs, `node_modules` and build output marked with a `CACHEDIR.TAG`.
+- **How.** About every 20 seconds the gateway asks the core what changed (`quarkd state-copy pack`) and stores the answer. The core has no access to the storage. Databases are read inside a read transaction, so a copy never holds half of one.
+- **After a crash.** The core comes back as its last snapshot, sees that the copy is newer, and the gateway sends it the copy. Quark and its agents are stopped, the home becomes what the copy says (`quarkd state-copy restore`), and Quark starts again, as after an upgrade: agents resume their sessions.
+- **What a crash can still cost.** What changed since the last copy: usually up to about 20 seconds, up to about a minute when the home is large and slow to look through, and longer while the first copy of a large home is being made. A coordinator's turn that was running is cut short.
+- **When there is no copy.** Without a bucket (`STATE_BUCKET`), or with a core older than this, a crash costs everything since the last snapshot.
 
 ## In a Kubernetes actor
 

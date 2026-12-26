@@ -104,12 +104,18 @@ chmod 0600 "$ssh_dir/ssh_host_ed25519_key" "$ssh_dir/ssh_host_rsa_key"
 # a cold boot drops it. Set before the children start; they get the default handler back.
 SIGTERM_FILE=/tmp/workspace-sigterm
 export SIGTERM_FILE
+# The processes that belong to the actor itself, not to Quark: a restore of the core's state (workspace-pairing,
+# POST /state-copy) stops every other one.
+WORKSPACE_KEEP_FILE=/tmp/workspace-keep
+export WORKSPACE_KEEP_FILE
+keep=()
 trap 'date +%s >"$SIGTERM_FILE.tmp" && mv -f "$SIGTERM_FILE.tmp" "$SIGTERM_FILE"' TERM
 # Unprivileged sshd on :2222 for SSH access (reached through the SSH gateway).
 if [ -x /usr/sbin/sshd ]; then
   /usr/sbin/sshd -D -e -f /etc/ssh/sshd_config.workspace \
     -h "$ssh_dir/ssh_host_ed25519_key" \
     -h "$ssh_dir/ssh_host_rsa_key" &
+  keep+=("$!")
 fi
 # VSCodium's workspace extension writes a timestamp here on edits. Keep it in
 # the actor's private tmpfs so a cold boot starts with no editor activity.
@@ -117,24 +123,36 @@ WORKSPACE_EDITOR_ACTIVITY="$(mktemp -d /tmp/workspace-editor.XXXXXX)/activity"
 export WORKSPACE_EDITOR_ACTIVITY
 # Pairing endpoint for workspace-gateway on :8081, including the activity probe.
 /usr/local/bin/workspace-pairing &
+keep+=("$!")
 /usr/local/bin/workspace-web &
+keep+=("$!")
 # The optional agent sidecar (images/README.md, "Agent sidecar"), beside the agents in a Quark Cluster's core and worker
 # hosts only. Its supervisor is a background process that waits for quarkd's config file, so it blocks nothing, and
 # it exits at once when no sidecar is installed. Started before the core waits for core.env: the sidecar does not get
 # the core's settings in its environment.
-case "${QUARK_ROLE:-}" in core | worker) /usr/local/bin/agent-sidecar-supervisor & ;; esac
+case "${QUARK_ROLE:-}" in core | worker)
+  /usr/local/bin/agent-sidecar-supervisor &
+  keep+=("$!")
+  ;;
+esac
+printf '%s\n' "${keep[@]}" >"$WORKSPACE_KEEP_FILE.tmp" && mv -f "$WORKSPACE_KEEP_FILE.tmp" "$WORKSPACE_KEEP_FILE"
 if [ "${QUARK_ROLE:-}" = core ]; then
   # A Quark Cluster's core (template quark-core). Only Quark runs: VSCodium and T3 would bypass the core's role
   # checks. It waits for the settings workspace-gateway pushes over workspace-pairing (/core-config) on provisioning
-  # and on every cold boot; core.env is written last.
+  # and on every cold boot; core.env is written last. While its state is being restored (workspace-pairing keeps
+  # $core_dir/restoring until it is done, then leaves $core_dir/restored) it waits too, and starts again after.
   core_dir=${QUARK_CORE_DIR:-/tmp/quark-core}
-  until [ -s "$core_dir/core.env" ]; do sleep 1; done
-  set -a
-  . "$core_dir/core.env"
-  set +a
-  # Quark's worker API stays on loopback :7380; people reach the core through the gateway with Quark Cloud tokens.
-  quarkd serve --role core --hosted-listen 127.0.0.1:8082 --web-dir /opt/quark/web \
-    --secrets-key-file "$core_dir/secrets-key" --registration-code-file "$core_dir/registration-code" "$@" &
+  start_core() {
+    until [ -s "$core_dir/core.env" ] && [ ! -e "$core_dir/restoring" ]; do sleep 1 || :; done # the restore kills sleep too
+    rm -f "$core_dir/restored"
+    set -a
+    . "$core_dir/core.env"
+    set +a
+    # Quark's worker API stays on loopback :7380; people reach the core through the gateway with Quark Cloud tokens.
+    quarkd serve --role core --hosted-listen 127.0.0.1:8082 --web-dir /opt/quark/web \
+      --secrets-key-file "$core_dir/secrets-key" --registration-code-file "$core_dir/registration-code" "$@" &
+  }
+  start_core "$@"
 elif [ "${QUARK_ROLE:-}" = worker ]; then
   # A Quark Cluster's worker host (template quark-worker). Only the relay runs: the core starts its workers through
   # it. Actors can't dial out, so workspace-gateway joins it to the core (cluster_workers.go) through workspace-pairing,
@@ -158,5 +176,11 @@ set +e
 while :; do
   wait "$quark"
   rc=$?
-  kill -0 "$quark" 2>/dev/null || exit "$rc" # quark exited: so does the actor, as before. Else the trap interrupted wait.
+  kill -0 "$quark" 2>/dev/null && continue # the trap interrupted wait
+  if [ "${QUARK_ROLE:-}" = core ] && { [ -e "$core_dir/restoring" ] || [ -e "$core_dir/restored" ]; }; then
+    start_core "$@"
+    quark=$!
+    continue
+  fi
+  exit "$rc" # quark exited: so does the actor
 done

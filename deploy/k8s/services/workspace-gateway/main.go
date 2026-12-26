@@ -302,6 +302,7 @@ func main() {
 	var clusterSrv *http.Server
 	keeperDone := make(chan struct{})
 	close(keeperDone)
+	stateDone := keeperDone
 	if tok := os.Getenv("CLUSTER_API_TOKEN"); tok != "" {
 		k := os.Getenv("CLUSTER_KMS_KEY")
 		if k == "" {
@@ -362,6 +363,17 @@ func main() {
 			actors: keptActors{prov, g}, busy: cl.isUpgrading, log: g.log, holder: host, now: time.Now, pause: 5 * time.Second, settle: pauseSettle,
 			snapshots: snaps, spawn: func(f func()) { go f() },
 			settings: func(ctx context.Context, dp string) error { return cl.pushSettings(ctx, dp, "") }}
+		if bucket := os.Getenv("STATE_BUCKET"); bucket != "" {
+			sc := newStateCopies(newS3StateStore(cfg, bucket), prov,
+				&ddbIdleStore{ddb: ddb, users: users, leaseKey: stateLeaseKey, now: time.Now})
+			sc.busy, sc.log, sc.holder = cl.isUpgrading, g.log, host
+			sc.restored = func(ctx context.Context, dp string) error {
+				return handSettings(ctx, dp, keep.settings, keep.pause)
+			}
+			cl.state = sc
+			stateDone = make(chan struct{})
+			go func() { defer close(stateDone); sc.run(ctx) }()
+		}
 		keeperDone = make(chan struct{})
 		go func() { defer close(keeperDone); keep.run(ctx) }()
 		clusterSrv = &http.Server{Addr: env("CLUSTER_LISTEN_ADDR", ":8090"), Handler: cl, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
@@ -384,7 +396,7 @@ func main() {
 		<-ch
 		stop() // the idle controller and the keeper: they release their leases, so the other replica takes over at its next tick
 		grace := time.After(5 * time.Second)
-		for _, done := range []chan struct{}{ctlDone, keeperDone} {
+		for _, done := range []chan struct{}{ctlDone, keeperDone, stateDone} {
 			select {
 			case <-done:
 			case <-grace:

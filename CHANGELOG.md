@@ -12,6 +12,10 @@ page lists every merged pull request.
 
 - Groundwork for the iPhone and iPad app: a message or an answer sent again after a lost connection arrives once, and one
   sent to a sleeping Quark Cloud runtime can wait for it to wake.
+- Quark Cloud on Kubernetes keeps a running copy of each runtime's state in object storage. A runtime that crashes comes
+  back as it was up to about a minute before, instead of as its last snapshot, which could be hours old. On EKS it needs
+  a `terraform apply`, a deploy and an upgrade of the runtimes.
+  [What is copied, and what a crash can still cost](docs/engine/remote-core.md#durability-d-b).
 - An iPhone and iPad app, to build from source for now (`ios/`): sign in to Quark Cloud, see your projects, answer what
   needs you, talk to coordinators and follow workers. Looking never wakes a sleeping Quark; answering does.
 - OpenCode workers get Quark's tools, so they report, ask questions and finish as other workers do, and Quark knows when

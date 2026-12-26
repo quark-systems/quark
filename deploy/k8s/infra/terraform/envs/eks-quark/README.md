@@ -18,7 +18,7 @@ What it creates:
 - **Edge** (`edge.tf`): a Route 53 zone for `platform_hostname`, ACM certificates,
   CloudFront with WAF in front of an NLB that only accepts CloudFront's origin-facing
   ranges, and Envoy Gateway behind it.
-- ECR repositories, S3 snapshot/asset buckets and an SSM bastion for the private API
+- ECR repositories, S3 buckets for snapshots, assets and copies of runtimes' state, and an SSM bastion for the private API
   endpoint.
 
 Keep deployment-specific values (account profile, hostname, tags, state bucket) outside
