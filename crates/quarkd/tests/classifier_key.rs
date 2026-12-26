@@ -110,16 +110,15 @@ async fn save_replace_and_remove_a_classifier_key() {
         got["binding"]["url"],
         "https://api.typesafe.ai/v1/systemone"
     );
+    // Key and binding are one value, written in one set: there is no
+    // moment, and no crash point, with a key and no binding.
     assert_eq!(
         secrets.get("quark/classifier").await.unwrap(),
-        "sk-test-secret"
+        "quark-classifier-key-v1|system1|https://api.typesafe.ai/v1/systemone|sk-test-secret"
     );
-    assert_eq!(
-        secrets.get("quark/classifier/binding").await.unwrap(),
-        "system1|https://api.typesafe.ai/v1/systemone"
-    );
+    assert_eq!(secrets.services(), ["quark/classifier"]);
 
-    // Replace, bound to the new server.
+    // Replace, bound to the new server, in the same single write.
     let (status, got) = call(
         &app,
         "PUT",
@@ -131,7 +130,21 @@ async fn save_replace_and_remove_a_classifier_key() {
     assert_eq!(got["binding"]["url"], "https://other.example/v1/systemone");
     assert_eq!(
         secrets.get("quark/classifier").await.unwrap(),
-        "sk-replaced"
+        "quark-classifier-key-v1|system1|https://other.example/v1/systemone|sk-replaced"
+    );
+
+    // A refused replace leaves the saved pair whole and usable.
+    let (status, _) = call(
+        &app,
+        "PUT",
+        "/v1/classifier-key",
+        Some(json!({"service": "quark/classifier", "provider": "system1", "value": ""})),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        secrets.get("quark/classifier").await.unwrap(),
+        "quark-classifier-key-v1|system1|https://other.example/v1/systemone|sk-replaced"
     );
 
     // Another of Quark's names is refused and stores nothing.
@@ -220,22 +233,18 @@ async fn a_locked_keyring_keeps_the_key_in_the_sealed_file() {
             .with_timeout(Duration::from_millis(500)),
     );
     secrets
-        .set("quark/classifier", "sk-test-secret")
-        .await
-        .unwrap();
-    secrets
         .set(
-            "quark/classifier/binding",
-            "system1|https://api.typesafe.ai/v1/systemone",
+            "quark/classifier",
+            "quark-classifier-key-v1|system1|https://api.typesafe.ai/v1/systemone|sk-test-secret",
         )
         .await
         .unwrap();
     assert_eq!(
         secrets.get("quark/classifier").await.unwrap(),
-        "sk-test-secret"
+        "quark-classifier-key-v1|system1|https://api.typesafe.ai/v1/systemone|sk-test-secret"
     );
     assert!(matches!(
-        secrets.lookup("quark/classifier/binding").await,
+        secrets.lookup("quark/classifier").await,
         quark_supervisor::Lookup::Found(_)
     ));
     assert!(matches!(

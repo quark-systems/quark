@@ -116,12 +116,28 @@ pub fn classifier_credential_shape_error(credential: &str) -> Option<String> {
     }
 }
 
-/// The service a saved classifier key's binding is kept under, beside the
-/// key itself: `quark/classifier` keeps its binding at
-/// `quark/classifier/binding`. A binding records the provider and server
-/// the key was saved for, so changing either asks for the key again.
-pub fn classifier_binding_service(service: &str) -> String {
-    format!("{service}/binding")
+/// The envelope a classifier key saved through Quark is kept in: one
+/// store value carrying the provider and server it was saved for, so
+/// the key and its binding are written (and replaced) by a single
+/// `set` and can never be observed apart. A stored value without this
+/// prefix is a hand-placed key, used as before.
+pub const CLASSIFIER_KEY_ENVELOPE: &str = "quark-classifier-key-v1";
+
+/// One store value for a key saved for `provider` at `url` (already in
+/// endpoint form). The key itself may contain `|`; only the first
+/// three separators are structural.
+pub fn encode_classifier_key(provider: &str, url: &str, key: &str) -> String {
+    format!("{CLASSIFIER_KEY_ENVELOPE}|{provider}|{url}|{key}")
+}
+
+/// The `(provider, url, key)` of an enveloped value, or `None` for a
+/// hand-placed plain key.
+pub fn decode_classifier_key(stored: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = stored.splitn(4, '|');
+    if parts.next()? != CLASSIFIER_KEY_ENVELOPE {
+        return None;
+    }
+    Some((parts.next()?, parts.next()?, parts.next()?))
 }
 
 /// How a candidate list is resolved.
@@ -556,10 +572,17 @@ mod tests {
             assert!(e.contains("never an inline key"), "{bad}: {e}");
             assert!(!e.contains("sk-live"), "{e}");
         }
-        // The binding sits beside its key, in the namespace.
+        // A saved key and its binding are one value.
+        let stored =
+            encode_classifier_key("system1", "https://api.typesafe.ai/v1/systemone", "k|ey");
         assert_eq!(
-            classifier_binding_service("quark/classifier"),
-            "quark/classifier/binding"
+            decode_classifier_key(&stored),
+            Some(("system1", "https://api.typesafe.ai/v1/systemone", "k|ey"))
+        );
+        assert_eq!(decode_classifier_key("sk-plain"), None);
+        assert_eq!(
+            decode_classifier_key("quark-classifier-key-v1|system1"),
+            None
         );
     }
 

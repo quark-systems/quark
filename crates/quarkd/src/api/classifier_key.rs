@@ -103,22 +103,20 @@ fn checked(input: SetClassifierKey) -> Result<(String, ClassifierBinding, String
 async fn status(state: &AppState, service: &str) -> Result<ClassifierKeyStatus, ApiError> {
     let credentials = state.accounts.credentials();
     let secrets = credentials.secrets();
-    let (saved, kept_in) = match secrets.lookup(service).await {
-        Lookup::Found(_) => (true, secrets.kept(service).map(|k| k.place)),
-        Lookup::Absent => (false, None),
-        Lookup::Failed(e) => return Err(store_failed(e)),
-    };
-    let binding = match secrets
-        .lookup(&quark_dispatch::rules::classifier_binding_service(service))
-        .await
-    {
-        Lookup::Found(text) => text
-            .split_once('|')
-            .map(|(provider, url)| ClassifierBinding {
-                provider: provider.into(),
-                url: url.into(),
+    // One value holds key and binding together, so one lookup answers
+    // both: saved, and the provider and server it was saved for.
+    let (saved, kept_in, binding) = match secrets.lookup(service).await {
+        Lookup::Found(stored) => (
+            true,
+            secrets.kept(service).map(|k| k.place),
+            quark_dispatch::rules::decode_classifier_key(&stored).map(|(provider, url, _)| {
+                ClassifierBinding {
+                    provider: provider.into(),
+                    url: url.into(),
+                }
             }),
-        Lookup::Absent => None,
+        ),
+        Lookup::Absent => (false, None, None),
         Lookup::Failed(e) => return Err(store_failed(e)),
     };
     Ok(ClassifierKeyStatus {
@@ -128,6 +126,17 @@ async fn status(state: &AppState, service: &str) -> Result<ClassifierKeyStatus, 
         storage: secrets.storage().await,
         binding,
     })
+}
+
+/// `scheme://host` (with port) of `url`, for logs: the path and any
+/// credentials in the authority are never logged.
+fn server_origin(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "unknown".into();
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{scheme}://{host}")
 }
 
 /// The classifier key's status, without its value.
@@ -167,30 +176,28 @@ pub async fn put_key(
     ensure_secrets(&rt)?;
     let (service, binding, value) = checked(input)?;
     let credentials = state.accounts.credentials();
+    // Key and binding in one value, in one write: a crash or a failed
+    // replace leaves either the old pair whole or the new pair whole,
+    // never a key without its binding.
     credentials
         .secrets()
-        .set(&service, &value)
-        .await
-        .map_err(store_failed)?;
-    let binding_service = quark_dispatch::rules::classifier_binding_service(&service);
-    if let Err(e) = credentials
-        .secrets()
         .set(
-            &binding_service,
-            &format!("{}|{}", binding.provider, binding.url),
+            &service,
+            &quark_dispatch::rules::encode_classifier_key(&binding.provider, &binding.url, &value),
         )
         .await
-    {
-        // No key without its binding: the read would refuse it anyway.
-        let _ = credentials.secrets().delete(&service).await;
-        return Err(store_failed(e));
-    }
-    tracing::info!(%service, provider = %binding.provider, url = %binding.url, "saved a classifier key");
+        .map_err(store_failed)?;
+    tracing::info!(
+        %service,
+        provider = %binding.provider,
+        server = %server_origin(&binding.url),
+        "saved a classifier key"
+    );
     Ok(Json(status(&state, &service).await?))
 }
 
-/// Remove the classifier key and its binding for `service`. Always
-/// allowed, like removing a project secret.
+/// Remove the classifier key for `service` (its binding rides in the
+/// same value). Always allowed, like removing a project secret.
 #[utoipa::path(
     delete,
     path = "/v1/classifier-key",
@@ -205,15 +212,11 @@ pub async fn delete_key(
 ) -> Result<StatusCode, ApiError> {
     ensure_secrets(&rt)?;
     let service = checked_service(q.get("service").map_or("quark/classifier", String::as_str))?;
-    let credentials = state.accounts.credentials();
-    credentials
+    state
+        .accounts
+        .credentials()
         .secrets()
         .delete(&service)
-        .await
-        .map_err(store_failed)?;
-    credentials
-        .secrets()
-        .delete(&quark_dispatch::rules::classifier_binding_service(&service))
         .await
         .map_err(store_failed)?;
     tracing::info!(%service, "removed a classifier key");
@@ -279,5 +282,18 @@ mod tests {
         }
         #[cfg(not(target_os = "macos"))]
         assert!(checked(input("ai.typesafe_key", "system1", None, "k")).is_err());
+    }
+
+    #[test]
+    fn logs_only_the_server_origin() {
+        assert_eq!(
+            server_origin("https://user:pass@api.typesafe.ai:8443/v1/systemone"),
+            "https://api.typesafe.ai:8443"
+        );
+        assert_eq!(
+            server_origin("http://localhost:11434/v1/systemone"),
+            "http://localhost:11434"
+        );
+        assert_eq!(server_origin("not a url"), "unknown");
     }
 }

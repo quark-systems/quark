@@ -42,6 +42,7 @@ page lists every merged pull request.
 ### Added
 
 - A classifier key can now be saved, replaced and removed from the rule editor, or through `PUT`/`DELETE /v1/classifier-key`, into Quark's own secret store on Linux (and the Keychain on macOS). The editor shows only that a key is saved, never its value, and the key is bound to the provider and server it was saved for, so changing either asks for it again.
+- A saved classifier key now carries its binding in the same store value as the key, checked on macOS's `security` read as well as on Linux, so a saved key can no longer be sent to a server it was not saved for, and a failed or interrupted save never leaves a key without its binding.
 
 ### Fixed
 
