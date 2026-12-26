@@ -989,11 +989,15 @@ async fn approved() -> Harness {
 }
 
 fn steer(id: &str, text: &str, status: TaskMessageStatus) -> TaskMessage {
+    steer_at(id, text, status, None)
+}
+
+fn steer_at(id: &str, text: &str, status: TaskMessageStatus, sent_at: Option<&str>) -> TaskMessage {
     TaskMessage {
         id: id.into(),
         text: text.into(),
         status,
-        sent_at: None,
+        sent_at: sent_at.map(Into::into),
         delivered_at: None,
         read_at: None,
         answered_at: None,
@@ -1269,6 +1273,296 @@ async fn leftovers_clear_once_the_message_is_answered_and_commits_pushed() {
         .collect();
     assert_eq!(merges.len(), 2, "{merges:?}");
     assert!(!merges[0].is_empty() && merges[1].is_empty(), "{merges:?}");
+}
+
+fn merged_writes(h: &Harness) -> Vec<Vec<String>> {
+    merged_writes_of(&h.engine)
+}
+
+fn merged_writes_of(engine: &StubEngine) -> Vec<Vec<String>> {
+    engine
+        .writes()
+        .into_iter()
+        .filter_map(|w| match w {
+            StubWrite::PullRequestMerged { left, .. } => Some(left),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_message_sent_after_the_merge_is_not_left_behind_by_it() {
+    let h = harness().await;
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer_at(
+            "m1",
+            "About the follow-up work.",
+            TaskMessageStatus::Delivered,
+            Some("2026-10-02T18:00:00Z"),
+        )],
+    );
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    assert_eq!(merged_writes(&h), vec![Vec::<String>::new()]);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_real_leftover_is_reported_once_across_a_restart() {
+    let h = harness().await;
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer_at(
+            "m1",
+            "Your pull request lacks the essential fix.",
+            TaskMessageStatus::Delivered,
+            Some("2026-10-02T16:30:00Z"),
+        )],
+    );
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    assert_eq!(merged_writes(&h).len(), 1);
+    assert!(!merged_writes(&h)[0].is_empty());
+    // A fresh PR center over the same store and engine must not tell again.
+    let center = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    center.refresh().await;
+    assert_eq!(merged_writes(&h).len(), 1, "{:?}", merged_writes(&h));
+}
+
+#[tokio::test]
+async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("quark.db");
+    let project_id = {
+        let store = Arc::new(Store::open(&path).unwrap());
+        let project = store
+            .create_project(CreateProject {
+                name: "Quark".into(),
+                repos: vec![RepoSource {
+                    url: "https://github.com/quark-systems/quark.git".into(),
+                    name: Some("quark".into()),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        store
+            .set_project_status(
+                &project.id,
+                ProjectStatus::Ready,
+                None,
+                Some(ws.to_str().unwrap()),
+                None,
+            )
+            .unwrap();
+        store
+            .apply_snapshot(
+                &project.id,
+                &FleetSnapshot {
+                    tasks: vec![EngineTask {
+                        id: "ship-pr-center".into(),
+                        title: "PR center".into(),
+                        kind: Some(TaskKind::Ship),
+                        state: TaskState::Running,
+                        state_note: None,
+                        state_source: None,
+                        harness: Some("claude".into()),
+                        pull_request_url: Some(URL.into()),
+                        pull_request_urls: Vec::new(),
+                        terminal: None,
+                        worktree: None,
+                        worktree_at: None,
+                        agent_session: None,
+                        host: None,
+                        unhealthy: None,
+                        unanswered_since: None,
+                        parked_at: None,
+                        session_ended: false,
+                    }],
+                },
+            )
+            .unwrap();
+        let task_id = store.list_tasks(&project.id).unwrap()[0].id.clone();
+        // The pull request merged before the hold rules existed.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO pull_requests (id, project_id, task_id, url, provider, repo, number,
+                title, state, head_ref, base_ref, head_sha, mergeable, checks_state,
+                review_decision, merged_at, synced_at, created_at)
+             VALUES ('pr_1', ?1, ?2, ?3, 'github', 'quark-systems/quark', 16,
+                'PR center', 'merged', 'claude/pr-center', 'main', 'abc123', 'mergeable',
+                'passing', 'none', '2026-10-02T17:00:00Z', '2026-10-02T17:00:00Z',
+                '2026-10-02T16:00:00Z')",
+            rusqlite::params![project.id, task_id, URL],
+        )
+        .unwrap();
+        // As a database from before migration 0081: no merge_tells, no
+        // pre_feature_merged, at version 80.
+        conn.execute_batch(
+            "DROP TABLE merge_tells;
+             ALTER TABLE pull_requests DROP COLUMN pre_feature_merged;
+             PRAGMA user_version = 80;",
+        )
+        .unwrap();
+        project.id
+    };
+    let store = Arc::new(Store::open(&path).unwrap());
+    let engine = Arc::new(StubEngine::new());
+    engine.set_messages(
+        "ship-pr-center",
+        vec![steer_at(
+            "m1",
+            "Your pull request lacks the essential fix.",
+            TaskMessageStatus::Delivered,
+            Some("2026-10-02T16:30:00Z"),
+        )],
+    );
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    let forge = Arc::new(StubForge::new());
+    forge.set(URL, merged);
+    let center = PrCenter::new(store.clone(), engine.clone(), forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    // Still running: the seeded telling stops the false report.
+    center.refresh().await;
+    assert!(merged_writes_of(&engine).is_empty());
+    // The worker reports done: the task lands, and is told once, with
+    // no leftovers named for a merge from before the feature.
+    store
+        .apply_snapshot(
+            &project_id,
+            &FleetSnapshot {
+                tasks: vec![EngineTask {
+                    id: "ship-pr-center".into(),
+                    title: "PR center".into(),
+                    kind: Some(TaskKind::Ship),
+                    state: TaskState::InReview,
+                    state_note: None,
+                    state_source: None,
+                    harness: Some("claude".into()),
+                    pull_request_url: Some(URL.into()),
+                    pull_request_urls: Vec::new(),
+                    terminal: None,
+                    worktree: None,
+                    worktree_at: None,
+                    agent_session: None,
+                    host: None,
+                    unhealthy: None,
+                    unanswered_since: None,
+                    parked_at: None,
+                    session_ended: false,
+                }],
+            },
+        )
+        .unwrap();
+    center.refresh().await;
+    let writes: Vec<Vec<String>> = engine
+        .writes()
+        .into_iter()
+        .filter_map(|w| match w {
+            StubWrite::PullRequestMerged { left, .. } => Some(left),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes, vec![Vec::<String>::new()], "{writes:?}");
+    assert!(store.leftovers_ids().unwrap().is_empty());
+    assert_eq!(
+        store.list_tasks(&project_id).unwrap()[0].state,
+        TaskState::Done
+    );
+}
+
+#[tokio::test]
+async fn a_merged_pull_request_leaves_a_task_with_another_open_pull_request_alone() {
+    const OPEN: &str = "https://github.com/quark-systems/quark/pull/17";
+    let h = harness().await;
+    h.store
+        .apply_snapshot(
+            &h.project_id,
+            &FleetSnapshot {
+                tasks: vec![EngineTask {
+                    id: "ship-pr-center".into(),
+                    title: "PR center".into(),
+                    kind: Some(TaskKind::Ship),
+                    state: TaskState::InReview,
+                    state_note: None,
+                    state_source: None,
+                    harness: Some("claude".into()),
+                    pull_request_url: Some(URL.into()),
+                    pull_request_urls: vec![URL.into(), OPEN.into()],
+                    terminal: None,
+                    worktree: None,
+                    worktree_at: None,
+                    agent_session: None,
+                    host: None,
+                    unhealthy: None,
+                    unanswered_since: None,
+                    parked_at: None,
+                    session_ended: false,
+                }],
+            },
+        )
+        .unwrap();
+    h.forge.set(
+        OPEN,
+        forge_pr(PullRequestState::Draft, CheckStatus::Success),
+    );
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer_at(
+            "m1",
+            "About the open follow-up.",
+            TaskMessageStatus::Delivered,
+            Some("2026-10-02T16:30:00Z"),
+        )],
+    );
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    // The coordinator hears of the merge at once, with no leftovers
+    // named or recorded, and the task stays open for the other one.
+    assert_eq!(merged_writes(&h), vec![Vec::<String>::new()]);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["url"].as_str() == Some(URL))
+        .unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    // Once the other pull request lands too, both merges are told.
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer_at(
+            "m1",
+            "About the open follow-up.",
+            TaskMessageStatus::Answered,
+            Some("2026-10-02T16:30:00Z"),
+        )],
+    );
+    let mut landed = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    landed.merged_at = Some("2026-10-02T18:00:00Z".into());
+    h.forge.set(OPEN, landed);
+    h.center.refresh().await;
+    // The first merge is told again now that the rest is out of the way,
+    // and the second merge is told: the task finishes.
+    assert_eq!(merged_writes(&h).len(), 3, "{:?}", merged_writes(&h));
+    assert!(merged_writes(&h).iter().all(|left| left.is_empty()));
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
 }
 
 #[tokio::test]

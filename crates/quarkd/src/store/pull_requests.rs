@@ -44,6 +44,22 @@ pub struct PrOwner {
     pub task: Option<TaskTarget>,
 }
 
+/// What the store knows about telling the engine of a merge, from
+/// [`Store::merge_tell_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergeTellState {
+    /// Told already, in the `landed` state it is in now.
+    pub told: bool,
+    /// Told in the other `landed` state, when one was recorded.
+    pub other: Option<bool>,
+    /// The pull request had already merged when the hold rules arrived.
+    pub pre_feature: bool,
+    /// The task has another pull request the forge has read and still
+    /// shows open or in draft. A pull request never read from the forge
+    /// does not count; it may not exist at all.
+    pub has_open_sibling: bool,
+}
+
 /// A merged pull request the Project's coordinator opened itself and has
 /// not yet been told merged.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -740,7 +756,7 @@ impl Store {
     /// waits for has landed: when that turns true after the engine heard of
     /// the merge (a stray pull request was removed or found missing), it
     /// must hear again to finish the task.
-    pub fn merged_with_task(&self) -> Result<Vec<(PrOwner, bool)>> {
+    pub fn merged_with_task(&self) -> Result<Vec<(String, PrOwner, bool)>> {
         let pairs: Vec<(String, String)> = self.read(|c| {
             let mut stmt = c.prepare(&format!(
                 "SELECT id, task FROM (
@@ -772,9 +788,83 @@ impl Store {
                         |r| r.get(0),
                     )?)
                 })?;
-                Ok((self.pull_request_for_task(pr, task)?, landed))
+                Ok((
+                    task.to_string(),
+                    self.pull_request_for_task(pr, task)?,
+                    landed,
+                ))
             })
             .collect()
+    }
+
+    /// What the store knows about telling the engine of a merge, for
+    /// [`Store::merge_tell_state`].
+    pub fn merge_tell_state(
+        &self,
+        pr_id: &str,
+        task_id: &str,
+        landed: bool,
+    ) -> Result<MergeTellState> {
+        self.read(|c| {
+            let (told, other, pre_feature) = c
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM merge_tells
+                        WHERE pull_request_id = ?1 AND task_id = ?2 AND landed = ?3),
+                            (SELECT landed FROM merge_tells
+                              WHERE pull_request_id = ?1 AND task_id = ?2 AND landed <> ?3
+                              LIMIT 1),
+                            pr.pre_feature_merged
+                     FROM pull_requests pr WHERE pr.id = ?1",
+                    params![pr_id, task_id, landed as i64],
+                    |r| {
+                        Ok((
+                            r.get::<_, bool>(0)?,
+                            r.get::<_, Option<i64>>(1)?,
+                            r.get::<_, bool>(2)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .unwrap_or((false, None, false));
+            let has_open_sibling = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM task_pull_requests tp
+                    JOIN pull_requests pr ON pr.url = tp.url
+                    WHERE tp.task_id = ?1 AND pr.id <> ?2 AND pr.synced_at IS NOT NULL
+                      AND pr.state IN ('open', 'draft'))",
+                params![task_id, pr_id],
+                |r| r.get(0),
+            )?;
+            Ok(MergeTellState {
+                told,
+                other: other.map(|v| v != 0),
+                pre_feature,
+                has_open_sibling,
+            })
+        })
+    }
+
+    /// Records that the engine was told of a merge, for [`Store::merge_told`].
+    pub fn mark_merge_told_for_task(&self, pr_id: &str, task_id: &str, landed: bool) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "INSERT OR IGNORE INTO merge_tells (pull_request_id, task_id, landed, told_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![pr_id, task_id, landed as i64, now_rfc3339()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Forgets every telling of pull request `pr_id`, so clearing its
+    /// leftovers tells the engine again, cleanly.
+    pub fn forget_merge_tells(&self, pr_id: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "DELETE FROM merge_tells WHERE pull_request_id = ?1",
+                params![pr_id],
+            )?;
+            Ok(())
+        })
     }
 
     /// A pull request with where `task` lives in the engine.
