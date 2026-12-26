@@ -56,6 +56,49 @@ Run it with the quarkd that runs the home: one too old for the home (its format,
 
 `quarkd triage --project <id> | --beads-dir <dir> [--sync] [--dry-run]` files those findings (warnings and worse by default) as beads: a new one becomes a bug labelled `diagnostics` with `external_ref diag:<fingerprint>`, one seen again gets a comment, and one that came back after it was closed is reopened. `--sync` runs `bd dolt pull` before and `bd dolt push` after, for a database shared between Macs. A Quark trigger runs it daily: an `every` rule whose command is `["quarkd", "triage", "--project", "<id>", "--sync"]`. The daemon runs its own executable for a command named `quarkd`, so the rule keeps filing with the current quarkd after an update (see [triggers](../engine/triggers.md#triggers)).
 
+## Running quarkd as a systemd user service (Linux)
+
+On Linux with systemd, run quarkd as a user service so it survives a
+terminal closing:
+
+```ini
+# ~/.config/systemd/user/quarkd.service
+[Unit]
+Description=Quark daemon (quarkd)
+After=network-online.target
+
+[Service]
+ExecStart=/home/you/.local/bin/quarkd --engine native
+Environment=PATH=/home/you/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=2
+KillMode=process
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now quarkd.service
+```
+
+`KillMode=process` stops a restart killing the PTY supervisor quarkd
+starts, and quarkd puts `quark-ptyd` and every worker session in its own
+transient systemd scope, so a memory kill takes one worker, not all of
+them (see [Supervision](../engine/supervision.md#memory-pressure-one-workers-cgroup)).
+
+Do not add `OOMScoreAdjust` to the unit, and do not set
+`ManagedOOMPreference`: a user manager cannot lower a process's OOM
+score (checked on systemd 249: the value stays 0), systemd-oomd picks
+whole cgroups by pressure rather than by the kernel OOM score, and
+children inherit the score, so it would protect a worker's build as
+much as quarkd. The scopes are what keep a memory kill to one worker.
+Keep `DBUS_SESSION_BUS_ADDRESS=disabled:` on the
+service when `gh` would otherwise wait on a locked keyring: scope
+creation still works through `$XDG_RUNTIME_DIR/systemd/private`, and
+workers get no session bus they did not have.
+
 ## Run the app
 
 ```sh

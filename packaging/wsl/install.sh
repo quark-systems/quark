@@ -77,6 +77,10 @@ Restart=on-failure
 RestartSec=2
 # Workers live in the PTY supervisor quarkd starts; let them outlive a quarkd restart.
 KillMode=process
+# Workers run in their own systemd scopes, so a memory kill takes a
+# worker's scope, not quarkd, ptyd and every worker at once. Do not add
+# OOMScoreAdjust: a user manager cannot lower it, and systemd-oomd
+# picks cgroups by pressure, not by the kernel OOM score.
 
 [Install]
 WantedBy=default.target

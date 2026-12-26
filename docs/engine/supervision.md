@@ -97,6 +97,54 @@ The supervisor holds no state the log does not have; its in-memory watch data (s
 
 The tests in `crates/quark-supervisor/tests/lifecycle.rs` drive each of these against real pseudo-terminals, real git worktrees and the SQLite log, with a shell script as the agent.
 
+## Memory pressure: one worker's cgroup
+
+On Linux with a systemd user manager, `quark-ptyd` runs in a transient scope
+of its own (`quark-ptyd-*.scope`, `systemd-run --user --scope
+--collect`), and every PTY session gets one too (`quark-session-<pid>-<n>.scope`).
+quarkd, ptyd and every worker used to share `quarkd.service`'s cgroup, so
+systemd-oomd killing that cgroup took quarkd, ptyd and every worker at once.
+Now a memory kill takes one worker's scope, and a restart of
+`quarkd.service` cannot take ptyd or workers with it (`KillMode=process`
+already kept the direct children; the scope keeps the rest).
+
+`systemd-run --scope` is used, not the D-Bus `StartTransientUnit` API: it
+forks, waits for the program and returns its exit code, so the supervisor's
+existing child-waiting, exit codes, signals and kill paths keep working, and
+the program still gets its own session and controlling terminal: it runs
+under `setsid -c` inside the scope, because `systemd-run` alone execs it
+in the caller's process group. A scope
+kill signals the program's process group, with `systemctl --user kill` on
+the scope as backup; `--collect` removes the scope once its program exits.
+Every scope is created with a fixed `--description` (`Quark worker
+session`, `Quark PTY supervisor`): without one systemd uses the whole
+command line as the description and writes it to the journal, and a
+worker's argv holds its complete instructions and a generation id
+that is also its access token.
+so stopping, parking and recovering a worker leaves no empty scope. A scope
+killed externally (for example by systemd-oomd) ends the session exactly
+like a crash: the supervision pass recovers or fails that one worker, and
+the others are untouched.
+
+`systemd-run --user` finds the user manager through
+`$XDG_RUNTIME_DIR/systemd/private` when `DBUS_SESSION_BUS_ADDRESS` is
+`disabled:` (as a self-hosted quarkd sets it, so `gh` never waits on a
+locked keyring), and it inherits the caller's environment, so workers get
+no session bus they did not have. Without systemd (containers, no user bus,
+macOS) or when a scope cannot be made, sessions start exactly as before,
+with one warning; every systemd call is time-limited and a failed probe is
+cached, so isolation never fails or delays a launch.
+
+The scopes are the protection, not a score setting. Do not set
+`OOMScoreAdjust` on `quarkd.service` or `ManagedOOMPreference` for a
+user service: a user manager cannot lower a process's OOM score
+(checked on systemd 249: `-p OOMScoreAdjust=-500` leaves
+`/proc/self/oom_score_adj` at 0, and `--scope` rejects the property
+outright), systemd-oomd picks whole cgroups by pressure rather than
+by the kernel OOM score, children inherit the score, and
+`ManagedOOMPreference` is ignored for cgroups not owned by root.
+See [Build from source](../getting-started/build-from-source.md#running-quarkd-as-a-systemd-user-service-linux).
+
 ## What each agent's workers get
 
 Whichever of the six main agents a worker runs on, it gets the same from Quark: Quark's tools (the `quark` MCP server at `QUARK_MCP_URL`), a signal when each turn ends, its conversation in the app, a resumed conversation after a restart, and a nudge when it stops on an error that passes by itself. `every_main_agents_workers_get_the_same_from_quark` (`quarkd/src/native.rs`) fails when one of them lacks any of these.
