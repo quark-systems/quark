@@ -1343,10 +1343,22 @@ pub(crate) async fn answer(
             .engine_id
             .starts_with(quark_supervisor::prompt::PERMISSION_KEY_PREFIX)
         {
-            // A harness permission request: the worker accepts only the
-            // choice itself, so send the picked option's number, never
-            // the prose a framed question is relayed in.
-            permission_engine_answer(&decision, input.answer.trim())?
+            // A harness permission request: send the decision's name,
+            // never the prose a framed question is relayed in.
+            let engine_answer = permission_engine_answer(&decision, input.answer.trim())?;
+            if engine_answer == "always"
+                && (answered_by == "coordinator" || rule.is_some())
+            {
+                // `always` saves an approval beyond this session: only
+                // a person may choose it, and a standing rule made from
+                // it would let a later non-person answer choose it too.
+                return Err(ApiError::invalid(
+                    "`always` saves an approval for the project beyond this session, so only \
+                     the user may choose it; put it to the user with ask_user instead of \
+                     answering it yourself",
+                ));
+            }
+            engine_answer
         } else {
             worker_answer(&decision, input.answer.trim(), why.as_deref())
         };
@@ -1450,24 +1462,73 @@ fn worker_answer(d: &quark_systems::Decision, answer: &str, why: Option<&str>) -
     out
 }
 
-/// The number of the choice `answer` picks among `d`'s options, for a
-/// harness permission request: its number (`2`, `2.`, `2. Allow always`),
-/// its exact label, or its short name (`Allow once`, `Allow always`,
-/// `Reject`) or decision name (`once`, `always`, `reject`) — case,
-/// surrounding spaces, quotes and one final full stop aside. Anything
-/// else is refused, so the question stays open and the answerer is
-/// told which choices there are.
+/// The decision name (`once`, `always` or `reject`) of the choice
+/// `answer` picks among the options `d` shows, for a harness permission
+/// request: its position in the list as shown (`2`, `2.`, `2. Allow
+/// always`), its exact label, its short name (`Allow once`, `Allow
+/// always`, `Reject`) or decision name — case, surrounding spaces,
+/// quotes and one final full stop aside. Never a position: the worker
+/// reads the decision against the original list, which a rewrite may
+/// have reordered. A shown list that cannot be mapped to the original
+/// choices (an unmappable, duplicated or extra option, no Reject) is
+/// refused too, so a rewritten question already open before the mapping
+/// check is never guessed at. Anything else is refused, so the question
+/// stays open and the answerer is told which choices there are.
 fn permission_engine_answer(d: &quark_systems::Decision, answer: &str) -> Result<String, ApiError> {
+    let shown: Vec<String> = if !d.brief.options.is_empty() {
+        d.brief
+            .options
+            .iter()
+            .map(|o| o.label.clone())
+            .collect()
+    } else {
+        // Unframed: the choices are the question's own `Choices:` list.
+        let Some(decisions) = quark_supervisor::prompt::permission_original_decisions(&d.question)
+        else {
+            return Err(ApiError::invalid(
+                "this permission question shows no choices to answer",
+            ));
+        };
+        decisions
+            .iter()
+            .map(|d| match *d {
+                "once" => "Allow once",
+                "always" => "Allow always",
+                _ => "Reject",
+            })
+            .map(str::to_string)
+            .collect()
+    };
+    let original = quark_supervisor::prompt::permission_original_decisions(&d.question)
+        .unwrap_or_else(|| {
+            // Already rewritten: the original choices are what the shown
+            // labels map to, checked strictly below; fall back to all
+            // three so a shown `always` is still caught by the
+            // supervisor, which knows what the harness offered.
+            vec!["once", "always", "reject"]
+        });
+    let mapped =
+        quark_supervisor::prompt::map_permission_options(&shown, &original).map_err(|why| {
+            ApiError::invalid(format!(
+                "this permission question's options cannot be mapped to the original choices \
+                 ({why}); the shown choices are: {}",
+                shown
+                    .iter()
+                    .enumerate()
+                    .map(|(i, o)| format!("{}. {o}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ))
+        })?;
     let a = answer.trim().trim_matches(['"', '\'']).trim();
     let a = a.strip_suffix('.').map(str::trim).unwrap_or(a);
     let refused = || {
         ApiError::invalid(format!(
             "\"{answer}\" names none of the choices: {}",
-            d.brief
-                .options
+            shown
                 .iter()
                 .enumerate()
-                .map(|(i, o)| format!("{}. {}", i + 1, o.label))
+                .map(|(i, o)| format!("{}. {o}", i + 1))
                 .collect::<Vec<_>>()
                 .join("; ")
         ))
@@ -1477,46 +1538,36 @@ fn permission_engine_answer(d: &quark_systems::Decision, answer: &str) -> Result
         let rest = a[digits.len()..].trim_start();
         if rest.is_empty() || rest.starts_with(['.', ')']) {
             let n: usize = digits.parse().map_err(|_| refused())?;
-            if (1..=d.brief.options.len()).contains(&n) {
+            if (1..=shown.len()).contains(&n) {
                 let label = rest.trim_start_matches(['.', ')']).trim();
                 if label.is_empty()
-                    || label.eq_ignore_ascii_case(&d.brief.options[n - 1].label)
-                    || short_name(n - 1, &d.brief.options).eq_ignore_ascii_case(label)
+                    || label.eq_ignore_ascii_case(&shown[n - 1])
+                    || short_name_for(mapped[n - 1]).eq_ignore_ascii_case(label)
                 {
-                    return Ok(n.to_string());
+                    return Ok(mapped[n - 1].to_string());
                 }
             }
         }
     }
-    for (i, o) in d.brief.options.iter().enumerate() {
-        let short = short_name(i, &d.brief.options);
-        if a.eq_ignore_ascii_case(&o.label) || a.eq_ignore_ascii_case(&short) {
-            return Ok((i + 1).to_string());
+    for (i, o) in shown.iter().enumerate() {
+        if a.eq_ignore_ascii_case(o) || short_name_for(mapped[i]).eq_ignore_ascii_case(a) {
+            return Ok(mapped[i].to_string());
         }
     }
-    for (i, o) in d.brief.options.iter().enumerate() {
-        let name = match o.label.to_lowercase().as_str() {
-            s if s.starts_with("allow once") => "once",
-            s if s.starts_with("allow always") => "always",
-            s if s.starts_with("reject") => "reject",
-            _ => continue,
-        };
-        if a.eq_ignore_ascii_case(name) {
-            return Ok((i + 1).to_string());
+    for d in &mapped {
+        if a.eq_ignore_ascii_case(d) {
+            return Ok((*d).to_string());
         }
     }
     Err(refused())
 }
 
-/// The short name of option `i` (`Allow once`, `Allow always`, `Reject`),
-/// from its label's first words.
-fn short_name(i: usize, options: &[quark_systems::DecisionOption]) -> String {
-    let label = options[i].label.to_lowercase();
-    match label.as_str() {
-        s if s.starts_with("allow once") => "Allow once".into(),
-        s if s.starts_with("allow always") => "Allow always".into(),
-        s if s.starts_with("reject") => "Reject".into(),
-        _ => options[i].label.clone(),
+/// The short name of a decision (`Allow once`, `Allow always`, `Reject`).
+fn short_name_for(decision: &str) -> &'static str {
+    match decision {
+        "once" => "Allow once",
+        "always" => "Allow always",
+        _ => "Reject",
     }
 }
 
@@ -2553,16 +2604,16 @@ mod tests {
     fn a_permission_relay_sends_only_the_chosen_number() {
         let d = framed(&["Allow once", "Allow always", "Reject"]);
         for (answer, want) in [
-            ("1", "1"),
-            ("2.", "2"),
-            ("1. Allow once", "1"),
-            ("Allow once", "1"),
-            ("allow always", "2"),
-            ("Reject", "3"),
-            ("once", "1"),
-            ("always", "2"),
-            ("reject", "3"),
-            ("\"Allow once.\"", "1"),
+            ("1", "once"),
+            ("2.", "always"),
+            ("1. Allow once", "once"),
+            ("Allow once", "once"),
+            ("allow always", "always"),
+            ("Reject", "reject"),
+            ("once", "once"),
+            ("always", "always"),
+            ("reject", "reject"),
+            ("\"Allow once.\"", "once"),
         ] {
             assert_eq!(
                 permission_engine_answer(&d, answer).unwrap(),
@@ -2572,9 +2623,32 @@ mod tests {
         }
         // No `always` in the options: it is refused, as is a sentence.
         let no_save = framed(&["Allow once", "Reject"]);
-        assert_eq!(permission_engine_answer(&no_save, "2").unwrap(), "2");
+        assert_eq!(permission_engine_answer(&no_save, "2").unwrap(), "reject");
         assert!(permission_engine_answer(&no_save, "always").is_err());
         assert!(permission_engine_answer(&no_save, "2. Allow always").is_err());
+        // Renamed with an annotation, and reordered: the name, not the
+        // position, is sent.
+        let renamed = framed(&["Reject (recommended)", "Allow once — reads .env this time"]);
+        assert_eq!(
+            permission_engine_answer(&renamed, "1").unwrap(),
+            "reject"
+        );
+        assert_eq!(
+            permission_engine_answer(&renamed, "2. Allow once").unwrap(),
+            "once"
+        );
+        // Duplicated, extra or unmappable shown options are refused.
+        for bad in [
+            vec!["Reject", "Reject"],
+            vec!["Allow once", "Yes please", "Reject"],
+            vec!["Allow once is not safe: reject", "Reject"],
+        ] {
+            let d = framed(&bad);
+            assert!(
+                permission_engine_answer(&d, "1").is_err(),
+                "{bad:?} must be refused"
+            );
+        }
         for refused in [
             "allow",
             "They answered: Allow once",
