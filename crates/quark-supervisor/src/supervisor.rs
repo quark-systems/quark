@@ -186,6 +186,11 @@ impl LaunchError {
     }
 }
 
+/// Tries at a passing local prepare error before the task fails with
+/// the cause: a file busy for a moment passes, one that stays a
+/// directory or a disk that stays full does not.
+const MAX_PREPARE_RETRIES: u32 = 5;
+
 /// Whether a local `prepare_folder` failure may pass on its own (a file
 /// briefly busy or locked, a signal interrupting a write, a full disk
 /// since freed, a path blocked by a directory another process made), so
@@ -1244,6 +1249,31 @@ impl Supervisor {
                         scrub_secrets(&e.to_string(), &plan.env)
                     );
                     if prepare_is_transient(&e) {
+                        // A passing error retries on a later tick, but not
+                        // for ever: after MAX_PREPARE_RETRIES tries the
+                        // task fails with the cause. Until then the task
+                        // says it is trying again, and why.
+                        let tries = w.prepare_retries;
+                        if tries >= MAX_PREPARE_RETRIES {
+                            return Err(LaunchError::PrepareFailed(format!(
+                                "{cause} (after {MAX_PREPARE_RETRIES} tries)"
+                            )));
+                        }
+                        let attempt = tries + 1;
+                        if let Some(generation) = w.current.as_ref().map(|g| g.id.clone()) {
+                            self.record(
+                                project,
+                                task,
+                                SupervisorEvent::Warning {
+                                    generation,
+                                    reason: format!(
+                                        "Trying again: {cause} (try {attempt} of {MAX_PREPARE_RETRIES})"
+                                    ),
+                                    attempt: Some(attempt),
+                                },
+                            )
+                            .await?;
+                        }
                         return Err(LaunchError::Failed(CoreError::Backend(cause)));
                     }
                     return Err(LaunchError::PrepareFailed(cause));
@@ -1363,6 +1393,7 @@ impl Supervisor {
                 SupervisorEvent::Warning {
                     generation: generation.clone(),
                     reason,
+                    attempt: None,
                 },
             )
             .await?;

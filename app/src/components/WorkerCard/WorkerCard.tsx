@@ -10,6 +10,7 @@ import { shortModel } from "./agentLine";
 import { useDiffStat } from "./diffStat";
 import "./WorkerCard.css";
 import { BeadText } from "../../ui/BeadText";
+import { taskWarning } from "../../taskWarning";
 
 export function WorkerCard({ task, flash }: { task: Task; flash?: boolean }) {
   const stat = useDiffStat(task);
@@ -23,6 +24,7 @@ export function WorkerCard({ task, flash }: { task: Task; flash?: boolean }) {
         <div className="title"><BeadText text={task.title} project={task.project_id} /></div>
       </div>
       {task.state_note && <div className="note" title={task.state_note}><BeadText text={task.state_note} project={task.project_id} /></div>}
+      {(() => { const w = taskWarning(task); return w && <div className="note warning" title={w.body} data-testid="card-warning">{w.body}</div>; })()}
       {(task.model || task.branch) && (
         <div className="wcard-agent" data-testid="card-agent">
           {task.model && <span className="wcard-model" title={`Model: ${task.model}`} data-testid="card-model">{shortModel(task.model)}</span>}

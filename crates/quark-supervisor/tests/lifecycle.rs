@@ -2668,6 +2668,72 @@ async fn a_local_prepare_recovery_with_a_busy_path_is_retried_not_failed() {
 }
 
 #[tokio::test]
+async fn a_prepare_that_never_passes_fails_the_task_after_its_tries() {
+    let env = Env::new();
+    let mut config = env.config();
+    // About the prepare, not the fast-exit guard.
+    config.fast_exit_after = std::time::Duration::from_millis(1);
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor_with(pty.clone(), config).await;
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "claudeish".into();
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    pty.kill(&g.session).await.unwrap();
+    // A directory where Claude Code's state file belongs, and it stays:
+    // the task says it is trying again, then fails with the cause.
+    let home = env.dir.path().join("agent-home");
+    std::fs::remove_file(home.join(".claude.json")).unwrap();
+    std::fs::create_dir(home.join(".claude.json")).unwrap();
+    for _ in 0..5 {
+        sup.tick().await.unwrap();
+        assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
+        assert_eq!(sup.task(&p, &t).unwrap().1.current.unwrap().id, g.id);
+    }
+    let events = env.log().read(Seq::ZERO, 1000).await.unwrap();
+    let retrying = events
+        .iter()
+        .filter_map(|ev| ev.decode::<SupervisorEvent>().ok())
+        .find_map(|e| match e {
+            SupervisorEvent::Warning {
+                reason, attempt, ..
+            } if attempt.is_some() => Some((reason, attempt)),
+            _ => None,
+        })
+        .expect("a retrying warning");
+    assert!(retrying.0.contains("Trying again"), "{:?}", retrying);
+    assert!(
+        retrying
+            .0
+            .contains("could not prepare the worker's harness"),
+        "{:?}",
+        retrying
+    );
+    assert_eq!(retrying.1, Some(1));
+    sup.tick().await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Failed);
+    assert_eq!(worker.current.unwrap().id, g.id, "no new generation");
+    let failed = env
+        .log()
+        .read(Seq::ZERO, 1000)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|ev| ev.decode::<TaskEvent>().ok())
+        .find_map(|e| match e {
+            TaskEvent::Failed { reason } => Some(reason),
+            _ => None,
+        })
+        .expect("a recorded failure");
+    assert!(
+        failed.contains("could not prepare the worker's harness"),
+        "{failed}"
+    );
+    assert!(failed.contains("after 5 tries"), "{failed}");
+}
+
+#[tokio::test]
 async fn a_bob_launch_warning_is_recorded_on_the_task() {
     let env = Env::new();
     let home = env.dir.path().join("agent-home");
@@ -2693,7 +2759,9 @@ async fn a_bob_launch_warning_is_recorded_on_the_task() {
         .iter()
         .filter_map(|ev| ev.decode::<SupervisorEvent>().ok())
         .find_map(|e| match e {
-            SupervisorEvent::Warning { generation, reason } if generation == g.id => Some(reason),
+            SupervisorEvent::Warning {
+                generation, reason, ..
+            } if generation == g.id => Some(reason),
             _ => None,
         })
         .expect("a recorded launch warning");

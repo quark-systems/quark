@@ -1241,6 +1241,7 @@ async fn a_move_waits_for_running_workers() {
                     unhealthy: None,
                     unanswered_since: None,
                     parked_at: None,
+                    warning: None,
                     session_ended: false,
                 }],
             },

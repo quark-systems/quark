@@ -161,6 +161,7 @@ fn task(state: TaskState) -> EngineTask {
         unhealthy: None,
         unanswered_since: None,
         parked_at: None,
+        warning: None,
         session_ended: false,
         terminal: None,
     }
@@ -1368,6 +1369,7 @@ async fn creating_a_project_provisions_workspace_repo_and_coordinator() {
             unhealthy: None,
             unanswered_since: None,
             parked_at: None,
+            warning: None,
             session_ended: false,
             terminal: None,
         }],
