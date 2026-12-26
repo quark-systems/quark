@@ -490,14 +490,13 @@ run_is_dead() {
 # Returns 1, failing loudly, if a dead run's dolt server survives.
 cmd_cleanup_stale() {
   local fail=0 dir id left
-  local current_id=${QUARK_VERIFY_RUN:-$(cat "$base/current" 2>/dev/null || true)}
   for dir in "$base"/*/; do
     [ -d "${dir}instance" ] || continue
     id=$(basename "$dir")
-    # The run this cleanup just handled has no instance left; a run
-    # named as current is handled by cmd_cleanup itself, not here.
+    # The run this cleanup just handled has no instance left. A live
+    # run is never touched: run_is_dead proves the run is gone first,
+    # regardless of what `current` or QUARK_VERIFY_RUN names.
     [ -f "$dir/instance/run.env" ] || continue
-    [ "$id" = "$current_id" ] && continue
     if ! ( inst="$dir/instance"; run_is_dead "$dir" ); then continue; fi
     echo "stale run $id is dead; stopping its dolt servers" >&2
     left=$(stop_dolt_for "$dir")
@@ -582,6 +581,6 @@ case $sub in
   agents) load; cat "$QV_EVIDENCE/agents.jsonl" 2>/dev/null || true ;;
   journey) [ -x "$here/journey-${1:-}" ] || die "journey: unknown journey ${1:-}; see ../features/README.md"
            j=$1; shift; QV_HELPER="$here/quark-verify" exec "$here/journey-$j" "$@" ;;
-  cleanup) cmd_cleanup ;;
+  cleanup) cmd_cleanup "$@" ;;
   *) sed -n '2,/^set -euo/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'; [ -z "$sub" ] || exit 2 ;;
 esac
