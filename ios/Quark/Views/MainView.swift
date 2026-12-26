@@ -117,7 +117,8 @@ private struct StatusLine: View {
                         Button("Wake") { Task { await live.wake() } }
                     }
                 }
-            case let .offline(why): row("\(why)\(age)", icon: "wifi.exclamationmark")
+            case let .offline(why):
+                row("\(why)\(age)" + (live.home.isOnTailnet ? " · Check that Tailscale is on" : ""), icon: "wifi.exclamationmark")
             case .signedOut:
                 row("You are signed out.", icon: "person.crop.circle.badge.xmark") { Button("Sign in") { isSigningIn = true } }
             }
@@ -156,30 +157,39 @@ private struct ConnectionMenu: View {
         Menu {
             ForEach(model.homes) { home in
                 Button { model.open(home) } label: {
-                    if home.id == live.home.id { Label(home.org.name, systemImage: "checkmark") } else { Text(home.org.name) }
+                    if home.id == live.home.id { Label(home.name, systemImage: "checkmark") } else { Text(home.name) }
                     Text(home.host)
                 }
             }
             Divider()
             Button("Add connection", systemImage: "plus") { isAdding = true }
-            Button("Sign out of \(live.home.host)", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { isLeaving = true }
+            if live.home.isDirect {
+                Button("Remove \(live.home.name)", systemImage: "trash", role: .destructive) { isLeaving = true }
+            } else {
+                Button("Sign out of \(live.home.host)", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { isLeaving = true }
+            }
         } label: {
             HStack(spacing: 4) {
                 Image("QuarkMark").resizable().frame(width: 20, height: 20)
-                Text(live.home.org.name).lineLimit(1).truncationMode(.tail).frame(maxWidth: 160)
+                Text(live.home.name).lineLimit(1).truncationMode(.tail).frame(maxWidth: 160)
                 Image(systemName: "chevron.down").imageScale(.small).foregroundStyle(.secondary)
             }
             .font(.subheadline.weight(.medium))
         }
-        .accessibilityLabel("Connection: \(live.home.org.name). Switch connection")
+        .accessibilityLabel("Connection: \(live.home.name). Switch connection")
         .accessibilityIdentifier("connection")
         .sheet(isPresented: $isAdding) {
             NavigationStack {
                 SignInView().toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { isAdding = false } } }
             }
         }
-        .confirmationDialog("Sign out of \(live.home.host)?", isPresented: $isLeaving, titleVisibility: .visible) {
-            Button("Sign out", role: .destructive) { Task { await model.signOut(live.home.control) } }
+        .confirmationDialog(live.home.isDirect ? "Remove \(live.home.name) from this \(UIDevice.current.model)?" : "Sign out of \(live.home.host)?",
+                            isPresented: $isLeaving, titleVisibility: .visible) {
+            if live.home.isDirect {
+                Button("Remove", role: .destructive) { model.forget([live.home]) }
+            } else {
+                Button("Sign out", role: .destructive) { Task { await model.signOut(live.home.control) } }
+            }
         } message: {
             Text(live.outbox.items.isEmpty ? "Your projects stay as they are." : "What you sent and has not arrived yet is dropped.")
         }

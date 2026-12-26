@@ -4,7 +4,7 @@ import Observation
 import QuarkKit
 import UIKit
 
-/// The connections this app is signed in to and the one it shows.
+/// The connections this app has and the one it shows.
 @MainActor
 @Observable
 final class AppModel {
@@ -68,8 +68,18 @@ final class AppModel {
         guard let first = found.first(where: { $0.runtime != nil }) ?? found.first else {
             throw CloudError.status(404, "you are not in any organization yet. Open Quark Cloud in a browser first")
         }
-        homes = homes.filter { $0.control != control } + found
+        homes = homes.filter { $0.isDirect || $0.control != control } + found
         open(found.first { $0.id == live?.home.id } ?? first)
+    }
+
+    /// Adds a Quark at its own address and shows it, once it answers there.
+    func add(address: String, name: String) async throws {
+        let found = try await QuarkAddress.find(address)
+        if let why = found.health.tooOldOrNew { throw QuarkAddress.Problem.noAnswer(why) }
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let home = Home(control: found.address.absoluteString, label: name.isEmpty ? nil : name)
+        if let i = homes.firstIndex(where: { $0.id == home.id }) { homes[i] = home } else { homes.append(home) }
+        open(home)
     }
 
     func open(_ home: Home) {
@@ -87,18 +97,23 @@ final class AppModel {
 
     /// Signs this device out of a Quark Cloud and forgets what it showed.
     func signOut(_ control: String) async {
-        let gone = homes.filter { $0.control == control }
-        if live?.home.control == control {
+        forget(homes.filter { !$0.isDirect && $0.control == control })
+        await cloud.signOut(control)
+    }
+
+    /// Takes connections off this device, with what was read from them. Their Projects stay as they are.
+    func forget(_ gone: [Home]) {
+        let ids = Set(gone.map(\.id))
+        if let id = live?.home.id, ids.contains(id) {
             live?.stop()
             live = nil
         }
-        homes.removeAll { $0.control == control }
+        homes.removeAll { ids.contains($0.id) }
         for h in gone {
             files.remove(Files.name("cache", h))
             files.remove(Files.name("outbox", h))
         }
         if let next = homes.first, live == nil { open(next) } else { save() }
-        await cloud.signOut(control)
     }
 
     private func save() {
@@ -113,6 +128,7 @@ final class AppModel {
     func signInForTests() async {
         let env = ProcessInfo.processInfo.environment
         guard let address = env["QUARK_TEST_CLOUD"] else { return }
+        forget(homes.filter(\.isDirect))
         for h in homes { await signOut(h.control) }
         do {
             try await signIn(address: address) { start in
