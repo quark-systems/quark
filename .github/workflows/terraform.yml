@@ -1,5 +1,5 @@
-# Checks the EKS deployment's Terraform (deploy/k8s/infra/terraform/envs/eks-quark): formatting, and that it is valid
-# with its locked providers and modules. No AWS access: it never plans.
+# Checks the EKS deployment's Terraform (deploy/k8s/infra/terraform/envs/eks-quark): formatting, that it is valid
+# with its locked providers and modules, and its tests (tests/, mocked: who may do what). No AWS access.
 name: Terraform
 
 on:
@@ -38,3 +38,4 @@ jobs:
       - run: terraform fmt -check -diff
       - run: terraform init -backend=false -input=false -lockfile=readonly
       - run: terraform validate
+      - run: terraform test # mocked providers

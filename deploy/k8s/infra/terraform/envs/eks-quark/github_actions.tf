@@ -141,10 +141,16 @@ data "aws_iam_policy_document" "github_tunnel" {
     actions   = ["ssm:StartSession"]
     resources = ["arn:${local.partition}:ssm:${var.region}::document/AWS-StartPortForwardingSessionToRemoteHost"]
   }
+  # Session Manager tags each session with the aws:userid that started it (role-id:session-name for these roles).
   statement {
     sid       = "OwnSessions"
     actions   = ["ssm:TerminateSession", "ssm:ResumeSession", "ssmmessages:OpenDataChannel"]
-    resources = ["arn:${local.partition}:ssm:${var.region}:${local.account_id}:session/$${aws:userid}-*"]
+    resources = ["arn:${local.partition}:ssm:${var.region}:${local.account_id}:session/*"]
+    condition {
+      test     = "StringEquals"
+      variable = "ssm:resourceTag/aws:ssmmessages:session-id"
+      values   = ["$${aws:userid}"]
+    }
   }
   statement {
     sid       = "ClusterAddress"
