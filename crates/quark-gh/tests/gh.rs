@@ -67,6 +67,13 @@ async fn a_locked_keyring_is_never_waited_for() {
     // GitHub's "not found" for someone without a login is no answer.
     assert!(a.stderr.contains("404") && !said.contains("404"), "{said}");
     assert_eq!(gh.locked_out().await, Some(said));
+    // A pull request read says the same, not just `gh api`.
+    let a = gh.run(&["pr", "view", "1"], LIMIT).await.unwrap();
+    assert!(!a.ok);
+    let said = a.error();
+    for part in ["keyring is locked", "Unlock", quark_gh::SIGN_IN] {
+        assert!(said.contains(part), "{said}");
+    }
     // Any other refusal is passed on: callers act on it.
     let a = gh.run(&["api", "invalid"], LIMIT).await.unwrap();
     assert_eq!(a.error(), "gh: Validation Failed (HTTP 422)");
