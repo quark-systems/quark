@@ -146,6 +146,7 @@ async fn metrics_count_the_projects_own_events() {
             terminal: None,
             worktree: None,
             worktree_at: None,
+            agent_session: None,
             host: None,
             unhealthy: None,
             unanswered_since: None,

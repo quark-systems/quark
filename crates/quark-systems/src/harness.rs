@@ -198,7 +198,8 @@ pub struct HarnessInfo {
     /// Credential health for the default account.
     pub auth: HarnessAuth,
     pub supervision: HarnessSupervision,
-    /// True when chat output can be read from the harness session log.
+    /// True when Quark can read what the harness's agents say, from its
+    /// session log or its database.
     pub transcript: bool,
     /// Environment variable that selects an account's config directory, when
     /// the harness supports more than one account.

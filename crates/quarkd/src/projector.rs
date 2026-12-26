@@ -12,13 +12,13 @@
 //! session log ends at a rate limit is handed to [`Failover`].
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use notify::{EventKind, PollWatcher, RecursiveMode, Watcher};
 use quark_systems::{DispatchTrigger, MemoryEvidence};
-use quark_transcript::{ApiError, RateLimit, SessionFormat, SessionRoots};
+use quark_transcript::{ApiError, RateLimit, SessionRoots};
 use tokio::sync::mpsc;
 
 use crate::sessions::{Sessions, TaskTarget};
@@ -29,7 +29,7 @@ use crate::failover::Failover;
 
 use crate::memory;
 use crate::store::{NewProposal, Store, TranscriptSource};
-use crate::transcripts::TranscriptTap;
+use crate::transcripts::{Reader, TranscriptTap};
 
 /// How long to wait after a file change for the rest of a burst (an atomic
 /// rename, several status lines) before refreshing.
@@ -108,19 +108,39 @@ impl Projector {
 
     /// Reads harness session logs from `roots` instead of the current user's
     /// default harness directories.
-    pub fn with_session_roots(mut self, roots: SessionRoots) -> Self {
+    pub fn with_session_roots(self, roots: SessionRoots) -> Self {
         let bob_db = self.transcripts.bob_db().to_path_buf();
-        self.transcripts =
-            Arc::new(TranscriptTap::new(self.store.clone(), roots).with_bob_db(bob_db));
+        let opencode_db = self.transcripts.opencode_db().map(Path::to_path_buf);
+        self.with_tap(roots, bob_db, opencode_db)
+    }
+
+    fn with_tap(
+        mut self,
+        roots: SessionRoots,
+        bob_db: PathBuf,
+        opencode_db: Option<PathBuf>,
+    ) -> Self {
+        let tap = TranscriptTap::new(self.store.clone(), roots)
+            .with_bob_db(bob_db)
+            .with_opencode_db(opencode_db);
+        self.transcripts = Arc::new(tap);
         self
+    }
+
+    /// Reads OpenCode workers' conversations from `db` instead of its own
+    /// place.
+    pub fn with_opencode_db(self, db: PathBuf) -> Self {
+        let roots = self.transcripts.roots().clone();
+        let bob_db = self.transcripts.bob_db().to_path_buf();
+        self.with_tap(roots, bob_db, Some(db))
     }
 
     /// Reads Bob workers' conversations from `db` instead of
     /// `~/.bob/db/bob.db`.
-    pub fn with_bob_db(mut self, db: PathBuf) -> Self {
+    pub fn with_bob_db(self, db: PathBuf) -> Self {
         let roots = self.transcripts.roots().clone();
-        self.transcripts = Arc::new(TranscriptTap::new(self.store.clone(), roots).with_bob_db(db));
-        self
+        let opencode_db = self.transcripts.opencode_db().map(Path::to_path_buf);
+        self.with_tap(roots, db, opencode_db)
     }
 
     /// Notices task-file changes by reading the watched directories every
@@ -591,10 +611,13 @@ impl Projector {
                 let Some(worktree) = t.worktree.as_deref() else {
                     continue;
                 };
-                let harness = t.harness.as_deref().map(crate::engine::engine_harness);
-                let bob = harness == Some("bob");
-                let format = harness.and_then(SessionFormat::for_harness);
-                if format.is_none() && !bob {
+                let Some(reader) = t.harness.as_deref().and_then(Reader::for_harness) else {
+                    continue;
+                };
+                // Its session is known once its first launch is recorded.
+                let starting =
+                    t.state == quark_systems::TaskState::Queued && t.agent_session.is_none();
+                if reader == Reader::OpenCode && starting {
                     continue;
                 }
                 let task_id = match store.task_id_for_engine(project_id, &t.id) {
@@ -612,19 +635,23 @@ impl Projector {
                         engine_id: t.id.clone(),
                         host: quark_core::HostId::from(host.as_str()),
                         worktree: worktree.to_path_buf(),
-                        format,
+                        reader,
                         since: t.worktree_at,
+                        agent_session: t.agent_session,
                     });
                     continue;
                 }
                 let source = TranscriptSource::Task {
                     task_id: task_id.clone(),
                 };
-                let polled = match format {
-                    Some(format) => {
+                let polled = match reader {
+                    Reader::Log(format) => {
                         tap.poll(project_id, source, worktree, &[format], t.worktree_at)
                     }
-                    None => tap.poll_bob(project_id, source, worktree, t.worktree_at),
+                    Reader::Bob => tap.poll_bob(project_id, source, worktree, t.worktree_at),
+                    Reader::OpenCode => {
+                        tap.poll_opencode(project_id, source, t.agent_session.as_deref())
+                    }
                 };
                 Self::polled_worker(
                     project_id,
@@ -654,13 +681,18 @@ impl Projector {
                     task_id: l.task_id.clone(),
                 };
                 let (tap, pid) = (&self.transcripts, &ws.project_id);
-                let polled = match l.format {
-                    Some(format) => {
+                let polled = match l.reader {
+                    Reader::Log(format) => {
                         tap.poll_host(pid, source, places, &l.host, &l.worktree, format, l.since)
                             .await
                     }
-                    None => {
+                    Reader::Bob => {
                         tap.poll_bob_host(pid, source, places, &l.host, &l.worktree, l.since)
+                            .await
+                    }
+                    Reader::OpenCode => {
+                        let session = l.agent_session.as_deref();
+                        tap.poll_opencode_host(pid, source, places, &l.host, session)
                             .await
                     }
                 };
@@ -1144,7 +1176,7 @@ struct HostLog {
     engine_id: String,
     host: quark_core::HostId,
     worktree: PathBuf,
-    /// `None` for IBM Bob, which keeps a database instead of a log.
-    format: Option<SessionFormat>,
+    reader: Reader,
     since: Option<std::time::SystemTime>,
+    agent_session: Option<String>,
 }

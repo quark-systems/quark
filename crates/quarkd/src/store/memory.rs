@@ -577,6 +577,7 @@ mod tests {
                         pull_request_urls: Vec::new(),
                         worktree: None,
                         worktree_at: None,
+                        agent_session: None,
                         host: None,
                         unhealthy: None,
                         unanswered_since: None,

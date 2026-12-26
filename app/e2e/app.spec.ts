@@ -355,6 +355,38 @@ test("worker cards show the harness, its mark and how much the worker changed", 
   await expect(page.getByTestId("task-card").filter({ hasText: "Harness registry trait" }).getByTestId("card-diff")).toHaveCount(0);
 });
 
+test("worker view: a transcript Quark can't read says so and leads to the terminal", async ({ page }) => {
+  let availability = "unsupported";
+  let entries: unknown[] = [];
+  await page.route(/\/v1\/tasks\/[^/]+\/transcript\/status$/, (r) => r.fulfill({ json: { availability } }));
+  await page.route(/\/v1\/tasks\/[^/]+\/transcript\?/, (r) => r.fulfill({ json: entries }));
+  const show = async () => {
+    await open(page, "#/p/quark/work");
+    await page.getByTestId("task-card").filter({ hasText: "Event stream" }).click();
+    await page.getByTestId("worker-view").getByRole("tab", { name: "Transcript" }).click();
+  };
+
+  await show();
+  const none = page.getByTestId("transcript-unsupported");
+  await expect(none).toContainText("Transcript not available");
+  await expect(none).toContainText(/Quark can't read .+ conversations\. Its terminal shows what it is doing\./);
+  await expect(page.getByText("No transcript yet.")).toHaveCount(0);
+  await none.getByRole("button", { name: "Open its terminal" }).click();
+  await expect(page.getByTestId("terminal")).toBeVisible();
+
+  availability = "unreadable";
+  await page.reload();
+  await show();
+  await expect(page.getByTestId("transcript-unreadable")).toContainText(/Quark couldn't read this worker's .+ conversation\./);
+
+  // What was read before stays, and says where it stops.
+  entries = [{ id: 1, role: "assistant", text: "Reading the parser first.", ts: null, truncated: false, is_error: false }];
+  await page.reload();
+  await show();
+  await expect(page.getByTestId("transcript")).toContainText("Reading the parser first.");
+  await expect(page.getByTestId("transcript-stopped")).toContainText("The transcript stops here.");
+});
+
 test("worker view: terminal, steering, transcript, changes, cancel and relaunch", async ({ page }) => {
   await open(page, "#/p/quark/work");
   await page.getByTestId("task-card").filter({ hasText: "Event stream" }).click();

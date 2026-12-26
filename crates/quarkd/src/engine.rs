@@ -84,6 +84,11 @@ pub struct EngineTask {
     /// is an earlier task's.
     #[serde(skip)]
     pub worktree_at: Option<std::time::SystemTime>,
+    /// The agent's own id for its current worker's conversation, when Quark
+    /// chose it (`Generation::agent_session`): what tells it from the others
+    /// in the same folder.
+    #[serde(skip)]
+    pub agent_session: Option<String>,
     /// The worker host the task runs on; `None` for this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,

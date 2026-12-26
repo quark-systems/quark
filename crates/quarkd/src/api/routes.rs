@@ -10,7 +10,8 @@ use quark_systems::{
     CoordinatorMessage, CoordinatorMessageAccepted, CreateProject, Decision, DecisionState,
     DispatchRecord, EditOutboxMessage, ErrorBody, Health, OutboxMessage, OutboxState, Project,
     ProjectStatus, RelaunchTask, SendTaskMessage, SideChatBrief, Task, TaskBrief, TaskChanges,
-    TaskDiff, TaskEvent, TaskMessage, TranscriptItem, UpdateProject,
+    TaskDiff, TaskEvent, TaskMessage, TranscriptAvailability, TranscriptItem, TranscriptStatus,
+    UpdateProject,
 };
 use std::path::PathBuf;
 
@@ -1553,6 +1554,40 @@ pub async fn task_transcript(
     ))
 }
 
+/// Whether a worker's transcript can be read, for one that is empty or
+/// stands still.
+#[utoipa::path(
+    get,
+    path = "/v1/tasks/{id}/transcript/status",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task id")),
+    responses(
+        (status = 200, body = TranscriptStatus),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn task_transcript_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<TranscriptStatus>, ApiError> {
+    use crate::transcripts::Reader;
+    let availability = db(&state, move |s| {
+        let task = s.get_task(&id)?;
+        Ok(match task.harness.as_deref().map(Reader::for_harness) {
+            Some(None) => TranscriptAvailability::Unsupported,
+            // The one reader that says when it fails.
+            Some(Some(Reader::OpenCode))
+                if s.transcript_unreadable(&TranscriptSource::Task { task_id: id })? =>
+            {
+                TranscriptAvailability::Unreadable
+            }
+            _ => TranscriptAvailability::Available,
+        })
+    })
+    .await?;
+    Ok(Json(TranscriptStatus { availability }))
+}
+
 /// A Project coordinator's conversation so far. The coordinator id is the
 /// Project id. New entries arrive as `coordinator.message` events.
 #[utoipa::path(
@@ -2290,6 +2325,7 @@ async fn run_command(
         answer_decision,
         act_on_decision,
         task_transcript,
+        task_transcript_status,
         coordinator_messages,
         send_coordinator_message,
         coordinator_outbox,
@@ -2355,6 +2391,10 @@ pub(super) fn router() -> axum::Router<AppState> {
             axum::routing::delete(withdraw_task_message),
         )
         .route("/v1/tasks/{id}/transcript", get(task_transcript))
+        .route(
+            "/v1/tasks/{id}/transcript/status",
+            get(task_transcript_status),
+        )
         .route("/v1/tasks/{id}/events", get(list_task_events))
         .route("/v1/tasks/{id}/dispatch", get(list_task_dispatch))
         .route("/v1/tasks/{id}/brief", get(get_task_brief))

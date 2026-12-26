@@ -165,6 +165,7 @@ fn engine_task(id: &str, state: TaskState) -> EngineTask {
         terminal: None,
         worktree: None,
         worktree_at: None,
+        agent_session: None,
         host: None,
         unhealthy: None,
         unanswered_since: None,

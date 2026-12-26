@@ -3504,6 +3504,7 @@ const server = http.createServer(async (req, res) => {
       output(task, `\x1b[1;35m${task.harness}\x1b[0m relaunched on \x1b[1m${task.title}\x1b[0m\r\n$ `);
       return send(res, 204);
     }
+    if (rest === "/transcript/status" && req.method === "GET") return send(res, 200, { availability: "available" });
     if (rest === "/transcript" && req.method === "GET") {
       // As quarkd: `after` reads forward from an entry, oldest first; without it, the latest `limit`.
       const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 1000, 1), 1000);

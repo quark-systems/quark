@@ -1726,6 +1726,39 @@ impl Store {
         })
     }
 
+    /// Whether `source`'s conversation could not be read when last tried.
+    pub fn transcript_unreadable(&self, source: &TranscriptSource) -> Result<bool> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT unreadable FROM transcript_index WHERE source = ?1",
+                [source.key()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+        })
+    }
+
+    /// Records whether `source`'s conversation can be read. What was read of
+    /// it stays, and so does its cursor.
+    pub fn set_transcript_unreadable(
+        &self,
+        project_id: &str,
+        source: &TranscriptSource,
+        unreadable: bool,
+    ) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                r#"INSERT INTO transcript_index
+                       (source, project_id, path, "offset", updated_at, unreadable)
+                   VALUES (?1, ?2, '', 0, ?3, ?4)
+                   ON CONFLICT (source) DO UPDATE SET unreadable = excluded.unreadable"#,
+                params![source.key(), project_id, now_rfc3339(), unreadable],
+            )?;
+            Ok(())
+        })
+    }
+
     /// When `source`'s log was last read further.
     pub fn transcript_read_at(
         &self,
@@ -2773,6 +2806,7 @@ mod tests {
             pull_request_urls: Vec::new(),
             worktree: None,
             worktree_at: None,
+            agent_session: None,
             host: None,
             unhealthy: None,
             unanswered_since: None,

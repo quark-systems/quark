@@ -107,6 +107,12 @@ export interface CoordinatorSwitch {
   updated_at: string;
 }
 
+/**
+ * Whether a worker's transcript can be read: `unsupported` when Quark cannot read what its harness's
+ * agents say at all, `unreadable` when it could not read this worker's conversation just now.
+ */
+export type TranscriptAvailability = "available" | "unsupported" | "unreadable";
+
 export const transcriptsApi = {
   chat: (cid: string) => req<TranscriptItem[]>("GET", `/v1/coordinators/${enc(cid)}/messages?limit=1000`),
   /** `queue`: hold it while the coordinator works, editable and cancellable, until its turn ends. `briefs`: side chat briefs it carries after the text. */
@@ -126,6 +132,7 @@ export const transcriptsApi = {
   restartCoordinator: (cid: string) => req<CoordinatorSwitch | undefined>("POST", `/v1/coordinators/${enc(cid)}:restart`),
   switchCoordinatorAgent: (cid: string, agent: AgentConfig) => req<CoordinatorSwitch | undefined>("PUT", `/v1/coordinators/${enc(cid)}/agent`, agent),
   transcript: (id: string) => req<TranscriptItem[]>("GET", `/v1/tasks/${enc(id)}/transcript?limit=${TRANSCRIPT_PAGE}`),
+  transcriptStatus: (id: string) => req<{ availability: TranscriptAvailability }>("GET", `/v1/tasks/${enc(id)}/transcript/status`),
   /** Up to a page of a worker's transcript entries after `after`, oldest first. */
   transcriptPage: (id: string, after: number) =>
     req<TranscriptItem[]>("GET", `/v1/tasks/${enc(id)}/transcript?after=${after}&limit=${TRANSCRIPT_PAGE}`),

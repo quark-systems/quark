@@ -342,6 +342,7 @@ async fn answering_a_worker_s_decision_tells_the_coordinator() {
                     terminal: None,
                     worktree: None,
                     worktree_at: None,
+                    agent_session: None,
                     host: None,
                     unhealthy: None,
                     unanswered_since: None,
