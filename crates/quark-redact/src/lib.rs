@@ -313,6 +313,8 @@ impl TerminalMask {
             .max()
             .unwrap_or(0)
             .max(TERMINAL_TAIL);
+        // The tail is kept as it was written, not as masked, so a secret
+        // whose start went out in the last piece is still recognised.
         let start = self.tail.len();
         let mut window = std::mem::take(&mut self.tail);
         window.extend_from_slice(data);
@@ -329,10 +331,12 @@ impl TerminalMask {
         for m in terminal_shapes().find_iter(&window) {
             hide(m.start(), m.end());
         }
-        for (i, h) in hidden.iter().enumerate().skip(start) {
-            if *h {
+        // Only what shows is masked: line breaks, colours and cursor moves
+        // inside a secret (a private key's rows) keep the screen's layout.
+        let control = controls(&window);
+        for i in start..window.len() {
+            if hidden[i] && !control[i] {
                 data[i - start] = MASK;
-                window[i] = MASK;
             }
         }
         let from = window.len().saturating_sub(keep);
@@ -345,6 +349,45 @@ impl TerminalMask {
     pub fn reset(&mut self) {
         self.tail.clear();
     }
+}
+
+/// Which bytes of `text` steer the terminal rather than show: C0 controls,
+/// DEL, and escape sequences (CSI, OSC and two-byte ones) whole.
+fn controls(text: &[u8]) -> Vec<bool> {
+    let mut out = vec![false; text.len()];
+    let mut i = 0;
+    while i < text.len() {
+        let b = text[i];
+        if b != 0x1b {
+            out[i] = b < 0x20 || b == 0x7f;
+            i += 1;
+            continue;
+        }
+        let end = match text.get(i + 1) {
+            // CSI: parameters, then one final byte.
+            Some(b'[') => text[i + 2..]
+                .iter()
+                .position(|c| (0x40..=0x7e).contains(c))
+                .map_or(text.len(), |p| i + 2 + p + 1),
+            // OSC: up to BEL or ESC \.
+            Some(b']') => {
+                let mut j = i + 2;
+                loop {
+                    match text.get(j) {
+                        None => break text.len(),
+                        Some(0x07) => break j + 1,
+                        Some(0x1b) if text.get(j + 1) == Some(&b'\\') => break j + 2,
+                        _ => j += 1,
+                    }
+                }
+            }
+            Some(_) => i + 2,
+            None => i + 1,
+        };
+        out[i..end].iter_mut().for_each(|c| *c = true);
+        i = end;
+    }
+    out
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -601,5 +644,34 @@ mod tests {
         let before = out.clone();
         m.mask(&mut out);
         assert_eq!(out, before);
+    }
+
+    #[test]
+    fn a_shaped_key_split_after_its_shape_is_still_masked_whole() {
+        let mut m = TerminalMask::new();
+        let mut first = b"key sk-abcdefghijklmnop".to_vec();
+        m.mask(&mut first);
+        assert_eq!(first, b"key *******************");
+        let mut second = b"qrstuvwxyz end".to_vec();
+        m.mask(&mut second);
+        assert_eq!(second, b"********** end");
+    }
+
+    #[test]
+    fn a_private_key_on_screen_keeps_its_rows_and_colours() {
+        let mut m = TerminalMask::new();
+        let key =
+            "-----BEGIN PRIVATE KEY-----\r\n\x1b[2mMIIabc\x1b[0m\r\n-----END PRIVATE KEY-----";
+        let mut out = key.as_bytes().to_vec();
+        m.mask(&mut out);
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "{}\r\n\x1b[2m******\x1b[0m\r\n{}",
+                "*".repeat(27),
+                "*".repeat(25)
+            )
+        );
     }
 }
