@@ -10,21 +10,32 @@
 # Each is built natively for linux/amd64 and linux/arm64, pushed by digest to ghcr.io/<owner>/<repo>/<image>, joined
 # into one multi-arch index tagged sha-<commit> (plus main, or the release tag), scanned with Trivy (a fixable
 # critical finding stops it unsigned), then signed keylessly with cosign and given SLSA build provenance and a
-# CycloneDX SBOM as GitHub attestations. Pull requests that touch an image build it without pushing.
+# CycloneDX SBOM as GitHub attestations.
+#
+# Main is built once a night (plus releases and on request), not on every push: the four images for two
+# architectures cost about 37 machine minutes a run. The nightly run first checks whether main's newest
+# commit already has sha-<commit> images for all four (scripts/images-needed.sh); if it does, or the check
+# is unclear, it builds. Runs started by a v* tag, a hotfix/** branch or a person always build. There is
+# deliberately no input to build an older commit by hand: cosign's identity and the SLSA provenance are
+# bound to the run's ref and sha (github.workflow_ref / the OIDC token's sha), so a hand run checking out
+# an older commit would attest the newest commit instead of the one built. The `main` tag is only moved
+# when the built commit is still main's tip, so it never goes back to an older commit.
 name: Images
 
 on:
+  schedule:
+    - cron: "17 3 * * *" # nightly, 03:17 UTC
   push:
-    branches: [main, "hotfix/**"] # scripts/eks.py --hotfix accepts images signed from a hotfix/* branch
+    branches: ["hotfix/**"] # scripts/eks.py --hotfix accepts images signed from a hotfix/* branch
     tags: ["v*"]
   workflow_dispatch:
 
 permissions: {}
 
-# Main only, and not piled up: one running, the newest waiting, older
-# waiting runs dropped. Hotfix, tag and hand runs get a group of their own.
+# Every run gets a group of its own, so a nightly, a release and a hand run
+# never pile up or cancel each other.
 concurrency:
-  group: images-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+  group: images-${{ github.run_id }}
   cancel-in-progress: false
 
 env:
@@ -33,8 +44,35 @@ env:
   TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 # trivy_0.77.0_Linux-64bit.tar.gz
 
 jobs:
+  # Nightly only: skip the build when main's newest commit already has all
+  # four sha-<commit> images. Anything else (a tag, a hotfix, a hand run)
+  # skips this job and builds.
+  gate:
+    name: check whether main already has images
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      needed: ${{ steps.check.outputs.needed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check for published images for ${{ github.sha }}
+        id: check
+        env:
+          REGISTRY: ${{ env.REGISTRY }}
+        run: bash .github/workflows/scripts/images-needed.sh "${{ github.sha }}"
+
   build:
     name: build ${{ matrix.image }} (${{ matrix.arch }})
+    needs: [gate]
+    if: >-
+      always() && (needs.gate.result == 'skipped' ||
+      needs.gate.outputs.needed == 'true')
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 150
     permissions:
@@ -201,7 +239,17 @@ jobs:
           [ "$n" -eq 2 ] || { echo "expected one digest per platform (2), found $n" >&2; exit 1; }
           tags=(-t "$IMAGE:sha-$SHA")
           if [ "$REF_TYPE" = tag ]; then tags+=(-t "$IMAGE:$REF_NAME"); fi
-          if [ "$REF_TYPE" = branch ] && [ "$REF_NAME" = main ]; then tags+=(-t "$IMAGE:main"); fi
+          if [ "$REF_TYPE" = branch ] && [ "$REF_NAME" = main ]; then
+            # Only move the moving `main` tag when this commit is still
+            # main's tip; a slower hand or nightly run must not send it
+            # back to an older commit. sha-<commit> is published either way.
+            tip=$(git ls-remote origin "refs/heads/main" 2>/dev/null | awk '{print $1}') || tip=
+            if [ "$tip" = "$SHA" ]; then
+              tags+=(-t "$IMAGE:main")
+            else
+              echo "::warning::main has moved past $SHA; publishing sha-$SHA without moving the main tag"
+            fi
+          fi
           # shellcheck disable=SC2046
           docker buildx imagetools create "${tags[@]}" $(printf "$IMAGE@sha256:%s " *)
           # The registry can answer the inspect right after the push with nothing (seen on main cddc243),

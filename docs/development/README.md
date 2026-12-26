@@ -67,7 +67,7 @@ CI does not run the same checks everywhere: the heavy runs go on `main` only, wh
 | Desktop app: `app/src-tauri` fmt, clippy, tests | When `app/src-tauri/` or `crates/quark-client/` changed | Every commit |
 | Terraform (`terraform`) | When its paths change | When its paths change |
 | iOS, Mac, release dry run | — | When their paths change (release: the `packaging/`, `mac/scripts/` or workflow paths) |
-| Images (`images.yml`) | — | Every push to `main` (no path filter on main) |
+| Images (`images.yml`) | — | Nightly on `main` (only when main's newest commit has no images yet), `v*` tags, `hotfix/**` branches, and by hand |
 
 To run a heavy one by hand on a branch, open the workflow in the Actions tab, choose **Run workflow**, pick the branch and run it: Browser, iOS, Mac, Images and Release all take a manual run (Release's `sign` input defaults to off, so it stays an unsigned dry run).
 
