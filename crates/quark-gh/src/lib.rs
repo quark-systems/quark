@@ -119,6 +119,10 @@ pub enum Error {
         /// What is wrong with the keyring, when that may be why.
         keyring: Option<Trouble>,
     },
+    /// GitHub is limiting this allowance, so the call is not made at
+    /// all: the message says until when. Background calls get this at
+    /// once instead of sleeping through a hold.
+    Limiting(String),
 }
 
 impl std::fmt::Display for Error {
@@ -136,6 +140,7 @@ impl std::fmt::Display for Error {
                     None => Ok(()),
                 }
             }
+            Self::Limiting(m) => write!(f, "{m}"),
         }
     }
 }
@@ -198,14 +203,34 @@ pub fn limiting_until() -> Option<Instant> {
         .max()
 }
 
-/// Plain words for a hold, for a person waiting on a click.
-pub fn limiting_message() -> Option<String> {
-    let until = limiting_until()?;
+/// Plain words for a hold on `resource`, for a person waiting on a click.
+fn hold_message(resource: Resource) -> Option<String> {
+    let until = throttle()
+        .lock()
+        .unwrap()
+        .holds
+        .get(&resource)
+        .and_then(|h| h.until)
+        .filter(|u| *u > Instant::now())?;
     let secs = until.saturating_duration_since(Instant::now()).as_secs();
     Some(format!(
         "GitHub is limiting requests until about {} min from now: try again shortly",
         secs.div_ceil(60)
     ))
+}
+
+/// Clear every hold. Tests only: the hold is global, so tests that
+/// set one must not leak it into another.
+#[doc(hidden)]
+pub fn reset_holds_for_tests() {
+    throttle().lock().unwrap().holds.clear();
+}
+
+/// Plain words for any active hold, for a person waiting on a click.
+pub fn limiting_message() -> Option<String> {
+    [Resource::Core, Resource::Graphql, Resource::Other]
+        .into_iter()
+        .find_map(hold_message)
 }
 
 /// The words GitHub uses when it is limiting requests.
@@ -317,35 +342,6 @@ fn rate_limit_wait(text: &str, fails: u32) -> Duration {
     growing()
 }
 
-fn throttle_notify() -> &'static tokio::sync::Notify {
-    static SHARED: OnceLock<tokio::sync::Notify> = OnceLock::new();
-    SHARED.get_or_init(tokio::sync::Notify::new)
-}
-
-/// Wait out the shared hold for `args`' resource, if one is set. Woken
-/// at once when the hold is cleared or shortened, not only when its
-/// deadline passes. Only true background calls use this.
-async fn wait_for_throttle(args: &[&str]) {
-    let resource = resource_for(args);
-    loop {
-        let wait = throttle()
-            .lock()
-            .unwrap()
-            .holds
-            .get(&resource)
-            .and_then(|h| h.until)
-            .filter(|u| *u > Instant::now());
-        let Some(u) = wait else { return };
-        let notified = throttle_notify().notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        tokio::select! {
-            _ = tokio::time::sleep(u.saturating_duration_since(Instant::now())) => {}
-            _ = &mut notified => {}
-        }
-    }
-}
-
 /// Record a call's answer in the shared hold for its resource. Only a
 /// call that actually talked to the API clears a hold, and only its
 /// own resource's: `gh pr view` (GraphQL) succeeding says nothing
@@ -364,6 +360,9 @@ fn record_throttle(args: &[&str], a: &Answer) {
             let candidate = Instant::now() + wait;
             if hold.until.is_none_or(|u| candidate > u) {
                 hold.until = Some(candidate);
+                // A guess is not a learned reset: the next window must
+                // look the reset up again.
+                hold.learned = false;
                 changed = true;
             }
         } else if a.ok && resource != Resource::Other {
@@ -375,9 +374,7 @@ fn record_throttle(args: &[&str], a: &Answer) {
             }
         }
     }
-    if changed {
-        throttle_notify().notify_waiters();
-    }
+    let _ = changed;
 }
 
 /// The resource and wait until GitHub's reset, from `gh api -i`
@@ -464,22 +461,23 @@ impl Gh {
         *self.gate.last.lock().await = None;
     }
 
-    /// Run `gh` with `args` for at most `limit`. Background calls wait out
-    /// a shared rate-limit hold first.
+    /// Run `gh` with `args` for at most `limit`, as a background call:
+    /// while GitHub is limiting this call's allowance it answers at
+    /// once with [`Error::Limiting`] instead of running `gh` at all.
     pub async fn run(&self, args: &[&str], limit: Duration) -> Result<Answer, Error> {
         self.run_with(args, None, usize::MAX, limit).await
     }
 
-    /// As [`Gh::run`], but for what a person asked for by a click: it goes
-    /// first and does not wait out a rate-limit hold. Its answer still
+    /// As [`Gh::run`], but for what a person asked for by a click: it
+    /// goes first, even during a rate-limit hold. Its answer still
     /// records one when GitHub is limiting.
     pub async fn run_now(&self, args: &[&str], limit: Duration) -> Result<Answer, Error> {
         self.run_with_priority(args, None, usize::MAX, limit, true)
             .await
     }
 
-    /// As [`Gh::run_with`], but going first instead of waiting out a
-    /// rate-limit hold: what a person is waiting on.
+    /// As [`Gh::run_with`], but going first during a rate-limit hold:
+    /// what a person is waiting on.
     pub async fn run_now_with(
         &self,
         args: &[&str],
@@ -511,7 +509,12 @@ impl Gh {
         priority: bool,
     ) -> Result<Answer, Error> {
         if !priority {
-            wait_for_throttle(args).await;
+            // A background call during a hold answers at once instead
+            // of sleeping through it, so state already read stays
+            // fresh and the next refresh tries again.
+            if let Some(message) = hold_message(resource_for(args)) {
+                return Err(Error::Limiting(message));
+            }
         }
         let answer = self.run_once(args, input, max, limit).await?;
         self.record_answer(args, answer).await
@@ -612,9 +615,7 @@ impl Gh {
                                 changed = true;
                             }
                         }
-                        if changed {
-                            throttle_notify().notify_waiters();
-                        }
+                        let _ = changed;
                     }
                 }
             }
@@ -993,6 +994,7 @@ mod tests {
     async fn a_click_goes_first_during_a_hold() {
         use std::os::unix::fs::PermissionsExt;
         let _guard = THROTTLE_TEST.lock().unwrap();
+        throttle().lock().unwrap().holds.clear();
         // A 40 minute GraphQL hold.
         throttle().lock().unwrap().holds.insert(
             Resource::Graphql,
@@ -1028,6 +1030,26 @@ mod tests {
             .unwrap();
         assert!(a.ok);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_guess_on_an_expired_learned_hold_looks_up_the_reset_again() {
+        let _guard = THROTTLE_TEST.lock().unwrap();
+        throttle().lock().unwrap().holds.insert(
+            Resource::Core,
+            Hold {
+                until: Some(Instant::now() - Duration::from_secs(60)),
+                fails: 3,
+                learned: true,
+            },
+        );
+        record_throttle(
+            &["api", "repos/o/r"],
+            &answer(false, "HTTP 429: rate limit"),
+        );
+        let hold = throttle().lock().unwrap().holds[&Resource::Core].clone();
+        assert!(!hold.learned, "the next refusal probes the headers again");
+        assert!(hold.until.unwrap() > Instant::now());
     }
 
     #[test]
