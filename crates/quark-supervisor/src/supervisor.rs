@@ -3752,15 +3752,19 @@ impl Supervisor {
         // A refusal of the launch itself (an effort the model has no
         // variant for) is never nudged: carrying on fails the same way.
         // Block at once, with the line OpenCode printed as the reason. Only
-        // a first turn that never started counts: the same words in a
-        // working worker's output (inspecting this manifest, say) are not
-        // a refusal, and a launch names a variant only with a model and
-        // an effort.
+        // Only in the first minutes after launch: the refusal comes with
+        // the first turn, and the same words in a worker's later output
+        // (inspecting this manifest, say) are not one. A launch names a
+        // variant only with a model and an effort.
+        const FIRST_TURN: Duration = Duration::from_secs(3 * 60);
         if state == TaskState::Running
             && g.model.is_some()
             && g.effort.is_some()
-            && !g.in_turn
-            && g.last_turn_at.is_none()
+            && g.started_at.is_some_and(|at| {
+                SystemTime::now()
+                    .duration_since(at)
+                    .is_ok_and(|elapsed| elapsed <= FIRST_TURN)
+            })
         {
             if let Some(line) = stall::error_line(&screen, &m.turn_signals.fatal_patterns) {
                 let reason = format!(
