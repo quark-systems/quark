@@ -14,7 +14,8 @@
 //! - `GET /memory/{task}/{generation}`: the Project's memory as plain text,
 //!   what the MCP `recall` tool answers: `?key=` for one memory, `?query=` to
 //!   search, neither for the list. For workers whose harness has no MCP
-//!   server for Quark; `curl -s "$QUARK_MEMORY_URL?key=..."`. Read only.
+//!   server for Quark; the worker's `quark-memory` script, which sends the
+//!   worker token as a curl `--config -` header. Read only.
 
 use std::sync::Arc;
 

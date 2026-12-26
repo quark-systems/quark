@@ -197,6 +197,15 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
         Some(mcp) => quark_harness::launch::worker_files(&argv, &worker_dir, mcp),
         None => Vec::new(),
     };
+    // A worker without the MCP `recall` tool still gets a way to read a
+    // memory: the script reads the token from its environment, so the
+    // brief names only this path, never the token.
+    if i.urls.is_some() {
+        files.push((
+            worker_dir.join("quark-memory"),
+            quark_worker::memory::MEMORY_SCRIPT.to_string(),
+        ));
+    }
     let mut warning = None;
     if i.urls.is_some() {
         match quark_harness::opencode::wire(m, &worker_dir, &env, i.inherited) {
@@ -245,6 +254,17 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
             out.push('\n');
             out.push_str(memory.trim_end());
             out.push('\n');
+        }
+        if i.urls.is_some() {
+            out.push_str(&format!(
+                "Memory without the `recall` tool: `sh {} <key>` (several words search, no argument lists them all).\n",
+                status
+                    .parent()
+                    .unwrap_or(status)
+                    .join(WORKER_DIR)
+                    .join("quark-memory")
+                    .display()
+            ));
         }
     }
     // A resumed worker is told too: each launch has a folder of its own.
