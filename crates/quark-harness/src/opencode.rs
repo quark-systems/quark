@@ -356,7 +356,10 @@ mod tests {
         assert_eq!(w.env.keys().collect::<Vec<_>>(), [CONTENT_ENV]);
 
         let err = wired(&theirs, &[FILE_ENV]).unwrap_err();
-        assert!(err.contains("Both OPENCODE_CONFIG_CONTENT and OPENCODE_CONFIG are set"), "{err}");
+        assert!(
+            err.contains("Both OPENCODE_CONFIG_CONTENT and OPENCODE_CONFIG are set"),
+            "{err}"
+        );
         assert!(err.contains("may not notice"), "{err}");
         assert!(!err.contains("a/b"), "{err}");
     }

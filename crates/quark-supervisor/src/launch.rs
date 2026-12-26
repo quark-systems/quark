@@ -614,11 +614,17 @@ mod tests {
         i.inherited = &inherited;
         let p = plan(&i).unwrap();
         let warning = p.warning.clone().unwrap();
-        assert!(warning.contains("Both OPENCODE_CONFIG_CONTENT and OPENCODE_CONFIG are set"), "{warning}");
+        assert!(
+            warning.contains("Both OPENCODE_CONFIG_CONTENT and OPENCODE_CONFIG are set"),
+            "{warning}"
+        );
         assert!(warning.contains("OPENCODE_CONFIG_CONTENT"), "{warning}");
         assert!(warning.contains("OPENCODE_CONFIG"), "{warning}");
         assert!(warning.contains("may not notice"), "{warning}");
-        assert!(warning.contains("Unset one of them in the environment Quark runs in"), "{warning}");
+        assert!(
+            warning.contains("Unset one of them in the environment Quark runs in"),
+            "{warning}"
+        );
         assert!(warning.contains("restart Quark"), "{warning}");
         assert!(
             !warning.contains("a/b") && !warning.contains("secret"),
@@ -639,8 +645,14 @@ mod tests {
         assert!(warning.contains("could not tell"), "{warning}");
         assert!(warning.contains("OPENCODE_CONFIG_CONTENT"), "{warning}");
         assert!(warning.contains("may not notice"), "{warning}");
-        assert!(warning.contains("Starting the worker again may be enough"), "{warning}");
-        assert!(warning.contains("check whether both variables are set on that host"), "{warning}");
+        assert!(
+            warning.contains("Starting the worker again may be enough"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("check whether both variables are set on that host"),
+            "{warning}"
+        );
         assert_eq!(p.warning_kind, crate::fleet::WarningKind::OpenCodeConfig);
         assert!(!p.env.contains_key("OPENCODE_CONFIG_CONTENT"));
         // Only the memory script: no Quark configuration was wired.

@@ -1430,8 +1430,7 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
                         unhealthy: None,
                         unanswered_since: None,
                         parked_at: None,
-                        warning: None,
-                        warning_kind: None,
+                        warnings: Vec::new(),
                         session_ended: false,
                     }],
                 },
@@ -1456,6 +1455,7 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
         conn.execute_batch(
             "DROP TABLE merge_tells;
              ALTER TABLE pull_requests DROP COLUMN pre_feature_merged;
+             ALTER TABLE tasks DROP COLUMN warnings;
              PRAGMA user_version = 81;",
         )
         .unwrap();
@@ -1506,8 +1506,7 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
                     unhealthy: None,
                     unanswered_since: None,
                     parked_at: None,
-                    warning: None,
-                    warning_kind: None,
+                    warnings: Vec::new(),
                     session_ended: false,
                 }],
             },
@@ -1556,8 +1555,7 @@ async fn a_merged_pull_request_leaves_a_task_with_another_open_pull_request_alon
                     unhealthy: None,
                     unanswered_since: None,
                     parked_at: None,
-                    warning: None,
-                    warning_kind: None,
+                    warnings: Vec::new(),
                     session_ended: false,
                 }],
             },

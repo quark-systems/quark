@@ -269,14 +269,15 @@ mod tests {
 
     #[test]
     fn task_warnings_migration_carries_the_old_warning_and_keeps_its_columns() {
-        // The schema before this branch's migration: 0081, the last one
-        // before `warnings` (0082 on this branch, 0083 once 0082 is taken).
-        const BEFORE: usize = 81;
+        // The schema before this branch's migration: 0082, the last one
+        // before `warnings` (0083).
+        const BEFORE: usize = 82;
         let mut conn = Connection::open_in_memory().unwrap();
         for (i, m) in MIGRATIONS.iter().take(BEFORE).enumerate() {
             let tx = conn.transaction().unwrap();
             tx.execute_batch(m.sql).unwrap();
-            tx.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
             tx.commit().unwrap();
         }
         conn.execute(
@@ -317,9 +318,11 @@ mod tests {
         // The old columns still exist and can be selected, now empty: an
         // older quarkd on this database shows no stale warning.
         let (warning, kind): (Option<String>, Option<String>) = conn
-            .query_row("SELECT warning, warning_kind FROM tasks WHERE id = 'retry'", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT warning, warning_kind FROM tasks WHERE id = 'retry'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
         assert_eq!((warning, kind), (None, None));
     }

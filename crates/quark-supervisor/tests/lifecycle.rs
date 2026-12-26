@@ -1691,7 +1691,11 @@ async fn an_opencode_worker_host_warning_is_recorded_and_clears_on_a_good_launch
             "{:?}",
             warnings[0]
         );
-        assert!(warnings[0].1.contains("Quark's tools"), "{:?}", warnings[0]);
+        assert!(
+            warnings[0].1.contains("no Quark tools"),
+            "{:?}",
+            warnings[0]
+        );
         // A later launch that gets Quark's tools clears it.
         for m in &markers {
             std::fs::remove_file(there.join(m)).unwrap();
