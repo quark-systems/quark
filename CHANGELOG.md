@@ -61,6 +61,8 @@ page lists every merged pull request.
 - A worker host that runs but lost its connection is no longer put back to an old snapshot. Quark keeps asking for the
   connection, then puts the host to sleep and wakes it, which keeps its work. Pausing a Quark Cloud runtime for a
   snapshot no longer cancels a worker host that is waking up.
+- A worker host that can't be repaired is no longer replaced while it may have work that isn't on GitHub. System health
+  names the tasks.
 - A worker restarted after its worker host was lost resumes its conversation. If the host was not connected yet, Quark
   found no conversation there and started a new one.
 - Workers' work is saved at the end of each turn, not only every 5 minutes, soon after a host reconnects, and a minute

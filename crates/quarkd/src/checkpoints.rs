@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
+use anyhow::Context as _;
 use futures_util::StreamExt;
 use quark_core::{HostId, TaskId};
 use quark_harness::ManifestRegistry;
@@ -155,6 +156,62 @@ struct Tried {
     failed: bool,
 }
 
+/// When each worker's work on one host was last all on its origin, kept in
+/// quarkd's home: what tells whether the host can be replaced while it can't
+/// be reached.
+#[derive(Debug, Default)]
+pub struct SavedAt {
+    file: PathBuf,
+    at_ms: Mutex<BTreeMap<TaskId, u64>>,
+}
+
+impl SavedAt {
+    pub fn open(home: &std::path::Path, host: &HostId) -> Self {
+        let host = host.as_str().replace(['/', '\\'], "_");
+        let file = home.join("worker-hosts").join(format!("{host}.saved.json"));
+        // Unreadable: nothing counts as saved until it is again.
+        let at_ms = std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Self { file, at_ms }
+    }
+
+    /// Those of `on` whose work may be on the host alone: not saved, or it
+    /// worked since.
+    pub fn missing(&self, on: &[HostWorktree]) -> Vec<TaskId> {
+        let at_ms = self.at_ms.lock().unwrap();
+        let ms = quark_relay::conversation::epoch_ms;
+        on.iter()
+            .filter(|w| match at_ms.get(&w.task) {
+                None => true,
+                Some(at) => w.rested_at.is_some_and(|r| ms(r) > *at),
+            })
+            .map(|w| w.task.clone())
+            .collect()
+    }
+
+    fn set(&self, task: &TaskId, at: Option<SystemTime>) {
+        let mut at_ms = self.at_ms.lock().unwrap();
+        match at {
+            Some(at) => at_ms.insert(task.clone(), quark_relay::conversation::epoch_ms(at)),
+            None => at_ms.remove(task),
+        };
+    }
+
+    /// Write it down, of the workers `on` the host alone.
+    fn write(&self, on: &[HostWorktree]) -> anyhow::Result<()> {
+        let mut at_ms = self.at_ms.lock().unwrap();
+        at_ms.retain(|t, _| on.iter().any(|w| w.task == *t));
+        let dir = self.file.parent().context("no home")?;
+        std::fs::create_dir_all(dir)?;
+        let mut new = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut new, &*at_ms)?;
+        new.persist(&self.file)?;
+        Ok(())
+    }
+}
+
 /// One host's checkpoints while it is connected.
 pub struct Checkpoints {
     started: Instant,
@@ -164,6 +221,7 @@ pub struct Checkpoints {
     /// Where workers' conversations are copied to, and the relay on the host
     /// that finds them.
     conversations: Option<(Conversations, String)>,
+    saved_at: Option<SavedAt>,
 }
 
 impl Default for Checkpoints {
@@ -173,6 +231,7 @@ impl Default for Checkpoints {
             tried: Mutex::default(),
             now: tokio::sync::Notify::new(),
             conversations: None,
+            saved_at: None,
         }
     }
 }
@@ -182,6 +241,14 @@ impl Checkpoints {
     pub fn with_conversations(self, to: Conversations, relay: String) -> Self {
         Self {
             conversations: Some((to, relay)),
+            ..self
+        }
+    }
+
+    /// Write down in `to` what was saved.
+    pub fn with_saved_at(self, to: SavedAt) -> Self {
+        Self {
+            saved_at: Some(to),
             ..self
         }
     }
@@ -218,15 +285,18 @@ impl Checkpoints {
                 if let Some((to, relay)) = &self.conversations {
                     copy_conversation(to, rt, relay, host, &w).await;
                 }
-                let error = save_one(rt, host, &w.task, w.path).await;
-                let failed = error.is_some();
+                let saved = save_one(rt, host, &w.task, w.path).await;
+                let failed = saved.is_err();
+                if let Some(s) = &self.saved_at {
+                    s.set(&w.task, matches!(saved, Ok(true)).then_some(when));
+                }
                 self.tried
                     .lock()
                     .unwrap()
                     .insert(w.task.clone(), Tried { at, when, failed });
                 let mut unsaved = unsaved.lock().unwrap();
-                match error {
-                    Some(error) => {
+                match saved {
+                    Err(error) => {
                         unsaved
                             .entry(w.task)
                             .or_insert_with(|| Unsaved {
@@ -235,12 +305,19 @@ impl Checkpoints {
                             })
                             .error = error;
                     }
-                    None => {
+                    Ok(_) => {
                         unsaved.remove(&w.task);
                     }
                 }
             })
             .await;
+    }
+
+    /// Write down when the workers `on` the host were last saved.
+    pub fn write_saved_at(&self, host: &HostId, on: &[HostWorktree]) {
+        if let Some(Err(e)) = self.saved_at.as_ref().map(|s| s.write(on)) {
+            tracing::warn!(host = %host, error = %format!("{e:#}"), "could not write down which workers' work is saved");
+        }
     }
 
     /// Keep the workers `on` the host checkpointed, until dropped.
@@ -265,7 +342,11 @@ impl Checkpoints {
                 swept = true;
             }
             worktrees.retain(|w| all || self.due(w, now));
+            if worktrees.is_empty() {
+                continue;
+            }
             self.save(rt, host, worktrees, unsaved).await;
+            self.write_saved_at(host, &on());
         }
     }
 }
@@ -308,28 +389,34 @@ async fn copy_conversation(
     }
 }
 
-/// Checkpoint one worktree and log it. The error, if it failed.
-async fn save_one(rt: &dyn Exec, host: &HostId, task: &TaskId, path: PathBuf) -> Option<String> {
+/// Checkpoint one worktree and log it. Whether its work is on its origin now, or
+/// the error.
+async fn save_one(
+    rt: &dyn Exec,
+    host: &HostId,
+    task: &TaskId,
+    path: PathBuf,
+) -> Result<bool, String> {
     match checkpoint(rt, &path, task).await {
         Ok(Outcome::Pushed { commit, kept }) => {
             tracing::info!(host = %host, task = %task, commit = %commit, "checkpointed the worker's work");
             if let Some(kept) = kept {
                 tracing::warn!(host = %host, task = %task, kept = %kept, "origin had a checkpoint this worktree did not know; kept it under {KEPT_REFS}/{task}");
             }
-            None
+            Ok(true)
         }
         Ok(o @ (Outcome::Missing | Outcome::Behind)) => {
             tracing::info!(host = %host, task = %task, path = %path.display(), outcome = ?o, "the worker's worktree is not up to its checkpoint; it is restored when next taken");
-            None
+            Ok(true)
         }
         Ok(o) => {
             tracing::debug!(host = %host, task = %task, outcome = ?o, "nothing new to checkpoint");
-            None
+            Ok(o != Outcome::Nothing)
         }
         Err(e) => {
             let e = format!("{e:#}");
             tracing::warn!(host = %host, task = %task, error = %e, "could not checkpoint the worker's work");
-            Some(e)
+            Err(e)
         }
     }
 }
@@ -456,7 +543,10 @@ mod tests {
         std::fs::remove_file(wt.join(".git").join(WENT_BACK)).unwrap();
 
         // Origin out of reach is an error, and shows as unsaved work until it is back.
-        let (host, saver, unsaved) = (HostId::from("m1"), Checkpoints::default(), Mutex::default());
+        let (host, unsaved) = (HostId::from("m1"), Mutex::default());
+        let home = tmp.path().join("home");
+        let saver = Checkpoints::default().with_saved_at(SavedAt::open(&home, &host));
+        let missing = |on: &[HostWorktree]| SavedAt::open(&home, &host).missing(on);
         let on = || {
             vec![HostWorktree {
                 task: task.clone(),
@@ -471,8 +561,21 @@ mod tests {
         saver.save(&rt, &host, on(), &unsaved).await;
         assert!(unsaved.lock().unwrap().contains_key(&task));
         std::fs::rename(&away, &origin).unwrap();
+        assert_eq!(missing(&on()), std::slice::from_ref(&task), "never saved");
         saver.save(&rt, &host, on(), &unsaved).await;
         assert!(unsaved.lock().unwrap().is_empty());
+        // Written down for a quarkd that starts while the host is away.
+        saver.write_saved_at(&host, &on());
+        assert!(missing(&on()).is_empty());
+        let mut worked = on();
+        worked[0].rested_at = Some(SystemTime::now() + RETRY);
+        assert_eq!(missing(&worked), std::slice::from_ref(&task));
+        // No longer saved once a checkpoint fails.
+        std::fs::write(wt.join("new.txt"), "newest\n").unwrap();
+        std::fs::rename(&origin, &away).unwrap();
+        saver.save(&rt, &host, on(), &unsaved).await;
+        saver.write_saved_at(&host, &on());
+        assert_eq!(missing(&on()), std::slice::from_ref(&task));
     }
 
     #[test]
