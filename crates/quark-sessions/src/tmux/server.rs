@@ -241,14 +241,26 @@ impl Server {
         for (k, v) in &plain {
             c.arg("-e").arg(format!("{k}={v}"));
         }
+        // The guard deletes the secret file when this function returns
+        // for any reason -- a failed or cancelled launch included --
+        // unless the window started, in which case the pane shell has
+        // already sourced and removed it and the guard is disarmed.
+        let mut guard = None;
         let argv = if secret.is_empty() {
             spec.argv.clone()
         } else {
             let file = write_secret_env(&self.socket, &secret)?;
+            guard = Some(SecretEnvGuard(file.clone()));
             wrapped_argv(&spec.argv, &file)
         };
         c.args(&argv);
-        let target = self.output(c, "new-window").await?.trim().to_string();
+        let target = match self.output(c, "new-window").await {
+            Ok(out) => out.trim().to_string(),
+            Err(e) => return Err(e),
+        };
+        if let Some(g) = guard.take() {
+            g.disarm();
+        }
         if existing {
             self.run(&[
                 "resize-window",
@@ -330,6 +342,28 @@ fn wrapped_argv(argv: &[String], file: &Path) -> Vec<String> {
 }
 
 static SECRET_ENV_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Owns a secret-environment file until the window it was written for
+/// has started: dropping it removes the file, so a failed or cancelled
+/// launch never leaves tokens beside the socket. The pane shell removes
+/// the file itself once the window starts, so [`disarm`](Self::disarm)
+/// (called after a successful `new-window`) only stops a redundant
+/// delete.
+struct SecretEnvGuard(PathBuf);
+
+impl SecretEnvGuard {
+    fn disarm(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for SecretEnvGuard {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
 
 /// Writes `secret` to a fresh 0600 file beside `socket` and returns it.
 fn write_secret_env(socket: &Path, secret: &[(String, String)]) -> Result<PathBuf, ServerError> {
@@ -498,6 +532,32 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "a'b c|x");
+    }
+
+    #[tokio::test]
+    async fn a_failed_launch_removes_the_secret_env_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A tmux that always fails: `has-session` answers false, and
+        // `new-window` errors, so no pane shell ever runs.
+        let fake = dir.path().join("tmux");
+        std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let server = Server::new(&fake, dir.path().join("tmux.sock")).unwrap();
+        let spec = WindowSpec {
+            name: "doomed".into(),
+            argv: vec!["sh".into(), "-c".into(), "true".into()],
+            cwd: None,
+            env: vec![("QUARK_WORKER_TOKEN".into(), "tok-xyz".into())],
+        };
+        assert!(server.start_window(&spec).await.is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("env-"))
+            .collect();
+        assert!(leftovers.is_empty(), "secret env file left behind: {leftovers:?}");
     }
 
     #[tokio::test]
