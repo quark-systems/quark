@@ -23,7 +23,8 @@ pub mod rules;
 pub use forge::{FakeForge, Forge, GhForge, MergeMethod, PullHead, PullState};
 pub use guard::{EpisodeChange, GuardDecision, NativeGuard, Override, Target};
 pub use merge::{
-    BaseClosed, GuardedMerge, LandRequest, Landing, Merged, Outcome, StandingApproval, Stranded,
+    BaseClosed, GuardedMerge, LandRequest, Landing, MergeHeld, Merged, Outcome, StandingApproval,
+    Stranded,
     COORDINATOR_CHANGE,
 };
 pub use pipeline::{
@@ -51,6 +52,10 @@ pub mod kinds {
     /// closed without merging: its base is gone, and only a person or the
     /// coordinator knows whether to rebase, retarget or close it.
     pub const BASE_CLOSED: &str = "verify.base_closed";
+    /// An automatic (standing approval) merge was held, or landed with
+    /// unanswered messages or unpushed commits left. Payload:
+    /// [`crate::MergeHeld`].
+    pub const MERGE_HELD: &str = "verify.merge_held";
     /// A round of the review loop ended. Payload: [`crate::Round`].
     pub const ROUND: &str = "verify.round";
     /// Standing approval was set for a repo. Payload:

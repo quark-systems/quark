@@ -10,7 +10,7 @@ use http_body_util::BodyExt;
 use quark_systems::{
     Check, CheckStatus, CreateProject, DiffSide, EventType, MergeMethod, Mergeability, PrComment,
     PrCommentKind, PrFileSide, ProjectStatus, PullRequestState, RepoSource, Review, ReviewDecision,
-    ReviewState, TaskKind, TaskState,
+    ReviewState, TaskKind, TaskMessage, TaskMessageStatus, TaskState,
 };
 use quarkd::api::{self, AppState};
 use quarkd::chat::RecordingInput;
@@ -115,9 +115,11 @@ async fn harness() -> Harness {
             },
         )
         .unwrap();
-    // No wait between standing approval's tries of one head.
-    let center =
-        PrCenter::new(store.clone(), engine.clone(), forge.clone()).retry_after(Duration::ZERO);
+    // No wait between standing approval's tries of one head, and no wait
+    // before a hold is reported to the coordinator.
+    let center = PrCenter::new(store.clone(), engine.clone(), forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
     Harness {
         _dir: dir,
         app,
@@ -931,6 +933,198 @@ async fn approved() -> Harness {
     h
 }
 
+fn steer(id: &str, text: &str, status: TaskMessageStatus) -> TaskMessage {
+    TaskMessage {
+        id: id.into(),
+        text: text.into(),
+        status,
+        sent_at: None,
+        delivered_at: None,
+        read_at: None,
+        answered_at: None,
+    }
+}
+
+fn held_reasons(h: &Harness) -> Vec<String> {
+    h.engine
+        .writes()
+        .into_iter()
+        .filter_map(|w| match w {
+            StubWrite::MergeHeld { reason, .. } => Some(reason),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn standing_approval_is_held_for_an_unanswered_message_until_answered() {
+    let h = approved().await;
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Your pull request lacks the essential fix for the empty cart.",
+            TaskMessageStatus::Delivered,
+        )],
+    );
+    h.center.refresh().await;
+    assert!(
+        h.engine.writes().iter().all(|w| !matches!(
+            w,
+            StubWrite::MergePullRequest { .. }
+        )),
+        "{:?}",
+        h.engine.writes()
+    );
+    let held = held_reasons(&h);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].contains("essential fix"), "{held:?}");
+
+    // A second pass does not tell the coordinator again.
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+
+    // Answered: the merge goes ahead.
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Your pull request lacks the essential fix for the empty cart.",
+            TaskMessageStatus::Answered,
+        )],
+    );
+    h.center.refresh().await;
+    assert!(
+        h.engine.writes().iter().any(|w| matches!(
+            w,
+            StubWrite::MergePullRequest { .. }
+        )),
+        "{:?}",
+        h.engine.writes()
+    );
+}
+
+#[tokio::test]
+async fn standing_approval_is_held_for_local_commits_past_the_head() {
+    let h = approved().await;
+    h.engine
+        .set_local_commits("ship-pr-center", vec!["Fix the empty cart".into()]);
+    h.center.refresh().await;
+    assert!(h.engine.writes().iter().all(|w| !matches!(
+        w,
+        StubWrite::MergePullRequest { .. }
+    )));
+    let held = held_reasons(&h);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].contains("Fix the empty cart"), "{held:?}");
+
+    h.engine.set_local_commits("ship-pr-center", Vec::new());
+    h.center.refresh().await;
+    assert!(h.engine.writes().iter().any(|w| matches!(
+        w,
+        StubWrite::MergePullRequest { .. }
+    )));
+}
+
+#[tokio::test]
+async fn an_automatic_checks_message_does_not_hold_a_green_merge() {
+    let h = approved().await;
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            &format!("Checks failed on your pull request {URL}. Read the failures, fix them."),
+            TaskMessageStatus::Delivered,
+        )],
+    );
+    h.center.refresh().await;
+    assert!(h.engine.writes().iter().any(|w| matches!(
+        w,
+        StubWrite::MergePullRequest { .. }
+    )), "{:?}", h.engine.writes());
+    assert!(held_reasons(&h).is_empty());
+}
+
+#[tokio::test]
+async fn a_persons_merge_click_is_not_held_by_an_unanswered_message() {
+    let h = harness().await;
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer("m1", "Fix the essential thing.", TaskMessageStatus::Delivered)],
+    );
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let id = list[0]["id"].as_str().unwrap().to_string();
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/pull-requests/{id}:merge"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(h.engine.writes().iter().any(|w| matches!(
+        w,
+        StubWrite::MergePullRequest { .. }
+    )));
+}
+
+#[tokio::test]
+async fn a_merge_that_lands_anyway_names_the_message_and_commits_left() {
+    let h = harness().await;
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Your pull request lacks the essential fix.",
+            TaskMessageStatus::Read,
+        )],
+    );
+    h.engine
+        .set_local_commits("ship-pr-center", vec!["Fix the empty cart".into()]);
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let left = h
+        .engine
+        .writes()
+        .into_iter()
+        .find_map(|w| match w {
+            StubWrite::PullRequestMerged { left, .. } => Some(left),
+            _ => None,
+        })
+        .expect("merge handed to the engine");
+    assert!(left.iter().any(|l| l.contains("essential fix")), "{left:?}");
+    assert!(left.iter().any(|l| l.contains("Fix the empty cart")), "{left:?}");
+}
+
+#[tokio::test]
+async fn a_hold_survives_a_restart_of_the_pr_center() {
+    let h = approved().await;
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer("m1", "Fix the essential thing.", TaskMessageStatus::Delivered)],
+    );
+    h.center.refresh().await;
+    assert!(h.engine.writes().iter().all(|w| !matches!(
+        w,
+        StubWrite::MergePullRequest { .. }
+    )));
+    // A fresh PR center over the same store and engine: the message is
+    // still unanswered, so the merge is still held.
+    let center = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    center.refresh().await;
+    assert!(h.engine.writes().iter().all(|w| !matches!(
+        w,
+        StubWrite::MergePullRequest { .. }
+    )));
+}
+
 /// The same pull request moved to `head`, its checks at `check`.
 fn moved(head: &str, check: CheckStatus) -> ForgePr {
     let mut pr = forge_pr(PullRequestState::Open, check);
@@ -1196,6 +1390,7 @@ async fn a_merge_made_outside_the_engine_is_handed_to_it_once() {
         Some(&StubWrite::PullRequestMerged {
             task_id: "ship-pr-center".into(),
             url: URL.into(),
+            left: Vec::new(),
         })
     );
     h.center.refresh().await;

@@ -28,7 +28,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use quark_systems::{
     AgentConfig, DeliveryPolicy, DispatchCandidate, DispatchChoice, DispatchRule, DispatchStatus,
-    Evidence, GateState, MergeMethod, TaskKind, TaskState,
+    Evidence, GateState, MergeMethod, TaskKind, TaskMessage, TaskState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -577,6 +577,46 @@ pub trait EngineAdapter: Send + Sync {
         Ok(())
     }
 
+    /// As [`EngineAdapter::pull_request_merged`], but `left` names what the
+    /// merge left behind: messages the worker had not answered and commits
+    /// not in the merged head. The engine keeps the task's worker and branch
+    /// so the leftovers can still be made, and tells the coordinator what
+    /// was left. Empty `left` behaves as [`EngineAdapter::pull_request_merged`].
+    async fn pull_request_merged_with_left(
+        &self,
+        ws: &WorkspaceRef,
+        task_id: &str,
+        url: &str,
+        _left: &[String],
+    ) -> Result<(), EngineError> {
+        self.pull_request_merged(ws, task_id, url).await
+    }
+
+    /// Subjects of `task`'s local commits that are not on `head_sha` (the
+    /// pull request's head), oldest first. Empty when the worker has no
+    /// worktree or no commits past the head.
+    async fn local_commits_not_on_head(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _head_sha: &str,
+    ) -> Result<Vec<String>, EngineError> {
+        Ok(Vec::new())
+    }
+
+    /// Standing approval held an automatic merge of `url`: tell the
+    /// coordinator `reason` once. A person's own Merge click never calls
+    /// this. Called once per hold, by the PR center.
+    async fn merge_held(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _url: &str,
+        _reason: &str,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+
     /// The forge reports the pull request at `url` merged, one the
     /// workspace's coordinator opened itself rather than through a task. The
     /// engine tells the coordinator, as it does for a task's merge. Called
@@ -1078,6 +1118,15 @@ pub enum StubWrite {
     PullRequestMerged {
         task_id: String,
         url: String,
+        /// What was still unanswered or unpushed when it landed; empty
+        /// when nothing was left.
+        left: Vec<String>,
+    },
+    /// An automatic merge was held: the coordinator was told why, once.
+    MergeHeld {
+        task_id: String,
+        url: String,
+        reason: String,
     },
     CoordinatorPullRequestMerged {
         project_id: String,
@@ -1188,6 +1237,10 @@ pub struct StubEngine {
     unhealthy: Mutex<HashMap<String, String>>,
     /// What each task's worker's screen shows, by engine task id.
     screens: Mutex<HashMap<String, String>>,
+    /// Steering messages per engine task id, for `messages`.
+    steers: Mutex<HashMap<String, Vec<TaskMessage>>>,
+    /// Local commit subjects past the head, per engine task id.
+    local_commits: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl StubEngine {
@@ -1201,6 +1254,19 @@ impl StubEngine {
 
     pub fn set_holds(&self, holds: Vec<Hold>) {
         *self.holds.lock().unwrap() = holds;
+    }
+
+    /// Steering messages `messages` reports for `task_id`.
+    pub fn set_messages(&self, task_id: &str, messages: Vec<TaskMessage>) {
+        self.steers.lock().unwrap().insert(task_id.into(), messages);
+    }
+
+    /// Local commits past the pull request's head, for `task_id`.
+    pub fn set_local_commits(&self, task_id: &str, commits: Vec<String>) {
+        self.local_commits
+            .lock()
+            .unwrap()
+            .insert(task_id.into(), commits);
     }
 
     /// What `task_id`'s worker's screen shows.
@@ -1629,10 +1695,64 @@ impl EngineAdapter for StubEngine {
         task_id: &str,
         url: &str,
     ) -> Result<(), EngineError> {
+        self.pull_request_merged_with_left(_ws, task_id, url, &[]).await
+    }
+
+    async fn pull_request_merged_with_left(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        url: &str,
+        left: &[String],
+    ) -> Result<(), EngineError> {
         self.accept(StubWrite::PullRequestMerged {
             task_id: task_id.into(),
             url: url.into(),
+            left: left.to_vec(),
         })
+    }
+
+    async fn local_commits_not_on_head(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        _head_sha: &str,
+    ) -> Result<Vec<String>, EngineError> {
+        Ok(self
+            .local_commits
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn merge_held(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        url: &str,
+        reason: &str,
+    ) -> Result<(), EngineError> {
+        self.accept(StubWrite::MergeHeld {
+            task_id: task_id.into(),
+            url: url.into(),
+            reason: reason.into(),
+        })
+    }
+
+    async fn messages(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+    ) -> Result<Vec<TaskMessage>, EngineError> {
+        Ok(self
+            .steers
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn coordinator_pull_request_merged(

@@ -280,6 +280,23 @@ impl NativeVerify {
         task: &TaskId,
         url: &str,
     ) -> Result<(), EngineError> {
+        self.merged_outside_with_left(supervisor, ws, task, url, &[])
+            .await
+    }
+
+    /// As [`Self::merged_outside`], but when `left` names messages the
+    /// worker had not answered or commits not in the merged head, the task
+    /// is not completed: its worker and branch stay, so a running turn can
+    /// finish and the leftovers can still be made, and the coordinator is
+    /// told what was left instead of the merge landing cleanly.
+    pub async fn merged_outside_with_left(
+        &self,
+        supervisor: &Supervisor,
+        ws: &WorkspaceRef,
+        task: &TaskId,
+        url: &str,
+        left: &[String],
+    ) -> Result<(), EngineError> {
         let project = ProjectId::new(ws.project_id.clone());
         let Some((record, worker)) = supervisor
             .tasks(&project)
@@ -296,10 +313,48 @@ impl NativeVerify {
         {
             return Ok(());
         }
+        if !left.is_empty() {
+            if self
+                .merge
+                .record_outside(&project, Some(task), url)
+                .await
+                .map_err(core)?
+            {
+                self.merge_held(
+                    ws,
+                    task,
+                    url,
+                    &format!(
+                        "{url} merged with {} still left: {}",
+                        left.len(),
+                        left.join("; ")
+                    ),
+                )
+                .await?;
+            }
+            crate::clone_sync::after_merge(worker.assignment.repo.clone());
+            return Ok(());
+        }
         self.land_outside(supervisor, &project, &record, url)
             .await?;
         crate::clone_sync::after_merge(worker.assignment.repo.clone());
         Ok(())
+    }
+
+    /// Records that an automatic merge of `url` was held (or landed with
+    /// leftovers), waking the coordinator with `reason`.
+    pub async fn merge_held(
+        &self,
+        ws: &WorkspaceRef,
+        task: &TaskId,
+        url: &str,
+        reason: &str,
+    ) -> Result<(), EngineError> {
+        let project = ProjectId::new(ws.project_id.clone());
+        self.merge
+            .record_merge_held(&project, Some(task), url, reason)
+            .await
+            .map_err(core)
     }
 
     /// The forge reports `url` merged, a pull request the Project's

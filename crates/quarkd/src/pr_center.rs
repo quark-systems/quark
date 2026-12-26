@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use quark_systems::{ChecksState, Mergeability, PullRequest, Review, ReviewState};
+use quark_systems::{ChecksState, Mergeability, PullRequest, Review, ReviewState, TaskMessageStatus};
 
 use crate::engine::{EngineAdapter, EngineError, WorkspaceRef};
 use crate::forge::{Forge, ForgeError};
@@ -50,6 +50,10 @@ pub const RETRY_MAX: Duration = Duration::from_secs(15 * 60);
 /// From this many tries of one head that all ended on their own, each
 /// further one is reported as trouble.
 pub const QUIET_TRIES: u32 = 3;
+/// How long an automatic merge may wait on a hold (an unanswered message
+/// or local commits past the head) before the coordinator is told once
+/// what holds it. The merge still waits after that.
+pub const HOLD_REPORT_AFTER: Duration = Duration::from_secs(30 * 60);
 
 /// Standing approval's tries of one head.
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +78,18 @@ pub struct PrCenter {
     /// `(pull request id, task engine id, all of the task landed)` merges
     /// the engine has been told of.
     told: Mutex<HashSet<(String, String, bool)>>,
+    /// Holds on automatic merges, by `(pull request id, head sha)`: when
+    /// the hold first appeared and whether the coordinator was told.
+    holds: Mutex<HashMap<(String, String), Hold>>,
+    /// [`HOLD_REPORT_AFTER`], unless set otherwise.
+    hold_report_after: Duration,
+}
+
+/// An automatic merge held while its worker still has something open.
+#[derive(Debug, Clone, Copy)]
+struct Hold {
+    since: Instant,
+    reported: bool,
 }
 
 impl PrCenter {
@@ -86,6 +102,8 @@ impl PrCenter {
             retry_after: RETRY_AFTER,
             flagged: Mutex::default(),
             told: Mutex::default(),
+            holds: Mutex::default(),
+            hold_report_after: HOLD_REPORT_AFTER,
         }
     }
 
@@ -93,6 +111,12 @@ impl PrCenter {
     /// approval tries a head again.
     pub fn retry_after(mut self, after: Duration) -> Self {
         self.retry_after = after;
+        self
+    }
+
+    /// Tell the coordinator once a hold has lasted at least `after`.
+    pub fn hold_report_after(mut self, after: Duration) -> Self {
+        self.hold_report_after = after;
         self
     }
 
@@ -159,7 +183,15 @@ impl PrCenter {
             if self.told.lock().unwrap().contains(&key) {
                 continue;
             }
-            match self.engine.pull_request_merged(&ws, &task, &pr.url).await {
+            // The pull request landed anyway (a person merged it, or it
+            // merged on the forge): name what the worker still has open,
+            // so the coordinator hears of it instead of the work vanishing.
+            let left = self.merge_holds(&owner).await;
+            match self
+                .engine
+                .pull_request_merged_with_left(&ws, &task, &pr.url, &left)
+                .await
+            {
                 Ok(()) => {
                     self.told.lock().unwrap().insert(key);
                 }
@@ -481,6 +513,13 @@ impl PrCenter {
             if crate::review_loop::holds(&self.store, pr).await {
                 continue;
             }
+            // An automatic merge waits while the worker still has a message
+            // from the coordinator or a person unanswered, or local commits
+            // past the head. A person's own Merge click never goes through
+            // here, so it is not held.
+            if !self.holds_merge(&owner).await {
+                continue;
+            }
             let key = (pr.id.clone(), pr.head_sha.clone().unwrap_or_default());
             let tries = {
                 let mut attempted = self.attempted.lock().unwrap();
@@ -545,6 +584,83 @@ impl PrCenter {
         }
     }
 
+    /// Whether `owner`'s automatic merge may go ahead: nothing holds it.
+    /// A hold that has lasted [`Self::hold_report_after`] is reported to
+    /// the coordinator once; the merge still waits.
+    async fn holds_merge(&self, owner: &PrOwner) -> bool {
+        let pr = &owner.pull_request;
+        let held = self.merge_holds(owner).await;
+        let Some((ws, task)) = owner_target(owner).ok() else {
+            return true;
+        };
+        if held.is_empty() {
+            self.holds
+                .lock()
+                .unwrap()
+                .remove(&(pr.id.clone(), pr.head_sha.clone().unwrap_or_default()));
+            return true;
+        }
+        let key = (pr.id.clone(), pr.head_sha.clone().unwrap_or_default());
+        let report = {
+            let mut holds = self.holds.lock().unwrap();
+            let entry = holds.entry(key.clone()).or_insert(Hold {
+                since: Instant::now(),
+                reported: false,
+            });
+            !entry.reported && entry.since.elapsed() >= self.hold_report_after
+        };
+        let reason = format!("automatic merge of {} is held: {}", pr.url, held.join("; "));
+        if report {
+            match self.engine.merge_held(&ws, &task, &pr.url, &reason).await {
+                Ok(()) => {
+                    self.holds.lock().unwrap().get_mut(&key).map(|h| h.reported = true);
+                    tracing::info!(pr = %pr.url, "told the coordinator what holds its automatic merge");
+                }
+                Err(e) => tracing::warn!(pr = %pr.url, error = %e, "coordinator not told of a held merge"),
+            }
+        }
+        false
+    }
+
+    /// What would be lost by merging `owner`'s pull request now: messages
+    /// from the coordinator or a person the worker has not answered, and
+    /// local commits past the pull request's head. Quark's own automatic
+    /// messages about checks, conflicts or review comments do not count
+    /// once the head is green and mergeable, as a ready pull request is.
+    async fn merge_holds(&self, owner: &PrOwner) -> Vec<String> {
+        let pr = &owner.pull_request;
+        let Ok((ws, task)) = owner_target(owner) else {
+            return Vec::new();
+        };
+        let mut held = Vec::new();
+        if let Ok(messages) = self.engine.messages(&ws, &task).await {
+            for m in messages {
+                if m.status != TaskMessageStatus::Answered
+                    && !automatic_message(&m.text, &pr.url)
+                {
+                    held.push(format!(
+                        "a message the worker has not answered: {}",
+                        first_line(&m.text)
+                    ));
+                }
+            }
+        }
+        if let Some(head) = pr.head_sha.as_deref() {
+            if let Ok(commits) = self
+                .engine
+                .local_commits_not_on_head(&ws, &task, head)
+                .await
+            {
+                for c in commits {
+                    held.push(format!(
+                        "a local commit not on the pull request's head: {c}"
+                    ));
+                }
+            }
+        }
+        held
+    }
+
     /// Refreshes on start and every `interval` until the task is dropped.
     pub async fn run(self, interval: Duration) {
         let mut ticker = tokio::time::interval(interval);
@@ -583,6 +699,29 @@ fn retry_wait(after: Duration, tries: u32) -> Duration {
     after
         .saturating_mul(1 << tries.saturating_sub(1).min(16))
         .min(RETRY_MAX)
+}
+
+/// The first line of `text`, cut to a readable length for a hold reason.
+fn first_line(text: &str) -> String {
+    let line: String = text.lines().next().unwrap_or("").trim().chars().take(120).collect();
+    match line.len() {
+        n if n < text.lines().next().unwrap_or("").trim().len() => format!("{line}…"),
+        _ => line,
+    }
+}
+
+/// Whether `text` is one of Quark's own automatic messages to the worker
+/// about `url` — a conflict, failed checks, a retarget, a review-loop
+/// round or a relayed review comment — rather than a message from the
+/// coordinator or a person. On a green, mergeable head such a message is
+/// resolved or superseded, so it must not hold an automatic merge.
+fn automatic_message(text: &str, url: &str) -> bool {
+    text.starts_with(&format!("Your pull request {url} has merge conflicts"))
+        || text.starts_with(&format!("Checks failed on your pull request {url}"))
+        || text.starts_with(&format!("Your pull request {url} targets"))
+        || text.contains("of Quark's review loop failed on your pull request")
+        || text.contains(&format!("requested changes on your pull request {url}"))
+        || text.contains(&format!("commented on your pull request {url}"))
 }
 
 /// Whether a merge that failed with `e` can go through later with no one

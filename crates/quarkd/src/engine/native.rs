@@ -568,8 +568,72 @@ impl EngineAdapter for NativeEngine {
         task: &str,
         url: &str,
     ) -> Result<(), EngineError> {
+        self.pull_request_merged_with_left(ws, task, url, &[]).await
+    }
+
+    async fn pull_request_merged_with_left(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+        url: &str,
+        left: &[String],
+    ) -> Result<(), EngineError> {
         self.verify
-            .merged_outside(&self.supervisor, ws, &task_id(task)?, url)
+            .merged_outside_with_left(&self.supervisor, ws, &task_id(task)?, url, left)
+            .await
+    }
+
+    async fn local_commits_not_on_head(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+        head_sha: &str,
+    ) -> Result<Vec<String>, EngineError> {
+        let project = project(ws);
+        let wanted = task_id(task)?;
+        let Some((_, worker)) = self
+            .supervisor
+            .tasks(&project)
+            .await
+            .map_err(engine_error)?
+            .into_iter()
+            .find(|(_, w)| &w.task == &wanted)
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(worktree) = worker.worktree.as_ref() else {
+            return Ok(Vec::new());
+        };
+        if worker.assignment.host.is_some() {
+            // The clone is on a worker host, not this machine.
+            return Ok(Vec::new());
+        }
+        let out = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(&worktree.path)
+            .args(["rev-list", "--format=%s", "--reverse", &format!("{head_sha}..HEAD")])
+            .output()
+            .await
+            .map_err(|e| EngineError::Command(format!("git rev-list: {e}")))?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with("commit "))
+            .map(str::to_string)
+            .collect())
+    }
+
+    async fn merge_held(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+        url: &str,
+        reason: &str,
+    ) -> Result<(), EngineError> {
+        self.verify
+            .merge_held(ws, &task_id(task)?, url, reason)
             .await
     }
 
