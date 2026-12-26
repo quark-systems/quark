@@ -151,13 +151,16 @@ pub fn parse_pull_url(url: &str) -> Result<(String, u64)> {
 
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Finished check results for one `(repo, sha)`.
+type CachedChecks = (Vec<CheckRun>, Vec<CommitStatus>);
+
 /// GitHub through `gh api`.
 #[derive(Debug, Clone, Default)]
 pub struct GhForge {
     gh: Gh,
     /// Finished check results by `(repo, sha)`: a completed head's
     /// checks never change, so merge attempts do not re-read them.
-    checks: std::sync::Arc<Mutex<HashMap<(String, String), (Vec<CheckRun>, Vec<CommitStatus>)>>>,
+    checks: std::sync::Arc<Mutex<HashMap<(String, String), CachedChecks>>>,
 }
 
 impl GhForge {
