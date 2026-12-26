@@ -32,16 +32,14 @@ run() {
 # .cargo/config.toml (plus the rustc version); setup-node's npm cache
 # hashes app/package-lock.json. ci.yml itself can change what runs.
 # If any of these changed, main runs in full even when the tree matches.
-changed_files() {
-  # The first parent is main before this push; a diff that will not read
-  # means unsure.
-  git diff --name-only "$1^1" "$1" 2>/dev/null || run
-}
+# The script itself is one of them: a pull request that changes the rule
+# must not be the one let off by it.
 
 is_cache_key_file() {
   case "$1" in
     Cargo.lock | app/src-tauri/Cargo.lock | app/package-lock.json | \
-    .github/workflows/ci.yml | rust-toolchain | rust-toolchain.toml | \
+    .github/workflows/ci.yml | .github/scripts/ci-already-checked.sh | \
+    rust-toolchain | rust-toolchain.toml | \
     */rust-toolchain | */rust-toolchain.toml | \
     Cargo.toml | */Cargo.toml | .cargo/config.toml | */.cargo/config.toml)
       return 0 ;;
@@ -54,7 +52,11 @@ REPO=${GITHUB_REPOSITORY:-}
 [ -n "$SHA" ] && [ -n "$REPO" ] || run
 command -v gh >/dev/null 2>&1 || run
 
-files="$(changed_files "$SHA")"
+# The first parent is main before this push; a diff that will not read
+# (e.g. a shallow checkout with no parent) means unsure. The `|| run`
+# must stay outside $( ): inside it, `run` would end only the subshell
+# and `files` would become the word "run".
+files="$(git diff --name-only "$SHA^1" "$SHA" 2>/dev/null)" || run
 [ -n "$files" ] || run
 while IFS= read -r file; do
   [ -n "$file" ] || continue
