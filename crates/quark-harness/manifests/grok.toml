@@ -13,11 +13,12 @@ install_hint = "Install Grok Build and put `grok` on PATH"
 selection = "free_form"
 discovery = "grok models"
 
-# A brief starting with a dash goes out after `--` (quark_harness::launch::fill_argv), so it is not read as an option.
 [launch]
 argv = ["grok", "--always-approve", "{prompt}"]
 optional = [["--model", "{model}"], ["--reasoning-effort", "{effort}"]]
 prompt_via = "argv"
+dash_prompt = "Task:"
+# Not confirmed: the Grok Build CLI reference (docs.x.ai/build/cli/reference) lists no positional prompt and does not document `--`, so `--` is not assumed.
 
 [account]
 env = "GROK_HOME"

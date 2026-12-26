@@ -16,13 +16,14 @@ discovery = "pi --list-models"
 catalog = ["pi", "--list-models"]
 catalog_format = "table"
 
-# A brief starting with a dash goes out after `--` (quark_harness::launch::fill_argv), so it is not read as an option.
 [launch]
 argv = ["pi", "{prompt}"]
 # A worker loads Quark's extension: Pi has no MCP client, so it registers
 # Quark's tools itself, and it says when a turn starts and ends.
 optional = [["--model", "{model}"], ["--thinking", "{effort}"], ["-e", "{worker_dir}/quark-worker.ts"]]
 prompt_via = "argv"
+dash_prompt = "Task:"
+# Confirmed wrong: Pi 0.73.1, dist/cli/args.js:152-168: `--` becomes an empty-named unknown flag and `- fix this` errors as an unknown option; run of parseArgs gives messages: [] for all three forms. A neutral first line is used instead.
 # The newest session Pi holds for the folder.
 resume = ["--continue"]
 

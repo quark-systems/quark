@@ -20,7 +20,6 @@ catalog_format = "json"
 # bypassed, and the brief on the command line does not answer it. The
 # worktree is Quark's own, so it is trusted for this run only: an override,
 # so the person's `config.toml` is left alone.
-# A brief starting with a dash goes out after `--` (quark_harness::launch::fill_argv), so it is not read as an option.
 [launch]
 argv = ["codex", "--dangerously-bypass-approvals-and-sandbox", "-c", "projects={ {cwd_toml} = { trust_level = \"trusted\" } }", "{prompt}"]
 # A key account (an OpenAI API key, e.g. a person's own on Quark Cloud): Codex
@@ -35,6 +34,8 @@ optional = [["--model", "{model}"], ["-c", "model_reasoning_effort=\"{effort}\""
   ["-c", "mcp_servers.quark={ url = \"{env:QUARK_MCP_URL}\", env_http_headers={ Authorization = \"QUARK_WORKER_AUTHORIZATION\" } }"],
   ["-c", '''notify=["/bin/sh", "-c", "if [ -n \"$QUARK_WORKER_TOKEN\" ] && [ -n \"$QUARK_HOOK_URL\" ]; then printf 'Authorization: Bearer %s\n' \"$QUARK_WORKER_TOKEN\" | curl -fsS -m 5 -H @- -X POST -d '' \"$QUARK_HOOK_URL/notify\" >/dev/null 2>&1; elif [ -n \"$QUARK_HOOK_URL\" ]; then curl -fsS -m 5 -X POST -d '' \"$QUARK_HOOK_URL/notify\" >/dev/null 2>&1 </dev/null; fi; exit 0 # QUARK WORKER HOOK", "quark-notify"]{if:env:QUARK_HOOK_URL}''']]
 prompt_via = "argv"
+dash_prompt = "separator"
+# Confirmed: clap positional prompt (codex-rs/tui/src/cli.rs:28); its own test parses `codex --remote cloud -- <name>` as the prompt (codex-rs/cli/src/config_override_args_tests.rs:26).
 # `codex resume --last` continues the newest conversation logged in the
 # working directory; the prompt comes after the subcommand.
 resume_argv = ["codex", "--dangerously-bypass-approvals-and-sandbox", "resume", "--last", "-c", "projects={ {cwd_toml} = { trust_level = \"trusted\" } }", "{prompt}"]

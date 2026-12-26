@@ -202,23 +202,36 @@ fn fill_argv(m: &HarnessManifest, template: &[String], vars: &LaunchVars) -> Vec
         .chain(tail.iter().filter_map(|a| vars.fill(a)))
         .collect();
     // A brief that is a bare positional argument (`{prompt}` on its own) and
-    // starts with a dash would be read as an option by the agent's parser
-    // (`- fix this`, `--help`, `--` itself). Put `--` in front of it: the
-    // end-of-options marker the clap, yargs and commander parsers these
-    // agents use all honour, so the brief reaches the program as one
-    // positional argument, unchanged. Only a standalone `{prompt}` gets one:
-    // a brief embedded in a flag (`--prompt={prompt}`) is already one
+    // starts with a dash (`- fix this`, `--help`, `--` itself) would be read
+    // as an option by the agent's parser. The manifest says how to keep it
+    // one argument (`launch.dash_prompt`): `"separator"` puts `--` in front,
+    // only for an agent whose parser was confirmed to honour `--` as
+    // end-of-options; any other value is a neutral first line put above the
+    // brief, for agents where `--` was not confirmed (or was shown not to
+    // work). A brief embedded in a flag (`--prompt={prompt}`) is already one
     // argument, and one that is the value of a preceding long flag must stay
-    // that flag's value. A plain brief gets no `--`, so its command line is
-    // exactly what the manifest says. This covers first launches, resumes
-    // and relaunches, which all go through here.
+    // that flag's value, so neither is touched. A plain brief gets neither
+    // form, so its command line is exactly what the manifest says. This
+    // covers first launches, resumes and relaunches, which all go through
+    // here.
     if let Some(prompt) = vars.prompt.as_deref().filter(|p| p.starts_with('-')) {
         if let Some(at) = template.iter().position(|a| a == "{prompt}") {
             if at == 0 || !template[at - 1].starts_with("--") {
                 // The last match: the brief itself may be `--`.
                 if let Some(i) = out.iter().rposition(|a| a == prompt) {
-                    if i == 0 || out[i - 1] != "--" {
-                        out.insert(i, "--".into());
+                    match m.launch.dash_prompt.as_deref() {
+                        Some("separator") => {
+                            if i == 0 || out[i - 1] != "--" {
+                                out.insert(i, "--".into());
+                            }
+                        }
+                        Some(prefix) => {
+                            out[i] = format!("{prefix}\n{prompt}");
+                        }
+                        // No choice in the manifest: validation refuses
+                        // built-in manifests like this, and a synthetic
+                        // one keeps the brief as written.
+                        None => {}
                     }
                 }
             }
@@ -377,9 +390,10 @@ mod tests {
     }
 
     /// A brief starting with a dash reaches every agent that takes one as
-    /// an argument as one argument, in the right place: after `--` for a
-    /// bare positional `{prompt}`, or inside its `--flag={prompt}`. A
-    /// brief not starting with a dash gets no `--`.
+    /// an argument as one argument, in the right place, in the form its
+    /// manifest chose: after `--` for a confirmed separator, under a
+    /// neutral first line for the others, or inside its
+    /// `--flag={prompt}`. A brief not starting with a dash gets neither.
     #[test]
     fn a_dash_leading_brief_is_one_argument_for_every_manifest() {
         let prompts = [
@@ -412,18 +426,35 @@ mod tests {
                     if template[at] == "{prompt}"
                         && (at == 0 || !template[at - 1].starts_with("--"))
                     {
-                        // The separator sits immediately before the brief,
-                        // and the brief is one argument, not split or
-                        // rewritten.
-                        let i = got
-                            .iter()
-                            .rposition(|a| a == brief)
-                            .unwrap_or_else(|| panic!("{}: {brief:?} not in {got:?}", m.id));
-                        assert_eq!(got[i - 1], "--", "{}: {brief:?} in {got:?}", m.id);
-                        // For the brief `--` itself the separator and the
-                        // brief are two identical arguments, in that order.
-                        let expected = if brief == "--" { 2 } else { 1 };
-                        assert_eq!(got.iter().filter(|a| *a == brief).count(), expected);
+                        // A bare prompt must have a confirmed choice in
+                        // the manifest, never a guess in code.
+                        let form = m.launch.dash_prompt.as_deref().unwrap_or_else(|| {
+                            panic!("{}: bare {{prompt}} without dash_prompt", m.id)
+                        });
+                        if form == "separator" {
+                            // The separator sits immediately before the
+                            // brief, which is one argument, unchanged.
+                            let i = got
+                                .iter()
+                                .rposition(|a| a == brief)
+                                .unwrap_or_else(|| panic!("{}: {brief:?} not in {got:?}", m.id));
+                            assert_eq!(got[i - 1], "--", "{}: {brief:?} in {got:?}", m.id);
+                            // For the brief `--` itself the separator and
+                            // the brief are two identical arguments.
+                            let expected = if brief == "--" { 2 } else { 1 };
+                            assert_eq!(got.iter().filter(|a| *a == brief).count(), expected);
+                        } else {
+                            // One argument, under the neutral first line,
+                            // and no `--` was invented for this agent.
+                            let expected = format!("{form}\n{brief}");
+                            assert_eq!(
+                                got.iter().filter(|a| **a == expected).count(),
+                                1,
+                                "{}: {brief:?} in {got:?}",
+                                m.id
+                            );
+                            assert!(!got.iter().any(|a| a == "--"), "{}: {got:?}", m.id);
+                        }
                     } else {
                         // Embedded in a flag (`--prompt={prompt}`) or the
                         // value of a flag: still exactly one argument

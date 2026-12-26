@@ -15,13 +15,14 @@ discovery = "pi-signed --list-models"
 catalog = ["pi-signed", "--list-models"]
 catalog_format = "table"
 
-# A brief starting with a dash goes out after `--` (quark_harness::launch::fill_argv), so it is not read as an option.
 [launch]
 argv = ["pi-signed", "{prompt}"]
 # A worker loads Quark's extension: Pi has no MCP client, so it registers
 # Quark's tools itself, and it says when a turn starts and ends.
 optional = [["--model", "{model}"], ["--thinking", "{effort}"], ["-e", "{worker_dir}/quark-worker.ts"]]
 prompt_via = "argv"
+dash_prompt = "Task:"
+# Same package and parser as Pi 0.73.1 (see pi.toml), where `--` was shown not to work. A neutral first line is used instead.
 # The newest session Pi holds for the folder.
 resume = ["--continue"]
 

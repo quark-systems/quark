@@ -13,11 +13,12 @@ install_hint = "Install Muse Code and put `muse` on PATH"
 selection = "free_form"
 
 # Muse calls max `ultra`; the engine maps it before substitution.
-# A brief starting with a dash goes out after `--` (quark_harness::launch::fill_argv), so it is not read as an option.
 [launch]
 argv = ["muse", "{prompt}"]
 optional = [["--model", "{model}"], ["--reasoning-effort", "{effort}"]]
 prompt_via = "argv"
+dash_prompt = "Task:"
+# Not confirmed: no public documentation or package for Muse Code's parser was found, so `--` is not assumed.
 
 [account]
 config_dir = ".config/muse"
