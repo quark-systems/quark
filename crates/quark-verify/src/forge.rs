@@ -169,8 +169,8 @@ impl GhForge {
 
     /// Run `gh` with `args`: its stdout, or its first stderr line as the
     /// error, prefixed with `gh api <path>`. Goes first instead of
-    /// waiting out a rate-limit hold: these reads guard a merge, and a
-    /// refused read answers at once rather than holding the engine's
+    /// during a rate-limit hold: these reads guard a merge, and a
+    /// refused read answers at once rather than stalling the engine's
     /// turn for up to an hour.
     async fn gh(&self, args: &[&str], path: &str) -> Result<Vec<u8>> {
         let out = self

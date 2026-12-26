@@ -140,9 +140,10 @@ pub enum ForgeError {
     Command(String),
     /// GitHub is limiting requests (a 403/429 with its rate-limit
     /// words), so the call was refused by the allowance, not by the
-    /// sign-in. Typed, so callers never guess from the message text.
-    #[error("GitHub is rate limiting requests right now: try again shortly")]
-    RateLimited,
+    /// sign-in. Typed, so callers never guess from the message text;
+    /// the message carries until when.
+    #[error("{0}")]
+    RateLimited(String),
     /// The repository can be read and has no such pull request.
     #[error("{0} does not exist")]
     NotFound(String),
@@ -157,7 +158,7 @@ pub trait Forge: Send + Sync {
     async fn pull_request(&self, url: &str) -> Result<ForgePr, ForgeError>;
 
     /// As [`Forge::pull_request`], but for what a person is waiting on
-    /// (a merge click): it goes first instead of waiting out a hold.
+    /// (a merge click): it goes first during a hold.
     async fn pull_request_now(&self, url: &str) -> Result<ForgePr, ForgeError> {
         self.pull_request(url).await
     }
@@ -524,13 +525,23 @@ impl GhForge {
     /// kind, so a caller never mistakes it for a sign-in problem.
     fn failed(answer: quark_gh::Answer) -> ForgeError {
         if answer.rate_limited {
-            ForgeError::RateLimited
+            ForgeError::RateLimited(answer.error())
         } else {
             ForgeError::Command(answer.error())
         }
     }
 
-    /// As [`GhForge::run`], but going first instead of waiting out a
+    /// The error for a `gh` run that did not answer: a background call
+    /// refused by a hold keeps its type and its until text.
+    fn gh_error(e: quark_gh::Error) -> ForgeError {
+        match e {
+            quark_gh::Error::Missing => ForgeError::Missing,
+            quark_gh::Error::Limiting(m) => ForgeError::RateLimited(m),
+            e => ForgeError::Command(e.to_string()),
+        }
+    }
+
+    /// As [`GhForge::run`], but going first during a
     /// shared rate-limit hold: what a person is waiting on.
     async fn run_now(&self, args: &[&str]) -> Result<(Vec<u8>, bool), ForgeError> {
         self.run_now_capped(args, usize::MAX).await
@@ -545,10 +556,7 @@ impl GhForge {
             .gh
             .run_now_with(args, None, max, GH_TIMEOUT)
             .await
-            .map_err(|e| match e {
-                quark_gh::Error::Missing => ForgeError::Missing,
-                e => ForgeError::Command(e.to_string()),
-            })?;
+            .map_err(Self::gh_error)?;
         if !answer.ok {
             return Err(Self::failed(answer));
         }
@@ -566,10 +574,7 @@ impl GhForge {
             .gh
             .run_with(args, input, max, GH_TIMEOUT)
             .await
-            .map_err(|e| match e {
-                quark_gh::Error::Missing => ForgeError::Missing,
-                e => ForgeError::Command(e.to_string()),
-            })?;
+            .map_err(Self::gh_error)?;
         if !answer.ok {
             return Err(Self::failed(answer));
         }
@@ -635,10 +640,7 @@ impl GhForge {
             .gh
             .run_now_with(&args, Some(input.as_bytes()), 4 * 1024 * 1024, GH_TIMEOUT)
             .await
-            .map_err(|e| match e {
-                quark_gh::Error::Missing => ForgeError::Missing,
-                e => ForgeError::Command(e.to_string()),
-            })?;
+            .map_err(Self::gh_error)?;
         if !out.ok {
             return Err(Self::failed(out));
         }
@@ -1208,7 +1210,7 @@ impl StubForge {
         );
     }
 
-    /// Answer that the pull request at `url` does not exist, or stop.
+    /// Answer the pull request at `url` with a rate limit, or stop.
     pub fn set_rate_limited(&self, url: &str, limited: bool) {
         let mut m = self.rate_limited.lock().unwrap();
         if limited {
@@ -1218,6 +1220,7 @@ impl StubForge {
         }
     }
 
+    /// Answer that the pull request at `url` does not exist, or stop.
     pub fn set_missing(&self, url: &str, missing: bool) {
         let mut m = self.missing.lock().unwrap();
         if missing {
@@ -1327,7 +1330,9 @@ impl Forge for StubForge {
     async fn pull_request(&self, url: &str) -> Result<ForgePr, ForgeError> {
         self.reads.lock().unwrap().push(url.into());
         if self.rate_limited.lock().unwrap().contains(url) {
-            return Err(ForgeError::RateLimited);
+            return Err(ForgeError::RateLimited(
+                "GitHub is rate limiting requests right now: try again shortly".into(),
+            ));
         }
         if self.missing.lock().unwrap().contains(url) {
             return Err(ForgeError::NotFound(url.into()));
@@ -1648,7 +1653,10 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_refused_review_is_posted_as_a_comment() {
+        let _guard = HOLD_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        quark_gh::reset_holds_for_tests();
         let url = "https://github.com/a/b/pull/1";
         let review = NewReview {
             commit: "abc".into(),
@@ -1689,7 +1697,10 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn posts_comments_statuses_and_drafts() {
+        let _guard = HOLD_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        quark_gh::reset_holds_for_tests();
         let url = "https://github.com/a/b/pull/1";
         let dir = tempfile::tempdir().unwrap();
         let gh = logging_gh(dir.path(), "never");
