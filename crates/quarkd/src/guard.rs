@@ -10,8 +10,15 @@
 //!   into `index.html`). Never mounts `/v1/worker/*`, `/v1/coordinator/*`, or
 //!   `/v1/internal/*`. Requires `Origin` host to match `Host` whenever `Origin`
 //!   is present.
+//!
+//!   The page is read from `--web-dir` on every request, never cached at start,
+//!   so a rebuild under a running quarkd is picked up without a restart. A
+//!   rebuild deletes the folder before it fills it, so a page is served only
+//!   when it and every file it names are on disk: during the gap the listener
+//!   answers `503` with `Retry-After` and recovers by itself once the build
+//!   lands, rather than serving a page naming files that are gone.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::runtime::ActivityTracker;
@@ -111,16 +118,9 @@ fn strip_port(authority: &str) -> &str {
 /// internal probes (`/v1/internal/*`) are intentionally never mounted here, and
 /// any unmatched `/v1/*` path returns JSON 404 rather than `index.html`.
 pub fn hosted_router(api_router: Router, web_dir: Option<PathBuf>) -> Router {
-    let index_html = web_dir.as_ref().and_then(|dir| {
-        let raw = std::fs::read_to_string(dir.join("index.html")).ok()?;
-        Some(Arc::new(inject_hosted_meta(&raw)))
-    });
-    let serve_dir = web_dir.map(ServeDir::new);
-
     let router = api_router.fallback(move |req: Request| {
-        let serve_dir = serve_dir.clone();
-        let index_html = index_html.clone();
-        async move { hosted_fallback(req, serve_dir, index_html).await }
+        let web_dir = web_dir.clone();
+        async move { hosted_fallback(req, web_dir).await }
     });
 
     router.layer(middleware::from_fn(hosted_origin_check))
@@ -140,40 +140,55 @@ pub fn count_writes(router: Router, activity: Arc<ActivityTracker>) -> Router {
     }))
 }
 
-async fn hosted_fallback(
-    req: Request,
-    serve_dir: Option<ServeDir>,
-    index_html: Option<Arc<String>>,
-) -> Response {
-    let path = req.uri().path();
+async fn hosted_fallback(req: Request, web_dir: Option<PathBuf>) -> Response {
+    let path = req.uri().path().to_string();
     // Never fall back `/v1` or `/v1/*` to `index.html`: unmounted routes like
     // `/v1/worker/*` and `/v1/coordinator/*` must be 404.
     if path == "/v1" || path.starts_with("/v1/") {
         return not_found();
     }
     if path == "/" || path == "/index.html" {
-        return serve_index(index_html.as_deref().map(String::as_str));
+        return serve_index(&web_dir);
     }
     let is_asset = path.starts_with("/assets/");
-    if let Some(mut dir) = serve_dir {
-        if let Ok(res) = dir.try_call(req).await {
+    if let Some(dir) = &web_dir {
+        // ServeDir already refuses `..` segments; refuse them (and any
+        // symlink that leaves the web folder) before it gets a chance. A
+        // path that is not a file at all falls through to the SPA fallback.
+        if escapes_web_dir(dir, &path) {
+            return not_found();
+        }
+        let mut serve_dir = ServeDir::new(dir);
+        if let Ok(res) = serve_dir.try_call(req).await {
             if res.status() != StatusCode::NOT_FOUND {
-                return res.into_response();
+                return with_cache_header(res.into_response(), &path);
             }
         }
     }
-    // SPA fallback for client-side routes if we have index.html; otherwise 404.
-    if index_html.is_some() && !is_asset {
-        return serve_index(index_html.as_deref().map(String::as_str));
+    // SPA fallback for client-side routes, from the page as it is on disk now.
+    if web_dir.is_some() && !is_asset {
+        return serve_index(&web_dir);
     }
     not_found()
 }
 
-fn serve_index(html: Option<&str>) -> Response {
-    let Some(html) = html else {
+/// Reads `index.html` from disk now, injects the hosted marker, and serves it
+/// only when every local file it names is there too. A missing or half-built
+/// folder gets a temporary `503`, never a page naming files that are gone.
+fn serve_index(web_dir: &Option<PathBuf>) -> Response {
+    let Some(dir) = web_dir else {
         return not_found();
     };
-    let mut res = Response::new(Body::from(html.to_owned()));
+    let Ok(raw) = std::fs::read_to_string(dir.join("index.html")) else {
+        return web_app_unavailable();
+    };
+    if !local_references(&raw)
+        .into_iter()
+        .all(|reference| inside_web_dir(dir, &reference))
+    {
+        return web_app_unavailable();
+    }
+    let mut res = Response::new(Body::from(inject_hosted_meta(&raw)));
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
@@ -181,6 +196,154 @@ fn serve_index(html: Option<&str>) -> Response {
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
+}
+
+/// The temporary answer while `--web-dir` is missing or half filled. It names
+/// no folder and no file, so it cannot leak the layout; `Retry-After` and the
+/// browser's own retry (and a reload) pick the new build up by themselves.
+fn web_app_unavailable() -> Response {
+    let mut res = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(ErrorBody {
+            error: ErrorDetail {
+                code: "web_app_unavailable".into(),
+                message: "the web app is being rebuilt; try again".into(),
+            },
+        }),
+    )
+        .into_response();
+    let h = res.headers_mut();
+    h.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/// True when `path` (a URL path, or a `/`-rooted reference from the page)
+/// names a regular file inside `dir`, following no symlink out of it. A path
+/// that does not exist is not inside: callers treat that as a gap in a build.
+fn inside_web_dir(dir: &Path, path: &str) -> bool {
+    let relative = path.trim_start_matches('/');
+    if relative.is_empty()
+        || relative
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        return false;
+    }
+    let Ok(root) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    match std::fs::canonicalize(dir.join(relative)) {
+        Ok(target) => target.starts_with(&root) && target.is_file(),
+        Err(_) => false,
+    }
+}
+
+/// True when a request path would escape `dir`: a `..` segment, or a path
+/// that exists but resolves (through a symlink) outside the folder. A path
+/// that does not exist does not escape; it 404s or hits the SPA fallback.
+fn escapes_web_dir(dir: &Path, path: &str) -> bool {
+    let relative = path.trim_start_matches('/');
+    // Percent-decode each segment before comparing: `%2e%2e` is `..` too,
+    // and ServeDir decodes before it looks at the filesystem.
+    if relative
+        .split('/')
+        .any(|segment| percent_decode_segment(segment) == "..")
+    {
+        return true;
+    }
+    let Ok(root) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    match std::fs::canonicalize(dir.join(relative)) {
+        Ok(target) => !target.starts_with(&root),
+        Err(_) => false,
+    }
+}
+
+fn percent_decode_segment(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(byte) =
+                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+            {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The local files a page names in `src="…"` / `href="…"`: absolute paths
+/// only, never protocol-relative, external, or `/v1` API URLs.
+fn local_references(html: &str) -> Vec<String> {
+    let mut references = Vec::new();
+    for marker in ["src=\"", "href=\"", "src='", "href='"] {
+        let mut rest = html;
+        while let Some(pos) = rest.find(marker) {
+            let value = &rest[pos + marker.len()..];
+            let Some(end) = value.find(marker.as_bytes()[marker.len() - 1] as char) else {
+                break;
+            };
+            let url = &value[..end];
+            if url.starts_with('/') && !url.starts_with("//") && !url.starts_with("/v1") {
+                let stripped = url.split(['?', '#']).next().unwrap_or(url);
+                // Only files (a final segment with an extension): a link to a
+                // client-side route is not a file the page needs on disk.
+                if stripped.len() > 1
+                    && stripped
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|file| file.contains('.'))
+                {
+                    references.push(stripped.to_string());
+                }
+            }
+            rest = &value[end + 1..];
+        }
+    }
+    references
+}
+
+/// The page itself is never cached (it is read fresh); a file whose name
+/// carries a content hash may be cached for good, since a rebuild gives it a
+/// new name. Anything else is revalidated.
+fn with_cache_header(mut res: Response, path: &str) -> Response {
+    let hashed = path
+        .rsplit('/')
+        .next()
+        .is_some_and(|file| has_content_hash(file));
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if hashed {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        }),
+    );
+    res
+}
+
+/// `index-<hash>.js` / `app-<hash>.css`: a `-` followed by at least eight
+/// hash characters before the final extension.
+fn has_content_hash(file_name: &str) -> bool {
+    let Some((stem, _ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    let Some((_name, hash)) = stem.split_once('-') else {
+        return false;
+    };
+    hash.len() >= 8
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Inserts [`HOSTED_META_TAG`] right after `<head>` (or at the top if absent).
@@ -367,6 +530,32 @@ mod tests {
         assert_eq!(
             call("https://evil.example").await,
             axum::http::StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn content_hash_detection() {
+        assert!(has_content_hash("index-C1k2m9qX.js"));
+        assert!(has_content_hash("app-8f3a_2b-9.css"));
+        assert!(!has_content_hash("app.js"));
+        assert!(!has_content_hash("favicon.svg"));
+        assert!(!has_content_hash("index-short.js"));
+        assert!(!has_content_hash("no-extension"));
+    }
+
+    #[test]
+    fn local_references_only_local_files() {
+        let html = r##"<script type="module" src="/assets/index-AbCdEfGh.js"></script>
+<link rel="stylesheet" href="/assets/app-IjKlMnOp.css">
+<script src="https://cdn.example/x.js"></script>
+<script src="//cdn.example/y.js"></script>
+<a href="/v1/health">x</a><a href="#top">x</a><a href="/some/route">x</a>"##;
+        assert_eq!(
+            local_references(html),
+            vec![
+                "/assets/index-AbCdEfGh.js".to_string(),
+                "/assets/app-IjKlMnOp.css".to_string(),
+            ]
         );
     }
 
