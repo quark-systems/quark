@@ -179,11 +179,12 @@ struct Hold {
     learned: bool,
 }
 
-/// When GitHub is limiting this account, every call in quarkd waits for
-/// the shared hold for its resource instead of each trying again and
-/// deepening the limit. A successful call clears only its own
-/// resource's hold; a limited one sets it from GitHub's own wait
-/// (Retry-After / reset time) when it gives one, else a growing wait.
+/// When GitHub is limiting this account, background calls in quarkd
+/// fail at once on the shared hold for their resource instead of
+/// running `gh` again and deepening the limit. A successful call
+/// clears only its own resource's hold; a limited one sets it from
+/// GitHub's own wait (Retry-After / reset time) when it gives one,
+/// else a growing wait.
 #[derive(Debug, Default)]
 struct Throttle {
     holds: std::collections::HashMap<Resource, Hold>,
@@ -223,17 +224,11 @@ fn hold_message(resource: Resource) -> Option<String> {
 }
 
 /// Clear every hold. Tests only: the hold is global, so tests that
-/// set one must not leak it into another.
+/// set one must not leak it into another. It cannot be `cfg(test)`:
+/// `quarkd`'s tests use it too.
 #[doc(hidden)]
 pub fn reset_holds_for_tests() {
     throttle().lock().unwrap().holds.clear();
-}
-
-/// Plain words for any active hold, for a person waiting on a click.
-pub fn limiting_message() -> Option<String> {
-    [Resource::Core, Resource::Graphql, Resource::Other]
-        .into_iter()
-        .find_map(hold_message)
 }
 
 /// The words GitHub uses when it is limiting requests.
@@ -352,32 +347,26 @@ fn rate_limit_wait(text: &str, fails: u32) -> Duration {
 /// anything. A guessed wait never shortens an existing (learned or
 /// guessed) deadline.
 fn record_throttle(args: &[&str], a: &Answer) {
-    let mut changed = false;
-    {
-        let mut t = throttle().lock().unwrap();
-        let resource = resource_for(args);
-        if is_rate_limited(args, a) {
-            let hold = t.holds.entry(resource).or_default();
-            let wait = rate_limit_wait(&rate_limit_text(args, a), hold.fails);
-            hold.fails += 1;
-            let candidate = Instant::now() + wait;
-            if hold.until.is_none_or(|u| candidate > u) {
-                hold.until = Some(candidate);
-                // A guess is not a learned reset: the next window must
-                // look the reset up again.
-                hold.learned = false;
-                changed = true;
-            }
-        } else if a.ok && resource != Resource::Other {
-            if let Some(hold) = t.holds.get_mut(&resource) {
-                if hold.until.is_some() || hold.fails > 0 {
-                    *hold = Hold::default();
-                    changed = true;
-                }
+    let mut t = throttle().lock().unwrap();
+    let resource = resource_for(args);
+    if is_rate_limited(args, a) {
+        let hold = t.holds.entry(resource).or_default();
+        let wait = rate_limit_wait(&rate_limit_text(args, a), hold.fails);
+        hold.fails += 1;
+        let candidate = Instant::now() + wait;
+        if hold.until.is_none_or(|u| candidate > u) {
+            hold.until = Some(candidate);
+            // A guess is not a learned reset: the next window must
+            // look the reset up again.
+            hold.learned = false;
+        }
+    } else if a.ok && resource != Resource::Other {
+        if let Some(hold) = t.holds.get_mut(&resource) {
+            if hold.until.is_some() || hold.fails > 0 {
+                *hold = Hold::default();
             }
         }
     }
-    let _ = changed;
 }
 
 /// The resource and wait until GitHub's reset, from `gh api -i`
@@ -523,8 +512,8 @@ impl Gh {
         self.record_answer(args, answer).await
     }
 
-    /// One `gh` run: no throttle wait, no recording. The reset-time
-    /// probe uses this so it never waits or recurses.
+    /// One `gh` run: no hold check, no recording. The reset-time
+    /// probe uses this so it never fails on a hold or recurses.
     async fn run_once(
         &self,
         args: &[&str],
@@ -568,11 +557,15 @@ impl Gh {
                 return Err(Error::TimedOut { limit, keyring });
             }
         };
-        // Sign-in help only when gh's own words say the login is the
-        // problem. A rate limit (or any other failure) keeps gh's
-        // stderr, so a limit is never misreported as a sign-in.
+        // `gh auth` says itself what it could not do; other calls get
+        // sign-in help when they answer as someone without a login.
+        // A rate limit is never a sign-in problem.
         answer.rate_limited = is_rate_limited(args, &answer);
-        if !answer.ok && !answer.rate_limited && wants_sign_in(&answer) {
+        let lacks_login = match args.first() {
+            Some(&"auth") => wants_sign_in(&answer),
+            _ => wants_sign_in(&answer) || refused(&answer),
+        };
+        if !answer.ok && !answer.rate_limited && lacks_login {
             answer.help = trouble.and_then(|t| self.help(&t));
         }
         Ok(answer)
@@ -607,17 +600,12 @@ impl Gh {
                 {
                     if let Some((res, reset)) = parse_reset_header(&probe.stdout) {
                         let until = Instant::now() + reset;
-                        let mut changed = false;
-                        {
-                            let mut t = throttle().lock().unwrap();
-                            let hold = t.holds.entry(res).or_default();
-                            if hold.until.is_none_or(|u| until > u) {
-                                hold.until = Some(until);
-                                hold.learned = true;
-                                changed = true;
-                            }
+                        let mut t = throttle().lock().unwrap();
+                        let hold = t.holds.entry(res).or_default();
+                        if hold.until.is_none_or(|u| until > u) {
+                            hold.until = Some(until);
+                            hold.learned = true;
                         }
-                        let _ = changed;
                     }
                 }
             }
@@ -721,20 +709,20 @@ enum Logins {
     NotInFile,
 }
 
-/// Whether `gh` failed for want of a login: only its own words for
-/// that (no login, a bad or missing token, a 401). A 403 or 404 says
-/// something else and is never a sign-in problem.
+/// Whether GitHub answered as it does to someone without a login, for whom
+/// a private repository is "not found": that must not pass for there being
+/// nothing. Any other refusal (a 422) says something about the request.
+fn refused(a: &Answer) -> bool {
+    let e = a.stderr.to_lowercase();
+    ["http 401", "http 403", "http 404", "could not resolve to a"]
+        .iter()
+        .any(|s| e.contains(s))
+}
+
+/// Whether `gh` failed for want of a login.
 fn wants_sign_in(a: &Answer) -> bool {
     let e = a.stderr.to_lowercase();
-    e.contains("gh auth login")
-        || e.contains("oauth token")
-        || e.contains("not logged in")
-        || e.contains("failed to log in")
-        || e.contains("http 401")
-        || (e.contains("token") && e.contains("invalid"))
-        || e.contains("no accounts")
-        || e.contains("no active account")
-        || e.contains("authentication failed")
+    e.contains("gh auth login") || e.contains("oauth token") || e.contains("not logged in")
 }
 
 /// A `gh` that is running, with whatever it started. Dropped, it is killed.
@@ -992,6 +980,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_rate_limit_is_never_reported_as_a_sign_in_problem() {
         let _guard = THROTTLE_TEST.lock().unwrap_or_else(|e| e.into_inner());
         reset_holds_for_tests();

@@ -1484,15 +1484,15 @@ pub async fn merge(
         )));
     }
     // Do not merge on a state that cannot be read: a fresh read, going
-    // first instead of waiting out a rate-limit hold, must succeed, and
+    // first during a rate-limit hold, must succeed, and
     // a still-open pull request must read mergeable; or the merge waits
     // (a forge error ends on its own, so standing approval tries again).
     // The stored record may be stale after a rate limit. An already-final
     // state is left for the engine to refuse as before.
     let fresh = match forge.pull_request_now(&pr.url).await {
         Ok(f) => f,
-        Err(ForgeError::RateLimited) => {
-            return Err(PrError::Forge(ForgeError::RateLimited));
+        Err(ForgeError::RateLimited(m)) => {
+            return Err(PrError::Forge(ForgeError::RateLimited(m)));
         }
         Err(e) => return Err(PrError::Forge(e)),
     };
@@ -1664,5 +1664,14 @@ mod tests {
         ))));
         assert!(!ends_on_its_own(&PrError::NoOwner("no task")));
         assert!(!ends_on_its_own(&PrError::OffDefault("off".into())));
+    }
+
+    #[test]
+    fn a_verify_check_read_rate_limited_is_retried() {
+        // quark-verify's forge reports a rate limit only as text, as a
+        // command failure; standing approval still tries again.
+        assert!(ends_on_its_own(&PrError::Engine(EngineError::Command(
+            "gh api repos/o/r/commits/abc/check-runs: gh: HTTP 403: API rate limit exceeded for user ID 1".into()
+        ))));
     }
 }
