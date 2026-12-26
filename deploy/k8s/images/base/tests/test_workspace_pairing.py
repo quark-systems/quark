@@ -1,6 +1,7 @@
 """Unit tests for workspace-pairing SSH key validation and atomic authorized_keys writes."""
 
 import base64
+import contextlib
 import http.client
 import http.server
 import json
@@ -36,6 +37,7 @@ def _load_workspace_pairing():
 
 
 wp = _load_workspace_pairing()
+LISTDIR = os.listdir
 STOP_ALL_BUT = wp.stop_all_but  # what it is before a test replaces it
 
 
@@ -733,7 +735,9 @@ class EntrypointTests(unittest.TestCase):
                 "QUARK_ROLE": "core",
                 "QUARK_CORE_DIR": tmp,
             }
-            p = subprocess.Popen(["bash", "-c", "set -euo pipefail\n" + core + loop], env=env)
+            p = subprocess.Popen(
+                ["bash", "-c", "set -euo pipefail\n" + core + loop], env=env, start_new_session=True
+            )
             self.addCleanup(lambda: (p.kill(), p.wait()))
 
             def starts(n: int) -> list[int]:
@@ -751,6 +755,23 @@ class EntrypointTests(unittest.TestCase):
             self.assertEqual(len(starts(1)), 1, "not while the state is being restored")
             (d / "restoring").rename(d / "restored")
             again = starts(2)[1]
+            # As a restore does it: PID1 waits meanwhile, which must not count as something still running.
+            (d / "restoring").touch()
+
+            def in_session(_: str) -> list[str]:  # only what this PID1 started
+                pids = []
+                for name in LISTDIR("/proc"):
+                    with contextlib.suppress(ValueError, OSError):
+                        if os.getsid(int(name)) == p.pid:
+                            pids.append(name)
+                return pids
+
+            os.kill(again, 9)
+            time.sleep(0.3)
+            with mock.patch.object(wp.os, "listdir", in_session):
+                STOP_ALL_BUT({p.pid}, within=3)
+            (d / "restoring").rename(d / "restored")
+            again = starts(3)[2]
             os.kill(again, 9)
             self.assertEqual(p.wait(10), 137, "a crash still ends the actor")
 

@@ -16,7 +16,8 @@ package main
 // starts from the restored home, and on every look, for a core that came back with its processes.
 //
 // A core that refuses its copy stateRestoreTries times goes on from its snapshot, with a new generation of what it has:
-// a copy that can't be restored must not keep Quark down. The generation it refused stays as the one before.
+// a copy that can't be restored must not keep Quark down. The generation it refused is marked and never deleted while the
+// Cluster exists: it has work that is nowhere else, for a person to bring back.
 
 import (
 	"context"
@@ -81,6 +82,11 @@ func statePrefix(dp string) string { return "state/" + dp + "/" }
 
 func stateGeneration(dp string, generation uint64) string {
 	return fmt.Sprintf("%s%012d/", statePrefix(dp), generation)
+}
+
+// stateRefusedKey marks a generation that prune keeps.
+func stateRefusedKey(dp string, generation uint64) string {
+	return stateGeneration(dp, generation) + "refused"
 }
 
 func (p statePart) key(dp string) string {
@@ -311,6 +317,12 @@ func (s *stateCopies) copy(ctx context.Context, dp string, ref actorRef, c *stat
 	switch {
 	case c.failed >= stateRestoreTries:
 		what = stateWholeEvenBehind
+		if c.last != nil {
+			_, err := s.store.Put(ctx, stateRefusedKey(dp, c.last.generation), strings.NewReader(""))
+			if err != nil && !errors.Is(err, errStateExists) {
+				return false, fmt.Errorf("marking the copy the core refused: %w", err)
+			}
+		}
 	case c.last != nil && (c.later > max(c.first, stateMinGrowth) || c.last.part+1 >= stateMaxParts):
 		what = stateWhole
 	}
@@ -390,7 +402,7 @@ func (s *stateCopies) latest(ctx context.Context, dp string) ([]stateObject, err
 	return out, nil
 }
 
-// prune deletes the generations before the one before generation.
+// prune deletes the generations before the one before generation, but none that a core refused.
 func (s *stateCopies) prune(ctx context.Context, dp string, generation uint64) error {
 	all, err := s.store.List(ctx, statePrefix(dp))
 	if err != nil {
@@ -406,9 +418,12 @@ func (s *stateCopies) prune(ctx context.Context, dp string, generation uint64) e
 		return nil
 	}
 	before := slices.Max(gens)
+	refused := func(generation uint64) bool {
+		return slices.ContainsFunc(all, func(o stateObject) bool { return o.key == stateRefusedKey(dp, generation) })
+	}
 	var old []string
 	for _, o := range all {
-		if p, ok := stateKeyPart(dp, o.key); ok && p.generation < before {
+		if p, ok := stateKeyPart(dp, o.key); ok && p.generation < before && !refused(p.generation) {
 			old = append(old, o.key)
 		}
 	}

@@ -31,6 +31,10 @@ spec:
       containers:
         - name: moto
           image: motoserver/moto:5.2.7@sha256:9d6a02f85c40484818cece7a5f54cb27ca4a5eabcfe395c8da1462dcd4997219
+          env:
+            # Otherwise the first label of the Service's name, "moto", is read as an S3 bucket.
+            - name: S3_IGNORE_SUBDOMAIN_BUCKETNAME
+              value: "true"
           ports:
             - name: http
               containerPort: 5000

@@ -74,8 +74,9 @@ func (f *fakeStateStore) keys() string {
 	defer f.mu.Unlock()
 	var out []string
 	for _, k := range slices.Sorted(maps.Keys(f.objs)) {
-		p, _ := stateKeyPart("dp_a", k)
-		out = append(out, p.String())
+		if p, ok := stateKeyPart("dp_a", k); ok {
+			out = append(out, p.String())
+		}
 	}
 	return strings.Join(out, " ")
 }
@@ -269,6 +270,15 @@ func TestStateCopyGivesUpOnACopyTheCoreRefuses(t *testing.T) {
 	r.look("old")
 	if len(r.core.restored) != stateRestoreTries || r.store.keys() != "1.0 1.1 2.0" {
 		t.Fatalf("%d tries, parts %s", len(r.core.restored), r.store.keys())
+	}
+	// What it refused is nowhere else: kept, however many generations follow.
+	r.core.refuses = false
+	for range 3 {
+		r.look(strings.Repeat("x", stateMinGrowth+1))
+		r.look("all")
+	}
+	if got := r.store.keys(); got != "1.0 1.1 4.0 4.1 5.0" {
+		t.Fatalf("after more generations: %s", got)
 	}
 }
 

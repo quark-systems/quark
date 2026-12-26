@@ -583,7 +583,8 @@ def kept_pids() -> set[int]:
 
 def stop_all_but(keep: set[int], proc: str = "/proc", within: float = 20.0) -> None:
     """Kills every process of this user but keep, until none is left: Quark, its agents and what they started. Their
-    state is about to be replaced, so none of them is asked to save it."""
+    state is about to be replaced, so none of them is asked to save it. A kept process may wait with `sleep`, as
+    workspace-entrypoint does for the restore to end: it starts another for each one killed, so those are left alone."""
     until = time.monotonic() + within
     while True:
         left = []
@@ -592,11 +593,14 @@ def stop_all_but(keep: set[int], proc: str = "/proc", within: float = 20.0) -> N
                 continue
             try:
                 with open(os.path.join(proc, name, "stat")) as f:
-                    state = f.read().rpartition(")")[2].split()[0]
+                    command, _, rest = f.read().partition("(")[2].rpartition(")")
+                state, parent = rest.split()[:2]
+                if command == "sleep" and int(parent) in keep:
+                    continue
                 if state in ("Z", "X") or os.stat(os.path.join(proc, name)).st_uid != os.getuid():
                     continue
                 os.kill(int(name), signal.SIGKILL)
-            except (OSError, IndexError):
+            except (OSError, ValueError):
                 continue  # gone since
             left.append(name)
         if not left:

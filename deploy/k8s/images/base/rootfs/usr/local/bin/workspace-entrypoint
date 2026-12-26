@@ -143,7 +143,7 @@ if [ "${QUARK_ROLE:-}" = core ]; then
   # $core_dir/restoring until it is done, then leaves $core_dir/restored) it waits too, and starts again after.
   core_dir=${QUARK_CORE_DIR:-/tmp/quark-core}
   start_core() {
-    until [ -s "$core_dir/core.env" ] && [ ! -e "$core_dir/restoring" ]; do sleep 1 || :; done # the restore kills sleep too
+    until [ -s "$core_dir/core.env" ] && [ ! -e "$core_dir/restoring" ]; do sleep 1 || :; done # the restore leaves this sleep alone
     rm -f "$core_dir/restored"
     set -a
     . "$core_dir/core.env"
