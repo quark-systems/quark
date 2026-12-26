@@ -399,7 +399,12 @@ function AddDialog({ open, onClose, showing }: { open: boolean; onClose: () => v
     const taken = listConnections().find((c) => c.id === addressId(p.address));
     if (taken) { setProblem(`That is already here as ${taken.name}.`); return false; }
     const r = await checkConnection({ id: addressId(p.address), kind: "local", name: "", address: p.address, last_used: "" });
-    if (r.state === "down") { setProblem(`${r.detail ?? "Nothing answered"} at ${p.address}. Check that Quark is running there.`); return false; }
+    if (r.state === "down") {
+      // A verify-quark page refuses another daemon outright; saying "check
+      // that Quark is running there" would send the person the wrong way.
+      setProblem(/quark-verify: blocked/i.test(r.detail ?? "") ? r.detail! : `${r.detail ?? "Nothing answered"} at ${p.address}. Check that Quark is running there.`);
+      return false;
+    }
     if (r.mismatch) { setProblem(r.mismatch); return false; }
     const c = addAddress(p.address, name);
     void checkConnection(c);

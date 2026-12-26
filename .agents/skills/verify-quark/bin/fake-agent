@@ -68,9 +68,25 @@ hook() { # UserPromptSubmit | Stop | SessionEnd
   if [ -n "${QUARK_HOOK_URL:-}" ]; then
     curl -fsS -m 5 -X POST -d '' "$QUARK_HOOK_URL/$1" </dev/null >/dev/null 2>&1
   fi
-  [ -f "$hooks" ] && command -v jq >/dev/null || return 0
-  jq -r --arg e "$1" '.hooks[$e][]?.hooks[]?.command // empty' "$hooks" 2>/dev/null |
-    while IFS= read -r c; do bash -c "$c" </dev/null >/dev/null 2>&1; done
+  [ -f "$hooks" ] || return 0
+  # Read the hook commands with Node (this skill already needs it), never
+  # silently skipping: a missing Node or an unreadable hooks file says so
+  # on stderr, where the agent's terminal shows it, instead of looking
+  # like the hooks ran.
+  command -v node >/dev/null || { echo "fake-agent: node is not installed; hooks in $hooks were not run" >&2; return 1; }
+  local cmds
+  if ! cmds=$(node -e '
+    const fs = require("node:fs");
+    let j;
+    try { j = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); }
+    catch (e) { console.error(`fake-agent: cannot read hooks in ${process.argv[1]}: ${e.message}`); process.exit(1); }
+    for (const entry of j.hooks?.[process.argv[2]] ?? [])
+      for (const h of entry.hooks ?? []) if (h.command) console.log(h.command);
+  ' "$hooks" "$1"); then
+    echo "fake-agent: hooks in $hooks were not run" >&2
+    return 1
+  fi
+  printf '%s\n' "$cmds" | while IFS= read -r c; do [ -n "$c" ] && bash -c "$c" </dev/null >/dev/null 2>&1; done
 }
 
 echo "Working..."

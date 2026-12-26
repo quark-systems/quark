@@ -33,6 +33,12 @@ base=${QUARK_VERIFY_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/quark-verify}
 
 die() { echo "quark-verify: $*" >&2; exit 1; }
 
+# The scripted journeys and fake-gh parse JSON with jq. Without it they fail
+# part-way in confusing ways, so stop at once, before any run is launched.
+require_jq() {
+  command -v jq >/dev/null || die "jq is not installed; the scripted journeys need it. Install jq (apt-get install -y jq, brew install jq, or https://jqlang.github.io/jq/download/) and retry."
+}
+
 free_port() {
   local p
   for _ in $(seq 1 50); do
@@ -271,6 +277,7 @@ EOF
 alive() { [ -f "$inst/$1.pid" ] && kill -0 "$(cat "$inst/$1.pid")" 2>/dev/null; }
 
 cmd_doctor() {
+  require_jq
   load
   inst=$run_dir/instance
   local ok=1 n h
@@ -609,6 +616,7 @@ case $sub in
   sleep) cmd_sleep "$@" ;;
   agents) load; cat "$QV_EVIDENCE/agents.jsonl" 2>/dev/null || true ;;
   journey) [ -x "$here/journey-${1:-}" ] || die "journey: unknown journey ${1:-}; see ../features/README.md"
+           require_jq
            j=$1; shift; QV_HELPER="$here/quark-verify" exec "$here/journey-$j" "$@" ;;
   cleanup) cmd_cleanup "$@" ;;
   *) sed -n '2,/^set -euo/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'; [ -z "$sub" ] || exit 2 ;;

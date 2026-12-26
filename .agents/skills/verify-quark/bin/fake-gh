@@ -30,7 +30,12 @@ const out = (v) => process.stdout.write(typeof v === "string" ? v : JSON.stringi
 const flag = (name) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
 const print = (v) => {
   const jq = flag("--jq");
-  out(jq ? execFileSync("jq", ["-r", jq], { input: JSON.stringify(v), encoding: "utf8" }) : v);
+  if (!jq) return out(v);
+  // Quark passes --jq filters, so this stand-in needs the real jq for them;
+  // say so plainly instead of dying with a bare ENOENT stack trace.
+  try { execFileSync("jq", ["--version"], { stdio: "ignore" }); }
+  catch { fail("fake-gh: jq is not installed; Quark passes --jq filters to gh. Install jq (apt-get install -y jq, brew install jq, or https://jqlang.github.io/jq/download/) and retry."); }
+  out(execFileSync("jq", ["-r", jq], { input: JSON.stringify(v), encoding: "utf8" }));
 };
 
 function pull(url) {

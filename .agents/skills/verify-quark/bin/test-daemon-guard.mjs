@@ -27,10 +27,19 @@ const freePort = () => new Promise((res, rej) => {
   s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => res(p)); });
 });
 const hits = [];
+// Shape-aware enough for the real app to render its shell: a health object,
+// objects for the screens' singletons, arrays for their lists. The guard
+// checks above only read `from`, which every answer carries.
+const OBJECT_PATHS = new Set(["/v1/setup", "/v1/telemetry", "/v1/update", "/v1/preferences", "/v1/system-health"]);
 const standin = (name) => http.createServer((req, res) => {
   hits.push(`${name} ${req.method} ${req.url}`);
+  const path = req.url.split("?")[0];
+  let body;
+  if (path === "/v1/health") body = { status: "ok", version: "0.5.0", engine: "stub", last_seq: 1, api_version: 1, api_min: 1, instance_id: name, features: [], capabilities: {}, from: name };
+  else if (OBJECT_PATHS.has(path)) body = { from: name };
+  else body = [];
   res.writeHead(200, { "content-type": "application/json" });
-  res.end(JSON.stringify({ ok: true, from: name }));
+  res.end(JSON.stringify(body));
 });
 const listen = (srv, port) => new Promise((res) => srv.listen(port, "127.0.0.1", res));
 const waitHttp = async (url, tries = 50) => {
@@ -138,6 +147,57 @@ try {
       await page.goto(`${appUrl}/?daemon=${otherUrl}/#/p/x`);
       check("told ?daemon= rewrites to the app server", page.url() === `${appUrl}/?daemon=${encodeURIComponent(appUrl)}#/p/x`, page.url());
     } finally { await browser.close(); }
+
+    // 5. The connection switcher: the same guard, from inside the app. A
+    //    second connection (as if added earlier) points at the other
+    //    stand-in; switching to it must send nothing there and must say so,
+    //    not hang or pretend the daemon did not answer.
+    const dist = path.join(appDir, "dist");
+    if (!fs.existsSync(path.join(dist, "index.html"))) {
+      check("real app build for the switcher test (npm run build in app/)", false, dist);
+    } else {
+      const appPort2 = await freePort();
+      const appUrl2 = `http://127.0.0.1:${appPort2}`;
+      const serve2 = spawn(process.execPath, [path.join(here, "serve.mjs"), "--port", String(appPort2),
+        "--daemon", runUrl, "--dist", dist], { stdio: "pipe" });
+      serve2.stderr.on("data", (d) => process.stderr.write(`serve2: ${d}`));
+      try {
+        await waitHttp(appUrl2);
+        hits.length = 0;
+        const browser2 = await chromium.launch({ executablePath: exec, headless: true, args: ["--no-sandbox"] });
+        try {
+          const page = await browser2.newPage();
+          await page.goto(appUrl2 + "#/");
+          await page.waitForSelector('[data-testid="connection-switcher"]', { timeout: 15000 });
+          await page.evaluate((u) => {
+            localStorage.setItem("quark.connections", JSON.stringify(
+              [{ id: `daemon:${u}`, kind: "local", name: "", address: u, last_used: "" }]));
+          }, otherUrl);
+          await page.reload();
+          await page.waitForSelector('[data-testid="connection-switcher"]', { timeout: 15000 });
+          await page.getByTestId("connection-switcher").click();
+          const item = page.getByTestId(`connection-daemon:${otherUrl}`);
+          await item.waitFor({ timeout: 10000 });
+          check("switcher lists the second connection", true);
+          check("opening the switcher sends nothing to the other quarkd", !hits.some((h) => h.startsWith("other ")), hits.join("; "));
+          await item.click();
+          await page.getByTestId("connection-down").waitFor({ timeout: 15000 });
+          const downText = await page.getByTestId("connection-down").innerText();
+          check("switching says the run will not use another daemon", /won't use another daemon/.test(downText), downText.replace(/\n+/g, " ").slice(0, 200));
+          check("switching shows the guard refusal, not a dead daemon", /quark-verify: blocked/.test(downText), downText.replace(/\n+/g, " ").slice(0, 200));
+          check("switching sends nothing to the other quarkd", !hits.some((h) => h.startsWith("other ")), hits.join("; "));
+          // The way back has to work, and the run's daemon has to answer again.
+          const runHitsBefore = hits.filter((h) => h.startsWith("run ")).length;
+          await page.getByTestId("connection-back").click();
+          await page.waitForFunction(() => !document.querySelector('[data-testid="connection-down"]'), null, { timeout: 15000 }).catch(() => {});
+          await page.waitForTimeout(2000);
+          check("switching back leaves the refusal page", !(await page.getByTestId("connection-down").count()),
+            (await page.locator("body").innerText()).replace(/\n+/g, " ").slice(0, 200));
+          check("switching back reaches the run's daemon again", hits.filter((h) => h.startsWith("run ")).length > runHitsBefore);
+          check("switching back sends nothing to the other quarkd", !hits.some((h) => h.startsWith("other ")), hits.join("; "));
+        } finally { await browser2.close(); }
+      } finally { serve2.kill(); }
+    }
     check("other quarkd stand-in saw no request from the browser", !hits.some((h) => h.startsWith("other ")), hits.join("; "));
   }
 } finally {

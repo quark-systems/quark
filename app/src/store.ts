@@ -897,7 +897,15 @@ async function probeAndReconnect(gen: number) {
 function connect(cursor: number | null) {
   const gen = generation;
   within(socketTo("/v1/events" + (cursor === null ? "" : `?cursor=${cursor}`)), STREAM_WAIT_MS, "Signing in to the event stream")
-    .then((to) => { if (gen === generation) openSocket(to, gen); })
+    .then((to) => {
+      if (gen !== generation) return;
+      try { openSocket(to, gen); }
+      catch (err) { // e.g. a verify-quark page's guard refusing the socket outright
+        set({ connected: false, error: String((err as Error)?.message ?? err) });
+        setTimeout(() => { if (gen === generation) connect(cursor); }, backoff);
+        backoff = Math.min(backoff * 2, 5000);
+      }
+    })
     .catch((err) => {
       if (gen !== generation) return;
       set({ connected: false, error: String(err?.message ?? err) });
