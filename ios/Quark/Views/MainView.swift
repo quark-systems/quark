@@ -97,7 +97,8 @@ private struct StatusLine: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(.bar)
+        // Not up into the title above it.
+        .background(.bar, ignoresSafeAreaEdges: .horizontal)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("status-line")
     }
