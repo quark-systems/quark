@@ -1,0 +1,22 @@
+//! Grouped quarkd integration tests: accounts, api, artifacts, memory, transcripts.rs
+//!
+//! Each file is included as its own module, unchanged, so helpers and
+//! `mod common` in one file do not clash with another's. See
+//! `docs/development/README.md` (Tests) and the audit in the PR that
+//! introduced the grouping. Files that set process-wide state stay
+//! as their own `[[test]]` binary in `crates/quarkd/Cargo.toml`.
+
+#[path = "accounts.rs"]
+mod accounts;
+
+#[path = "api.rs"]
+mod api;
+
+#[path = "artifacts.rs"]
+mod artifacts;
+
+#[path = "memory.rs"]
+mod memory;
+
+#[path = "transcripts.rs"]
+mod transcripts;

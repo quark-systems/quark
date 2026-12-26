@@ -55,6 +55,10 @@ npm run e2e             # Playwright against the demo daemon
 
 The worktree parity tests compare with treehouse 3.1.2 (`selfhost/treehouse.sh`, or `TREEHOUSE_BIN`) and pass vacuously without it; CI installs it.
 
+`crates/quarkd/tests/` has 38 files but only 8 test binaries: `autotests = false` in `crates/quarkd/Cargo.toml` declares each binary explicitly. Most files are grouped, five per binary at most, in a `tests/group_*.rs` wrapper that includes each file unchanged as its own module (`#[path = "accounts.rs"] mod accounts;`), so helpers and `mod common` in one file never clash with another's. Three files stay solo because they set process-wide state: `beads.rs` and `project_export.rs` call `std::env::set_var` (their comments say the only test in the binary reads it, and a neighbour would read a stale value), and `pull_requests.rs` installs a process-wide tracing subscriber via `set_global_default`. Every other file was audited for shared process state — process-wide env, current directory, fixed ports (all binds are `127.0.0.1:0`; the `7380`/`7777`/`8090` occurrences are string constants or headers, never binds), fixed paths (temp dirs only, except `transcripts.rs`'s shared `quark-test-home` under the temp dir, which its tests only use as a layout root), global statics, signal handlers and process counts — and none was found. A new test file goes in the group that fits it (or gets its own `[[test]]` if it sets process-wide state); `scripts/check-quarkd-test-groups.py`, run in CI, fails when a file in `tests/` is in no group and no `[[test]]`, so a new file is never silently left out.
+
+To run one file's tests, run its group binary and filter by the module prefix, e.g. `cargo test -p quarkd --test group_api -- accounts::` (the solo binaries keep their old names: `--test beads`, `--test project_export`, `--test pull_requests`). To run just one test, append its name after the module, e.g. `cargo test -p quarkd --test group_api -- accounts::lists_adds_updates_and_removes_accounts`.
+
 The Beads-driving tests (`beads`, `project_export`, `firstmate_import`) make their homes with `common::test_home()`, under the `quarkd-test-home-` prefix in the system temp folder. `bd init --server` detaches a `dolt sql-server` that outlives its test, so each harness stops the servers under its home on drop, and the first harness in a test process sweeps servers left by a killed run: only a `dolt sql-server` of the same user whose `--config` is under a prefixed home and is older than five minutes is stopped. Each home records its owning test process (pid and start time) before any server starts; when that owner is gone the sweep also removes the home, and when the home itself is already gone it stops the server alone. Tests still run where `bd` or `dolt` is not installed.
 CI does not run the same checks everywhere: the heavy runs go on `main` only, where they queue behind each other (one running, the newest waiting) instead of piling up. Pull requests run the cheap checks that can catch a regression before merge; the rest run when the change lands, and a new push to a pull request cancels the previous commit's checks.
 
@@ -80,7 +84,7 @@ The `dev` and `test` profiles in the root `Cargo.toml` (and `app/src-tauri/Cargo
 Only for the build you are about to debug, restore full debug information for one command — do not change `Cargo.toml` for this:
 
 ```sh
-CARGO_PROFILE_TEST_DEBUG=2 cargo test -p quarkd --test activity
+CARGO_PROFILE_TEST_DEBUG=2 cargo test -p quarkd --test group_dashboard -- activity::
 CARGO_PROFILE_DEV_DEBUG=2 cargo build -p quarkd
 ```
 
