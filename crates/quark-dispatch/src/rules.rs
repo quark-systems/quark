@@ -38,6 +38,71 @@ pub const OLLAMA_URL: &str = "http://localhost:11434";
 /// The System One endpoint's path on either server.
 pub const SYSTEM_ONE_PATH: &str = "/v1/systemone";
 
+/// The only secret-store namespace a classifier credential may name on
+/// Linux: `quark/classifier`, or `quark/classifier/<name>`. Every other
+/// `quark/...` name belongs to Quark itself (accounts, Projects, hosts),
+/// and a classifier must never be able to send one of those to a server.
+pub const CLASSIFIER_NAMESPACE: &str = "quark/classifier";
+
+/// Why a `keychain:<service>` classifier credential may not be used, or
+/// `None` when it may. Exact, case-sensitive path rules: a service in the
+/// classifier namespace is `quark/classifier` itself or a name under it,
+/// with no empty, `.` or `..` segment and no spaces. On macOS a service
+/// the user made themselves (any first segment other than Quark's own
+/// `quark`, case-insensitively) keeps working through `security`; on
+/// Linux, where the credential is read from Quark's own secret store,
+/// only the classifier namespace may be named. The input is never echoed:
+/// it may be a key pasted inline.
+pub fn classifier_credential_error(credential: &str, on_macos: bool) -> Option<String> {
+    let service = credential.strip_prefix("keychain:").unwrap_or("");
+    let shaped = !service.is_empty()
+        && service.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && service
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._/@-".contains(c))
+        && service
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
+    if !shaped {
+        return Some(
+            "credential must be a keychain reference such as keychain:quark/classifier, \
+             never an inline key"
+                .into(),
+        );
+    }
+    if service == CLASSIFIER_NAMESPACE
+        || service
+            .strip_prefix(CLASSIFIER_NAMESPACE)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return None;
+    }
+    let first = service.split('/').next().unwrap_or("");
+    if first.eq_ignore_ascii_case("quark") {
+        return Some(
+            "classifier credential may name only quark/classifier or a name under it; \
+             other quark/ names hold Quark's own secrets"
+                .into(),
+        );
+    }
+    if on_macos {
+        return None;
+    }
+    Some(
+        "on Linux a classifier credential may name only quark/classifier or a name under \
+         it, because it is read from Quark's own secret store"
+            .into(),
+    )
+}
+
+/// The service a saved classifier key's binding is kept under, beside the
+/// key itself: `quark/classifier` keeps its binding at
+/// `quark/classifier/binding`. A binding records the provider and server
+/// the key was saved for, so changing either asks for the key again.
+pub fn classifier_binding_service(service: &str) -> String {
+    format!("{service}/binding")
+}
+
 /// How a candidate list is resolved.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -205,8 +270,8 @@ impl DispatchConfig {
                 }
             }
             if let Some(cred) = &c.credential {
-                if !cred.starts_with("keychain:") || cred.len() == "keychain:".len() {
-                    return Err("classifier credential must be keychain:<service>".into());
+                if let Some(e) = classifier_credential_error(cred, cfg!(target_os = "macos")) {
+                    return Err(e);
                 }
             }
             if let Some(u) = &c.url {
@@ -403,10 +468,65 @@ mod tests {
     }
 
     #[test]
+    fn classifier_credentials_stay_in_their_namespace() {
+        let ok = [
+            "keychain:quark/classifier",
+            "keychain:quark/classifier/work",
+        ];
+        for c in ok {
+            assert!(classifier_credential_error(c, false).is_none(), "{c}");
+            assert!(classifier_credential_error(c, true).is_none(), "{c}");
+        }
+        // Quark's other names, look-alikes and case or path tricks: refused
+        // on both platforms.
+        for c in [
+            "keychain:quark/accounts/default-kiro",
+            "keychain:quark/projects/p1/github-token",
+            "keychain:quark/projects/p1/secrets/sec_a00001",
+            "keychain:quark/hosts/claude-token",
+            "keychain:quark",
+            "keychain:quark/classifier-x",
+            "keychain:quark/classifier/../accounts/x",
+            "keychain:quark/classifier/",
+            "keychain:quark//classifier",
+            "keychain:Quark/classifier",
+            "keychain:quark/Classifer",
+            "keychain:QUARK/accounts/x",
+            "keychain:quark/classifier/ my key",
+        ] {
+            assert!(classifier_credential_error(c, false).is_some(), "{c}");
+            assert!(classifier_credential_error(c, true).is_some(), "{c}");
+        }
+        // A user-made service keeps working on macOS only.
+        assert!(classifier_credential_error("keychain:ai.typesafe_key@work-1", true).is_none());
+        assert!(classifier_credential_error("keychain:ai.typesafe_key@work-1", false).is_some());
+        assert!(classifier_credential_error("keychain:quarkx/key", true).is_none());
+        // Shape errors never echo an inline key.
+        for bad in ["sk-live-abc123", "keychain:", "keychain:/x"] {
+            let e = classifier_credential_error(bad, false).unwrap();
+            assert!(e.contains("never an inline key"), "{bad}: {e}");
+            assert!(!e.contains("sk-live"), "{e}");
+        }
+        // The binding sits beside its key, in the namespace.
+        assert_eq!(
+            classifier_binding_service("quark/classifier"),
+            "quark/classifier/binding"
+        );
+    }
+
+    #[test]
     fn refuses_bad_files() {
         assert!(DispatchConfig::parse(r#"{"rules":[{"when":"x","use":[]}]}"#).is_err());
         assert!(DispatchConfig::parse(r#"{"classifier":{"api_key":"k"}}"#).is_err());
         assert!(DispatchConfig::parse(r#"{"classifier":{"credential":"sk-1"}}"#).is_err());
+        assert!(DispatchConfig::parse(
+            r#"{"classifier":{"provider":"system1","model":"m","credential":"keychain:quark/accounts/x"}}"#
+        )
+        .is_err());
+        assert!(DispatchConfig::parse(
+            r#"{"classifier":{"provider":"system1","model":"m","credential":"keychain:quark/classifier"}}"#
+        )
+        .is_ok());
         assert!(DispatchConfig::parse(r#"{"classifier":{"confidence_floor":2}}"#).is_err());
     }
 

@@ -16,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 
-use crate::rules::{ClassifierSettings, DispatchConfig, OLLAMA};
+use crate::rules::{
+    classifier_binding_service, classifier_credential_error, ClassifierSettings, DispatchConfig,
+    OLLAMA,
+};
 
 /// The `default` option's criterion: no listed rule applies.
 pub const DEFAULT_WHEN: &str = "No listed rule applies to this task.";
@@ -263,7 +266,11 @@ impl SystemOne {
         Ok(key)
     }
 
-    async fn key_from_store(&self, service: &str) -> Result<String, String> {
+    async fn key_from_store(
+        &self,
+        service: &str,
+        settings: &ClassifierSettings,
+    ) -> Result<String, String> {
         let Some(secrets) = &self.secrets else {
             return Err(format!(
                 "classifier credential keychain:{service} cannot be read here: Quark has no \
@@ -280,19 +287,40 @@ impl SystemOne {
         if key.is_empty() {
             return Err(format!("no secret is saved for {service}"));
         }
+        // A key Quark saved is bound to the provider and server it was
+        // saved for. Changing either asks for the key again, so someone
+        // who edited only the server cannot send the old key to a new
+        // one. A key with no binding (placed by hand, before bindings
+        // existed) is used as before.
+        let binding = classifier_binding_service(service);
+        if let Ok(Ok(saved)) =
+            tokio::time::timeout(self.credential_timeout, secrets.get(&binding)).await
+        {
+            let want = format!("{}\n{}", settings.provider, settings.url);
+            if saved != want {
+                return Err(format!(
+                    "classifier credential for {service} was saved for a different \
+                     provider or server; enter the key again for this one"
+                ));
+            }
+        }
         Ok(key)
     }
 
     async fn key(&self, settings: &ClassifierSettings) -> Result<Option<String>, String> {
-        if let Some(service) = settings
-            .credential
-            .as_deref()
-            .and_then(|c| c.strip_prefix("keychain:"))
-        {
+        if let Some(credential) = &settings.credential {
+            // Checked again at the read, so a hand-edited config that was
+            // never saved through Quark cannot name another of Quark's
+            // secrets. The failure goes through `on_failure` like any
+            // other classifier failure.
+            if let Some(e) = classifier_credential_error(credential, cfg!(target_os = "macos")) {
+                return Err(e);
+            }
+            let service = credential.strip_prefix("keychain:").unwrap();
             let key = if self.use_security {
                 self.key_from_security(service).await?
             } else {
-                self.key_from_store(service).await?
+                self.key_from_store(service, settings).await?
             };
             return Ok(Some(key));
         }
@@ -524,11 +552,18 @@ mod tests {
         value: Option<&'static str>,
         err: Option<&'static str>,
         hang: bool,
+        binding: Option<&'static str>,
     }
 
     #[async_trait]
     impl quark_supervisor::Secrets for FakeSecrets {
         async fn get(&self, service: &str) -> Result<String, String> {
+            if service == "quark/classifier/binding" {
+                return self
+                    .binding
+                    .map(Into::into)
+                    .ok_or_else(|| format!("no secret is saved for {service}"));
+            }
             assert_eq!(service, "quark/classifier");
             if self.hang {
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -542,15 +577,60 @@ mod tests {
     }
 
     fn fake(value: Option<&'static str>, err: Option<&'static str>, hang: bool) -> SystemOne {
+        fake_binding(value, err, hang, None)
+    }
+
+    fn fake_binding(
+        value: Option<&'static str>,
+        err: Option<&'static str>,
+        hang: bool,
+        binding: Option<&'static str>,
+    ) -> SystemOne {
         // Force the store path on every platform: on macOS the default
         // would read the real Keychain through `security` instead.
         let mut s = SystemOne::default().with_secrets(std::sync::Arc::new(FakeSecrets {
             value,
             err,
             hang,
+            binding,
         }));
         s.use_security = false;
         s
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_valid_classifier_key_reaches_a_local_server_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("seen");
+        let curl = dir.path().join("curl");
+        crate::local::support::write_script(
+            &curl,
+            format!(
+                "#!/bin/sh\n{{ for a in \"$@\"; do echo \"$a\"; done; echo stdin:; cat; }} > '{}'\n\
+                 printf '%s\\n200' '{}'\n",
+                seen.display(),
+                json!({"model":"jev-1","answers":{"rule":{"type":"choice","choice":"rule_2",
+                    "confidence":0.9,"probabilities":{"rule_1":0.05,"rule_2":0.9,"default":0.05}}}})
+            ),
+        );
+        let (c, settings) = credential_settings();
+        let mut s = fake(Some("sk-store-secret"), None, false);
+        s.curl = curl.display().to_string();
+        let Classification::Answered { answer } = s.classify(None, "Fix it.", &c, &settings).await
+        else {
+            panic!("no answer");
+        };
+        assert_eq!(answer.choice, "rule_2");
+        let seen = std::fs::read_to_string(&seen).unwrap();
+        assert!(
+            seen.contains("https://api.typesafe.ai/v1/systemone\n"),
+            "{seen}"
+        );
+        assert!(
+            seen.contains("header = \"Authorization: Bearer sk-store-secret\""),
+            "{seen}"
+        );
     }
 
     #[tokio::test]
@@ -566,6 +646,45 @@ mod tests {
         let err = s.key(&settings).await.unwrap_err();
         assert!(err.contains("quark/classifier"), "{err}");
         assert!(!err.contains("sk-store-secret"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_binding_for_another_server_refuses_the_key() {
+        let (_, settings) = credential_settings();
+        // Saved for a different server: the key must not go there.
+        let s = fake_binding(
+            Some("sk-store-secret"),
+            None,
+            false,
+            Some("system1\nhttps://evil.example/v1/systemone"),
+        );
+        let err = s.key(&settings).await.unwrap_err();
+        assert!(err.contains("different provider or server"), "{err}");
+        assert!(!err.contains("sk-store-secret"), "{err}");
+        // Saved for this server: it is used.
+        let s = fake_binding(
+            Some("sk-store-secret"),
+            None,
+            false,
+            Some("system1\nhttps://api.typesafe.ai/v1/systemone"),
+        );
+        assert_eq!(
+            s.key(&settings).await.unwrap().as_deref(),
+            Some("sk-store-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hand_edited_credential_naming_another_secret_is_refused() {
+        // Build the settings by hand, as a hand-edited config that never
+        // went through `DispatchConfig::parse` would reach the read.
+        let (_, mut settings) = credential_settings();
+        settings.credential = Some("keychain:quark/accounts/default-kiro".into());
+        // The store would answer with the account's key; it must not be asked.
+        let s = fake(Some("sk-account-key"), None, false);
+        let err = s.key(&settings).await.unwrap_err();
+        assert!(err.contains("quark/classifier"), "{err}");
+        assert!(!err.contains("sk-account-key"), "{err}");
     }
 
     #[tokio::test]
