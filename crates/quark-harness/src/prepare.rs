@@ -396,7 +396,7 @@ const QUARK_HOOK_MARK: &str = "# QUARK WORKER HOOK";
 /// output and the hook payload are not used, and a failure never fails the hook.
 fn hook_command(event: &str) -> String {
     format!(
-        "auth=\"\"; [ -n \"$QUARK_WORKER_TOKEN\" ] && auth=\"-H Authorization: Bearer $QUARK_WORKER_TOKEN\"; [ -n \"$QUARK_HOOK_URL\" ] && curl -fsS -m 5 $auth -X POST -d '' \"$QUARK_HOOK_URL/{event}\" >/dev/null 2>&1 </dev/null; exit 0 {QUARK_HOOK_MARK}"
+        "if [ -n \"$QUARK_WORKER_TOKEN\" ] && [ -n \"$QUARK_HOOK_URL\" ]; then printf 'Authorization: Bearer %s\n' \"$QUARK_WORKER_TOKEN\" | curl -fsS -m 5 -H @- -X POST -d '' \"$QUARK_HOOK_URL/{event}\" >/dev/null 2>&1; elif [ -n \"$QUARK_HOOK_URL\" ]; then curl -fsS -m 5 -X POST -d '' \"$QUARK_HOOK_URL/{event}\" >/dev/null 2>&1 </dev/null; fi; exit 0 {QUARK_HOOK_MARK}"
     )
 }
 
@@ -551,7 +551,7 @@ fn agy_hooks_file(home: &Path) -> PathBuf {
 /// is not used, and a failure never fails the hook.
 fn agy_hook_command(event: &str) -> String {
     format!(
-        "auth=\"\"; [ -n \"$QUARK_WORKER_TOKEN\" ] && auth=\"-H Authorization: Bearer $QUARK_WORKER_TOKEN\"; [ -n \"$QUARK_HOOK_URL\" ] && curl -fsS -m 5 $auth -X POST -d '' \"$QUARK_HOOK_URL/{event}\" >/dev/null 2>&1 </dev/null; echo '{{}}' {QUARK_HOOK_MARK}"
+        "if [ -n \"$QUARK_WORKER_TOKEN\" ] && [ -n \"$QUARK_HOOK_URL\" ]; then printf 'Authorization: Bearer %s\n' \"$QUARK_WORKER_TOKEN\" | curl -fsS -m 5 -H @- -X POST -d '' \"$QUARK_HOOK_URL/{event}\" >/dev/null 2>&1; elif [ -n \"$QUARK_HOOK_URL\" ]; then curl -fsS -m 5 -X POST -d '' \"$QUARK_HOOK_URL/{event}\" >/dev/null 2>&1 </dev/null; fi; echo '{{}}' {QUARK_HOOK_MARK}"
     )
 }
 
@@ -996,6 +996,18 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
         let args = std::fs::read_to_string(dir.path().join("curl.args")).unwrap();
         assert!(args.contains("http://127.0.0.1:9/worker/hooks/t/g/Stop"));
+    }
+
+    #[test]
+    fn hook_authorization_goes_through_stdin_not_argv() {
+        // The token must reach curl as a header read from stdin (`-H @-`),
+        // never as an expanded argument, which would put it in curl's argv.
+        for cmd in [hook_command("Stop"), agy_hook_command("Stop")] {
+            assert!(cmd.contains("-H @-"), "{cmd}");
+            assert!(!cmd.contains("$auth"), "{cmd}");
+            assert!(cmd.contains("printf 'Authorization: Bearer %s"), "{cmd}");
+            assert!(cmd.contains("\"$QUARK_WORKER_TOKEN\""), "{cmd}");
+        }
     }
 
     #[test]
