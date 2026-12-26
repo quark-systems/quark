@@ -1132,7 +1132,8 @@ async fn ask_worktree(
     let out = out.check("quark-relay worktree")?;
     serde_json::from_slice(&out.stdout)
         .map(Some)
-        .map_err(|e| CoreError::Backend(format!("quark-relay worktree: {e}")))}
+        .map_err(|e| CoreError::Backend(format!("quark-relay worktree: {e}")))
+}
 
 /// Run `quark-relay prepare` on the host and read its answer. An
 /// `exec.run` error means the relay never ran (the link dropped, the
