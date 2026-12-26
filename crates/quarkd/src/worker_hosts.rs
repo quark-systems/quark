@@ -943,6 +943,41 @@ impl quark_supervisor::HostPlace for Place {
         ask_opencode_session(self.exec.as_ref(), &self.relay, session).await
     }
 
+    /// Asks the host's relay what `worktree` holds that is not pushed.
+    async fn unpushed_commits(
+        &self,
+        worktree: &quark_core::worktree::Worktree,
+    ) -> quark_core::Result<quark_supervisor::Unpushed> {
+        match ask_worktree(self.exec.as_ref(), &self.relay, worktree, None).await? {
+            None => Ok(quark_supervisor::Unpushed::NotAsked),
+            Some(answer) if answer.error.is_some() => Err(CoreError::Backend(format!(
+                "quark-relay worktree: {}",
+                answer.error.unwrap_or_default()
+            ))),
+            Some(answer) => Ok(match answer.unpushed_commits {
+                Some(n) => quark_supervisor::Unpushed::Known(n),
+                None => quark_supervisor::Unpushed::Unknown,
+            }),
+        }
+    }
+
+    /// Asks the host's relay what `worktree` holds past `head_sha`.
+    async fn local_work(
+        &self,
+        worktree: &quark_core::worktree::Worktree,
+        head_sha: &str,
+    ) -> quark_core::Result<Option<quark_worktree::checks::LocalWork>> {
+        let Some(answer) =
+            ask_worktree(self.exec.as_ref(), &self.relay, worktree, Some(head_sha)).await?
+        else {
+            return Ok(None);
+        };
+        if let Some(error) = answer.error {
+            return Err(CoreError::Backend(format!("quark-relay worktree: {error}")));
+        }
+        Ok(answer.local_work)
+    }
+
     async fn prepare(
         &self,
         manifest: &quark_core::HarnessManifest,
@@ -983,6 +1018,42 @@ async fn ask_opencode_session(
     let answer: quark_relay::opencode_session::Answer = serde_json::from_slice(&out.stdout)
         .map_err(|e| CoreError::Backend(format!("quark-relay opencode-session: {e}")))?;
     Ok(Some(answer.state))
+}
+
+/// Longest to wait for a worktree check on a worker host. The relay
+/// bounds each git call itself; this bounds the whole ask, so a lost
+/// link or a stuck git is an error the caller holds on, not a hang.
+const WORKTREE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Ask the host's relay what `worktree` holds. `None` when the relay is
+/// too old to know the command ([`Place::ask_relay`]'s usage answer);
+/// the relay's own failures come back as an `Err` from the run or as
+/// an answer with `error` set, never as a made-up zero.
+async fn ask_worktree(
+    exec: &dyn Exec,
+    relay: &str,
+    worktree: &quark_core::worktree::Worktree,
+    head_sha: Option<&str>,
+) -> quark_core::Result<Option<quark_relay::worktree::Answer>> {
+    let req = quark_relay::worktree::Request {
+        worktree: worktree.path.clone(),
+        head_sha: head_sha.map(str::to_string),
+    };
+    let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
+    let out = exec
+        .run(
+            &Cmd::new([relay, "worktree"])
+                .stdin(body)
+                .timeout(WORKTREE_CHECK_TIMEOUT),
+        )
+        .await?;
+    if !out.success() && out.stderr_str().starts_with("usage: quark-relay") {
+        return Ok(None);
+    }
+    let out = out.check("quark-relay worktree")?;
+    serde_json::from_slice(&out.stdout)
+        .map(Some)
+        .map_err(|e| CoreError::Backend(format!("quark-relay worktree: {e}")))
 }
 
 /// Run `quark-relay prepare` on the host and read its answer. An
@@ -2660,6 +2731,52 @@ exit = "/exit"
         assert!(ask_opencode_session(&lost, "/relay", "ses_1")
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn worktree_asks_the_relay_and_keeps_not_asked_apart() {
+        use quark_core::{worktree::Holder, TaskId};
+        let wt = quark_core::worktree::Worktree {
+            id: "wt-1".into(),
+            path: PathBuf::from("/work/wt-1"),
+            repo: PathBuf::from("/work"),
+            branch: "quark/t1".into(),
+            holder: Holder::Task {
+                task: TaskId::from("t1"),
+            },
+        };
+        let got = ask_worktree(
+            &ScriptedExec(answer(
+                r#"{"unpushed_commits":2,"local_work":{"commits":["wip"],"uncommitted":false,"unknown":false}}"#,
+            )),
+            "/relay",
+            &wt,
+            Some(&"a".repeat(40)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.unpushed_commits, Some(2));
+        assert_eq!(got.local_work.unwrap().commits, vec!["wip".to_string()]);
+        // An older relay prints its usage and exits non-zero: not asked.
+        let old = ScriptedExec(Ok(quark_runtime::Output {
+            code: Some(2),
+            stdout: Vec::new(),
+            stderr: b"usage: quark-relay serve | ...".to_vec(),
+        }));
+        assert_eq!(ask_worktree(&old, "/relay", &wt, None).await.unwrap(), None);
+        // A link lost mid-check is an error, not a made-up zero.
+        let lost = ScriptedExec(Err(CoreError::Backend(
+            "the relay link ended before the command finished".into(),
+        )));
+        assert!(ask_worktree(&lost, "/relay", &wt, None).await.is_err());
+        // The relay's own error answer is an error too.
+        let bad = ScriptedExec(answer(r#"{"error":"not a linked worktree"}"#));
+        let got = ask_worktree(&bad, "/relay", &wt, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(got.error.is_some() && got.unpushed_commits.is_none());
     }
 
     #[test]

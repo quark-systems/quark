@@ -12,9 +12,11 @@
 //!   and not on the default branch, checked before a worktree is returned.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use quark_core::worktree::LandedWork;
 use quark_core::{CoreError, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::git;
 
@@ -264,6 +266,235 @@ pub async fn landed_work(path: &Path) -> Result<LandedWork> {
         uncommitted,
         unpushed_commits,
     })
+}
+
+/// How long one git call for [`unpushed_commits_in`] or [`local_work_in`]
+/// may run.
+const CHECK_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Run `git -C path args` with a time limit; `None` on spawn failure,
+/// timeout or a non-zero exit. Only fixed argument lists are ever passed:
+/// refs come from the caller's validated head or from git itself.
+async fn git_timed(path: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let out = tokio::time::timeout(
+        CHECK_GIT_TIMEOUT,
+        tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    out.status.success().then_some(out)
+}
+
+fn timed_text(out: Option<std::process::Output>) -> Option<String> {
+    out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// `path` is a linked worktree root, not a primary checkout, a subdirectory
+/// or another checkout's git dir: the only kind of checkout a task's work
+/// may be checked in. The relay's worktree question is answered only for
+/// these, so a caller cannot point it at an arbitrary directory.
+pub async fn assert_linked_worktree(path: &Path) -> Result<()> {
+    let dir = canonical(path).await?;
+    let c = checkout(&dir).await?;
+    if c.top != dir || c.is_primary() {
+        return Err(CoreError::Refused(format!(
+            "{} is not a linked worktree root",
+            path.display()
+        )));
+    }
+    if c.git_dir.parent() != Some(c.common_dir.join("worktrees").as_path()) {
+        return Err(CoreError::Refused(format!(
+            "{} is not a linked worktree root",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Commits in the worktree at `path` that are on no remote: ahead of its
+/// upstream when it has one, else ahead of the merge base with the
+/// repository's default branch (read from `repo`, the primary checkout,
+/// where `branch --show-current` names the default, not the task's own
+/// branch). `None` when git cannot say. The same check on this machine
+/// and on a worker host, through [`crate::checks`] and the relay.
+async fn count_ahead(path: &Path, base: &str) -> Option<u32> {
+    timed_text(git_timed(path, &["rev-list", "--count", &format!("{base}..HEAD")]).await)?
+        .parse()
+        .ok()
+}
+
+pub async fn unpushed_commits_in(path: &Path, repo: Option<&Path>) -> Option<u32> {
+    if let Some(upstream) = timed_text(
+        git_timed(
+            path,
+            &[
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{upstream}",
+            ],
+        )
+        .await,
+    )
+    .filter(|u| !u.is_empty() && u != "@{upstream}")
+    {
+        return count_ahead(path, &upstream).await;
+    }
+    let current = timed_text(git_timed(path, &["symbolic-ref", "--short", "HEAD"]).await);
+    // The default branch comes from the primary checkout when it is
+    // known (its current branch is the default, not the task's own);
+    // from the worktree alone, `origin/HEAD` or a `main`/`master` ref
+    // (shared with the primary checkout) names it.
+    let origin_head = timed_text(
+        git_timed(
+            repo.unwrap_or(path),
+            &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        )
+        .await,
+    )
+    .and_then(|s| s.strip_prefix("origin/").map(str::to_string))
+    .filter(|d| !d.is_empty() && Some(d.as_str()) != current.as_deref());
+    let default = match (origin_head, repo) {
+        (Some(d), _) => d,
+        (_, Some(repo)) => match timed_text(git_timed(repo, &["branch", "--show-current"]).await) {
+            Some(d) if !d.is_empty() && Some(d.as_str()) != current.as_deref() => d,
+            _ => return None,
+        },
+        (_, None) => {
+            let mut found = None;
+            for name in ["main", "master"] {
+                if git_timed(
+                    path,
+                    &[
+                        "show-ref",
+                        "--verify",
+                        "--quiet",
+                        &format!("refs/heads/{name}"),
+                    ],
+                )
+                .await
+                .is_some()
+                {
+                    found = Some(name.to_string());
+                    break;
+                }
+            }
+            match found.filter(|d| Some(d.as_str()) != current.as_deref()) {
+                Some(d) => d,
+                None => return None,
+            }
+        }
+    };
+    let base = timed_text(git_timed(path, &["merge-base", "HEAD", &default]).await)?;
+    count_ahead(path, &base).await
+}
+
+/// What a worktree holds past a pull request's `head_sha`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalWork {
+    /// Subjects of local commits whose content is not on the head,
+    /// oldest first. A rebase that only rewrote commit ids counts as
+    /// nothing: comparison is by patch, not by id.
+    pub commits: Vec<String>,
+    /// Uncommitted or untracked changes in the worktree. Mentioned to
+    /// the coordinator, never a reason to hold a merge.
+    pub uncommitted: bool,
+    /// Whether the commits or the tree could not be told: the head was
+    /// not fetched and could not be, or git failed. A hold must wait
+    /// and say so rather than assume nothing is there.
+    pub unknown: bool,
+}
+
+/// What `path` holds past `head_sha`, by content. Quark itself rebases a
+/// worker's branch and force-pushes it, so commit ids in the worktree may
+/// be old while the content is exactly the head's: `log --cherry-pick
+/// --right-only` drops commits whose patch-id matches one on the head,
+/// so a pure rebase (and a squash merge) counts as nothing, while a
+/// rebase whose conflict resolution changed content still counts.
+/// The head is fetched first when it is not present; if it still cannot
+/// be told, `unknown` is set rather than assuming nothing is there.
+/// `head_sha` must be a full commit id; anything else is `unknown`.
+pub async fn local_work_in(path: &Path, head_sha: &str) -> LocalWork {
+    if head_sha.len() != 40 || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return LocalWork {
+            unknown: true,
+            ..Default::default()
+        };
+    }
+    let have_head = git_timed(path, &["cat-file", "-e", &format!("{head_sha}^{{commit}}")])
+        .await
+        .is_some();
+    if !have_head {
+        // A new head may not have been fetched yet.
+        git_timed(path, &["fetch", "--quiet", "origin", head_sha]).await;
+        if git_timed(path, &["cat-file", "-e", &format!("{head_sha}^{{commit}}")])
+            .await
+            .is_none()
+        {
+            return LocalWork {
+                unknown: true,
+                ..Default::default()
+            };
+        }
+    }
+    // Content first: merging HEAD into the head changes nothing when
+    // every change on the branch is already there, whatever the commit
+    // ids or squash shape (a squash's patch-id matches none of its
+    // parts). A conflict or an old git that cannot say so falls through
+    // to the patch comparison, which is conservative the same way.
+    let in_head = tokio::time::timeout(CHECK_GIT_TIMEOUT, content_in(path, head_sha))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false);
+    if in_head {
+        let uncommitted = git_timed(path, &["status", "--porcelain"])
+            .await
+            .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty());
+        return LocalWork {
+            uncommitted,
+            ..Default::default()
+        };
+    }
+    let Some(out) = git_timed(
+        path,
+        &[
+            "log",
+            "--cherry-pick",
+            "--right-only",
+            "--reverse",
+            "--format=%s",
+            &format!("{head_sha}...HEAD"),
+        ],
+    )
+    .await
+    else {
+        return LocalWork {
+            unknown: true,
+            ..Default::default()
+        };
+    };
+    let uncommitted = git_timed(path, &["status", "--porcelain"])
+        .await
+        .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty());
+    LocalWork {
+        commits: String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+        uncommitted,
+        unknown: false,
+    }
 }
 
 /// Merging `HEAD` into `default_ref` changes nothing: every change on the
@@ -904,5 +1135,125 @@ mod tests {
                 .unwrap()
                 .as_deref()
         );
+    }
+
+    fn commit_in(dir: &Path, file: &str, text: &str, subject: &str) {
+        std::fs::write(dir.join(file), text).unwrap();
+        sh(
+            dir,
+            &format!("git add {file} && git commit -qm {subject:?}"),
+        );
+    }
+
+    /// A repo on `main` with one commit, and a `feat` branch with two.
+    fn repo_with_feat() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        sh(
+            dir.path(),
+            "git init -q -b main && git config user.email t@example.com && git config user.name T",
+        );
+        commit_in(dir.path(), "base.txt", "base\n", "base");
+        sh(dir.path(), "git checkout -q -b feat");
+        commit_in(dir.path(), "a.txt", "a\n", "add a");
+        commit_in(dir.path(), "b.txt", "b\n", "add b");
+        let path = dir.path().to_path_buf();
+        (dir, path)
+    }
+
+    async fn head_of(path: &Path) -> String {
+        git::try_read(path, ["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_rebase_that_only_rewrote_ids_is_not_local_work() {
+        let (_dir, path) = repo_with_feat();
+        sh(&path, "git checkout -q main");
+        commit_in(&path, "main.txt", "m\n", "main work");
+        sh(&path, "git checkout -q feat");
+        sh(&path, "git rebase -q main");
+        let work = local_work_in(&path, &head_of(&path).await).await;
+        assert_eq!(work, LocalWork::default(), "{work:?}");
+    }
+
+    #[tokio::test]
+    async fn a_commit_after_the_rebase_is_local_work() {
+        let (_dir, path) = repo_with_feat();
+        sh(&path, "git checkout -q main");
+        commit_in(&path, "main.txt", "m\n", "main work");
+        sh(&path, "git checkout -q feat");
+        sh(&path, "git rebase -q main");
+        let head = head_of(&path).await;
+        commit_in(&path, "c.txt", "c\n", "fix the empty cart");
+        let work = local_work_in(&path, &head).await;
+        assert_eq!(work.commits, vec!["fix the empty cart".to_string()]);
+        assert!(!work.unknown && !work.uncommitted);
+    }
+
+    #[tokio::test]
+    async fn a_squashed_copy_of_the_head_is_not_local_work() {
+        let (_dir, path) = repo_with_feat();
+        sh(&path, "git checkout -q main");
+        sh(&path, "git merge -q --squash feat");
+        sh(&path, "git commit -q -m 'feat (squashed)'");
+        let squashed = head_of(&path).await;
+        sh(&path, "git checkout -q feat");
+        let work = local_work_in(&path, &squashed).await;
+        assert_eq!(work.commits, Vec::<String>::new(), "{work:?}");
+        assert!(!work.unknown);
+    }
+
+    #[tokio::test]
+    async fn a_head_that_cannot_be_fetched_is_unknown_not_empty() {
+        let (_dir, path) = repo_with_feat();
+        // No `origin` remote exists, so the fetch cannot bring this in.
+        let work = local_work_in(&path, &"0".repeat(40)).await;
+        assert!(work.unknown, "{work:?}");
+        assert!(work.commits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn uncommitted_changes_are_reported_separately() {
+        let (_dir, path) = repo_with_feat();
+        let head = head_of(&path).await;
+        std::fs::write(path.join("a.txt"), "dirty\n").unwrap();
+        let work = local_work_in(&path, &head).await;
+        assert!(work.uncommitted, "{work:?}");
+        assert!(work.commits.is_empty() && !work.unknown);
+    }
+
+    #[tokio::test]
+    async fn unpushed_counts_past_the_default_branch_and_zero_when_caught_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_path_buf();
+        sh(
+            &repo,
+            "git init -q -b main && git config user.email t@example.com && git config user.name T",
+        );
+        commit_in(&repo, "base.txt", "base\n", "base");
+        let wt = dir.path().join("wt");
+        sh(
+            &repo,
+            &format!("git worktree add -q -b feat {}", wt.display()),
+        );
+        commit_in(&wt, "a.txt", "a\n", "add a");
+        assert_eq!(unpushed_commits_in(&wt, Some(&repo)).await, Some(1));
+        sh(&repo, "git checkout -q main");
+        commit_in(&repo, "main.txt", "m\n", "main work");
+        // One past main's merge base after the rebase; merging main
+        // into the branch does not push its commit.
+        sh(&wt, "git rebase -q main");
+        assert_eq!(unpushed_commits_in(&wt, Some(&repo)).await, Some(1));
+        assert!(assert_linked_worktree(&wt).await.is_ok());
+        assert!(assert_linked_worktree(&repo).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_bad_head_is_unknown_not_empty() {
+        let (_dir, path) = repo_with_feat();
+        assert!(local_work_in(&path, "HEAD").await.unknown);
+        assert!(local_work_in(&path, "0123").await.unknown);
     }
 }

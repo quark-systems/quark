@@ -14,6 +14,7 @@ quark-eventlog.workspace = true
 quark-harness.workspace = true
 quark-systems.workspace = true
 quark-worker.workspace = true
+quark-worktree.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -25,4 +26,5 @@ vt100 = "0.16"
 
 [dev-dependencies]
 quark-sessions.workspace = true
+quark-worktree.workspace = true
 tempfile = "3"

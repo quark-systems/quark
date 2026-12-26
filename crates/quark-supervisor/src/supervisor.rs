@@ -101,55 +101,37 @@ fn says_no_pr_meant(summary: &str) -> bool {
     })
 }
 
-/// Commits in `w`'s worktree that are on no remote, for a local worker:
-/// ahead of its upstream when it has one, else ahead of the merge base
-/// with the repository's default branch. `None` when git cannot say, or
-/// the worker is on a worker host (its clone is not this machine's).
-fn unpushed_commits(w: &Worker) -> Option<u32> {
+/// Commits in `w`'s worktree that are on no remote: ahead of its
+/// upstream when it has one, else ahead of the merge base with the
+/// repository's default branch. `None` when git cannot say, or when a
+/// worker host's check could not be made (a sleeping host, an older
+/// relay, a lost link): the caller finishes the task and says the
+/// check was not made, rather than reading "could not ask" as
+/// "nothing there". A host is never woken only to ask.
+async fn unpushed_commits(sup: &Supervisor, w: &Worker) -> Option<u32> {
     let wt = w.worktree.as_ref()?;
-    if w.assignment.host.is_some() {
+    let Some(host) = &w.assignment.host else {
+        return quark_worktree::checks::unpushed_commits_in(&wt.path, Some(&wt.repo)).await;
+    };
+    let Some(place) = sup.hosts.as_ref().and_then(|h| h.connected(host)) else {
+        sup.check_missed(w, "worker host is not connected");
         return None;
-    }
-    let git = |dir: &Path, args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
-    let count = |base: &str| -> Option<u32> {
-        git(&wt.path, &["rev-list", "--count", &format!("{base}..HEAD")])?
-            .parse()
-            .ok()
-    };
-    if let Some(upstream) = git(
-        &wt.path,
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ],
-    )
-    .filter(|u| !u.is_empty() && u != "@{upstream}")
-    {
-        return count(&upstream);
+    match place.unpushed_commits(wt).await {
+        Ok(crate::hosts::Unpushed::Known(n)) => Some(n),
+        Ok(crate::hosts::Unpushed::NotAsked) => {
+            sup.check_missed(w, "relay is too old to answer");
+            None
+        }
+        Ok(crate::hosts::Unpushed::Unknown) => {
+            sup.check_missed(w, "git could not tell on the host");
+            None
+        }
+        Err(e) => {
+            sup.check_missed(w, &format!("check did not run: {e}"));
+            None
+        }
     }
-    // The default branch is read from the primary checkout: in the
-    // worktree, `branch --show-current` names the task's own branch.
-    let default = git(
-        &w.assignment.repo,
-        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-    )
-    .and_then(|s| s.strip_prefix("origin/").map(str::to_string))
-    .or_else(|| git(&w.assignment.repo, &["branch", "--show-current"]))
-    .filter(|d| !d.is_empty() && d != &wt.branch)?;
-    let base = git(&wt.path, &["merge-base", "HEAD", &default])?;
-    count(&base)
 }
 
 /// How a [`Supervisor::launch`] failed. A failed `prepare` on a worker
@@ -574,6 +556,9 @@ pub struct Supervisor {
     /// Generations already asked once to push and open a pull request
     /// before reporting done with unpushed commits.
     unpushed_nudged: Mutex<HashSet<(ProjectId, TaskId, String)>>,
+    /// Generations whose unpushed check was not made on a worker host,
+    /// already said once.
+    unpushed_check_missed: Mutex<HashSet<(ProjectId, TaskId, String)>>,
     handling: tokio::sync::Mutex<Seq>,
 }
 
@@ -635,11 +620,55 @@ impl Supervisor {
             clock: Mutex::default(),
             give_backs: Mutex::default(),
             unpushed_nudged: Mutex::default(),
+            unpushed_check_missed: Mutex::default(),
             handling: tokio::sync::Mutex::new(handled),
         })
     }
 
     /// Where tasks assigned to a worker host launch.
+    /// Say once, per generation, that a worker host's unpushed check was
+    /// not made: the task still finishes (a sleeping host or an older
+    /// relay must never block it for good), but the check is not read
+    /// as "nothing there".
+    fn check_missed(&self, w: &Worker, why: &str) {
+        let key = (
+            w.project.clone(),
+            w.task.clone(),
+            w.current
+                .as_ref()
+                .map(|g| g.id.as_str().to_string())
+                .unwrap_or_default(),
+        );
+        if self.unpushed_check_missed.lock().unwrap().insert(key) {
+            tracing::warn!(task = %w.task, why, "unpushed-commits check was not made on its worker host; finishing without knowing");
+        }
+    }
+
+    /// What a worker host's worktree holds past `head_sha`, asked of the
+    /// host while it is connected, without waking it. `Err` when the
+    /// host is not connected, the relay is too old to know the
+    /// question, or the check did not run: never "nothing there".
+    pub async fn local_work_on_host(
+        &self,
+        w: &Worker,
+        head_sha: &str,
+    ) -> Result<quark_worktree::checks::LocalWork> {
+        let (Some(host), Some(wt)) = (&w.assignment.host, &w.worktree) else {
+            return Err(CoreError::Backend("worker is not on a worker host".into()));
+        };
+        let Some(place) = self.hosts.as_ref().and_then(|h| h.connected(host)) else {
+            return Err(CoreError::Backend(format!(
+                "worker host {host} is not connected"
+            )));
+        };
+        match place.local_work(wt, head_sha).await? {
+            Some(work) => Ok(work),
+            None => Err(CoreError::Backend(
+                "worker host's relay is too old to answer".into(),
+            )),
+        }
+    }
+
     /// Worker host `h`, woken and connected.
     async fn host_ready(&self, h: &HostId) -> Result<Arc<dyn crate::hosts::HostPlace>> {
         match &self.hosts {
@@ -3303,7 +3332,7 @@ impl Supervisor {
         {
             if let WorkerMessage::Done { summary, .. } = &message {
                 if !says_no_pr_meant(summary) {
-                    if let Some(n) = unpushed_commits(&w) {
+                    if let Some(n) = unpushed_commits(self, &w).await {
                         if n > 0 {
                             let gen = env.generation.clone();
                             let nudged_key = (project.clone(), env.task.clone(), gen.clone());

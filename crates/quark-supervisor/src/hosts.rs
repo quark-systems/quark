@@ -37,6 +37,17 @@ pub trait WorkerHosts: Send + Sync {
     }
 }
 
+/// What a worker host's worktree check says about commits on no remote.
+/// `NotAsked` is a relay too old to know the question; `Unknown` is a
+/// relay that answered but git could not say. Neither is "nothing
+/// there", and neither may block a task or a merge for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unpushed {
+    Known(u32),
+    Unknown,
+    NotAsked,
+}
+
 /// One connected worker host.
 #[async_trait]
 pub trait HostPlace: Send + Sync {
@@ -101,6 +112,30 @@ pub trait HostPlace: Send + Sync {
         &self,
         _session: &str,
     ) -> Result<Option<quark_harness::opencode::SessionState>> {
+        Ok(None)
+    }
+
+    /// Commits in `worktree` that are on no remote, as the relay's
+    /// `worktree` command reads them there (the same check as this
+    /// machine's [`quark_worktree::checks::unpushed_commits_in`]).
+    /// `NotAsked` when the relay is too old to know the question. An
+    /// `Err` means the check did not run (the link ended or timed out).
+    async fn unpushed_commits(
+        &self,
+        _worktree: &quark_core::worktree::Worktree,
+    ) -> Result<Unpushed> {
+        Ok(Unpushed::NotAsked)
+    }
+
+    /// What `worktree` holds past `head_sha`, by content, as
+    /// [`quark_worktree::checks::local_work_in`] reads it here.
+    /// `None` when the relay is too old to know the question. An `Err`
+    /// means the check did not run (the link ended or timed out).
+    async fn local_work(
+        &self,
+        _worktree: &quark_core::worktree::Worktree,
+        _head_sha: &str,
+    ) -> Result<Option<quark_worktree::checks::LocalWork>> {
         Ok(None)
     }
 

@@ -38,6 +38,11 @@ page lists every merged pull request.
   database, read-only and with a time limit, for the exact session id. If it cannot prove the id is still there —
   gone, unreadable, an older relay, or a lost connection — the worker starts a new conversation and is not parked,
   so it never resumes a wrong or empty conversation.
+- Workers on worker hosts get the same unpushed-work check as local ones: the host's relay answers, read-only and
+  with a time limit, what the task's worktree holds that is not pushed, and an automatic merge is held for commits
+  past the pull request's head there the same way. An older relay, a sleeping host or a lost connection never blocks
+  finishing or merging for good — Quark says the check was not made instead of reading "could not ask" as "nothing
+  there", and never wakes a sleeping host only to ask.
 
 ### Added
 
