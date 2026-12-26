@@ -117,6 +117,10 @@ pub struct Config {
     /// same start-up problem. The task fails with its last screen, so a
     /// person can see what it stopped on instead of watching it loop.
     pub fast_exit_after: Duration,
+    /// How long clearing a task waits for its sleeping worker host to wake
+    /// and connect. Shorter than the 60 s after which proxies in front of a
+    /// Quark Cloud drop a silent request.
+    pub reach_wait: Duration,
     /// How long a cancelled worker gets to exit before its session is
     /// killed.
     pub exit_grace: Duration,
@@ -153,6 +157,7 @@ impl Config {
             stall_retries: 4,
             max_recoveries: 2,
             fast_exit_after: Duration::from_secs(10),
+            reach_wait: Duration::from_secs(45),
             exit_grace: Duration::from_secs(3),
             agent_home: std::env::var_os("HOME").map(PathBuf::from),
             harness_defaults: None,
@@ -1477,7 +1482,9 @@ impl Supervisor {
 
     /// Stop the task: it is marked cancelled first (so it is not
     /// recovered), the worker is asked to exit, and its session is killed.
-    /// The worktree and everything in it are kept.
+    /// The worktree and everything in it are kept. When the worker's host is
+    /// out of reach (asleep, say), [`Supervisor::tick`] stops the worker
+    /// once it connects.
     pub async fn cancel(&self, project: &ProjectId, task: &TaskId) -> Result<()> {
         let key = (project.clone(), task.clone());
         let _guard = self.lock(&key).await;
@@ -1487,10 +1494,7 @@ impl Supervisor {
         if !self.state(project, task).is_finished() {
             self.transition(project, task, TaskEvent::Cancelled).await?;
         }
-        if let Some(g) = w.current.filter(|g| g.exited.is_none()) {
-            self.stop(project, task, &g).await?;
-        }
-        Ok(())
+        self.stop_or_later(project, task, &w).await
     }
 
     /// Mark the task failed for `reason` and stop its worker, as when its
@@ -1512,10 +1516,29 @@ impl Supervisor {
             },
         )
         .await?;
-        if let Some(g) = w.current.filter(|g| g.exited.is_none()) {
-            self.stop(project, task, &g).await?;
+        self.stop_or_later(project, task, &w).await
+    }
+
+    /// Stop the worker of a task just ended. One whose host is out of reach
+    /// is left for [`Supervisor::tick`] (cancelled) or for giving its
+    /// worktree back (done, cleared), which stop it once the host connects:
+    /// ending the task never waits for its host.
+    async fn stop_or_later(&self, project: &ProjectId, task: &TaskId, w: &Worker) -> Result<()> {
+        let Some(g) = w.current.as_ref().filter(|g| g.exited.is_none()) else {
+            return Ok(());
+        };
+        if let Some(h) = self.host_away(w) {
+            tracing::info!(%project, %task, host = %h, "ended a task on a worker host out of reach; its worker is stopped once the host connects");
+            return Ok(());
         }
-        Ok(())
+        self.stop(project, task, g).await
+    }
+
+    /// The task's worker host, when it is not connected right now.
+    fn host_away<'a>(&self, w: &'a Worker) -> Option<&'a HostId> {
+        let h = w.assignment.host.as_ref()?;
+        let hosts = self.hosts.as_ref()?;
+        hosts.connected(h).is_none().then_some(h)
     }
 
     /// Ask the generation's agent to exit, then kill its session, and
@@ -1628,6 +1651,10 @@ impl Supervisor {
             .ok_or_else(|| CoreError::NotFound(format!("harness {harness}")))?;
         let (model, effort) = self.fill_defaults(manifest, model, effort);
         launch::check_agent(manifest, model.as_deref(), effort.as_deref())?;
+        // Its host is woken first: stopping the worker needs it too.
+        if let Some(h) = self.host_away(&w) {
+            self.host_ready(h).await?;
+        }
         if let Some(g) = w.current.filter(|g| g.exited.is_none()) {
             self.stop(project, task, &g).await?;
         }
@@ -1651,10 +1678,7 @@ impl Supervisor {
         self.refresh().await?;
         let w = self.worker(project, task)?;
         self.transition(project, task, TaskEvent::Completed).await?;
-        if let Some(g) = w.current.filter(|g| g.exited.is_none()) {
-            self.stop(project, task, &g).await?;
-        }
-        Ok(())
+        self.stop_or_later(project, task, &w).await
     }
 
     /// Record `url` as one of the task's pull requests, found by someone
@@ -1750,8 +1774,60 @@ impl Supervisor {
         discard: bool,
     ) -> Result<ReturnOutcome> {
         let key = (project.clone(), task.clone());
+        // Waited for before the lock, so the task can be cancelled meanwhile.
+        self.refresh().await?;
+        let w = self.worker(project, task)?;
+        let holds = w.worktree.is_some() || w.current.as_ref().is_some_and(|g| g.exited.is_none());
+        if self.state(project, task).is_finished() && !w.is_released() && holds {
+            if let Some(h) = self.host_away(&w) {
+                let up = tokio::time::timeout(self.config.reach_wait, self.host_ready(h)).await;
+                if !matches!(up, Ok(Ok(_))) {
+                    if discard {
+                        return self.let_go(project, task, h).await;
+                    }
+                    return Err(CoreError::Unreachable(format!(
+                        "worker host {h} is not connected, so the worker's worktree could not be checked for work that has not landed"
+                    )));
+                }
+            }
+        }
         let _guard = self.lock(&key).await;
         self.give_back_locked(project, task, discard).await
+    }
+
+    /// Let go of a finished task whose worker host cannot be reached: its
+    /// worktree counts as given back, though the clone stays on the host.
+    /// A session left there is stopped if the host connects again.
+    async fn let_go(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        host: &HostId,
+    ) -> Result<ReturnOutcome> {
+        let key = (project.clone(), task.clone());
+        let _guard = self.lock(&key).await;
+        self.refresh().await?;
+        let w = self.worker(project, task)?;
+        let state = self.state(project, task);
+        if !state.is_finished() {
+            return Err(CoreError::Refused(format!(
+                "task {task} is {}; cancel it or let it finish first",
+                state.as_str()
+            )));
+        }
+        if w.worktree.is_some() && !w.is_released() {
+            tracing::warn!(%project, %task, %host, "let go of a worker on a host out of reach; its clone stays there");
+            self.record(
+                project,
+                task,
+                SupervisorEvent::Released {
+                    outcome: ReturnOutcome::Returned,
+                },
+            )
+            .await?;
+        }
+        self.watches.lock().unwrap().remove(&key);
+        Ok(ReturnOutcome::Returned)
     }
 
     /// Whether a done task's worktree should be offered back now: always the
@@ -2412,7 +2488,11 @@ impl Supervisor {
             // to the pool. One with work that has not landed is kept, and
             // tried again every RETRY_KEPT; clearing the task asks at once.
             // A review's goes back only after that long: whoever asked for
-            // it reads the files it shows, then clears it.
+            // it reads the files it shows, then clears it. One on a worker
+            // host out of reach waits for the host, which is not woken for it.
+            if self.host_away(&w).is_some() {
+                return Ok(());
+            }
             if !self.give_back_due(key, w.released.is_none(), task.is_review()) {
                 return Ok(());
             }
@@ -2446,12 +2526,13 @@ impl Supervisor {
             let info = (g.backend == self.sessions.name())
                 .then(|| sessions.get(&g.session))
                 .flatten();
-            // Its host is out of reach: the session may well be running.
-            // A message for it wakes the host (it may be asleep) and is
-            // delivered once it connects.
-            if info.is_none() && self.sessions.unknown(&g.session) {
+            // Its host is out of reach: the session may well be running, and
+            // `info`, if any, is only what was last seen of it. A message for
+            // it wakes the host (it may be asleep) and is delivered once it
+            // connects.
+            if self.sessions.unknown(&g.session) {
                 if let (Some(h), Some(hosts)) = (&w.assignment.host, &self.hosts) {
-                    if w.undelivered().next().is_some() {
+                    if !state.is_finished() && w.undelivered().next().is_some() {
                         hosts.wake(h);
                     }
                 }
@@ -2517,6 +2598,10 @@ impl Supervisor {
                     self.park_lost(project, task, &g).await?;
                 }
                 return Ok(());
+            }
+            if state == TaskState::Cancelled || (state.is_finished() && w.is_released()) {
+                // Cancelled or cleared while its host was out of reach.
+                return self.stop(project, task, &g).await;
             }
             let snap = self.sessions.snapshot(&g.session).await.ok();
             if let Some(snap) = &snap {

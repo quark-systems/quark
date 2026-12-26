@@ -92,7 +92,7 @@ impl From<CoreError> for Response {
             CoreError::NotFound(m) => (ErrorKind::NotFound, m),
             CoreError::IllegalTransition(m) => (ErrorKind::IllegalTransition, m),
             CoreError::Refused(m) => (ErrorKind::Refused, m),
-            CoreError::Backend(m) => (ErrorKind::Backend, m),
+            CoreError::Backend(m) | CoreError::Unreachable(m) => (ErrorKind::Backend, m),
             CoreError::Unsupported(m) => (ErrorKind::Unsupported, m),
         };
         Response::Error { kind, message }

@@ -132,7 +132,7 @@ fn reply(e: CoreError) -> Response {
         CoreError::NotFound(_) => StatusCode::NOT_FOUND,
         CoreError::Refused(_) => StatusCode::CONFLICT,
         CoreError::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
-        CoreError::Backend(_) => StatusCode::SERVICE_UNAVAILABLE,
+        CoreError::Backend(_) | CoreError::Unreachable(_) => StatusCode::SERVICE_UNAVAILABLE,
     };
     (status, Json(json!({ "error": e.to_string() }))).into_response()
 }

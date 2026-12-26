@@ -112,9 +112,12 @@ impl CloneWorktrees {
         Ok(over_https(&url))
     }
 
-    /// What has not landed in the clone at `path`.
+    /// What has not landed in the clone at `path`. A clone that is gone
+    /// (lost with its host) holds nothing: its last checkpoint stays on
+    /// origin.
     pub async fn landed(&self, path: &Path) -> Result<LandedWork> {
         let script = r#"set -e
+[ -d "$1" ] || { echo 0; echo 0; exit 0; }
 cd "$1"
 git status --porcelain | head -c 1 | wc -c
 git rev-list --count HEAD --not --remotes"#;
@@ -414,7 +417,10 @@ impl RoutedWorktrees {
         if let Some((h, inner)) = worktree.id.split_once(SEP) {
             let host = HostId::from(h);
             let known = self.hosts.read().unwrap().contains_key(&host);
-            if known {
+            // A clone's own id is its absolute path; this machine's pool ids
+            // never are. With its host not connected it is out of reach,
+            // not missing from this machine's pool.
+            if known || inner.starts_with('/') {
                 let mut w = worktree.clone();
                 w.id = inner.to_string();
                 return Ok((self.provider(&host)?, w));
@@ -627,6 +633,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_clone_lost_with_its_host_is_given_back() {
+        let w = world();
+        let p = provider(&w);
+        let wt = p.get(&request(&w, None)).await.unwrap();
+        std::fs::remove_dir_all(&wt.path).unwrap();
+        assert_eq!(
+            p.return_worktree(&wt).await.unwrap(),
+            ReturnOutcome::Returned
+        );
+    }
+
+    #[tokio::test]
     async fn a_lost_clone_comes_back_from_its_checkpoint() {
         let w = world();
         let p = provider(&w);
@@ -786,6 +804,16 @@ mod tests {
             ReturnOutcome::Returned
         );
         assert!(!remote.path.exists());
+
+        // Its host not connected: refused, never looked up in the local
+        // pool, where missing would read as given back.
+        let remote = r.get(&request(&w, Some("m1"))).await.unwrap();
+        r.unset_host(&HostId::from("m1"));
+        assert!(matches!(
+            r.return_worktree(&remote).await,
+            Err(CoreError::Backend(_))
+        ));
+        assert!(remote.path.exists());
         assert!(r.get(&request(&w, Some("m2"))).await.is_err());
     }
 }

@@ -125,6 +125,9 @@ impl From<EngineError> for ApiError {
                 "workspace_missing",
                 "the Project's workspace is not on this machine",
             ),
+            EngineError::Unreachable(m) => {
+                ApiError::new(StatusCode::CONFLICT, "host_unreachable", m)
+            }
             other => {
                 let message = other.to_string();
                 tracing::warn!(error = %message, "engine call failed");
