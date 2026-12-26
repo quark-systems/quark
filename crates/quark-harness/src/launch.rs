@@ -220,14 +220,22 @@ fn fill_argv(m: &HarnessManifest, template: &[String], vars: &LaunchVars) -> Vec
     // end-of-options; any other value is a neutral first line put above the
     // brief, for agents where `--` was not confirmed (or was shown not to
     // work). A brief embedded in a flag (`--prompt={prompt}`) is already one
-    // argument, and one that is the value of a preceding long flag must stay
-    // that flag's value, so neither is touched. A plain brief gets neither
-    // form, so its command line is exactly what the manifest says. This
-    // covers first launches, resumes and relaunches, which all go through
-    // here.
+    // argument, so it is untouched. A plain brief gets neither form, so its
+    // command line is exactly what the manifest says. This covers first
+    // launches, resumes and relaunches, which all go through here.
+    //
+    // The neutral first line applies even when a flag precedes the prompt:
+    // the preceding flag may be a boolean switch (`grok --always-approve
+    // {prompt}`), not one taking the brief as its value, and a prefixed
+    // brief is a harmless value for either. Only the `--` separator needs
+    // the preceding argument not to be a long flag, since a separator
+    // between a value-taking flag and its value would break the flag.
     if let Some(prompt) = vars.prompt.as_deref().filter(|p| p.starts_with('-')) {
         if let Some(at) = template.iter().position(|a| a == "{prompt}") {
-            if at == 0 || !template[at - 1].starts_with("--") {
+            let separator_blocked = m.launch.dash_prompt.as_deref() == Some("separator")
+                && at > 0
+                && template[at - 1].starts_with("--");
+            if !separator_blocked {
                 // The last match: the brief itself may be `--`.
                 if let Some(i) = out.iter().rposition(|a| a == prompt) {
                     match m.launch.dash_prompt.as_deref() {
@@ -437,9 +445,7 @@ mod tests {
                         }
                     }
                     let got = fill_argv(m, template, &v);
-                    if template[at] == "{prompt}"
-                        && (at == 0 || !template[at - 1].starts_with("--"))
-                    {
+                    if template[at] == "{prompt}" {
                         // A bare prompt must have a confirmed choice in
                         // the manifest, never a guess in code.
                         let form = m.launch.dash_prompt.as_deref().unwrap_or_else(|| {
@@ -504,6 +510,19 @@ mod tests {
             }
         }
         assert!(checked >= 10, "only {checked} commands take the prompt");
+    }
+
+    /// Grok's prompt follows the boolean `--always-approve`: the prefix
+    /// must still apply, through the public `argv()` path.
+    #[test]
+    fn grok_prefixes_a_dash_leading_brief_after_a_boolean_flag() {
+        let reg = ManifestRegistry::builtin();
+        let mut v = vars(None, None);
+        v.prompt = Some("--help".into());
+        assert_eq!(
+            argv(reg.get("grok").unwrap(), &v).last().unwrap(),
+            "Task:\n--help"
+        );
     }
 
     /// A manifest without `dash_prompt` (a person's older one) still
