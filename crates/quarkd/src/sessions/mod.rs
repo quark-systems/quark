@@ -412,6 +412,13 @@ impl Sessions {
         client
             .run(&format!("resize-window -t {window} -x {cols} -y {rows}"))
             .await?;
+        // On tmux 3.2 a resize through a control client defers the pane's
+        // tty size until the client's size is set to match, so the program
+        // keeps its old COLUMNS/LINES. Giving the client the new size
+        // makes tmux apply it and signal the program at once.
+        client
+            .run(&format!("refresh-client -C {cols}x{rows}"))
+            .await?;
         let mut panes = hub.panes.lock().unwrap();
         let p = panes.get_mut(&pane).ok_or(SessionError::NotFound)?;
         p.terminal.cols = cols;
