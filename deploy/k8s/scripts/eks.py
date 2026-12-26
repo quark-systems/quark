@@ -543,8 +543,9 @@ def wait_for_published(commit: str) -> dict[str, str]:
         if all(r.get("status") == "completed" for r in runs):
             sys.exit(
                 f"the images run for {commit[:12]} finished without publishing {missing}: {runs[0].get('html_url', page)}. "
-                f"Start the Images workflow by hand on main and wait about 20 minutes, or deploy the newest "
-                f"commit that already has images"
+                f"Open that run first and see why it stopped (a Trivy scan can stop an image unsigned, before it "
+                f"is published) before starting another. If it was a transient failure, start the Images workflow "
+                f"by hand on main and wait about 20 minutes, or deploy the newest commit that already has images"
             )
         if time.monotonic() > deadline:
             sys.exit(f"gave up waiting for CI to publish {missing} for {commit[:12]}: {page}")
