@@ -66,7 +66,7 @@ pub async fn ingest(
     body: &Value,
     id: Option<EventId>,
 ) -> Result<EventId> {
-    let binding = recorder.binding_of(&who.task, &who.generation).await?;
+    let binding = recorder.authorize(who).await?;
     let message = hook_message(&binding.hook_events, event, body)?;
     recorder
         .receive_as(
@@ -86,7 +86,7 @@ mod tests {
     #[tokio::test]
     async fn mapped_hooks_become_signals() {
         let (rec, log, _) = setup();
-        let who = WorkerIdentity::new("t1", "g2");
+        let who = WorkerIdentity::new("t1", "g2").with_token("tok-g2");
         let claude_stop = json!({ "hook_event_name": "Stop", "session_id": "abc" });
         ingest(&rec, &who, "Stop", &claude_stop, None)
             .await
@@ -113,7 +113,7 @@ mod tests {
     #[tokio::test]
     async fn report_hooks_carry_a_message() {
         let (rec, log, _) = setup();
-        let who = WorkerIdentity::new("t1", "g2");
+        let who = WorkerIdentity::new("t1", "g2").with_token("tok-g2");
         let body = json!({ "tool": "learned", "fact": "use cargo nextest" });
         ingest(&rec, &who, "Notify", &body, None).await.unwrap();
         let env: WorkerEnvelope = log.events()[0].decode().unwrap();
@@ -130,7 +130,7 @@ mod tests {
     #[tokio::test]
     async fn permission_hooks_carry_the_request() {
         let (rec, log, _) = setup();
-        let who = WorkerIdentity::new("t1", "g2");
+        let who = WorkerIdentity::new("t1", "g2").with_token("tok-g2");
         let asked = json!({
             "tool": "permission_asked",
             "request_id": "per_1",
@@ -195,7 +195,7 @@ mod tests {
     #[tokio::test]
     async fn unmapped_hooks_are_refused_and_retries_record_once() {
         let (rec, log, _) = setup();
-        let who = WorkerIdentity::new("t1", "g2");
+        let who = WorkerIdentity::new("t1", "g2").with_token("tok-g2");
         let err = ingest(&rec, &who, "PreCompact", &json!({}), None).await;
         assert!(matches!(err, Err(CoreError::Invalid(_))));
         let id = EventId::new();

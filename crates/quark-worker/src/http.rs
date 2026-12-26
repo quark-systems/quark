@@ -44,9 +44,24 @@ pub fn router(recorder: Arc<Recorder>) -> Router {
         .with_state(recorder)
 }
 
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    let v = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")?
+        .trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
+fn who(task: String, generation: String, headers: &HeaderMap) -> WorkerIdentity {
+    let w = WorkerIdentity::new(task, generation);
+    match bearer(headers) { Some(t) => w.with_token(t), None => w }
+}
+
 async fn mcp(
     State(recorder): State<Arc<Recorder>>,
     Path((task, generation)): Path<(String, String)>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let message: Value = match serde_json::from_slice(&body) {
@@ -59,7 +74,7 @@ async fn mcp(
                 .into_response()
         }
     };
-    let who = WorkerIdentity::new(task, generation);
+    let who = who(task, generation, &headers);
     match McpServer::new(recorder).handle(&who, message).await {
         Some(response) => Json(response).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
@@ -75,9 +90,11 @@ struct MemoryQuery {
 async fn memory(
     State(recorder): State<Arc<Recorder>>,
     Path((task, generation)): Path<(String, String)>,
+    headers: HeaderMap,
     Query(q): Query<MemoryQuery>,
 ) -> Response {
-    let who = WorkerIdentity::new(task, generation);
+    let who = who(task, generation, &headers);
+    if let Err(e) = recorder.authorize(&who).await { return reply(e); }
     let arg = |s: &Option<String>| {
         s.as_deref()
             .map(str::trim)
@@ -123,7 +140,7 @@ async fn hook(
             None => return reply(CoreError::Invalid("Idempotency-Key must be a UUID".into())),
         },
     };
-    let who = WorkerIdentity::new(task, generation);
+    let who = who(task, generation, &headers);
     match crate::hook::ingest(&recorder, &who, &event, &body, id).await {
         Ok(id) => Json(json!({ "id": id })).into_response(),
         Err(e) => reply(e),
@@ -136,8 +153,10 @@ async fn hook(
 async fn permission_answer(
     State(recorder): State<Arc<Recorder>>,
     Path((task, generation, request_id)): Path<(String, String, String)>,
+    headers: HeaderMap,
 ) -> Response {
-    let who = WorkerIdentity::new(task, generation);
+    let who = who(task, generation, &headers);
+    if let Err(e) = recorder.authorize(&who).await { return reply(e); }
     match recorder.binding_of(&who.task, &who.generation).await {
         Ok(binding) if binding.generation == who.generation => {}
         Ok(_) => return reply(CoreError::Refused("worker generation was replaced".into())),
@@ -150,13 +169,15 @@ async fn permission_answer(
 }
 
 fn reply(e: CoreError) -> Response {
-    let status = match e {
+    let status = if matches!(&e, CoreError::Refused(m) if m.starts_with("unauthorized")) {
+        StatusCode::UNAUTHORIZED
+    } else { match e {
         CoreError::Invalid(_) | CoreError::IllegalTransition(_) => StatusCode::BAD_REQUEST,
         CoreError::NotFound(_) => StatusCode::NOT_FOUND,
         CoreError::Refused(_) => StatusCode::CONFLICT,
         CoreError::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
         CoreError::Backend(_) | CoreError::Unreachable(_) => StatusCode::SERVICE_UNAVAILABLE,
-    };
+    } };
     (status, Json(json!({ "error": e.to_string() }))).into_response()
 }
 
@@ -181,9 +202,14 @@ mod tests {
     fn post(uri: &str, body: &str) -> Request<Body> {
         Request::post(uri)
             .header("content-type", "application/json")
+            .header("authorization", "Bearer tok-g2")
             .body(Body::from(body.to_string()))
             .unwrap()
     }
+    fn post_no_token(uri: &str, body: &str) -> Request<Body> {
+        Request::post(uri).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()
+    }
+    fn get(uri: &str) -> Request<Body> { Request::get(uri).header("authorization", "Bearer tok-g2").body(Body::empty()).unwrap() }
 
     #[tokio::test]
     async fn mcp_over_http() {
@@ -253,6 +279,7 @@ mod tests {
         let key = EventId::new().to_string();
         for _ in 0..2 {
             let req = Request::post("/hooks/t1/g2/Stop")
+                .header("authorization", "Bearer tok-g2")
                 .header("idempotency-key", &key)
                 .body(Body::empty())
                 .unwrap();
@@ -265,7 +292,7 @@ mod tests {
     async fn permission_answers_wait_for_the_plugin() {
         let (rec, _, _) = setup();
         let app = router(rec.clone());
-        let get = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
+        let get = |uri: &str| get(uri);
         assert_eq!(
             send(&app, get("/hooks/t1/g2/permission-answer/per_1"))
                 .await
@@ -314,7 +341,7 @@ mod tests {
         )
         .with_memory(Arc::new(Fixed));
         let app = router(Arc::new(rec));
-        let get = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
+        let get = |uri: &str| get(uri);
         let text = |res: Response| async move {
             let status = res.status();
             let b = axum::body::to_bytes(res.into_body(), usize::MAX)
@@ -339,5 +366,22 @@ mod tests {
         assert_eq!(s, StatusCode::NOT_FOUND);
         assert_eq!(log.events().len(), 2, "one memory.read per answer");
         assert_eq!(log.events()[0].payload["found"], 1);
+    }
+
+    #[tokio::test]
+    async fn token_required_for_new_generation_and_wrong_token_refused() {
+        let (rec, _, _) = setup();
+        let app = router(rec);
+        // no token -> tool error, not recorded
+        let (s, b) = send(&app, post_no_token("/mcp/t1/g2", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"report","arguments":{"state":"working"}}}"#)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(b["result"]["isError"], true);
+        // memory without token -> 401
+        assert_eq!(send(&app, Request::get("/memory/t1/g2").body(Body::empty()).unwrap()).await.0, StatusCode::UNAUTHORIZED);
+        // wrong token -> 401
+        let req = Request::get("/memory/t1/g2").header("authorization", "Bearer wrong").body(Body::empty()).unwrap();
+        assert_eq!(send(&app, req).await.0, StatusCode::UNAUTHORIZED);
+        // generation id alone (old g1) refused
+        let (s, _) = send(&app, get("/memory/t1/g1")).await; assert_eq!(s, StatusCode::CONFLICT);
     }
 }

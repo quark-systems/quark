@@ -423,7 +423,7 @@ impl StatusFile {
     pub fn new(path: impl Into<PathBuf>, who: WorkerIdentity) -> Self {
         Self {
             path: path.into(),
-            who,
+            who: who.via_file(),
             offset: 0,
             repo: None,
         }

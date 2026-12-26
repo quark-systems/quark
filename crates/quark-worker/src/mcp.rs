@@ -84,6 +84,9 @@ impl McpServer {
     }
 
     async fn call(&self, who: &WorkerIdentity, params: &Value) -> Result<Value, (i64, String)> {
+        if let Err(e) = self.recorder.authorize(who).await {
+            return Ok(tool_result(true, &e.to_string()));
+        }
         let name = params
             .get("name")
             .and_then(Value::as_str)
@@ -535,7 +538,7 @@ mod tests {
     async fn initialize_negotiates_a_version() {
         let (rec, _, _) = setup();
         let mcp = McpServer::new(rec);
-        let who = WorkerIdentity::new("t1", "g2");
+        let who = WorkerIdentity::new("t1", "g2").with_token("tok-g2");
         let r = mcp
             .handle(
                 &who,
@@ -559,7 +562,7 @@ mod tests {
     async fn notifications_get_no_answer() {
         let (rec, _, _) = setup();
         let mcp = McpServer::new(rec);
-        let who = WorkerIdentity::new("t1", "g2");
+        let who = WorkerIdentity::new("t1", "g2").with_token("tok-g2");
         let n = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
         assert!(mcp.handle(&who, n).await.is_none());
     }
@@ -569,7 +572,7 @@ mod tests {
         let (rec, _, _) = setup();
         let r = McpServer::new(rec)
             .handle(
-                &WorkerIdentity::new("t1", "g2"),
+                &WorkerIdentity::new("t1", "g2").with_token("tok-g2"),
                 req("tools/list", json!({})),
             )
             .await
@@ -605,6 +608,7 @@ mod tests {
             crate::recorder::Binding {
                 project: "p".into(),
                 generation: "g1".into(),
+                token_hash: None,
                 hook_events: BTreeMap::new(),
             },
         );
@@ -660,7 +664,7 @@ mod tests {
     async fn tool_calls_land_in_the_log() {
         let (rec, log, _) = setup();
         let mcp = McpServer::new(rec);
-        let who = WorkerIdentity::new("t1", "g2");
+        let who = WorkerIdentity::new("t1", "g2").with_token("tok-g2");
         let calls = [
             json!({ "name": "report", "arguments": { "state": "blocked", "note": "need a token" } }),
             json!({ "name": "ask", "arguments": { "question": "REST or gRPC?" } }),
@@ -709,7 +713,7 @@ mod tests {
         let mcp = McpServer::new(rec);
         let r = mcp
             .handle(
-                &WorkerIdentity::new("t1", "g2"),
+                &WorkerIdentity::new("t1", "g2").with_token("tok-g2"),
                 req("tools/call", json!({ "name": "done", "arguments": {} })),
             )
             .await
@@ -739,7 +743,7 @@ mod tests {
     async fn unknown_tools_and_methods_are_protocol_errors() {
         let (rec, _, _) = setup();
         let mcp = McpServer::new(rec);
-        let who = WorkerIdentity::new("t1", "g2");
+        let who = WorkerIdentity::new("t1", "g2").with_token("tok-g2");
         let r = mcp
             .handle(&who, req("tools/call", json!({ "name": "deploy" })))
             .await
@@ -828,7 +832,7 @@ mod tests {
             let mcp = mcp.clone();
             async move {
                 mcp.handle(
-                    &WorkerIdentity::new("t1", who),
+                    &WorkerIdentity::new("t1", who).with_token("tok-g2"),
                     req(
                         "tools/call",
                         json!({ "name": "artifact", "arguments": args }),
@@ -877,7 +881,7 @@ mod tests {
         ] {
             let r = mcp
                 .handle(
-                    &WorkerIdentity::new("t1", "g2"),
+                    &WorkerIdentity::new("t1", "g2").with_token("tok-g2"),
                     req("tools/call", json!({ "name": name, "arguments": args })),
                 )
                 .await
@@ -917,7 +921,7 @@ mod tests {
             let mcp = mcp.clone();
             async move {
                 mcp.handle(
-                    &WorkerIdentity::new("t1", who),
+                    &WorkerIdentity::new("t1", who).with_token("tok-g2"),
                     req("tools/call", json!({ "name": "recall", "arguments": args })),
                 )
                 .await
