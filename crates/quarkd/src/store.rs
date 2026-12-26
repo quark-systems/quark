@@ -32,6 +32,7 @@ mod coordinator;
 mod credentials;
 mod decisions;
 mod driver_asks;
+pub mod pairing;
 pub use driver_asks::{CREATE as DRIVER_CREATE, MAINTAIN as DRIVER_MAINTAIN};
 mod devices;
 mod failover;

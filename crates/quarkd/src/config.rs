@@ -45,11 +45,11 @@ pub struct Config {
     pub hosted: bool,
     /// How the hosted listener checks its callers.
     pub hosted_auth: crate::hosted_auth::HostedAuth,
-    /// `--hosted-allow-anyone-unsafe`: start a hosted listener with no
-    /// caller check anyway (warning at every start; secrets stay refused).
-    pub hosted_allow_anyone_unsafe: bool,
     /// Apple's push key, for notifications this quarkd sends itself.
     pub push_key: crate::own_push::PushKey,
+    /// `--hosted-address`: where other devices reach `hosted_listen`, told to
+    /// one being paired. Unset means this machine's Tailscale name.
+    pub hosted_address: Option<String>,
     /// Individual feature overrides (`Some(true)` disables, `Some(false)` forces on,
     /// `None` follows the default for hosted vs desktop mode).
     pub disable_keychain: Option<bool>,
@@ -112,7 +112,7 @@ impl Config {
             None => {}
         }
         let unchecked = self.hosted_listen.is_some()
-            && self.hosted_auth == crate::hosted_auth::HostedAuth::Unset;
+            && self.hosted_auth == crate::hosted_auth::HostedAuth::Open;
         match kind {
             Ok(_) if unchecked => Err(SecretsOff::HostedUnchecked),
             Ok(SecretsKind::Keychain) if self.is_hosted() => Err(SecretsOff::HostedMacos),
@@ -160,6 +160,10 @@ impl Config {
             local_paths: !hosted && !core,
             secrets: secrets.unwrap_or(SecretsKind::None),
             secrets_off: secrets.err(),
+            // A core's callers are checked by Quark Cloud's tokens.
+            pairing: !core
+                && self.hosted_listen.is_some()
+                && self.hosted_auth == crate::hosted_auth::HostedAuth::Paired,
         }
     }
 
@@ -250,8 +254,8 @@ mod tests {
             web_dir: None,
             hosted: false,
             hosted_auth: Default::default(),
-            hosted_allow_anyone_unsafe: false,
             push_key: Default::default(),
+            hosted_address: None,
             disable_keychain: None,
             disable_sandbox: None,
             disable_updates: None,
@@ -349,7 +353,7 @@ mod tests {
             ..config()
         };
         let unchecked = Config {
-            hosted_auth: HostedAuth::Unset,
+            hosted_auth: HostedAuth::Open,
             ..hosted.clone()
         };
         let core = Config {

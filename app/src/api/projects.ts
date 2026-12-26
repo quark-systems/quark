@@ -110,6 +110,8 @@ export interface Capabilities {
   secrets?: SecretsKind;
   /** Why none are kept, when `secrets` is `none`. */
   secrets_off?: SecretsOff | null;
+  /** Whether devices sign in to it with a code (`/v1/paired-devices`). */
+  pairing?: boolean;
 }
 
 export interface Health {

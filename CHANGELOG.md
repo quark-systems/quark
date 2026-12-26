@@ -10,25 +10,27 @@ page lists every merged pull request.
 
 ### Security
 
-- **Upgrade path — read first:** a `quarkd` started with `--hosted-listen` and
-  neither `--hosted-oidc-issuer`/`--hosted-oidc-audience` nor
-  `--hosted-trust-gateway` now **refuses to start** (loopback binds included),
-  instead of warning. Existing open setups stop at their next update until
-  their owner picks a way out. Add one of these to the start command:
-  `--hosted-oidc-issuer <url> --hosted-oidc-audience <client id>`, or
-  `--hosted-trust-gateway` only behind a gateway that checks every caller, or
-  `--hosted-allow-anyone-unsafe` (`QUARKD_HOSTED_ALLOW_ANYONE_UNSAFE=true`) to
-  start open anyway, with a warning at every start. Secrets stay refused
-  under the override. A hosted core (`--role core`) is unaffected: its
-  listener is behind the control plane's token gate. See
-  [Hosted listener](docs/engine/hosted-listener.md). Quark in a Kubernetes
-  workspace can now save secrets, since its gateway checks every caller.
+- **Your own Quark now asks each device to sign in.** A `quarkd` started with
+  `--hosted-listen` and nothing that checks its callers used to let in anyone
+  who could reach it. Now each device signs in once with a code: run
+  `quarkd pair` on the computer it runs on, and enter the code in the browser
+  page, in the desktop app, or in `quarkd connections add`. A signed-in device can
+  let in another, with a code or a QR code. Connections and `quarkd devices`
+  list the devices, and sign one out. **When you update:** every device is asked
+  for a code once. QuarkBar and the iPhone and iPad app can't enter one yet; to keep them
+  working until they can, start it with `--hosted-allow-anyone-unsafe`, which
+  checks nobody and warns at every start. `--hosted-oidc-issuer` and
+  `--hosted-trust-gateway` work as before, and a hosted core (`--role core`) is
+  unaffected. See [Hosted listener](docs/engine/hosted-listener.md). Quark in a
+  Kubernetes workspace can now save secrets, since its gateway checks every
+  caller.
 
 ### Fixed
 
 - Side chats answered by Kiro CLI work on machines whose Kiro settings name no engine, such as Quark Cloud runtimes. They failed with "Mode 'quark-side-chat' not found": Kiro's non-interactive default is its V2 engine, which cannot load the side chat's agent, so Quark now asks for V3.
 - A cancelled check is no longer read as a failure. A pull request whose newest run of a check was cancelled before it finished now shows its own "cancelled" state, does not merge, and is told to the worker in plain words: the cancellation says nothing about the change, and the check can be run again (no push is asked for). A run cancelled because a newer push or a newer run of the same check overtook it no longer counts at all: the newest run decides. A cancelled check on main no longer opens or closes a failing-main episode. A skipped check still lets a pull request merge while main is clear, but never counts as fixing a check that fails on main, and the refusal says when the failing check was skipped on the pull request.
 - Automatic merges no longer wait on Quark's own rebases, and main's own commits are no longer recorded as leftovers after a merge: each rebase Quark pushes is recorded (old head to new head) before the push, and the local-work check ignores worktrees still on those heads and commits on the base branch as last fetched from the forge.
+- `quarkd connections sign-in` on Linux keeps the sign-in. It was lost when the command ended.
 - Waking or recovering an OpenCode worker no longer starts a new conversation when the session check merely cannot tell — a locked or unreadable database, or a lost link. Quark asks again on later ticks for about a minute, resuming the same conversation if it becomes readable, and only then starts fresh, saying so in the task's log. Opening a paused worker's terminal is remembered, so ticks carry it through the wait. A session that is gone, or a relay too old to answer, still starts fresh at once.
 - OpenCode workers on a worker host no longer lose the host's own `OPENCODE_CONFIG_CONTENT` or `OPENCODE_CONFIG`: Quark first checks, in a session made as the worker's, whether each is set there, and uses the other variable (or neither, when it cannot tell) just as on its own machine.
 - An OpenCode worker that starts without Quark's tools — both `OPENCODE_CONFIG_CONTENT` and `OPENCODE_CONFIG` taken, or a worker host that could not say whether they are set — now shows a warning on the task instead of only in the log: it says the worker cannot use Quark's tools and Quark may not notice when it is busy or done, names the two variables, and says to unset one and start the worker again. It clears on the next launch that has the tools, and when the task finishes.

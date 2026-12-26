@@ -110,6 +110,136 @@ test("adding Quark Cloud signs in, keeps the window where it is, and offers to s
   expect(errors).toEqual([]);
 });
 
+/** A Quark that lets in only devices that signed in with BCDF-GHJK, at `origin`. */
+async function askingForCodes(page: Page, origin: string, signedIn: (headers: Record<string, string>) => boolean) {
+  const cors = { "access-control-allow-origin": "*", "access-control-allow-headers": "*" };
+  await page.route(`${origin}/v1/**`, (r) => {
+    if (r.request().method() === "OPTIONS") return r.fulfill({ status: 204, headers: cors });
+    if (!signedIn(r.request().headers())) return r.fulfill({ status: 401, json: { error: { code: "pairing_required", message: "pair it" } }, headers: cors });
+    return new URL(r.request().url()).pathname === "/v1/health"
+      ? r.fulfill({ json: { status: "ok", version: "0.6.0", api_version: 1, last_seq: 0, instance_id: "box" }, headers: cors })
+      : r.fulfill({ status: 404, json: { error: { code: "route_not_found" } }, headers: cors });
+  });
+}
+
+test("a page a Quark serves asks this browser for a code, and opens once it is right", async ({ page }) => {
+  const origin = "http://127.0.0.1:1421";
+  let paired: any = null;
+  await askingForCodes(page, origin, () => !!paired);
+  await page.route(`${origin}/v1/paired-devices/pair`, (r) => {
+    const body = r.request().postDataJSON();
+    if (body.code !== "bcdfghjk") return r.fulfill({ status: 400, json: { error: { code: "wrong_code", message: "that code doesn't work" } } });
+    paired = body;
+    return r.fulfill({ status: 201, json: { device: { id: "dev_1" } } });
+  });
+  await page.route(`${origin}/`, async (r) => {
+    const res = await r.fetch();
+    return r.fulfill({ response: res, body: (await res.text()).replace("<head>", '<head><meta name="quark-hosted" content="1">') });
+  });
+  await page.goto("/");
+  const ask = page.getByTestId("enter-code");
+  await expect(ask).toContainText("Sign in to 127.0.0.1:1421");
+  await expect(ask).toContainText("quarkd pair");
+  await expect(ask.getByTestId("pair-submit")).toBeDisabled();
+  await ask.getByTestId("pair-code").fill("XXXX-XXXX");
+  await ask.getByTestId("pair-submit").click();
+  await expect(ask).toContainText("That code doesn't work. It may have been used");
+  await expect(page.getByTestId("auth-expired-banner")).toHaveCount(0);
+  await ask.getByTestId("pair-code").fill("bcdfghjk");
+  await ask.getByTestId("pair-submit").click();
+  await expect(ask).toHaveCount(0);
+  expect(paired).toMatchObject({ kind: "browser" });
+  expect(paired.name).toMatch(/^Chrome on /);
+});
+
+test("the desktop app signs in with a code when adding an address, and again when it was signed out", async ({ page }) => {
+  const BOX = "http://127.0.0.1:7394";
+  await desktop(page, { connections: [local] });
+  await page.addInitScript(() => {
+    const w = window as any;
+    const invoke = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      const known = await invoke(cmd, args);
+      const key = `token ${args?.address}`;
+      if (cmd === "pairing_token") return localStorage.getItem(key);
+      if (cmd === "pairing_sign_out") { localStorage.removeItem(key); return null; }
+      if (cmd !== "pairing_pair") return known;
+      if (args.code !== "BCDF-GHJK") throw "That code doesn't work.";
+      localStorage.setItem(key, "qkd_1");
+      return "qkd_1";
+    };
+  });
+  let ended = false;
+  await askingForCodes(page, BOX, (h) => !ended && h.authorization === "Bearer qkd_1");
+  await open(page, "#/connections/add");
+  const dialog = page.getByTestId("add-connection");
+  await dialog.getByText("Another address").click();
+  await dialog.getByTestId("add-connection-address").fill(BOX);
+  await dialog.getByRole("button", { name: "Check and add" }).click();
+  const add = dialog.getByRole("button", { name: "Sign in and add" });
+  await expect(add).toBeDisabled();
+  await dialog.getByTestId("pair-code").fill("BCDF-GHJX");
+  await add.click();
+  await expect(dialog).toContainText("That code doesn't work.");
+  await dialog.getByTestId("pair-code").fill("BCDF-GHJK");
+  await add.click();
+  await expect(dialog).toContainText("127.0.0.1:7394: added");
+  ended = true;
+  await dialog.getByRole("button", { name: "Switch now" }).click();
+  const ask = page.getByTestId("enter-code");
+  await expect(ask).toContainText("Sign in to 127.0.0.1:7394");
+  ended = false;
+  await ask.getByTestId("pair-code").fill("BCDF-GHJK");
+  await ask.getByTestId("pair-submit").click();
+  await expect(ask).toHaveCount(0);
+  // Removing the connection ends its sign-in.
+  await page.goto("/#/connections");
+  await page.getByTestId(`connections-remove-daemon:${BOX}`).click();
+  await page.getByTestId("remove-connection").getByRole("button", { name: "Remove from this computer" }).click();
+  await expect.poll(() => calls(page, "pairing_sign_out")).toEqual([{ address: BOX }]);
+});
+
+test("a signed-in device lets in another with a code, sees it arrive, and signs it out", async ({ page }) => {
+  const cors = { "access-control-allow-origin": "*", "access-control-allow-methods": "*", "access-control-allow-headers": "*" };
+  const mac = { id: "dev_1", name: "Quark app on studio", kind: "desktop", paired_at: "2026-12-01T00:00:00Z", last_seen_at: "2026-12-01T00:00:00Z", current: true };
+  let devices: object[] = [mac];
+  await page.route(`${HERE}/v1/health`, async (r) => {
+    const res = await r.fetch();
+    return r.fulfill({ response: res, json: { ...await res.json(), capabilities: { pairing: true } } });
+  });
+  await page.route(`${HERE}/v1/paired-devices**`, (r) => r.fulfill({ json: devices, headers: cors }));
+  await page.route(`${HERE}/v1/paired-devices/**`, (r) => {
+    if (r.request().method() === "DELETE") { devices = [mac]; return r.fulfill({ status: 204, headers: cors }); }
+    if (r.request().method() === "OPTIONS") return r.fulfill({ status: 204, headers: cors });
+    return r.fulfill({ status: 201, headers: cors, json: { code: "BCDF-GHJK", expires_at: "2026-12-01T00:10:00Z", address: "https://box.tail1.ts.net",
+      link: "quark://pair?x", qr: { size: 21, path: "M0 0h7v1h-7z" } } });
+  });
+  await open(page, `#/connections/${encodeURIComponent(`daemon:${HERE}`)}`);
+  const section = page.getByTestId("signed-in-devices");
+  await expect(section).toContainText("This device");
+  await section.getByTestId("device-add").click();
+  const dialog = page.getByTestId("device-code");
+  await expect(dialog.getByTestId("device-code-value")).toHaveText("BCDF-GHJK");
+  await expect(dialog.getByTestId("device-qr")).toBeVisible();
+  devices = [{ ...mac, id: "dev_2", name: "Leo's iPhone", kind: "phone", current: false }, mac];
+  await expect(dialog).toContainText("Leo's iPhone is signed in");
+  await dialog.getByRole("button", { name: "Done" }).click();
+  await section.getByRole("button", { name: "Sign out Leo's iPhone" }).click();
+  await page.getByTestId("end-device").getByRole("button", { name: "Sign out", exact: true }).click();
+  await expect(section.getByTestId("device-dev_2")).toHaveCount(0);
+});
+
+test("a scanned link fills in the address and the code, and sends nothing by itself", async ({ page }) => {
+  await desktop(page, { connections: [local] });
+  await open(page);
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("quark:pair-code", { detail: { address: "https://box.tail1.ts.net", code: "BCDF-GHJK" } })));
+  const dialog = page.getByTestId("add-connection");
+  await expect(dialog.getByTestId("add-connection-address")).toHaveValue("https://box.tail1.ts.net");
+  await expect(dialog.getByTestId("pair-code")).toHaveValue("BCDF-GHJK");
+  await expect(dialog.getByRole("button", { name: "Sign in and add" })).toBeEnabled();
+  expect(await calls(page, "pairing_pair")).toEqual([]);
+});
+
 test("adding another address checks it first", async ({ page }) => {
   await page.route("http://127.0.0.1:7391/**", (r) => r.abort());
   await page.route("http://127.0.0.1:7393/v1/health", (r) => r.fulfill({ json: { version: "0.6.0", api_version: 1 }, headers: { "access-control-allow-origin": "*" } }));

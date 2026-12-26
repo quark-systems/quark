@@ -1,25 +1,43 @@
-// A device sign-in code that arrived by link (`quark://device?control=…&code=…`): kept until the
-// Connections screen shows its approve step.
+// Codes that arrived by link, kept until the Connections screen shows their step: a device to
+// approve on Quark Cloud (`quark://device?control=…&code=…`), or a Quark to sign this computer in
+// to (`quark://pair?address=…&code=…`).
 import { useSyncExternalStore } from "react";
 import { go } from "../nav";
-import { DEVICE_CODE_EVENT, type DeviceCodeLink } from "../remote";
+import { DEVICE_CODE_EVENT, type DeviceCodeLink, PAIR_EVENT, type PairLink } from "../remote";
 
-let pending: DeviceCodeLink | null = null;
-const listeners = new Set<() => void>();
-
-export function setDeviceCode(d: DeviceCodeLink | null) { pending = d; listeners.forEach((f) => f()); }
-export function useDeviceCode(): DeviceCodeLink | null {
-  return useSyncExternalStore((f) => { listeners.add(f); return () => { listeners.delete(f); }; }, () => pending);
+function held<T>() {
+  let value: T | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    set: (v: T | null) => { value = v; listeners.forEach((f) => f()); },
+    use: () => useSyncExternalStore((f) => { listeners.add(f); return () => { listeners.delete(f); }; }, () => value),
+  };
 }
+const device = held<DeviceCodeLink>();
+const pair = held<PairLink>();
+export const setDeviceCode = device.set;
+export const useDeviceCode = device.use;
+export const setPairLink = pair.set;
+export const usePairLink = pair.use;
 
-/** Opens the approve step when a link brings a code. Returns the unsubscribe. */
+/** Opens the right step when a link brings a code. Returns the unsubscribe. */
 export function watchDeviceLinks(): () => void {
-  const on = (e: Event) => {
+  const onDevice = (e: Event) => {
     const d = (e as CustomEvent<DeviceCodeLink>).detail;
     if (!d?.control || !d.code) return;
-    setDeviceCode(d);
+    device.set(d);
     go({ name: "connections" });
   };
-  window.addEventListener(DEVICE_CODE_EVENT, on);
-  return () => window.removeEventListener(DEVICE_CODE_EVENT, on);
+  const onPair = (e: Event) => {
+    const d = (e as CustomEvent<PairLink>).detail;
+    if (!d?.address || !d.code) return;
+    pair.set(d);
+    go({ name: "connections", id: "add" });
+  };
+  window.addEventListener(DEVICE_CODE_EVENT, onDevice);
+  window.addEventListener(PAIR_EVENT, onPair);
+  return () => {
+    window.removeEventListener(DEVICE_CODE_EVENT, onDevice);
+    window.removeEventListener(PAIR_EVENT, onPair);
+  };
 }

@@ -24,6 +24,7 @@ use super::MODULES;
         (name = "personas"),
         (name = "accounts"),
         (name = "hosts"),
+        (name = "paired-devices"),
         (name = "terminals"),
         (name = "coordinators"),
         (name = "events")

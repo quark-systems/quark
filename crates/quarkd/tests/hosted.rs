@@ -102,6 +102,7 @@ async fn hosted_listener_serves_app_blocks_cross_origin_and_hides_internal_route
             local_paths: false,
             secrets: quark_systems::SecretsKind::None,
             secrets_off: Some(quark_systems::SecretsOff::Disabled),
+            pairing: false,
         },
         github_connect_url: Some("/settings/github".into()),
         activity: Arc::new(ActivityTracker::new()),
@@ -109,6 +110,7 @@ async fn hosted_listener_serves_app_blocks_cross_origin_and_hides_internal_route
         shells: quarkd::shells::Shells::new(None),
         places: None,
         pressure_hold: None,
+        pairing: None,
     });
     let api_router = api::router_with_runtime(state, runtime, &[]);
     let hosted = quarkd::guard::hosted_router(api_router, Some(web.path().to_path_buf()));
@@ -340,6 +342,7 @@ async fn idle_probe_reports_busy_waiting_activity_and_next_due() {
         shells: quarkd::shells::Shells::new(None),
         places: None,
         pressure_hold: None,
+        pairing: None,
     });
 
     let now = OffsetDateTime::from_unix_timestamp(1_700_000_100).unwrap();
@@ -705,16 +708,19 @@ async fn hosted_listener_requires_a_valid_id_token_when_an_issuer_is_set() {
     )
     .unwrap();
     // The API echoes whether the token header got through.
-    let app = auth.apply(axum::Router::new().route(
-        "/v1/health",
-        axum::routing::get(|h: axum::http::HeaderMap| async move {
-            if h.contains_key("authorization") {
-                "leaked"
-            } else {
-                "ok"
-            }
-        }),
-    ));
+    let app = auth.apply(
+        axum::Router::new().route(
+            "/v1/health",
+            axum::routing::get(|h: axum::http::HeaderMap| async move {
+                if h.contains_key("authorization") {
+                    "leaked"
+                } else {
+                    "ok"
+                }
+            }),
+        ),
+        None,
+    );
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let call = |token: Option<String>| {
         let app = app.clone();
@@ -958,11 +964,13 @@ async fn only_hashed_assets_are_cached_for_a_year() {
 }
 
 #[tokio::test]
-async fn a_trusted_gateway_or_no_setting_lets_requests_through() {
+async fn a_trusted_gateway_or_the_unsafe_override_lets_requests_through() {
     use quarkd::hosted_auth::HostedAuth;
-    for auth in [HostedAuth::TrustGateway, HostedAuth::Unset] {
-        let app = auth
-            .apply(axum::Router::new().route("/v1/health", axum::routing::get(|| async { "ok" })));
+    for auth in [HostedAuth::TrustGateway, HostedAuth::Open] {
+        let app = auth.apply(
+            axum::Router::new().route("/v1/health", axum::routing::get(|| async { "ok" })),
+            None,
+        );
         let res = app
             .oneshot(Request::get("/v1/health").body(Body::empty()).unwrap())
             .await

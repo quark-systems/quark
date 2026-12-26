@@ -12,6 +12,9 @@
 //! take turns locking each other out and macOS would ask for the login
 //! password each time, "Always Allow" or not.
 //!
+//! On Linux they are always in that file: a machine reached over SSH often has
+//! no keyring that is unlocked, and the CLI has nobody to ask.
+//!
 //! `QUARK_DEV_SECRETS` overrides that for development: `keychain` or `file`.
 
 use std::collections::BTreeMap;
@@ -30,7 +33,8 @@ pub trait Secrets: Send + Sync {
     fn delete(&self, account: &str) -> Result<(), String>;
 }
 
-/// The login Keychain (Credential Manager on Windows; in memory elsewhere).
+/// The login Keychain (Credential Manager on Windows; on Linux in memory
+/// only, so [`default_secrets`] uses the file there).
 #[derive(Default)]
 pub struct KeychainSecrets;
 
@@ -74,7 +78,8 @@ impl Secrets for KeychainSecrets {
     }
 }
 
-/// Development only: `<dir>/dev-secrets.json`, mode 0600. Callers hold the
+/// `<dir>/dev-secrets.json`, mode 0600: for macOS builds no team signed, and
+/// on Linux. Callers hold the
 /// store's lock around a read-modify-write that must not race.
 pub struct FileSecrets {
     path: PathBuf,
@@ -187,12 +192,15 @@ fn team_signed() -> bool {
     true
 }
 
-/// The Keychain, or the dev file for a macOS build no team signed (see the
+/// Whether [`KeychainSecrets`] outlives the process here.
+const HAS_KEYCHAIN: bool = cfg!(any(target_os = "macos", windows));
+
+/// The Keychain, or the file on Linux and for a macOS build no team signed (see the
 /// module's notes). Pass `cfg!(debug_assertions)` as `dev_build`, so signed
 /// release builds ignore `QUARK_DEV_SECRETS=file`.
 pub fn default_secrets(store_dir: impl Into<PathBuf>, dev_build: bool) -> Box<dyn Secrets> {
     let wanted = std::env::var("QUARK_DEV_SECRETS").ok();
-    if use_file(wanted.as_deref(), dev_build, team_signed()) {
+    if !HAS_KEYCHAIN || use_file(wanted.as_deref(), dev_build, team_signed()) {
         Box::new(FileSecrets::new(store_dir))
     } else {
         Box::new(KeychainSecrets)
@@ -223,6 +231,18 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    /// The `keyring` crate's Linux store is in memory: a sign-in would be lost
+    /// when the command that made it ends.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sign_in_on_linux_outlives_the_process() {
+        let d = tempfile::tempdir().unwrap();
+        default_secrets(d.path(), false).set("a", "s").unwrap();
+        assert!(d.path().join(DEV_FILE).exists());
+        let again = default_secrets(d.path(), false);
+        assert_eq!(again.get("a").unwrap().as_deref(), Some("s"));
     }
 
     // These never open the real Keychain: a test binary is a new signature

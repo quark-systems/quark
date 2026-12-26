@@ -10,6 +10,8 @@ use axum::Json;
 use base64::Engine as _;
 use quark_systems::{CreateShell, ErrorBody, Event, Terminal, TerminalInput, TerminalResize};
 
+use crate::pairing::Access;
+
 use super::{db, ApiError, AppState};
 use crate::runtime::DaemonRuntime;
 use crate::sessions::{ControlError, SessionError};
@@ -200,13 +202,17 @@ pub async fn close_shell(
 )]
 pub async fn stream_shell(
     ws: axum::extract::ws::WebSocketUpgrade,
+    access: Option<Extension<Access>>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
 ) -> Result<axum::response::Response, ApiError> {
     let (session, size, output) = rt.shells.attach(&id).await?;
     Ok(ws.on_upgrade(move |socket| async move {
-        if let Err(e) = run_shell_stream(socket, rt, session, size, output).await {
-            tracing::debug!(error = %e, "shell stream closed");
+        tokio::select! {
+            r = run_shell_stream(socket, rt, session, size, output) => if let Err(e) = r {
+                tracing::debug!(error = %e, "shell stream closed");
+            },
+            () = Access::ended(access.map(|Extension(a)| a)) => {}
         }
     }))
 }

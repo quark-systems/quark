@@ -110,6 +110,9 @@ pub struct DaemonRuntime {
     /// Why new workers wait on this machine's overload, from the
     /// dispatcher's own gate (with its hysteresis and Start anyway).
     pub pressure_hold: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// Sign-in for devices that reach the hosted listener; `None` when there
+    /// is no such listener or something else checks its callers.
+    pub pairing: Option<Arc<crate::pairing::Pairing>>,
 }
 
 impl Default for DaemonRuntime {
@@ -125,6 +128,7 @@ impl Default for DaemonRuntime {
             shells: crate::shells::Shells::new(None),
             places: None,
             pressure_hold: None,
+            pairing: None,
         }
     }
 }

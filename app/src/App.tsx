@@ -41,7 +41,7 @@ export function App() {
   const caps = useCapabilities();
   // Nothing to show from this connection: its page says so, except on the screens that don't need it.
   const down = useDown();
-  const downPage = down && !(down === "signed_out" && isHostedPage()) && !APART.has(route.name) ? down : null;
+  const downPage = down && !(down === "signed_out" && isHostedPage()) && (!APART.has(route.name) || (down === "needs_code" && isHostedPage())) ? down : null;
   useEffect(watchDeviceLinks, []);
   useEffect(() => { if (health) { void checkFirstRun(); void loadTelemetry(); } }, [health]);
   useEffect(() => { screen(location.hash); }, [route.name]);

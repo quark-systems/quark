@@ -112,11 +112,61 @@ pub async fn remote_device_approve(
     cloud.device_approve(&control, &user_code).await
 }
 
+/// Sign-ins to a person's own Quark at its address, kept as the Cloud ones are.
+pub struct Pairings {
+    store: quark_client::Store,
+    secrets: Box<dyn quark_client::Secrets>,
+}
+
+pub fn pairings() -> Pairings {
+    let store = quark_client::Store::open_default();
+    let secrets = quark_client::default_secrets(store.dir(), cfg!(debug_assertions));
+    Pairings { store, secrets }
+}
+
+/// Trades a code from `quarkd pair` for this computer's sign-in to `address`.
+#[tauri::command]
+pub async fn pairing_pair(
+    pairings: tauri::State<'_, Pairings>,
+    address: String,
+    code: String,
+) -> Result<String, String> {
+    let name = quark_client::cloud::device_name("Quark app");
+    quark_client::pairing::pair(
+        &pairings.store,
+        &*pairings.secrets,
+        &address,
+        &code,
+        &name,
+        "desktop",
+    )
+    .await
+}
+
+/// This computer's token for `address`, or null when it hasn't signed in.
+#[tauri::command]
+pub async fn pairing_token(
+    pairings: tauri::State<'_, Pairings>,
+    address: String,
+) -> Result<Option<String>, String> {
+    quark_client::pairing::token(&*pairings.secrets, &address)
+}
+
+#[tauri::command]
+pub async fn pairing_sign_out(
+    pairings: tauri::State<'_, Pairings>,
+    address: String,
+) -> Result<(), String> {
+    quark_client::pairing::sign_out(&pairings.store, &*pairings.secrets, &address).await
+}
+
 /// `quark://device?control=…&code=…` (a device sign-in QR code): the script
-/// that hands it to the page, which opens Quark Cloud's approve step.
+/// that hands it to the page, which opens Quark Cloud's approve step. And
+/// `quark://pair?address=…&code=…` (from `quarkd pair`), which opens Add
+/// connection with both filled in; nothing is sent until the person says so.
 pub fn device_link_script(url: &str) -> Option<String> {
     let u = url::Url::parse(url).ok()?;
-    if u.scheme() != "quark" || u.host_str() != Some("device") {
+    if u.scheme() != "quark" {
         return None;
     }
     let get = |k: &str| {
@@ -124,10 +174,20 @@ pub fn device_link_script(url: &str) -> Option<String> {
             .find(|(n, _)| n == k)
             .map(|(_, v)| v.into_owned())
     };
-    let detail = serde_json::json!({"control": get("control")?, "code": get("code")?});
+    let (event, detail) = match u.host_str()? {
+        "device" => (
+            "quark:device-code",
+            serde_json::json!({"control": get("control")?, "code": get("code")?}),
+        ),
+        "pair" => (
+            "quark:pair-code",
+            serde_json::json!({"address": get("address")?, "code": get("code")?}),
+        ),
+        _ => return None,
+    };
     // JSON is a JS literal, so the values cannot break out of it.
     Some(format!(
-        "window.dispatchEvent(new CustomEvent('quark:device-code', {{ detail: {detail} }}))"
+        "window.dispatchEvent(new CustomEvent('{event}', {{ detail: {detail} }}))"
     ))
 }
 
@@ -145,6 +205,11 @@ mod tests {
         let evil = device_link_script("quark://device?control=x&code=%27%29%3Balert%281%29%2F%2F")
             .unwrap();
         assert!(evil.contains(r#""code":"');alert(1)//""#), "{evil}");
+        let pair =
+            device_link_script("quark://pair?address=https%3A%2F%2Fbox.example&code=BCDF-GHJK")
+                .unwrap();
+        assert!(pair.contains("quark:pair-code") && pair.contains("https://box.example"));
+        assert!(device_link_script("quark://pair?code=x").is_none());
         assert!(device_link_script("quark://open/p/x").is_none());
         assert!(device_link_script("quark://device?code=x").is_none());
     }

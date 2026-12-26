@@ -2,7 +2,7 @@
 // `applyEvent`, a pure function, so replays after a reconnect are idempotent.
 import { useMemo, useSyncExternalStore } from "react";
 import {
-  Account, AccountQuotaChanged, api, ApiError, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, Capabilities, ConnectionKind, connectionKind, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, NotAvailable, Notice, Preferences, Project, PullRequest,
+  Account, AccountQuotaChanged, api, ApiError, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, Capabilities, ConnectionKind, connectionKind, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, needsCode, NotAvailable, Notice, Preferences, Project, PullRequest,
   COMMENT_THREAD_ANCHOR, ISSUE_DRAFT_ANCHOR, OutboxMessage, ReviewUpdated, setAuthExpiredHandler, setSavingHandler, setWorkspaceAsleepHandler, SideChat, socketTo, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, WorkspaceAsleepError,
 } from "./api";
 
@@ -12,6 +12,8 @@ export interface AppState {
   /** A snapshot of the Cluster is being saved: it is away for some seconds, and what is sent now waits for it. */
   saving: boolean;
   authExpired: boolean;
+  /** With `authExpired`: this device signs in with a code from `quarkd pair`. */
+  codeNeeded: boolean;
   instanceId: string | null;
   lastSeq: number;
   error: string | null;
@@ -79,7 +81,7 @@ export interface AppState {
 export const NOTICES_KEPT = 50;
 
 export const initialState: AppState = {
-  connected: false, asleep: false, saving: false, authExpired: false, instanceId: null, lastSeq: 0, error: null, health: null,
+  connected: false, asleep: false, saving: false, authExpired: false, codeNeeded: false, instanceId: null, lastSeq: 0, error: null, health: null,
   projects: {}, tasks: {}, reviewers: {}, decisions: {}, rules: {}, memoryProposals: {}, artifacts: {}, artifactComments: {}, chat: {}, outbox: {}, transcripts: {}, taskActivity: {}, dispatch: {},
   pullRequests: {}, prsAvailable: null, prActivity: {}, merges: {},
   accounts: {}, accountOrder: [], accountsAvailable: null,
@@ -117,6 +119,7 @@ export function effectiveCapabilities(health: Health | null, kind: ConnectionKin
     local_paths: (c.local_paths ?? true) && kind === "local" && !health?.hosted,
     secrets: c.secrets ?? (c.keychain === false ? "none" : "keychain"),
     ...(c.secrets_off ? { secrets_off: c.secrets_off } : {}),
+    ...(c.pairing ? { pairing: true } : {}),
   };
 }
 
@@ -829,13 +832,13 @@ function wentBack(health: Health): boolean {
 }
 
 /** Pause event stream and polling when auth fails (401). */
-export function markAuthExpired() {
+export function markAuthExpired(code: string | null = null) {
   generation++;
   clearReconnectTimer();
   const sock = ws;
   ws = null;
   sock?.close();
-  set({ authExpired: true, connected: false });
+  set({ authExpired: true, codeNeeded: needsCode(code), connected: false });
 }
 
 /** Pause event stream and polling when the workspace goes to sleep (503 + ASLEEP_HEADER). */

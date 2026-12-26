@@ -25,6 +25,24 @@ pub enum Action {
     },
     /// Sign out of a Quark Cloud on this computer (every client shares it).
     SignOut { control: String },
+    /// Add a Quark at its own address, or sign in to it again. When it asks
+    /// for a code, get one with `quarkd pair` on the computer it runs on.
+    Add {
+        /// Such as https://machine.tailnet.ts.net
+        address: String,
+        /// The code [default: asked for when that Quark wants one]
+        #[arg(long)]
+        code: Option<String>,
+        /// What to call it here.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Remove a Quark at its own address, and end this computer's sign-in to
+    /// it. Every client on this computer shares both.
+    Remove {
+        /// The connection's id or name
+        connection: String,
+    },
     /// Ask a connection for its health, the way the app would reach it.
     Check {
         /// The connection's id or name [default: local]
@@ -33,9 +51,93 @@ pub enum Action {
     },
 }
 
+fn secrets(store: &Store) -> Box<dyn quark_client::Secrets> {
+    quark_client::default_secrets(store.dir(), cfg!(debug_assertions))
+}
+
 fn cloud(store: &Store) -> Cloud {
-    let secrets = quark_client::default_secrets(store.dir(), cfg!(debug_assertions));
-    Cloud::new(store.clone(), secrets, true)
+    Cloud::new(store.clone(), secrets(store), true)
+}
+
+/// `GET /v1/health` at `address`, with `token` when there is one.
+async fn health(address: &str, token: Option<String>) -> anyhow::Result<reqwest::Response> {
+    let mut req = quark_client::http_builder()
+        .build()?
+        .get(format!("{}/v1/health", address.trim_end_matches('/')));
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    req.timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .with_context(|| format!("reaching {address}; is it running?"))
+}
+
+/// Whether a refusal asks this computer to sign in with a code.
+fn asks_for_code(status: reqwest::StatusCode, body: &serde_json::Value) -> bool {
+    status == reqwest::StatusCode::UNAUTHORIZED
+        && matches!(
+            body["error"]["code"].as_str(),
+            Some("pairing_required" | "device_signed_out")
+        )
+}
+
+async fn add(
+    store: &Store,
+    address: &str,
+    code: Option<String>,
+    name: Option<String>,
+) -> anyhow::Result<()> {
+    let address = quark_client::pairing::parse_address(address).map_err(anyhow::Error::msg)?;
+    let secrets = secrets(store);
+    let token = quark_client::pairing::token(&*secrets, &address).map_err(anyhow::Error::msg)?;
+    let res = health(&address, token).await?;
+    let status = res.status();
+    let body: serde_json::Value = res.json().await.unwrap_or_default();
+    if asks_for_code(status, &body) {
+        let code = match code {
+            Some(c) => c,
+            None => {
+                eprint!("Code (from `quarkd pair` on the computer it runs on): ");
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                line
+            }
+        };
+        let device = quark_client::cloud::device_name("Quark CLI");
+        quark_client::pairing::pair(store, &*secrets, &address, code.trim(), &device, "cli")
+            .await
+            .map_err(anyhow::Error::msg)?;
+        println!("Signed in to {address}.");
+    } else if !status.is_success() || body["version"].as_str().is_none() {
+        bail!("{address} answered {status}, not as a Quark does");
+    }
+    let id = quark_client::pairing::account(&address);
+    let old = store.get(&id)?;
+    let mut extra = old.as_ref().map(|c| c.extra.clone()).unwrap_or_default();
+    if let Some(n) = &name {
+        extra.insert("custom_name".into(), n.clone().into());
+    }
+    let host = address.split("://").nth(1).unwrap_or(&address).to_string();
+    store.upsert(Connection {
+        id: id.clone(),
+        kind: ConnectionKind::Local,
+        name: name
+            .or_else(|| old.as_ref().map(|c| c.name.clone()))
+            .unwrap_or(host),
+        address,
+        control: None,
+        cluster: None,
+        last_used: old.map(|c| c.last_used).unwrap_or_default(),
+        state: Some(quark_client::store::ConnectionState {
+            signed_in: Some(true),
+            updated_at: Some(now()),
+            ..Default::default()
+        }),
+        extra,
+    })?;
+    println!("Added {id}.");
+    Ok(())
 }
 
 fn now() -> String {
@@ -140,6 +242,26 @@ pub async fn run(action: Action) -> anyhow::Result<()> {
                 .map_err(anyhow::Error::msg)?;
             println!("Signed out of {control} on this computer.");
         }
+        Action::Add {
+            address,
+            code,
+            name,
+        } => add(&store, &address, code, name).await?,
+        Action::Remove { connection } => {
+            let Some(c) = find(&store.list()?, &connection) else {
+                bail!("no connection {connection:?}; `quarkd connections list` shows them");
+            };
+            if !c.id.starts_with("daemon:") {
+                bail!(
+                    "only a Quark at its own address is removed here; use sign-out for Quark Cloud"
+                );
+            }
+            quark_client::pairing::sign_out(&store, &*secrets(&store), &c.address)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            store.remove(&c.id)?;
+            println!("Removed {} from this computer.", c.name);
+        }
         Action::Check { connection } => {
             let list = store.list()?;
             let c = match find(&list, &connection) {
@@ -168,21 +290,22 @@ pub async fn run(action: Action) -> anyhow::Result<()> {
                 (ConnectionKind::Hosted, _, _) => {
                     bail!("a hosted workspace is reached through its own sign-in page for now")
                 }
+                _ if c.id.starts_with("daemon:") => (
+                    c.address.clone(),
+                    quark_client::pairing::token(&*secrets(&store), &c.address)
+                        .map_err(anyhow::Error::msg)?,
+                ),
                 _ => (c.address.clone(), None),
             };
-            let mut req = quark_client::http_builder()
-                .build()?
-                .get(format!("{}/v1/health", address.trim_end_matches('/')));
-            if let Some(t) = token {
-                req = req.bearer_auth(t);
-            }
-            let res = req
-                .timeout(std::time::Duration::from_secs(15))
-                .send()
-                .await
-                .with_context(|| format!("reaching {} at {address}; is it running?", c.name))?;
+            let res = health(&address, token).await?;
             let status = res.status();
             let body: serde_json::Value = res.json().await.unwrap_or_default();
+            if asks_for_code(status, &body) {
+                bail!(
+                    "{} wants this computer to sign in: `quarkd connections add {address}`",
+                    c.name
+                );
+            }
             if !status.is_success() {
                 bail!("{} answered {status}", c.name);
             }
