@@ -914,7 +914,7 @@ mod tests {
 
     #[test]
     fn auth_status_never_clears_the_hold() {
-        let _guard = THROTTLE_TEST.lock().unwrap();
+        let _guard = THROTTLE_TEST.lock().unwrap_or_else(|e| e.into_inner());
         record_throttle(
             &["api", "repos/o/r"],
             &answer(false, "HTTP 429: rate limit"),
@@ -948,7 +948,7 @@ mod tests {
 
     #[test]
     fn a_guess_never_shortens_a_learned_hold_and_graphql_clears_only_graphql() {
-        let _guard = THROTTLE_TEST.lock().unwrap();
+        let _guard = THROTTLE_TEST.lock().unwrap_or_else(|e| e.into_inner());
         // A learned 40 minute hold on core.
         {
             let mut t = throttle().lock().unwrap();
@@ -1025,7 +1025,17 @@ mod tests {
             .unwrap();
         assert!(!a.ok);
         assert!(!a.rate_limited);
-        assert!(a.help.is_some(), "a real sign-out still gives help");
+        // The sign-out words stay visible (help itself depends on
+        // whether a token is in the environment, as in CI).
+        assert!(a.error().contains("not logged in"), "{}", a.error());
+        assert!(wants_sign_in(&answer(
+            false,
+            "You are not logged in to GitHub, run gh auth login"
+        )));
+        assert!(!wants_sign_in(&answer(
+            false,
+            "gh: HTTP 403: API rate limit exceeded for user ID 1"
+        )));
     }
 
     #[cfg(unix)]
@@ -1033,7 +1043,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn a_click_goes_first_during_a_hold() {
         use std::os::unix::fs::PermissionsExt;
-        let _guard = THROTTLE_TEST.lock().unwrap();
+        let _guard = THROTTLE_TEST.lock().unwrap_or_else(|e| e.into_inner());
         throttle().lock().unwrap().holds.clear();
         // A 40 minute GraphQL hold.
         throttle().lock().unwrap().holds.insert(
@@ -1074,7 +1084,7 @@ mod tests {
 
     #[test]
     fn a_guess_on_an_expired_learned_hold_looks_up_the_reset_again() {
-        let _guard = THROTTLE_TEST.lock().unwrap();
+        let _guard = THROTTLE_TEST.lock().unwrap_or_else(|e| e.into_inner());
         throttle().lock().unwrap().holds.insert(
             Resource::Core,
             Hold {
