@@ -32,6 +32,22 @@ use quark_systems::{
 };
 use serde::{Deserialize, Serialize};
 
+/// What a worker's worktree holds past a pull request's head.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalWork {
+    /// Subjects of local commits whose content is not on the head,
+    /// oldest first. A rebase that only rewrote commit ids counts as
+    /// nothing: comparison is by patch, not by id.
+    pub commits: Vec<String>,
+    /// Uncommitted or untracked changes in the worktree. Mentioned to
+    /// the coordinator, never a reason to hold a merge.
+    pub uncommitted: bool,
+    /// Whether the commits or the tree could not be told: the head was
+    /// not fetched and could not be, or git failed. A hold must wait
+    /// and say so rather than assume nothing is there.
+    pub unknown: bool,
+}
+
 /// Addresses one engine workspace (a Project's home). Location-neutral so a
 /// cloud runtime can become another kind of location later.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -592,16 +608,16 @@ pub trait EngineAdapter: Send + Sync {
         self.pull_request_merged(ws, task_id, url).await
     }
 
-    /// Subjects of `task`'s local commits that are not on `head_sha` (the
-    /// pull request's head), oldest first. Empty when the worker has no
-    /// worktree or no commits past the head.
-    async fn local_commits_not_on_head(
+    /// What `task`'s worktree holds past the pull request's `head_sha`:
+    /// commits whose content is not on the head, whether the tree is
+    /// dirty, and whether either could not be told.
+    async fn local_work(
         &self,
         _ws: &WorkspaceRef,
         _task_id: &str,
         _head_sha: &str,
-    ) -> Result<Vec<String>, EngineError> {
-        Ok(Vec::new())
+    ) -> Result<LocalWork, EngineError> {
+        Ok(LocalWork::default())
     }
 
     /// Standing approval held an automatic merge of `url`: tell the
@@ -1239,8 +1255,8 @@ pub struct StubEngine {
     screens: Mutex<HashMap<String, String>>,
     /// Steering messages per engine task id, for `messages`.
     steers: Mutex<HashMap<String, Vec<TaskMessage>>>,
-    /// Local commit subjects past the head, per engine task id.
-    local_commits: Mutex<HashMap<String, Vec<String>>>,
+    /// Local work past the head, per engine task id.
+    local_work: Mutex<HashMap<String, LocalWork>>,
 }
 
 impl StubEngine {
@@ -1261,12 +1277,20 @@ impl StubEngine {
         self.steers.lock().unwrap().insert(task_id.into(), messages);
     }
 
+    /// Local work past the pull request's head, for `task_id`.
+    pub fn set_local_work(&self, task_id: &str, work: LocalWork) {
+        self.local_work.lock().unwrap().insert(task_id.into(), work);
+    }
+
     /// Local commits past the pull request's head, for `task_id`.
     pub fn set_local_commits(&self, task_id: &str, commits: Vec<String>) {
-        self.local_commits
-            .lock()
-            .unwrap()
-            .insert(task_id.into(), commits);
+        self.set_local_work(
+            task_id,
+            LocalWork {
+                commits,
+                ..Default::default()
+            },
+        );
     }
 
     /// What `task_id`'s worker's screen shows.
@@ -1713,14 +1737,14 @@ impl EngineAdapter for StubEngine {
         })
     }
 
-    async fn local_commits_not_on_head(
+    async fn local_work(
         &self,
         _ws: &WorkspaceRef,
         task_id: &str,
         _head_sha: &str,
-    ) -> Result<Vec<String>, EngineError> {
+    ) -> Result<LocalWork, EngineError> {
         Ok(self
-            .local_commits
+            .local_work
             .lock()
             .unwrap()
             .get(task_id)

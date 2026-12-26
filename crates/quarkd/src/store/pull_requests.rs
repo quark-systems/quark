@@ -1138,9 +1138,38 @@ impl Store {
     }
 
     /// Records that the coordinator was told the pull request merged.
+    /// Pull request ids carrying leftovers, for the PR center to clear
+    /// once the leftovers have been made.
+    pub fn leftovers_ids(&self) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id FROM pull_requests WHERE leftovers IS NOT NULL AND leftovers <> '' ORDER BY created_at, id",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            Ok(ids)
+        })
+    }
+
+    /// Clears a pull request's leftovers: the messages were answered and
+    /// the commits landed or were pushed, or the task was cancelled, so
+    /// its task may finish.
+    pub fn clear_merge_left(&self, id: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "UPDATE pull_requests SET leftovers = NULL WHERE id = ?1",
+                params![id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Records what a pull request that landed anyway left behind, so
-    /// [`TASK_LANDED`] does not finish its task. Once set, it stays: the
-    /// leftovers are the coordinator's to make, not the projection's.
+    /// [`TASK_LANDED`] does not finish its task. Cleared by
+    /// [`Store::clear_merge_left`] once the leftovers have been made.
     pub fn mark_merge_left(&self, id: &str, left: &str) -> Result<()> {
         self.write(|tx, _| {
             tx.execute(

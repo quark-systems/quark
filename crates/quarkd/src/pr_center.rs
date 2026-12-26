@@ -83,6 +83,9 @@ pub struct PrCenter {
     /// Holds on automatic merges, by `(pull request id, head sha)`: when
     /// the hold first appeared and whether the coordinator was told.
     holds: Mutex<HashMap<(String, String), Hold>>,
+    /// `(pull request id, head sha)` whose uncommitted changes the
+    /// coordinator was already told of.
+    mentioned_uncommitted: Mutex<HashSet<(String, String)>>,
     /// [`HOLD_REPORT_AFTER`], unless set otherwise.
     hold_report_after: Duration,
 }
@@ -92,6 +95,29 @@ pub struct PrCenter {
 struct Hold {
     since: Instant,
     reported: bool,
+}
+
+/// What stands between an automatic merge and the merge.
+#[derive(Debug, Default)]
+struct MergeHolds {
+    /// Reasons the merge must wait: unanswered messages, local commits
+    /// past the head, or a check that could not be made.
+    blocking: Vec<String>,
+    /// Uncommitted changes in the worktree: mentioned, not held for.
+    uncommitted: bool,
+    /// A check (messages or local work) could not be made.
+    unknown: bool,
+}
+
+impl MergeHolds {
+    /// The reasons to name when a merge lands with work left.
+    fn left(&self) -> Vec<String> {
+        let mut left = self.blocking.clone();
+        if self.uncommitted {
+            left.push("uncommitted changes in the worktree".to_string());
+        }
+        left
+    }
 }
 
 impl PrCenter {
@@ -105,6 +131,7 @@ impl PrCenter {
             flagged: Mutex::default(),
             told: Mutex::default(),
             holds: Mutex::default(),
+            mentioned_uncommitted: Mutex::default(),
             hold_report_after: HOLD_REPORT_AFTER,
         }
     }
@@ -147,8 +174,10 @@ impl PrCenter {
             }
         }
         // merged_outside first: a merge that lands with leftovers marks
-        // them, so finish_landed does not finish its task.
+        // them, so finish_landed does not finish its task; then clear
+        // leftovers whose work has been made, before finishing.
         self.merged_outside().await;
+        self.clear_leftovers().await;
         self.finish_landed().await;
         self.coordinator_merges().await;
         self.stranded().await;
@@ -190,7 +219,7 @@ impl PrCenter {
             // The pull request landed anyway (a person merged it, or it
             // merged on the forge): name what the worker still has open,
             // so the coordinator hears of it instead of the work vanishing.
-            let left = self.merge_holds(&owner).await;
+            let left = self.merge_holds(&owner).await.left();
             if !left.is_empty() {
                 let store = self.store.clone();
                 let id = pr.id.clone();
@@ -604,18 +633,24 @@ impl PrCenter {
 
     /// Whether `owner`'s automatic merge may go ahead: nothing holds it.
     /// A hold that has lasted [`Self::hold_report_after`] is reported to
-    /// the coordinator once; the merge still waits.
+    /// the coordinator once; the merge still waits. A check that cannot
+    /// be made (reading messages or the worktree failed) also waits.
     async fn holds_merge(&self, owner: &PrOwner) -> bool {
         let pr = &owner.pull_request;
-        let held = self.merge_holds(owner).await;
+        let found = self.merge_holds(owner).await;
         let Some((ws, task)) = owner_target(owner).ok() else {
             return true;
         };
-        if held.is_empty() {
+        if found.blocking.is_empty() {
             self.holds
                 .lock()
                 .unwrap()
                 .remove(&(pr.id.clone(), pr.head_sha.clone().unwrap_or_default()));
+            // Uncommitted changes do not hold, but the coordinator hears
+            // of them once per head.
+            if found.uncommitted && self.mention_uncommitted(&ws, &task, owner).await {
+                return true;
+            }
             return true;
         }
         let key = (pr.id.clone(), pr.head_sha.clone().unwrap_or_default());
@@ -627,7 +662,12 @@ impl PrCenter {
             });
             !entry.reported && entry.since.elapsed() >= self.hold_report_after
         };
-        let reason = format!("automatic merge of {} is held: {}", pr.url, held.join("; "));
+        let reason = format!(
+            "automatic merge of {} is held: {}. The hold releases when the worker \
+             finishes, crashes or is replaced, or when you merge by hand.",
+            pr.url,
+            found.blocking.join("; ")
+        );
         if report {
             match self.engine.merge_held(&ws, &task, &pr.url, &reason).await {
                 Ok(()) => {
@@ -644,41 +684,145 @@ impl PrCenter {
         false
     }
 
+    /// Tells the coordinator once per head that the worktree has
+    /// uncommitted changes. Returns whether the mention went out (or was
+    /// already made); a failed mention is tried again next pass.
+    async fn mention_uncommitted(&self, ws: &WorkspaceRef, task: &str, owner: &PrOwner) -> bool {
+        let pr = &owner.pull_request;
+        let key = (pr.id.clone(), pr.head_sha.clone().unwrap_or_default());
+        if self.mentioned_uncommitted.lock().unwrap().contains(&key) {
+            return true;
+        }
+        let reason = format!(
+            "{} has uncommitted changes in its worktree; they are not in the pull request. \
+             The merge is not held for them, but they do not land with it.",
+            pr.url
+        );
+        match self.engine.merge_held(ws, task, &pr.url, &reason).await {
+            Ok(()) => {
+                self.mentioned_uncommitted.lock().unwrap().insert(key);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(pr = %pr.url, error = %e, "coordinator not told of uncommitted changes");
+                false
+            }
+        }
+    }
+
+    /// Clears the leftovers of pull requests whose work is no longer
+    /// left: the messages are answered and the commits have landed or
+    /// been pushed, or the task was cancelled. Until then the store
+    /// keeps the task open, so its issue stays open too.
+    async fn clear_leftovers(&self) {
+        let store = self.store.clone();
+        let ids = match tokio::task::spawn_blocking(move || store.leftovers_ids()).await {
+            Ok(Ok(ids)) => ids,
+            Ok(Err(e)) => {
+                tracing::error!(error = %e, "listing pull requests with leftovers failed");
+                return;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "leftovers listing panicked");
+                return;
+            }
+        };
+        for id in ids {
+            let store = self.store.clone();
+            let pid = id.clone();
+            let owner =
+                match tokio::task::spawn_blocking(move || store.pull_request_owner(&pid)).await {
+                    Ok(Ok(o)) => o,
+                    _ => continue,
+                };
+            let cancelled = match owner.task.as_ref() {
+                Some(t) => self
+                    .store
+                    .task_id_for_engine(&t.project_id, &t.engine_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|id| self.store.get_task(&id).ok())
+                    .is_some_and(|task| task.state == quark_systems::TaskState::Cancelled),
+                None => false,
+            };
+            if !cancelled {
+                let found = self.merge_holds(&owner).await;
+                if !found.blocking.is_empty() || found.unknown || found.uncommitted {
+                    continue;
+                }
+            }
+            let store = self.store.clone();
+            let pid = id.clone();
+            match tokio::task::spawn_blocking(move || store.clear_merge_left(&pid)).await {
+                Ok(Ok(())) => tracing::info!(pr = %id, "leftovers cleared"),
+                _ => tracing::warn!(pr = %id, "leftovers not cleared"),
+            }
+        }
+    }
+
     /// What would be lost by merging `owner`'s pull request now: messages
     /// from the coordinator or a person the worker has not answered, and
     /// local commits past the pull request's head. Quark's own automatic
     /// messages about checks, conflicts or review comments do not count
     /// once the head is green and mergeable, as a ready pull request is.
-    async fn merge_holds(&self, owner: &PrOwner) -> Vec<String> {
+    /// An unanswered message holds only while its worker exists: once
+    /// the worker finished, crashed or was replaced the engine has no
+    /// messages for the task, and the merge may go ahead. A check that
+    /// fails for any other reason sets `unknown`, which holds too.
+    async fn merge_holds(&self, owner: &PrOwner) -> MergeHolds {
         let pr = &owner.pull_request;
         let Ok((ws, task)) = owner_target(owner) else {
-            return Vec::new();
+            return MergeHolds::default();
         };
-        let mut held = Vec::new();
-        if let Ok(messages) = self.engine.messages(&ws, &task).await {
-            for m in messages {
-                if m.status != TaskMessageStatus::Answered && !automatic_message(&m.text, &pr.url) {
-                    held.push(format!(
-                        "a message the worker has not answered: {}",
-                        first_line(&m.text)
-                    ));
+        let mut found = MergeHolds::default();
+        match self.engine.messages(&ws, &task).await {
+            Ok(messages) => {
+                for m in messages {
+                    if m.status != TaskMessageStatus::Answered
+                        && !automatic_message(&m.text, &pr.url)
+                    {
+                        found.blocking.push(format!(
+                            "a message the worker has not answered: {}",
+                            first_line(&m.text)
+                        ));
+                    }
                 }
+            }
+            Err(crate::engine::EngineError::TaskNotFound(_)) => {
+                // No worker: finished, crashed or replaced. Nothing can
+                // answer, so the hold ends here.
+            }
+            Err(e) => {
+                tracing::debug!(pr = %pr.url, error = %e, "messages not read");
+                found.unknown = true;
             }
         }
         if let Some(head) = pr.head_sha.as_deref() {
-            if let Ok(commits) = self
-                .engine
-                .local_commits_not_on_head(&ws, &task, head)
-                .await
-            {
-                for c in commits {
-                    held.push(format!(
-                        "a local commit not on the pull request's head: {c}"
-                    ));
+            match self.engine.local_work(&ws, &task, head).await {
+                Ok(work) => {
+                    for c in work.commits {
+                        found.blocking.push(format!(
+                            "a local commit not on the pull request's head: {c}"
+                        ));
+                    }
+                    found.uncommitted = work.uncommitted;
+                    found.unknown |= work.unknown;
+                }
+                Err(crate::engine::EngineError::TaskNotFound(_)) => {}
+                Err(e) => {
+                    tracing::debug!(pr = %pr.url, error = %e, "local work not read");
+                    found.unknown = true;
                 }
             }
         }
-        held
+        if found.unknown {
+            found.blocking.push(
+                "whether the worker has unanswered messages or unpushed commits could not \
+                 be told: waiting to check again"
+                    .to_string(),
+            );
+        }
+        found
     }
 
     /// Refreshes on start and every `interval` until the task is dropped.

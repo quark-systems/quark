@@ -14,7 +14,7 @@ use quark_systems::{
 };
 use quarkd::api::{self, AppState};
 use quarkd::chat::RecordingInput;
-use quarkd::engine::{EngineTask, FleetSnapshot, StubEngine, StubWrite};
+use quarkd::engine::{EngineTask, FleetSnapshot, LocalWork, StubEngine, StubWrite};
 use quarkd::forge::{ForgePr, StubForge};
 use quarkd::harness::{HarnessRegistry, HostEnv};
 use quarkd::pr_center::PrCenter;
@@ -1118,6 +1118,90 @@ async fn a_merge_that_lands_anyway_names_the_message_and_commits_left() {
     let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
     let task_id = list[0]["task_id"].as_str().unwrap().to_string();
     assert_ne!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+}
+
+#[tokio::test]
+async fn an_unknown_local_work_check_holds_instead_of_assuming_nothing() {
+    let h = approved().await;
+    h.engine.set_local_work(
+        "ship-pr-center",
+        LocalWork {
+            unknown: true,
+            ..Default::default()
+        },
+    );
+    h.center.refresh().await;
+    assert!(h
+        .engine
+        .writes()
+        .iter()
+        .all(|w| !matches!(w, StubWrite::MergePullRequest { .. })));
+    let held = held_reasons(&h);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].contains("could not be told"), "{held:?}");
+}
+
+#[tokio::test]
+async fn uncommitted_changes_do_not_hold_but_are_mentioned() {
+    let h = approved().await;
+    h.engine.set_local_work(
+        "ship-pr-center",
+        LocalWork {
+            uncommitted: true,
+            ..Default::default()
+        },
+    );
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .any(|w| matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+    let held = held_reasons(&h);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].contains("uncommitted"), "{held:?}");
+    // Mentioned once per head.
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn leftovers_clear_once_the_message_is_answered_and_commits_pushed() {
+    let h = harness().await;
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Your pull request lacks the essential fix.",
+            TaskMessageStatus::Read,
+        )],
+    );
+    h.engine
+        .set_local_commits("ship-pr-center", vec!["Fix the empty cart".into()]);
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    assert_ne!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+
+    // The worker answered and pushed the fix: the leftovers are made,
+    // the flag clears and the task finishes.
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Your pull request lacks the essential fix.",
+            TaskMessageStatus::Answered,
+        )],
+    );
+    h.engine.set_local_commits("ship-pr-center", Vec::new());
+    h.center.refresh().await;
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
 }
 
 #[tokio::test]
