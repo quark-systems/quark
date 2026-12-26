@@ -988,6 +988,14 @@ impl Store {
                         // A cleared task the engine picked up again is
                         // shown again.
                         let cleared_at = old.cleared_at.clone().filter(|_| state.is_finished());
+                        // What is stored for a finished task: no warning.
+                        // The comparison must use the same values the
+                        // update writes, or a finished task whose engine
+                        // still reports a warning differs on every
+                        // snapshot and is rewritten for ever.
+                        let warning = (!state.is_finished()).then(|| et.warning.clone()).flatten();
+                        let warning_kind =
+                            (!state.is_finished()).then_some(et.warning_kind).flatten();
                         let changed = old.title != et.title
                             || old.kind != et.kind
                             || old.state != state
@@ -996,8 +1004,8 @@ impl Store {
                             || old.pull_request_url != pull_request_url
                             || old.cleared_at != cleared_at
                             || old.parked_at != parked_at
-                            || old.warning != et.warning
-                            || old.warning_kind != et.warning_kind;
+                            || old.warning != warning
+                            || old.warning_kind != warning_kind;
                         // The worktree is not part of the API's task, so a
                         // move alone updates the row without an event.
                         tx.execute(
@@ -1028,11 +1036,8 @@ impl Store {
                             pull_request_url: pull_request_url.clone(),
                             cleared_at,
                             parked_at,
-                            // A finished task has no worker to warn about.
-                            warning: (!state.is_finished()).then(|| et.warning.clone()).flatten(),
-                            warning_kind: (!state.is_finished())
-                                .then_some(et.warning_kind)
-                                .flatten(),
+                            warning,
+                            warning_kind,
                             updated_at: now,
                             ..old.clone()
                         };
@@ -2896,6 +2901,17 @@ mod tests {
             .unwrap();
         let t = &store.list_tasks(&p.id).unwrap()[0];
         assert_eq!(t.state, TaskState::Failed);
+        assert_eq!(t.warning, None);
+        assert_eq!(t.warning_kind, None);
+        // The engine still reports the warning, but the stored row has
+        // none: applying the same snapshot again changes nothing and
+        // announces nothing.
+        let before = store.events_after(0, 100).unwrap().len();
+        store
+            .apply_snapshot(&p.id, &warned(TaskState::Failed))
+            .unwrap();
+        assert_eq!(store.events_after(0, 100).unwrap().len(), before);
+        let t = &store.list_tasks(&p.id).unwrap()[0];
         assert_eq!(t.warning, None);
         assert_eq!(t.warning_kind, None);
     }
