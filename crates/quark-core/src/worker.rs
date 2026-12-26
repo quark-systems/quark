@@ -116,6 +116,28 @@ pub enum WorkerMessage {
     },
     /// A harness signal from hooks (`busy`, `turn_end`).
     Signal { signal: String },
+    /// A permission request a harness asked before acting (OpenCode's
+    /// `permission.asked`), raised by the supervisor as the worker's
+    /// question. `resources` and `save` are the harness's own words,
+    /// untrusted: shown truncated, never acted on. `save` holds the
+    /// patterns an `always` answer would approve.
+    PermissionAsked {
+        request_id: String,
+        session_id: String,
+        action: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        resources: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        save: Vec<String>,
+    },
+    /// The answer to a [`PermissionAsked`](Self::PermissionAsked), given
+    /// in the harness's terminal or through its plugin (`once`, `always`
+    /// or `reject`).
+    PermissionReplied {
+        request_id: String,
+        session_id: String,
+        reply: String,
+    },
 }
 
 impl WorkerMessage {

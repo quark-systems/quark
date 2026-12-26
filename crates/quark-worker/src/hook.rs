@@ -33,6 +33,12 @@ pub fn hook_message(
     event: &str,
     body: &Value,
 ) -> Result<WorkerMessage> {
+    // A harness permission request (OpenCode's plugin) carries the
+    // request itself, not a signal: the body is the message.
+    if matches!(event, "permission_asked" | "permission_replied") {
+        return serde_json::from_value(body.clone())
+            .map_err(|e| CoreError::Invalid(format!("hook {event} body: {e}")));
+    }
     let signal = match events.get(event) {
         Some(signal) => signal.as_str(),
         None if NEUTRAL.contains(&event) => event,
@@ -119,6 +125,71 @@ mod tests {
         );
         let bad = ingest(&rec, &who, "report", &json!({ "tool": "nope" }), None).await;
         assert!(matches!(bad, Err(CoreError::Invalid(_))));
+    }
+
+    #[tokio::test]
+    async fn permission_hooks_carry_the_request() {
+        let (rec, log, _) = setup();
+        let who = WorkerIdentity::new("t1", "g2");
+        let asked = json!({
+            "tool": "permission_asked",
+            "request_id": "per_1",
+            "session_id": "ses_1",
+            "action": "read",
+            "resources": ["*.env"],
+            "save": ["*.env"],
+        });
+        ingest(&rec, &who, "permission_asked", &asked, None)
+            .await
+            .unwrap();
+        let env: WorkerEnvelope = log.events()[0].decode().unwrap();
+        assert_eq!(
+            env.message,
+            WorkerMessage::PermissionAsked {
+                request_id: "per_1".into(),
+                session_id: "ses_1".into(),
+                action: "read".into(),
+                resources: vec!["*.env".into()],
+                save: vec!["*.env".into()],
+            }
+        );
+        let replied = json!({
+            "tool": "permission_replied",
+            "request_id": "per_1",
+            "session_id": "ses_1",
+            "reply": "once",
+        });
+        ingest(&rec, &who, "permission_replied", &replied, None)
+            .await
+            .unwrap();
+        let env: WorkerEnvelope = log.events()[1].decode().unwrap();
+        assert!(
+            matches!(env.message, WorkerMessage::PermissionReplied { reply, .. } if reply == "once")
+        );
+        // A reply the harness never offers is refused, and an asked body
+        // without its request is not a message.
+        let bad = json!({
+            "tool": "permission_replied",
+            "request_id": "per_1",
+            "session_id": "ses_1",
+            "reply": "maybe",
+        });
+        assert!(matches!(
+            ingest(&rec, &who, "permission_replied", &bad, None).await,
+            Err(CoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            ingest(
+                &rec,
+                &who,
+                "permission_asked",
+                &json!({"tool": "permission_asked"}),
+                None
+            )
+            .await,
+            Err(CoreError::Invalid(_))
+        ));
+        assert_eq!(log.events().len(), 2);
     }
 
     #[tokio::test]

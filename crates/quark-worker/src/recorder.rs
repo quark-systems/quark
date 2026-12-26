@@ -102,6 +102,11 @@ pub struct Recorder {
     host: HostId,
     memory: Option<Arc<dyn ProjectMemory>>,
     artifacts: Option<Arc<dyn ArtifactSink>>,
+    /// Answers a person gave a harness permission request, waiting for
+    /// the harness's plugin to pick one up and reply to its own
+    /// permission prompt: `(task, generation, request id)` to `once`,
+    /// `always` or `reject`. One entry answers one request.
+    pending_permission_answers: Mutex<HashMap<(TaskId, String, String), String>>,
 }
 
 impl Recorder {
@@ -112,7 +117,49 @@ impl Recorder {
             host,
             memory: None,
             artifacts: None,
+            pending_permission_answers: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Stash `decision` for the plugin of `generation` to pick up for the
+    /// permission request `request_id`, replacing any earlier answer for
+    /// that one request.
+    pub fn set_permission_answer(
+        &self,
+        task: &TaskId,
+        generation: &str,
+        request_id: &str,
+        decision: &str,
+    ) {
+        self.pending_permission_answers.lock().unwrap().insert(
+            (task.clone(), generation.to_string(), request_id.to_string()),
+            decision.to_string(),
+        );
+    }
+
+    /// The answer waiting for `(task, generation, request_id)`, if any.
+    /// Not consumed: the plugin reads it, replies to the harness, and the
+    /// harness's own reply event clears it.
+    pub fn permission_answer(
+        &self,
+        task: &TaskId,
+        generation: &str,
+        request_id: &str,
+    ) -> Option<String> {
+        self.pending_permission_answers
+            .lock()
+            .unwrap()
+            .get(&(task.clone(), generation.to_string(), request_id.to_string()))
+            .cloned()
+    }
+
+    /// Drop the answer waiting for one request, once it has been answered.
+    pub fn clear_permission_answer(&self, task: &TaskId, generation: &str, request_id: &str) {
+        self.pending_permission_answers.lock().unwrap().remove(&(
+            task.clone(),
+            generation.to_string(),
+            request_id.to_string(),
+        ));
     }
 
     /// Where the MCP `artifact` tool publishes.
@@ -317,6 +364,31 @@ fn validate(message: &WorkerMessage) -> Result<()> {
         WorkerMessage::Artifact { path, .. } => empty("path", path),
         WorkerMessage::Done { summary, .. } => empty("summary", summary),
         WorkerMessage::Signal { signal } => empty("signal", signal),
+        WorkerMessage::PermissionAsked {
+            request_id,
+            session_id,
+            action,
+            ..
+        } => {
+            empty("request_id", request_id)?;
+            empty("session_id", session_id)?;
+            empty("action", action)
+        }
+        WorkerMessage::PermissionReplied {
+            request_id,
+            session_id,
+            reply,
+        } => {
+            empty("request_id", request_id)?;
+            empty("session_id", session_id)?;
+            if matches!(reply.as_str(), "once" | "always" | "reject") {
+                Ok(())
+            } else {
+                Err(CoreError::Invalid(format!(
+                    "permission reply {reply:?} is not once, always or reject"
+                )))
+            }
+        }
         WorkerMessage::Review {
             summary,
             findings,

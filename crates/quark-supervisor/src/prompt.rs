@@ -76,40 +76,216 @@ impl Prompt {
     /// The index of the choice `answer` names: its number (`2`, `2.`,
     /// `2. Yes`), or a label it matches. `Err` says why not.
     pub fn choice(&self, answer: &str) -> Result<usize, String> {
-        let a = answer.trim();
-        let digits: String = a.chars().take_while(char::is_ascii_digit).collect();
-        let rest = a[digits.len()..].trim_start();
-        if !digits.is_empty() && (rest.is_empty() || rest.starts_with(['.', ')', ' ', ':'])) {
-            let n: usize = digits.parse().map_err(|_| self.refusal(a))?;
-            return (1..=self.options.len())
-                .contains(&n)
-                .then(|| n - 1)
-                .ok_or_else(|| self.refusal(a));
-        }
-        let lower = a.to_lowercase();
-        if let Some(i) = self.options.iter().position(|o| o.to_lowercase() == lower) {
-            return Ok(i);
-        }
-        let starts: Vec<usize> = (0..self.options.len())
-            .filter(|&i| self.options[i].to_lowercase().starts_with(&lower))
-            .collect();
-        match starts.as_slice() {
-            [i] => Ok(*i),
-            _ => Err(self.refusal(a)),
-        }
+        choose_in(&self.options, answer)
     }
+}
 
-    fn refusal(&self, answer: &str) -> String {
-        let list: Vec<String> = self
-            .options
+/// The index of the choice `answer` names among `options`: its number
+/// (`2`, `2.`, `2. Yes`), or a label it matches. `Err` says why not.
+pub fn choose_in(options: &[String], answer: &str) -> Result<usize, String> {
+    let a = answer.trim();
+    let refusal = || {
+        let list: Vec<String> = options
             .iter()
             .enumerate()
             .map(|(i, o)| format!("{}. {o}", i + 1))
             .collect();
         format!(
-            "\"{answer}\" names none of the prompt's choices; answer with one number: {}",
+            "\"{a}\" names none of the prompt's choices; answer with one number: {}",
             list.join("; ")
         )
+    };
+    let digits: String = a.chars().take_while(char::is_ascii_digit).collect();
+    let rest = a[digits.len()..].trim_start();
+    if !digits.is_empty() && (rest.is_empty() || rest.starts_with(['.', ')', ' ', ':'])) {
+        let n: usize = digits.parse().map_err(|_| refusal())?;
+        return (1..=options.len())
+            .contains(&n)
+            .then(|| n - 1)
+            .ok_or_else(refusal);
+    }
+    let lower = a.to_lowercase();
+    if let Some(i) = options.iter().position(|o| o.to_lowercase() == lower) {
+        return Ok(i);
+    }
+    let starts: Vec<usize> = (0..options.len())
+        .filter(|&i| options[i].to_lowercase().starts_with(&lower))
+        .collect();
+    match starts.as_slice() {
+        [i] => Ok(*i),
+        _ => Err(refusal()),
+    }
+}
+
+/// Key prefix of a decision raised for a harness permission request,
+/// after the harness's request id (`opencode-perm-per_…`).
+pub const PERMISSION_KEY_PREFIX: &str = "opencode-perm-";
+
+/// Whether a decision key is a harness permission request's.
+pub fn is_permission_key(key: &str) -> bool {
+    key.starts_with(PERMISSION_KEY_PREFIX)
+}
+
+/// The decision key for a harness permission request.
+pub fn permission_key(request_id: &str) -> String {
+    format!("{PERMISSION_KEY_PREFIX}{request_id}")
+}
+
+/// A harness permission request, as the worker is asked it. The harness's
+/// words (`action`, `resources`) are untrusted: shown truncated, never
+/// acted on. `has_save` is whether the harness would let `always` approve
+/// anything (OpenCode offers it only when its `save` patterns are
+/// non-empty); the `always` choice says what that approval changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionPrompt {
+    pub key: String,
+    pub options: Vec<String>,
+    /// The harness decision each option sends: `once`, `always` or
+    /// `reject`, in the same order as `options`.
+    pub decisions: Vec<&'static str>,
+}
+
+/// The prompt for a permission request `request_id`, with an `always`
+/// choice when `has_save`.
+pub fn permission(request_id: &str, has_save: bool) -> PermissionPrompt {
+    let mut options = vec!["Allow once".to_string()];
+    let mut decisions = vec!["once"];
+    if has_save {
+        options.push(
+            "Allow always — saves an approval for this project, so OpenCode \
+             does not ask again for these"
+                .to_string(),
+        );
+        decisions.push("always");
+    }
+    options.push("Reject".to_string());
+    decisions.push("reject");
+    PermissionPrompt {
+        key: permission_key(request_id),
+        options,
+        decisions,
+    }
+}
+
+impl PermissionPrompt {
+    /// The question the worker is recorded asking, in the shape the app
+    /// shows as buttons (app/src/screenPrompt.ts): the same lead and
+    /// `Choices:` list as a screen prompt, but the answer is sent to the
+    /// harness, not pressed on the worker's screen.
+    pub fn question(&self, action: &str, resources: &[String]) -> String {
+        let mut q = String::from(
+            "My terminal shows a prompt waiting for a keypress (a permission or approval \
+             request, or a menu), so I cannot go on until it is answered.",
+        );
+        q.push_str("\n\n```\n");
+        q.push_str(&format!("OpenCode asks before: {action}"));
+        for r in resources.iter().take(5) {
+            q.push('\n');
+            q.push_str(&truncate(r, 200));
+        }
+        if resources.len() > 5 {
+            q.push_str(&format!("\n… and {} more", resources.len() - 5));
+        }
+        q.push_str("\n```");
+        q.push_str("\n\nChoices:");
+        for (i, o) in self.options.iter().enumerate() {
+            q.push_str(&format!("\n{}. {o}", i + 1));
+        }
+        q.push_str(
+            "\n\nAnswer with the number of the choice (or its label); Quark sends it \
+             to OpenCode.",
+        );
+        q
+    }
+
+    /// The harness decision `answer` names, by number, label or the
+    /// decision's own name (`once`, `always`, `reject`). A coordinator
+    /// answering on a person's behalf writes the choice into a longer
+    /// sentence ("They answered: Allow once (…)" ): the first choice
+    /// named there counts, unless it is negated ("Do not allow always")
+    /// or buried in another word ("disallow always").
+    pub fn decision(&self, answer: &str) -> Result<&'static str, String> {
+        if let Some(d) = self
+            .decisions
+            .iter()
+            .find(|d| answer.trim().eq_ignore_ascii_case(d))
+        {
+            return Ok(d);
+        }
+        if let Ok(i) = choose_in(&self.options, answer) {
+            return Ok(self.decisions[i]);
+        }
+        let lower = answer.to_lowercase();
+        let mut best: Option<(usize, usize)> = None; // (position, option index)
+        for (i, option) in self.options.iter().enumerate() {
+            // The choice's first words, as the option is written.
+            let head: String = option
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            let mut from = 0;
+            while let Some(at) = lower[from..].find(&head).map(|p| p + from) {
+                if !negated(&lower[..at]) && best.is_none_or(|(pos, _)| at < pos) {
+                    best = Some((at, i));
+                }
+                from = at + head.len();
+            }
+        }
+        if let Some((_, i)) = best {
+            return Ok(self.decisions[i]);
+        }
+        Err(format!(
+            "\"{answer}\" names none of the prompt's choices; answer with one number: {}",
+            self.options
+                .iter()
+                .enumerate()
+                .map(|(i, o)| format!("{}. {o}", i + 1))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ))
+    }
+}
+
+/// Whether the choice starting at the end of `before` is negated: it is
+/// inside another word (`disallow always`) or preceded by a negation
+/// within the words just before it.
+fn negated(before: &str) -> bool {
+    if before
+        .chars()
+        .last()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    // Only the words just before the choice count: a negation earlier
+    // in the sentence ("Do not allow always; allow once") negates the
+    // first choice, not the second.
+    let words: Vec<&str> = before.split_whitespace().collect();
+    let tail = words
+        .iter()
+        .rev()
+        .take(2)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    ["do not", "don't", "never", "disallow", "deny"]
+        .iter()
+        .any(|n| tail.contains(n))
+        || tail.split_whitespace().last() == Some("not")
+        || tail.split_whitespace().last() == Some("no")
+}
+
+/// `text` cut to `max` characters, with `…` when cut.
+fn truncate(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_string(),
     }
 }
 
@@ -791,6 +967,76 @@ Antigravity CLI requires permission to read, edit, and execute files here.
             .choice("approve it")
             .unwrap_err()
             .contains("1. Yes, allow once"));
+    }
+
+    #[test]
+    fn a_permission_request_asks_with_the_harnesses_choices() {
+        let p = permission("per_1", true);
+        assert_eq!(p.key, "opencode-perm-per_1");
+        assert!(is_permission_key(&p.key));
+        assert_eq!(p.decisions, ["once", "always", "reject"]);
+        assert!(p.options[1].starts_with("Allow always"));
+        assert!(p.options[1].contains("saves an approval for this project"));
+        assert_eq!(p.decision("1"), Ok("once"));
+        assert_eq!(p.decision("2. Allow always"), Ok("always"));
+        assert_eq!(p.decision("reject"), Ok("reject"));
+        assert!(p.decision("maybe").is_err());
+        // A coordinator answering on a person's behalf names the choice
+        // inside a longer sentence.
+        assert_eq!(
+            p.decision(
+                "\"The user was asked. They answered: Allow once (OpenCode reads .env this time)\""
+            ),
+            Ok("once")
+        );
+        assert_eq!(
+            p.decision("They answered: Allow always — saves an approval for this project"),
+            Ok("always")
+        );
+        assert_eq!(p.decision("Answered Reject."), Ok("reject"));
+        // A negated choice grants nothing.
+        assert!(p.decision("Please disallow always").is_err());
+        assert_eq!(
+            p.decision("Do not allow always; allow once for this read"),
+            Ok("once")
+        );
+        assert!(p
+            .decision("Do not allow once, do not allow always")
+            .is_err());
+        let q = p.question("read", &["*.env".to_string()]);
+        assert!(q.starts_with("My terminal shows a prompt waiting for a keypress"));
+        assert!(q.contains("OpenCode asks before: read"));
+        assert!(q.contains("*.env"));
+        assert!(q.contains("\n1. Allow once\n2. Allow always"));
+        assert!(q.contains("sends it to OpenCode"));
+
+        // Without `save` patterns OpenCode offers no `always`.
+        let no_save = permission("per_2", false);
+        assert_eq!(no_save.options.len(), 2);
+        assert_eq!(no_save.decision("2"), Ok("reject"));
+        assert!(no_save.decision("3").is_err());
+    }
+
+    #[test]
+    fn a_permission_question_truncates_untrusted_resources() {
+        let long = "x".repeat(300);
+        let p = permission("per_3", false);
+        let q = p.question(
+            "read",
+            &[
+                long.clone(),
+                "a".into(),
+                "b".into(),
+                "c".into(),
+                "d".into(),
+                "e".into(),
+                "f".into(),
+            ],
+        );
+        assert!(!q.contains(&long));
+        assert!(q.contains(&format!("{}…", "x".repeat(200))));
+        assert!(q.contains("… and 2 more"));
+        assert!(!q.contains("\nf"));
     }
 
     #[test]

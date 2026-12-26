@@ -407,6 +407,17 @@ struct PromptSeen {
     asked: bool,
 }
 
+/// A harness permission request asked as the worker's decision, as the
+/// harness's plugin reported it. Lost on a crash: the decision stays open
+/// in the ledger and is answered by number, and a fresh request reports
+/// itself again.
+#[derive(Clone)]
+struct PermissionState {
+    request_id: String,
+    generation: String,
+    prompt: prompt::PermissionPrompt,
+}
+
 /// A prompt gone from the screen this long has been answered there (a
 /// redraw can hide it for a pass).
 const PROMPT_GONE: Duration = Duration::from_secs(4);
@@ -441,6 +452,14 @@ pub struct Supervisor {
     hosts: Option<Arc<dyn crate::hosts::WorkerHosts>>,
     lookup: Option<Arc<dyn PullRequestLookup>>,
     locks: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
+    /// Harness permission requests asked as decisions, by task and
+    /// request id: what the plugin reported, so an answer can be sent
+    /// back for that request.
+    permissions: Mutex<HashMap<(ProjectId, TaskId, String), PermissionState>>,
+    /// Permission requests already answered, whose `Ask` has not been
+    /// recorded yet: a reply in the same pass as the request must not
+    /// leave the question open behind it.
+    answered_permissions: Mutex<HashSet<(ProjectId, TaskId, String)>>,
     watches: Mutex<HashMap<Key, Watch>>,
     clock: Mutex<Clock>,
     /// When a done task's worktree was last offered back to the pool, so
@@ -491,6 +510,8 @@ impl Supervisor {
             hosts: None,
             lookup: None,
             locks: Mutex::default(),
+            permissions: Mutex::default(),
+            answered_permissions: Mutex::default(),
             watches: Mutex::default(),
             clock: Mutex::default(),
             give_backs: Mutex::default(),
@@ -1446,7 +1467,10 @@ impl Supervisor {
             self.refresh().await?;
             self.worker(project, task)?;
             match self.live(project, task) {
-                Ok(g) if !self.prompt_on_screen(&key, &g.id) => {
+                Ok(g)
+                    if !self.prompt_on_screen(&key, &g.id)
+                        && !self.has_open_permission(project, task) =>
+                {
                     match self.manifests.resolve(&g.harness) {
                         Some(m) => {
                             self.press_interrupt(&g.session, m).await?;
@@ -1477,6 +1501,9 @@ impl Supervisor {
     ) -> Result<String> {
         if prompt::is_prompt_key(key) {
             return self.answer_prompt(project, task, key, answer).await;
+        }
+        if prompt::is_permission_key(key) {
+            return self.answer_permission(project, task, key, answer).await;
         }
         self.refresh().await?;
         let record = self.ledger.states().get(project, task);
@@ -1510,7 +1537,9 @@ impl Supervisor {
         let Some(g) = w.current.clone().filter(|g| g.exited.is_none()) else {
             return Ok(0);
         };
-        if self.prompt_on_screen(&(project.clone(), task.clone()), &g.id) {
+        if self.prompt_on_screen(&(project.clone(), task.clone()), &g.id)
+            || self.has_open_permission(project, task)
+        {
             // Pasted text would answer the prompt; the message waits for it
             // to be answered.
             return Ok(0);
@@ -1570,7 +1599,11 @@ impl Supervisor {
             .manifests
             .resolve(&g.harness)
             .ok_or_else(|| CoreError::NotFound(format!("harness {}", g.harness)))?;
-        self.press_interrupt(&g.session, manifest).await
+        self.press_interrupt(&g.session, manifest).await?;
+        // Interrupting drops any permission request the harness was
+        // holding; its question closes with it.
+        let _ = self.close_permissions(project, task).await;
+        Ok(())
     }
 
     /// Press the harness's interrupt keys one at a time: two Escapes in one
@@ -2544,6 +2577,263 @@ impl Supervisor {
         message
     }
 
+    /// A harness permission request: ask it as the worker's question, in
+    /// the shape the app shows as buttons. The harness's words are shown
+    /// truncated and never acted on.
+    async fn permission_asked(&self, project: &ProjectId, env: &WorkerEnvelope) -> usize {
+        let WorkerMessage::PermissionAsked {
+            request_id,
+            action,
+            resources,
+            save,
+            ..
+        } = &env.message
+        else {
+            return 0;
+        };
+        let Some(record) = self.ledger.states().get(project, &env.task) else {
+            return 0;
+        };
+        if record.state.is_finished() {
+            return 0;
+        }
+        // Answered before this request was asked (its reply beat the
+        // synthetic `Ask` in the same pass): ask nothing.
+        if self.answered_permissions.lock().unwrap().remove(&(
+            project.clone(),
+            env.task.clone(),
+            request_id.clone(),
+        )) {
+            return 0;
+        }
+        let p = prompt::permission(request_id, !save.is_empty());
+        let map_key = (project.clone(), env.task.clone(), request_id.clone());
+        let first = {
+            let mut perms = self.permissions.lock().unwrap();
+            match perms.entry(map_key) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(PermissionState {
+                        request_id: request_id.clone(),
+                        generation: env.generation.clone(),
+                        prompt: p.clone(),
+                    });
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(_) => false,
+            }
+        };
+        if !first || record.open_decisions.contains(&p.key) {
+            return 0;
+        }
+        let envelope = WorkerIdentity::new(env.task.clone(), env.generation.clone()).envelope(
+            Transport::Hook,
+            WorkerMessage::Ask {
+                key: p.key.clone(),
+                question: p.question(action, resources),
+            },
+        );
+        use quark_core::worker::WorkerProtocol as _;
+        match self.recorder.receive(envelope).await {
+            Ok(_) => 1,
+            Err(e) => {
+                tracing::warn!(task = %env.task, error = %e, "a permission request could not be asked");
+                0
+            }
+        }
+    }
+
+    /// The harness answered a permission request (in its terminal, or
+    /// through its plugin): close the decision, if one is open.
+    async fn permission_replied(&self, project: &ProjectId, env: &WorkerEnvelope) -> usize {
+        let WorkerMessage::PermissionReplied { request_id, .. } = &env.message else {
+            return 0;
+        };
+        self.recorder
+            .clear_permission_answer(&env.task, &env.generation, request_id);
+        self.permissions.lock().unwrap().remove(&(
+            project.clone(),
+            env.task.clone(),
+            request_id.clone(),
+        ));
+        let open = self
+            .ledger
+            .states()
+            .get(project, &env.task)
+            .is_some_and(|r| {
+                r.open_decisions
+                    .contains(&prompt::permission_key(request_id))
+            });
+        if !open {
+            // The `Ask` for this request has not been recorded yet (the
+            // reply arrived first): remember it, so asking it is skipped.
+            self.answered_permissions.lock().unwrap().insert((
+                project.clone(),
+                env.task.clone(),
+                request_id.clone(),
+            ));
+            return 0;
+        }
+        match self
+            .transition(
+                project,
+                &env.task,
+                TaskEvent::DecisionAnswered {
+                    key: prompt::permission_key(request_id),
+                },
+            )
+            .await
+        {
+            Ok(()) => 1,
+            Err(e) => {
+                tracing::info!(task = %env.task, error = %e, "a permission reply changes nothing");
+                0
+            }
+        }
+    }
+
+    /// Close every open permission decision on the task: the turn ended,
+    /// was interrupted, or the worker ended, so the harness dropped the
+    /// request. Returns how many were closed.
+    async fn close_permissions(&self, project: &ProjectId, task: &TaskId) -> usize {
+        let Some(keys): Option<Vec<String>> = self.ledger.states().get(project, task).map(|r| {
+            r.open_decisions
+                .iter()
+                .filter(|k| prompt::is_permission_key(k))
+                .cloned()
+                .collect()
+        }) else {
+            return 0;
+        };
+        {
+            let mut perms = self.permissions.lock().unwrap();
+            let mut answered = self.answered_permissions.lock().unwrap();
+            let dropped: Vec<_> = perms
+                .iter()
+                .filter(|((p, t, _), _)| p == project && t == task)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in dropped {
+                answered.insert(k.clone());
+                perms.remove(&k);
+            }
+        }
+        let mut n = 0;
+        for k in keys {
+            match self
+                .transition(project, task, TaskEvent::DecisionAnswered { key: k })
+                .await
+            {
+                Ok(()) => n += 1,
+                Err(e) => {
+                    tracing::info!(task = %task, error = %e, "a permission question changes nothing")
+                }
+            }
+        }
+        n
+    }
+
+    /// Whether a harness permission request is open on the task, so
+    /// steering would land in the harness's prompt instead of the agent.
+    fn has_open_permission(&self, project: &ProjectId, task: &TaskId) -> bool {
+        self.ledger.states().get(project, task).is_some_and(|r| {
+            r.open_decisions
+                .iter()
+                .any(|k| prompt::is_permission_key(k))
+        })
+    }
+
+    /// Answer a harness permission request: stash the decision for the
+    /// harness's plugin to pick up and reply to the harness with. The
+    /// decision closes when the harness's reply comes back, not here, so
+    /// a plugin that cannot reply leaves the question open for the
+    /// terminal instead of pretending it was answered.
+    async fn answer_permission(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        key: &str,
+        answer: &str,
+    ) -> Result<String> {
+        let lock_key = (project.clone(), task.clone());
+        let _guard = self.lock(&lock_key).await;
+        self.refresh().await?;
+        let open = self
+            .ledger
+            .states()
+            .get(project, task)
+            .is_some_and(|r| r.open_decisions.contains(key));
+        if !open {
+            return Err(CoreError::NotFound(format!(
+                "open decision {key} on {task}"
+            )));
+        }
+        let g = self.live(project, task)?;
+        let request_id = key
+            .trim_start_matches(prompt::PERMISSION_KEY_PREFIX)
+            .to_string();
+        let state = self
+            .permissions
+            .lock()
+            .unwrap()
+            .get(&(project.clone(), task.clone(), request_id.clone()))
+            .filter(|s| s.generation == g.id)
+            .cloned();
+        let (request_id, prompt) = match state {
+            Some(s) => (s.request_id.clone(), s.prompt),
+            None => {
+                // Restarted since the request was raised: recover whether
+                // the harness offered `always` from the recorded request,
+                // so `2` cannot mean `always` for a request that never
+                // offered it. Without the record, offer no `always`.
+                let has_save = self.permission_has_save(task, &g.id, &request_id).await;
+                (
+                    request_id.clone(),
+                    prompt::permission(&request_id, has_save),
+                )
+            }
+        };
+        let decision = prompt.decision(answer).map_err(CoreError::Invalid)?;
+        self.recorder
+            .set_permission_answer(task, &g.id, &request_id, decision);
+        Ok(format!(
+            "sent {decision:?} to OpenCode for request {request_id}; the question closes \
+             when OpenCode replies"
+        ))
+    }
+
+    /// Whether the recorded permission request `request_id` offered an
+    /// `always` answer (its `save` patterns were non-empty), from the
+    /// event log. `false` when no such request is found.
+    async fn permission_has_save(&self, task: &TaskId, generation: &str, request_id: &str) -> bool {
+        let mut after = Seq::ZERO;
+        loop {
+            let Ok(events) = self.log.read(after, BATCH).await else {
+                return false;
+            };
+            let Some(last) = events.last().map(|e| e.seq) else {
+                return false;
+            };
+            for e in &events {
+                if e.task.as_ref().map(|t| t.as_str()) != Some(task.as_str()) {
+                    continue;
+                }
+                let Ok(env) = e.decode::<WorkerEnvelope>() else {
+                    continue;
+                };
+                if env.generation == generation
+                    && matches!(
+                        &env.message,
+                        WorkerMessage::PermissionAsked { request_id: id, save, .. }
+                            if id == request_id
+                    )
+                {
+                    return matches!(&env.message, WorkerMessage::PermissionAsked { save, .. } if !save.is_empty());
+                }
+            }
+            after = last;
+        }
+    }
+
     /// One worker message to transitions; returns how many were recorded.
     /// A message from a replaced generation changes nothing. A transition
     /// the machine refuses (a replayed message after a crash, a `done`
@@ -2560,6 +2850,36 @@ impl Supervisor {
         if let Some(watch) = self.watches.lock().unwrap().get_mut(&key) {
             watch.active_at = Instant::now();
             watch.stale_reported = false;
+        }
+        // A permission request answered before its `Ask` was handled
+        // (its reply beat the synthetic message in the same pass) is
+        // not asked at all.
+        if let WorkerMessage::Ask { key, .. } = &env.message {
+            if prompt::is_permission_key(key)
+                && self.answered_permissions.lock().unwrap().remove(&(
+                    project.clone(),
+                    env.task.clone(),
+                    key.trim_start_matches(prompt::PERMISSION_KEY_PREFIX)
+                        .to_string(),
+                ))
+            {
+                return 0;
+            }
+        }
+        // A harness permission request is raised as the worker's question
+        // (and its reply closes it); a turn end drops any request left
+        // open, as an interrupt does.
+        match &env.message {
+            WorkerMessage::PermissionAsked { .. } => {
+                return self.permission_asked(project, env).await;
+            }
+            WorkerMessage::PermissionReplied { .. } => {
+                return self.permission_replied(project, env).await;
+            }
+            _ if is_signal(&env.message, "turn_end") => {
+                return self.close_permissions(project, &env.task).await;
+            }
+            _ => {}
         }
         let Some(record) = self.ledger.states().get(project, &env.task) else {
             return 0;
@@ -2720,6 +3040,9 @@ impl Supervisor {
                 )
                 .await?;
                 t.exited += 1;
+                // The worker ended while it was asking: its question
+                // closes, it does not wait for a new generation.
+                let _ = self.close_permissions(project, task).await;
                 if active {
                     self.recover_worker(
                         project,
@@ -2987,16 +3310,17 @@ impl Supervisor {
             }
             watch.active_at.elapsed()
         };
+        let (project, task) = key;
         if idle < after
             || w.undelivered().next().is_some()
             || w.unanswered().is_some()
             || w.health().is_some()
+            || self.has_open_permission(project, task)
             || prompt::detect(&ready::viewport(snap)).is_some()
             || !self.resumable(w).await.unwrap_or(false)
         {
             return Ok(0);
         }
-        let (project, task) = key;
         tracing::info!(%project, %task, generation = %g.id, idle_secs = idle.as_secs(), "parking an idle worker");
         self.record(
             project,

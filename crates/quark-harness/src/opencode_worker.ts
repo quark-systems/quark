@@ -1,7 +1,9 @@
 // Quark's worker plugin for OpenCode, written by quarkd beside the worker's
 // brief and named in the configuration Quark adds for that one launch
-// (`opencode.rs`). It tells quarkd when a turn starts and ends
-// (`QUARK_HOOK_URL`), and says `ready` once OpenCode has Quark's tools. The
+// (`opencode.rs`). It tells quarkd when a turn starts and ends and when
+// OpenCode asks for permission (`QUARK_HOOK_URL`), picking up the person's
+// answer for a permission request and replying to OpenCode with it, and
+// says `ready` once OpenCode has Quark's tools. The
 // tools themselves come from quarkd's MCP server, which OpenCode calls
 // directly. Rewritten on every launch; edits are lost.
 import { writeFileSync } from "node:fs";
@@ -21,17 +23,23 @@ const ENDED = [
 ];
 const ENQUEUED = "session.inbox.enqueued";
 const DELIVERED = "session.inbox.delivered";
+const PERMISSION_ASKED = "permission.asked";
+const PERMISSION_REPLIED = "permission.replied";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function post(name: string): Promise<void> {
+async function post(name: string, body?: unknown): Promise<void> {
   // quarkd records a call sent again under the same key once.
   const id = crypto.randomUUID();
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const res = await fetch(`${HOOK_URL}/${name}`, {
         method: "POST",
-        headers: { "Idempotency-Key": id },
+        headers: {
+          "Idempotency-Key": id,
+          ...(body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
         signal: AbortSignal.timeout(5_000),
       });
       if (res.status < 500) return;
@@ -44,8 +52,8 @@ async function post(name: string): Promise<void> {
 
 // One at a time: a turn's end must not overtake its start.
 let queue: Promise<void> = Promise.resolve();
-function signal(name: string): void {
-  queue = queue.then(() => post(name));
+function signal(name: string, body?: unknown): void {
+  queue = queue.then(() => post(name, body));
 }
 
 function problem(why: string): void {
@@ -101,13 +109,44 @@ export default {
       return known;
     };
 
+    // Permission requests open, by request id: a reply in the terminal
+    // (or through `watchPermission`) removes one, and polling stops.
+    const openPermissions = new Set<string>();
+    // Pick up the person's answer for one request and reply to OpenCode
+    // with it. Without an answer the request waits, as it would in the
+    // terminal; a reply that fails leaves it there too.
+    const watchPermission = async (sessionID: string, requestID: string) => {
+      openPermissions.add(requestID);
+      while (!stop && openPermissions.has(requestID)) {
+        try {
+          const res = await fetch(`${HOOK_URL}/permission-answer/${requestID}`, {
+            signal: AbortSignal.timeout(2_000),
+          });
+          if (res.ok) {
+            const { decision } = await res.json();
+            if (decision === "once" || decision === "always" || decision === "reject") {
+              try {
+                await ctx.permission.reply({ sessionID, requestID, decision });
+              } catch (e) {
+                problem(`OpenCode would not take the answer for ${requestID}: ${String(e)}`);
+              }
+              return;
+            }
+          }
+        } catch {
+          // quarkd may be restarting; keep polling.
+        }
+        await sleep(500);
+      }
+    };
+
     const follow = async () => {
       // Messages a person or Quark sent that the agent has yet to read.
       const messages = new Set<string>();
       // The message that opens a turn is read as part of its start.
       let opening = false;
       events = ctx.event
-        .subscribe({ types: [STARTED, ...ENDED, ENQUEUED, DELIVERED] })
+        .subscribe({ types: [STARTED, ...ENDED, ENQUEUED, DELIVERED, PERMISSION_ASKED, PERMISSION_REPLIED] })
         [Symbol.asyncIterator]();
       for (;;) {
         const { value: event, done } = await events!.next();
@@ -115,6 +154,31 @@ export default {
         const { sessionID, inboxID, item } = event.data;
         if (event.type === ENQUEUED) {
           if (item?.type === "user") messages.add(inboxID);
+          continue;
+        }
+        if (event.type === PERMISSION_ASKED) {
+          // Forward what OpenCode asks for, without its metadata: that
+          // can hold file contents, and Quark shows the request as it
+          // is, never acts on it.
+          signal("permission_asked", {
+            tool: "permission_asked",
+            request_id: event.data.id,
+            session_id: sessionID,
+            action: event.data.action,
+            resources: Array.isArray(event.data.resources) ? event.data.resources : [],
+            save: Array.isArray(event.data.save) ? event.data.save : [],
+          });
+          void watchPermission(sessionID, event.data.id);
+          continue;
+        }
+        if (event.type === PERMISSION_REPLIED) {
+          openPermissions.delete(event.data.requestID);
+          signal("permission_replied", {
+            tool: "permission_replied",
+            request_id: event.data.requestID,
+            session_id: sessionID,
+            reply: event.data.reply,
+          });
           continue;
         }
         if (await isNested(sessionID)) continue;

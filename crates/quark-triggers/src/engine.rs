@@ -837,7 +837,9 @@ pub fn occasion(e: &Event) -> Option<(Occasion, String)> {
                 WorkerMessage::Learned { .. }
                 | WorkerMessage::Artifact { .. }
                 | WorkerMessage::Review { .. }
-                | WorkerMessage::Signal { .. } => None,
+                | WorkerMessage::Signal { .. }
+                | WorkerMessage::PermissionAsked { .. }
+                | WorkerMessage::PermissionReplied { .. } => None,
             }
         }
         "supervisor.stale" => Some((Occasion::Stale, format!("{task}no activity for a while"))),
