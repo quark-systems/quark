@@ -39,6 +39,9 @@ const MAX_DIALOG_KEYS: usize = 12;
 /// Longest [`Supervisor::steer_now`] waits for an interrupted worker's
 /// composer before typing the message anyway.
 pub const STEER_NOW_WAIT: Duration = Duration::from_secs(10);
+
+/// Between two interrupt keys, so an agent reads them as two presses.
+const KEY_GAP: Duration = Duration::from_millis(150);
 /// Longest a pass spends copying one file an `artifact` line names.
 const KEEP_ARTIFACT_WAIT: Duration = Duration::from_secs(60);
 /// Longest a new worker waits for the Project's memory before starting
@@ -1317,11 +1320,7 @@ impl Supervisor {
                 Ok(g) if !self.prompt_on_screen(&key, &g.id) => {
                     match self.manifests.resolve(&g.harness) {
                         Some(m) => {
-                            for k in &m.keys.interrupt {
-                                self.sessions
-                                    .input(&g.session, &launch::key_bytes(k)?)
-                                    .await?;
-                            }
+                            self.press_interrupt(&g.session, m).await?;
                             Some((g.session.clone(), m))
                         }
                         None => None,
@@ -1442,10 +1441,17 @@ impl Supervisor {
             .manifests
             .resolve(&g.harness)
             .ok_or_else(|| CoreError::NotFound(format!("harness {}", g.harness)))?;
-        for k in &manifest.keys.interrupt {
-            self.sessions
-                .input(&g.session, &launch::key_bytes(k)?)
-                .await?;
+        self.press_interrupt(&g.session, manifest).await
+    }
+
+    /// Press the harness's interrupt keys one at a time: two Escapes in one
+    /// read are Alt+Escape to an agent, which OpenCode ignores.
+    async fn press_interrupt(&self, session: &SessionId, m: &HarnessManifest) -> Result<()> {
+        for (i, k) in m.keys.interrupt.iter().enumerate() {
+            if i > 0 {
+                tokio::time::sleep(KEY_GAP).await;
+            }
+            self.sessions.input(session, &launch::key_bytes(k)?).await?;
         }
         Ok(())
     }

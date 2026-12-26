@@ -28,6 +28,8 @@ page lists every merged pull request.
   host to check for unsaved work first. A message now wakes the host too. Until now all three failed with "worker host is
   not connected", and the worker could never be cleared.
 - A worker whose files were lost with its worker host can be cleared.
+- OpenCode workers start, with the model they were given. Quark's command was not valid for OpenCode 2.6.7, so every
+  worker with a model exited at once. Interrupting one works too.
 
 ## 0.5.0-beta.3
 

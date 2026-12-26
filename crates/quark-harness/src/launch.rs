@@ -130,9 +130,26 @@ fn holds_prompt(arg: &str) -> bool {
     arg.contains("{prompt}") || arg.contains("{prompt_file}")
 }
 
+/// Whether the argument at `at` may be the value of the flag before it
+/// (`--prompt {prompt}`). A switch there (`-y {prompt}`) looks the same.
+fn follows_flag(template: &[String], at: usize) -> bool {
+    at > 1 && template[at - 1].starts_with('-') && !template[at].starts_with('-')
+}
+
+/// Where optional groups go in `template`: before the first prompt argument
+/// and the flag it may be the value of, or at the end.
+fn optional_at(template: &[String]) -> usize {
+    match template.iter().position(|a| holds_prompt(a)) {
+        Some(at) if follows_flag(template, at) => at - 1,
+        Some(at) => at,
+        None => template.len(),
+    }
+}
+
 /// The argv for `m`: `launch.argv` with placeholders filled, and each
 /// `launch.optional` group whose placeholders all have values inserted
-/// before the first prompt argument, or at the end.
+/// before the first prompt argument (and the flag it is the value of), or
+/// at the end.
 pub fn argv(m: &HarnessManifest, vars: &LaunchVars) -> Vec<String> {
     fill_argv(m, &m.launch.argv, vars)
 }
@@ -155,11 +172,7 @@ pub fn resume_argv(m: &HarnessManifest, vars: &LaunchVars) -> Option<Vec<String>
 }
 
 fn fill_argv(m: &HarnessManifest, template: &[String], vars: &LaunchVars) -> Vec<String> {
-    let split = template
-        .iter()
-        .position(|a| holds_prompt(a))
-        .unwrap_or(template.len());
-    let (head, tail) = template.split_at(split);
+    let (head, tail) = template.split_at(optional_at(template));
     let optional = m.launch.optional.iter().filter_map(|group| {
         group
             .iter()
@@ -278,6 +291,96 @@ mod tests {
                 "do it"
             ]
         );
+    }
+
+    /// OpenCode 2.6.7: only `mini` takes `--model`, and it reads the argument
+    /// after `--prompt` as flags when it starts with a dash.
+    #[test]
+    fn opencode_takes_the_model_and_the_brief_in_one_argument() {
+        let reg = ManifestRegistry::builtin();
+        let m = reg.get("opencode").unwrap();
+        let mut v = vars(Some("genesis/glimmer"), None);
+        let brief = "- Fix the parser.\n\n--then \"this\" {too}";
+        v.prompt = Some(brief.into());
+        let prompt = format!("--prompt={brief}");
+        assert_eq!(
+            argv(m, &v),
+            [
+                "opencode",
+                "mini",
+                "--standalone",
+                "--model",
+                "genesis/glimmer",
+                prompt.as_str()
+            ]
+        );
+        // With no model, OpenCode uses the one the user configured.
+        v.model = None;
+        assert_eq!(
+            argv(m, &v),
+            ["opencode", "mini", "--standalone", prompt.as_str()]
+        );
+    }
+
+    #[test]
+    fn an_optional_group_never_splits_a_flag_from_the_prompt() {
+        let reg = ManifestRegistry::builtin();
+        let mut m = (**reg.get("opencode").unwrap()).clone();
+        m.launch.argv = ["x", "--yes", "--prompt", "{prompt}"]
+            .map(Into::into)
+            .into();
+        m.launch.optional = vec![vec!["--model".into(), "{model}".into()]];
+        assert_eq!(
+            argv(&m, &vars(Some("a/b"), None)),
+            ["x", "--yes", "--model", "a/b", "--prompt", "do it"]
+        );
+        assert_eq!(
+            argv(&m, &vars(None, None)),
+            ["x", "--yes", "--prompt", "do it"]
+        );
+    }
+
+    /// Fills every optional group of every built-in manifest and checks that
+    /// a flag right before the prompt still is. It cannot tell a switch from
+    /// a flag that takes the prompt, so it holds for both.
+    #[test]
+    fn no_builtin_manifest_splits_a_flag_from_the_prompt() {
+        let mut checked = 0;
+        for m in crate::builtin() {
+            let mut v = vars(Some("p/model"), Some("high"));
+            v.prompt = Some("PROMPT".into());
+            v.prompt_file = Some("PROMPT_FILE".into());
+            v.worker_dir = Some("/w/tools".into());
+            // Every `{env:NAME}` the groups name has a value.
+            for a in m.launch.optional.iter().flatten() {
+                for rest in a.split("env:").skip(1) {
+                    let name = rest.split('}').next().unwrap();
+                    v.env.insert(name.into(), "set".into());
+                }
+            }
+            let optional: Vec<Vec<String>> = (m.launch.optional.iter())
+                .map(|g| {
+                    let filled = g.iter().map(|a| v.fill(a)).collect::<Option<_>>();
+                    filled.unwrap_or_else(|| panic!("{}: {g:?} has no value here", m.id))
+                })
+                .collect();
+            for template in [&m.launch.argv, &m.launch.resume_argv] {
+                let Some(at) = template.iter().position(|a| holds_prompt(a)) else {
+                    continue;
+                };
+                checked += 1;
+                let got = fill_argv(m, template, &v);
+                for g in &optional {
+                    assert!(got.windows(g.len()).any(|w| w == g), "{}: {got:?}", m.id);
+                }
+                let prompt = v.fill(&template[at]).unwrap();
+                let i = got.iter().position(|a| *a == prompt).unwrap();
+                if follows_flag(template, at) {
+                    assert_eq!(got[i - 1], template[at - 1], "{}: {got:?}", m.id);
+                }
+            }
+        }
+        assert!(checked >= 10, "only {checked} commands take the prompt");
     }
 
     #[test]
