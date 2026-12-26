@@ -150,6 +150,25 @@ Without them the builds are unsigned: macOS quarantines the app (right-click, Op
 `xattr -dr com.apple.quarantine /Applications/Quark.app`), Windows SmartScreen warns, and
 the app has no updater.
 
+## iPhone and iPad (TestFlight)
+
+`.github/workflows/ios-testflight.yml`, run by hand on `main`, archives the app with the version
+in `Cargo.toml` (without any `-beta` part) and the run's number as its build. It signs it with
+the `release` environment's `APP_STORE_API_KEY`. Ticking `upload` also sends it to TestFlight;
+without it the run only shows that signing works.
+
+Once per Apple team:
+
+1. Create an App Store Connect team key with the **Admin** role and put it in the `release`
+   environment as `APP_STORE_API_KEY` (the .p8's text) and `APP_STORE_API_KEY_ID`: Apple holds
+   the distribution certificate and lets only those sign with it. Notarization keeps its own key,
+   which needs only the Developer role.
+2. The app needs an entry in App Store Connect: Apps, **+**, New App, iOS, bundle ID
+   `systems.quark.ios`. Apple's API can't create one. If the bundle ID isn't in the list,
+   register it on the developer site's Identifiers page first.
+3. Under the app's TestFlight tab, add an internal testing group and yourself to it. Internal
+   testers get each build without Apple's review.
+
 ## Not yet
 
 - WSL setup from the Windows app.
