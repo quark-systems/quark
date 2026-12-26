@@ -56,6 +56,9 @@ pub struct TranscriptTap {
     /// Bob's database, `~/.bob/db/bob.db`.
     bob_db: PathBuf,
     located: Mutex<HashMap<TranscriptSource, (Instant, Located)>>,
+    /// Worker hosts' logs that went back with their host, read again up to
+    /// where they had been read, and when that was.
+    reread: Mutex<HashMap<TranscriptSource, (u64, time::OffsetDateTime)>>,
     /// Held while a log is read and its entries appended, so two polls of
     /// the same source never append the same lines twice.
     polling: Mutex<()>,
@@ -68,6 +71,7 @@ impl TranscriptTap {
             roots,
             bob_db: default_bob_db(),
             located: Mutex::new(HashMap::new()),
+            reread: Mutex::default(),
             polling: Mutex::new(()),
         }
     }
@@ -298,12 +302,54 @@ impl TranscriptTap {
         };
         let mut batch = quark_transcript::read_bytes(&bytes, start, format);
         batch.restarted = start < offset;
+        if batch.restarted {
+            // Its host came back as it was earlier: what was read stays recorded once.
+            if let Some(read_at) = self.store.transcript_read_at(&source)? {
+                self.reread
+                    .lock()
+                    .unwrap()
+                    .entry(source.clone())
+                    .or_insert((offset, read_at));
+            }
+        }
+        self.leave_out_known(&source, start, &mut batch);
         let _polling = self.polling.lock().unwrap_or_else(|e| e.into_inner());
         // Read again under the lock: a poll that raced this one moved it.
         if self.store.transcript_cursor(&source)? != cursor {
             return Ok(Polled::default());
         }
         self.apply(project_id, &source, &path, cursor.as_ref(), batch)
+    }
+
+    /// Drops the entries of `batch`, read from byte `start`, that were
+    /// recorded before their log went back with its host: those logged by
+    /// the last read, in the part being read again.
+    fn leave_out_known(
+        &self,
+        source: &TranscriptSource,
+        start: u64,
+        batch: &mut quark_transcript::ReadBatch,
+    ) {
+        use time::format_description::well_known::Rfc3339;
+        let mut reread = self.reread.lock().unwrap();
+        let Some(&(until, read_at)) = reread.get(source) else {
+            return;
+        };
+        if start >= until {
+            reread.remove(source);
+            return;
+        }
+        batch.entries.retain(|(_, e)| {
+            e.ts.as_deref()
+                .and_then(|ts| time::OffsetDateTime::parse(ts, &Rfc3339).ok())
+                .is_some_and(|ts| ts > read_at)
+        });
+        if batch.entries.is_empty() {
+            batch.rate_limit = None;
+            batch.api_error = None;
+            batch.auth_error = None;
+            batch.agent_wrote = false;
+        }
     }
 
     /// Appends what a read of `path` found and moves its cursor on.
@@ -465,4 +511,49 @@ pub fn coordinator_on_bob(store: &Store, project_id: &str) -> bool {
             .as_ref()
             .is_some_and(|a| crate::engine::engine_harness(&a.harness) == "bob")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_log_that_went_back_with_its_host_is_recorded_once() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let tap = TranscriptTap::new(store, SessionRoots::default());
+        let source = TranscriptSource::Task {
+            task_id: "t".into(),
+        };
+        let read_at = time::macros::datetime!(2026-12-25 14:30 UTC);
+        let lines = |stamps: &[&str]| {
+            let text: String = stamps
+                .iter()
+                .map(|ts| {
+                    format!(
+                        r#"{{"type":"user","timestamp":"{ts}","message":{{"role":"user","content":"x"}}}}"#
+                    ) + "\n"
+                })
+                .collect();
+            quark_transcript::read_bytes(text.as_bytes(), 0, SessionFormat::Claude)
+        };
+        let stamps = ["2026-12-25T10:00:00Z", "2026-12-25T14:35:00Z"];
+
+        let mut batch = lines(&stamps);
+        tap.leave_out_known(&source, 0, &mut batch);
+        assert_eq!(batch.entries.len(), 2, "nothing went back");
+
+        tap.reread
+            .lock()
+            .unwrap()
+            .insert(source.clone(), (1000, read_at));
+        tap.leave_out_known(&source, 0, &mut batch);
+        assert_eq!(batch.entries.len(), 1);
+        assert_eq!(batch.entries[0].1.ts.as_deref(), Some(stamps[1]));
+
+        // Past what had been read, everything is new again.
+        let mut batch = lines(&stamps);
+        tap.leave_out_known(&source, 1000, &mut batch);
+        assert_eq!(batch.entries.len(), 2);
+        assert!(tap.reread.lock().unwrap().is_empty());
+    }
 }

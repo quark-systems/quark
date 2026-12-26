@@ -246,9 +246,15 @@ memory, loses its machine) Substrate brings it back as its last snapshot, agents
   the clone held is kept on origin too. Two workers start between two memory samples, and none while the host is over
   75% of its memory. Ten losses in a row, with no run of 30 minutes between them, fail the task.
 - **A worker in review** is parked instead, and woken by the next message.
+- **Conversations** (`quarkd/src/conversations.rs`). With each checkpoint, what the harness logged of the worker's session
+  is copied to `<home>/worker-hosts/conversations/<host>/` on quarkd's machine. This needs only the host's link, not the
+  origin. Before a lost worker starts again, its conversation is put back when the host has none or went back
+  (`.git/quark-conversation-behind`), so the harness resumes it. Claude Code, Codex, Kiro and Pi only: IBM Bob and
+  Antigravity keep every worker's conversation in shared files. Copies over 32 MB are not kept, and those of workers gone
+  from the host are dropped after 7 days.
 
-What is lost: edits since the last checkpoint, files `.gitignore` excludes, and the agent's conversation since the host
-last slept. Without a conversation the worker starts a new session with its brief and a note.
+What is lost: edits and conversation since the last checkpoint, and files `.gitignore` excludes. Without a conversation
+the worker starts a new session with its brief and a note.
 
 ## Build order
 

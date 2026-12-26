@@ -41,6 +41,8 @@ page lists every merged pull request.
   after a save failed. System health says when a worker's work hasn't been saved for 10 minutes.
 - A worker whose host crashed is no longer failed after two restarts, as if it had crashed itself. Workers lost together
   start again a few at a time, so they don't fill the host's memory again at once.
+- A worker keeps its conversation when its worker host crashes: Quark copies it off the host with each save of its work,
+  and puts it back before the worker starts again. IBM Bob and Antigravity workers start a new session instead.
 - A worker in review that was lost in a crash or restart starts again when it gets a message. Until now it never did.
 - OpenCode workers start, with the model they were given. Quark's command was not valid for OpenCode 2.6.7, so every
   worker with a model exited at once. Interrupting one works too.

@@ -558,20 +558,11 @@ impl Places {
         let Some(place) = self.get(host) else {
             return Ok(None);
         };
-        let req = quark_relay::conversation::Request {
-            format,
-            cwd: cwd.to_path_buf(),
-            since_ms: since.map(quark_relay::conversation::epoch_ms),
-        };
-        let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
-        let out = place
-            .exec
-            .run(&Cmd::new([place.relay.as_str(), "conversation"]).stdin(body))
-            .await?
-            .check("quark-relay conversation")?;
-        let answer: quark_relay::conversation::Answer = serde_json::from_slice(&out.stdout)
-            .map_err(|e| CoreError::Backend(format!("quark-relay conversation: {e}")))?;
-        Ok(answer.path)
+        Ok(
+            crate::conversations::locate(place.exec.as_ref(), &place.relay, format, cwd, since)
+                .await?
+                .path,
+        )
     }
 
     /// What Bob's database on `host` holds for `req`. `None` when the host
@@ -740,6 +731,8 @@ pub struct Place {
     relay: String,
     /// Where each Project's workers find its credentials.
     credentials: Arc<crate::credentials::Credentials>,
+    /// Copies of its workers' conversations, off the host.
+    conversations: crate::conversations::Conversations,
 }
 
 impl Place {
@@ -856,20 +849,26 @@ impl quark_supervisor::HostPlace for Place {
         let Some(format) = crate::native::manifest_format(manifest) else {
             return Ok(false);
         };
-        let req = quark_relay::conversation::Request {
-            format,
-            cwd: cwd.to_path_buf(),
-            since_ms: since.map(quark_relay::conversation::epoch_ms),
+        Ok(
+            crate::conversations::locate(self.exec.as_ref(), &self.relay, format, cwd, since)
+                .await?
+                .found,
+        )
+    }
+
+    async fn restore_conversation(
+        &self,
+        manifest: &quark_core::HarnessManifest,
+        cwd: &Path,
+        since: Option<std::time::SystemTime>,
+    ) -> quark_core::Result<bool> {
+        let Some(format) = crate::native::manifest_format(manifest) else {
+            return Ok(false);
         };
-        let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
-        let out = self
-            .exec
-            .run(&Cmd::new([self.relay.as_str(), "conversation"]).stdin(body))
-            .await?
-            .check("quark-relay conversation")?;
-        let answer: quark_relay::conversation::Answer = serde_json::from_slice(&out.stdout)
-            .map_err(|e| CoreError::Backend(format!("quark-relay conversation: {e}")))?;
-        Ok(answer.found)
+        self.conversations
+            .restore(self.exec.as_ref(), &self.relay, format, cwd, since)
+            .await
+            .map_err(|e| CoreError::Backend(format!("{e:#}")))
     }
 
     async fn prepare(
@@ -1311,6 +1310,8 @@ impl Connection {
                     // and doesn't fill a just-woken host by worker count alone.
                     self.sample_once(rt.as_ref()).await;
                     self.health(Health::Healthy).await;
+                    let conversations =
+                        crate::conversations::Conversations::new(&self.quark_home, &id);
                     // Places last: the host is ready when a placement sees it.
                     self.wiring.places.connect(
                         id.clone(),
@@ -1320,6 +1321,7 @@ impl Connection {
                             home,
                             relay: self.relay.clone(),
                             credentials: self.wiring.credentials.clone(),
+                            conversations: conversations.clone(),
                         }),
                         &self.demand,
                     );
@@ -1329,7 +1331,8 @@ impl Connection {
                     // keeps them in memory until it sleeps), so each worker's work goes to its
                     // origin meanwhile. Apart from the samples: a slow push must not hold up
                     // what admission control goes by.
-                    let checkpoints = crate::checkpoints::Checkpoints::default();
+                    let checkpoints = crate::checkpoints::Checkpoints::default()
+                        .with_conversations(conversations, self.relay.clone());
                     let idle = tokio::select! {
                         _ = link.closed() => false,
                         _ = self.watch(rt.as_ref(), &mut wake, &checkpoints) => true,
@@ -1801,11 +1804,11 @@ rm -f "$HOME/.quark/github-token""#;
 }
 
 /// `$1` how often this quarkd has connected to the host, as far as it
-/// knows; `$2` [`TMUX_SOCKET`]; `$3` [`quark_runtime::WENT_BACK`]. The host
-/// counts too, in a file that goes back with everything else on it, so a
+/// knows; `$2` [`TMUX_SOCKET`]; `$3` [`quark_runtime::WENT_BACK`]; `$4`
+/// [`crate::conversations::BEHIND`]. The host counts too, in a file that goes back with everything else on it, so a
 /// count behind quarkd's means the host is as it was earlier. Then its
 /// sessions, which may be older still than their files, are ended, and its
-/// clones marked for their checkpoint. Prints the new count and `back` or
+/// clones marked for their checkpoint and conversation. Prints the new count and `back` or
 /// `same`.
 const CROSS: &str = r#"set -e
 f="$HOME/.quark/.connections"
@@ -1817,7 +1820,7 @@ if [ "$have" -lt "$1" ]; then
   said=back
   tmux -L "$2" kill-server 2>/dev/null || true
   for g in "$HOME"/.quark/work/*/*/.git; do
-    if [ -d "$g" ]; then : > "$g/$3"; fi
+    if [ -d "$g" ]; then : > "$g/$3"; : > "$g/$4"; fi
   done
   have=$1
 fi
@@ -1847,6 +1850,7 @@ async fn crossed(rt: &dyn Exec, quark_home: &Path, id: &HostId) -> anyhow::Resul
                     known.to_string(),
                     TMUX_SOCKET.to_string(),
                     quark_runtime::WENT_BACK.to_string(),
+                    crate::conversations::BEHIND.to_string(),
                 ],
             )
             .timeout(Duration::from_secs(60)),
@@ -2072,7 +2076,7 @@ fn upstream(listen: SocketAddr) -> SocketAddr {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2135,6 +2139,7 @@ mod tests {
         std::fs::write(&count, snapshot).unwrap();
         assert!(crossed(&rt, &core, &id).await.unwrap(), "its snapshot");
         assert!(git.join(quark_runtime::WENT_BACK).exists());
+        assert!(git.join(crate::conversations::BEHIND).exists());
         assert!(!crossed(&rt, &core, &id).await.unwrap(), "only once");
 
         // A fresh machine under the same name.
@@ -2176,7 +2181,7 @@ mod tests {
     }
 
     /// This machine with another home.
-    struct At(PathBuf);
+    pub(crate) struct At(pub PathBuf);
 
     #[async_trait::async_trait]
     impl quark_core::Runtime for At {

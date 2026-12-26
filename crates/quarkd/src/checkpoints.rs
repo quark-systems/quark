@@ -22,8 +22,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::StreamExt;
 use quark_core::{HostId, TaskId};
+use quark_harness::ManifestRegistry;
 use quark_runtime::{Cmd, Exec, KEPT_REFS, TREE_FN, WENT_BACK};
 use quark_supervisor::HostWorktree;
+
+use crate::conversations::{self, Conversations, Saved};
 
 /// Longest a working worker goes without a checkpoint.
 pub const EVERY: Duration = Duration::from_secs(5 * 60);
@@ -158,6 +161,9 @@ pub struct Checkpoints {
     tried: Mutex<HashMap<TaskId, Tried>>,
     /// Told to checkpoint everyone now.
     now: tokio::sync::Notify,
+    /// Where workers' conversations are copied to, and the relay on the host
+    /// that finds them.
+    conversations: Option<(Conversations, String)>,
 }
 
 impl Default for Checkpoints {
@@ -166,11 +172,20 @@ impl Default for Checkpoints {
             started: Instant::now(),
             tried: Mutex::default(),
             now: tokio::sync::Notify::new(),
+            conversations: None,
         }
     }
 }
 
 impl Checkpoints {
+    /// Copy each worker's conversation too, found by the host's `relay`.
+    pub fn with_conversations(self, to: Conversations, relay: String) -> Self {
+        Self {
+            conversations: Some((to, relay)),
+            ..self
+        }
+    }
+
     /// Whether `w` is to be checkpointed at `now`: soon after its host
     /// connected, soon after one failed, at the end of its turn, and every
     /// [`EVERY`] whatever it does.
@@ -199,6 +214,10 @@ impl Checkpoints {
         futures_util::stream::iter(worktrees)
             .for_each_concurrent(AT_ONCE, |w| async move {
                 let (at, when) = (Instant::now(), SystemTime::now());
+                // First: it needs only the host's link, while a push can wait on origin.
+                if let Some((to, relay)) = &self.conversations {
+                    copy_conversation(to, rt, relay, host, &w).await;
+                }
                 let error = save_one(rt, host, &w.task, w.path).await;
                 let failed = error.is_some();
                 self.tried
@@ -232,6 +251,7 @@ impl Checkpoints {
         on: impl Fn() -> Vec<HostWorktree>,
         unsaved: &Mutex<BTreeMap<TaskId, Unsaved>>,
     ) {
+        let mut swept = false;
         loop {
             let all = tokio::select! {
                 _ = self.now.notified() => true,
@@ -239,8 +259,51 @@ impl Checkpoints {
             };
             let now = Instant::now();
             let mut worktrees = on();
+            if let Some((to, _)) = self.conversations.as_ref().filter(|_| !swept) {
+                // Once a connection is enough for copies kept for days.
+                to.sweep(&worktrees.iter().map(|w| w.path.clone()).collect::<Vec<_>>());
+                swept = true;
+            }
             worktrees.retain(|w| all || self.due(w, now));
             self.save(rt, host, worktrees, unsaved).await;
+        }
+    }
+}
+
+/// Copy the conversation of the worker in `w` off its host. A failure is
+/// logged; the next checkpoint tries again.
+async fn copy_conversation(
+    to: &Conversations,
+    rt: &dyn Exec,
+    relay: &str,
+    host: &HostId,
+    w: &HostWorktree,
+) {
+    let format = ManifestRegistry::builtin()
+        .resolve(&w.harness)
+        .and_then(|m| crate::native::manifest_format(m));
+    let Some(format) = format else {
+        return;
+    };
+    let saved = async {
+        match conversations::locate(rt, relay, format, &w.path, w.taken_at)
+            .await?
+            .path
+        {
+            Some(log) => to.save(rt, format, &w.path, &log).await,
+            None => Ok(Saved::Nothing),
+        }
+    }
+    .await;
+    match saved {
+        Ok(Saved::TooBig) => {
+            tracing::warn!(host = %host, task = %w.task, "the worker's conversation is too big to copy off its host")
+        }
+        Ok(saved) => {
+            tracing::debug!(host = %host, task = %w.task, ?saved, "copied the worker's conversation")
+        }
+        Err(e) => {
+            tracing::warn!(host = %host, task = %w.task, error = %format!("{e:#}"), "could not copy the worker's conversation off its host")
         }
     }
 }
@@ -399,6 +462,8 @@ mod tests {
                 task: task.clone(),
                 path: wt.clone(),
                 rested_at: None,
+                harness: "claude".into(),
+                taken_at: None,
             }]
         };
         let away = tmp.path().join("away.git");
@@ -418,6 +483,8 @@ mod tests {
             task: "t-1".into(),
             path: "/w".into(),
             rested_at,
+            harness: "claude".into(),
+            taken_at: None,
         };
         assert!(!c.due(&w(None), t0));
         assert!(c.due(&w(None), t0 + FIRST));
