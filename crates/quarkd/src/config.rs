@@ -10,11 +10,6 @@ use crate::engine::{EngineAdapter, StubEngine};
 /// Default localhost port for the daemon API.
 pub const DEFAULT_PORT: u16 = 7380;
 
-/// Default platform GitHub connect URL in hosted mode.
-/// NOTE (platform contract): Guessed path; override with `QUARKD_GITHUB_CONNECT_URL`
-/// once the workspace gateway's GitHub connection route is finalized.
-pub const DEFAULT_HOSTED_GITHUB_CONNECT_URL: &str = "/settings/github";
-
 /// Default web editor URL template in hosted mode (VSCodium / code-server /
 /// openvscode-server behind the workspace gateway).
 /// NOTE (platform contract): Guessed path; override with `QUARKD_EDITOR_URL`
@@ -163,23 +158,23 @@ impl Config {
         }
     }
 
-    /// Where failed GitHub auth points: the configured URL; on a Quark Cloud
-    /// Cluster's core, Quark Cloud's console settings, where an admin links the
-    /// org's GitHub (its agents use that, not a person's own sign-in); else the
-    /// hosted platform's page when hosted.
+    /// Where failed GitHub auth points: the URL a deployment names with
+    /// `QUARKD_GITHUB_CONNECT_URL`, or, on a Quark Cloud Cluster's core,
+    /// Quark Cloud's console settings, where an admin links the org's GitHub
+    /// (its agents use that, not a person's own sign-in). An empty value
+    /// means no page, as does naming none: Setup then shows the terminal
+    /// sign-in instead of linking to a page that may not exist.
     pub fn github_connect_url(&self) -> Option<String> {
         if let Some(u) = self.github_connect_url.as_deref() {
             let trimmed = u.trim();
             return (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
-        if let Some(r) = &self.remote {
-            return Some(format!(
+        self.remote.as_ref().map(|r| {
+            format!(
                 "{}/console/settings",
                 r.control_plane.trim_end_matches('/')
-            ));
-        }
-        self.is_hosted()
-            .then(|| DEFAULT_HOSTED_GITHUB_CONNECT_URL.to_string())
+            )
+        })
     }
 }
 
@@ -399,14 +394,29 @@ mod tests {
             core.github_connect_url().as_deref(),
             Some("https://cloud.example/console/settings")
         );
+        // A hosted deployment that names no connect page has none: Setup
+        // shows the terminal sign-in instead of guessing a page.
         let hosted = Config {
             hosted: true,
             ..config()
         };
-        assert_eq!(
-            hosted.github_connect_url().as_deref(),
-            Some(DEFAULT_HOSTED_GITHUB_CONNECT_URL)
-        );
+        assert_eq!(hosted.github_connect_url(), None);
         assert_eq!(config().github_connect_url(), None);
+        // A named page is used as given; an empty value keeps meaning none.
+        let named = Config {
+            hosted: true,
+            github_connect_url: Some("https://example.test/connect".into()),
+            ..config()
+        };
+        assert_eq!(
+            named.github_connect_url().as_deref(),
+            Some("https://example.test/connect")
+        );
+        let empty = Config {
+            hosted: true,
+            github_connect_url: Some("  ".into()),
+            ..config()
+        };
+        assert_eq!(empty.github_connect_url(), None);
     }
 }
