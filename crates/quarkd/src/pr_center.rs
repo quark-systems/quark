@@ -371,13 +371,14 @@ impl PrCenter {
         }
     }
 
-    /// Whether `owner`'s task has another synced open pull request,
-    /// or this pull request merged before the hold rules (see
-    /// [`Store::merge_tell_state`]): nothing is said about its
-    /// leftovers while either holds.
-    async fn has_open_sibling_or_pre_feature(&self, owner: &PrOwner) -> bool {
+    /// What the store knows about `owner`'s pull request telling,
+    /// via [`Store::merge_tell_state`]. A read error is `None`, not
+    /// a verdict: callers fall through to the telling path, which
+    /// still finishes the task after the report limit, so a read
+    /// error never keeps a task open for good.
+    async fn merge_tell_state(&self, owner: &PrOwner) -> Option<crate::store::MergeTellState> {
         let Some(t) = owner.task.as_ref() else {
-            return false;
+            return None;
         };
         let store = self.store.clone();
         let (project_id, engine_id, pr_id) = (
@@ -389,15 +390,29 @@ impl PrCenter {
             tokio::task::spawn_blocking(move || store.task_id_for_engine(&project_id, &engine_id))
                 .await
         else {
-            return false;
+            return None;
         };
         let store = self.store.clone();
         match tokio::task::spawn_blocking(move || store.merge_tell_state(&pr_id, &task_id, false))
             .await
         {
-            Ok(Ok(state)) => state.has_open_sibling || state.pre_feature,
-            _ => false,
+            Ok(Ok(state)) => Some(state),
+            _ => None,
         }
+    }
+
+    /// Whether `owner`'s task has another synced open pull request.
+    async fn has_open_sibling(&self, owner: &PrOwner) -> bool {
+        self.merge_tell_state(owner)
+            .await
+            .is_some_and(|s| s.has_open_sibling)
+    }
+
+    /// Whether this pull request merged before the hold rules.
+    async fn is_pre_feature(&self, owner: &PrOwner) -> bool {
+        self.merge_tell_state(owner)
+            .await
+            .is_some_and(|s| s.pre_feature)
     }
 
     /// Records that the coordinator was told this pull request's
@@ -1072,19 +1087,20 @@ impl PrCenter {
                         // (the store remembers, across restarts): let
                         // the task finish at once, with no second
                         // report and no wait. A task with another
-                        // synced open pull request, or a merge from
-                        // before the hold rules, is not said about
-                        // either. Otherwise the host could not be
-                        // asked and no kept answer exists: let the
-                        // task finish after the report limit,
-                        // telling the coordinator once.
-                        if self.has_open_sibling_or_pre_feature(&owner).await {
-                            // Not said about while the task has
-                            // another open pull request, or this
-                            // merge predates the hold rules.
+                        // synced open pull request keeps waiting, as
+                        // the task stays open for it. A merge from
+                        // before the hold rules says nothing but goes
+                        // on to clear, so the task finishes. Otherwise
+                        // the host could not be asked and no kept
+                        // answer exists: let the task finish after
+                        // the report limit, telling the coordinator
+                        // once.
+                        if self.has_open_sibling(&owner).await {
                             continue;
                         }
-                        if !self.host_unasked_told(&id).await {
+                        if !self.is_pre_feature(&owner).await
+                            && !self.host_unasked_told(&id).await
+                        {
                             let first_seen = *self
                                 .leftovers_unknown_since
                                 .lock()

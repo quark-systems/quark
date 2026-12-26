@@ -74,8 +74,8 @@ pub use memory::{NewProposal, PendingLearning};
 pub use owners::ProjectOwner;
 pub use project_secrets::ProjectSecretRow;
 pub use pull_requests::{
-    artifact_id, artifact_path, BaseClosed, CoordinatorMerge, PrOwner, PrSyncTarget, Retarget,
-    StrandedMerge,
+    artifact_id, artifact_path, BaseClosed, CoordinatorMerge, MergeTellState, PrOwner, PrSyncTarget,
+    Retarget, StrandedMerge,
 };
 pub use request_answers::RequestAnswer;
 pub use review_escalations::{escalated_pull_request, Dispute, DISPUTED};

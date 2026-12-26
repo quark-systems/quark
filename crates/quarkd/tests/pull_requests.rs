@@ -1471,6 +1471,100 @@ async fn host_unasked_leftovers_are_not_said_while_another_pull_request_is_open(
 }
 
 #[tokio::test]
+async fn a_pre_feature_merge_with_leftovers_clears_without_a_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("quark.db");
+    let project_id = {
+        let store = Arc::new(Store::open(&path).unwrap());
+        let project = store
+            .create_project(CreateProject {
+                name: "Quark".into(),
+                repos: vec![RepoSource {
+                    url: "https://github.com/quark-systems/quark.git".into(),
+                    name: Some("quark".into()),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        store
+            .set_project_status(
+                &project.id,
+                ProjectStatus::Ready,
+                None,
+                Some(ws.to_str().unwrap()),
+                None,
+            )
+            .unwrap();
+        store
+            .apply_snapshot(
+                &project.id,
+                &FleetSnapshot {
+                    tasks: vec![EngineTask {
+                        id: "ship-pr-center".into(),
+                        title: "PR center".into(),
+                        kind: Some(TaskKind::Ship),
+                        state: TaskState::InReview,
+                        state_note: None,
+                        state_source: None,
+                        harness: Some("claude".into()),
+                        pull_request_url: Some(URL.into()),
+                        pull_request_urls: Vec::new(),
+                        terminal: None,
+                        worktree: None,
+                        worktree_at: None,
+                        agent_session: None,
+                        host: None,
+                        unhealthy: None,
+                        unanswered_since: None,
+                        parked_at: None,
+                        warning: None,
+                        warning_kind: None,
+                        session_ended: false,
+                    }],
+                },
+            )
+            .unwrap();
+        let task_id = store.list_tasks(&project.id).unwrap()[0].id.clone();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO pull_requests (id, project_id, task_id, url, provider, repo, number,
+                title, state, head_ref, base_ref, head_sha, mergeable, checks_state,
+                review_decision, merged_at, synced_at, created_at, pre_feature_merged)
+             VALUES ('pr_1', ?1, ?2, ?3, 'github', 'quark-systems/quark', 16,
+                'PR center', 'merged', 'claude/pr-center', 'main', 'abc123', 'mergeable',
+                'passing', 'none', '2026-10-02T17:00:00Z', '2026-10-02T17:00:00Z',
+                '2026-10-02T16:00:00Z', 1)",
+            rusqlite::params![project.id, task_id, URL],
+        )
+        .unwrap();
+        project.id
+    };
+    let store = Arc::new(Store::open(&path).unwrap());
+    let engine = Arc::new(StubEngine::new());
+    engine.set_local_work_unasked("ship-pr-center", "abc123");
+    store.mark_merge_left("pr_1", "a local commit").unwrap();
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    let forge = Arc::new(StubForge::new());
+    forge.set(URL, merged);
+    let center = PrCenter::new(store.clone(), engine.clone(), forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    center.refresh().await;
+    // No report, leftovers cleared, task finishes.
+    assert!(engine.writes().iter().all(
+        |w| !matches!(w, StubWrite::MergeHeld { .. })
+    ));
+    assert!(store.leftovers_ids().unwrap().is_empty());
+    assert_eq!(
+        store.list_tasks(&project_id).unwrap()[0].state,
+        TaskState::Done
+    );
+}
+
+#[tokio::test]
 async fn host_unasked_leftovers_finish_after_the_report_limit() {
     let h = harness().await;
     h.engine.set_local_work_unasked("ship-pr-center", "abc123");
