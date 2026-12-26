@@ -21961,6 +21961,14 @@
           }
         }
       },
+      "MergeRecheck": {
+        "type": "string",
+        "description": "When a merge re-checks a finished pull request whose base has moved on.",
+        "enum": [
+          "always",
+          "same_files"
+        ]
+      },
       "MergeTargets": {
         "type": "object",
         "description": "Which of a Project's repos merge pull requests into branches other than\ntheir default branch (quark#373).\n\nOff (the default), a pull request merges only into its repository's\ndefault branch; one based elsewhere is refused. On for a repo, a pull\nrequest merges into whatever branch it is based on, through the same\nguarded merge (rebased onto that branch, its gates re-run, the guardrail\nkeeping that branch green), and counts as landed there. A pull request\nbased on another pull request's branch is still a stack and merges from\nthe bottom up.",
@@ -23196,6 +23204,17 @@
           "id": {
             "type": "string"
           },
+          "merge_recheck": {
+            "$ref": "#/components/schemas/MergeRecheck",
+            "description": "When a merge re-checks a finished pull request whose base has moved\non. `always` (the default) rebases and re-checks; `same_files`\nmerges on the checks the head already passed when main changed no\nfile the pull request changes."
+          },
+          "merge_recheck_exempt": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Files left out of the `same_files` comparison: a change to one of\nthese alone, merging cleanly, does not count as main changing the\nsame file. Defaults to `CHANGELOG.md`."
+          },
           "merge_targets": {
             "$ref": "#/components/schemas/MergeTargets",
             "description": "Repos whose pull requests may merge into branches other than their\ndefault branch. Empty means every repo's default branch only."
@@ -23923,6 +23942,8 @@
         "required": [
           "project_id",
           "standing_approval",
+          "merge_recheck",
+          "merge_recheck_exempt",
           "delivery",
           "compaction",
           "verification",
@@ -23954,6 +23975,17 @@
           },
           "memory": {
             "$ref": "#/components/schemas/MemorySummary"
+          },
+          "merge_recheck": {
+            "$ref": "#/components/schemas/MergeRecheck",
+            "description": "When a merge re-checks a finished pull request whose base moved on."
+          },
+          "merge_recheck_exempt": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Files left out of the `same_files` comparison."
           },
           "project_id": {
             "type": "string"
@@ -28738,6 +28770,27 @@
             ],
             "description": "The colour that glyph is drawn in; an empty string clears it."
           },
+          "merge_recheck": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MergeRecheck",
+                "description": "When merges re-check a finished pull request whose base moved on."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "merge_recheck_exempt": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Files left out of the `same_files` comparison, replacing the list."
+          },
           "merge_targets": {
             "oneOf": [
               {
@@ -28791,6 +28844,27 @@
               "$ref": "#/components/schemas/HoldoutChange"
             },
             "description": "Turn holdout tests on or off per source. Written to `project.yaml`\nin one commit on the Project repo's `main`; the engine takes the new\ngates on the daemon's next refresh."
+          },
+          "merge_recheck": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MergeRecheck",
+                "description": "When a merge re-checks a finished pull request whose base moved on."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "merge_recheck_exempt": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Files left out of the `same_files` comparison, replacing the list."
           },
           "review_loop": {
             "oneOf": [
