@@ -468,6 +468,7 @@ struct ServeArgs {
     #[arg(long, env = "QUARKD_DISABLE_IMPORT")]
     disable_import: Option<bool>,
     /// Platform URL to link failed GitHub auth checks to in hosted mode.
+    /// Unset or empty: Setup shows the terminal sign-in instead.
     #[arg(long, env = "QUARKD_GITHUB_CONNECT_URL")]
     github_connect_url: Option<String>,
     /// URL template for "Open in VS Code / VSCodium" (`{path}` placeholder; empty disables).

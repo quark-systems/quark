@@ -33,6 +33,7 @@ const SCREENS: [string, string, string][] = [
   ["PR center", "#/prs", "main"],
   ["privacy", "#/privacy", "[data-testid=privacy]"],
   ["about", "#/about", "[data-testid=about]"],
+  ["not found", "#/no-such-page", "[data-testid=not-found]"],
   ["connections", "#/connections", "[data-testid=connections]"],
   ["all projects library", "#/library", "main"],
 ];

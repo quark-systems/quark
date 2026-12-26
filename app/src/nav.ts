@@ -39,6 +39,7 @@ export const ROUTES = {
   about: "about", // which Quark this is: the app, quarkd and Quark Cloud versions, and what changed since the release
   privacy: "privacy", // how much Quark shares (telemetry), and the events it recorded
   catalogue: "catalogue", // the component catalogue: every shared UI part with when to use it
+  notfound: "notfound", // no page for this address: say so, with a way back
 } as const;
 
 type Param<S> = S extends `:${infer P}?` ? { [K in P]?: string } : S extends `:${infer P}` ? { [K in P]: string } : unknown;
@@ -70,14 +71,16 @@ function match(name: RouteName, parts: string[]): Route | null {
 export function parseRoute(hash: string): Route {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
   // The most specific pattern wins, so `p/x/memory` is memory, not project.
-  let best: Route = { name: "projects" }, bestLen = 0;
+  let best: Route | null = null, bestLen = 0;
   for (const name of Object.keys(ROUTES) as RouteName[]) {
     const len = segments(ROUTES[name]).length;
     if (len <= bestLen) continue;
     const r = match(name, parts);
     if (r) { best = r; bestLen = len; }
   }
-  return best;
+  // No address is All projects; an address with no page is not found, so a
+  // mistyped or stale link says so instead of opening the wrong page.
+  return best ?? (parts.length ? { name: "notfound" } : { name: "projects" });
 }
 
 export function href(r: Route): string {

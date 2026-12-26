@@ -36,5 +36,25 @@ test("opens Setup on first run when something is missing, fixes it, then continu
   await page.reload();
   await page.getByTestId("app-menu").click();
   await expect(page.getByTestId("nav-setup")).toBeVisible();
+
   await expect(page).not.toHaveURL(/#\/setup/);
+});
+
+test("with no connect page, Setup shows the terminal sign-in, not a link", async ({ page }) => {
+  const report = {
+    ready: false,
+    checks: [
+      check("git", "git", "ok", true),
+      check("gh_auth", "Signed in to GitHub", "missing", true, {
+        label: "Sign in without the keyring",
+        command: "DBUS_SESSION_BUS_ADDRESS=disabled: gh auth login --insecure-storage",
+        runnable: false,
+      }),
+    ],
+  };
+  await page.route("**/v1/setup", (r) => r.fulfill({ json: report }));
+  await open(page, "#/setup");
+  await expect(page.getByTestId("setup-gh_auth")).toContainText("DBUS_SESSION_BUS_ADDRESS=disabled: gh auth login --insecure-storage");
+  await expect(page.getByTestId("setup-open-terminal-gh_auth")).toBeVisible();
+  await expect(page.getByTestId("setup-url-gh_auth")).toHaveCount(0);
 });

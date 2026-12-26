@@ -248,6 +248,14 @@ impl Gh {
         Ok(answer)
     }
 
+    /// Whether `gh` must stay off the system keyring now: Linux, and the
+    /// keyring can't be read without a prompt (locked, missing or failing).
+    /// A sign-in shown to a person then must not be plain `gh auth login`,
+    /// which would wait on that prompt; use [`SIGN_IN`] instead.
+    pub async fn keyring_unusable(&self) -> bool {
+        self.gate.trouble().await.is_some()
+    }
+
     /// What to say when `gh` is kept off the keyring now and its login may
     /// be in there; `None` when it isn't, or the keyring can be read.
     pub async fn locked_out(&self) -> Option<String> {

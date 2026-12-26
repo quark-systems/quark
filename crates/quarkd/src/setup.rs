@@ -182,6 +182,8 @@ pub async fn check_with(
         Some((path, _)) => Some(gh_auth_probe(&Gh::new(path.to_string_lossy())).await),
         None => None,
     };
+    let (gh_auth, keyring_unusable) =
+        gh_auth.map_or((None, false), |(probe, unusable)| (Some(probe), unusable));
     let infos = harnesses.list(true).await;
 
     let brew_fix = |formula: &str| {
@@ -273,7 +275,11 @@ pub async fn check_with(
     checks.push(if crate::credentials::org_github_unlinked() {
         org_github_check(opts.github_connect_url.as_deref())
     } else {
-        gh_auth_check(gh_auth.as_ref(), opts.github_connect_url.as_deref())
+        gh_auth_check(
+            gh_auth.as_ref(),
+            opts.github_connect_url.as_deref(),
+            keyring_unusable,
+        )
     });
     if !opts.hosted {
         checks.push(github_ssh_check(github_ssh.as_ref(), gh.is_some()));
@@ -381,7 +387,10 @@ enum GhAuth {
 /// account. github.com is asked on its own so a host that hangs until the
 /// probe times out cannot hide it; the full listing only names other
 /// accounts.
-async fn gh_auth_probe(gh: &Gh) -> GhAuth {
+/// What `gh` says about signing in, and whether a sign-in command shown
+/// to a person must avoid the system keyring (locked, missing or failing
+/// on Linux, so plain `gh auth login` would wait on a prompt).
+async fn gh_auth_probe(gh: &Gh) -> (GhAuth, bool) {
     // Someone may have unlocked the keyring just now.
     gh.look_again().await;
     let found = gh_auth_answer(gh).await;
@@ -392,9 +401,10 @@ async fn gh_auth_probe(gh: &Gh) -> GhAuth {
         GhAuth::Plain(r) => !r.ok,
         _ => false,
     };
+    let unusable = gh.keyring_unusable().await;
     match gh.locked_out().await {
-        Some(help) if signed_out => GhAuth::LockedOut(help),
-        _ => found,
+        Some(help) if signed_out => (GhAuth::LockedOut(help), unusable),
+        _ => (found, unusable),
     }
 }
 
@@ -489,7 +499,45 @@ fn org_github_check(connect_url: Option<&str>) -> Check {
     }
 }
 
-fn gh_auth_check(probe: Option<&GhAuth>, connect_url: Option<&str>) -> Check {
+/// Plain words for why the file-based sign-in is the one shown: the
+/// system keyring can't be read here, and plain `gh auth login` would
+/// wait on a keyring prompt nobody can answer.
+const KEYRING_SIGN_IN_NOTE: &str =
+    "the system keyring can't be read here, so this form keeps the sign-in in a file only you can read, not in the keyring";
+
+/// How to sign in when not signed in: the deployment's connect page when
+/// it named one, else a terminal command — the file-based form when the
+/// keyring can't be read, plain `gh auth login` when it can.
+fn sign_in_fix(connect_url: Option<&str>, keyring_unusable: bool) -> Fix {
+    if let Some(url) = connect_url {
+        return Fix {
+            label: "Connect GitHub".into(),
+            command: String::new(),
+            runnable: false,
+            url: Some(url.to_string()),
+        };
+    }
+    if keyring_unusable {
+        return Fix {
+            label: "Sign in without the keyring".into(),
+            command: quark_gh::SIGN_IN.into(),
+            runnable: false,
+            url: None,
+        };
+    }
+    Fix {
+        label: "Sign in".into(),
+        command: "gh auth login".into(),
+        runnable: false,
+        url: None,
+    }
+}
+
+fn gh_auth_check(
+    probe: Option<&GhAuth>,
+    connect_url: Option<&str>,
+    keyring_unusable: bool,
+) -> Check {
     let check = |status, detail: String, fix| Check {
         id: "gh_auth".into(),
         title: "Signed in to GitHub".into(),
@@ -499,21 +547,14 @@ fn gh_auth_check(probe: Option<&GhAuth>, connect_url: Option<&str>) -> Check {
         why: "Quark reads and merges pull requests as you.".into(),
         fix,
     };
-    let login = || {
-        if let Some(url) = connect_url {
-            Some(Fix {
-                label: "Connect GitHub".into(),
-                command: String::new(),
-                runnable: false,
-                url: Some(url.to_string()),
-            })
+    let login = || Some(sign_in_fix(connect_url, keyring_unusable));
+    // Say what the file-based form does, in the check's detail, when that
+    // is the command shown.
+    let note = |detail: String| -> String {
+        if keyring_unusable && connect_url.is_none() {
+            format!("{detail} ({KEYRING_SIGN_IN_NOTE})")
         } else {
-            Some(Fix {
-                label: "Sign in".into(),
-                command: "gh auth login".into(),
-                runnable: false,
-                url: None,
-            })
+            detail
         }
     };
     let accounts = match probe {
@@ -560,7 +601,7 @@ fn gh_auth_check(probe: Option<&GhAuth>, connect_url: Option<&str>) -> Check {
                         .to_string()
                 });
             let detail = why.map_or("not signed in".into(), |w| format!("not signed in: {w}"));
-            return check(CheckStatus::Missing, detail, login());
+            return check(CheckStatus::Missing, note(detail), login());
         }
         Some(GhAuth::Accounts(a)) => a,
     };
@@ -617,12 +658,12 @@ fn gh_auth_check(probe: Option<&GhAuth>, connect_url: Option<&str>) -> Check {
                         url: None,
                     }),
                 ),
-                None => check(CheckStatus::Missing, detail, login()),
+                None => check(CheckStatus::Missing, note(detail), login()),
             }
         }
         None => check(
             CheckStatus::Missing,
-            format!("not signed in to {GITHUB_HOST}{also}"),
+            note(format!("not signed in to {GITHUB_HOST}{also}")),
             login(),
         ),
     }
@@ -1201,6 +1242,7 @@ mod tests {
                 acct("github.com", "matt", true, "success"),
             ])),
             None,
+            false,
         );
         assert_eq!(c.status, CheckStatus::Ok);
         assert!(c.detail.starts_with("github.com as matt"), "{}", c.detail);
@@ -1217,6 +1259,7 @@ mod tests {
                 acct("github.com", "matt", true, "success"),
             ])),
             None,
+            false,
         );
         assert_eq!(c.status, CheckStatus::Ok);
 
@@ -1227,6 +1270,7 @@ mod tests {
                 acct("github.com", "matt", false, "success"),
             ])),
             None,
+            false,
         );
         assert_eq!(c.status, CheckStatus::Missing);
         assert_eq!(
@@ -1243,12 +1287,45 @@ mod tests {
                 "success",
             )])),
             None,
+            false,
         );
         assert_eq!(c.status, CheckStatus::Missing);
         assert_eq!(c.fix.unwrap().command, "gh auth login");
 
+        // No connect page and a working keyring: plain sign-in.
+        let c = gh_auth_check(Some(&GhAuth::Accounts(vec![])), None, false);
+        assert_eq!(c.fix.as_ref().unwrap().command, "gh auth login");
+        assert!(!c.detail.contains("only you can read"));
+
+        // No connect page and a keyring that can't be read: the file-based
+        // form, which never waits on a keyring prompt.
+        let c = gh_auth_check(Some(&GhAuth::Accounts(vec![])), None, true);
+        let fix = c.fix.as_ref().unwrap();
+        assert_eq!(fix.command, quark_gh::SIGN_IN);
+        assert_eq!(fix.label, "Sign in without the keyring");
+        assert!(
+            c.detail.contains("a file only you can read"),
+            "{}",
+            c.detail
+        );
+
+        // A named connect page wins over the keyring form.
+        let c = gh_auth_check(
+            Some(&GhAuth::Accounts(vec![])),
+            Some("https://example.test/connect"),
+            true,
+        );
+        assert_eq!(
+            c.fix.as_ref().unwrap().url.as_deref(),
+            Some("https://example.test/connect")
+        );
+
         // Hosted mode points failed GitHub auth at the platform connect URL.
-        let hosted = gh_auth_check(Some(&GhAuth::Accounts(vec![])), Some("/settings/github"));
+        let hosted = gh_auth_check(
+            Some(&GhAuth::Accounts(vec![])),
+            Some("/settings/github"),
+            false,
+        );
         assert_eq!(hosted.status, CheckStatus::Missing);
         let fix = hosted.fix.unwrap();
         assert_eq!(fix.label, "Connect GitHub");
@@ -1262,7 +1339,7 @@ mod tests {
         let slow = GhAuth::Accounts(vec![acct("github.com", "matt", true, "timeout")]);
         let stuck = GhAuth::NoAnswer("gh gave no answer in 10 s".into());
         for probe in [slow, stuck] {
-            let c = gh_auth_check(Some(&probe), None);
+            let c = gh_auth_check(Some(&probe), None, false);
             assert_eq!(c.status, CheckStatus::Warn);
             assert!(c.detail.starts_with("couldn't check"), "{}", c.detail);
             assert!(!c.detail.contains("signed in"), "{}", c.detail);
@@ -1270,10 +1347,10 @@ mod tests {
         }
         let help = format!("sign in without it: {}", quark_gh::SIGN_IN);
         let locked = GhAuth::LockedOut(help);
-        let c = gh_auth_check(Some(&locked), None);
+        let c = gh_auth_check(Some(&locked), None, true);
         assert_eq!(c.detail, "sign in without it");
         assert_eq!(c.fix.unwrap().command, quark_gh::SIGN_IN);
-        let hosted = gh_auth_check(Some(&locked), Some("/settings/github"));
+        let hosted = gh_auth_check(Some(&locked), Some("/settings/github"), true);
         assert_eq!(hosted.fix.unwrap().label, "Connect GitHub");
     }
 
@@ -1283,7 +1360,7 @@ mod tests {
             ok: true,
             output: "github.com\n  ✓ Logged in to github.com as matt (keyring)\n".into(),
         };
-        let c = gh_auth_check(Some(&GhAuth::Plain(ok)), None);
+        let c = gh_auth_check(Some(&GhAuth::Plain(ok)), None, false);
         let org = org_github_check(Some("http://cloud/console/settings"));
         assert_eq!(org.status, CheckStatus::Missing);
         assert!(org.detail.contains("hasn't linked GitHub"));
@@ -1293,7 +1370,7 @@ mod tests {
         );
         assert_eq!(c.status, CheckStatus::Ok);
         assert_eq!(c.detail, "Logged in to github.com as matt (keyring)");
-        let c = gh_auth_check(None, None);
+        let c = gh_auth_check(None, None, false);
         assert_eq!(c.status, CheckStatus::Missing);
     }
 
