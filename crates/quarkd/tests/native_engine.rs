@@ -1946,7 +1946,10 @@ async fn a_worker_can_answer_only_while_it_can_still_work() {
     })
     .await;
 
-    // Failed: same as finished.
+    // Failed: same as finished. (The exited-but-awaiting-recovery
+    // window is covered by `can_answer`'s unit test: recovery runs
+    // inside one tick, and a crash within the fast-exit window fails
+    // outright.)
     sup.fail(&project, &task, "boom").await.unwrap();
     eventually("failed", async || {
         !engine.worker_can_answer(&ws, "t1").await.unwrap()

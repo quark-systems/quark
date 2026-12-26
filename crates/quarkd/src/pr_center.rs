@@ -673,7 +673,7 @@ impl PrCenter {
             // Messages the worker can no longer answer do not hold, but
             // the coordinator hears of them once per head.
             if !found.unanswerable.is_empty() {
-                self.tell_unanswered_once(&ws, &task, owner, &found.unanswerable)
+                self.tell_unanswered_once(&ws, &task, owner, &found.unanswerable, false)
                     .await;
             }
             // Uncommitted changes do not hold, but the coordinator hears
@@ -722,6 +722,7 @@ impl PrCenter {
         task: &str,
         owner: &PrOwner,
         unanswered: &[String],
+        merged: bool,
     ) {
         let pr = &owner.pull_request;
         let key = (pr.id.clone(), pr.head_sha.clone().unwrap_or_default());
@@ -729,8 +730,13 @@ impl PrCenter {
             return;
         }
         let reason = format!(
-            "{} merged with messages the worker never answered: {}",
+            "{} {} with messages the worker never answered: {}",
             pr.url,
+            if merged {
+                "merged"
+            } else {
+                "is about to merge"
+            },
             unanswered.join("; ")
         );
         if self
@@ -812,8 +818,14 @@ impl PrCenter {
                         let found = self.merge_holds(&owner).await;
                         if !found.unanswerable.is_empty() {
                             if let Ok((ws, task)) = owner_target(&owner) {
-                                self.tell_unanswered_once(&ws, &task, &owner, &found.unanswerable)
-                                    .await;
+                                self.tell_unanswered_once(
+                                    &ws,
+                                    &task,
+                                    &owner,
+                                    &found.unanswerable,
+                                    true,
+                                )
+                                .await;
                             }
                         }
                     }

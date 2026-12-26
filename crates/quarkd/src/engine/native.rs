@@ -369,11 +369,7 @@ impl EngineAdapter for NativeEngine {
             return Ok(false);
         };
         let state = self.supervisor.task_state(&project, &wanted);
-        if state.is_finished() || state == TaskState::Unknown {
-            return Ok(false);
-        }
-        // A live session: the current generation has not exited.
-        Ok(w.current.as_ref().is_some_and(|g| g.exited.is_none()))
+        Ok(can_answer(state, w.is_released()))
     }
 
     async fn messages(
@@ -1157,6 +1153,17 @@ impl ReadModel for WorkerLines {
     }
 }
 
+/// Whether a worker in `state` whose worktree is `released` can still
+/// answer a steering message: the task is open (running, in review,
+/// parked and wakeable) and its worktree is kept. A generation that has
+/// exited still counts while the task is open: crash recovery, a lost
+/// worker host or a quarkd restart may bring a worker back, and the
+/// hold's thirty-minute report covers one that never does. Finished,
+/// failed or cancelled tasks, and released worktrees, cannot answer.
+fn can_answer(state: TaskState, released: bool) -> bool {
+    !state.is_finished() && state != TaskState::Unknown && !released
+}
+
 /// How long one git call for [`local_work_in`] may run.
 const LOCAL_WORK_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -1325,6 +1332,20 @@ mod tests {
         )
         .trim()
         .to_string()
+    }
+
+    #[test]
+    fn can_answer_needs_an_open_task_and_a_kept_worktree() {
+        use TaskState::*;
+        for state in [Queued, Running, NeedsDecision, Blocked, Paused, InReview] {
+            assert!(can_answer(state, false), "{state:?}");
+        }
+        for state in [Done, Failed, Cancelled, Unknown] {
+            assert!(!can_answer(state, false), "{state:?}");
+        }
+        // A released worktree cannot answer, whatever the state.
+        assert!(!can_answer(Running, true));
+        assert!(!can_answer(Paused, true));
     }
 
     #[tokio::test]
