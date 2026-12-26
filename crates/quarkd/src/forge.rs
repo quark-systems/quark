@@ -1687,9 +1687,15 @@ mod tests {
         assert!(log[6].contains("-X PUT repos/a/b/pulls/1/reviews/7/dismissals"));
     }
 
+    /// The rate-limit hold is global: tests that touch it run serially.
+    static HOLD_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn unchanged_pull_request_skips_comment_reads() {
+        let _guard = HOLD_TEST.lock().unwrap();
+        quark_gh::reset_holds_for_tests();
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
@@ -1724,6 +1730,51 @@ mod tests {
         let lines = sent(dir.path());
         assert_eq!(lines.iter().filter(|l| l.starts_with("pr ")).count(), 24);
         assert_eq!(lines.iter().filter(|l| l.starts_with("api ")).count(), 24);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_rest_hold_does_not_hold_back_fresh_pr_state() {
+        let _guard = HOLD_TEST.lock().unwrap();
+        quark_gh::reset_holds_for_tests();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let count = dir.path().join("count");
+        std::fs::write(&count, "0").unwrap();
+        let script = dir.path().join("gh");
+        // `pr view` moves to a new updatedAt on the second call; every
+        // `api` call is refused with a rate limit, which puts a hold on.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1\" in\n\
+                 pr) n=$(cat {count}); n=$((n+1)); echo \"$n\" > {count}\n\
+                 if [ \"$n\" -ge 2 ]; then upd=2026-10-02T02:00:00Z; else upd=2026-10-02T01:00:00Z; fi\n\
+                 echo \"{{\\\"number\\\":1,\\\"title\\\":\\\"t\\\",\\\"state\\\":\\\"OPEN\\\",\\\"isDraft\\\":false,\\\"author\\\":{{\\\"login\\\":\\\"a\\\"}},\\\"headRefName\\\":\\\"f\\\",\\\"baseRefName\\\":\\\"main\\\",\\\"headRefOid\\\":\\\"abc\\\",\\\"mergeable\\\":\\\"MERGEABLE\\\",\\\"reviewDecision\\\":\\\"\\\",\\\"additions\\\":0,\\\"deletions\\\":0,\\\"changedFiles\\\":0,\\\"createdAt\\\":\\\"2026-10-02T00:00:00Z\\\",\\\"updatedAt\\\":\\\"$upd\\\",\\\"mergedAt\\\":null,\\\"closedAt\\\":null,\\\"statusCheckRollup\\\":[],\\\"reviews\\\":[]}}\";;\n\
+                 api) echo 'gh: HTTP 403: API rate limit exceeded for user ID 1' >&2; exit 1;;\nesac\n",
+                log = log.display(),
+                count = count.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = GhForge::new(script.display().to_string());
+        let url = "https://github.com/a/b/pull/1";
+        let first = gh.pull_request(url).await.unwrap();
+        assert_eq!(first.updated_at.as_deref(), Some("2026-10-02T01:00:00Z"));
+        let started = std::time::Instant::now();
+        let second = gh.pull_request(url).await.unwrap();
+        // Fresh state, fast: the comment read fails at once on the hold
+        // instead of sleeping, and no second api call is made.
+        assert_eq!(second.updated_at.as_deref(), Some("2026-10-02T02:00:00Z"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let lines = sent(dir.path());
+        assert_eq!(lines.iter().filter(|l| l.starts_with("pr ")).count(), 2);
+        // One refused comment read plus its one header probe; the
+        // second refresh made no api call at all, failing at once.
+        assert_eq!(lines.iter().filter(|l| l.starts_with("api ")).count(), 2);
     }
 
     #[test]

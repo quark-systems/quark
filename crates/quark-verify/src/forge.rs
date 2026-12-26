@@ -29,6 +29,8 @@ pub trait Forge: Send + Sync {
     /// The check runs and commit statuses on `sha`.
     async fn checks(&self, repo: &str, sha: &str) -> Result<(Vec<CheckRun>, Vec<CommitStatus>)>;
 
+    /// How many commits of `base` the commit `head` lacks; 0 means `head`
+    /// contains `base`.
     async fn behind_by(&self, repo: &str, base: &str, head: &str) -> Result<u64>;
 
     /// Pull request `number`'s head and state; [`CoreError::NotFound`] when
