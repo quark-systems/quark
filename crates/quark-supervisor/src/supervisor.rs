@@ -1124,12 +1124,26 @@ impl Supervisor {
             true => None,
             false => self.memory_section(project, task, &a.brief).await,
         };
-        // A worker host's own environment is not known here.
-        let inherited = match &place {
-            Some(_) => BTreeSet::new(),
-            None => std::env::vars_os()
-                .filter_map(|(name, _)| name.into_string().ok())
-                .collect(),
+        // A worker host's own environment is not known here: for OpenCode,
+        // ask the host in a session made exactly as the worker's, so the
+        // answer is what the worker inherits. Anything but a proven
+        // answer (probe not run, link lost, unclear) leaves both
+        // variables treated as the person's: the worker starts without
+        // Quark's tools, and never fails to start for it.
+        let (inherited, config_unknown) = match &place {
+            Some(p) if quark_harness::opencode::is_opencode(&manifest) => {
+                match p.opencode_config_set().await {
+                    Ok(Some(presence)) => (presence.inherited(), false),
+                    Ok(None) | Err(_) => (both_opencode_config(), true),
+                }
+            }
+            Some(_) => (BTreeSet::new(), false),
+            None => (
+                std::env::vars_os()
+                    .filter_map(|(name, _)| name.into_string().ok())
+                    .collect(),
+                false,
+            ),
         };
         let agent_session = match resume {
             true if carried.is_some() => carried,
@@ -1151,6 +1165,7 @@ impl Supervisor {
             steers: &steers,
             extra_env: &env,
             inherited: &inherited,
+            config_unknown,
             agent_session: agent_session.as_deref(),
             urls: urls.as_ref().or(self.config.worker_urls.as_ref()),
             token: Some(&token),
@@ -4578,6 +4593,15 @@ fn harden_dirs(root: &Path, dir: &Path) {
 }
 #[cfg(not(unix))]
 fn harden_dirs(_root: &Path, _dir: &Path) {}
+
+/// Both OpenCode configuration variables, as inherited when the host's
+/// probe did not prove which are set: [`launch::plan`] then wires nothing.
+fn both_opencode_config() -> BTreeSet<String> {
+    BTreeSet::from([
+        quark_harness::opencode::CONTENT_ENV.into(),
+        quark_harness::opencode::FILE_ENV.into(),
+    ])
+}
 
 fn io(path: &Path, e: std::io::Error) -> CoreError {
     CoreError::Backend(format!("{}: {e}", path.display()))

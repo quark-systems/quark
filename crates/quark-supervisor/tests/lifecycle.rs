@@ -1329,6 +1329,7 @@ exit = "/exit"
 const OPENCODE_AGENT: &str = r#"#!/bin/sh
 dir=$(dirname "$QUARK_STATUS_FILE")
 echo "$OPENCODE_CONFIG_CONTENT" > "$dir/config"
+echo "$OPENCODE_CONFIG" > "$dir/config-file"
 printf '%s\n' "$@" > "$dir/args"
 echo "working: on it" >> "$QUARK_STATUS_FILE"
 while IFS= read -r line; do
@@ -1393,6 +1394,80 @@ async fn an_opencode_worker_without_its_tools_reports_through_the_status_file() 
     // Nothing for git to pick up.
     let worktree = sup.task(&p, &t).unwrap().1.worktree.unwrap().path;
     assert_eq!(git(&worktree, &["status", "--porcelain"]), "");
+}
+
+/// On a worker host, OpenCode's configuration goes where the host's
+/// session would not lose the person's: in `OPENCODE_CONFIG_CONTENT`
+/// when neither variable is set there, in a file named by
+/// `OPENCODE_CONFIG` when only the content one is, and in the content
+/// variable when only the file one is. With both set, or the probe
+/// unclear (an older relay, a lost link), the worker starts without
+/// Quark's tools and still reports through its status file.
+#[tokio::test]
+async fn an_opencode_worker_on_a_worker_host_keeps_the_hosts_configuration() {
+    for (markers, want) in [
+        (vec![], "content"),
+        (vec!["opencode-config-content"], "file"),
+        (vec!["opencode-config-file"], "content"),
+        (
+            vec!["opencode-config-content", "opencode-config-file"],
+            "neither",
+        ),
+        (vec!["opencode-config-unknown"], "neither"),
+        (vec!["opencode-config-lost"], "neither"),
+    ] {
+        let mut env = Env::new();
+        let config = opencode_agent(&mut env);
+        let there = env.dir.path().join("there");
+        std::fs::create_dir_all(&there).unwrap();
+        for m in &markers {
+            std::fs::write(there.join(m), "").unwrap();
+        }
+        let sup = env
+            .supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await
+            .with_hosts(Arc::new(HereAsThere {
+                root: there.clone(),
+                reads: Arc::default(),
+            }));
+        let mut req = env.request("t1");
+        req.assignment.harness = "opencode".into();
+        req.assignment.effort = None;
+        req.assignment.host = Some(quark_core::HostId::from("m1"));
+        let g = sup.spawn(req).await.unwrap().current.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let read = |name: &str| std::fs::read_to_string(g.dir.join(name)).unwrap_or_default();
+        match want {
+            "content" => {
+                assert!(
+                    read("config").contains("{env:QUARK_MCP_URL}"),
+                    "{markers:?}"
+                );
+                assert_eq!(read("config-file").trim(), "");
+            }
+            "file" => {
+                assert_eq!(read("config").trim(), "");
+                let file = read("config-file");
+                assert!(
+                    file.trim().ends_with("tools/opencode.json"),
+                    "{markers:?}: {file}"
+                );
+                let written = std::fs::read_to_string(g.dir.join("tools/opencode.json")).unwrap();
+                assert!(written.contains("{env:QUARK_MCP_URL}"), "{markers:?}");
+            }
+            _ => {
+                assert_eq!(read("config").trim(), "");
+                assert_eq!(read("config-file").trim(), "");
+                assert!(!g.dir.join("tools/opencode.json").exists(), "{markers:?}");
+                assert!(!g.dir.join("tools/server.ts").exists(), "{markers:?}");
+            }
+        }
+        // Never the value a host's variable holds: nothing here was
+        // told one, and the worker still started.
+        assert!(std::fs::read_to_string(g.dir.join("status"))
+            .unwrap()
+            .contains("working"));
+    }
 }
 
 /// The plugin's signals drive an OpenCode worker's state, and a message sent
@@ -2367,6 +2442,28 @@ impl quark_supervisor::HostPlace for HereAsThere {
             SessionState::Present
         } else {
             SessionState::Absent
+        }))
+    }
+
+    /// The host's OpenCode configuration variables, as marker files:
+    /// `opencode-config-content` / `opencode-config-file` are set,
+    /// `opencode-config-unknown` cannot tell, `opencode-config-lost`
+    /// ends the link mid-probe.
+    async fn opencode_config_set(
+        &self,
+    ) -> quark_core::Result<Option<quark_harness::opencode::ConfigPresence>> {
+        use quark_harness::opencode::ConfigPresence;
+        if self.root.join("opencode-config-lost").exists() {
+            return Err(quark_core::CoreError::Backend(
+                "the relay link ended before the probe finished".into(),
+            ));
+        }
+        if self.root.join("opencode-config-unknown").exists() {
+            return Ok(None);
+        }
+        Ok(Some(ConfigPresence {
+            content: self.root.join("opencode-config-content").exists(),
+            file: self.root.join("opencode-config-file").exists(),
         }))
     }
 
