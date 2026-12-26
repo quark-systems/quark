@@ -456,6 +456,10 @@ pub struct Supervisor {
     /// request id: what the plugin reported, so an answer can be sent
     /// back for that request.
     permissions: Mutex<HashMap<(ProjectId, TaskId, String), PermissionState>>,
+    /// Permission requests already answered, whose `Ask` has not been
+    /// recorded yet: a reply in the same pass as the request must not
+    /// leave the question open behind it.
+    answered_permissions: Mutex<HashSet<(ProjectId, TaskId, String)>>,
     watches: Mutex<HashMap<Key, Watch>>,
     clock: Mutex<Clock>,
     /// When a done task's worktree was last offered back to the pool, so
@@ -507,6 +511,7 @@ impl Supervisor {
             lookup: None,
             locks: Mutex::default(),
             permissions: Mutex::default(),
+            answered_permissions: Mutex::default(),
             watches: Mutex::default(),
             clock: Mutex::default(),
             give_backs: Mutex::default(),
@@ -2592,6 +2597,15 @@ impl Supervisor {
         if record.state.is_finished() {
             return 0;
         }
+        // Answered before this request was asked (its reply beat the
+        // synthetic `Ask` in the same pass): ask nothing.
+        if self.answered_permissions.lock().unwrap().remove(&(
+            project.clone(),
+            env.task.clone(),
+            request_id.clone(),
+        )) {
+            return 0;
+        }
         let p = prompt::permission(request_id, !save.is_empty());
         let map_key = (project.clone(), env.task.clone(), request_id.clone());
         let first = {
@@ -2650,6 +2664,13 @@ impl Supervisor {
                     .contains(&prompt::permission_key(request_id))
             });
         if !open {
+            // The `Ask` for this request has not been recorded yet (the
+            // reply arrived first): remember it, so asking it is skipped.
+            self.answered_permissions.lock().unwrap().insert((
+                project.clone(),
+                env.task.clone(),
+                request_id.clone(),
+            ));
             return 0;
         }
         match self
@@ -2683,10 +2704,19 @@ impl Supervisor {
         }) else {
             return 0;
         };
-        self.permissions
-            .lock()
-            .unwrap()
-            .retain(|(p, t, _), _| p != project || t != task);
+        {
+            let mut perms = self.permissions.lock().unwrap();
+            let mut answered = self.answered_permissions.lock().unwrap();
+            let dropped: Vec<_> = perms
+                .iter()
+                .filter(|((p, t, _), _)| p == project && t == task)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in dropped {
+                answered.insert(k.clone());
+                perms.remove(&k);
+            }
+        }
         let mut n = 0;
         for k in keys {
             match self
@@ -2751,9 +2781,15 @@ impl Supervisor {
         let (request_id, prompt) = match state {
             Some(s) => (s.request_id.clone(), s.prompt),
             None => {
-                // Restarted since the request was raised: the decision's
-                // choices are the harness's three, by number or label.
-                (request_id.clone(), prompt::permission(&request_id, true))
+                // Restarted since the request was raised: recover whether
+                // the harness offered `always` from the recorded request,
+                // so `2` cannot mean `always` for a request that never
+                // offered it. Without the record, offer no `always`.
+                let has_save = self.permission_has_save(task, &g.id, &request_id).await;
+                (
+                    request_id.clone(),
+                    prompt::permission(&request_id, has_save),
+                )
             }
         };
         let decision = prompt.decision(answer).map_err(CoreError::Invalid)?;
@@ -2763,6 +2799,39 @@ impl Supervisor {
             "sent {decision:?} to OpenCode for request {request_id}; the question closes \
              when OpenCode replies"
         ))
+    }
+
+    /// Whether the recorded permission request `request_id` offered an
+    /// `always` answer (its `save` patterns were non-empty), from the
+    /// event log. `false` when no such request is found.
+    async fn permission_has_save(&self, task: &TaskId, generation: &str, request_id: &str) -> bool {
+        let mut after = Seq::ZERO;
+        loop {
+            let Ok(events) = self.log.read(after, BATCH).await else {
+                return false;
+            };
+            let Some(last) = events.last().map(|e| e.seq) else {
+                return false;
+            };
+            for e in &events {
+                if e.task.as_ref().map(|t| t.as_str()) != Some(task.as_str()) {
+                    continue;
+                }
+                let Ok(env) = e.decode::<WorkerEnvelope>() else {
+                    continue;
+                };
+                if env.generation == generation
+                    && matches!(
+                        &env.message,
+                        WorkerMessage::PermissionAsked { request_id: id, save, .. }
+                            if id == request_id
+                    )
+                {
+                    return matches!(&env.message, WorkerMessage::PermissionAsked { save, .. } if !save.is_empty());
+                }
+            }
+            after = last;
+        }
     }
 
     /// One worker message to transitions; returns how many were recorded.
@@ -2781,6 +2850,21 @@ impl Supervisor {
         if let Some(watch) = self.watches.lock().unwrap().get_mut(&key) {
             watch.active_at = Instant::now();
             watch.stale_reported = false;
+        }
+        // A permission request answered before its `Ask` was handled
+        // (its reply beat the synthetic message in the same pass) is
+        // not asked at all.
+        if let WorkerMessage::Ask { key, .. } = &env.message {
+            if prompt::is_permission_key(key)
+                && self.answered_permissions.lock().unwrap().remove(&(
+                    project.clone(),
+                    env.task.clone(),
+                    key.trim_start_matches(prompt::PERMISSION_KEY_PREFIX)
+                        .to_string(),
+                ))
+            {
+                return 0;
+            }
         }
         // A harness permission request is raised as the worker's question
         // (and its reply closes it); a turn end drops any request left

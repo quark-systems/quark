@@ -1819,6 +1819,29 @@ async fn a_permission_answered_in_the_terminal_closes_its_question() {
 }
 
 #[tokio::test]
+async fn a_reply_before_the_question_is_asked_leaves_it_closed() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    // The harness answers in the terminal before any tick has asked
+    // the question: the request and its reply are both unhandled.
+    say(&sup, &g.id, asked("per_1", false)).await;
+    say(&sup, &g.id, replied("per_1", "once")).await;
+    sup.tick().await.unwrap();
+    let (record, _) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    assert!(record.open_decisions.is_empty());
+}
+
+#[tokio::test]
 async fn a_worker_ending_while_asking_closes_its_permission_question() {
     let env = Env::new();
     let pty = Arc::new(PtySupervisor::new());
