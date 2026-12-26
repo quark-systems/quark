@@ -615,7 +615,9 @@ mod tests {
         let p = plan(&i).unwrap();
         assert!(p.warning.as_deref().unwrap().contains("could not tell"));
         assert!(!p.env.contains_key("OPENCODE_CONFIG_CONTENT"));
-        assert!(p.files.is_empty());
+        // Only the memory script: no Quark configuration was wired.
+        assert_eq!(p.files.len(), 1);
+        assert!(p.files[0].0.ends_with("quark-memory"));
         i.config_unknown = false;
 
         // Without worker routes there is nothing to add.
