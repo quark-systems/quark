@@ -147,7 +147,7 @@ browser ─▶ Envoy Gateway `edge` ─▶ oauth2-proxy (SSO) ─▶ workspace-g
   `state/<dp>/<generation>/<part>`. A core that crashed, and so went back to an older snapshot, says that it is behind;
   it then gets the last generation back: its Quark and agents are stopped, the home is made what the copy says, and
   Quark starts again. This is asked before a core gets its settings, and on each look. A core that refuses its copy three
-  times goes on from its snapshot. Deleting the Cluster deletes its copy. Worker hosts are not copied: their work is in
+  times goes on from its snapshot; the refused generation is marked (`refused`) and kept. Deleting the Cluster deletes its copy. Worker hosts are not copied: their work is in
   checkpoints (`docs/engine/remote-core.md`).
 * **Idle suspend** (`idle.go`, on unless `IDLE_TIMEOUT=0`). Substrate never suspends an actor by itself, so one replica
   at a time (lease `META#idle-leader` in the users table, renewed each tick) checks every `ready` workspace each
