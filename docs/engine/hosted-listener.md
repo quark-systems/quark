@@ -28,7 +28,11 @@ quarkd devices end "<name>"    # end one device's sign-in
 
 The code works once, for 10 minutes. Enter it where the device asks: the page
 a browser opens at the Quark's address, or in the desktop app when you add the
-address as a connection (or open it, once added). The device then has a
+address as a connection (or open it, once added). In a terminal, run
+`quarkd connections add <address>`; the QR code opens the desktop app with both
+filled in. A signed-in device can let in another too: Connections, the Quark's
+details, **Sign in a device**, where the signed-in devices are listed and can
+be signed out. The device then has a
 sign-in of its own, which lasts until it signs out or someone ends it. Ending
 it refuses the device's next request and closes what it holds open.
 
@@ -59,7 +63,8 @@ was ended, or is unknown). `capabilities.pairing` in `/v1/health` says that
 this Quark signs devices in this way. quarkd stores only hashes of codes and
 tokens. The desktop app keeps its token in the Keychain, in the item of the
 connection (`daemon:<address>`), which every Quark client of that computer
-may use.
+may use. On Linux it is in `~/.config/quark/dev-secrets.json`, which only that
+user can read.
 
 ## The web app
 
@@ -100,8 +105,8 @@ check as well, the gateway would forward the ID token (for example as
 The desktop app and the iPhone and iPad app add a hosted listener as *Another
 address*: over `https`, or over plain `http` when it is a Tailscale name
 (`http://<machine>.<tailnet>.ts.net:<port>`), since Tailscale encrypts that
-traffic. QuarkBar, the CLI and the iPhone and iPad app can't sign in with a
-code yet, so they reach only a listener that checks nobody.
+traffic. QuarkBar and the iPhone and iPad app can't sign in with a code yet, so
+they reach only a listener that checks nobody.
 
 Native clients cannot pass a browser sign-in proxy, so they don't reach a
 hosted workspace behind one.

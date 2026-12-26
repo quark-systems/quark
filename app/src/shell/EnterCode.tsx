@@ -6,7 +6,7 @@ import { api, ApiError, isHostedPage } from "../api";
 import { go } from "../nav";
 import { pairWithCode } from "../remote";
 import { start } from "../store";
-import { Button, Field, StateShape, TextInput } from "../ui";
+import { Button, Field, Fit, StateShape, TextInput } from "../ui";
 import { errText } from "../util";
 import { showConnection } from "./ConnectionSwitcher";
 import { useConnections, wayBack } from "./connectionStatus";
@@ -19,7 +19,7 @@ export function CodeField({ value, onChange, error, disabled }: {
   value: string; onChange: (v: string) => void; error?: React.ReactNode; disabled?: boolean;
 }) {
   return (
-    <Field label="Code" error={error} hint={<>Run <span className="mono">quarkd pair</span> on the computer this Quark runs on to get one. It works once, for 10 minutes.</>}>
+    <Field label="Code" error={error} hint={<>Run <span className="mono">quarkd pair</span> on the computer this Quark runs on, or open Connections on a device that is signed in and choose Sign in a device. A code works once, for 10 minutes.</>}>
       <TextInput mono value={value} disabled={disabled} invalid={!!error} onChange={(e) => onChange(e.target.value)} placeholder="BCDF-GHJK"
         autoComplete="one-time-code" autoCapitalize="characters" spellCheck={false} data-testid="pair-code" />
     </Field>
@@ -67,7 +67,7 @@ export function EnterCodePage() {
     <div className="screen scroll grid place-items-center p-7" data-testid="enter-code">
       <form onSubmit={(e) => void submit(e)} className="m-0 flex w-full max-w-[480px] min-w-0 flex-col gap-3.5 font-sans text-control text-dim">
         <StateShape state="needs" className="scale-150" />
-        <h1 className="m-0 font-sans text-[22px] leading-[1.3] font-semibold text-fg wrap-anywhere">{`Sign in to ${c.name}`}</h1>
+        <h1 className="m-0 font-sans text-[22px] leading-[1.3] font-semibold text-fg"><Fit>{`Sign in to ${c.name}`}</Fit></h1>
         <p className="m-0 leading-normal wrap-anywhere">Each device signs in to this Quark once, with a code of its own.</p>
         <CodeField value={code} error={error} disabled={busy} onChange={(v) => { setCode(v); setError(null); }} />
         <div className="flex flex-wrap gap-2 pt-1">

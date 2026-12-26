@@ -199,6 +199,47 @@ test("the desktop app signs in with a code when adding an address, and again whe
   await expect.poll(() => calls(page, "pairing_sign_out")).toEqual([{ address: BOX }]);
 });
 
+test("a signed-in device lets in another with a code, sees it arrive, and signs it out", async ({ page }) => {
+  const cors = { "access-control-allow-origin": "*", "access-control-allow-methods": "*", "access-control-allow-headers": "*" };
+  const mac = { id: "dev_1", name: "Quark app on studio", kind: "desktop", paired_at: "2026-12-01T00:00:00Z", last_seen_at: "2026-12-01T00:00:00Z", current: true };
+  let devices: object[] = [mac];
+  await page.route(`${HERE}/v1/health`, async (r) => {
+    const res = await r.fetch();
+    return r.fulfill({ response: res, json: { ...await res.json(), capabilities: { pairing: true } } });
+  });
+  await page.route(`${HERE}/v1/paired-devices**`, (r) => r.fulfill({ json: devices, headers: cors }));
+  await page.route(`${HERE}/v1/paired-devices/**`, (r) => {
+    if (r.request().method() === "DELETE") { devices = [mac]; return r.fulfill({ status: 204, headers: cors }); }
+    if (r.request().method() === "OPTIONS") return r.fulfill({ status: 204, headers: cors });
+    return r.fulfill({ status: 201, headers: cors, json: { code: "BCDF-GHJK", expires_at: "2026-12-01T00:10:00Z", address: "https://box.tail1.ts.net",
+      link: "quark://pair?x", qr: { size: 21, path: "M0 0h7v1h-7z" } } });
+  });
+  await open(page, `#/connections/${encodeURIComponent(`daemon:${HERE}`)}`);
+  const section = page.getByTestId("signed-in-devices");
+  await expect(section).toContainText("This device");
+  await section.getByTestId("device-add").click();
+  const dialog = page.getByTestId("device-code");
+  await expect(dialog.getByTestId("device-code-value")).toHaveText("BCDF-GHJK");
+  await expect(dialog.getByTestId("device-qr")).toBeVisible();
+  devices = [{ ...mac, id: "dev_2", name: "Leo's iPhone", kind: "phone", current: false }, mac];
+  await expect(dialog).toContainText("Leo's iPhone is signed in");
+  await dialog.getByRole("button", { name: "Done" }).click();
+  await section.getByRole("button", { name: "Sign out Leo's iPhone" }).click();
+  await page.getByTestId("end-device").getByRole("button", { name: "Sign out", exact: true }).click();
+  await expect(section.getByTestId("device-dev_2")).toHaveCount(0);
+});
+
+test("a scanned link fills in the address and the code, and sends nothing by itself", async ({ page }) => {
+  await desktop(page, { connections: [local] });
+  await open(page);
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("quark:pair-code", { detail: { address: "https://box.tail1.ts.net", code: "BCDF-GHJK" } })));
+  const dialog = page.getByTestId("add-connection");
+  await expect(dialog.getByTestId("add-connection-address")).toHaveValue("https://box.tail1.ts.net");
+  await expect(dialog.getByTestId("pair-code")).toHaveValue("BCDF-GHJK");
+  await expect(dialog.getByRole("button", { name: "Sign in and add" })).toBeEnabled();
+  expect(await calls(page, "pairing_pair")).toEqual([]);
+});
+
 test("adding another address checks it first", async ({ page }) => {
   await page.route("http://127.0.0.1:7391/**", (r) => r.abort());
   await page.route("http://127.0.0.1:7393/v1/health", (r) => r.fulfill({ json: { version: "0.6.0", api_version: 1 }, headers: { "access-control-allow-origin": "*" } }));

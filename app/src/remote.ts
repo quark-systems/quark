@@ -100,3 +100,6 @@ export function deviceApprove(control: string, userCode: string): Promise<{ devi
 /** A device sign-in code that arrived by link (`quark://device?control=…&code=…`). */
 export interface DeviceCodeLink { control: string; code: string }
 export const DEVICE_CODE_EVENT = "quark:device-code";
+/** A code for a Quark at its own address, by link (`quark://pair?address=…&code=…`). */
+export interface PairLink { address: string; code: string }
+export const PAIR_EVENT = "quark:pair-code";

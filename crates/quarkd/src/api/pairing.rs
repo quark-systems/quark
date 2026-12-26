@@ -153,7 +153,7 @@ pub async fn pair(
         .pair(&input.code, name, kind_name(input.kind))
         .await?;
     let browser = input.kind == DeviceKind::Browser;
-    let cookie = browser.then(|| set_cookie(Some(&token), is_https(&headers)));
+    let cookie = browser.then(|| set_cookie(pairing, Some(&token), is_https(&headers)));
     let id = row.id.clone();
     let mut res = no_store((
         StatusCode::CREATED,
@@ -198,8 +198,10 @@ pub async fn end(
     }
     let mut res = StatusCode::NO_CONTENT.into_response();
     if current == Some(id) {
-        res.headers_mut()
-            .insert(header::SET_COOKIE, set_cookie(None, is_https(&headers)));
+        res.headers_mut().insert(
+            header::SET_COOKIE,
+            set_cookie(pairing, None, is_https(&headers)),
+        );
     }
     Ok(res)
 }

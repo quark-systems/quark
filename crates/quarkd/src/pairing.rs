@@ -50,8 +50,10 @@ const WRONG_MAX: usize = 30;
 const WRONG_WINDOW: Duration = Duration::from_secs(60);
 /// How stale "last seen" may be, so a busy device isn't a write per request.
 const SEEN_EVERY: time::Duration = time::Duration::minutes(1);
-/// The browser's cookie, and for how long it keeps it.
-const COOKIE: &str = "quark_device";
+/// The browser's cookie, with the listener's port after it, and for how long
+/// it keeps it. Browsers share cookies between the ports of a host, so two
+/// quarkds on one machine need names of their own.
+const COOKIE: &str = "quark_device_";
 const COOKIE_MAX_AGE: u32 = 400 * 24 * 3600;
 /// The letters of a code: no vowels, so it spells nothing (RFC 8628, 6.1).
 const LETTERS: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ";
@@ -271,7 +273,8 @@ pub async fn gate(pairing: Arc<Pairing>, mut req: Request, next: Next) -> Respon
         .map(str::trim)
         .filter(|o| crate::api::APP_ORIGINS.contains(o))
         .map(str::to_string);
-    let Some(token) = token_of(&req, from_app.is_none()) else {
+    let cookies = from_app.is_none().then_some(pairing.listen.port());
+    let Some(token) = token_of(&req, cookies) else {
         return refuse(
             from_app,
             "pairing_required",
@@ -313,8 +316,9 @@ pub async fn gate(pairing: Arc<Pairing>, mut req: Request, next: Next) -> Respon
 }
 
 /// The request's token. A cookie counts only from the page this listener
-/// served (`cookies`): the desktop app's origins always send their own.
-fn token_of(req: &Request, cookies: bool) -> Option<String> {
+/// served (`cookies` is its port): the desktop app's origins always send
+/// their own.
+fn token_of(req: &Request, cookies: Option<u16>) -> Option<String> {
     let bearer = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -326,18 +330,19 @@ fn token_of(req: &Request, cookies: bool) -> Option<String> {
         .map(str::trim);
     bearer
         .or_else(|| socket_protocols(req).find_map(|p| p.strip_prefix(SOCKET_BEARER)))
-        .or_else(|| cookies.then(|| cookie(req.headers())).flatten())
+        .or_else(|| cookie(req.headers(), cookies?))
         .filter(|t| !t.is_empty())
         .map(str::to_string)
 }
 
-fn cookie(headers: &HeaderMap) -> Option<&str> {
+fn cookie(headers: &HeaderMap, port: u16) -> Option<&str> {
+    let name = format!("{COOKIE}{port}");
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
-        .find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+        .find_map(|c| c.trim().strip_prefix(name.as_str())?.strip_prefix('='))
 }
 
 /// The token goes no further than the gate.
@@ -346,12 +351,14 @@ fn strip(headers: &mut HeaderMap) {
     headers.remove(header::COOKIE);
 }
 
-/// `Set-Cookie` for a browser's token, or to forget it (`None`).
-pub fn set_cookie(token: Option<&str>, https: bool) -> HeaderValue {
+/// `Set-Cookie` for a browser's token on `pairing`'s listener, or to forget
+/// it (`None`).
+pub fn set_cookie(pairing: &Pairing, token: Option<&str>, https: bool) -> HeaderValue {
     let (value, age) = token.map_or(("", 0), |t| (t, COOKIE_MAX_AGE));
+    let port = pairing.listen.port();
     let secure = if https { "; Secure" } else { "" };
     let mut v = HeaderValue::from_str(&format!(
-        "{COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{secure}"
+        "{COOKIE}{port}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{secure}"
     ))
     .expect("a token is base64url");
     v.set_sensitive(true);

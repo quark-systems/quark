@@ -51,6 +51,35 @@ for (const width of [1400, 1024]) for (const [name, hash, ready] of SCREENS) {
   });
 }
 
+for (const width of [1400, 1024]) test(`long text stays inside its box at ${width}px: signing in with a code, and the signed-in devices`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 900 });
+  const name = "the-workstation-under-the-desk-in-the-second-office-on-the-left".repeat(3);
+  const cors = { "access-control-allow-origin": "*" };
+  let refuse = true;
+  await page.addInitScript(([id, name, address]) => localStorage.setItem("quark.connections", JSON.stringify([{ id, kind: "local", name, custom_name: name, address, last_used: "" }])),
+    [`daemon:${DAEMON}`, name, DAEMON]);
+  await page.route(`${DAEMON}/v1/health`, async (r) => {
+    if (refuse) return r.fulfill({ status: 401, headers: cors, json: { error: { code: "pairing_required", message: "pair it" } } });
+    const res = await r.fetch();
+    return r.fulfill({ response: res, json: { ...await res.json(), capabilities: { pairing: true } } });
+  });
+  await page.route(`${DAEMON}/v1/paired-devices`, (r) => r.fulfill({ headers: cors, json: [
+    { id: "dev_1", name, kind: "desktop", paired_at: "2026-12-01T00:00:00Z", last_seen_at: "2026-12-01T00:00:00Z", current: false }] }));
+  await page.route(`${DAEMON}/v1/paired-devices/codes`, (r) => r.fulfill({ status: 201, headers: cors, json: {
+    code: "BCDF-GHJK", expires_at: "2026-12-01T00:10:00Z", address: `https://${name.slice(0, 60)}.tail1.ts.net` } }));
+  await open(page, "#/");
+  await expect(page.getByTestId("enter-code")).toBeVisible();
+  expect(await findOverflows(page)).toEqual([]);
+  refuse = false;
+  await open(page, `#/connections/${encodeURIComponent(`daemon:${DAEMON}`)}`);
+  await page.reload();
+  await expect(page.getByTestId("device-dev_1")).toBeVisible();
+  expect(await findOverflows(page)).toEqual([]);
+  await page.getByTestId("device-add").click();
+  await expect(page.getByTestId("device-code-value")).toBeVisible();
+  expect(await findOverflows(page)).toEqual([]);
+});
+
 for (const width of [1400, 1024]) test(`long text stays inside its box at ${width}px: memory atlas, river and curator`, async ({ page }) => {
   await page.setViewportSize({ width, height: 900 });
   const topic = "iris-gateway-agentic-presign-route-release-and-rollout-to-development";

@@ -7,6 +7,7 @@
 use serde_json::{json, Value};
 
 use crate::secrets::Secrets;
+use crate::store::Store;
 
 /// The connection id of a quarkd at `address`, and its secret's account.
 pub fn account(address: &str) -> String {
@@ -17,6 +18,49 @@ fn base(address: &str) -> &str {
     address.trim().trim_end_matches('/')
 }
 
+/// A typed address as the clients keep it, or why it can't be one: `https`,
+/// or `http` for this computer and for a machine's full Tailscale name, whose
+/// traffic Tailscale encrypts. The desktop app's `parseAddress` and QuarkKit's
+/// `QuarkAddress` follow the same rule.
+pub fn parse_address(typed: &str) -> Result<String, String> {
+    let typed = typed.trim();
+    let guess = if typed.contains("://") {
+        typed.to_string()
+    } else {
+        let host = typed.split(['/', ':']).next().unwrap_or_default();
+        let scheme = if is_loopback(host) { "http" } else { "https" };
+        format!("{scheme}://{typed}")
+    };
+    let u = url::Url::parse(&guess).map_err(|_| format!("{typed} is not an address"))?;
+    let host = u.host_str().unwrap_or_default().to_ascii_lowercase();
+    match u.scheme() {
+        "https" => {}
+        "http" if is_loopback(&host) || on_tailnet(&host) => {}
+        "http" => {
+            return Err("Use https:// for an address on another computer, so nobody on the way can read what is sent.".into())
+        }
+        _ => return Err(format!("{typed} is not an address")),
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err("Leave the user name and password out of the address.".into());
+    }
+    Ok(format!(
+        "{}{}",
+        u.origin().ascii_serialization(),
+        u.path().trim_end_matches('/')
+    ))
+}
+
+fn is_loopback(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// `<machine>.<tailnet>.ts.net`.
+fn on_tailnet(host: &str) -> bool {
+    host.strip_suffix(".ts.net")
+        .is_some_and(|h| h.split('.').count() == 2 && h.split('.').all(|p| !p.is_empty()))
+}
+
 /// This computer's token for `address`, when it has signed in there.
 pub fn token(secrets: &dyn Secrets, address: &str) -> Result<Option<String>, String> {
     secrets.get(&account(address))
@@ -25,6 +69,7 @@ pub fn token(secrets: &dyn Secrets, address: &str) -> Result<Option<String>, Str
 /// Trades `code` for this computer's own sign-in, named `name`, and keeps it.
 /// The error is for a person to read.
 pub async fn pair(
+    store: &Store,
     secrets: &dyn Secrets,
     address: &str,
     code: &str,
@@ -57,17 +102,23 @@ pub async fn pair(
         .as_str()
         .filter(|t| !t.is_empty())
         .ok_or("Something other than Quark answered")?;
+    // The file of secrets is rewritten whole, and Quark Cloud's sign-ins are in it.
+    let _lock = store.lock().map_err(|e| e.to_string())?;
     secrets.set(&account(address), token)?;
     Ok(token.to_string())
 }
 
 /// Forgets this computer's sign-in to `address`, and ends it there when that
 /// Quark can be reached. Someone signed in elsewhere can end it too.
-pub async fn sign_out(secrets: &dyn Secrets, address: &str) -> Result<(), String> {
-    let Some(token) = token(secrets, address)? else {
-        return Ok(());
+pub async fn sign_out(store: &Store, secrets: &dyn Secrets, address: &str) -> Result<(), String> {
+    let token = {
+        let _lock = store.lock().map_err(|e| e.to_string())?;
+        let Some(token) = token(secrets, address)? else {
+            return Ok(());
+        };
+        secrets.delete(&account(address))?;
+        token
     };
-    secrets.delete(&account(address))?;
     let _ = client()?
         .delete(format!("{}/v1/paired-devices/current", base(address)))
         .bearer_auth(token)
@@ -135,16 +186,45 @@ mod tests {
         (address, asked)
     }
 
+    #[test]
+    fn plain_http_is_only_for_this_computer_and_tailscale_names() {
+        for (typed, want) in [
+            ("127.0.0.1:7391", "http://127.0.0.1:7391"),
+            ("box.tail1.ts.net:7381/", "https://box.tail1.ts.net:7381"),
+            (
+                "http://Box.tail1.ts.net:7381",
+                "http://box.tail1.ts.net:7381",
+            ),
+            ("https://quark.example.com/", "https://quark.example.com"),
+        ] {
+            assert_eq!(parse_address(typed).as_deref(), Ok(want), "{typed}");
+        }
+        for typed in [
+            "http://quark.example.com",
+            "http://100.64.0.1:7381",
+            "http://ts.net",
+            "http://a.b.c.ts.net",
+            "http://box.tail1.ts.net.evil.com",
+            "ftp://127.0.0.1",
+            "https://me:pw@quark.example.com",
+            "",
+        ] {
+            assert!(parse_address(typed).is_err(), "{typed}");
+        }
+    }
+
     #[tokio::test]
     async fn a_code_becomes_a_kept_token_until_signing_out() {
         let d = tempfile::tempdir().unwrap();
         let secrets = FileSecrets::new(d.path());
+        let store = Store::new(d.path());
         let (address, asked) = stub(vec![
             ("201 Created", r#"{"device":{},"token":"qkd_test"}"#),
             ("204 No Content", ""),
         ])
         .await;
         let t = pair(
+            &store,
             &secrets,
             &address,
             "bcdfghjk",
@@ -157,7 +237,7 @@ mod tests {
         // The same with or without the last slash.
         let bare = address.trim_end_matches('/');
         assert_eq!(token(&secrets, bare).unwrap().as_deref(), Some("qkd_test"));
-        sign_out(&secrets, bare).await.unwrap();
+        sign_out(&store, &secrets, bare).await.unwrap();
         assert_eq!(token(&secrets, &address).unwrap(), None);
         let asked = asked.await.unwrap();
         assert!(asked[0].starts_with("POST /v1/paired-devices/pair "));
@@ -170,12 +250,13 @@ mod tests {
     async fn a_refused_code_keeps_nothing_and_says_why() {
         let d = tempfile::tempdir().unwrap();
         let secrets = FileSecrets::new(d.path());
+        let store = Store::new(d.path());
         let (address, _asked) = stub(vec![(
             "400 Bad Request",
             r#"{"error":{"code":"wrong_code","message":"no"}}"#,
         )])
         .await;
-        let e = pair(&secrets, &address, "BCDF-GHJK", "x", "cli")
+        let e = pair(&store, &secrets, &address, "BCDF-GHJK", "x", "cli")
             .await
             .unwrap_err();
         assert!(e.contains("doesn't work"), "{e}");
