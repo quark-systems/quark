@@ -369,7 +369,7 @@ async fn a_worker_gets_the_variable_or_does_not_start() {
 }
 
 /// GNOME Keyring itself, in a home of its own. Run where it is installed:
-/// `cargo test -p quarkd --test secrets -- --ignored`.
+/// `cargo test -p quarkd --test group_process -- secrets:: --ignored`.
 #[tokio::test]
 #[ignore = "needs gnome-keyring-daemon"]
 async fn gnome_keyring_keeps_locks_and_forgets() {
