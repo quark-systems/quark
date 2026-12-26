@@ -94,7 +94,7 @@ another machine takes along what is in the file, not what is in the keyring.
 | Host token | an account of a harness with `account.host_token_env` (Claude Code) | `quark/accounts/<id>/host-token` | Accounts › Worker hosts | that variable (`CLAUDE_CODE_OAUTH_TOKEN`) on launches on a worker host, where the account's config directory does not reach |
 | GitHub token | a Project | `quark/projects/<pid>/github-token` | Project Settings › GitHub token | the Project's clones and `gh` on worker hosts |
 | Project secret | a Project | `quark/projects/<pid>/secrets/<id>` | Project Settings › Connections › Secrets | the variable it names, in the Project's workers |
-| Classifier key | the dispatch classifier | `quark/classifier` or `quark/classifier/<name>` (Linux; on macOS also any service the user made themselves) | macOS: `security add-generic-password` (any account). Linux: no screen yet — see [below](#classifier-credential) | the System-1 call for a `system1` classifier |
+| Classifier key | the dispatch classifier | `quark/classifier` or `quark/classifier/<name>` | Rule editor (classifier key) or `PUT /v1/classifier-key` | the System-1 call for a `system1` classifier |
 
 ## Classifier credential
 
@@ -179,6 +179,11 @@ Quark never waits for: see
 
 ## API
 
+- `GET /v1/classifier-key?service=quark/classifier`: whether a classifier
+  key is saved, where it is kept and what provider and server it was
+  saved for. `PUT` the same with `{service, provider, url?, value}`
+  saves or replaces it (bound to that provider and server); `DELETE`
+  removes it and its binding. The value never comes back.
 - `PUT /v1/accounts/{id}/host-token {token}`, `DELETE` the same: the
   account comes back with `host_token: {hint, set_at}`.
 - `GET /v1/projects/{id}/credentials`: `{github_token: {hint, set_at} | null}`.

@@ -319,7 +319,7 @@ impl SystemOne {
         let binding = classifier_binding_service(service);
         match tokio::time::timeout(self.credential_timeout, secrets.lookup(&binding)).await {
             Ok(quark_supervisor::Lookup::Found(saved)) => {
-                let want = format!("{}\n{}", settings.provider, settings.url);
+                let want = format!("{}|{}", settings.provider, settings.url);
                 if saved != want {
                     return Err(format!(
                         "classifier credential for {service} was saved for a different \
@@ -741,7 +741,7 @@ mod tests {
             Some("sk-store-secret"),
             None,
             false,
-            Some("system1\nhttps://evil.example/v1/systemone"),
+            Some("system1|https://evil.example/v1/systemone"),
         );
         let err = s.key(&settings).await.unwrap_err();
         assert!(err.contains("different provider or server"), "{err}");
@@ -751,7 +751,7 @@ mod tests {
             Some("sk-store-secret"),
             None,
             false,
-            Some("system1\nhttps://api.typesafe.ai/v1/systemone"),
+            Some("system1|https://api.typesafe.ai/v1/systemone"),
         );
         assert_eq!(
             s.key(&settings).await.unwrap().as_deref(),

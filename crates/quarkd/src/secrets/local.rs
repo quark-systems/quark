@@ -266,10 +266,12 @@ impl LocalSecrets {
     }
 }
 
-#[async_trait]
-impl quark_supervisor::Secrets for LocalSecrets {
-    async fn get(&self, service: &str) -> Result<String, String> {
-        let _turn = self.turn.read().await;
+impl LocalSecrets {
+    /// [`quark_supervisor::Secrets::get`] with `turn` already held, so
+    /// `lookup` can check the record and read the value under one
+    /// read lock. Taking it again would queue a waiting writer ahead
+    /// of the second acquisition and deadlock until the timeout.
+    async fn get_locked(&self, service: &str) -> Result<String, String> {
         let record = self.load()?;
         match record.secrets.get(service) {
             None => Err(format!("no secret is saved for {service}")),
@@ -288,6 +290,14 @@ impl quark_supervisor::Secrets for LocalSecrets {
             }
         }
     }
+}
+
+#[async_trait]
+impl quark_supervisor::Secrets for LocalSecrets {
+    async fn get(&self, service: &str) -> Result<String, String> {
+        let _turn = self.turn.read().await;
+        self.get_locked(service).await
+    }
 
     async fn lookup(&self, service: &str) -> quark_supervisor::Lookup {
         // Absent means only that this home's record names no such
@@ -301,7 +311,7 @@ impl quark_supervisor::Secrets for LocalSecrets {
         if !record.secrets.contains_key(service) {
             return quark_supervisor::Lookup::Absent;
         }
-        match self.get(service).await {
+        match self.get_locked(service).await {
             Ok(v) => quark_supervisor::Lookup::Found(v),
             Err(e) => quark_supervisor::Lookup::Failed(e),
         }

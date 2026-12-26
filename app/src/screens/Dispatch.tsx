@@ -25,13 +25,51 @@ import { DECIDER } from "../components/WhyThisAgent";
 import { useDraft } from "../drafts";
 import {
   Badge, Button, CandidateChip, CandidateEditor, CandidateSet, Field, FieldError, FieldHint, Fit, FloorTag, Form, FormActions, FormError, Icon, IconButton, Kbd,
-  ModelPicker, Popover, SegmentedControl, Select, TextArea, TextInput,
+  ModelPicker, Popover, SecretField, SegmentedControl, Select, TextArea, TextInput,
 } from "../ui";
 import { HarnessLogo } from "../components/WorkerCard/HarnessLogo";
 import { cx } from "../ui/cx";
 import { HarnessDefaults } from "./HarnessDefaults";
 import { WaitingForQuark } from "../ui/QuarkLoader";
 import { onCluster } from "../cloud";
+
+/** Save, replace or remove the classifier key behind a `keychain:` credential. Shows only that a key is saved, never its value. */
+function ClassifierKey({ service, provider, url }: { service: string | null; provider: string; url?: string }) {
+  const [status, setStatus] = useState<{ saved: boolean; kept_in?: string | null } | null>(null);
+  const [value, setValue] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!service) return;
+    api.classifierKey(service).then((s) => setStatus(s)).catch((e) => setErr(errText(e)));
+  }, [service]);
+  if (!service) return null;
+  const save = () => {
+    setBusy(true); setErr(null);
+    api.saveClassifierKey(service, provider, url, value)
+      .then((s) => { setStatus(s); setValue(""); })
+      .catch((e) => setErr(errText(e)))
+      .finally(() => setBusy(false));
+  };
+  const remove = () => {
+    setBusy(true); setErr(null);
+    api.removeClassifierKey(service)
+      .then(() => setStatus({ saved: false }))
+      .catch((e) => setErr(errText(e)))
+      .finally(() => setBusy(false));
+  };
+  return (
+    <div className="flex flex-wrap items-end gap-2" data-testid="classifier-key">
+      <span className="font-sans text-s text-dim">
+        {status?.saved ? `Classifier key saved${status.kept_in ? ` (${status.kept_in})` : ""}.` : "No classifier key saved."}
+      </span>
+      <div className="min-w-56 flex-1"><SecretField label="Classifier key" placeholder={status?.saved ? "Enter a new key to replace it" : "Classifier key"} value={value} onChange={setValue} testid="classifier-key" /></div>
+      <Button kind="quiet" disabled={!value.trim() || busy} onClick={save} data-testid="classifier-key-save">{status?.saved ? "Replace key" : "Save key"}</Button>
+      {status?.saved && <Button kind="quiet" disabled={busy} onClick={remove} data-testid="classifier-key-remove">Remove key</Button>}
+      {err && <span className="font-sans text-s text-error">{err}</span>}
+    </div>
+  );
+}
 
 type Tab = "rules" | "test" | "harnesses" | "queue";
 const VALID: HarnessValidation = { valid: true, errors: [], warnings: [] };
@@ -61,6 +99,9 @@ export function Dispatch({ project: pid }: { project?: string }) {
   };
   // Loaded once; a reconnect tries again only while there is nothing to edit, so it never replaces an edit in progress.
   useEffect(() => { if (!saved) void load(); }, [pid, connected]);
+
+  const credential = typeof saved?.classifier?.credential === "string" ? saved.classifier.credential : null;
+  const classifierKey = ClassifierKey({ service: credential?.startsWith("keychain:") ? credential.slice("keychain:".length) : null, provider: String(saved?.classifier?.provider ?? "system1"), url: typeof saved?.classifier?.url === "string" ? saved.classifier.url : undefined });
 
   const [harnesses, setHarnesses] = useState<HarnessInfo[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -299,6 +340,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
             {" "}Rules are tried top to bottom; Default catches the rest.
           </span>
         </div>
+        {classifierKey}
         <div className="flex min-w-0 flex-col overflow-hidden rounded-l border border-line bg-surface-1">
           {draft.rules.map((r, i) => (
             <RuleRow key={i} on={i === at} onSelect={() => setSel(i)} n={i + 1} name={r.name?.trim() || ""} when={r.when.trim()}

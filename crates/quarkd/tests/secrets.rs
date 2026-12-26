@@ -408,6 +408,32 @@ async fn gnome_keyring_keeps_locks_and_forgets() {
     assert_eq!(s.storage().await.old_copies, 0);
 }
 
+/// A lookup racing a save must finish: `lookup` takes the read lock
+/// once and reads under it, so a writer queued behind it cannot jump
+/// the queue ahead of a second acquisition and deadlock the pair.
+#[tokio::test]
+async fn a_lookup_races_a_save_without_deadlocking() {
+    let home = tempfile::tempdir().unwrap();
+    let bus = Bus::start();
+    let _keyring = FakeKeyring::start(&bus).await;
+    let s = Arc::new(open(home.path(), &bus.address));
+    s.set(A, "made-up-1").await.unwrap();
+    let (s1, s2) = (s.clone(), s.clone());
+    let (look, save) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(10), async move { s1.lookup(A).await }),
+        tokio::time::timeout(Duration::from_secs(10), async move {
+            s2.set(A, "made-up-2").await
+        }),
+    );
+    assert!(look.is_ok(), "lookup must finish");
+    assert!(save.is_ok(), "save must finish");
+    assert!(matches!(
+        look.unwrap(),
+        quark_supervisor::Lookup::Found(_) | quark_supervisor::Lookup::Failed(_)
+    ));
+    assert_eq!(s.get(A).await.unwrap(), "made-up-2");
+}
+
 /// `quarkd` itself, hosted behind a gateway, in a home of its own.
 struct Quarkd {
     child: Child,

@@ -6,6 +6,7 @@ mod artifacts;
 mod attachments;
 pub(crate) mod automation;
 mod beads;
+mod classifier_key;
 mod clear;
 mod cloud_account;
 mod collections;
@@ -145,6 +146,10 @@ const MODULES: &[Module] = &[
     Module {
         router: project_secrets::router,
         openapi: <project_secrets::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: classifier_key::router,
+        openapi: <classifier_key::Api as OpenApi>::openapi,
     },
     Module {
         router: routes::router,

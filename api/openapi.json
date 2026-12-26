@@ -877,6 +877,123 @@
         }
       }
     },
+    "/v1/classifier-key": {
+      "get": {
+        "tags": [
+          "dispatch"
+        ],
+        "summary": "The classifier key's status, without its value.",
+        "operationId": "get_key",
+        "parameters": [
+          {
+            "name": "service",
+            "in": "query",
+            "description": "The credential's service; `quark/classifier` when absent",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClassifierKeyStatus"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "dispatch"
+        ],
+        "summary": "Save, or replace, the classifier key for `service`, bound to the\nprovider and server given. The value is never returned or logged.",
+        "operationId": "put_key",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetClassifierKey"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClassifierKeyStatus"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "`keychain_disabled`: this daemon keeps no secrets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "dispatch"
+        ],
+        "summary": "Remove the classifier key and its binding for `service`. Always\nallowed, like removing a project secret.",
+        "operationId": "delete_key",
+        "parameters": [
+          {
+            "name": "service",
+            "in": "query",
+            "description": "The credential's service; `quark/classifier` when absent",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/collections": {
       "get": {
         "tags": [
@@ -16135,6 +16252,62 @@
           }
         }
       },
+      "ClassifierBinding": {
+        "type": "object",
+        "description": "The provider and server a saved classifier key was saved for.",
+        "required": [
+          "provider",
+          "url"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "ClassifierKeyStatus": {
+        "type": "object",
+        "description": "Whether a classifier key is saved, without its value.",
+        "required": [
+          "service",
+          "saved",
+          "storage"
+        ],
+        "properties": {
+          "binding": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ClassifierBinding"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kept_in": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretPlace"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "saved": {
+            "type": "boolean"
+          },
+          "service": {
+            "type": "string"
+          },
+          "storage": {
+            "$ref": "#/components/schemas/SecretStorage"
+          }
+        }
+      },
       "ClearTask": {
         "type": "object",
         "description": "How to clear one finished worker.",
@@ -25496,6 +25669,32 @@
           "api_key": {
             "type": "string",
             "description": "Never returned or logged."
+          }
+        }
+      },
+      "SetClassifierKey": {
+        "type": "object",
+        "description": "A classifier key to save. `url` is the server as written in the\nclassifier block; absent means the provider's own.",
+        "required": [
+          "service",
+          "provider",
+          "value"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "service": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value": {
+            "type": "string"
           }
         }
       },
