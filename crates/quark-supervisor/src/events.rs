@@ -139,6 +139,10 @@ pub enum SupervisorEvent {
     /// Worker messages up to and including `through` have been turned into
     /// task transitions.
     Handled { through: Seq },
+    /// A non-fatal launch warning for `generation` (a harness that may stop
+    /// to ask before work outside its worktree): the worker still started,
+    /// but the person should see why it may pause.
+    Warning { generation: String, reason: String },
     /// The task's worktree was given back (or kept, with unlanded work).
     Released { outcome: ReturnOutcome },
 }
@@ -160,6 +164,7 @@ impl SupervisorEvent {
             SupervisorEvent::Stalled { .. } => "stalled",
             SupervisorEvent::Parked { .. } => "parked",
             SupervisorEvent::Handled { .. } => "handled",
+            SupervisorEvent::Warning { .. } => "warning",
             SupervisorEvent::Released { .. } => "released",
         };
         EventKind::new(format!("{PREFIX}.{name}"))

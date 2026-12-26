@@ -305,9 +305,9 @@ fn write_kiro_login(env: &BTreeMap<String, String>, home: Option<&Path>) -> std:
             store.display()
         )));
     }
-    let db = rusqlite::Connection::open(&store).map_err(std::io::Error::other)?;
+    let db = rusqlite::Connection::open(&store).map_err(db_err)?;
     db.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(std::io::Error::other)?;
+        .map_err(db_err)?;
     for (key, value) in [
         (KIRO_TOKEN_KEY, token),
         (KIRO_REGISTRATION_KEY, registration),
@@ -317,9 +317,24 @@ fn write_kiro_login(env: &BTreeMap<String, String>, home: Option<&Path>) -> std:
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             rusqlite::params![key, value.to_string()],
         )
-        .map_err(std::io::Error::other)?;
+        .map_err(db_err)?;
     }
     Ok(())
+}
+
+/// A Kiro store error as an `io::Error`, keeping a locked store's kind:
+/// a store another process holds for a moment is `ResourceBusy`, so a
+/// launch can retry it instead of failing the task over a passing lock.
+fn db_err(e: rusqlite::Error) -> std::io::Error {
+    use rusqlite::ffi::ErrorCode;
+    let kind = match &e {
+        rusqlite::Error::SqliteFailure(f, _) => match f.code {
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => std::io::ErrorKind::ResourceBusy,
+            _ => std::io::ErrorKind::InvalidData,
+        },
+        _ => std::io::ErrorKind::Other,
+    };
+    std::io::Error::new(kind, e.to_string())
 }
 
 /// Runs `kiro-cli whoami` under `home` so Kiro makes its store, giving up
@@ -1103,6 +1118,52 @@ mod tests {
         // Anything else is refused, not written.
         env.insert(KIRO_LOGIN_ENV.into(), "not base64!".into());
         assert!(prepare_folder(kiro, &folder, &env, Some(&home)).is_err());
+    }
+
+    #[test]
+    fn a_locked_kiro_store_is_a_busy_error_not_a_bad_login() {
+        use base64::Engine as _;
+        let reg = ManifestRegistry::builtin();
+        let kiro = reg.get("kiro").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("ws");
+        std::fs::create_dir_all(&folder).unwrap();
+        let home = dir.path().join("home");
+        let login = json!({
+            "token": {"access_token": "placeholder", "refresh_token": "r"},
+            "registration": {"client_id": "c", "client_secret": "s"},
+        });
+        let mut env = BTreeMap::from([(
+            KIRO_LOGIN_ENV.to_string(),
+            base64::engine::general_purpose::STANDARD.encode(login.to_string()),
+        )]);
+        env.insert(
+            "XDG_DATA_HOME".into(),
+            dir.path().join("xdg").display().to_string(),
+        );
+        let store = kiro_store(&env, &home);
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        let db = rusqlite::Connection::open(&store).unwrap();
+        db.execute_batch(
+            "CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT); \
+             CREATE TABLE state (key TEXT PRIMARY KEY, value BLOB);",
+        )
+        .unwrap();
+        // Another process holds the store's write lock; the prepare's
+        // `busy_timeout` expires and the failure must say the file is
+        // busy, so a launch retries it instead of failing the task.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(6));
+            });
+            let holder = rusqlite::Connection::open(&store).unwrap();
+            holder
+                .execute_batch("BEGIN EXCLUSIVE; INSERT INTO auth_kv VALUES ('hold', '1');")
+                .unwrap();
+            let err = prepare_folder(kiro, &folder, &env, Some(&home)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy, "{err}");
+            drop(holder);
+        });
     }
 
     #[test]
