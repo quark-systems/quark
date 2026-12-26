@@ -881,6 +881,12 @@ impl Supervisor {
         self.ledger.states().state(project, task)
     }
 
+    /// The task's real state, for callers deciding whether a worker can
+    /// still answer a message.
+    pub fn task_state(&self, project: &ProjectId, task: &TaskId) -> TaskState {
+        self.state(project, task)
+    }
+
     async fn refresh(&self) -> Result<()> {
         self.ledger.refresh().await?;
         replay(self.log.as_ref(), &self.fleet, BATCH).await?;

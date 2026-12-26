@@ -30,6 +30,7 @@ use quark_eventlog::TaskRecord;
 use quark_supervisor::{Relaunch, Supervisor, Worker};
 use quark_systems::{
     AgentConfig, DeliveryPolicy, Evidence, MergeMethod, TaskKind, TaskMessage, TaskMessageStatus,
+    TaskState,
 };
 
 use super::native_dispatch_engine::{self, NativeDispatch};
@@ -358,6 +359,21 @@ impl EngineAdapter for NativeEngine {
             .await
             .map(drop)
             .map_err(engine_error)
+    }
+
+    async fn worker_can_answer(&self, ws: &WorkspaceRef, task: &str) -> Result<bool, EngineError> {
+        self.catch_up().await?;
+        let project = project(ws);
+        let wanted = task_id(task)?;
+        let Some(w) = self.supervisor.fleet().get(&project, &wanted) else {
+            return Ok(false);
+        };
+        let state = self.supervisor.task_state(&project, &wanted);
+        if state.is_finished() || state == TaskState::Unknown {
+            return Ok(false);
+        }
+        // A live session: the current generation has not exited.
+        Ok(w.current.as_ref().is_some_and(|g| g.exited.is_none()))
     }
 
     async fn messages(

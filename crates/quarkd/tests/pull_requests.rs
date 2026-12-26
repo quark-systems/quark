@@ -1285,6 +1285,76 @@ async fn leftovers_clear_when_commits_land_through_a_follow_up_pull_request() {
 }
 
 #[tokio::test]
+async fn an_unanswered_message_does_not_hold_once_the_worker_cannot_answer() {
+    let h = approved().await;
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Fix the essential thing.",
+            TaskMessageStatus::Delivered,
+        )],
+    );
+    h.engine.set_worker_can_answer("ship-pr-center", false);
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .any(|w| matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+    let held = held_reasons(&h);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].contains("never answered"), "{held:?}");
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn uncommitted_changes_never_keep_a_task_open_after_a_merge() {
+    let h = harness().await;
+    h.engine.set_local_work(
+        "ship-pr-center",
+        LocalWork {
+            uncommitted: true,
+            ..Default::default()
+        },
+    );
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unknown_leftovers_finish_after_the_report_limit() {
+    let h = harness().await;
+    h.engine.set_local_work(
+        "ship-pr-center",
+        LocalWork {
+            unknown: true,
+            ..Default::default()
+        },
+    );
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    let held = held_reasons(&h);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].contains("could not be told"), "{held:?}");
+}
+
+#[tokio::test]
 async fn a_hold_survives_a_restart_of_the_pr_center() {
     let h = approved().await;
     h.engine.set_messages(

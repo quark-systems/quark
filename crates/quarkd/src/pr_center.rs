@@ -86,6 +86,14 @@ pub struct PrCenter {
     /// `(pull request id, head sha)` whose uncommitted changes the
     /// coordinator was already told of.
     mentioned_uncommitted: Mutex<HashSet<(String, String)>>,
+    /// `(pull request id, head sha)` whose unanswered messages the
+    /// coordinator was told would never be answered.
+    told_unanswered: Mutex<HashSet<(String, String)>>,
+    /// When leftovers were first seen still unknown, by pull request id:
+    /// a merge that cannot be told is let finish after the report limit.
+    leftovers_unknown_since: Mutex<HashMap<String, Instant>>,
+    /// Pull requests whose unknown leftovers were already reported.
+    leftovers_unknown_reported: Mutex<HashSet<String>>,
     /// [`HOLD_REPORT_AFTER`], unless set otherwise.
     hold_report_after: Duration,
 }
@@ -97,26 +105,39 @@ struct Hold {
     reported: bool,
 }
 
+/// How the leftovers of a merged pull request stand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftoversState {
+    /// Nothing is left: messages answered or unanswerable, commits made.
+    Made,
+    /// Work is still left and can still be made.
+    Still,
+    /// A check could not be made (no worktree answer, head unfetchable).
+    Unknown,
+}
+
 /// What stands between an automatic merge and the merge.
 #[derive(Debug, Default)]
 struct MergeHolds {
     /// Reasons the merge must wait: unanswered messages, local commits
     /// past the head, or a check that could not be made.
     blocking: Vec<String>,
-    /// Uncommitted changes in the worktree: mentioned, not held for.
+    /// Uncommitted changes in the worktree: mentioned, not held for,
+    /// and never a reason to keep a task open.
     uncommitted: bool,
     /// A check (messages or local work) could not be made.
     unknown: bool,
+    /// Messages the worker has not answered and cannot answer any
+    /// more: its worker finished, failed or was replaced.
+    unanswerable: Vec<String>,
 }
 
 impl MergeHolds {
     /// The reasons to name when a merge lands with work left.
+    /// Uncommitted changes are left out: they are mentioned once
+    /// separately and never keep a task open.
     fn left(&self) -> Vec<String> {
-        let mut left = self.blocking.clone();
-        if self.uncommitted {
-            left.push("uncommitted changes in the worktree".to_string());
-        }
-        left
+        self.blocking.clone()
     }
 }
 
@@ -132,6 +153,9 @@ impl PrCenter {
             told: Mutex::default(),
             holds: Mutex::default(),
             mentioned_uncommitted: Mutex::default(),
+            told_unanswered: Mutex::default(),
+            leftovers_unknown_since: Mutex::default(),
+            leftovers_unknown_reported: Mutex::default(),
             hold_report_after: HOLD_REPORT_AFTER,
         }
     }
@@ -646,10 +670,16 @@ impl PrCenter {
                 .lock()
                 .unwrap()
                 .remove(&(pr.id.clone(), pr.head_sha.clone().unwrap_or_default()));
+            // Messages the worker can no longer answer do not hold, but
+            // the coordinator hears of them once per head.
+            if !found.unanswerable.is_empty() {
+                self.tell_unanswered_once(&ws, &task, owner, &found.unanswerable)
+                    .await;
+            }
             // Uncommitted changes do not hold, but the coordinator hears
             // of them once per head.
-            if found.uncommitted && self.mention_uncommitted(&ws, &task, owner).await {
-                return true;
+            if found.uncommitted {
+                self.mention_uncommitted(&ws, &task, owner).await;
             }
             return true;
         }
@@ -682,6 +712,35 @@ impl PrCenter {
             }
         }
         false
+    }
+
+    /// Tells the coordinator once per head which messages will never be
+    /// answered because the worker is gone.
+    async fn tell_unanswered_once(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+        owner: &PrOwner,
+        unanswered: &[String],
+    ) {
+        let pr = &owner.pull_request;
+        let key = (pr.id.clone(), pr.head_sha.clone().unwrap_or_default());
+        if self.told_unanswered.lock().unwrap().contains(&key) {
+            return;
+        }
+        let reason = format!(
+            "{} merged with messages the worker never answered: {}",
+            pr.url,
+            unanswered.join("; ")
+        );
+        if self
+            .engine
+            .merge_held(ws, task, &pr.url, &reason)
+            .await
+            .is_ok()
+        {
+            self.told_unanswered.lock().unwrap().insert(key);
+        }
     }
 
     /// Tells the coordinator once per head that the worktree has
@@ -745,8 +804,64 @@ impl PrCenter {
                     .is_some_and(|task| task.state == quark_systems::TaskState::Cancelled),
                 None => false,
             };
-            if !cancelled && !self.leftovers_made(&owner).await {
-                continue;
+            if !cancelled {
+                match self.leftovers_made(&owner).await {
+                    LeftoversState::Made => {
+                        // Messages the worker never answered still get
+                        // told once, as in a held merge.
+                        let found = self.merge_holds(&owner).await;
+                        if !found.unanswerable.is_empty() {
+                            if let Ok((ws, task)) = owner_target(&owner) {
+                                self.tell_unanswered_once(&ws, &task, &owner, &found.unanswerable)
+                                    .await;
+                            }
+                        }
+                    }
+                    LeftoversState::Still => {
+                        self.leftovers_unknown_since.lock().unwrap().remove(&id);
+                        self.leftovers_unknown_reported.lock().unwrap().remove(&id);
+                        continue;
+                    }
+                    LeftoversState::Unknown => {
+                        // Nothing can be told, ever again, once the
+                        // worktree is gone or the head will not fetch:
+                        // let the task finish after the report limit,
+                        // telling the coordinator once.
+                        let first_seen = *self
+                            .leftovers_unknown_since
+                            .lock()
+                            .unwrap()
+                            .entry(id.clone())
+                            .or_insert_with(Instant::now);
+                        let report = first_seen.elapsed() >= self.hold_report_after
+                            && !self
+                                .leftovers_unknown_reported
+                                .lock()
+                                .unwrap()
+                                .contains(&id);
+                        if !report {
+                            continue;
+                        }
+                        if let Ok((ws, task)) = owner_target(&owner) {
+                            let reason = format!(
+                                "{} landed but whether anything was left could not be told \
+                                 after waiting; letting the task finish. Check the worktree \
+                                 by hand if it matters.",
+                                owner.pull_request.url
+                            );
+                            let _ = self
+                                .engine
+                                .merge_held(&ws, &task, &owner.pull_request.url, &reason)
+                                .await;
+                            // Even if the telling failed, do not keep
+                            // the task open for good.
+                            self.leftovers_unknown_reported
+                                .lock()
+                                .unwrap()
+                                .insert(id.clone());
+                        }
+                    }
+                }
             }
             let store = self.store.clone();
             let pid = id.clone();
@@ -766,28 +881,31 @@ impl PrCenter {
         }
     }
 
-    /// Whether the leftovers of a merged pull request have been made:
-    /// every message answered, and the commits landed or pushed to a
-    /// follow-up pull request of the same task (its head counts, not
-    /// only the merged pull request's immutable head). Uncommitted
-    /// changes still count as not made.
-    async fn leftovers_made(&self, owner: &PrOwner) -> bool {
+    /// How the leftovers of a merged pull request stand: every message
+    /// answered (or its worker gone), and the commits landed or pushed
+    /// to a follow-up pull request of the same task (its head counts,
+    /// not only the merged pull request's immutable head). Uncommitted
+    /// changes never count: a stray file must not keep a task open.
+    /// `Unknown` when a check could not be made at all.
+    async fn leftovers_made(&self, owner: &PrOwner) -> LeftoversState {
         let pr = &owner.pull_request;
         let Ok((ws, task)) = owner_target(owner) else {
-            return false;
+            return LeftoversState::Unknown;
         };
-        // Messages: any error other than "no worker" is not made.
         let messages = match self.engine.messages(&ws, &task).await {
             Ok(messages) => messages,
             Err(crate::engine::EngineError::TaskNotFound(_)) => Vec::new(),
-            Err(_) => return false,
+            Err(_) => return LeftoversState::Unknown,
         };
         if messages.iter().any(|m| {
             m.status != TaskMessageStatus::Answered && !automatic_message(&m.text, &pr.url)
         }) {
-            return false;
+            match self.engine.worker_can_answer(&ws, &task).await {
+                Ok(true) => return LeftoversState::Still,
+                Ok(false) => {}
+                Err(_) => return LeftoversState::Unknown,
+            }
         }
-        // Commits: clean against the merged head or any sibling head.
         let mut heads: Vec<String> = pr.head_sha.iter().cloned().collect();
         if let Some(t) = owner.task.as_ref() {
             if let Ok(Some(task_id)) = self.store.task_id_for_engine(&t.project_id, &t.engine_id) {
@@ -803,18 +921,27 @@ impl PrCenter {
             }
         }
         if heads.is_empty() {
-            return true;
+            return LeftoversState::Made;
         }
+        let mut unknown = false;
         for head in &heads {
             match self.engine.local_work(&ws, &task, head).await {
-                Ok(work) if work.commits.is_empty() && !work.unknown && !work.uncommitted => {
-                    return true;
+                Ok(work) if work.commits.is_empty() && !work.unknown => {
+                    return LeftoversState::Made;
                 }
-                Err(crate::engine::EngineError::TaskNotFound(_)) => return true,
+                Ok(work) if work.unknown => unknown = true,
+                Err(crate::engine::EngineError::TaskNotFound(_)) => {
+                    return LeftoversState::Made;
+                }
+                Err(_) => unknown = true,
                 _ => {}
             }
         }
-        false
+        if unknown {
+            LeftoversState::Unknown
+        } else {
+            LeftoversState::Still
+        }
     }
 
     /// What a merge that landed anyway left: as [`Self::merge_holds`],
@@ -879,20 +1006,32 @@ impl PrCenter {
         let mut found = MergeHolds::default();
         match self.engine.messages(&ws, &task).await {
             Ok(messages) => {
-                for m in messages {
-                    if m.status != TaskMessageStatus::Answered
-                        && !automatic_message(&m.text, &pr.url)
-                    {
-                        found.blocking.push(format!(
+                let unanswered: Vec<String> = messages
+                    .iter()
+                    .filter(|m| {
+                        m.status != TaskMessageStatus::Answered
+                            && !automatic_message(&m.text, &pr.url)
+                    })
+                    .map(|m| {
+                        format!(
                             "a message the worker has not answered: {}",
                             first_line(&m.text)
-                        ));
+                        )
+                    })
+                    .collect();
+                if !unanswered.is_empty() {
+                    match self.engine.worker_can_answer(&ws, &task).await {
+                        Ok(true) => found.blocking.extend(unanswered),
+                        Ok(false) => found.unanswerable.extend(unanswered),
+                        Err(e) => {
+                            tracing::debug!(pr = %pr.url, error = %e, "worker liveness not read");
+                            found.unknown = true;
+                        }
                     }
                 }
             }
             Err(crate::engine::EngineError::TaskNotFound(_)) => {
-                // No worker: finished, crashed or replaced. Nothing can
-                // answer, so the hold ends here.
+                // No worker at all: nothing can answer.
             }
             Err(e) => {
                 tracing::debug!(pr = %pr.url, error = %e, "messages not read");

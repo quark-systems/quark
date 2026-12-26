@@ -456,6 +456,18 @@ pub trait EngineAdapter: Send + Sync {
         self.send_message(ws, task_id, text).await
     }
 
+    /// Whether `task_id`'s worker can still answer a steering message:
+    /// running, in review with a live session, or parked and wakeable.
+    /// A finished, failed or replaced worker cannot answer, however
+    /// many steers the engine still lists for it.
+    async fn worker_can_answer(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+    ) -> Result<bool, EngineError> {
+        Ok(true)
+    }
+
     /// The steering messages sent to a task's worker, oldest first, with
     /// whether the worker acknowledged each. Empty when the engine does not
     /// track them.
@@ -1255,6 +1267,8 @@ pub struct StubEngine {
     screens: Mutex<HashMap<String, String>>,
     /// Steering messages per engine task id, for `messages`.
     steers: Mutex<HashMap<String, Vec<TaskMessage>>>,
+    /// Engine task ids whose worker cannot answer a steering message.
+    cannot_answer: Mutex<HashSet<String>>,
     /// Local work past the head, per engine task id.
     local_work: Mutex<HashMap<String, LocalWork>>,
     /// Local work by `(engine task id, head sha)`, for follow-ups.
@@ -1272,6 +1286,16 @@ impl StubEngine {
 
     pub fn set_holds(&self, holds: Vec<Hold>) {
         *self.holds.lock().unwrap() = holds;
+    }
+
+    /// Whether `task_id`'s worker can still answer a steering message.
+    pub fn set_worker_can_answer(&self, task_id: &str, can: bool) {
+        let mut cannot = self.cannot_answer.lock().unwrap();
+        if can {
+            cannot.remove(task_id);
+        } else {
+            cannot.insert(task_id.into());
+        }
     }
 
     /// Steering messages `messages` reports for `task_id`.
@@ -1782,6 +1806,14 @@ impl EngineAdapter for StubEngine {
             url: url.into(),
             reason: reason.into(),
         })
+    }
+
+    async fn worker_can_answer(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+    ) -> Result<bool, EngineError> {
+        Ok(!self.cannot_answer.lock().unwrap().contains(task_id))
     }
 
     async fn messages(

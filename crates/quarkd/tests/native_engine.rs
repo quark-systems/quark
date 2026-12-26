@@ -1911,3 +1911,45 @@ async fn a_pull_request_given_by_number_is_looked_up() {
     .await;
     assert_eq!(r.pull_requests, [url(226)]);
 }
+
+#[tokio::test]
+async fn a_worker_can_answer_only_while_it_can_still_work() {
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let engine = NativeEngine::new(env.log(), sup.clone());
+    let ws = ws(&env);
+    let project = ProjectId::from("p");
+    let task = TaskId::from("t1");
+
+    sup.spawn(env.request("t1")).await.unwrap();
+    engine
+        .send_message(&ws, "t1", "fix the essential thing")
+        .await
+        .unwrap();
+    assert!(engine.worker_can_answer(&ws, "t1").await.unwrap());
+    assert_eq!(engine.messages(&ws, "t1").await.unwrap().len(), 1);
+
+    // Finished: the steer stays listed, but nothing can answer it.
+    sup.complete(&project, &task).await.unwrap();
+    eventually("finished", async || {
+        !engine.worker_can_answer(&ws, "t1").await.unwrap()
+    })
+    .await;
+    assert_eq!(engine.messages(&ws, "t1").await.unwrap().len(), 1);
+
+    // A replacement can answer again.
+    sup.relaunch(&project, &task, quark_supervisor::Relaunch::default())
+        .await
+        .unwrap();
+    eventually("relaunched", async || {
+        engine.worker_can_answer(&ws, "t1").await.unwrap()
+    })
+    .await;
+
+    // Failed: same as finished.
+    sup.fail(&project, &task, "boom").await.unwrap();
+    eventually("failed", async || {
+        !engine.worker_can_answer(&ws, "t1").await.unwrap()
+    })
+    .await;
+}
