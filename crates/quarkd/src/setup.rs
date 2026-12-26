@@ -586,8 +586,9 @@ async fn gh_auth_answer(gh: &Gh) -> GhAuth {
 
 /// Runs gh as a probe: what it printed, or why it did not answer.
 async fn run_gh(gh: &Gh, args: &[&str]) -> Result<Ran, String> {
+    // Setup is what a person opens: it goes first, not behind a hold.
     let a = gh
-        .run(args, PROBE_TIMEOUT)
+        .run_now(args, PROBE_TIMEOUT)
         .await
         .map_err(|e| e.to_string())?;
     Ok(Ran {

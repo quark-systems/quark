@@ -168,11 +168,14 @@ impl GhForge {
     }
 
     /// Run `gh` with `args`: its stdout, or its first stderr line as the
-    /// error, prefixed with `gh api <path>`.
+    /// error, prefixed with `gh api <path>`. Goes first instead of
+    /// during a rate-limit hold: these reads guard a merge, and a
+    /// refused read answers at once rather than stalling the engine's
+    /// turn for up to an hour.
     async fn gh(&self, args: &[&str], path: &str) -> Result<Vec<u8>> {
         let out = self
             .gh
-            .run(args, GH_TIMEOUT)
+            .run_now(args, GH_TIMEOUT)
             .await
             .map_err(|e| CoreError::Backend(format!("gh api {path}: {e}")))?;
         if !out.ok {
@@ -259,6 +262,9 @@ impl Forge for GhForge {
     }
 
     async fn checks(&self, repo: &str, sha: &str) -> Result<(Vec<CheckRun>, Vec<CommitStatus>)> {
+        // Always fresh: a merge decision reads checks right before it
+        // merges. A cached answer can miss a check that appears later
+        // or a rerun, and an empty or one-check list is not "finished".
         check_repo(repo)?;
         check_sha(sha)?;
         let runs: RunsJson = self
@@ -567,6 +573,33 @@ impl Forge for FakeForge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checks_are_read_fresh_every_time() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = dir.path().join("gh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$2\" in\n\
+                 *check-runs*) echo '{{\"check_runs\":[{{\"id\":1,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\"}}]}}';;\n\
+                 *status) echo '{{\"statuses\":[]}}';;\nesac\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let forge = GhForge::new(script.display().to_string());
+        let sha = "a".repeat(40);
+        let first = forge.checks("acme/app", &sha).await.unwrap();
+        let second = forge.checks("acme/app", &sha).await.unwrap();
+        assert_eq!(first, second);
+        // No cache: a merge decision never trusts a stored answer.
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 4);
+    }
 
     #[test]
     fn validates_inputs() {
