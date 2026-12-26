@@ -24,8 +24,7 @@ pub use forge::{FakeForge, Forge, GhForge, MergeMethod, PullHead, PullState};
 pub use guard::{EpisodeChange, GuardDecision, NativeGuard, Override, Target};
 pub use merge::{
     BaseClosed, GuardedMerge, LandRequest, Landing, MergeHeld, Merged, Outcome, StandingApproval,
-    Stranded,
-    COORDINATOR_CHANGE,
+    Stranded, COORDINATOR_CHANGE,
 };
 pub use pipeline::{
     check_log, forge_remote, journeys_log_prefix, logs_dir, CheckGate, GatesConfig, HoldoutGate,

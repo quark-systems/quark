@@ -1695,7 +1695,8 @@ impl EngineAdapter for StubEngine {
         task_id: &str,
         url: &str,
     ) -> Result<(), EngineError> {
-        self.pull_request_merged_with_left(_ws, task_id, url, &[]).await
+        self.pull_request_merged_with_left(_ws, task_id, url, &[])
+            .await
     }
 
     async fn pull_request_merged_with_left(

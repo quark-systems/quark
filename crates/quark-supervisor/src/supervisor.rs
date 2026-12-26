@@ -4899,12 +4899,18 @@ mod tests {
     #[test]
     fn says_no_pr_meant_matches_whole_words_only() {
         assert!(says_no_pr_meant("No PR needed; this was a report."));
-        assert!(says_no_pr_meant("no pull request is meant, only local work"));
-        assert!(says_no_pr_meant("Local-only investigation, nothing to push."));
+        assert!(says_no_pr_meant(
+            "no pull request is meant, only local work"
+        ));
+        assert!(says_no_pr_meant(
+            "Local-only investigation, nothing to push."
+        ));
         assert!(!says_no_pr_meant("Fixed it; no problems remain."));
         assert!(!says_no_pr_meant("No prior behaviour changed."));
         assert!(!says_no_pr_meant("No process left running."));
-        assert!(!says_no_pr_meant("Pushed the fix and opened the pull request."));
+        assert!(!says_no_pr_meant(
+            "Pushed the fix and opened the pull request."
+        ));
     }
 
     #[test]

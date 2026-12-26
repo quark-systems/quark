@@ -36,7 +36,9 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use quark_systems::{ChecksState, Mergeability, PullRequest, Review, ReviewState, TaskMessageStatus};
+use quark_systems::{
+    ChecksState, Mergeability, PullRequest, Review, ReviewState, TaskMessageStatus,
+};
 
 use crate::engine::{EngineAdapter, EngineError, WorkspaceRef};
 use crate::forge::{Forge, ForgeError};
@@ -613,10 +615,16 @@ impl PrCenter {
         if report {
             match self.engine.merge_held(&ws, &task, &pr.url, &reason).await {
                 Ok(()) => {
-                    self.holds.lock().unwrap().get_mut(&key).map(|h| h.reported = true);
+                    self.holds
+                        .lock()
+                        .unwrap()
+                        .get_mut(&key)
+                        .map(|h| h.reported = true);
                     tracing::info!(pr = %pr.url, "told the coordinator what holds its automatic merge");
                 }
-                Err(e) => tracing::warn!(pr = %pr.url, error = %e, "coordinator not told of a held merge"),
+                Err(e) => {
+                    tracing::warn!(pr = %pr.url, error = %e, "coordinator not told of a held merge")
+                }
             }
         }
         false
@@ -635,9 +643,7 @@ impl PrCenter {
         let mut held = Vec::new();
         if let Ok(messages) = self.engine.messages(&ws, &task).await {
             for m in messages {
-                if m.status != TaskMessageStatus::Answered
-                    && !automatic_message(&m.text, &pr.url)
-                {
+                if m.status != TaskMessageStatus::Answered && !automatic_message(&m.text, &pr.url) {
                     held.push(format!(
                         "a message the worker has not answered: {}",
                         first_line(&m.text)
@@ -703,7 +709,14 @@ fn retry_wait(after: Duration, tries: u32) -> Duration {
 
 /// The first line of `text`, cut to a readable length for a hold reason.
 fn first_line(text: &str) -> String {
-    let line: String = text.lines().next().unwrap_or("").trim().chars().take(120).collect();
+    let line: String = text
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(120)
+        .collect();
     match line.len() {
         n if n < text.lines().next().unwrap_or("").trim().len() => format!("{line}…"),
         _ => line,

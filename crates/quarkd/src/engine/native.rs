@@ -611,7 +611,12 @@ impl EngineAdapter for NativeEngine {
         let out = tokio::process::Command::new("git")
             .arg("-C")
             .arg(&worktree.path)
-            .args(["rev-list", "--format=%s", "--reverse", &format!("{head_sha}..HEAD")])
+            .args([
+                "rev-list",
+                "--format=%s",
+                "--reverse",
+                &format!("{head_sha}..HEAD"),
+            ])
             .output()
             .await
             .map_err(|e| EngineError::Command(format!("git rev-list: {e}")))?;
