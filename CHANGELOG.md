@@ -8,6 +8,11 @@ page lists every merged pull request.
 
 ## Unreleased
 
+### Added
+
+- Groundwork for the iPhone and iPad app: a message or an answer sent again after a lost connection arrives once, and one
+  sent to a sleeping Quark Cloud runtime can wait for it to wake.
+
 ### Fixed
 
 - The welcome in a new project, Setup, system health and project secrets no longer call the machine Quark runs on

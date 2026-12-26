@@ -21,6 +21,7 @@ mod events;
 mod firstmate_import;
 mod harnesses;
 mod hosts;
+mod idempotency;
 mod issue_hooks;
 mod lifecycle;
 mod long_answer;
@@ -351,6 +352,10 @@ fn build_router(
         router = router.merge((m.router)());
     }
     router
+        .layer(axum::middleware::from_fn_with_state(
+            idempotency::Idempotency::new(state.store.clone()),
+            idempotency::layer,
+        ))
         .layer(axum::Extension(runtime))
         .layer(cors(extra_origins))
         .layer(TraceLayer::new_for_http())
@@ -397,6 +402,7 @@ fn cors(extra_origins: &[String]) -> CorsLayer {
             header::ACCEPT,
             header::AUTHORIZATION,
             header::HeaderName::from_static("x-quark-wake"),
+            idempotency::KEY_HEADER,
         ])
         .expose_headers([header::HeaderName::from_static(
             crate::remote_core::SOCKET_AUTH_HEADER,

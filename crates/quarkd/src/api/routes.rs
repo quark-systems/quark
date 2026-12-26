@@ -549,7 +549,10 @@ async fn engine_target(state: &AppState, id: String) -> Result<(WorkspaceRef, St
     post,
     path = "/v1/tasks/{id}/messages",
     tag = "tasks",
-    params(("id" = String, Path, description = "Task id")),
+    params(
+        ("id" = String, Path, description = "Task id"),
+        ("Idempotency-Key" = Option<String>, Header, description = "Any text made up for this message. Sent again with the same key, it is not repeated: the first answer comes back")
+    ),
     request_body = SendTaskMessage,
     responses(
         (status = 204, description = "Message recorded for the worker"),
@@ -1125,7 +1128,10 @@ pub(super) const MAX_ANSWERED_BY_BYTES: usize = 128;
     post,
     path = "/v1/decisions/{id}:answer",
     tag = "decisions",
-    params(("id" = String, Path, description = "Decision id")),
+    params(
+        ("id" = String, Path, description = "Decision id"),
+        ("Idempotency-Key" = Option<String>, Header, description = "Any text made up for this answer. Sent again with the same key, it gets the first response instead of a conflict")
+    ),
     request_body = AnswerDecision,
     responses(
         (status = 200, body = Decision, description = "The answer is recorded"),
@@ -1598,7 +1604,10 @@ pub async fn coordinator_messages(
     post,
     path = "/v1/coordinators/{id}/messages",
     tag = "coordinators",
-    params(("id" = String, Path, description = "Coordinator id (the Project id)")),
+    params(
+        ("id" = String, Path, description = "Coordinator id (the Project id)"),
+        ("Idempotency-Key" = Option<String>, Header, description = "Any text made up for this message. Sent again with the same key, it is not repeated: the first answer comes back")
+    ),
     request_body = CoordinatorMessage,
     responses(
         (status = 202, body = CoordinatorMessageAccepted),

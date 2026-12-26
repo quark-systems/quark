@@ -48,6 +48,7 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -813,6 +814,7 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		c.seen(w, r, dp)
 		return
 	}
+	arrived := time.Now()
 	if !c.hold(w, r, dp, rest) {
 		return
 	}
@@ -820,7 +822,12 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 	// Asleep stays asleep for an open tab's own traffic (its polls and reconnects), so the idle controller can put a
 	// Cluster to sleep under it: only a page load or a request that asks (X-Quark-Wake: 1, the app's Resume) wakes it.
 	page := wantsPage(r)
-	ok, asleep, wk := c.g.check(r.Context(), ref, page || r.Header.Get(wakeHeader) == "1")
+	mayWake := page || r.Header.Get(wakeHeader) == "1"
+	ok, asleep, wk := c.g.check(r.Context(), ref, mayWake)
+	// The actor of a Cluster that another request is waking runs before quarkd in it answers, so running is not enough.
+	if wait := preferredWait(r); wait > 0 && mayWake && !page && !(ok && c.answers(r.Context(), dp, ref)) {
+		wk, ok = c.waitAwake(r.Context(), dp, ref, wait-time.Since(arrived), wk)
+	}
 	if asleep {
 		w.Header().Set(asleepHeader, "1")
 		w.Header().Set("Cache-Control", "no-store")
@@ -902,6 +909,75 @@ func saving(w http.ResponseWriter, r *http.Request) {
 	clusterError(w, http.StatusServiceUnavailable, "saving", "Quark is saving a snapshot. This wasn't sent; try again in a moment.")
 }
 
+// maxWait is the longest a request asks to be held while its Cluster wakes: CloudFront drops one that is silent for 60 s.
+const maxWait = 50 * time.Second
+
+// wakePoll is how often a held request looks whether its Cluster is up yet.
+var wakePoll = 500 * time.Millisecond
+
+// preferredWait is how long the client asks to be held (RFC 7240 `Prefer: wait=<seconds>`), at most maxWait; 0 when it
+// doesn't ask.
+func preferredWait(r *http.Request) time.Duration {
+	for _, line := range r.Header.Values("Prefer") {
+		for _, p := range strings.FieldsFunc(line, func(c rune) bool { return c == ',' || c == ';' }) {
+			name, value, _ := strings.Cut(strings.TrimSpace(p), "=")
+			if !strings.EqualFold(strings.TrimSpace(name), "wait") {
+				continue
+			}
+			if n, err := strconv.Atoi(strings.Trim(strings.TrimSpace(value), `"`)); err == nil && n > 0 {
+				return time.Duration(min(n, int(maxWait/time.Second))) * time.Second
+			}
+		}
+	}
+	return 0
+}
+
+// waitAwake holds a request that asks to wake its Cluster (X-Quark-Wake: 1) and to wait for it (Prefer: wait), until
+// Quark there answers or the wait is over. A phone answering from its lock screen gets seconds from iOS, too few to poll
+// for the wake itself, so it hands over one request and this holds it. wk is the wake already under way.
+func (c *clusters) waitAwake(ctx context.Context, dp string, ref actorRef, wait time.Duration, wk wake) (wake, bool) {
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	for {
+		select {
+		case <-ctx.Done():
+			return wk, false
+		case <-time.After(wakePoll):
+		}
+		if c.pauses != nil && c.pauses.Pausing(ctx, dp) {
+			continue // the keeper resumes it
+		}
+		var ok bool
+		if ok, wk = c.g.awake(ctx, ref); ok && c.answers(ctx, dp, ref) {
+			return wk, true
+		}
+	}
+}
+
+// answers is whether quarkd in a Cluster is up: a resumed actor runs before it is, and a request sent then is lost to a
+// 502. A core that waits for its settings gets them, as a proxied 502 would see to.
+func (c *clusters) answers(ctx context.Context, dp string, ref actorRef) bool {
+	c.syncEgress(dp)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	u := url.URL{Scheme: "http", Host: upstreamHost(ref.atespace, ref.name, c.g.actorPort), Path: "/v1/health"}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return false
+	}
+	resp, err := c.proxy.Transport.RoundTrip(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode == http.StatusBadGateway {
+		go c.repush(dp)
+	}
+	// Any answer of quarkd's own will do: without a token that is a 401.
+	return resp.StatusCode < 500
+}
+
 // appOrigins are the desktop app's origins, as quarkd allows them (crates/quarkd/src/api/mod.rs APP_ORIGINS).
 var appOrigins = map[string]bool{
 	"tauri://localhost":      true,
@@ -931,7 +1007,7 @@ func appCORS(w http.ResponseWriter, origin string) {
 func appPreflight(w http.ResponseWriter, origin string) {
 	appCORS(w, origin)
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE")
-	w.Header().Set("Access-Control-Allow-Headers", "content-type, accept, authorization, x-quark-wake")
+	w.Header().Set("Access-Control-Allow-Headers", "content-type, accept, authorization, idempotency-key, prefer, x-quark-wake")
 	w.Header().Set("Access-Control-Max-Age", "600")
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -19,6 +19,10 @@ The request and event types live in `crates/quark-systems`, shared by the daemon
 
 - Actions on a resource are `POST` to `/{resource}/{id}:{verb}`, such as `POST /v1/decisions/{id}:answer`.
 - Long-running work (provisioning a Project, a merge) answers right away and reports progress as events.
+- A message or an answer can carry an `Idempotency-Key`: any text, up to 128 characters, made up for that one request.
+  Sent again with the same key within a week, it is not repeated; the first response comes back with `Idempotent-Replayed: true`.
+  This works for messages to coordinators, workers and side chats, and for `POST /v1/decisions/{id}:answer`, on a daemon whose `GET /v1/health` lists the feature `idempotency_key`.
+- On Quark Cloud, a request never wakes a sleeping runtime unless it says `X-Quark-Wake: 1`. Adding `Prefer: wait=<seconds>` (at most 50) holds it until the runtime is up, then sends it once; past that it answers `503` with the code `waking`, and the client sends it again.
 - quarkd allows CORS from the app's origins (`tauri://localhost`, `http://tauri.localhost`, and the dev server on port 1420).
 
 ## The event stream
