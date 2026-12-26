@@ -92,6 +92,9 @@ pub struct Answer {
     status: String,
     /// What to do about a login `gh` could not get at, when it failed.
     pub help: Option<String>,
+    /// GitHub answered with a rate limit (its words, not a guess from
+    /// free text): the sign-in is fine, and `help` is never set.
+    pub rate_limited: bool,
 }
 
 impl Answer {
@@ -565,12 +568,11 @@ impl Gh {
                 return Err(Error::TimedOut { limit, keyring });
             }
         };
-        // `gh auth` says itself what it could not do.
-        let lacks_login = match args.first() {
-            Some(&"auth") => wants_sign_in(&answer),
-            _ => wants_sign_in(&answer) || refused(&answer),
-        };
-        if !answer.ok && lacks_login {
+        // Sign-in help only when gh's own words say the login is the
+        // problem. A rate limit (or any other failure) keeps gh's
+        // stderr, so a limit is never misreported as a sign-in.
+        answer.rate_limited = is_rate_limited(args, &answer);
+        if !answer.ok && !answer.rate_limited && wants_sign_in(&answer) {
             answer.help = trouble.and_then(|t| self.help(&t));
         }
         Ok(answer)
@@ -719,20 +721,20 @@ enum Logins {
     NotInFile,
 }
 
-/// Whether GitHub answered as it does to someone without a login, for whom
-/// a private repository is "not found": that must not pass for there being
-/// nothing. Any other refusal (a 422) says something about the request.
-fn refused(a: &Answer) -> bool {
-    let e = a.stderr.to_lowercase();
-    ["http 401", "http 403", "http 404", "could not resolve to a"]
-        .iter()
-        .any(|s| e.contains(s))
-}
-
-/// Whether `gh` failed for want of a login.
+/// Whether `gh` failed for want of a login: only its own words for
+/// that (no login, a bad or missing token, a 401). A 403 or 404 says
+/// something else and is never a sign-in problem.
 fn wants_sign_in(a: &Answer) -> bool {
     let e = a.stderr.to_lowercase();
-    e.contains("gh auth login") || e.contains("oauth token") || e.contains("not logged in")
+    e.contains("gh auth login")
+        || e.contains("oauth token")
+        || e.contains("not logged in")
+        || e.contains("failed to log in")
+        || e.contains("http 401")
+        || (e.contains("token") && e.contains("invalid"))
+        || e.contains("no accounts")
+        || e.contains("no active account")
+        || e.contains("authentication failed")
 }
 
 /// A `gh` that is running, with whatever it started. Dropped, it is killed.
@@ -986,6 +988,44 @@ mod tests {
             .holds
             .get(&Resource::Core)
             .is_none_or(|h| h.until.is_none()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rate_limit_is_never_reported_as_a_sign_in_problem() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("gh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncase \"$1\" in\n\
+             api) echo 'gh: HTTP 403: API rate limit exceeded for user ID 1' >&2; exit 1;;\n\
+             *) echo 'You are not logged in to GitHub, run gh auth login' >&2; exit 1;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // No usable keyring (the bus address is disabled) and no token
+        // in the environment: the old code blamed the keyring here.
+        let gh = Gh::new(script.display().to_string())
+            .on_bus("disabled:", Duration::from_millis(200))
+            .env("GH_TOKEN", "")
+            .env("GITHUB_TOKEN", "");
+        let a = gh
+            .run(&["api", "repos/o/r"], Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(!a.ok);
+        assert!(a.rate_limited);
+        assert!(a.help.is_none());
+        assert!(a.error().contains("rate limit"), "{}", a.error());
+        assert!(!a.error().contains("keyring"), "{}", a.error());
+        let a = gh
+            .run(&["auth", "token"], Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(!a.ok);
+        assert!(!a.rate_limited);
+        assert!(a.help.is_some(), "a real sign-out still gives help");
     }
 
     #[cfg(unix)]

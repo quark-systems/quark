@@ -190,6 +190,32 @@ async fn merge_click_with_conflicting_fresh_read_does_not_reach_the_engine() {
     assert!(h.engine.writes().is_empty());
 }
 
+#[tokio::test]
+async fn merge_click_under_a_rate_limit_answers_in_plain_words() {
+    let h = harness().await;
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let id = list[0]["id"].as_str().unwrap().to_string();
+    h.forge.set_rate_limited(URL, true);
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/pull-requests/{id}:merge"),
+        None,
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("GitHub is rate limiting requests"),
+        "{message}"
+    );
+    assert!(!message.contains("sign-in"), "{message}");
+    assert!(h.engine.writes().is_empty());
+}
+
 async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
     let req = Request::builder()
         .method(method)
