@@ -566,6 +566,16 @@ impl PrCenter {
     }
 
     async fn standing_approval(&self) {
+        // While GitHub is limiting, do not attempt background merges at
+        // all: each attempt would spend the allowance the hold is
+        // protecting. The next pass after the hold tries again.
+        if let Some(until) = quark_gh::limiting_until() {
+            tracing::debug!(
+                until = ?until,
+                "standing approval waits: GitHub is limiting requests"
+            );
+            return;
+        }
         let store = self.store.clone();
         let ready = match tokio::task::spawn_blocking(move || store.standing_approval_ready()).await
         {

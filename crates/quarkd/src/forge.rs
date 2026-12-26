@@ -474,7 +474,7 @@ impl GhForge {
                     "user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member&page={page}"
                 )
             };
-            let (out, cut) = self.run(&["api", &path], 16 * 1024 * 1024).await?;
+            let (out, cut) = self.run_now(&["api", &path]).await?;
             if cut {
                 return Err(ForgeError::Parse("answer too large".into()));
             }
@@ -518,9 +518,17 @@ impl GhForge {
     /// As [`GhForge::run`], but going first instead of waiting out a
     /// shared rate-limit hold: what a person is waiting on.
     async fn run_now(&self, args: &[&str]) -> Result<(Vec<u8>, bool), ForgeError> {
+        self.run_now_capped(args, usize::MAX).await
+    }
+
+    async fn run_now_capped(
+        &self,
+        args: &[&str],
+        max: usize,
+    ) -> Result<(Vec<u8>, bool), ForgeError> {
         let answer = self
             .gh
-            .run_now(args, GH_TIMEOUT)
+            .run_now_with(args, None, max, GH_TIMEOUT)
             .await
             .map_err(|e| match e {
                 quark_gh::Error::Missing => ForgeError::Missing,
@@ -608,10 +616,18 @@ impl GhForge {
             "-",
         ];
         let input = body.to_string();
-        let (out, _) = self
-            .run_with(&args, Some(input.as_bytes()), 4 * 1024 * 1024)
-            .await?;
-        serde_json::from_slice(&out).map_err(|e| ForgeError::Parse(e.to_string()))
+        let out = self
+            .gh
+            .run_now_with(&args, Some(input.as_bytes()), 4 * 1024 * 1024, GH_TIMEOUT)
+            .await
+            .map_err(|e| match e {
+                quark_gh::Error::Missing => ForgeError::Missing,
+                e => ForgeError::Command(e.to_string()),
+            })?;
+        if !out.ok {
+            return Err(ForgeError::Command(out.error()));
+        }
+        serde_json::from_slice(&out.stdout).map_err(|e| ForgeError::Parse(e.to_string()))
     }
 }
 
@@ -801,7 +817,7 @@ impl GhForge {
 impl Forge for GhForge {
     async fn close(&self, url: &str) -> Result<(), ForgeError> {
         Self::github(url)?;
-        self.run(&["pr", "close", url], 64 * 1024).await.map(drop)
+        self.run_now(&["pr", "close", url]).await.map(drop)
     }
 
     async fn set_draft(&self, url: &str, draft: bool) -> Result<(), ForgeError> {
@@ -811,7 +827,7 @@ impl Forge for GhForge {
         } else {
             &["pr", "ready", url]
         };
-        self.run(args, 64 * 1024).await.map(drop)
+        self.run_now(args).await.map(drop)
     }
 
     async fn post_review(&self, url: &str, review: &NewReview) -> Result<PostedReview, ForgeError> {
@@ -975,7 +991,7 @@ impl Forge for GhForge {
         // A file answers with an object, which has no directories.
         let jq = r#"if type == "array" then .[] | select(.type == "dir") | .name else empty end"#;
         let args = ["api", "--hostname", &r.host, &api, "--jq", jq];
-        match self.run(&args, 64 * 1024).await {
+        match self.run_now(&args).await {
             Ok((out, _)) => Ok(String::from_utf8_lossy(&out)
                 .lines()
                 .map(str::to_string)
@@ -988,7 +1004,7 @@ impl Forge for GhForge {
     async fn diff(&self, url: &str) -> Result<(String, bool), ForgeError> {
         Self::github(url)?;
         let (out, cut) = self
-            .run(&["pr", "diff", url, "--color", "never"], MAX_PATCH_BYTES)
+            .run_now_capped(&["pr", "diff", url, "--color", "never"], MAX_PATCH_BYTES)
             .await?;
         Ok((String::from_utf8_lossy(&out).into_owned(), cut))
     }
@@ -1011,17 +1027,14 @@ impl Forge for GhForge {
                     file.head_sha
                 );
                 let (out, _) = self
-                    .run(
-                        &[
-                            "api",
-                            "--hostname",
-                            &r.host,
-                            &path,
-                            "--jq",
-                            ".merge_base_commit.sha",
-                        ],
-                        4096,
-                    )
+                    .run_now(&[
+                        "api",
+                        "--hostname",
+                        &r.host,
+                        &path,
+                        "--jq",
+                        ".merge_base_commit.sha",
+                    ])
                     .await?;
                 let sha = String::from_utf8_lossy(&out).trim().to_string();
                 if sha.is_empty() {
@@ -1040,7 +1053,7 @@ impl Forge for GhForge {
                 .join("/")
         );
         let res = self
-            .run(
+            .run_now_capped(
                 &[
                     "api",
                     "--hostname",

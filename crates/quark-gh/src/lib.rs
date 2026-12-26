@@ -142,19 +142,70 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// When GitHub is limiting this account, every call in quarkd waits for
-/// the shared hold instead of each trying again and deepening the limit.
-/// A successful call clears it; a limited one sets it from GitHub's own
-/// wait (Retry-After / reset time) when it gives one, else a growing wait.
-#[derive(Debug, Default)]
-struct Throttle {
+/// Which GitHub allowance a call uses. `gh api` is REST (`core`);
+/// `gh pr` and `gh repo` read through GraphQL (`graphql`); the two
+/// limits are kept apart, since a GraphQL success says nothing about
+/// the REST limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Resource {
+    Core,
+    Graphql,
+    Other,
+}
+
+fn resource_for(args: &[&str]) -> Resource {
+    match args.first() {
+        Some(&"api") => Resource::Core,
+        Some(&"pr") | Some(&"repo") => Resource::Graphql,
+        _ => Resource::Other,
+    }
+}
+
+/// One resource's hold: until when, how many limits in a row, and
+/// whether the deadline was learned from GitHub's reset header (a
+/// guess never shortens a learned wait).
+#[derive(Debug, Default, Clone)]
+struct Hold {
     until: Option<Instant>,
     fails: u32,
+    learned: bool,
+}
+
+/// When GitHub is limiting this account, every call in quarkd waits for
+/// the shared hold for its resource instead of each trying again and
+/// deepening the limit. A successful call clears only its own
+/// resource's hold; a limited one sets it from GitHub's own wait
+/// (Retry-After / reset time) when it gives one, else a growing wait.
+#[derive(Debug, Default)]
+struct Throttle {
+    holds: std::collections::HashMap<Resource, Hold>,
 }
 
 fn throttle() -> &'static std::sync::Mutex<Throttle> {
     static SHARED: OnceLock<std::sync::Mutex<Throttle>> = OnceLock::new();
     SHARED.get_or_init(|| std::sync::Mutex::new(Throttle::default()))
+}
+
+/// Whether any resource is on hold, and until when (the latest).
+pub fn limiting_until() -> Option<Instant> {
+    throttle()
+        .lock()
+        .unwrap()
+        .holds
+        .values()
+        .filter_map(|h| h.until)
+        .filter(|u| *u > Instant::now())
+        .max()
+}
+
+/// Plain words for a hold, for a person waiting on a click.
+pub fn limiting_message() -> Option<String> {
+    let until = limiting_until()?;
+    let secs = until.saturating_duration_since(Instant::now()).as_secs();
+    Some(format!(
+        "GitHub is limiting requests until about {} min from now: try again shortly",
+        secs.div_ceil(60)
+    ))
 }
 
 /// The words GitHub uses when it is limiting requests.
@@ -271,14 +322,18 @@ fn throttle_notify() -> &'static tokio::sync::Notify {
     SHARED.get_or_init(tokio::sync::Notify::new)
 }
 
-/// Wait out a shared rate-limit hold, if one is set. Woken at once when
-/// the hold is cleared or shortened, not only when its deadline passes.
-async fn wait_for_throttle() {
+/// Wait out the shared hold for `args`' resource, if one is set. Woken
+/// at once when the hold is cleared or shortened, not only when its
+/// deadline passes. Only true background calls use this.
+async fn wait_for_throttle(args: &[&str]) {
+    let resource = resource_for(args);
     loop {
         let wait = throttle()
             .lock()
             .unwrap()
-            .until
+            .holds
+            .get(&resource)
+            .and_then(|h| h.until)
             .filter(|u| *u > Instant::now());
         let Some(u) = wait else { return };
         let notified = throttle_notify().notified();
@@ -291,22 +346,33 @@ async fn wait_for_throttle() {
     }
 }
 
-/// Record a call's answer in the shared hold. Only a call that actually
-/// talked to the API clears it: `gh auth status --json` exits 0 even
-/// when its JSON reports a rate limit, so it never clears the hold,
-/// but a rate limit in its output does set one.
+/// Record a call's answer in the shared hold for its resource. Only a
+/// call that actually talked to the API clears a hold, and only its
+/// own resource's: `gh pr view` (GraphQL) succeeding says nothing
+/// about the REST limit, and `gh auth status --json` never clears
+/// anything. A guessed wait never shortens an existing (learned or
+/// guessed) deadline.
 fn record_throttle(args: &[&str], a: &Answer) {
     let mut changed = false;
     {
         let mut t = throttle().lock().unwrap();
+        let resource = resource_for(args);
         if is_rate_limited(args, a) {
-            let wait = rate_limit_wait(&rate_limit_text(args, a), t.fails);
-            t.fails += 1;
-            t.until = Some(Instant::now() + wait);
-            changed = true;
-        } else if a.ok && args.first() != Some(&"auth") && (t.until.is_some() || t.fails > 0) {
-            *t = Throttle::default();
-            changed = true;
+            let hold = t.holds.entry(resource).or_default();
+            let wait = rate_limit_wait(&rate_limit_text(args, a), hold.fails);
+            hold.fails += 1;
+            let candidate = Instant::now() + wait;
+            if hold.until.is_none_or(|u| candidate > u) {
+                hold.until = Some(candidate);
+                changed = true;
+            }
+        } else if a.ok && resource != Resource::Other {
+            if let Some(hold) = t.holds.get_mut(&resource) {
+                if hold.until.is_some() || hold.fails > 0 {
+                    *hold = Hold::default();
+                    changed = true;
+                }
+            }
         }
     }
     if changed {
@@ -314,12 +380,15 @@ fn record_throttle(args: &[&str], a: &Answer) {
     }
 }
 
-/// The wait until GitHub's reset, from `gh api -i` response headers,
-/// when the core limit is exhausted (`X-RateLimit-Remaining: 0`).
-/// Capped at one hour; `None` when no usable reset is shown.
-fn parse_reset_header(stdout: &[u8]) -> Option<Duration> {
+/// The resource and wait until GitHub's reset, from `gh api -i`
+/// response headers, when a limit is exhausted
+/// (`X-RateLimit-Remaining: 0`). Capped at one hour; `None` when no
+/// usable reset is shown. The header names the resource, so a REST
+/// hold is never cleared or set by a GraphQL answer.
+fn parse_reset_header(stdout: &[u8]) -> Option<(Resource, Duration)> {
     let mut reset: Option<u64> = None;
     let mut remaining: Option<u64> = None;
+    let mut resource = Resource::Core;
     for line in String::from_utf8_lossy(stdout).lines() {
         if line.is_empty() {
             break;
@@ -330,6 +399,12 @@ fn parse_reset_header(stdout: &[u8]) -> Option<Duration> {
         match k.trim().to_ascii_lowercase().as_str() {
             "x-ratelimit-reset" => reset = v.trim().parse().ok(),
             "x-ratelimit-remaining" => remaining = v.trim().parse().ok(),
+            "x-ratelimit-resource" => {
+                resource = match v.trim().to_ascii_lowercase().as_str() {
+                    "graphql" => Resource::Graphql,
+                    _ => Resource::Core,
+                };
+            }
             _ => {}
         }
     }
@@ -341,7 +416,7 @@ fn parse_reset_header(stdout: &[u8]) -> Option<Duration> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs();
-    (reset > now).then(|| Duration::from_secs((reset - now).min(3600)))
+    (reset > now).then(|| (resource, Duration::from_secs((reset - now).min(3600))))
 }
 
 /// The GitHub CLI, run by quarkd.
@@ -403,6 +478,18 @@ impl Gh {
             .await
     }
 
+    /// As [`Gh::run_with`], but going first instead of waiting out a
+    /// rate-limit hold: what a person is waiting on.
+    pub async fn run_now_with(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        max: usize,
+        limit: Duration,
+    ) -> Result<Answer, Error> {
+        self.run_with_priority(args, input, max, limit, true).await
+    }
+
     /// As [`Gh::run`], with `input` on its stdin, and at most `max` bytes of
     /// its stdout.
     pub async fn run_with(
@@ -424,7 +511,7 @@ impl Gh {
         priority: bool,
     ) -> Result<Answer, Error> {
         if !priority {
-            wait_for_throttle().await;
+            wait_for_throttle(args).await;
         }
         let answer = self.run_once(args, input, max, limit).await?;
         self.record_answer(args, answer).await
@@ -490,13 +577,17 @@ impl Gh {
     /// time from response headers when GitHub is limiting.
     async fn record_answer(&self, args: &[&str], answer: Answer) -> Result<Answer, Error> {
         if is_rate_limited(args, &answer) {
-            let had_hold = throttle()
+            let resource = resource_for(args);
+            // Only a first refusal asks the headers; a learned hold is
+            // never re-probed or shortened by later refusals.
+            let learned = throttle()
                 .lock()
                 .unwrap()
-                .until
-                .is_some_and(|u| u > Instant::now());
+                .holds
+                .get(&resource)
+                .is_some_and(|h| h.learned && h.until.is_some_and(|u| u > Instant::now()));
             record_throttle(args, &answer);
-            if !had_hold {
+            if !learned {
                 // `gh`'s error text holds no reset time; one `gh api -i`
                 // request does. Never `gh api rate_limit`: it claimed
                 // thousands left minutes before the hourly limit hit.
@@ -509,11 +600,19 @@ impl Gh {
                     )
                     .await
                 {
-                    if let Some(reset) = parse_reset_header(&probe.stdout) {
+                    if let Some((res, reset)) = parse_reset_header(&probe.stdout) {
                         let until = Instant::now() + reset;
-                        let mut t = throttle().lock().unwrap();
-                        if t.until.is_none_or(|u| u < until) {
-                            t.until = Some(until);
+                        let mut changed = false;
+                        {
+                            let mut t = throttle().lock().unwrap();
+                            let hold = t.holds.entry(res).or_default();
+                            if hold.until.is_none_or(|u| until > u) {
+                                hold.until = Some(until);
+                                hold.learned = true;
+                                changed = true;
+                            }
+                        }
+                        if changed {
                             throttle_notify().notify_waiters();
                         }
                     }
@@ -767,6 +866,9 @@ fn is_executable(p: &Path) -> bool {
 mod tests {
     use super::*;
 
+    /// The hold is global: tests that touch it run one at a time.
+    static THROTTLE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn answer(ok: bool, stderr: &str) -> Answer {
         Answer {
             ok,
@@ -783,38 +885,149 @@ mod tests {
             .as_secs();
         let headers = |reset: u64, remaining: u64| {
             format!(
-                "HTTP/2 403\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: {remaining}\r\nX-RateLimit-Reset: {reset}\r\n\r\n{{}}"
+                "HTTP/2 403\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: {remaining}\r\nX-RateLimit-Resource: core\r\nX-RateLimit-Reset: {reset}\r\n\r\n{{}}"
             )
         };
         assert_eq!(
             parse_reset_header(headers(now + 687, 0).as_bytes()),
-            Some(Duration::from_secs(687))
+            Some((Resource::Core, Duration::from_secs(687)))
         );
         assert_eq!(
             parse_reset_header(headers(now + 7200, 0).as_bytes()),
-            Some(Duration::from_secs(3600))
+            Some((Resource::Core, Duration::from_secs(3600)))
         );
         assert_eq!(parse_reset_header(headers(now + 60, 4991).as_bytes()), None);
         assert_eq!(parse_reset_header(headers(now - 60, 0).as_bytes()), None);
         assert_eq!(parse_reset_header(b"HTTP/2 200\r\n\r\n{}"), None);
+        let graphql = format!(
+            "HTTP/2 403\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Resource: graphql\r\nX-RateLimit-Reset: {}\r\n\r\n{{}}",
+            now + 120
+        );
+        assert_eq!(
+            parse_reset_header(graphql.as_bytes()),
+            Some((Resource::Graphql, Duration::from_secs(120)))
+        );
     }
 
     #[test]
     fn auth_status_never_clears_the_hold() {
+        let _guard = THROTTLE_TEST.lock().unwrap();
         record_throttle(
             &["api", "repos/o/r"],
             &answer(false, "HTTP 429: rate limit"),
         );
-        assert!(throttle().lock().unwrap().until.is_some());
+        assert!(throttle()
+            .lock()
+            .unwrap()
+            .holds
+            .get(&Resource::Core)
+            .is_some_and(|h| h.until.is_some()));
         // A JSON auth probe exiting 0 with a clean-looking answer must
         // not erase the hold; only a real API call clears it.
         record_throttle(
             &["auth", "status", "--json", "hosts"],
             &answer(true, r#"{"hosts":{"github.com":[{"state":"success"}]}}"#),
         );
-        assert!(throttle().lock().unwrap().until.is_some());
+        assert!(throttle()
+            .lock()
+            .unwrap()
+            .holds
+            .get(&Resource::Core)
+            .is_some_and(|h| h.until.is_some()));
         record_throttle(&["api", "repos/o/r"], &answer(true, ""));
-        assert!(throttle().lock().unwrap().until.is_none());
+        assert!(throttle()
+            .lock()
+            .unwrap()
+            .holds
+            .get(&Resource::Core)
+            .is_none_or(|h| h.until.is_none()));
+    }
+
+    #[test]
+    fn a_guess_never_shortens_a_learned_hold_and_graphql_clears_only_graphql() {
+        let _guard = THROTTLE_TEST.lock().unwrap();
+        // A learned 40 minute hold on core.
+        {
+            let mut t = throttle().lock().unwrap();
+            t.holds.insert(
+                Resource::Core,
+                Hold {
+                    until: Some(Instant::now() + Duration::from_secs(2400)),
+                    fails: 1,
+                    learned: true,
+                },
+            );
+        }
+        // A refused click's guess (30 s) must not shorten it.
+        record_throttle(
+            &["api", "repos/o/r"],
+            &answer(false, "HTTP 429: rate limit"),
+        );
+        let core = throttle().lock().unwrap().holds[&Resource::Core].clone();
+        assert!(core.learned);
+        assert!(core.until.unwrap() > Instant::now() + Duration::from_secs(2300));
+        // A GraphQL success clears only GraphQL, not core.
+        record_throttle(
+            &["pr", "view", "https://github.com/o/r/pull/1"],
+            &answer(true, ""),
+        );
+        assert!(throttle()
+            .lock()
+            .unwrap()
+            .holds
+            .get(&Resource::Core)
+            .is_some_and(|h| h.until.is_some()));
+        // A REST success clears core.
+        record_throttle(&["api", "repos/o/r"], &answer(true, ""));
+        assert!(throttle()
+            .lock()
+            .unwrap()
+            .holds
+            .get(&Resource::Core)
+            .is_none_or(|h| h.until.is_none()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_click_goes_first_during_a_hold() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = THROTTLE_TEST.lock().unwrap();
+        // A 40 minute GraphQL hold.
+        throttle().lock().unwrap().holds.insert(
+            Resource::Graphql,
+            Hold {
+                until: Some(Instant::now() + Duration::from_secs(2400)),
+                fails: 1,
+                learned: true,
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("gh");
+        std::fs::write(&script, "#!/bin/sh\necho '{\"ok\":true}'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = Gh::new(script.display().to_string());
+        let started = Instant::now();
+        let a = gh
+            .run_now(
+                &["pr", "view", "https://github.com/o/r/pull/1"],
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(a.ok);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "goes first, not behind the hold"
+        );
+        // A REST call has no hold of its own and also answers at once.
+        let started = Instant::now();
+        let a = gh
+            .run(&["api", "repos/o/r"], Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(a.ok);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
