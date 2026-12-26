@@ -105,14 +105,21 @@ impl LaunchError {
     }
 }
 
-/// `text` with every value of `env` (longest first, so a value inside
-/// another goes first) replaced by `[redacted]`: an error from a worker
-/// host may echo the launch's environment, which can hold secrets.
+/// `text` with the values of `env`'s secret references (`QUARK_SECRET_*`
+/// and `QUARK_HOST_SECRET_*`) replaced by `[redacted]`. At prepare time
+/// `env` is still unresolved: those values are `keychain:` references,
+/// not the secrets themselves (resolved only for the session, in
+/// `crate::secrets::resolve`), so only they can be worth hiding. Every
+/// other value — a path, an id, `true` — stays: redacting it would hide
+/// the cause, such as the path that could not be written.
 fn scrub_secrets(text: &str, env: &BTreeMap<String, String>) -> String {
     let mut values: Vec<&str> = env
-        .values()
-        .map(String::as_str)
-        .filter(|v| v.len() >= 4)
+        .iter()
+        .filter(|(k, _)| {
+            k.starts_with(crate::secrets::PREFIX) || k.starts_with(crate::secrets::HOST_PREFIX)
+        })
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.is_empty())
         .collect();
     values.sort_by_key(|v| std::cmp::Reverse(v.len()));
     let mut out = text.to_string();
@@ -967,12 +974,18 @@ impl Supervisor {
         let reach = match &place {
             Some(p) => match p.prepare(&manifest, &worktree.path, &plan.env).await {
                 Ok(reach) => reach,
-                // An unprepared harness starts on its trust and onboarding
-                // screens, not on the brief. Start nothing: the caller
-                // fails the launch (or, from recovery or a wake, the task)
+                // The host could not be reached at all: an ordinary
+                // launch error, retried on a later tick like any other
+                // unreachable host, never a reason to fail the task.
+                // Everything else means the host answered and the
+                // harness could not be set up there. An unprepared
+                // harness starts on its trust and onboarding screens,
+                // not on the brief, so start nothing: the caller fails
+                // the launch (or, from recovery or a wake, the task)
                 // with the cause, and a relaunch works once the host is
                 // healthy. `Ok(Some(false))` above still launches: the
                 // prepare succeeded, only its hooks may not reach quarkd.
+                Err(e @ CoreError::Unreachable(_)) => return Err(LaunchError::Failed(e)),
                 Err(e) => {
                     return Err(LaunchError::PrepareFailed(format!(
                         "could not prepare the worker's harness on its worker host: {}",
@@ -3718,6 +3731,33 @@ async fn answer_dialogs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrub_secrets_redacts_only_secret_references() {
+        let env = BTreeMap::from([
+            ("QUARK_SECRET_API_KEY".into(), "keychain:quark/acc_1".into()),
+            (
+                "QUARK_HOST_SECRET_TOKEN".into(),
+                "keychain:quark/host".into(),
+            ),
+            (
+                "QUARK_HOOK_URL".into(),
+                "http://127.0.0.1:1/v1/worker".into(),
+            ),
+            ("WORKTREE".into(), "/srv/work/wt-1".into()),
+            ("FLAG".into(), "true".into()),
+        ]);
+        let out = scrub_secrets(
+            "could not write /srv/work/wt-1 (keychain:quark/acc_1, keychain:quark/host, http://127.0.0.1:1/v1/worker, true)",
+            &env,
+        );
+        assert!(!out.contains("keychain:quark/acc_1"), "{out}");
+        assert!(!out.contains("keychain:quark/host"), "{out}");
+        // Ordinary values stay, so the cause is still readable.
+        assert!(out.contains("/srv/work/wt-1"), "{out}");
+        assert!(out.contains("http://127.0.0.1:1/v1/worker"), "{out}");
+        assert!(out.contains("true"), "{out}");
+    }
 
     #[test]
     fn path_safe_ids() {

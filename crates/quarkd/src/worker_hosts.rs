@@ -885,19 +885,42 @@ impl quark_supervisor::HostPlace for Place {
             folder: folder.to_path_buf(),
             env: env.clone(),
         };
-        let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
-        let out = self
-            .exec
-            .run(&Cmd::new([self.relay.as_str(), "prepare"]).stdin(body))
-            .await?
-            .check("quark-relay prepare")?;
-        let answer: quark_relay::prepare::Answer = serde_json::from_slice(&out.stdout)
-            .map_err(|e| CoreError::Backend(format!("quark-relay prepare: {e}")))?;
-        if let Some(e) = answer.error {
-            return Err(CoreError::Backend(e));
-        }
-        Ok(answer.hooks_reach_quark)
+        prepare_on_host(self.exec.as_ref(), self.relay.as_str(), &req).await
     }
+}
+
+/// Run `quark-relay prepare` on the host and read its answer. An
+/// `exec.run` error means the relay never ran (the link dropped, the
+/// command timed out, the relay could not be started): the host is
+/// unreachable, and the launch is retried later like any other
+/// unreachable host. A relay that ran and failed — a non-zero exit,
+/// an unreadable answer, or an error in the answer — is a prepare
+/// failure, so the launch is not retried on the next tick.
+async fn prepare_on_host(
+    exec: &dyn Exec,
+    relay: &str,
+    req: &quark_relay::prepare::Request,
+) -> quark_core::Result<Option<bool>> {
+    let body = serde_json::to_vec(req).map_err(|e| CoreError::Invalid(e.to_string()))?;
+    let out = match exec.run(&Cmd::new([relay, "prepare"]).stdin(body)).await {
+        Ok(out) => out.check("quark-relay prepare")?,
+        Err(e) if matches!(e, CoreError::Invalid(_)) => return Err(e),
+        Err(e) => {
+            let why = match &e {
+                CoreError::Backend(m) | CoreError::Unreachable(m) => m.clone(),
+                _ => e.to_string(),
+            };
+            return Err(CoreError::Unreachable(format!(
+                "could not run quark-relay prepare on the worker host: {why}"
+            )));
+        }
+    };
+    let answer: quark_relay::prepare::Answer = serde_json::from_slice(&out.stdout)
+        .map_err(|e| CoreError::Backend(format!("quark-relay prepare: {e}")))?;
+    if let Some(e) = answer.error {
+        return Err(CoreError::Backend(e));
+    }
+    Ok(answer.hooks_reach_quark)
 }
 
 /// Every worker host's connection loop.
@@ -2214,6 +2237,121 @@ pub(crate) mod tests {
                 .insert(2, format!("TMUX_TMPDIR={}", self.0.display()));
             LocalRuntime::new("here".into()).run(&cmd).await
         }
+    }
+
+    /// An `Exec` that answers `prepare` with one scripted outcome.
+    struct ScriptedExec(quark_core::Result<quark_runtime::Output>);
+
+    #[async_trait::async_trait]
+    impl quark_core::Runtime for ScriptedExec {
+        fn host(&self) -> &HostId {
+            static H: std::sync::OnceLock<HostId> = std::sync::OnceLock::new();
+            H.get_or_init(|| HostId::from("m1"))
+        }
+
+        fn kind(&self) -> RuntimeKind {
+            RuntimeKind::Ssh
+        }
+
+        async fn health(&self) -> quark_core::Result<Health> {
+            Ok(Health::Healthy)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Exec for ScriptedExec {
+        async fn run(&self, _: &Cmd) -> quark_core::Result<quark_runtime::Output> {
+            self.0.clone()
+        }
+    }
+
+    fn prepare_request() -> quark_relay::prepare::Request {
+        let manifest = quark_harness::parse(
+            r#"
+schema = 1
+id = "fake"
+name = "Fake"
+[detect]
+bins = ["sh"]
+[launch]
+argv = ["sh"]
+[turn_signals]
+busy = "none"
+turn_end = "none"
+[keys]
+interrupt = ["C-c"]
+exit = "/exit"
+"#,
+        )
+        .unwrap();
+        quark_relay::prepare::Request {
+            manifest,
+            folder: PathBuf::from("/work"),
+            env: Default::default(),
+        }
+    }
+
+    fn answer(stdout: &str) -> quark_core::Result<quark_runtime::Output> {
+        Ok(quark_runtime::Output {
+            code: Some(0),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn prepare_maps_a_dropped_link_to_unreachable() {
+        // `exec.run` reports ssh exit 255 (a failed connection) as an
+        // error: the relay never ran, so the host is unreachable.
+        let exec = ScriptedExec(Err(CoreError::Backend(
+            "ssh to m1 failed; the outcome is unknown: connection timed out".into(),
+        )));
+        let err = prepare_on_host(&exec, "/relay", &prepare_request())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Unreachable(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains("could not run quark-relay prepare"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_keeps_a_relay_that_ran_as_a_prepare_failure() {
+        // A non-zero exit from the relay itself: it ran.
+        let exec = ScriptedExec(Ok(quark_runtime::Output {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"relay exploded".to_vec(),
+        }));
+        let err = prepare_on_host(&exec, "/relay", &prepare_request())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Backend(_)), "{err}");
+        // An error in the answer: the relay ran and reported a problem.
+        let exec = ScriptedExec(answer(r#"{"error":"no such folder"}"#));
+        let err = prepare_on_host(&exec, "/relay", &prepare_request())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Backend(_)), "{err}");
+        assert!(err.to_string().contains("no such folder"), "{err}");
+        // An unreadable answer is a prepare failure too.
+        let exec = ScriptedExec(answer("not json"));
+        assert!(matches!(
+            prepare_on_host(&exec, "/relay", &prepare_request())
+                .await
+                .unwrap_err(),
+            CoreError::Backend(_)
+        ));
+        // A good answer carries its hooks verdict.
+        let exec = ScriptedExec(answer(r#"{"hooks_reach_quark":true}"#));
+        assert_eq!(
+            prepare_on_host(&exec, "/relay", &prepare_request())
+                .await
+                .unwrap(),
+            Some(true)
+        );
     }
 
     #[test]

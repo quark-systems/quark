@@ -17,6 +17,7 @@ page lists every merged pull request.
 
 ### Fixed
 
+- A worker on a worker host whose harness could not be set up there no longer starts anyway and lands on trust and onboarding screens. The launch fails with the cause instead, and a relaunch works once the host is healthy.
 - QuarkBar notices when its live connection has gone quiet, and reconnects.
 - Project secrets, account API keys and project tokens can be saved when Quark runs on Linux, also hosted. They go to
   the system keyring when it is unlocked, otherwise to a sealed file in Quark's home, and the app shows where each one
