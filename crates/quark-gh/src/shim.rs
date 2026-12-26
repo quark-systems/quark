@@ -119,16 +119,23 @@ fn fallback_script(exe: &Path, dir: &Path, command: &str, extra: &str, program: 
          \t\t# name the keyring prompt in their first lines. Shell\n\
          \t\t# builtins only, so this works when head or grep is not\n\
          \t\t# on PATH either.\n\
-         \t\t_skip=0\n\
+         \t\t_skip=0; _seen=0\n\
          \t\tif [ -f \"$_d/bash-env\" ]; then _skip=1; fi\n\
          \t\tif [ $_skip -eq 0 ]; then\n\
-         \t\t\texec 3< \"$_d/{program}\" 2>/dev/null || _skip=1\n\
-         \t\t\t_n=0\n\
-         \t\t\twhile [ $_n -lt 3 ] && IFS= read -r _line <&3; do\n\
+         \t\t\t# Read in a compound command with its own\n\
+         \t\t\t# redirection, so a failure to open the\n\
+         \t\t\t# candidate only skips it (the body never\n\
+         \t\t\t# runs, leaving _seen at 0) instead of\n\
+         \t\t\t# ending the script, and 2>/dev/null never\n\
+         \t\t\t# reaches the script itself or the real\n\
+         \t\t\t# program. Braces, not a subshell, so\n\
+         \t\t\t# _skip and _seen survive, and no extra\n\
+         \t\t\t# file descriptor is left open.\n\
+         \t\t\t{{ _seen=1; _n=0; while [ $_n -lt 3 ] && IFS= read -r _line; do\n\
          \t\t\t\tcase $_line in *'keyring prompt'*) _skip=1; break ;; esac\n\
          \t\t\t\t_n=$((_n + 1))\n\
-         \t\t\tdone\n\
-         \t\t\texec 3<&- 2>/dev/null\n\
+         \t\t\tdone; }} 2>/dev/null < \"$_d/{program}\"\n\
+         \t\t\tif [ $_seen -eq 0 ]; then _skip=1; fi\n\
          \t\tfi\n\
          \t\tif [ $_skip -eq 1 ]; then continue; fi\n\
          \t\tIFS=$_old; {bus}exec \"$_d/{program}\" \"$@\"\n\

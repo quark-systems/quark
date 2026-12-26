@@ -174,3 +174,196 @@ fn the_scripts_are_plain_sh() {
         assert!(ok.success(), "{program}");
     }
 }
+
+/// Shells to run the scripts under, where installed, as absolute paths:
+/// the scripts run with a PATH of shim directories only, so a bare name
+/// would not be found for the shell itself.
+fn shells() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for shell in ["/usr/bin/dash", "/bin/dash", "/usr/bin/bash", "/bin/bash"] {
+        let p = PathBuf::from(shell);
+        if p.is_file() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    if out.is_empty() {
+        out.push(PathBuf::from("/bin/sh"));
+    }
+    out
+}
+
+/// Run a shim under `shell` with `dirs` on PATH (in order) and `input` on
+/// stdin, through a time limit.
+fn run_shell(
+    shell: &Path,
+    shims: &Path,
+    dirs: &[&Path],
+    program: &str,
+    args: &[&str],
+    input: &[u8],
+) -> std::process::Output {
+    use std::io::Write as _;
+    let path = dirs
+        .iter()
+        .map(|d| d.display().to_string())
+        .collect::<Vec<_>>()
+        .join(":");
+    let mut cmd = Command::new("/usr/bin/timeout");
+    cmd.arg("5")
+        .arg(shell)
+        .arg(shims.join(program))
+        .args(args)
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", std::env::temp_dir())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(if input.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        });
+    let started = Instant::now();
+    let mut child = cmd.spawn().unwrap();
+    if !input.is_empty() {
+        child.stdin.take().unwrap().write_all(input).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5), "looped or hung");
+    out
+}
+
+/// A fake program that reports its stdout, stderr, stdin, arguments and
+/// whether fd 3 is open, then exits 7.
+fn echoing_fake(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join("bin").join(name);
+    write_exe(
+        &p,
+        "#!/bin/sh\nprintf 'stdout-line\\n'\nprintf 'stderr-line\\n' >&2\n\
+             printf 'bus=%s\\n' \"${DBUS_SESSION_BUS_ADDRESS-}\"\n\
+             IFS= read -r _in\nprintf 'stdin=%s\\n' \"$_in\"\n\
+             if [ -e \"/proc/$$/fd/3\" ]; then printf 'fd3=open\\n'; else printf 'fd3=closed\\n'; fi\n\
+             for a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done\nexit 7\n"
+    );
+    p
+}
+
+/// An executable-only candidate: `[ -x ]` passes, but opening it to read
+/// the first lines fails. None when it is still readable anyway — as root,
+/// DAC bypass reads a 0o111 file, so the fixture is not unreadable there.
+fn unreadable(dir: &Path, name: &str) -> Option<PathBuf> {
+    let p = dir.join(name);
+    write_exe(&p, "#!/bin/sh\necho must-not-run\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o111)).unwrap();
+    }
+    std::fs::File::open(&p).ok().map(|_| p)
+}
+
+#[test]
+fn fallback_passes_stdin_stdout_stderr_and_exit_code() {
+    for shell in shells() {
+        for program in ["gh", "git"] {
+            let (_dir, shims) = install_with_exe(Path::new("/nonexistent/quarkd"));
+            let tmp = tempfile::tempdir().unwrap();
+            echoing_fake(tmp.path(), program);
+            let bin = tmp.path().join("bin");
+            let out = run_shell(
+                &shell,
+                &shims,
+                &[&shims, &bin],
+                program,
+                &["a b", ""],
+                b"hello-stdin\n",
+            );
+            assert_eq!(out.status.code(), Some(7), "{shell:?} {program}: {:?}", out);
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert!(
+                stdout.contains("stdout-line"),
+                "{shell:?} {program}: {stdout}"
+            );
+            assert!(
+                stderr.contains("stderr-line"),
+                "{shell:?} {program}: {stderr}"
+            );
+            assert!(
+                stdout.contains("stdin=hello-stdin"),
+                "{shell:?} {program}: {stdout}"
+            );
+            assert!(
+                stdout.contains("fd3=closed"),
+                "{shell:?} {program}: {stdout}"
+            );
+            assert!(
+                stdout.contains(if program == "gh" {
+                    "bus=disabled:"
+                } else {
+                    "bus=\n"
+                }),
+                "{shell:?} {program}: {stdout}"
+            );
+            assert!(
+                stdout
+                    .lines()
+                    .filter(|l| l.starts_with("arg="))
+                    .collect::<Vec<_>>()
+                    == ["arg=a b", "arg="],
+                "{shell:?} {program}: {stdout}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_candidate_is_skipped() {
+    for shell in shells() {
+        for program in ["gh", "git"] {
+            let (_dir, shims) = install_with_exe(Path::new("/nonexistent/quarkd"));
+            let bad = tempfile::tempdir().unwrap();
+            let Some(bad) = unreadable(bad.path(), program) else {
+                return;
+            };
+            let tmp = tempfile::tempdir().unwrap();
+            fake(tmp.path(), program, 42);
+            let bin = tmp.path().join("bin");
+            let out = run_shell(
+                &shell,
+                &shims,
+                &[&shims, &bad, &bin],
+                program,
+                &["--version"],
+                b"",
+            );
+            assert_eq!(out.status.code(), Some(42), "{shell:?} {program}: {out:?}");
+            assert!(
+                String::from_utf8(out.stdout)
+                    .unwrap()
+                    .contains(&format!("name={program}")),
+                "{shell:?} {program}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_candidate_alone_gives_127() {
+    for shell in shells() {
+        for program in ["gh", "git"] {
+            let (_dir, shims) = install_with_exe(Path::new("/nonexistent/quarkd"));
+            let bad = tempfile::tempdir().unwrap();
+            let Some(bad) = unreadable(bad.path(), program) else {
+                return;
+            };
+            let out = run_shell(&shell, &shims, &[&shims, &bad], program, &[], b"");
+            assert_eq!(out.status.code(), Some(127), "{shell:?} {program}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("command not found"),
+                "{shell:?} {program}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
