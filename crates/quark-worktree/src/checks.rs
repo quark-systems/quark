@@ -288,13 +288,15 @@ async fn content_in(path: &Path, default_ref: &str) -> Result<bool> {
 ///
 /// `git merge-tree --write-tree` (git 2.38 or later) answers this directly.
 /// On an older git that form is a usage error, so fall back to the same
-/// three-way merge staged in a throwaway index: paths left with more than
-/// one stage are the conflicted ones, and `write-tree` on the clean index
-/// is the merged tree. The fallback over-reports rather than under-reports
-/// (it does not follow renames), which is the safe direction for both
-/// callers: a file is listed as conflicted, or work is kept as unlanded.
-/// `None` means git could not say (bad refs, a failed merge step): callers
-/// must treat that as "not landed" / an error, never as clean.
+/// three-way merge staged in a throwaway index (`read-tree -m
+/// --aggressive`), then content-merge the paths still left unmerged with
+/// `git merge-file` and put the clean results back into the throwaway
+/// index. Only paths that really conflict, or that cannot be content
+/// merged (a missing stage, a symlink, a submodule, a binary file, or a
+/// mode clash), stay conflicted; `write-tree` on the clean index is the
+/// merged tree. `None` means git could not say (bad refs, a failed merge
+/// step): callers must treat that as "not landed" / an error, never as
+/// clean.
 pub async fn trial_merge(dir: &Path, ours: &str, theirs: &str) -> Result<Option<TrialMerge>> {
     let out = git::run(
         dir,
@@ -328,35 +330,35 @@ pub async fn trial_merge_legacy(
     let Some(base) = git::try_read(dir, ["merge-base", ours, theirs]).await? else {
         return Ok(None);
     };
-    // A unique index file in the system temp dir, outside any checkout, so
-    // the merge never reads or writes the repo's real index.
+    // A unique scratch spot in the system temp dir, outside any checkout,
+    // so the merge never reads or writes the repo's real index or files.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let index = std::env::temp_dir().join(format!("quark-merge-tree-{}-{n}", std::process::id()));
-    let _ = tokio::fs::remove_file(&index).await;
+    let scratch = std::env::temp_dir().join(format!("quark-merge-tree-{}-{n}", std::process::id()));
+    let index = scratch.join("index");
+    let _ = tokio::fs::remove_dir_all(&scratch).await;
+    tokio::fs::create_dir_all(&scratch)
+        .await
+        .map_err(|e| CoreError::Backend(format!("making {}: {e}", scratch.display())))?;
     let env = [("GIT_INDEX_FILE", index.to_string_lossy().into_owned())];
     let result = async {
-        if !git::run_env(dir, ["read-tree", "-m", &base, ours, theirs], &env)
-            .await?
-            .ok
+        if !git::run_env(
+            dir,
+            ["read-tree", "-m", "--aggressive", &base, ours, theirs],
+            &env,
+        )
+        .await?
+        .ok
         {
             return Ok(None);
         }
-        let unmerged = git::run_env(dir, ["ls-files", "-u", "-z"], &env).await?;
-        if !unmerged.ok {
+        let unmerged = git::run_env_bytes(dir, ["ls-files", "-u", "-z"], &env).await?;
+        if unmerged.code != Some(0) {
             return Ok(None);
         }
-        let mut conflicts: Vec<String> = unmerged
-            .stdout
-            .split('\0')
-            .filter_map(|entry| {
-                // `<mode> <object> <stage>\t<path>`
-                entry.rsplit_once('\t').map(|(_, p)| p.to_string())
-            })
-            .filter(|p| !p.is_empty())
-            .collect();
-        conflicts.sort();
-        conflicts.dedup();
+        let Some(conflicts) = resolve_unmerged(dir, &scratch, &env, &unmerged.stdout).await? else {
+            return Ok(None);
+        };
         if !conflicts.is_empty() {
             return Ok(Some(TrialMerge {
                 conflicts,
@@ -370,8 +372,150 @@ pub async fn trial_merge_legacy(
         }))
     }
     .await;
-    let _ = tokio::fs::remove_file(&index).await;
+    let _ = tokio::fs::remove_dir_all(&scratch).await;
     result
+}
+
+/// One `git ls-files -u` entry: `<mode> <object> <stage>\t<path>`.
+struct Stage {
+    mode: String,
+    oid: String,
+    stage: u32,
+}
+
+/// Content-merge the paths `ls-files -u -z` left unmerged in the throwaway
+/// index, putting clean results back into that index. Returns the paths
+/// still conflicted, or `None` when a merge step could not say.
+///
+/// A path is resolved only when it has all three stages, every stage is a
+/// regular file at the same mode, and every blob is text. Anything else — a
+/// missing stage (modify/delete, add/add), a symlink, a submodule, a binary
+/// file, a mode clash, or a `merge-file` conflict — stays conflicted, as
+/// does anything the merge cannot read.
+async fn resolve_unmerged(
+    dir: &Path,
+    scratch: &Path,
+    env: &[(&str, String)],
+    listing: &[u8],
+) -> Result<Option<Vec<String>>> {
+    use std::collections::BTreeMap;
+    let mut by_path: BTreeMap<String, Vec<Stage>> = BTreeMap::new();
+    for entry in listing.split(|b| *b == 0) {
+        let Some(tab) = entry.iter().rposition(|b| *b == b'\t') else {
+            continue;
+        };
+        let (meta, path) = (&entry[..tab], &entry[tab + 1..]);
+        let mut parts = meta.split(|b| b.is_ascii_whitespace());
+        let (Some(mode), Some(oid), Some(stage)) = (
+            parts.next(),
+            parts.next(),
+            parts
+                .next()
+                .and_then(|s| std::str::from_utf8(s).ok()?.parse().ok()),
+        ) else {
+            continue;
+        };
+        if let Ok(path) = std::str::from_utf8(path) {
+            by_path.entry(path.to_string()).or_default().push(Stage {
+                mode: String::from_utf8_lossy(mode).into_owned(),
+                oid: String::from_utf8_lossy(oid).into_owned(),
+                stage,
+            });
+        }
+    }
+    let mut conflicts = Vec::new();
+    for (path, stages) in &by_path {
+        let Some(resolved) = merge_stages(dir, scratch, env, path, stages).await? else {
+            return Ok(None);
+        };
+        if !resolved {
+            conflicts.push(path.clone());
+        }
+    }
+    Ok(Some(conflicts))
+}
+
+/// Content-merge one unmerged path's three stages. `true` when the merged
+/// result is now stage 0 in the throwaway index, `false` when the path
+/// stays conflicted, `None` when git could not say.
+async fn merge_stages(
+    dir: &Path,
+    scratch: &Path,
+    env: &[(&str, String)],
+    path: &str,
+    stages: &[Stage],
+) -> Result<Option<bool>> {
+    let mut by_stage: std::collections::BTreeMap<u32, &Stage> =
+        stages.iter().map(|s| (s.stage, s)).collect();
+    let (Some(base), Some(ours), Some(theirs)) = (
+        by_stage.remove(&1),
+        by_stage.remove(&2),
+        by_stage.remove(&3),
+    ) else {
+        return Ok(Some(false)); // a missing stage: modify/delete, add/add, ...
+    };
+    if ours.mode != theirs.mode || !matches!(ours.mode.as_str(), "100644" | "100755") {
+        return Ok(Some(false)); // mode clash, symlink or submodule
+    }
+    let mut files = Vec::new();
+    for (name, stage) in [("base", base), ("ours", ours), ("theirs", theirs)] {
+        let blob = git::run_env_bytes(dir, ["cat-file", "blob", &stage.oid], env).await?;
+        if blob.code != Some(0) {
+            return Ok(None); // unreadable: cannot tell
+        }
+        if blob.stdout.contains(&0) {
+            return Ok(Some(false)); // binary: stays conflicted
+        }
+        let file = scratch.join(name);
+        tokio::fs::write(&file, &blob.stdout)
+            .await
+            .map_err(|e| CoreError::Backend(format!("writing {}: {e}", file.display())))?;
+        files.push(file);
+    }
+    let merged = git::run_env_bytes(
+        dir,
+        [
+            "merge-file",
+            "-p",
+            &files[1].to_string_lossy(),
+            &files[0].to_string_lossy(),
+            &files[2].to_string_lossy(),
+        ],
+        env,
+    )
+    .await?;
+    match merged.code {
+        Some(0) => {}
+        Some(1..=254) => return Ok(Some(false)),
+        _ => return Ok(None),
+    }
+    let merged_file = scratch.join("merged");
+    tokio::fs::write(&merged_file, &merged.stdout)
+        .await
+        .map_err(|e| CoreError::Backend(format!("writing {}: {e}", merged_file.display())))?;
+    let hashed = git::run_env(
+        dir,
+        ["hash-object", "-w", &merged_file.to_string_lossy()],
+        env,
+    )
+    .await?;
+    if !hashed.ok {
+        return Ok(None);
+    }
+    let updated = git::run_env(
+        dir,
+        [
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &ours.mode,
+            hashed.stdout.trim(),
+            path,
+        ],
+        env,
+    )
+    .await?;
+    Ok(updated.ok.then_some(true))
 }
 
 /// The outcome of a trial merge.
@@ -519,5 +663,246 @@ mod tests {
         let dispatched = trial_merge(repo, "main", "only").await.unwrap().unwrap();
         assert!(dispatched.conflicts.is_empty());
         assert!(dispatched.merged_tree.is_some());
+    }
+
+    /// Ten lines, so edits at the first and last lines are distant.
+    fn ten_lines() -> String {
+        (1..=10).map(|i| format!("line {i}\n")).collect()
+    }
+
+    fn write_file(dir: &Path, name: &str, content: &str) {
+        std::fs::write(dir.join(name), content).unwrap();
+    }
+
+    /// A repo where `main` and `feat` each edit `shared.txt` on distant
+    /// lines, `clash.txt` on the same line, and `feat` deletes `gone.txt`.
+    fn distant_and_clash_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "shared.txt", &ten_lines());
+        write_file(dir.path(), "clash.txt", "one\ntwo\nthree\n");
+        write_file(dir.path(), "gone.txt", "gone\n");
+        sh(
+            dir.path(),
+            "git init -q -b main && git add . && git commit -qm base",
+        );
+        write_file(
+            dir.path(),
+            "shared.txt",
+            &ten_lines().replace("line 1\n", "ours 1\n"),
+        );
+        write_file(dir.path(), "clash.txt", "ours\ntwo\nthree\n");
+        sh(
+            dir.path(),
+            "git checkout -qb feat && git add -A && git commit -qm ours \
+             && git rm -q gone.txt && git commit -qm delete",
+        );
+        dir
+    }
+
+    #[tokio::test]
+    async fn legacy_merges_distant_edits_and_deletes() {
+        // Rebuild cleanly: feat edits line 1, main edits line 10, feat
+        // deletes a file main left alone.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        write_file(repo, "shared.txt", &ten_lines());
+        write_file(repo, "gone.txt", "gone\n");
+        sh(
+            repo,
+            "git init -q -b main && git add . && git commit -qm base",
+        );
+        sh(repo, "git checkout -qb feat");
+        write_file(
+            repo,
+            "shared.txt",
+            &ten_lines().replace("line 1\n", "ours 1\n"),
+        );
+        sh(repo, "git commit -qam ours");
+        sh(repo, "git rm -q gone.txt && git commit -qm delete");
+        sh(repo, "git checkout -q main");
+        write_file(
+            repo,
+            "shared.txt",
+            &ten_lines().replace("line 10\n", "theirs 10\n"),
+        );
+        sh(repo, "git commit -qam theirs");
+
+        let merged = trial_merge_legacy(repo, "main", "feat")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged.conflicts, Vec::<String>::new(), "{merged:?}");
+        let tree = merged.merged_tree.unwrap();
+        let content = git::read(repo, ["cat-file", "-p", &format!("{tree}:shared.txt")])
+            .await
+            .unwrap();
+        assert!(content.contains("ours 1"), "{content}");
+        assert!(content.contains("theirs 10"), "{content}");
+        assert!(
+            git::try_read(repo, ["cat-file", "-p", &format!("{tree}:gone.txt")])
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_lists_only_the_overlapping_file() {
+        let dir = distant_and_clash_fixture();
+        let repo = dir.path();
+        // The fixture's feat branched before main moved; move main now.
+        sh(repo, "git checkout -q main");
+        write_file(
+            repo,
+            "shared.txt",
+            &ten_lines().replace("line 10\n", "theirs 10\n"),
+        );
+        write_file(repo, "clash.txt", "theirs\ntwo\nthree\n");
+        sh(repo, "git commit -qam theirs");
+
+        let merged = trial_merge_legacy(repo, "main", "feat")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged.conflicts, vec!["clash.txt".to_string()]);
+        assert_eq!(merged.merged_tree, None);
+    }
+
+    /// The same merge a real `git merge` makes in a throwaway clone:
+    /// the conflicted files, or an empty list when it is clean.
+    fn real_merge_conflicts(src: &Path) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let clone = dir.path().join("clone");
+        sh(dir.path(), &format!("git clone -q {} clone", src.display()));
+        sh(&clone, "git checkout -q main");
+        let ok = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("git merge --no-ff -m real origin/feat")
+            .current_dir(&clone)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+            .status
+            .success();
+        let mut files: Vec<String> = std::process::Command::new("git")
+            .args([
+                "-C",
+                clone.to_str().unwrap(),
+                "diff",
+                "--name-only",
+                "--diff-filter=U",
+            ])
+            .output()
+            .unwrap()
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| String::from_utf8_lossy(l).into_owned())
+            .collect();
+        files.sort();
+        if ok {
+            assert!(
+                files.is_empty(),
+                "a clean merge left unmerged files: {files:?}"
+            );
+        }
+        files
+    }
+
+    #[tokio::test]
+    async fn legacy_agrees_with_a_real_merge() {
+        let dir = distant_and_clash_fixture();
+        let repo = dir.path();
+        sh(repo, "git checkout -q main");
+        write_file(
+            repo,
+            "shared.txt",
+            &ten_lines().replace("line 10\n", "theirs 10\n"),
+        );
+        write_file(repo, "clash.txt", "theirs\ntwo\nthree\n");
+        sh(repo, "git commit -qam theirs");
+
+        let legacy = trial_merge_legacy(repo, "main", "feat")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.conflicts, real_merge_conflicts(repo));
+    }
+
+    #[tokio::test]
+    async fn squash_merged_add_edit_delete_counts_as_landed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        write_file(repo, "keep.txt", &ten_lines());
+        write_file(repo, "gone.txt", "gone\n");
+        sh(
+            repo,
+            "git init -q -b main && git add . && git commit -qm base",
+        );
+        sh(repo, "git checkout -qb feat");
+        write_file(repo, "new.txt", "added by feat\n");
+        write_file(
+            repo,
+            "keep.txt",
+            &ten_lines().replace("line 1\n", "feat 1\n"),
+        );
+        sh(repo, "git add -A && git commit -qm feat");
+        sh(repo, "git rm -q gone.txt && git commit -qm delete");
+        sh(repo, "git checkout -q main");
+        // The squash: the same add/edit/delete as one commit.
+        write_file(repo, "new.txt", "added by feat\n");
+        write_file(
+            repo,
+            "keep.txt",
+            &ten_lines().replace("line 1\n", "feat 1\n"),
+        );
+        sh(repo, "git add -A && git commit -qm squash && git rm -q gone.txt && git commit -qm squash-delete");
+        // Main then edits one of those files on a distant line.
+        write_file(
+            repo,
+            "keep.txt",
+            &ten_lines()
+                .replace("line 1\n", "feat 1\n")
+                .replace("line 10\n", "main 10\n"),
+        );
+        sh(repo, "git commit -qam main-edit");
+
+        sh(repo, "git checkout -q feat");
+        let work = landed_work(repo).await.unwrap();
+        assert!(work.is_landed(), "{work:?}");
+    }
+
+    #[tokio::test]
+    async fn unlanded_work_never_counts_as_landed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        write_file(repo, "a.txt", "base\n");
+        sh(
+            repo,
+            "git init -q -b main && git add . && git commit -qm base",
+        );
+        sh(repo, "git checkout -qb feat");
+        write_file(repo, "a.txt", "feat change\n");
+        sh(repo, "git commit -qam feat");
+
+        let work = landed_work(repo).await.unwrap();
+        assert_eq!(work.unpushed_commits, 1);
+        assert!(!work.is_landed());
+        // And the trial merge does not produce main's tree.
+        let merged = trial_merge_legacy(repo, "main", "feat")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            merged.merged_tree.as_deref(),
+            git::try_read(repo, ["rev-parse", "--verify", "main^{tree}"])
+                .await
+                .unwrap()
+                .as_deref()
+        );
     }
 }

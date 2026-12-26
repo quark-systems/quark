@@ -6,7 +6,8 @@
 //! a trial merge ([`quark_worktree::checks::trial_merge`]), which touches
 //! no branch, index or working tree. On git 2.38 or later that is
 //! `git merge-tree --write-tree`; on older git the same merge is staged in
-//! a throwaway index instead. The fetch updates `origin/<base>` as any
+//! a throwaway index and content-merged with `git merge-file` there.
+//! The fetch updates `origin/<base>` as any
 //! fetch does; the head is fetched without a ref.
 
 use std::path::{Path, PathBuf};
