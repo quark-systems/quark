@@ -216,11 +216,11 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
     if i.urls.is_some() && i.config_unknown && quark_harness::opencode::is_opencode(m) {
         warning_kind = crate::fleet::WarningKind::OpenCodeConfig;
         warning = Some(format!(
-            "Quark could not tell whether {} or {} is set on this worker host, so OpenCode \
-             started without Quark's tools. The worker can still do its work, but it cannot \
-             use Quark's tools, and Quark may not notice when it is busy or done. Check \
-             whether both variables are set on the worker host; if they are, unset one, then \
-             start the worker again.",
+            "Quark could not tell whether {} or {} is set on this worker host, so this \
+             worker has no Quark tools or turn signals. Quark may not notice when it is \
+             busy or done. Starting the worker again may be enough: the host may only have \
+             failed to answer. If the warning comes back, check whether both variables are \
+             set on that host, and unset one there.",
             quark_harness::opencode::CONTENT_ENV,
             quark_harness::opencode::FILE_ENV
         ));
@@ -614,11 +614,12 @@ mod tests {
         i.inherited = &inherited;
         let p = plan(&i).unwrap();
         let warning = p.warning.clone().unwrap();
-        assert!(warning.contains("both set"), "{warning}");
+        assert!(warning.contains("Both OPENCODE_CONFIG_CONTENT and OPENCODE_CONFIG are set"), "{warning}");
         assert!(warning.contains("OPENCODE_CONFIG_CONTENT"), "{warning}");
         assert!(warning.contains("OPENCODE_CONFIG"), "{warning}");
         assert!(warning.contains("may not notice"), "{warning}");
-        assert!(warning.contains("Unset one"), "{warning}");
+        assert!(warning.contains("Unset one of them in the environment Quark runs in"), "{warning}");
+        assert!(warning.contains("restart Quark"), "{warning}");
         assert!(
             !warning.contains("a/b") && !warning.contains("secret"),
             "{warning}"
@@ -638,6 +639,8 @@ mod tests {
         assert!(warning.contains("could not tell"), "{warning}");
         assert!(warning.contains("OPENCODE_CONFIG_CONTENT"), "{warning}");
         assert!(warning.contains("may not notice"), "{warning}");
+        assert!(warning.contains("Starting the worker again may be enough"), "{warning}");
+        assert!(warning.contains("check whether both variables are set on that host"), "{warning}");
         assert_eq!(p.warning_kind, crate::fleet::WarningKind::OpenCodeConfig);
         assert!(!p.env.contains_key("OPENCODE_CONFIG_CONTENT"));
         // Only the memory script: no Quark configuration was wired.

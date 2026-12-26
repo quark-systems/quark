@@ -21,21 +21,24 @@ describe("taskWarnings", () => {
     expect(taskWarnings({
       state: "running",
       warnings: [{ reason: "This worker may pause.", kind: "opencode_config" }],
-    })).toEqual([{ title: "This worker may start without Quark's tools.", body: "This worker may pause." }]);
+    })).toEqual([{ title: "This worker can't use Quark's tools.", body: "This worker may pause." }]);
   });
 
   it("titles a warning with no kind as a launch warning", () => {
     expect(taskWarnings({ warnings: [{ reason: "may pause" }] })[0].title).toBe("This worker may pause.");
   });
 
-  it("shows every warning a launch carries", () => {
+  it("shows every warning a launch carries, each with its own title", () => {
     expect(taskWarnings({
       state: "running",
       warnings: [
         { reason: "OPENCODE_CONFIG_CONTENT and OPENCODE_CONFIG are both set", kind: "opencode_config" },
         { reason: "IBM Bob will stop to ask", kind: "launch" },
       ],
-    })).toHaveLength(2);
+    })).toEqual([
+      { title: "This worker can't use Quark's tools.", body: "OPENCODE_CONFIG_CONTENT and OPENCODE_CONFIG are both set" },
+      { title: "This worker may pause.", body: "IBM Bob will stop to ask" },
+    ]);
   });
 
   it("shows nothing once the task is finished or failed", () => {

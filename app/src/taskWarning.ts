@@ -18,7 +18,7 @@ export interface TaskWarningEntry {
 const TITLES: Record<WarningKind, string> = {
   launch: "This worker may pause.",
   retry: "This worker has not started yet.",
-  opencode_config: "This worker may start without Quark's tools.",
+  opencode_config: "This worker can't use Quark's tools.",
 };
 
 /** The banners for a task's warnings, or none while it has none. */
