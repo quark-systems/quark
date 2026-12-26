@@ -1243,6 +1243,8 @@ async fn leftovers_clear_when_commits_land_through_a_follow_up_pull_request() {
                     agent_session: None,
                     host: None,
                     unhealthy: None,
+                    warning: None,
+                    warning_kind: None,
                     unanswered_since: None,
                     parked_at: None,
                     session_ended: false,
