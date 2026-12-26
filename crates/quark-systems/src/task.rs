@@ -243,7 +243,8 @@ pub struct ClearedTasks {
 pub struct KeptTask {
     pub task_id: String,
     pub title: String,
-    /// `unlanded_work` or `engine_failed`.
+    /// `unlanded_work`, `host_unreachable` (its worker host did not wake to
+    /// check for work) or `engine_failed`.
     pub code: String,
     pub reason: String,
 }

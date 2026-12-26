@@ -130,7 +130,12 @@ choice:
   waiting in review or on a person don't keep it awake: boxd hibernation
   keeps memory, so their sessions carry on after a wake, and a message for
   one of them (a steer, an answer, a review comment or a CI failure, all
-  sent as steers) wakes the host and is delivered once it connects. Admission still places workers there
+  sent as steers) wakes the host and is delivered once it connects.
+  Cancelling one takes effect at once, without waking the host: the worker is
+  stopped when the host next connects. Clearing one wakes the host and waits up
+  to 45 s, to check its clone for work that has not landed; if the host does
+  not come up, only a clear with `discard` takes the task off the board.
+  Admission still places workers there
   (after awake hosts at the same load); the supervisor's
   `WorkerHosts::ready` then wakes the machine and waits up to five minutes
   for its relay before cloning. A machine found asleep when quarkd starts

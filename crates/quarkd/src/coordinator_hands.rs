@@ -73,6 +73,7 @@ fn core(e: EngineError) -> CoreError {
         EngineError::WorkspaceNotFound(p) => {
             CoreError::NotFound(format!("no workspace at {}", p.display()))
         }
+        EngineError::Unreachable(m) => CoreError::Unreachable(m),
         other => CoreError::Backend(other.to_string()),
     }
 }

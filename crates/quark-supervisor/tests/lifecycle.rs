@@ -2007,3 +2007,213 @@ async fn a_task_cancelled_while_its_pull_request_is_looked_up_stays_cancelled() 
     sup.tick().await.unwrap();
     assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Cancelled);
 }
+
+/// A worker host that is out of reach until it is woken, if it ever is, and
+/// its sessions as a backend that serves several hosts reports them: listed
+/// as last seen, and [`SessionBackend::unknown`].
+struct Sleepy {
+    there: HereAsThere,
+    pty: Arc<PtySupervisor>,
+    up: std::sync::atomic::AtomicBool,
+    wakes: std::sync::atomic::AtomicBool,
+}
+
+impl Sleepy {
+    fn is_up(&self) -> bool {
+        self.up.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn set(&self, up: bool, wakes: bool) {
+        self.up.store(up, std::sync::atomic::Ordering::SeqCst);
+        self.wakes.store(wakes, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn reach(&self) -> quark_core::Result<&PtySupervisor> {
+        match self.is_up() {
+            true => Ok(&self.pty),
+            false => Err(CoreError::Backend("worker host m1 is not connected".into())),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl quark_supervisor::WorkerHosts for Sleepy {
+    fn wake(&self, _: &quark_core::HostId) {
+        if self.wakes.load(std::sync::atomic::Ordering::SeqCst) {
+            self.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn connected(&self, host: &quark_core::HostId) -> Option<Arc<dyn quark_supervisor::HostPlace>> {
+        self.is_up().then(|| self.there.connected(host)).flatten()
+    }
+
+    async fn ready(
+        &self,
+        host: &quark_core::HostId,
+    ) -> quark_core::Result<Arc<dyn quark_supervisor::HostPlace>> {
+        self.wake(host);
+        self.reach()?;
+        self.there.ready(host).await
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionBackend for Sleepy {
+    fn name(&self) -> &'static str {
+        self.pty.name()
+    }
+
+    async fn create(
+        &self,
+        spec: &SessionSpec,
+    ) -> quark_core::Result<quark_core::session::SessionInfo> {
+        self.reach()?.create(spec).await
+    }
+
+    async fn attach(
+        &self,
+        id: &quark_core::session::SessionId,
+    ) -> quark_core::Result<Box<dyn quark_core::session::OutputStream>> {
+        self.reach()?.attach(id).await
+    }
+
+    async fn input(
+        &self,
+        id: &quark_core::session::SessionId,
+        bytes: &[u8],
+    ) -> quark_core::Result<()> {
+        self.reach()?.input(id, bytes).await
+    }
+
+    async fn resize(
+        &self,
+        id: &quark_core::session::SessionId,
+        size: quark_core::session::TermSize,
+    ) -> quark_core::Result<()> {
+        self.reach()?.resize(id, size).await
+    }
+
+    async fn snapshot(
+        &self,
+        id: &quark_core::session::SessionId,
+    ) -> quark_core::Result<quark_core::session::Snapshot> {
+        self.reach()?.snapshot(id).await
+    }
+
+    async fn kill(&self, id: &quark_core::session::SessionId) -> quark_core::Result<()> {
+        self.reach()?.kill(id).await
+    }
+
+    fn unknown(&self, _: &quark_core::session::SessionId) -> bool {
+        !self.is_up()
+    }
+
+    async fn list(&self) -> quark_core::Result<Vec<quark_core::session::SessionInfo>> {
+        self.pty.list().await
+    }
+}
+
+/// A supervisor with worker t1 on host m1, which has just gone to sleep.
+async fn asleep(env: &Env) -> (quark_supervisor::Supervisor, Arc<Sleepy>) {
+    let host = Arc::new(Sleepy {
+        there: HereAsThere {
+            root: env.dir.path().join("there"),
+            reads: Arc::default(),
+        },
+        pty: Arc::new(PtySupervisor::new()),
+        up: true.into(),
+        wakes: true.into(),
+    });
+    let sup = env.supervisor(host.clone()).await.with_hosts(host.clone());
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    sup.spawn(req).await.unwrap();
+    host.set(false, false);
+    (sup, host)
+}
+
+#[tokio::test]
+async fn a_worker_on_a_sleeping_host_is_cancelled_at_once_and_stopped_when_it_wakes() {
+    let env = Env::new();
+    let (sup, host) = asleep(&env).await;
+    let (p, t) = ids("t1");
+    sup.cancel(&p, &t).await.unwrap();
+    // Again, as a person would who still sees it.
+    sup.cancel(&p, &t).await.unwrap();
+    sup.tick().await.unwrap();
+    let (record, w) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Cancelled);
+    assert!(w.current.unwrap().exited.is_none(), "not stopped yet");
+
+    host.set(true, true);
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    assert!(w.current.unwrap().exited.is_some());
+    assert!(w.worktree.unwrap().path.exists(), "its worktree is kept");
+    assert!(host.pty.list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn clearing_a_worker_on_a_sleeping_host_wakes_it_and_checks_its_work() {
+    let env = Env::new();
+    let (sup, host) = asleep(&env).await;
+    let (p, t) = ids("t1");
+    let wt = sup.task(&p, &t).unwrap().1.worktree.unwrap().path;
+    std::fs::write(wt.join("unsaved.txt"), "work").unwrap();
+    sup.cancel(&p, &t).await.unwrap();
+
+    // It does not wake: nothing is given back unchecked.
+    assert!(matches!(
+        sup.teardown(&p, &t).await,
+        Err(CoreError::Unreachable(_))
+    ));
+    assert!(!sup.task(&p, &t).unwrap().1.is_released());
+
+    // It wakes: the work there keeps the worktree.
+    host.set(false, true);
+    assert!(matches!(
+        sup.teardown(&p, &t).await.unwrap(),
+        ReturnOutcome::Kept { work } if work.uncommitted
+    ));
+    assert!(wt.join("unsaved.txt").exists());
+
+    // Asleep again, with the work saved elsewhere: given back.
+    std::fs::remove_file(wt.join("unsaved.txt")).unwrap();
+    host.set(false, true);
+    assert_eq!(sup.teardown(&p, &t).await.unwrap(), ReturnOutcome::Returned);
+    assert!(!wt.exists());
+}
+
+#[tokio::test]
+async fn discarding_a_worker_on_a_host_that_never_wakes_lets_go_of_it() {
+    let env = Env::new();
+    let (sup, host) = asleep(&env).await;
+    let (p, t) = ids("t1");
+    sup.cancel(&p, &t).await.unwrap();
+    assert_eq!(
+        sup.discard_teardown(&p, &t).await.unwrap(),
+        ReturnOutcome::Returned
+    );
+    assert!(sup.task(&p, &t).unwrap().1.is_released());
+    // Back after all: the agent left there is stopped.
+    host.set(true, true);
+    sup.tick().await.unwrap();
+    assert!(host.pty.list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_message_wakes_the_sleeping_host_of_its_worker() {
+    let env = Env::new();
+    let (sup, host) = asleep(&env).await;
+    let (p, t) = ids("t1");
+    let _ = sup.steer(&p, &t, "carry on").await;
+    host.set(false, true);
+    sup.tick().await.unwrap();
+    assert!(host.is_up(), "the message woke it");
+    eventually("the message delivered", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.undelivered().next().is_none()
+    })
+    .await;
+}

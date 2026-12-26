@@ -299,7 +299,7 @@ function Controls({ taskId, active }: { taskId: string; active: boolean }) {
   const [confirming, setConfirming] = useState<null | "cancel" | "clear" | "discard">(null);
   const [busy, setBusy] = useState<null | Control>(null);
   const [err, setErr] = useState<string | null>(null);
-  // Clear refused because the working copy holds work that has not landed.
+  // Clear refused because the working copy holds work that has not landed, or could not be checked.
   const [unlanded, setUnlanded] = useState(false);
   useEffect(() => { if (active) setUnlanded(false); }, [active]);
 
@@ -314,7 +314,7 @@ function Controls({ taskId, active }: { taskId: string; active: boolean }) {
     try {
       await (what === "cancel" ? api.cancel(taskId) : what === "clear" || what === "discard" ? api.clearTask(taskId, what === "discard") : api.relaunch(taskId));
     } catch (e) {
-      if (what === "clear" && e instanceof ApiError && e.code === "unlanded_work") setUnlanded(true);
+      if (what === "clear" && e instanceof ApiError && (e.code === "unlanded_work" || e.code === "host_unreachable")) setUnlanded(true);
       setErr(e instanceof NotAvailable ? `${CONTROL_LABEL[what]} is not available from this daemon yet` : errText(e));
     } finally { setBusy(null); }
   };

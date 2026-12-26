@@ -165,6 +165,7 @@ fn engine_error(e: CoreError) -> EngineError {
         CoreError::Invalid(m) | CoreError::Refused(m) | CoreError::Unsupported(m) => {
             EngineError::Invalid(m)
         }
+        CoreError::Unreachable(m) => EngineError::Unreachable(m),
         other => EngineError::Command(other.to_string()),
     }
 }

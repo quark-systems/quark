@@ -469,7 +469,7 @@ export async function clearWorkers(pid: string, state: "done" | "failed" | "canc
   const r = await api.clearTasks(pid, [state], discard);
   const n = r.cleared.length;
   const cleared = n === 0 ? "Nothing cleared." : `Cleared ${n} ${state} ${n === 1 ? "worker" : "workers"}${discard ? ", discarding their work" : ""}.`;
-  const unlanded = r.kept.filter((k) => k.code === "unlanded_work").length;
+  const unlanded = r.kept.filter((k) => k.code === "unlanded_work" || k.code === "host_unreachable").length;
   if (!r.kept.length) return { note: cleared, unlanded };
   return { note: `${cleared} Kept ${r.kept.map((k) => `${k.title}: ${k.reason}`).join("; ")}.`, unlanded };
 }

@@ -13064,7 +13064,7 @@
           "tasks"
         ],
         "summary": "Clear a finished task's worker.",
-        "description": "Stops its session if its agent never exited, gives its worktree back and\ntakes it off the board: `GET /v1/projects/{id}/tasks` leaves it out\nunless `include_cleared`. Its activity log and events are kept. Clearing\na cleared task again asks for its worktree back again, which frees one an\nearlier clear could not. With `discard`, work that has not landed is\nthrown away instead of keeping the worker; commits stay on its branch. A\nmerged task's pre-squash commits do not keep its worktree.",
+        "description": "Stops its session if its agent never exited, gives its worktree back and\ntakes it off the board: `GET /v1/projects/{id}/tasks` leaves it out\nunless `include_cleared`. Its activity log and events are kept. Clearing\na cleared task again asks for its worktree back again, which frees one an\nearlier clear could not. With `discard`, work that has not landed is\nthrown away instead of keeping the worker; commits stay on its branch. A\nworker on a sleeping worker host wakes it first. If the host does not\nconnect, the task is kept (`host_unreachable`) unless `discard`, which\ntakes it off the board and leaves its files on the host. A\nmerged task's pre-squash commits do not keep its worktree.",
         "operationId": "clear_task",
         "parameters": [
           {
@@ -13101,7 +13101,7 @@
             }
           },
           "409": {
-            "description": "The task is still working (`conflict`), or its worktree holds work that has not landed and `discard` is not set (`unlanded_work`)",
+            "description": "The task is still working (`conflict`), or its worktree holds work that has not landed and `discard` is not set (`unlanded_work`), or its worker host did not wake to check (`host_unreachable`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -20937,7 +20937,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "`unlanded_work` or `engine_failed`."
+            "description": "`unlanded_work`, `host_unreachable` (its worker host did not wake to\ncheck for work) or `engine_failed`."
           },
           "reason": {
             "type": "string"

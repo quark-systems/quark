@@ -24,6 +24,10 @@ page lists every merged pull request.
   one that has been empty for 10 minutes. Until now it stayed at the number of warm machines, however full they were.
 - A worker host that only waits for a machine with room is no longer reset and replaced as if it were broken. It says
   what it waits for, and starts once there is room.
+- Cancelling or clearing a worker works while its worker host is asleep. Cancel takes effect at once, and Clear wakes the
+  host to check for unsaved work first. A message now wakes the host too. Until now all three failed with "worker host is
+  not connected", and the worker could never be cleared.
+- A worker whose files were lost with its worker host can be cleared.
 
 ## 0.5.0-beta.3
 

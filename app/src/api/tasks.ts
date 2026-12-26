@@ -28,7 +28,7 @@ export interface Task {
 /** What clearing a project's finished workers did (`POST /v1/projects/{id}/tasks:clear`). */
 export interface ClearedTasks {
   cleared: string[];
-  /** Workers left on the board: `unlanded_work` (their worktree holds work) or `engine_failed`. */
+  /** Workers left on the board: `unlanded_work` (their worktree holds work), `host_unreachable` (their worker host did not wake to check) or `engine_failed`. */
   kept: { task_id: string; title: string; code: string; reason: string }[];
 }
 

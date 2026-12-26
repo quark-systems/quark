@@ -600,7 +600,12 @@ fn ends_on_its_own(e: &PrError) -> bool {
         | PrError::OffDefault(_)
         | PrError::Stacked(_) => false,
         // A read or write failed before anything was decided.
-        PrError::Engine(EngineError::Command(_) | EngineError::Parse(_) | EngineError::Io(_))
+        PrError::Engine(
+            EngineError::Command(_)
+            | EngineError::Unreachable(_)
+            | EngineError::Parse(_)
+            | EngineError::Io(_),
+        )
         | PrError::Store(_)
         | PrError::Forge(_) => true,
     }

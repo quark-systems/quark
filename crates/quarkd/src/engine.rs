@@ -297,6 +297,10 @@ pub enum EngineError {
     TaskNotFound(String),
     #[error("engine command failed: {0}")]
     Command(String),
+    /// The worker's host is out of reach (asleep, or its link is down); the
+    /// same call can go through once it connects.
+    #[error("{0}")]
+    Unreachable(String),
     /// The guarded merge refused a pull request, with the reason a person
     /// reads. `retry` says the same merge can go through later with no one
     /// acting on the pull request: its rebased head waits for checks, its
