@@ -139,7 +139,7 @@ struct Inner {
 /// stalls. Leaving needs half these on both averages.
 pub const HOLD_MEMORY_AVG10: f64 = 15.0;
 pub const HOLD_MEMORY_AVG60: f64 = 10.0;
-pub const HOLD_IO_AVG10: f64 = 20.0;
+pub const HOLD_IO_AVG10: f64 = 25.0;
 pub const HOLD_IO_AVG60: f64 = 10.0;
 /// Below this much free memory, hold; at least this much to release.
 pub const HOLD_AVAILABLE: f64 = 0.08;

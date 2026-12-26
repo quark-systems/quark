@@ -107,6 +107,9 @@ pub struct DaemonRuntime {
     pub shells: Arc<crate::shells::Shells>,
     /// Connected worker hosts, where a host worker's files are read.
     pub places: Option<crate::worker_hosts::Places>,
+    /// Why new workers wait on this machine's overload, from the
+    /// dispatcher's own gate (with its hysteresis and Start anyway).
+    pub pressure_hold: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
 }
 
 impl Default for DaemonRuntime {
@@ -121,6 +124,7 @@ impl Default for DaemonRuntime {
             supervisor: None,
             shells: crate::shells::Shells::new(None),
             places: None,
+            pressure_hold: None,
         }
     }
 }

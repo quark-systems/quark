@@ -145,6 +145,15 @@ impl NativeSupervision {
                 )
                 .with_store(store.clone()),
             ))
+            .with_recovered_hook({
+                let home = config.home.clone();
+                Arc::new(move |tasks: &[quark_core::TaskId]| {
+                    crate::startup_notice::note_restarted(
+                        &home,
+                        tasks.iter().map(|t| t.to_string()).collect(),
+                    );
+                })
+            })
             .with_pull_request_lookup(Arc::new(crate::pr_discovery::PrLookup::new(Arc::new(
                 crate::forge::GhForge::default(),
             ))))

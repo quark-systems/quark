@@ -983,3 +983,37 @@ async fn the_machine_limit_holds_across_projects() {
         "{held}"
     );
 }
+
+#[tokio::test]
+async fn a_held_task_starts_by_itself_when_the_pressure_ends() {
+    let rig = Rig::new().await;
+    rig.hosts.register(host("b", 4)).await.unwrap();
+    rig.sample("mac", 50).await;
+    rig.sample("b", 50).await;
+    let d = rig
+        .dispatcher(answer("rule_1", 0.9), Duration::from_secs(600))
+        .await;
+    d.submit("p".into(), "t1".into(), request("t1"))
+        .await
+        .unwrap();
+    *rig.pressure.lock().unwrap() = Some(quark_dispatch::PressureSample {
+        memory_avg10: 30.0,
+        memory_avg60: 20.0,
+        io_avg10: 0.0,
+        io_avg60: 0.0,
+        available_fraction: Some(0.5),
+    });
+    let t = d.tick().await.unwrap();
+    assert_eq!((t.spawned, t.held), (0, 1));
+    // Pressure ends; no new request, no user action: the next pass
+    // starts the task on its own.
+    *rig.pressure.lock().unwrap() = Some(quark_dispatch::PressureSample {
+        memory_avg10: 1.0,
+        memory_avg60: 1.0,
+        io_avg10: 1.0,
+        io_avg60: 1.0,
+        available_fraction: Some(0.6),
+    });
+    let t = d.tick().await.unwrap();
+    assert_eq!(t.spawned, 1);
+}
