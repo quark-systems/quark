@@ -126,6 +126,39 @@ exit = "/exit"
             agent = agent.display()
         ))
         .unwrap();
+        // Like Claude Code and IBM Bob: `prepare_folder` writes their
+        // settings under `agent_home`, so a corrupt settings file fails
+        // the launch and a Bob settings file without the outside-workspace
+        // opt-in warns without failing it.
+        let prepared = |id: &str, install: &str| {
+            quark_harness::parse(&format!(
+                r#"
+schema = 1
+id = "{id}"
+name = "Prepared fake agent"
+efforts = ["low", "high"]
+[detect]
+bins = ["sh"]
+[launch]
+argv = ["sh", "{agent}"]
+prompt_via = "paste"
+resume = ["--continue"]
+[hooks]
+install = "{install}"
+events = {{ Stop = "turn_end" }}
+[turn_signals]
+busy = "none"
+turn_end = "none"
+idle_patterns = ["fake agent ready"]
+stall_patterns = ["connection was interrupted"]
+[keys]
+interrupt = ["C-c"]
+exit = "/exit"
+"#,
+                agent = agent.display()
+            ))
+            .unwrap()
+        };
         let worktrees = Arc::new(GitWorktrees::new(dir.path().join("pool")));
         Self {
             manifests: Arc::new(ManifestRegistry::with([
@@ -135,6 +168,8 @@ exit = "/exit"
                 // Like Kiro: Escape interrupts a turn and leaves it running.
                 manifest("esc", r#"["low", "high"]"#, "Escape"),
                 ses,
+                prepared("claudeish", "claude-settings"),
+                prepared("bobish", "bob-settings"),
             ])),
             dir,
             repo,
