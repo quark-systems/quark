@@ -143,18 +143,16 @@ pub const MEMORY_SCRIPT: &str = "\
 url=$QUARK_MEMORY_URL\n\
 [ -n \"$url\" ] || exit 1\n\
 if [ $# -eq 0 ]; then\n\
-  query=\"\"\n\
+  set --\n\
 elif [ $# -eq 1 ]; then\n\
-  query=\"?key=$1\"\n\
+  set -- --data-urlencode \"key=$1\"\n\
 else\n\
-  query=\"?query=$1\"\n\
-  shift\n\
-  for w in \"$@\"; do query=\"$query%20$w\"; done\n\
+  set -- --data-urlencode \"query=$*\"\n\
 fi\n\
 if [ -n \"$QUARK_WORKER_TOKEN\" ]; then\n\
-  printf 'Authorization: Bearer %s\\n' \"$QUARK_WORKER_TOKEN\" | curl -fsS -m 10 -H @- \"$url$query\"\n\
+  printf 'Authorization: Bearer %s\\n' \"$QUARK_WORKER_TOKEN\" | curl -fsS -m 10 -G -H @- \"$@\" \"$url\"\n\
 else\n\
-  curl -fsS -m 10 \"$url$query\"\n\
+  curl -fsS -m 10 -G \"$@\" \"$url\"\n\
 fi\n";
 
 /// The memories' index: one line per memory, its key and the start of its
@@ -498,11 +496,9 @@ mod tests {
         }) {
             for (args, want_path, with_token) in [
                 (vec!["my-key"], "/memory/t1/g1?key=my-key", true),
-                (
-                    vec!["two", "words"],
-                    "/memory/t1/g1?query=two%20words",
-                    true,
-                ),
+                (vec!["two words"], "/memory/t1/g1?key=two", true),
+                (vec!["a&b"], "/memory/t1/g1?key=a%26b", true),
+                (vec!["two", "words"], "/memory/t1/g1?query=two", true),
                 (vec![], "/memory/t1/g1", true),
                 (vec!["my-key"], "/memory/t1/g1?key=my-key", false),
             ] {
@@ -532,6 +528,14 @@ mod tests {
                 );
                 let last = seen.lock().unwrap().last().unwrap().clone();
                 assert!(last.contains(want_path), "{shell} {args:?}: {last}");
+                // A space or `&` in an argument must be URL-encoded, never
+                // pasted into the URL raw (that splits or truncates it).
+                if args.iter().any(|a| a.contains(' ')) {
+                    assert!(
+                        last.contains("two") && (last.contains("%20") || last.contains("+")),
+                        "{shell} {args:?}: space not encoded: {last}"
+                    );
+                }
                 let auths: Vec<String> = last
                     .lines()
                     .filter(|l| l.to_ascii_lowercase().starts_with("authorization:"))
