@@ -15,7 +15,8 @@
 #   quark-verify sleep <secs>                stop every process the run started for <secs>, then continue them
 #   quark-verify agents                      the fake harness's start journal, one JSON line per agent start
 #   quark-verify journey <name> [args]       run a scripted journey in runs of its own (bin/journey-<name>)
-#   quark-verify cleanup                     stop everything the run started; evidence stays
+#   quark-verify cleanup [--stale] [--run ID]  stop everything the run started, including its
+#                                            dolt sql-servers; --stale only removes dead runs' leftovers
 #
 # A run lives in $QUARK_VERIFY_HOME/<run-id> (default ~/.cache/quark-verify):
 # instance/ holds the daemon home, logs and pids and is removed by cleanup;
@@ -420,9 +421,123 @@ cmd_sleep() {
   echo "awake"
 }
 
+# Stop every dolt sql-server belonging to the run rooted at $1, and only
+# those: identified by the --config path under the run's folder (see
+# bin/dolt-pids), never by process name. bd daemonizes these servers
+# (parent pid 1), so killing quarkd's process group misses them; they
+# would otherwise run on, holding the run's Beads databases, for ever.
+# Prints the pids still alive afterwards (normally none) on stdout.
+stop_dolt_for() {
+  local root=$1 pids p
+  pids=$("$here/dolt-pids" "$root" 2>/dev/null || true)
+  [ -n "$pids" ] || return 0
+  for p in $pids; do kill -TERM "$p" 2>/dev/null || true; done
+  for _ in $(seq 1 25); do
+    # Re-scan rather than trusting the first list: a server that was
+    # missed above must not slip through.
+    pids=$("$here/dolt-pids" "$root" 2>/dev/null || true)
+    [ -z "$pids" ] && return 0
+    sleep 0.2
+  done
+  for p in $pids; do kill -KILL "$p" 2>/dev/null || true; done
+  for _ in $(seq 1 10); do
+    pids=$("$here/dolt-pids" "$root" 2>/dev/null || true)
+    [ -z "$pids" ] && return 0
+    sleep 0.2
+  done
+  printf '%s\n' "$pids"
+}
+
+# Fail loudly when any process of a run rooted at $1 is still alive:
+# $2 is a space-separated list of pids that must all be dead, and the
+# run's dolt servers are re-scanned from the live process table.
+verify_run_stopped() {
+  local root=$1 left="" p
+  for p in ${2:-}; do kill -0 "$p" 2>/dev/null && left="$left $p"; done
+  local dolt_left
+  dolt_left=$("$here/dolt-pids" "$root" 2>/dev/null || true)
+  for p in $dolt_left; do left="$left $p"; done
+  if [ -n "$left" ]; then
+    echo "quark-verify: cleanup left processes running for $root:$left" >&2
+    echo "quark-verify: refusing to remove the instance; re-run cleanup" >&2
+    return 1
+  fi
+}
+
+# Is the run in $1 provably gone? True only when its run.env exists and
+# none of its recorded processes is alive, its private tmux server does
+# not answer, and no ptyd holds its home. A run still being launched
+# (no run.env yet) or still running is not dead, and is never touched.
+run_is_dead() {
+  local dir=$1 inst=$1/instance
+  [ -f "$inst/run.env" ] || return 1
+  # shellcheck disable=SC1091
+  . "$inst/run.env" || return 1
+  local n
+  for n in chromium serve quarkd; do
+    [ -f "$inst/$n.pid" ] && kill -0 "$(cat "$inst/$n.pid" 2>/dev/null)" 2>/dev/null && return 1
+  done
+  if [ -n "${QV_TMUX_SOCKET:-}" ] && [ -S "$QV_TMUX_SOCKET" ] &&
+     tmux -S "$QV_TMUX_SOCKET" list-sessions >/dev/null 2>&1; then
+    return 1
+  fi
+  [ -z "$(ptyd_pid)" ] || return 1
+  return 0
+}
+
+# Remove what dead runs under $base left behind: their dolt servers and
+# their instance folders (evidence stays). Live runs are skipped.
+# Returns 1, failing loudly, if a dead run's dolt server survives.
+cmd_cleanup_stale() {
+  local fail=0 dir id left
+  for dir in "$base"/*/; do
+    [ -d "${dir}instance" ] || continue
+    id=$(basename "$dir")
+    # The run this cleanup just handled has no instance left. A live
+    # run is never touched: run_is_dead proves the run is gone first,
+    # regardless of what `current` or QUARK_VERIFY_RUN names.
+    [ -f "$dir/instance/run.env" ] || continue
+    if ! ( inst="$dir/instance"; run_is_dead "$dir" ); then continue; fi
+    echo "stale run $id is dead; stopping its dolt servers" >&2
+    left=$(stop_dolt_for "$dir")
+    if [ -n "$left" ] || ! ( inst="$dir/instance"; verify_run_stopped "$dir" "" ); then
+      echo "quark-verify: stale run $id still has dolt servers running; keeping its instance" >&2
+      fail=1
+      continue
+    fi
+    [ -f "$dir/instance/quarkd.log" ] && cp "$dir/instance/quarkd.log" "$dir/evidence/daemon.log" 2>/dev/null || true
+    rm -rf "$dir/instance"
+    [ "$(cat "$base/current" 2>/dev/null)" = "$id" ] && rm -f "$base/current"
+    echo "cleaned up stale run $id; evidence kept in $dir/evidence"
+  done
+  return $fail
+}
+
 cmd_cleanup() {
+  local stale=0 id=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --stale) stale=1; shift ;;
+      --run) id=$2; shift 2 ;;
+      *) die "cleanup: unknown argument $1 (usage: cleanup [--stale] [--run ID])" ;;
+    esac
+  done
+  if [ -n "$id" ]; then QUARK_VERIFY_RUN=$id; export QUARK_VERIFY_RUN; fi
+  local fail=0
+  # --stale is stale-only, always: it must never fall through to the
+  # normal cleanup, which stops the current run even when it is live.
+  if [ "$stale" = 1 ]; then
+    cmd_cleanup_stale || fail=1
+    exit $fail
+  fi
   load
   inst=$run_dir/instance
+  # Remember the recorded pids so the final check can prove they died.
+  local recorded=""
+  local n
+  for n in chromium serve quarkd; do
+    [ -f "$inst/$n.pid" ] && recorded="$recorded $(cat "$inst/$n.pid")"
+  done
   stop_pid chromium
   stop_pid serve
   stop_pid quarkd
@@ -433,12 +548,23 @@ cmd_cleanup() {
   local g p
   for g in $(ptyd_groups); do kill -KILL -- "-$g" 2>/dev/null || true; done
   p=$(ptyd_pid); [ -z "$p" ] || kill -KILL -- "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true
+  # The run's Beads databases run dolt sql-servers daemonized by bd;
+  # they are not in any process group above.
+  local dolt_left
+  dolt_left=$(stop_dolt_for "$run_dir")
+  if [ -n "$dolt_left" ] || ! verify_run_stopped "$run_dir" "$recorded"; then
+    exit 1
+  fi
   # Keep the daemon log with the evidence; drop the rest of the instance.
   [ -f "$inst/quarkd.log" ] && cp "$inst/quarkd.log" "$QV_EVIDENCE/daemon.log"
   rm -rf "$inst"
   [ "$(cat "$base/current" 2>/dev/null)" = "$QV_RUN" ] && rm -f "$base/current"
   echo "cleaned up run $QV_RUN; evidence kept in $QV_EVIDENCE"
   ls -1 "$QV_EVIDENCE"
+  # A crashed or interrupted earlier run may have left its dolt servers
+  # behind; this cleanup removes them too, after proving each is dead.
+  cmd_cleanup_stale || fail=1
+  exit $fail
 }
 
 sub=${1:-}; shift || true
@@ -457,6 +583,6 @@ case $sub in
   agents) load; cat "$QV_EVIDENCE/agents.jsonl" 2>/dev/null || true ;;
   journey) [ -x "$here/journey-${1:-}" ] || die "journey: unknown journey ${1:-}; see ../features/README.md"
            j=$1; shift; QV_HELPER="$here/quark-verify" exec "$here/journey-$j" "$@" ;;
-  cleanup) cmd_cleanup ;;
+  cleanup) cmd_cleanup "$@" ;;
   *) sed -n '2,/^set -euo/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'; [ -z "$sub" ] || exit 2 ;;
 esac

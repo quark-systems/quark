@@ -132,10 +132,13 @@ Proof standards:
 
 ```sh
 $Q cleanup
+$Q cleanup --stale   # only dead runs' leftovers; no current run needed
 ```
 
-Stops Chromium, the app server and the daemon by recorded process group, kills the run's private tmux server by its socket, and removes `<run>/instance`. It never kills by process name and never touches `evidence/`, which it lists at the end.
+Stops Chromium, the app server and the daemon by recorded process group, kills the run's private tmux server by its socket, stops the run's `dolt sql-server` processes, and removes `<run>/instance`. It never kills by process name and never touches `evidence/`, which it lists at the end.
 Run it after every failed attempt too. Evidence of old runs stays until you delete `$QUARK_VERIFY_HOME/<run-id>`.
+
+The dolt servers need their own step: `bd init --server` (run by quarkd for each Project's Beads database under `<run>/instance/home/beads/`) daemonizes a `dolt sql-server` with parent pid 1, so killing the daemon's process group misses it. Cleanup stops only servers whose `--config` path lies under the run's own folder (`bin/dolt-pids`, tested by `bin/test-dolt-pids`), waits for them to die, and fails loudly, keeping the instance, if any of the run's processes are still alive. A normal cleanup also sweeps earlier runs that were interrupted or crashed: each is touched only after it is proven dead (no recorded process alive, no tmux server answering on its socket, no `ptyd` for its home), and then its dolt servers are stopped and its instance removed. `cleanup --stale` does just that sweep, for when there is no current run.
 
 ## Gotchas
 
