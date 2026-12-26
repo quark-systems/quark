@@ -223,6 +223,11 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     native_worktrees::use_home(&config.home);
     std::fs::create_dir_all(config.home.join("logs"))
         .with_context(|| format!("creating {}", config.home.display()))?;
+    // Worker files, logs and databases are readable by the user only.
+    // Best effort: an unusual file system that refuses mode changes
+    // keeps quarkd going (the new worker directories are hardened at
+    // launch, and the secrets store enforces its own modes).
+    tighten_home(&config.home);
     let instance_id = config::load_or_create_instance_id(&config.home)
         .with_context(|| format!("loading instance_id in {}", config.home.display()))?;
     let db_path = config.db_path();
@@ -1005,3 +1010,47 @@ pub(crate) fn test_telemetry() -> quark_telemetry::Telemetry {
     )
     .unwrap()
 }
+
+
+/// Set `home`, its `workers` and `logs` trees, and database files in it
+/// to 0700/0600. Existing installs are tightened on every start.
+#[cfg(unix)]
+fn tighten_home(home: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700));
+    for sub in ["workers", "logs"] {
+        let root = home.join(sub);
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else {
+                        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(home) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|e| e == "db" || e == "db-wal" || e == "db-shm")
+            {
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn tighten_home(_home: &std::path::Path) {}

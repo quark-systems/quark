@@ -4312,6 +4312,17 @@ mod tests {
         assert!(out.contains("true"), "{out}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn write_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("quark-write-private-{}", std::process::id()));
+        let path = dir.join("brief.md");
+        write_file(&path, "hi").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn path_safe_ids() {
         assert_eq!(path_safe("t-1_a.b"), "t-1_a.b");

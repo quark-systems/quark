@@ -536,6 +536,21 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_generation_accepts_no_token_only_while_current() {
+        let (rec, log, tasks) = setup();
+        // A generation launched before tokens: no hash on the binding.
+        tasks.bind("t1", Binding { project: ProjectId::from("p"), generation: "g9".into(), token_hash: None, hook_events: BTreeMap::new() });
+        let who = WorkerIdentity::new("t1", "g9");
+        assert!(rec.authorize(&who).await.is_ok());
+        // A token-protected generation refuses no token and a wrong one.
+        tasks.bind("t1", Binding { project: ProjectId::from("p"), generation: "g2".into(), token_hash: Some(hash_token("tok-g2")), hook_events: BTreeMap::new() });
+        assert!(matches!(rec.authorize(&WorkerIdentity::new("t1", "g2")).await, Err(CoreError::Refused(_))));
+        assert!(matches!(rec.authorize(&WorkerIdentity::new("t1", "g2").with_token("wrong")).await, Err(CoreError::Refused(_))));
+        assert!(rec.authorize(&WorkerIdentity::new("t1", "g2").with_token("tok-g2")).await.is_ok());
+        assert!(log.events().is_empty());
+    }
+
+    #[tokio::test]
     async fn empty_text_is_invalid() {
         let (rec, log, _) = setup();
         let env = WorkerIdentity::new("t1", "g2")

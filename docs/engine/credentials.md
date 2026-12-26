@@ -95,6 +95,33 @@ another machine takes along what is in the file, not what is in the keyring.
 | GitHub token | a Project | `quark/projects/<pid>/github-token` | Project Settings › GitHub token | the Project's clones and `gh` on worker hosts |
 | Project secret | a Project | `quark/projects/<pid>/secrets/<id>` | Project Settings › Connections › Secrets | the variable it names, in the Project's workers |
 
+## Worker access tokens
+
+Each worker generation gets a random 256-bit access token when it is
+launched. The generation id in the worker addresses
+(`/v1/worker/.../mcp/<task>/<generation>`, `/hooks/...`, `/memory/...`)
+is a plain identifier: it appears in folder names, log lines and the
+brief. The token is the only credential: the routes require it as
+`Authorization: Bearer <token>`, compared in constant time against the
+SHA-256 hash of the token.
+
+Only the hash is stored, in the `supervisor.launched` event, so quarkd
+can still check it after a restart without the event log ever holding
+the token, and nothing serves or exports the token from there. The
+token reaches the worker only through its environment
+(`QUARK_WORKER_TOKEN`, and `QUARK_WORKER_AUTHORIZATION` for harnesses
+whose MCP config takes a ready Authorization value) or through a
+private (0600) file in its generation directory; harness configs name
+the environment variable, never the value, so it is not on any command
+line, in the brief, or in a log line. Hooks send it as a header from
+the environment. The relay forwards worker bytes unchanged, so worker
+hosts get the same check, including hosts still running an older relay.
+
+Generations launched before this change recorded no hash and are
+accepted by generation id alone, only while they are current; a new
+generation's id without its token is refused, and a replaced
+generation's token stops working when its replacement launches.
+
 ## Host tokens
 
 An account's lease env carries `QUARK_HOST_SECRET_<var>=keychain:<service>`
