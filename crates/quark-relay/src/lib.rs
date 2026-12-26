@@ -25,6 +25,7 @@ pub mod opencode_session;
 pub mod prepare;
 mod runtime;
 pub mod server;
+pub mod worktree;
 
 pub use client::Link;
 pub use runtime::RelayRuntime;
