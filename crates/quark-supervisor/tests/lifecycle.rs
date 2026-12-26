@@ -2778,6 +2778,53 @@ async fn a_worker_waiting_in_review_is_parked_then_woken_by_a_message() {
     assert!(!received(&env, "t1", &woken.id).contains(&"Fix the parser.".to_string()));
 }
 
+/// A worker that resumes by session id is parked too: the id is still
+/// in the database, so waking it continues the same conversation.
+#[tokio::test]
+async fn a_session_id_worker_is_parked_then_woken_on_the_same_id() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(ById {
+            known: known.known.clone(),
+        }));
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let id = first.agent_session.clone().unwrap();
+    known.keep(&id);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    assert!(sup.task(&p, &t).unwrap().1.current.unwrap().exited.is_some());
+
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
+    assert_eq!(woken.model.as_deref(), Some("genesis/glimmer"));
+    eventually("the woken worker", async || {
+        received(&env, "t1", &woken.id).iter().any(|l| {
+            l.starts_with(&format!(
+                "args: --model genesis/glimmer --session {id} --prompt=You were stopped while you waited"
+            ))
+        })
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_parked_worker_wakes_when_its_decision_is_answered() {
     let env = Env::new();
