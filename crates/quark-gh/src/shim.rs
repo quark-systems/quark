@@ -64,7 +64,6 @@ fn quote(p: &Path) -> String {
 /// Write the scripts to `dir`, running `exe`, and the file for bash.
 pub fn install(dir: &Path, exe: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let text = format!("#!/bin/sh\n{MARK}\nexec {} {COMMAND} \"$@\"\n", quote(exe));
     let dir_q = quote(dir);
     let bash = format!(
         "{MARK}\n\
@@ -72,16 +71,49 @@ pub fn install(dir: &Path, exe: &Path) -> std::io::Result<()> {
          case $PATH in {dir_q}:*) ;; *) PATH={dir_q}:$PATH ;; esac\n"
     );
     script(&dir.join(BASH_FILE), &bash)?;
-    script(&dir.join("gh"), &text)?;
+    script(
+        &dir.join("gh"),
+        &fallback_script(exe, dir, COMMAND, "", "gh"),
+    )?;
     // Git by name gets the same treatment as `gh`: [`git_run`] reads the
-    // helpers of the directory it runs in, so a repository's own helpers
+    // helpers of the repository git will use, so a repository's own helpers
     // are kept, with `gh` replaced by the script above.
     script(
         &dir.join("git"),
-        &format!(
-            "#!/bin/sh\n{MARK} git\nexec {} {GIT_COMMAND} {dir_q} \"$@\"\n",
-            quote(exe)
-        ),
+        &fallback_script(exe, dir, GIT_COMMAND, &dir_q, "git"),
+    )
+}
+
+/// A script that runs `exe` as `command` (`gh-shim`, or `git-shim` with the
+/// shim directory first), and falls back to the real program when `exe`
+/// cannot run — missing, not executable, or replaced mid-rebuild. The
+/// fallback searches `PATH` past this script's own directory (and past any
+/// other Quark script), so it cannot find itself again, and for `gh` sets
+/// `DBUS_SESSION_BUS_ADDRESS=disabled:` so it still never waits on a
+/// keyring prompt. `exec` keeps arguments and exit codes exact.
+fn fallback_script(exe: &Path, dir: &Path, command: &str, extra: &str, program: &str) -> String {
+    let q = quote(exe);
+    let dir_q = quote(dir);
+    let bus = if program == "gh" {
+        "DBUS_SESSION_BUS_ADDRESS=disabled: "
+    } else {
+        ""
+    };
+    format!(
+        "#!/bin/sh\n{MARK}\n\
+         if [ -f {q} ] && [ -x {q} ]; then exec {q} {command} {extra}\"$@\"; fi\n\
+         _old=$IFS; IFS=:\n\
+         for _d in $PATH; do\n\
+         \tcase $_d in '' ) _d=. ;; esac\n\
+         \tcase $_d in {dir_q} | {dir_q}/ ) continue ;; esac\n\
+         \tif [ -f \"$_d/{program}\" ] && [ -x \"$_d/{program}\" ]; then\n\
+         \t\tif head -c 200 \"$_d/{program}\" 2>/dev/null | grep -q 'keyring prompt'; then continue; fi\n\
+         \t\tIFS=$_old; {bus}exec \"$_d/{program}\" \"$@\"\n\
+         \tfi\n\
+         done\n\
+         IFS=$_old\n\
+         echo \"{program}: command not found\" >&2\n\
+         exit 127\n"
     )
 }
 
@@ -142,7 +174,7 @@ pub fn base_env(dir: &Path) -> Vec<(String, String)> {
 pub fn env(dir: &Path, cwd: &Path) -> Vec<(String, String)> {
     let mut out = base_env(dir);
     let gh = dir.join("gh");
-    let helpers = through(&helpers(dir, cwd), &gh);
+    let helpers = through(&helpers(dir, cwd, &[]), &gh);
     if !helpers.is_empty() {
         let had: usize = std::env::var("GIT_CONFIG_COUNT")
             .ok()
@@ -194,13 +226,18 @@ fn is_executable(p: &Path) -> bool {
     }
 }
 
-/// Git's credential helpers in `cwd`, in the order git takes them, read with
-/// the real `git` so this does not run through a script again.
-fn helpers(exclude: &Path, cwd: &Path) -> Vec<(String, String)> {
+/// Git's credential helpers, in the order git takes them, read with the
+/// real `git` so this does not run through a script again. `globals` are
+/// git's options before the subcommand (`-C`, `--git-dir`, `-c`, …),
+/// passed to the `git config` call as well, so the helpers come from the
+/// repository git will really use, not from the directory quarkd happens
+/// to run in. `GIT_DIR` needs no passing: the child inherits it.
+fn helpers(exclude: &Path, cwd: &Path, globals: &[OsString]) -> Vec<(String, String)> {
     let Some(git) = find_real_git(exclude) else {
         return Vec::new();
     };
     let out = Command::new(&git)
+        .args(globals)
         .args(["config", "--null", "--get-regexp"])
         .arg(r"^credential\.(.*\.)?helper$")
         .current_dir(cwd)
@@ -212,6 +249,123 @@ fn helpers(exclude: &Path, cwd: &Path) -> Vec<(String, String)> {
         .map(|e| e.split_once('\n').unwrap_or((e, "")))
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
+}
+
+/// Git's global options before the subcommand, and the subcommand itself
+/// (when there is one). Value-taking options (`-C`, `--git-dir`, …) keep
+/// their value; `--version` and `--help` end the options with no
+/// subcommand. Anything not recognised ends the options too: it is taken
+/// as the subcommand, and git itself will say if it is not.
+fn global_options(args: &[OsString]) -> (Vec<OsString>, Option<String>) {
+    const VALUE_LONG: &[&str] = &[
+        "git-dir",
+        "work-tree",
+        "namespace",
+        "exec-path",
+        "separate-git-dir",
+        "super-prefix",
+        "config-env",
+    ];
+    const FLAG_LONG: &[&str] = &[
+        "bare",
+        "no-replace-objects",
+        "literal-pathspecs",
+        "no-pager",
+        "paginate",
+        "quiet",
+        "verbose",
+        "no-optional-locks",
+    ];
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].to_string_lossy();
+        if arg == "--" {
+            return (
+                out,
+                args.get(i + 1).map(|a| a.to_string_lossy().into_owned()),
+            );
+        }
+        if let Some(name) = arg.strip_prefix("--") {
+            let (name, inline) = match name.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (name, None),
+            };
+            if name == "version" || name == "help" {
+                out.push(args[i].clone());
+                return (out, None);
+            }
+            if VALUE_LONG.contains(&name) {
+                out.push(args[i].clone());
+                if let Some(v) = inline {
+                    let _ = v;
+                } else if let Some(next) = args.get(i + 1) {
+                    out.push(next.clone());
+                    i += 1;
+                } else {
+                    break;
+                }
+            } else if inline.is_none() && FLAG_LONG.contains(&name) {
+                out.push(args[i].clone());
+            } else {
+                return (out, Some(arg.into_owned()));
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            // Short options, possibly combined (`-pC dir`).
+            let chars: Vec<char> = arg[1..].chars().collect();
+            let mut consumed_next = false;
+            let mut ok = true;
+            for (j, c) in chars.iter().enumerate() {
+                if matches!(c, 'p' | 'P' | 'q' | 'v') {
+                    continue;
+                }
+                if matches!(c, 'C' | 'c') {
+                    if j + 1 >= chars.len() {
+                        if args.get(i + 1).is_some() {
+                            consumed_next = true;
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    break;
+                }
+                ok = false;
+                break;
+            }
+            if !ok {
+                return (out, Some(arg.into_owned()));
+            }
+            out.push(args[i].clone());
+            if consumed_next {
+                out.push(args[i + 1].clone());
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        return (out, Some(arg.into_owned()));
+    }
+    (out, None)
+}
+
+/// Whether a subcommand can ever need a credential helper. Only a small,
+/// plainly local set is named: anything else (including a subcommand this
+/// does not know) is looked up, so a helper is never missed. The lookup
+/// is one `git config` child; measured on this host at about half a
+/// millisecond against `git status` itself, so it is kept for every other
+/// command rather than guessing wider.
+fn needs_helpers(subcommand: &Option<String>) -> bool {
+    // No subcommand (`git --version`, bare `git -C …`) needs no helper;
+    // every subcommand but the plainly local set is looked up.
+    subcommand.as_deref().is_some_and(|s| {
+        !matches!(
+            s,
+            "status" | "log" | "diff" | "show" | "rev-parse" | "branch" | "ls-files"
+        )
+    })
 }
 
 /// What to add to `helpers` so that the ones that run `gh` by its absolute
@@ -300,7 +454,12 @@ pub fn git_run(dir: &Path, args: Vec<OsString>) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
     let mut cmd = Command::new(&git);
     cmd.args(&args);
-    let helpers = through(&helpers(dir, &cwd), &dir.join("gh"));
+    let (globals, subcommand) = global_options(&args);
+    let helpers = if needs_helpers(&subcommand) {
+        through(&helpers(dir, &cwd, &globals), &dir.join("gh"))
+    } else {
+        Vec::new()
+    };
     if !helpers.is_empty() {
         let had: usize = std::env::var("GIT_CONFIG_COUNT")
             .ok()
@@ -346,6 +505,59 @@ mod tests {
         h.iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn global_options_keep_the_repository_git_will_use() {
+        let os = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+        let globals = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+        // Absolute, relative and repeated `-C`: the last wins in git, and
+        // all of them are handed to the `git config` call that reads the
+        // helpers, so it resolves the same repository.
+        let (g, sub) = global_options(&os(&["-C", "/a", "-C", "../b", "status"]));
+        assert_eq!(g, globals(&["-C", "/a", "-C", "../b"]));
+        assert_eq!(sub.as_deref(), Some("status"));
+        let (g, sub) = global_options(&os(&["--git-dir", ".git", "credential", "fill"]));
+        assert_eq!(g, globals(&["--git-dir", ".git"]));
+        assert_eq!(sub.as_deref(), Some("credential"));
+        let (g, sub) = global_options(&os(&["--git-dir=.git", "--work-tree=.", "status"]));
+        assert_eq!(g, globals(&["--git-dir=.git", "--work-tree=."]));
+        assert_eq!(sub.as_deref(), Some("status"));
+        let (g, sub) = global_options(&os(&["-c", "credential.helper=x", "-p", "fetch"]));
+        assert_eq!(g, globals(&["-c", "credential.helper=x", "-p"]));
+        assert_eq!(sub.as_deref(), Some("fetch"));
+        let (g, sub) = global_options(&os(&["-pC", "/a", "status"]));
+        assert_eq!(g, globals(&["-pC", "/a"]));
+        assert_eq!(sub.as_deref(), Some("status"));
+        // No subcommand: nothing to run, and no helpers to read.
+        assert_eq!(
+            global_options(&os(&["-C", "/a"])),
+            (globals(&["-C", "/a"]), None)
+        );
+        assert_eq!(
+            global_options(&os(&["--version"])),
+            (globals(&["--version"]), None)
+        );
+        assert_eq!(global_options(&[]), (Vec::new(), None));
+    }
+
+    #[test]
+    fn only_plainly_local_commands_skip_the_helper_lookup() {
+        for local in [
+            "status",
+            "log",
+            "diff",
+            "show",
+            "rev-parse",
+            "branch",
+            "ls-files",
+        ] {
+            assert!(!needs_helpers(&Some(local.to_string())), "{local}");
+        }
+        for other in ["fetch", "clone", "push", "pull", "credential", "config", ""] {
+            assert!(needs_helpers(&Some(other.to_string())), "{other}");
+        }
+        assert!(!needs_helpers(&None));
     }
 
     #[test]
