@@ -454,7 +454,7 @@ impl EngineAdapter for NativeEngine {
             return self.verify.override_red_main(key).await;
         }
         self.supervisor
-            .answer(&project(ws), &task_id(task)?, key, answer)
+            .answer(&project(ws), &task_id(task)?, key, answer, _answered_by)
             .await
             .map(drop)
             .map_err(engine_error)

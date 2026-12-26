@@ -59,7 +59,7 @@ async fn spawn_steer_decide_and_ship() {
     assert_eq!(ask.status(), SteerStatus::Answered);
     assert!(ask.delivered_at.is_some() && ask.answered_at >= ask.delivered_at);
 
-    sup.answer(&p, &t, "k1", "left").await.unwrap();
+    sup.answer(&p, &t, "k1", "left", "user").await.unwrap();
     assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
     eventually("the answer", async || {
         received(&env, "t1", &g.id)
@@ -463,7 +463,7 @@ async fn cancel_withdraws_questions_and_an_old_answer_never_relaunches() {
     );
 
     assert!(matches!(
-        sup.answer(&p, &t, "k1", "left").await,
+        sup.answer(&p, &t, "k1", "left", "user").await,
         Err(CoreError::Refused(_))
     ));
     let t1 = sup.tick().await.unwrap();
@@ -1611,8 +1611,8 @@ async fn a_permission_prompt_on_screen_is_asked_and_answered_there() {
     assert!(sup.withdraw(&p, &t, &second).await.is_err());
 
     // An answer that names no choice is refused; one that does is pressed.
-    assert!(sup.answer(&p, &t, &key, "maybe").await.is_err());
-    let said = sup.answer(&p, &t, &key, "1").await.unwrap();
+    assert!(sup.answer(&p, &t, &key, "maybe", "user").await.is_err());
+    let said = sup.answer(&p, &t, &key, "1", "user").await.unwrap();
     assert!(said.contains("1. Yes, allow once"), "{said}");
     assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
     // Still drawn until the agent redraws: not asked again.
@@ -1707,10 +1707,10 @@ async fn an_opencode_permission_request_is_asked_and_answered_through_the_plugin
     // An answer that names no choice is refused; `once` waits for the
     // harness to reply before the question closes.
     assert!(sup
-        .answer(&p, &t, "opencode-perm-per_1", "maybe")
+        .answer(&p, &t, "opencode-perm-per_1", "maybe", "user")
         .await
         .is_err());
-    sup.answer(&p, &t, "opencode-perm-per_1", "1")
+    sup.answer(&p, &t, "opencode-perm-per_1", "1", "user")
         .await
         .unwrap();
     assert_eq!(
@@ -1740,10 +1740,10 @@ async fn an_opencode_permission_request_is_asked_and_answered_through_the_plugin
     })
     .await;
     assert!(sup
-        .answer(&p, &t, "opencode-perm-per_2", "3")
+        .answer(&p, &t, "opencode-perm-per_2", "3", "user")
         .await
         .is_err());
-    sup.answer(&p, &t, "opencode-perm-per_2", "2")
+    sup.answer(&p, &t, "opencode-perm-per_2", "2", "user")
         .await
         .unwrap();
     assert_eq!(
@@ -1761,7 +1761,7 @@ async fn an_opencode_permission_request_is_asked_and_answered_through_the_plugin
         sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
     })
     .await;
-    sup.answer(&p, &t, "opencode-perm-per_3", "always")
+    sup.answer(&p, &t, "opencode-perm-per_3", "always", "user")
         .await
         .unwrap();
     assert_eq!(
@@ -1776,6 +1776,49 @@ async fn an_opencode_permission_request_is_asked_and_answered_through_the_plugin
         sup.task(&p, &t).unwrap().0.state == TaskState::Running
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_coordinator_may_not_choose_always_for_a_permission() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    say(&sup, &g.id, asked("per_1", true)).await;
+    eventually("the request asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
+    })
+    .await;
+    // `always` outlasts the session: the coordinator must put it to the
+    // user, and the question stays open.
+    let err = sup
+        .answer(&p, &t, "opencode-perm-per_1", "always", "coordinator")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("ask_user"), "{err}");
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::NeedsDecision);
+    assert!(sup
+        .recorder()
+        .permission_answer(&t, &g.id, "per_1")
+        .is_none());
+    // `once` from the coordinator is fine.
+    sup.answer(&p, &t, "opencode-perm-per_1", "once", "coordinator")
+        .await
+        .unwrap();
+    assert_eq!(
+        sup.recorder()
+            .permission_answer(&t, &g.id, "per_1")
+            .as_deref(),
+        Some("once")
+    );
 }
 
 #[tokio::test]
@@ -2538,7 +2581,7 @@ async fn a_parked_worker_wakes_when_its_decision_is_answered() {
     })
     .await;
 
-    sup.answer(&p, &t, "k1", "left").await.unwrap();
+    sup.answer(&p, &t, "k1", "left", "user").await.unwrap();
     let (record, w) = sup.task(&p, &t).unwrap();
     assert_eq!(record.state, TaskState::Running);
     let woken = w.current.unwrap();
