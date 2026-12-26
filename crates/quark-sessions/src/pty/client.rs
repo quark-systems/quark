@@ -71,11 +71,10 @@ impl PtyClient {
         // quarkd cgroup does not take ptyd either. Without systemd it
         // starts exactly as before.
         let scoped = super::scope::available();
-        let mut cmd = if scoped {
+        let unit = scoped.then(|| super::scope::ptyd_unit_name(&client.socket));
+        let mut cmd = if let Some(unit) = &unit {
             let mut cmd = std::process::Command::new("systemd-run");
-            cmd.args(super::scope::scope_args(&super::scope::ptyd_unit_name(
-                &client.socket,
-            )));
+            cmd.args(super::scope::scope_args(unit));
             // `systemd-run` execs in the caller's session; `setsid`
             // gives ptyd its own, so it truly outlives quarkd.
             if super::scope::has_program("setsid") {
@@ -99,21 +98,28 @@ impl PtyClient {
                 cmd.pre_exec(|| rustix::process::setsid().map(drop).map_err(Into::into));
             }
         }
+        let direct = |program: &Path,
+                      args: &[&str],
+                      socket: &Path|
+         -> std::io::Result<std::process::Child> {
+            let mut cmd = std::process::Command::new(program);
+            cmd.args(args)
+                .arg("--socket")
+                .arg(socket)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            // SAFETY: setsid is a single system call, safe between fork and exec.
+            unsafe {
+                cmd.pre_exec(|| rustix::process::setsid().map(drop).map_err(Into::into));
+            }
+            cmd.spawn()
+        };
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(e) if scoped => {
                 tracing::warn!(error = %e, "starting quark-ptyd in a systemd scope failed: starting it directly");
-                let mut cmd = std::process::Command::new(program);
-                cmd.args(args)
-                    .arg("--socket")
-                    .arg(&client.socket)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                unsafe {
-                    cmd.pre_exec(|| rustix::process::setsid().map(drop).map_err(Into::into));
-                }
-                cmd.spawn().map_err(|e| {
+                direct(program, args, &client.socket).map_err(|e| {
                     CoreError::Backend(format!("starting {}: {e}", program.display()))
                 })?
             }
@@ -124,6 +130,23 @@ impl PtyClient {
                 )));
             }
         };
+        // `systemd-run` spawning is not scope creation succeeding: it
+        // may exit at once when the manager rejects the scope, and
+        // then ptyd never starts. A child that exits before the unit
+        // appears never ran ptyd, so start it directly instead of
+        // waiting for a socket that will never appear.
+        if let Some(unit) = &unit {
+            if super::scope::wait_for_scope(unit, &mut child, super::scope::UNIT_TIMEOUT)
+                == super::scope::ScopeWait::ExitedBeforeActive
+            {
+                tracing::warn!(
+                    "starting quark-ptyd in a systemd scope failed: starting it directly"
+                );
+                child = direct(program, args, &client.socket).map_err(|e| {
+                    CoreError::Backend(format!("starting {}: {e}", program.display()))
+                })?;
+            }
+        }
         // Reap it if it exits early; otherwise it outlives us by design.
         std::thread::spawn(move || {
             let _ = child.wait();

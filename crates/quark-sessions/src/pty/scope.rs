@@ -177,16 +177,30 @@ pub fn ptyd_unit_name(socket: &std::path::Path) -> String {
     )
 }
 
+/// How waiting for a scope unit ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeWait {
+    /// The unit became active: the program runs in the scope.
+    Active,
+    /// The child exited before the unit ever became active: scope
+    /// creation failed and the program never started, so the caller
+    /// may safely start it directly instead.
+    ExitedBeforeActive,
+    /// The child is still running but the unit did not become active
+    /// in time: keep the child, drop only the scope bookkeeping.
+    Timeout,
+}
+
 /// Waits until `unit`'s scope is active, or `child` exits, or `timeout`
-/// passes. `systemd-run` execs the program at once and only then asks
-/// the manager for the scope, so without this a kill could run before
-/// the unit exists. Every `systemctl` call is time-limited.
-pub fn wait_active(unit: &str, child: &mut std::process::Child, timeout: Duration) -> bool {
+/// passes. `systemd-run` only execs the program once the manager has
+/// the unit, so a kill issued before that would find no unit, and a
+/// child that exits before the unit appears never ran the program.
+/// Activity is checked before exit each round, so a program that
+/// starts and ends in the same instant still counts as scoped.
+/// Every `systemctl` call is time-limited.
+pub fn wait_for_scope(unit: &str, child: &mut std::process::Child, timeout: Duration) -> ScopeWait {
     let deadline = Instant::now() + timeout;
     loop {
-        if child.try_wait().ok().flatten().is_some() {
-            return false;
-        }
         if run_with_timeout(
             "systemctl",
             &[
@@ -199,10 +213,13 @@ pub fn wait_active(unit: &str, child: &mut std::process::Child, timeout: Duratio
         .map(|status| status.success())
         .unwrap_or(false)
         {
-            return true;
+            return ScopeWait::Active;
+        }
+        if child.try_wait().ok().flatten().is_some() {
+            return ScopeWait::ExitedBeforeActive;
         }
         if Instant::now() >= deadline {
-            return false;
+            return ScopeWait::Timeout;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -259,17 +276,21 @@ pub fn child_pids(_parent: rustix::process::Pid) -> Vec<rustix::process::Pid> {
 /// reliably reach the program in systemd 249 (the scope reports no
 /// MainPID), so this is the primary path; `kill_scope` is the backup.
 pub fn kill_scoped_program(wrapper: rustix::process::Pid, signal: rustix::process::Signal) -> bool {
-    let children = child_pids(wrapper);
-    if children.is_empty() {
-        // systemd-run --scope execs the program in place on systemd 249,
-        // so the child held here *is* the program, leading its own
-        // session and process group.
-        return kill_process_group(wrapper, signal).is_ok();
+    // `systemd-run --scope` execs the program in place on systemd 249
+    // (and `setsid -c` keeps it a session leader), so the child held
+    // here *is* the program, leading its own session and process
+    // group; its children inherit that group. Signal that group
+    // first: signalling groups named after the children would hit
+    // groups that do not exist and miss the worker entirely.
+    if kill_process_group(wrapper, signal).is_ok() {
+        return true;
     }
-    for child in children {
-        let _ = rustix::process::kill_process_group(child, signal);
-    }
-    true
+    // Only if the wrapper's group is not the program's (a build of
+    // systemd-run that forks and waits) try the children, and only
+    // report success when a signal actually landed.
+    child_pids(wrapper)
+        .into_iter()
+        .any(|child| kill_process_group(child, signal).is_ok())
 }
 
 /// Spawns `program` with `args`, waiting at most `timeout`. Returns the
@@ -382,18 +403,34 @@ mod tests {
     }
 
     #[test]
-    fn wait_active_is_false_for_a_unit_that_never_appears() {
+    fn wait_for_scope_times_out_for_a_unit_that_never_appears() {
         let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .unwrap();
-        assert!(!wait_active(
-            "quark-scope-no-such-unit-xyz",
-            &mut child,
-            Duration::from_millis(200)
-        ));
+        assert_eq!(
+            wait_for_scope(
+                "quark-scope-no-such-unit-xyz",
+                &mut child,
+                Duration::from_millis(200)
+            ),
+            ScopeWait::Timeout
+        );
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn wait_for_scope_reports_a_child_that_exits_before_any_unit() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        assert_eq!(
+            wait_for_scope(
+                "quark-scope-no-such-unit-xyz",
+                &mut child,
+                Duration::from_secs(2)
+            ),
+            ScopeWait::ExitedBeforeActive
+        );
     }
 
     #[test]

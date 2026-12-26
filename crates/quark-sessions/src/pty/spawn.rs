@@ -52,7 +52,7 @@ pub fn spawn(spec: &SessionSpec, scope: Option<&str>) -> std::io::Result<Spawned
             Vec::new(),
         ),
     };
-    if scope.is_some() && !resolvable(&program) {
+    if scope.is_some() && !resolvable(&program, &spec.cwd, &spec.env) {
         // systemd-run checks the executable itself and exits 1 at once,
         // which would surface as a session that exited 1 instead of the
         // start failure a direct spawn reports. Check first, so the
@@ -124,16 +124,25 @@ pub fn spawn(spec: &SessionSpec, scope: Option<&str>) -> std::io::Result<Spawned
         Err(e) => return Err(e),
     };
     // A scoped start only counts once the unit is actually active:
-    // `systemd-run` execs before the manager creates it, so a kill
-    // issued in between would find no unit. When the wait fails the
-    // session still runs (under `setsid`, so process-group kills work);
-    // only the scope backup is dropped.
-    let scoped = match (scoped, scope) {
-        (true, Some(unit)) => {
-            super::scope::wait_active(unit, &mut child, super::scope::UNIT_TIMEOUT)
+    // `systemd-run` execs only once the manager has the unit, so a
+    // kill issued in between would find no unit. A child that exits
+    // before the unit appears never ran the program (scope creation
+    // failed after `systemd-run` spawned), so retry directly rather
+    // than hand back an exited child as a session. A child still
+    // running past the wait keeps running, under `setsid`, so
+    // process-group kills work; only the scope backup is dropped.
+    let mut scoped = scoped;
+    if let (true, Some(unit)) = (scoped, scope) {
+        match super::scope::wait_for_scope(unit, &mut child, super::scope::UNIT_TIMEOUT) {
+            super::scope::ScopeWait::Active => {}
+            super::scope::ScopeWait::ExitedBeforeActive => {
+                tracing::warn!("starting in a systemd scope failed: starting the program directly");
+                child = build(false)?.spawn()?;
+                scoped = false;
+            }
+            super::scope::ScopeWait::Timeout => scoped = false,
         }
-        _ => scoped,
-    };
+    }
     // The command holds the last copies of the terminal's program side;
     // drop them so reads on the master end once the program exits.
     drop(slave);
@@ -144,8 +153,15 @@ pub fn spawn(spec: &SessionSpec, scope: Option<&str>) -> std::io::Result<Spawned
     })
 }
 
-/// Whether `program` names an executable file, by path or by `PATH`.
-fn resolvable(program: &str) -> bool {
+/// Whether `program` names an executable file, by path or by `PATH`,
+/// resolved the way the direct spawn would: a relative path against
+/// the session's working directory, and `PATH` from the session's
+/// environment when it sets one.
+fn resolvable(
+    program: &str,
+    cwd: &std::path::Path,
+    env: &std::collections::BTreeMap<String, String>,
+) -> bool {
     let executable = |p: &std::path::Path| -> bool {
         p.is_file()
             && std::fs::metadata(p)
@@ -153,10 +169,18 @@ fn resolvable(program: &str) -> bool {
                 .unwrap_or(false)
     };
     if program.contains('/') {
-        return executable(std::path::Path::new(program));
+        let path = std::path::Path::new(program);
+        return if path.is_absolute() {
+            executable(path)
+        } else {
+            executable(&cwd.join(path))
+        };
     }
-    std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).any(|dir| executable(&dir.join(program))))
+    let path = env
+        .get("PATH")
+        .map(|v| std::ffi::OsString::from(v))
+        .or_else(|| std::env::var_os("PATH"));
+    path.map(|path| std::env::split_paths(&path).any(|dir| executable(&dir.join(program))))
         .unwrap_or(false)
 }
 
@@ -179,9 +203,41 @@ mod tests {
 
     #[test]
     fn resolvable_finds_paths_and_path_names() {
-        assert!(resolvable("/bin/sh"));
-        assert!(!resolvable("/definitely/not/a/program"));
-        assert!(resolvable("sh"));
-        assert!(!resolvable("definitely-not-a-program-quark"));
+        let env: std::collections::BTreeMap<String, String> = Default::default();
+        assert!(resolvable("/bin/sh", std::path::Path::new("."), &env));
+        assert!(!resolvable(
+            "/definitely/not/a/program",
+            std::path::Path::new("."),
+            &env
+        ));
+        assert!(resolvable("sh", std::path::Path::new("."), &env));
+        assert!(!resolvable(
+            "definitely-not-a-program-quark",
+            std::path::Path::new("."),
+            &env
+        ));
+    }
+
+    #[test]
+    fn resolvable_uses_the_session_cwd_and_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("worker");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env: std::collections::BTreeMap<String, String> = Default::default();
+        // A relative path resolves against the session's cwd, not
+        // the supervisor's.
+        assert!(resolvable("./worker", dir.path(), &env));
+        assert!(!resolvable("./worker", std::path::Path::new("/"), &env));
+        // A session PATH finds programs the supervisor's PATH lacks.
+        let mut session_env: std::collections::BTreeMap<String, String> = env.clone();
+        session_env.insert("PATH".into(), dir.path().to_string_lossy().into_owned());
+        assert!(resolvable(
+            "worker",
+            std::path::Path::new("/"),
+            &session_env
+        ));
+        assert!(!resolvable("worker", std::path::Path::new("/"), &env));
     }
 }
