@@ -130,10 +130,12 @@ async fn main() {
                         std::process::exit(2);
                     }
                 };
-            // The caller bounds this too; the bound here keeps a stuck git
-            // from holding the link past it.
+            // The caller bounds this too (90 s through the link); the
+            // relay's bound is shorter, so its own "timed out" answer
+            // reaches the caller instead of the caller's limit firing
+            // first.
             let answer = match tokio::time::timeout(
-                std::time::Duration::from_secs(120),
+                std::time::Duration::from_secs(60),
                 quark_relay::worktree::run(&req),
             )
             .await
