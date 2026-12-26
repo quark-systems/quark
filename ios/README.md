@@ -25,9 +25,11 @@ CI (`.github/workflows/ios.yml`) runs them on an iPhone and an iPad and keeps th
 
 - **Sign-in.** The system's sign-in sheet opens `/v1/auth/github/start` with PKCE and comes back
   to `quark://signed-in`. The refresh token is in the Keychain, on this device only.
-- **Another address.** A Quark someone runs themselves (`quarkd --hosted-listen`) needs no sign-in: whoever reaches it
-  can use it. It takes `https`, or `http` with a Tailscale machine's full name (`QuarkAddress`); App Transport Security
-  in `Quark-Info.plist` allows the same. A connection is one or the other (`Home.isDirect`).
+- **Another address.** A Quark someone runs themselves (`quarkd --hosted-listen`) that checks no caller, or leaves it to
+  a private network such as Tailscale: whoever reaches it can use it ([hosted
+  listener](../docs/engine/hosted-listener.md)). It takes `https`, or `http` with a Tailscale machine's full name
+  (`QuarkAddress`); App Transport Security in `Quark-Info.plist` allows the same. A connection is one or the other
+  (`Home.isDirect`).
 - **Tokens** travel in headers, never in a URL. Requests use `URLSession.quark`, which keeps
   nothing on disk.
 - **Live updates.** One WebSocket on `/v1/events` while the app is on screen. `EventFollower`
