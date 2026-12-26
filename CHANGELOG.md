@@ -31,6 +31,10 @@ page lists every merged pull request.
 
 ### Added
 
+- Quark Cloud's container images are now built once a night for `main` (plus `v*` releases, `hotfix/**` branches
+  and hand-started runs) instead of on every push. Deploying a commit of `main` that has no images yet now
+  stops at once and says to start the Images workflow by hand on `main` (about 20 minutes) or deploy the
+  newest commit that already has images.
 - Groundwork for the iPhone and iPad app: a message or an answer sent again after a lost connection arrives once, and one
   sent to a sleeping Quark Cloud runtime can wait for it to wake.
 - Quark Cloud on Kubernetes keeps a running copy of each runtime's state in object storage. A runtime that crashes comes

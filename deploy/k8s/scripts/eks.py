@@ -52,7 +52,8 @@ merged since the release before. It is kept in the ConfigMap quark-cloud/quark-c
 quark-control (QUARK_CONTROL_RELEASE), which records every release and serves them at /v1/releases.
 
 Images: built only by CI (.github/workflows/images.yml) in the public repo, never here, and the same for every
-deployment: a deployment's own settings reach Quark at run time. For each commit CI publishes
+deployment: a deployment's own settings reach Quark at run time. Main is built once a night (plus v* releases,
+hotfix/* branches and hand-started runs), not on every push. For a built commit CI publishes
 ghcr.io/<QUARK_IMAGE_REPO>/<name>:sha-<commit> (multi-arch), scans it with Trivy, signs it with cosign (keyless,
 GitHub OIDC) and attests its build provenance and SBOM. Deploys pull those digests, check the signature, and mirror
 them into ECR. QUARK_IMAGE_REPO (default quark-systems/quark) names another repo's images, for a fork. A --hotfix
@@ -451,7 +452,8 @@ def push_key(inst: Instance, a: argparse.Namespace) -> None:
 #
 # Nothing is built on the operator's machine. For the commit being deployed, CI publishes each image as
 # ghcr.io/<IMAGE_REPO>/<name>:sha-<commit>, a multi-arch index, signed keylessly by that workflow on main, a v* tag or
-# a hotfix/* branch. This checks the signature, then copies the index by digest into the cluster's ECR (atelet pulls
+# a hotfix/* branch (main once a night, plus hand-started runs, not on every push). This checks the signature, then
+# copies the index by digest into the cluster's ECR (atelet pulls
 # actor images from ECR, and ECR keeps a deployment independent of GHCR). The cluster checks the same signature again
 # when it starts a pod (image_policy).
 
@@ -529,11 +531,21 @@ def wait_for_published(commit: str) -> dict[str, str]:
         missing = ", ".join(n for n, d in found.items() if not d) or "signatures"
         page = f"https://github.com/{IMAGE_REPO}/actions/workflows/images.yml"
         if not runs:
-            sys.exit(f"no published images for {commit[:12]} ({missing}) and no images run for it: run the Images "
-                     f"workflow on its branch ({page}), or deploy a commit CI has published")  # fmt: skip
+            # No run means nothing is coming: main is only built once a night.
+            # Stop at once instead of waiting out IMAGES_WAIT for a run that
+            # was never started. A hand run builds main's newest commit, so it
+            # only helps when this commit is still that tip.
+            sys.exit(f"no published images for {commit[:12]} ({missing}) and no Images run for it. "
+                     f"Start the Images workflow by hand on main ({page}: Actions -> Images -> Run workflow, "
+                     f"or `gh workflow run images.yml --ref main`) and wait about 20 minutes for it to publish, "
+                     f"or deploy the newest commit that already has images (an earlier commit on origin/main "
+                     f"with sha-<commit> images for all four)")  # fmt: skip
         if all(r.get("status") == "completed" for r in runs):
             sys.exit(
-                f"the images run for {commit[:12]} finished without publishing {missing}: {runs[0].get('html_url', page)}"
+                f"the images run for {commit[:12]} finished without publishing {missing}: {runs[0].get('html_url', page)}. "
+                f"Open that run first and see why it stopped (a Trivy scan can stop an image unsigned, before it "
+                f"is published) before starting another. If it was a transient failure, start the Images workflow "
+                f"by hand on main and wait about 20 minutes, or deploy the newest commit that already has images"
             )
         if time.monotonic() > deadline:
             sys.exit(f"gave up waiting for CI to publish {missing} for {commit[:12]}: {page}")

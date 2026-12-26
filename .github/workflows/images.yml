@@ -10,21 +10,34 @@
 # Each is built natively for linux/amd64 and linux/arm64, pushed by digest to ghcr.io/<owner>/<repo>/<image>, joined
 # into one multi-arch index tagged sha-<commit> (plus main, or the release tag), scanned with Trivy (a fixable
 # critical finding stops it unsigned), then signed keylessly with cosign and given SLSA build provenance and a
-# CycloneDX SBOM as GitHub attestations. Pull requests that touch an image build it without pushing.
+# CycloneDX SBOM as GitHub attestations.
+#
+# Main is built once a night (plus releases and on request), not on every push: the four images for two
+# architectures cost about 37 machine minutes a run. The nightly run first checks whether main's newest
+# commit already has sha-<commit> images for all four (.github/scripts/images-needed.sh); if it does not, or
+# the check is unclear, it builds. Runs started by a v* tag, a hotfix/** branch or a person always build.
+# There is deliberately no input to build an older commit by hand: cosign's identity and the SLSA provenance
+# are bound to the run's ref and sha (github.workflow_ref / the OIDC token's sha), so a hand run checking
+# out an older commit would attest the newest commit instead of the one built. Runs on main (nightly and
+# by hand) share one concurrency group and go one after another, so the moving `main` tag is never sent
+# back by an overlapping run.
 name: Images
 
 on:
+  schedule:
+    - cron: "17 3 * * *" # nightly, 03:17 UTC
   push:
-    branches: [main, "hotfix/**"] # scripts/eks.py --hotfix accepts images signed from a hotfix/* branch
+    branches: ["hotfix/**"] # scripts/eks.py --hotfix accepts images signed from a hotfix/* branch
     tags: ["v*"]
   workflow_dispatch:
 
 permissions: {}
 
-# Main only, and not piled up: one running, the newest waiting, older
-# waiting runs dropped. Hotfix, tag and hand runs get a group of their own.
+# Runs on main (nightly and by hand) share one group and go one after
+# another, never cancelling each other, so `main` is never moved back by an
+# overlapping run. Tags and hotfix branches each get a group of their own.
 concurrency:
-  group: images-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+  group: images-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
   cancel-in-progress: false
 
 env:
@@ -33,8 +46,42 @@ env:
   TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 # trivy_0.77.0_Linux-64bit.tar.gz
 
 jobs:
+  # Always runs: a skipped job would skip `build` and `publish` with it.
+  # Only the nightly run checks for published images; everything else
+  # (a tag, a hotfix, a hand run) answers needed=true at once. If the
+  # check itself fails, `needed` stays unset and `build` still runs.
+  gate:
+    name: check whether main already has images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      needed: ${{ steps.decide.outputs.needed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'schedule'
+        with:
+          persist-credentials: false
+
+      - name: Decide whether to build ${{ github.sha }}
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REGISTRY: ${{ env.REGISTRY }}
+        run: |
+          if [ "$EVENT_NAME" != schedule ]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          bash .github/scripts/images-needed.sh "${{ github.sha }}"
+
   build:
     name: build ${{ matrix.image }} (${{ matrix.arch }})
+    needs: [gate]
+    # !cancelled() keeps a failed gate from blocking the build; only an
+    # explicit needed=false (nightly, all four already published) skips it.
+    if: ${{ !cancelled() && needs.gate.outputs.needed != 'false' }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 150
     permissions:
@@ -143,8 +190,8 @@ jobs:
 
   publish:
     name: publish ${{ matrix.image }}
-    if: github.event_name != 'pull_request'
     needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
