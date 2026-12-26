@@ -114,7 +114,23 @@ fn fallback_script(exe: &Path, dir: &Path, command: &str, extra: &str, program: 
          \tcase $_d in '' ) _d=. ;; esac\n\
          \tcase $_d in {dir_q} | {dir_q}/ ) continue ;; esac\n\
          \tif [ -f \"$_d/{program}\" ] && [ -x \"$_d/{program}\" ]; then\n\
-         \t\tif head -c 200 \"$_d/{program}\" 2>/dev/null | grep -q 'keyring prompt'; then continue; fi\n\
+         \t\t# Another Quark's script, not the real program: a shim\n\
+         \t\t# directory always has a bash-env file, and its scripts\n\
+         \t\t# name the keyring prompt in their first lines. Shell\n\
+         \t\t# builtins only, so this works when head or grep is not\n\
+         \t\t# on PATH either.\n\
+         \t\t_skip=0\n\
+         \t\tif [ -f \"$_d/bash-env\" ]; then _skip=1; fi\n\
+         \t\tif [ $_skip -eq 0 ]; then\n\
+         \t\t\texec 3< \"$_d/{program}\" 2>/dev/null || _skip=1\n\
+         \t\t\t_n=0\n\
+         \t\t\twhile [ $_n -lt 3 ] && IFS= read -r _line <&3; do\n\
+         \t\t\t\tcase $_line in *'keyring prompt'*) _skip=1; break ;; esac\n\
+         \t\t\t\t_n=$((_n + 1))\n\
+         \t\t\tdone\n\
+         \t\t\texec 3<&- 2>/dev/null\n\
+         \t\tfi\n\
+         \t\tif [ $_skip -eq 1 ]; then continue; fi\n\
          \t\tIFS=$_old; {bus}exec \"$_d/{program}\" \"$@\"\n\
          \tfi\n\
          done\n\
@@ -358,21 +374,16 @@ fn global_options(args: &[OsString]) -> (Vec<OsString>, Option<String>) {
     (out, None)
 }
 
-/// Whether a subcommand can ever need a credential helper. Only a small,
-/// plainly local set is named: anything else (including a subcommand this
-/// does not know) is looked up, so a helper is never missed. The lookup
-/// is one `git config` child; measured on this host at about half a
-/// millisecond against `git status` itself, so it is kept for every other
-/// command rather than guessing wider.
+/// Whether a subcommand can ever need a credential helper. Every
+/// subcommand is looked up: even plainly local ones (`show`, `diff`,
+/// `log`) can fetch missing objects from a promisor remote in a partial
+/// clone, and a missed helper there would run `gh` with the original
+/// session bus. The lookup is one `git config` child, measured on this
+/// host at about half a millisecond against `git status` itself, so it
+/// is kept for every subcommand. Only an invocation with no subcommand
+/// (`git --version`, bare `git -C …`) needs no helper.
 fn needs_helpers(subcommand: &Option<String>) -> bool {
-    // No subcommand (`git --version`, bare `git -C …`) needs no helper;
-    // every subcommand but the plainly local set is looked up.
-    subcommand.as_deref().is_some_and(|s| {
-        !matches!(
-            s,
-            "status" | "log" | "diff" | "show" | "rev-parse" | "branch" | "ls-files"
-        )
-    })
+    subcommand.is_some()
 }
 
 /// What to add to `helpers` so that the ones that run `gh` by its absolute
@@ -549,20 +560,9 @@ mod tests {
     }
 
     #[test]
-    fn only_plainly_local_commands_skip_the_helper_lookup() {
-        for local in [
-            "status",
-            "log",
-            "diff",
-            "show",
-            "rev-parse",
-            "branch",
-            "ls-files",
-        ] {
-            assert!(!needs_helpers(&Some(local.to_string())), "{local}");
-        }
-        for other in ["fetch", "clone", "push", "pull", "credential", "config", ""] {
-            assert!(needs_helpers(&Some(other.to_string())), "{other}");
+    fn every_subcommand_looks_up_helpers() {
+        for sub in ["status", "log", "diff", "show", "fetch", "clone", ""] {
+            assert!(needs_helpers(&Some(sub.to_string())), "{sub}");
         }
         assert!(!needs_helpers(&None));
     }

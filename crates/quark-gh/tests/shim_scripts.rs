@@ -131,6 +131,45 @@ fn only_the_scripts_on_path_gives_127_not_a_loop() {
 }
 
 #[test]
+fn two_shim_directories_do_not_find_each_other() {
+    // With quarkd gone and two Quark homes on PATH, the fallback must
+    // skip the other shim (by its bash-env file / marker, with shell
+    // builtins only) and reach the real program, not loop.
+    let (d1, shims1) = install_with_exe(Path::new("/nonexistent/quarkd-a"));
+    let (_d2, shims2) = install_with_exe(Path::new("/nonexistent/quarkd-b"));
+    let tmp = tempfile::tempdir().unwrap();
+    fake(tmp.path(), "gh", 42);
+    let path = format!(
+        "{}:{}:{}",
+        shims1.display(),
+        shims2.display(),
+        tmp.path().join("bin").display()
+    );
+    for program in ["gh"] {
+        let out = Command::new("/usr/bin/timeout")
+            .args([
+                "5",
+                &shims1.join(program).display().to_string(),
+                "auth token",
+            ])
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", std::env::temp_dir())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(42), "{program}");
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .contains("bus=disabled:"),
+            "{program} must stay off the session bus"
+        );
+    }
+    let _ = d1;
+}
+
+#[test]
 fn the_scripts_are_plain_sh() {
     let (_dir, shims) = install_with_exe(Path::new("/nonexistent/quarkd"));
     for program in ["gh", "git", "bash-env"] {
