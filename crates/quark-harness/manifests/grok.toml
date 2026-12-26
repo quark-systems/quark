@@ -17,6 +17,8 @@ discovery = "grok models"
 argv = ["grok", "--always-approve", "{prompt}"]
 optional = [["--model", "{model}"], ["--reasoning-effort", "{effort}"]]
 prompt_via = "argv"
+dash_prompt = "Task:"
+# Not confirmed: the Grok Build CLI reference (docs.x.ai/build/cli/reference) lists no positional prompt and does not document `--`, so `--` is not assumed.
 
 [account]
 env = "GROK_HOME"

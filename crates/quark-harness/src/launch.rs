@@ -183,7 +183,16 @@ pub fn resume_argv(m: &HarnessManifest, vars: &LaunchVars) -> Option<Vec<String>
         return None;
     }
     let mut out = argv(m, vars);
-    out.extend(m.launch.resume.iter().cloned());
+    // The resume flags must come before a `--` put in front of a
+    // dash-leading brief: after `--` they would be message text, not
+    // options, and the conversation would not be resumed. (No built-in
+    // manifest combines `dash_prompt = "separator"` with `resume`, but
+    // a person's own may.)
+    if let Some(at) = out.iter().position(|a| a == "--") {
+        out.splice(at..at, m.launch.resume.iter().cloned());
+    } else {
+        out.extend(m.launch.resume.iter().cloned());
+    }
     Some(out)
 }
 
@@ -195,11 +204,62 @@ fn fill_argv(m: &HarnessManifest, template: &[String], vars: &LaunchVars) -> Vec
             .map(|a| vars.fill(a))
             .collect::<Option<Vec<_>>>()
     });
-    head.iter()
+    let mut out: Vec<String> = head
+        .iter()
         .filter_map(|a| vars.fill(a))
         .chain(optional.flatten())
         .chain(tail.iter().filter_map(|a| vars.fill(a)))
-        .collect()
+        .collect();
+    // A brief that is a bare positional argument (`{prompt}` on its own) and
+    // starts with a dash (`- fix this`, `--help`, `--` itself) would be read
+    // as an option by the agent's parser. The manifest says how to keep it
+    // one argument (`launch.dash_prompt`, defaulting to the neutral first
+    // line `Task:` when a person's older manifest omits it): `"separator"`
+    // puts `--` in front,
+    // only for an agent whose parser was confirmed to honour `--` as
+    // end-of-options; any other value is a neutral first line put above the
+    // brief, for agents where `--` was not confirmed (or was shown not to
+    // work). A brief embedded in a flag (`--prompt={prompt}`) is already one
+    // argument, so it is untouched. A plain brief gets neither form, so its
+    // command line is exactly what the manifest says. This covers first
+    // launches, resumes and relaunches, which all go through here.
+    //
+    // The neutral first line applies even when a flag precedes the prompt:
+    // the preceding flag may be a boolean switch (`grok --always-approve
+    // {prompt}`), not one taking the brief as its value, and a prefixed
+    // brief is a harmless value for either. Only the `--` separator needs
+    // the preceding argument not to be a long flag, since a separator
+    // between a value-taking flag and its value would break the flag.
+    if let Some(prompt) = vars.prompt.as_deref().filter(|p| p.starts_with('-')) {
+        if let Some(at) = template.iter().position(|a| a == "{prompt}") {
+            let separator_blocked = m.launch.dash_prompt.as_deref() == Some("separator")
+                && at > 0
+                && template[at - 1].starts_with("--");
+            if !separator_blocked {
+                // The last match: the brief itself may be `--`.
+                if let Some(i) = out.iter().rposition(|a| a == prompt) {
+                    match m.launch.dash_prompt.as_deref() {
+                        Some("separator") => {
+                            if i == 0 || out[i - 1] != "--" {
+                                out.insert(i, "--".into());
+                            }
+                        }
+                        Some(prefix) => {
+                            out[i] = format!("{prefix}\n{prompt}");
+                        }
+                        // No choice in the manifest (a person's older
+                        // one, before the field existed): the neutral
+                        // first line, safe for any parser. Built-in
+                        // manifests all set the field; a test enforces it.
+                        None => {
+                            out[i] = format!("Task:\n{prompt}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -348,6 +408,150 @@ mod tests {
         assert_eq!(
             argv(m, &v),
             ["opencode", "mini", "--standalone", prompt.as_str()]
+        );
+    }
+
+    /// A brief starting with a dash reaches every agent that takes one as
+    /// an argument as one argument, in the right place, in the form its
+    /// manifest chose: after `--` for a confirmed separator, under a
+    /// neutral first line for the others, or inside its
+    /// `--flag={prompt}`. A brief not starting with a dash gets neither.
+    #[test]
+    fn a_dash_leading_brief_is_one_argument_for_every_manifest() {
+        let prompts = [
+            "- fix this",
+            "--help",
+            "--",
+            "- fix this\n--then do that",
+            "--help\nsecond line",
+        ];
+        let mut checked = 0;
+        for m in crate::builtin() {
+            for template in [&m.launch.argv, &m.launch.resume_argv] {
+                let Some(at) = template.iter().position(|a| holds_prompt(a)) else {
+                    continue;
+                };
+                checked += 1;
+                for brief in prompts {
+                    let mut v = vars(Some("p/model"), Some("high"));
+                    v.prompt = Some(brief.into());
+                    v.prompt_file = Some("PROMPT_FILE".into());
+                    v.worker_dir = Some("/w/tools".into());
+                    v.agent_session = Some("ses_1".into());
+                    for a in m.launch.optional.iter().flatten() {
+                        for rest in a.split("env:").skip(1) {
+                            v.env
+                                .insert(rest.split('}').next().unwrap().into(), "set".into());
+                        }
+                    }
+                    let got = fill_argv(m, template, &v);
+                    if template[at] == "{prompt}" {
+                        // A bare prompt must have a confirmed choice in
+                        // the manifest, never a guess in code.
+                        let form = m.launch.dash_prompt.as_deref().unwrap_or_else(|| {
+                            panic!("{}: bare {{prompt}} without dash_prompt", m.id)
+                        });
+                        if form == "separator" {
+                            // The separator sits immediately before the
+                            // brief, which is one argument, unchanged.
+                            let i = got
+                                .iter()
+                                .rposition(|a| a == brief)
+                                .unwrap_or_else(|| panic!("{}: {brief:?} not in {got:?}", m.id));
+                            assert_eq!(got[i - 1], "--", "{}: {brief:?} in {got:?}", m.id);
+                            // For the brief `--` itself the separator and
+                            // the brief are two identical arguments.
+                            let expected = if brief == "--" { 2 } else { 1 };
+                            assert_eq!(got.iter().filter(|a| *a == brief).count(), expected);
+                        } else {
+                            // One argument, under the neutral first line,
+                            // and no `--` was invented for this agent.
+                            let expected = format!("{form}\n{brief}");
+                            assert_eq!(
+                                got.iter().filter(|a| **a == expected).count(),
+                                1,
+                                "{}: {brief:?} in {got:?}",
+                                m.id
+                            );
+                            assert!(!got.iter().any(|a| a == "--"), "{}: {got:?}", m.id);
+                        }
+                    } else {
+                        // Embedded in a flag (`--prompt={prompt}`) or the
+                        // value of a flag: still exactly one argument
+                        // carrying the brief verbatim.
+                        let filled = v.fill(&template[at]).unwrap();
+                        assert!(filled.contains(brief), "{}: {filled:?}", m.id);
+                        assert_eq!(
+                            got.iter().filter(|a| **a == filled).count(),
+                            1,
+                            "{}: {brief:?} in {got:?}",
+                            m.id
+                        );
+                    }
+                }
+                // A plain brief is unchanged: no `--` is added.
+                let mut v = vars(Some("p/model"), Some("high"));
+                v.prompt = Some("do it".into());
+                v.prompt_file = Some("PROMPT_FILE".into());
+                v.worker_dir = Some("/w/tools".into());
+                v.agent_session = Some("ses_1".into());
+                for a in m.launch.optional.iter().flatten() {
+                    for rest in a.split("env:").skip(1) {
+                        v.env
+                            .insert(rest.split('}').next().unwrap().into(), "set".into());
+                    }
+                }
+                let got = fill_argv(m, template, &v);
+                assert!(
+                    !got.iter().any(|a| a == "--"),
+                    "{}: plain brief got a separator: {got:?}",
+                    m.id
+                );
+            }
+        }
+        assert!(checked >= 10, "only {checked} commands take the prompt");
+    }
+
+    /// Grok's prompt follows the boolean `--always-approve`: the prefix
+    /// must still apply, through the public `argv()` path.
+    #[test]
+    fn grok_prefixes_a_dash_leading_brief_after_a_boolean_flag() {
+        let reg = ManifestRegistry::builtin();
+        let mut v = vars(None, None);
+        v.prompt = Some("--help".into());
+        assert_eq!(
+            argv(reg.get("grok").unwrap(), &v).last().unwrap(),
+            "Task:\n--help"
+        );
+    }
+
+    /// A manifest without `dash_prompt` (a person's older one) still
+    /// gets the neutral first line, and a separator manifest's resume
+    /// flags go before the `--`, not after it where they would be
+    /// message text.
+    #[test]
+    fn the_default_prefix_and_resume_before_the_separator() {
+        let reg = ManifestRegistry::builtin();
+        let mut m = (**reg.get("omp").unwrap()).clone();
+        let mut v = vars(None, None);
+        v.prompt = Some("- fix this".into());
+        m.launch.dash_prompt = None;
+        assert_eq!(argv(&m, &v).last().unwrap(), "Task:\n- fix this");
+        m.launch.dash_prompt = Some("separator".into());
+        m.launch.resume = vec!["--continue".into()];
+        let got = resume_argv(&m, &v).unwrap();
+        assert_eq!(
+            got.windows(3)
+                .find(|w| w[0] == "--continue")
+                .map(|w| w.to_vec()),
+            Some(vec!["--continue".into(), "--".into(), "- fix this".into()]),
+            "{got:?}"
+        );
+        // A plain brief: the resume flag still goes last, as before.
+        v.prompt = Some("do it".into());
+        assert_eq!(
+            resume_argv(&m, &v).unwrap().windows(2).last().unwrap(),
+            ["do it", "--continue"]
         );
     }
 

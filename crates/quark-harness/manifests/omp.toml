@@ -19,6 +19,8 @@ catalog_format = "json"
 argv = ["omp", "--auto-approve", "--cwd", "{cwd}", "{prompt}"]
 optional = [["--model", "{model}"], ["--thinking", "{effort}"]]
 prompt_via = "argv"
+dash_prompt = "separator"
+# Confirmed: Oh My Pi 19.8.14, src/cli/args.ts:210-213 and 274-275: "`--` ends option parsing ... everything after it is a literal message."
 
 [launch.env]
 OMP_SKIP_SETUP = "1"

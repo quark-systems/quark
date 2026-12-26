@@ -144,6 +144,19 @@ pub struct Launch {
     /// the agent is ready).
     #[serde(default = "default_prompt_via")]
     pub prompt_via: String,
+    /// How a brief that starts with a dash is kept from being read as an
+    /// option when it goes out as a standalone `{prompt}` argument: the
+    /// string `"separator"` puts `--` in front of it (only for an agent
+    /// whose parser was confirmed to treat `--` as end-of-options), or
+    /// any other string is put on a neutral first line above the brief,
+    /// so the argument no longer starts with a dash. Optional: a
+    /// manifest that omits it (for example one a person wrote before the
+    /// field existed) gets the neutral first line `Task:`, which is safe
+    /// for any parser. Flag-embedded (`--prompt={prompt}`) and pasted
+    /// briefs need none. The built-in manifests all set it; a test
+    /// enforces that, so a built-in never relies on the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash_prompt: Option<String>,
     /// Arguments added to continue the agent's latest conversation in its
     /// working directory, such as Claude Code's `["--continue"]`; empty
     /// when the harness cannot.
