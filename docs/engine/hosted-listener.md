@@ -49,11 +49,11 @@ check as well, the gateway would forward the ID token (for example as
 `--hosted-oidc-audience`, `--hosted-oidc-header x-forwarded-id-token` and
 `--hosted-oidc-email <owner>`.
 
-The desktop app adds a hosted listener as *Another address*: over `https`, or over
-plain `http` when it is a Tailscale name (`http://<machine>.<tailnet>.ts.net:<port>`),
-since Tailscale encrypts that traffic. Everyone the tailnet lets reach the port can
+The desktop app and the iPhone and iPad app add a hosted listener as *Another
+address*: over `https`, or over plain `http` when it is a Tailscale name
+(`http://<machine>.<tailnet>.ts.net:<port>`), since Tailscale encrypts that traffic. Everyone the tailnet lets reach the port can
 use that Quark, unless it checks tokens as above.
 
-Native clients (QuarkBar, the CLI, iOS) cannot pass a browser sign-in proxy.
+Native clients (QuarkBar, the CLI, iPhone and iPad) cannot pass a browser sign-in proxy.
 They reach hosted workspaces once quark8s ships device pairing (its Q12 to
 Q14); see the client connections design.
