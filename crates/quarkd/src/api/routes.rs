@@ -1483,15 +1483,20 @@ fn permission_engine_answer(d: &quark_systems::Decision, answer: &str) -> Result
                 "this permission question shows no choices to answer",
             ));
         };
-        decisions
-            .iter()
-            .map(|d| match *d {
-                "once" => "Allow once",
-                "always" => "Allow always",
-                _ => "Reject",
-            })
-            .map(str::to_string)
-            .collect()
+        // Keep the full labels as shown (the `always` one carries its
+        // consequence), so an answer may use them as it did before the
+        // relay sent the decision name; short names are a fallback.
+        quark_supervisor::prompt::permission_original_options(&d.question).unwrap_or_else(|| {
+            decisions
+                .iter()
+                .map(|d| match *d {
+                    "once" => "Allow once",
+                    "always" => "Allow always",
+                    _ => "Reject",
+                })
+                .map(str::to_string)
+                .collect()
+        })
     };
     let original = quark_supervisor::prompt::permission_original_decisions(&d.question)
         .unwrap_or_else(|| {

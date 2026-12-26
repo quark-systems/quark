@@ -127,14 +127,15 @@ pub fn is_permission_key(key: &str) -> bool {
 }
 
 /// Whether a hold id (`<task>:<key>`, as a worker question's engine id)
-/// names a harness permission request. The key is the last segment: a
-/// task id may itself contain `:`, a key never does. A bare key (no
-/// `:`) counts too.
+/// names a harness permission request. Only the key counts: the last
+/// segment when there is a `:`, the whole id when there is none. A task
+/// id may itself start with the permission prefix (`opencode-perm-fix`)
+/// and still ask ordinary questions.
 pub fn is_permission_hold_id(hold_id: &str) -> bool {
-    is_permission_key(hold_id)
-        || hold_id
-            .rsplit_once(':')
-            .is_some_and(|(_, key)| is_permission_key(key))
+    match hold_id.rsplit_once(':') {
+        Some((_, key)) => is_permission_key(key),
+        None => is_permission_key(hold_id),
+    }
 }
 
 /// The decision key for a harness permission request.
@@ -362,15 +363,18 @@ pub fn map_permission_options(
     Ok(mapped)
 }
 
-/// The decisions a permission question's `Choices:` list offered, in
-/// order, when `question` is one the supervisor raised for OpenCode.
-/// `None` when it is not (or its choices do not map cleanly).
-pub fn permission_original_decisions(question: &str) -> Option<Vec<&'static str>> {
+/// The choices a permission question's `Choices:` list offered, in
+/// order, when `question` is one the supervisor raised for OpenCode:
+/// each as its decision (`once`, `always` or `reject`) and its full
+/// label as shown. `None` when it is not one (or its choices do not
+/// map cleanly).
+fn permission_choices(question: &str) -> Option<(Vec<&'static str>, Vec<String>)> {
     if !question.contains("OpenCode asks before:") {
         return None;
     }
     let at = question.find("\n\nChoices:")? + "\n\nChoices:".len();
     let mut decisions = Vec::new();
+    let mut labels = Vec::new();
     for line in question[at..].lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -384,11 +388,26 @@ pub fn permission_original_decisions(question: &str) -> Option<Vec<&'static str>
             return None;
         }
         decisions.push(decision_for_label(label.trim())?);
+        labels.push(label.trim().to_string());
     }
     if decisions.len() < 2 || !decisions.contains(&"reject") {
         return None;
     }
-    Some(decisions)
+    Some((decisions, labels))
+}
+
+/// The decisions a permission question's `Choices:` list offered, in
+/// order, when `question` is one the supervisor raised for OpenCode.
+/// `None` when it is not (or its choices do not map cleanly).
+pub fn permission_original_decisions(question: &str) -> Option<Vec<&'static str>> {
+    permission_choices(question).map(|(decisions, _)| decisions)
+}
+
+/// The full labels a permission question's `Choices:` list showed, in
+/// order, as [`PermissionPrompt::decision`] accepts them.
+/// `None` when `question` is not a permission question.
+pub fn permission_original_options(question: &str) -> Option<Vec<String>> {
+    permission_choices(question).map(|(_, labels)| labels)
 }
 
 /// `text` without surrounding quotes or one final full stop, for an
@@ -1110,6 +1129,8 @@ Antigravity CLI requires permission to read, edit, and execute files here.
         assert!(is_permission_hold_id("fix-login:opencode-perm-per_1"));
         assert!(is_permission_hold_id("a:b:opencode-perm-per_1"));
         assert!(!is_permission_hold_id("fix-login:flag"));
+        // A task named after the prefix is still an ordinary question.
+        assert!(!is_permission_hold_id("opencode-perm-fix:database"));
         assert!(!is_permission_hold_id("opencode-perm")); // no trailing `-<id>`
         assert_eq!(p.decisions, ["once", "always", "reject"]);
         assert!(p.options[1].starts_with("Allow always"));

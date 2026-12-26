@@ -2298,3 +2298,115 @@ async fn an_unrewritten_permission_question_still_sends_the_decision_name() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(engine_answers(&h)[0].1, "once");
 }
+
+#[tokio::test]
+async fn an_unrewritten_permission_question_accepts_every_shown_form() {
+    // The full `always` label, as the question shows it.
+    let always_label =
+        "Allow always — saves an approval for this project, so OpenCode does not ask again for these";
+    for (i, (answer, want)) in [
+        ("Allow once", "once"),
+        (always_label, "always"),
+        ("Reject", "reject"),
+        ("1. Allow once", "once"),
+        (&format!("2. {always_label}")[..], "always"),
+        ("3. Reject", "reject"),
+        ("Allow always", "always"),
+        ("2", "always"),
+        ("always", "always"),
+        ("once", "once"),
+        ("reject", "reject"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (h, _pid, did) = permission_decision(&format!("per_form_{i}"), None).await;
+        let (status, _) =
+            answer_permission(&h, &did, json!({"answer": answer, "answered_by": "matt"})).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(engine_answers(&h)[0].1, want, "{answer}");
+    }
+    // `always` from the coordinator and with a rule stay refused, as do
+    // sentences and prefixes, even unrewritten.
+    let (h, _pid, did) = permission_decision("per_form_coord", None).await;
+    let (status, _) = answer_permission(
+        &h,
+        &did,
+        json!({"answer": "always", "answered_by": "coordinator"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    still_open(&h, &did).await;
+    let (h, _pid, did) = permission_decision("per_form_rule", None).await;
+    let (status, _) = answer_permission(
+        &h,
+        &did,
+        json!({"answer": "always", "answered_by": "matt", "make_rule": "always allow"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    still_open(&h, &did).await;
+}
+
+#[tokio::test]
+async fn an_ordinary_question_of_a_task_named_opencode_perm_fix_reaches_the_user() {
+    // The task id starts with the permission prefix, but the key
+    // (`database`) is ordinary: the question must be framed and answered
+    // as any other, not validated as a permission request.
+    let h = harness().await;
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({"name": "Quark", "workspace_path": "/tmp/quark-ws"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, projects) = call(&h.app, "GET", "/v1/projects", None).await;
+    let pid = projects[0]["id"].as_str().unwrap().to_string();
+    let mut named = task(TaskState::Running);
+    named.id = "opencode-perm-fix".into();
+    h.engine.set_snapshot(FleetSnapshot { tasks: vec![named] });
+    h.projector.refresh_all().await.unwrap();
+    let hold_id = "opencode-perm-fix:database".to_string();
+    h.engine.set_holds(vec![Hold {
+        id: hold_id.clone(),
+        task_id: Some("opencode-perm-fix".into()),
+        question: "Which database?".into(),
+        answer: None,
+        answered_by: None,
+        brief: quarkd::engine::worker_brief("opencode-perm-fix"),
+    }]);
+    h.projector.refresh_all().await.unwrap();
+    let brief = quark_systems::DecisionBrief {
+        options: ["SQLite", "Postgres"]
+            .into_iter()
+            .map(|l| quark_systems::DecisionOption {
+                label: l.to_string(),
+                consequence: None,
+            })
+            .collect(),
+        asked_by: Some("coordinator".into()),
+        ..Default::default()
+    };
+    let d = h
+        .store
+        .ask_from_coordinator(&pid, "database", "Which database?", brief, Some(&hold_id))
+        .unwrap();
+    let (status, answered) = answer_permission(
+        &h,
+        &d.id,
+        json!({"answer": "SQLite", "answered_by": "matt"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    // Framed as an ordinary worker question, not as a permission choice.
+    assert_eq!(
+        engine_answers(&h),
+        vec![(
+            hold_id,
+            "The user was asked: Which database?\nThey answered: SQLite".to_string(),
+            "matt".to_string()
+        )]
+    );
+}
