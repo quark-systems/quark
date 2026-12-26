@@ -200,6 +200,17 @@ describe("connections", () => {
     for (const bad of ["", "http://quark.example.com", "ftp://quark.example.com", "https://"]) expect(parseAddress(bad)).toHaveProperty("problem");
   });
 
+  it("takes plain http for a Tailscale machine's full name, but not for Quark Cloud or a lookalike", async () => {
+    stubStorage();
+    const { parseAddress } = await import("./connections");
+    expect(parseAddress("http://box.tail1234.ts.net:7381/")).toEqual({ address: "http://box.tail1234.ts.net:7381" });
+    expect(parseAddress("HTTP://Box.Tail1234.TS.NET")).toEqual({ address: "http://box.tail1234.ts.net" });
+    expect(parseAddress("http://box.tail1234.ts.net", "cloud")).toHaveProperty("problem");
+    for (const bad of ["http://ts.net", "http://tail1234.ts.net", "http://box.tail1234.ts.net.evil.com", "http://boxts.net", "http://box", "http://100.100.1.2:7381"]) {
+      expect(parseAddress(bad)).toHaveProperty("problem");
+    }
+  });
+
   it("checking a connection says how it is and never moves the window", async () => {
     stubStorage();
     const client = await import("./api/client");

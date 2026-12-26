@@ -389,7 +389,7 @@ function AddDialog({ open, onClose, showing }: { open: boolean; onClose: () => v
       return added.length === 1 ? false : undefined;
     }
     setProblem(null);
-    const p = parseAddress(address);
+    const p = parseAddress(address, kind);
     if ("problem" in p) { setProblem(p.problem); return false; }
     if (kind === "cloud") {
       // Not awaited: the browser may take minutes, and Cancel has to work meanwhile.
