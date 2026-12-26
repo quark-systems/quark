@@ -142,6 +142,99 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// When GitHub is limiting this account, every call in quarkd waits for
+/// the shared hold instead of each trying again and deepening the limit.
+/// A successful call clears it; a limited one sets it from GitHub's own
+/// wait (Retry-After / reset time) when it gives one, else a growing wait.
+#[derive(Debug, Default)]
+struct Throttle {
+    until: Option<Instant>,
+    fails: u32,
+}
+
+fn throttle() -> &'static std::sync::Mutex<Throttle> {
+    static SHARED: OnceLock<std::sync::Mutex<Throttle>> = OnceLock::new();
+    SHARED.get_or_init(|| std::sync::Mutex::new(Throttle::default()))
+}
+
+/// Whether `gh` answered with GitHub limiting requests.
+fn is_rate_limited(a: &Answer) -> bool {
+    if a.ok {
+        return false;
+    }
+    let e = a.stderr.to_ascii_lowercase();
+    e.contains("rate limit")
+        || e.contains("abuse detection")
+        || e.contains("http 429")
+        || e.contains("too many requests")
+}
+
+/// How long to wait after a rate limit, from GitHub's words when it gives
+/// one (`Retry-After: 60`, `X-RateLimit-Reset: <epoch>`, "try again in
+/// 60 seconds"), else growing with the number of limits in a row
+/// (30 s, 60 s, 120 s, capped at 5 min).
+fn rate_limit_wait(stderr: &str, fails: u32) -> Duration {
+    let e = stderr.to_ascii_lowercase();
+    let after_num = |key: &str| -> Option<u64> {
+        let i = e.find(key)? + key.len();
+        e[i..]
+            .trim_start_matches([':', ' ', '"'])
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .ok()
+    };
+    if let Some(secs) = after_num("retry-after") {
+        return Duration::from_secs(secs.max(1));
+    }
+    if let Some(epoch) = after_num("x-ratelimit-reset") {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        return Duration::from_secs(epoch.saturating_sub(now).max(1));
+    }
+    if let Some(rest) = e.split("try again in ").nth(1) {
+        if let Ok(secs) = rest
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<u64>()
+        {
+            return Duration::from_secs(secs.max(1));
+        }
+    }
+    Duration::from_secs((30u64 << fails.min(4)).min(300))
+}
+
+/// Wait out a shared rate-limit hold, if one is set.
+async fn wait_for_throttle() {
+    loop {
+        let wait = throttle()
+            .lock()
+            .unwrap()
+            .until
+            .filter(|u| *u > Instant::now());
+        match wait {
+            Some(u) => tokio::time::sleep(u.saturating_duration_since(Instant::now())).await,
+            None => return,
+        }
+    }
+}
+
+/// Record a call's answer in the shared hold.
+fn record_throttle(a: &Answer) {
+    let mut t = throttle().lock().unwrap();
+    if a.ok {
+        *t = Throttle::default();
+    } else if is_rate_limited(a) {
+        let wait = rate_limit_wait(&a.stderr, t.fails);
+        t.fails += 1;
+        t.until = Some(Instant::now() + wait);
+    }
+}
+
 /// The GitHub CLI, run by quarkd.
 #[derive(Debug, Clone)]
 pub struct Gh {
@@ -187,9 +280,18 @@ impl Gh {
         *self.gate.last.lock().await = None;
     }
 
-    /// Run `gh` with `args` for at most `limit`.
+    /// Run `gh` with `args` for at most `limit`. Background calls wait out
+    /// a shared rate-limit hold first.
     pub async fn run(&self, args: &[&str], limit: Duration) -> Result<Answer, Error> {
         self.run_with(args, None, usize::MAX, limit).await
+    }
+
+    /// As [`Gh::run`], but for what a person asked for by a click: it goes
+    /// first and does not wait out a rate-limit hold. Its answer still
+    /// records one when GitHub is limiting.
+    pub async fn run_now(&self, args: &[&str], limit: Duration) -> Result<Answer, Error> {
+        self.run_with_priority(args, None, usize::MAX, limit, true)
+            .await
     }
 
     /// As [`Gh::run`], with `input` on its stdin, and at most `max` bytes of
@@ -201,6 +303,20 @@ impl Gh {
         max: usize,
         limit: Duration,
     ) -> Result<Answer, Error> {
+        self.run_with_priority(args, input, max, limit, false).await
+    }
+
+    async fn run_with_priority(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        max: usize,
+        limit: Duration,
+        priority: bool,
+    ) -> Result<Answer, Error> {
+        if !priority {
+            wait_for_throttle().await;
+        }
         let trouble = self.gate.trouble().await;
         let mut cmd = Command::new(self.program()?);
         cmd.args(args)
@@ -245,6 +361,7 @@ impl Gh {
         if !answer.ok && lacks_login {
             answer.help = trouble.and_then(|t| self.help(&t));
         }
+        record_throttle(&answer);
         Ok(answer)
     }
 
@@ -483,5 +600,59 @@ fn is_executable(p: &Path) -> bool {
     #[cfg(not(unix))]
     {
         meta.is_file()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn answer(ok: bool, stderr: &str) -> Answer {
+        Answer {
+            ok,
+            stderr: stderr.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rate_limit_wait_uses_githubs_own_wait() {
+        assert_eq!(
+            rate_limit_wait("gh: HTTP 429: Too Many Requests\nRetry-After: 90", 0),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            rate_limit_wait(
+                "API rate limit exceeded for user ID 1; try again in 42 seconds",
+                0
+            ),
+            Duration::from_secs(42)
+        );
+        // No wait named: growing, capped.
+        assert_eq!(
+            rate_limit_wait("HTTP 403: API rate limit exceeded", 0),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            rate_limit_wait("HTTP 403: API rate limit exceeded", 2),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            rate_limit_wait("HTTP 403: API rate limit exceeded", 9),
+            Duration::from_secs(300)
+        );
+        assert!(is_rate_limited(&answer(
+            false,
+            "HTTP 403: API rate limit exceeded for user ID 1"
+        )));
+        assert!(is_rate_limited(&answer(
+            false,
+            "You have triggered an abuse detection mechanism"
+        )));
+        assert!(!is_rate_limited(&answer(
+            false,
+            "HTTP 401: Bad credentials"
+        )));
+        assert!(!is_rate_limited(&answer(true, "rate limit")));
     }
 }

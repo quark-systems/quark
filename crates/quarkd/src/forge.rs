@@ -431,6 +431,9 @@ fn is_app_token_refusal(e: &ForgeError) -> bool {
     matches!(e, ForgeError::Command(m) if m.contains("Resource not accessible by integration"))
 }
 
+/// Comments read for a pull request, with the `updatedAt` read with them.
+type CachedComments = (Option<String>, Vec<PrComment>);
+
 /// GitHub through the `gh` CLI.
 #[derive(Debug, Clone)]
 pub struct GhForge {
@@ -438,6 +441,10 @@ pub struct GhForge {
     repos: std::sync::Arc<Mutex<Option<CachedRepos>>>,
     /// Default branches by `host/owner/repo`; a repository's rarely changes.
     default_branches: std::sync::Arc<Mutex<HashMap<String, String>>>,
+    /// Comments by pull request URL, with the `updatedAt` they were read
+    /// at: a pull request whose `updatedAt` has not moved has the same
+    /// comments, so the three REST lists are not read again.
+    comments: std::sync::Arc<Mutex<HashMap<String, CachedComments>>>,
 }
 
 impl Default for GhForge {
@@ -484,6 +491,7 @@ impl GhForge {
             gh: Gh::new(gh),
             repos: Default::default(),
             default_branches: Default::default(),
+            comments: Default::default(),
         }
     }
 
@@ -828,8 +836,28 @@ impl Forge for GhForge {
         }
         let mut pr = parse_gh_view(&out)?;
         // Comments are a second read: a failure keeps the ones recorded.
+        // `pr view` still runs every time (checks and reviews stay fresh);
+        // only the three comment lists are skipped while `updatedAt` is
+        // unchanged, since GitHub moves it on any new comment or push.
+        let cached = self
+            .comments
+            .lock()
+            .unwrap()
+            .get(url)
+            .filter(|(at, _)| *at == pr.updated_at)
+            .map(|(_, c)| c.clone());
+        if let Some(c) = cached {
+            pr.comments = Some(c);
+            return Ok(pr);
+        }
         match self.comments(url).await {
-            Ok(c) => pr.comments = Some(c),
+            Ok(c) => {
+                self.comments
+                    .lock()
+                    .unwrap()
+                    .insert(url.to_string(), (pr.updated_at.clone(), c.clone()));
+                pr.comments = Some(c);
+            }
             Err(e) => tracing::debug!(pr = url, error = %e, "pull request comments not read"),
         }
         Ok(pr)
@@ -1589,6 +1617,41 @@ mod tests {
         assert_eq!(body["description"].as_str().unwrap().chars().count(), 140);
         assert_eq!(log[4], format!("pr ready {url} --undo"));
         assert!(log[6].contains("-X PUT repos/a/b/pulls/1/reviews/7/dismissals"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unchanged_pull_request_skips_comment_reads() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = dir.path().join("gh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1\" in\n\
+                 pr) echo '{{\"number\":1,\"title\":\"t\",\"state\":\"OPEN\",\"isDraft\":false,\
+                 \"author\":{{\"login\":\"a\"}},\"headRefName\":\"f\",\"baseRefName\":\"main\",\
+                 \"headRefOid\":\"abc\",\"mergeable\":\"MERGEABLE\",\"reviewDecision\":\"\",\
+                 \"additions\":0,\"deletions\":0,\"changedFiles\":0,\
+                 \"createdAt\":\"2026-10-02T00:00:00Z\",\"updatedAt\":\"2026-10-02T01:00:00Z\",\
+                 \"mergedAt\":null,\"closedAt\":null,\"statusCheckRollup\":[],\"reviews\":[]}}';;\n\
+                 api) echo '[]';;\nesac\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = GhForge::new(script.display().to_string());
+        let url = "https://github.com/a/b/pull/1";
+        let first = gh.pull_request(url).await.unwrap();
+        let second = gh.pull_request(url).await.unwrap();
+        assert_eq!(first.comments, Some(vec![]));
+        assert_eq!(second.comments, Some(vec![]));
+        let lines = sent(dir.path());
+        // Before: 2 pr views + 6 api reads. After: 2 pr views + 3 api reads.
+        assert_eq!(lines.iter().filter(|l| l.starts_with("pr ")).count(), 2);
+        assert_eq!(lines.iter().filter(|l| l.starts_with("api ")).count(), 3);
     }
 
     #[test]
