@@ -198,45 +198,57 @@ impl PermissionPrompt {
         q
     }
 
-    /// The harness decision `answer` names, by number, label or the
-    /// decision's own name (`once`, `always`, `reject`). A coordinator
-    /// answering on a person's behalf writes the choice into a longer
-    /// sentence ("They answered: Allow once (…)" ): the first choice
-    /// named there counts, unless it is negated ("Do not allow always")
-    /// or buried in another word ("disallow always").
+    /// The harness decision `answer` names. Only the choice itself
+    /// counts: its number (`1`, `1.`, `1. Allow once`), its exact full
+    /// label, its short name (`Allow once`, `Allow always`, `Reject`)
+    /// or the decision's own name (`once`, `always`, `reject`) — case
+    /// and surrounding spaces, quotes and one final full stop aside.
+    /// A prefix (`allow`) or a sentence naming a choice, however
+    /// plainly, is refused: a refusal must never become a permission.
+    /// `Err` lists the choices.
     pub fn decision(&self, answer: &str) -> Result<&'static str, String> {
-        if let Some(d) = self
-            .decisions
-            .iter()
-            .find(|d| answer.trim().eq_ignore_ascii_case(d))
-        {
+        let a = strip_wrapper(answer.trim());
+        // The decision's own name.
+        if let Some(d) = self.decisions.iter().find(|d| a.eq_ignore_ascii_case(d)) {
             return Ok(d);
         }
-        if let Ok(i) = choose_in(&self.options, answer) {
-            return Ok(self.decisions[i]);
-        }
-        let lower = answer.to_lowercase();
-        let mut best: Option<(usize, usize)> = None; // (position, option index)
-        for (i, option) in self.options.iter().enumerate() {
-            // The choice's first words, as the option is written.
-            let head: String = option
-                .split_whitespace()
-                .take(2)
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase();
-            let mut from = 0;
-            while let Some(at) = lower[from..].find(&head).map(|p| p + from) {
-                if !negated(&lower[..at]) && best.is_none_or(|(pos, _)| at < pos) {
-                    best = Some((at, i));
+        // The choice's number, optionally with its label after it.
+        let digits: String = a.chars().take_while(char::is_ascii_digit).collect();
+        if !digits.is_empty() {
+            let rest = a[digits.len()..].trim_start();
+            if rest.is_empty() || rest.starts_with(['.', ')']) {
+                let n: usize = digits.parse().map_err(|_| self.refusal(answer))?;
+                if (1..=self.options.len()).contains(&n) {
+                    let label = strip_wrapper(rest.trim_start_matches(['.', ')']).trim());
+                    if label.is_empty()
+                        || label.eq_ignore_ascii_case(&self.options[n - 1])
+                        || self.names(n - 1, &label)
+                    {
+                        return Ok(self.decisions[n - 1]);
+                    }
                 }
-                from = at + head.len();
             }
         }
-        if let Some((_, i)) = best {
-            return Ok(self.decisions[i]);
+        // The exact full label or short name.
+        for (i, o) in self.options.iter().enumerate() {
+            if a.eq_ignore_ascii_case(o) || self.names(i, &a) {
+                return Ok(self.decisions[i]);
+            }
         }
-        Err(format!(
+        Err(self.refusal(answer))
+    }
+
+    /// Whether `label` is the short name of choice `i`.
+    fn names(&self, i: usize, label: &str) -> bool {
+        label.eq_ignore_ascii_case(match self.decisions[i] {
+            "once" => "Allow once",
+            "always" => "Allow always",
+            _ => "Reject",
+        })
+    }
+
+    fn refusal(&self, answer: &str) -> String {
+        format!(
             "\"{answer}\" names none of the prompt's choices; answer with one number: {}",
             self.options
                 .iter()
@@ -244,41 +256,30 @@ impl PermissionPrompt {
                 .map(|(i, o)| format!("{}. {o}", i + 1))
                 .collect::<Vec<_>>()
                 .join("; ")
-        ))
+        )
     }
 }
 
-/// Whether the choice starting at the end of `before` is negated: it is
-/// inside another word (`disallow always`) or preceded by a negation
-/// within the words just before it.
-fn negated(before: &str) -> bool {
-    if before
-        .chars()
-        .last()
-        .is_some_and(|c| c.is_ascii_alphanumeric())
-    {
-        return true;
+/// `text` without surrounding quotes or one final full stop, for an
+/// answer written as `"Allow once."` or `'2.'`.
+fn strip_wrapper(text: &str) -> String {
+    let mut t = text.trim();
+    loop {
+        let (next, changed) = match (t.strip_prefix(['"', '\'']), t.strip_suffix(['"', '\''])) {
+            (Some(a), _) => (a.trim(), true),
+            (_, Some(b)) => (b.trim(), true),
+            _ => (t, false),
+        };
+        t = next;
+        if !changed {
+            break;
+        }
     }
-    // Only the words just before the choice count: a negation earlier
-    // in the sentence ("Do not allow always; allow once") negates the
-    // first choice, not the second.
-    let words: Vec<&str> = before.split_whitespace().collect();
-    let tail = words
-        .iter()
-        .rev()
-        .take(2)
-        .cloned()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    ["do not", "don't", "never", "disallow", "deny"]
-        .iter()
-        .any(|n| tail.contains(n))
-        || tail.split_whitespace().last() == Some("not")
-        || tail.split_whitespace().last() == Some("no")
+    if let Some(body) = t.strip_suffix('.') {
+        body.trim_end().to_string()
+    } else {
+        t.to_string()
+    }
 }
 
 /// `text` cut to `max` characters, with `…` when cut.
@@ -978,31 +979,37 @@ Antigravity CLI requires permission to read, edit, and execute files here.
         assert!(p.options[1].starts_with("Allow always"));
         assert!(p.options[1].contains("saves an approval for this project"));
         assert_eq!(p.decision("1"), Ok("once"));
+        assert_eq!(p.decision("1."), Ok("once"));
+        assert_eq!(p.decision("1. Allow once"), Ok("once"));
+        assert_eq!(p.decision("2"), Ok("always"));
         assert_eq!(p.decision("2. Allow always"), Ok("always"));
+        assert_eq!(p.decision("Allow always"), Ok("always"));
+        assert_eq!(p.decision("3"), Ok("reject"));
+        assert_eq!(p.decision("Reject"), Ok("reject"));
         assert_eq!(p.decision("reject"), Ok("reject"));
-        assert!(p.decision("maybe").is_err());
-        // A coordinator answering on a person's behalf names the choice
-        // inside a longer sentence.
-        assert_eq!(
-            p.decision(
-                "\"The user was asked. They answered: Allow once (OpenCode reads .env this time)\""
-            ),
-            Ok("once")
-        );
-        assert_eq!(
-            p.decision("They answered: Allow always — saves an approval for this project"),
-            Ok("always")
-        );
-        assert_eq!(p.decision("Answered Reject."), Ok("reject"));
-        // A negated choice grants nothing.
-        assert!(p.decision("Please disallow always").is_err());
-        assert_eq!(
-            p.decision("Do not allow always; allow once for this read"),
-            Ok("once")
-        );
-        assert!(p
-            .decision("Do not allow once, do not allow always")
-            .is_err());
+        assert_eq!(p.decision("  \"Allow once.\"  "), Ok("once"));
+        assert_eq!(p.decision("'2.'"), Ok("always"));
+        // The exact full label of the `always` choice works too.
+        assert_eq!(p.decision(&p.options[1]), Ok("always"));
+        // Anything else is refused: a prefix, a sentence naming a
+        // choice, a question, a negation.
+        for refused in [
+            "allow",
+            "maybe",
+            "I won't allow once",
+            "I cannot allow once",
+            "Rather than allow once, reject it",
+            "Should I allow once?",
+            "You can't allow always here",
+            "Do not under any circumstances allow always",
+            "Please disallow always",
+            "They answered: Allow once",
+            "1. Reject",
+            "4",
+        ] {
+            assert!(p.decision(refused).is_err(), "{refused} must be refused");
+        }
+        assert!(p.decision("0").unwrap_err().contains("1. Allow once"));
         let q = p.question("read", &["*.env".to_string()]);
         assert!(q.starts_with("My terminal shows a prompt waiting for a keypress"));
         assert!(q.contains("OpenCode asks before: read"));
@@ -1013,8 +1020,14 @@ Antigravity CLI requires permission to read, edit, and execute files here.
         // Without `save` patterns OpenCode offers no `always`.
         let no_save = permission("per_2", false);
         assert_eq!(no_save.options.len(), 2);
+        assert_eq!(no_save.decision("1"), Ok("once"));
+        assert_eq!(no_save.decision("1. Allow once"), Ok("once"));
+        assert_eq!(no_save.decision("Allow once"), Ok("once"));
         assert_eq!(no_save.decision("2"), Ok("reject"));
+        assert_eq!(no_save.decision("Reject"), Ok("reject"));
         assert!(no_save.decision("3").is_err());
+        assert!(no_save.decision("always").is_err());
+        assert!(no_save.decision("allow").is_err());
     }
 
     #[test]
