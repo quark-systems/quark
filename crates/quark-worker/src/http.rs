@@ -55,7 +55,10 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
 }
 fn who(task: String, generation: String, headers: &HeaderMap) -> WorkerIdentity {
     let w = WorkerIdentity::new(task, generation);
-    match bearer(headers) { Some(t) => w.with_token(t), None => w }
+    match bearer(headers) {
+        Some(t) => w.with_token(t),
+        None => w,
+    }
 }
 
 async fn mcp(
@@ -94,7 +97,9 @@ async fn memory(
     Query(q): Query<MemoryQuery>,
 ) -> Response {
     let who = who(task, generation, &headers);
-    if let Err(e) = recorder.authorize(&who).await { return reply(e); }
+    if let Err(e) = recorder.authorize(&who).await {
+        return reply(e);
+    }
     let arg = |s: &Option<String>| {
         s.as_deref()
             .map(str::trim)
@@ -156,7 +161,9 @@ async fn permission_answer(
     headers: HeaderMap,
 ) -> Response {
     let who = who(task, generation, &headers);
-    if let Err(e) = recorder.authorize(&who).await { return reply(e); }
+    if let Err(e) = recorder.authorize(&who).await {
+        return reply(e);
+    }
     match recorder.binding_of(&who.task, &who.generation).await {
         Ok(binding) if binding.generation == who.generation => {}
         Ok(_) => return reply(CoreError::Refused("worker generation was replaced".into())),
@@ -171,13 +178,15 @@ async fn permission_answer(
 fn reply(e: CoreError) -> Response {
     let status = if matches!(&e, CoreError::Refused(m) if m.starts_with("unauthorized")) {
         StatusCode::UNAUTHORIZED
-    } else { match e {
-        CoreError::Invalid(_) | CoreError::IllegalTransition(_) => StatusCode::BAD_REQUEST,
-        CoreError::NotFound(_) => StatusCode::NOT_FOUND,
-        CoreError::Refused(_) => StatusCode::CONFLICT,
-        CoreError::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
-        CoreError::Backend(_) | CoreError::Unreachable(_) => StatusCode::SERVICE_UNAVAILABLE,
-    } };
+    } else {
+        match e {
+            CoreError::Invalid(_) | CoreError::IllegalTransition(_) => StatusCode::BAD_REQUEST,
+            CoreError::NotFound(_) => StatusCode::NOT_FOUND,
+            CoreError::Refused(_) => StatusCode::CONFLICT,
+            CoreError::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
+            CoreError::Backend(_) | CoreError::Unreachable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    };
     (status, Json(json!({ "error": e.to_string() }))).into_response()
 }
 
@@ -207,9 +216,17 @@ mod tests {
             .unwrap()
     }
     fn post_no_token(uri: &str, body: &str) -> Request<Body> {
-        Request::post(uri).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()
+        Request::post(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
     }
-    fn get(uri: &str) -> Request<Body> { Request::get(uri).header("authorization", "Bearer tok-g2").body(Body::empty()).unwrap() }
+    fn get(uri: &str) -> Request<Body> {
+        Request::get(uri)
+            .header("authorization", "Bearer tok-g2")
+            .body(Body::empty())
+            .unwrap()
+    }
 
     #[tokio::test]
     async fn mcp_over_http() {
@@ -377,11 +394,23 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["result"]["isError"], true);
         // memory without token -> 401
-        assert_eq!(send(&app, Request::get("/memory/t1/g2").body(Body::empty()).unwrap()).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            send(
+                &app,
+                Request::get("/memory/t1/g2").body(Body::empty()).unwrap()
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
         // wrong token -> 401
-        let req = Request::get("/memory/t1/g2").header("authorization", "Bearer wrong").body(Body::empty()).unwrap();
+        let req = Request::get("/memory/t1/g2")
+            .header("authorization", "Bearer wrong")
+            .body(Body::empty())
+            .unwrap();
         assert_eq!(send(&app, req).await.0, StatusCode::UNAUTHORIZED);
         // generation id alone (old g1) refused
-        let (s, _) = send(&app, get("/memory/t1/g1")).await; assert_eq!(s, StatusCode::CONFLICT);
+        let (s, _) = send(&app, get("/memory/t1/g1")).await;
+        assert_eq!(s, StatusCode::CONFLICT);
     }
 }

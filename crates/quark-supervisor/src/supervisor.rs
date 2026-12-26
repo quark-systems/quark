@@ -2664,13 +2664,15 @@ impl Supervisor {
         if !first || record.open_decisions.contains(&p.key) {
             return 0;
         }
-        let envelope = WorkerIdentity::new(env.task.clone(), env.generation.clone()).via_file().envelope(
-            Transport::Hook,
-            WorkerMessage::Ask {
-                key: p.key.clone(),
-                question: p.question(action, resources),
-            },
-        );
+        let envelope = WorkerIdentity::new(env.task.clone(), env.generation.clone())
+            .via_file()
+            .envelope(
+                Transport::Hook,
+                WorkerMessage::Ask {
+                    key: p.key.clone(),
+                    question: p.question(action, resources),
+                },
+            );
         use quark_core::worker::WorkerProtocol as _;
         match self.recorder.receive(envelope).await {
             Ok(_) => 1,
@@ -3643,13 +3645,15 @@ impl Supervisor {
         }
         if let Some(p) = ask.filter(|p| !open(&p.key)) {
             tracing::info!(%task, key = %p.key, "a prompt waits on the worker's screen; asking it");
-            let envelope = WorkerIdentity::new(task.clone(), &g.id).via_file().envelope(
-                Transport::Screen,
-                WorkerMessage::Ask {
-                    key: p.key.clone(),
-                    question: p.question(),
-                },
-            );
+            let envelope = WorkerIdentity::new(task.clone(), &g.id)
+                .via_file()
+                .envelope(
+                    Transport::Screen,
+                    WorkerMessage::Ask {
+                        key: p.key.clone(),
+                        question: p.question(),
+                    },
+                );
             use quark_core::worker::WorkerProtocol as _;
             self.recorder.receive(envelope).await?;
             n += 1;
@@ -3958,8 +3962,11 @@ impl Watch {
     fn new(task: &TaskId, g: &Generation, repo: Option<&Path>) -> Self {
         Self {
             generation: g.id.clone(),
-            status: StatusFile::new(g.status_file(), WorkerIdentity::new(task.clone(), &g.id).via_file())
-                .with_repo(repo.and_then(origin_web_url)),
+            status: StatusFile::new(
+                g.status_file(),
+                WorkerIdentity::new(task.clone(), &g.id).via_file(),
+            )
+            .with_repo(repo.and_then(origin_web_url)),
             screen: 0,
             active_at: Instant::now(),
             stale_reported: false,
@@ -4149,7 +4156,9 @@ fn harden_dirs(root: &Path, dir: &Path) {
         if d != root.parent().unwrap_or_else(|| Path::new("")) {
             let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
         }
-        if d == root { break; }
+        if d == root {
+            break;
+        }
         cur = d.parent();
     }
 }
@@ -4319,7 +4328,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("quark-write-private-{}", std::process::id()));
         let path = dir.join("brief.md");
         write_file(&path, "hi").unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1011,7 +1011,6 @@ pub(crate) fn test_telemetry() -> quark_telemetry::Telemetry {
     .unwrap()
 }
 
-
 /// Set `home`, its `workers` and `logs` trees, and database files in it
 /// to 0700/0600. Existing installs are tightened on every start.
 #[cfg(unix)]
@@ -1032,7 +1031,8 @@ fn tighten_home(home: &std::path::Path) {
                     if path.is_dir() {
                         stack.push(path);
                     } else {
-                        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                        let _ =
+                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
                     }
                 }
             }

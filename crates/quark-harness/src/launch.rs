@@ -126,7 +126,8 @@ impl LaunchVars {
             let name_len = after
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
                 .unwrap_or(after.len());
-            if name_len == 0 || rest[..start].ends_with('$') || !after[name_len..].starts_with('}') {
+            if name_len == 0 || rest[..start].ends_with('$') || !after[name_len..].starts_with('}')
+            {
                 // `${VAR}` is left for the harness to expand from the
                 // environment, so a secret never reaches the command line.
                 out.push('{');

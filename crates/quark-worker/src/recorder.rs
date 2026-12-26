@@ -18,14 +18,20 @@ pub fn hash_token(token: &str) -> String {
     use sha2::{Digest, Sha256};
     hex(&Sha256::digest(token.as_bytes()))
 }
-fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// Constant-time equality for hash strings.
 pub fn token_matches(token: &str, expected_hash: &str) -> bool {
     let got = hash_token(token);
-    if got.len() != expected_hash.len() { return false; }
+    if got.len() != expected_hash.len() {
+        return false;
+    }
     let mut diff = 0u8;
-    for (a, b) in got.bytes().zip(expected_hash.bytes()) { diff |= a ^ b; }
+    for (a, b) in got.bytes().zip(expected_hash.bytes()) {
+        diff |= a ^ b;
+    }
     diff == 0
 }
 
@@ -44,10 +50,21 @@ pub struct WorkerIdentity {
 
 impl WorkerIdentity {
     pub fn new(task: impl Into<TaskId>, generation: impl Into<String>) -> Self {
-        Self { task: task.into(), generation: generation.into(), token: None, file: false }
+        Self {
+            task: task.into(),
+            generation: generation.into(),
+            token: None,
+            file: false,
+        }
     }
-    pub fn with_token(mut self, token: impl Into<String>) -> Self { self.token = Some(token.into()); self }
-    pub fn via_file(mut self) -> Self { self.file = true; self }
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
+    }
+    pub fn via_file(mut self) -> Self {
+        self.file = true;
+        self
+    }
 
     /// The envelope for `message` arriving on `via`.
     pub fn envelope(&self, via: Transport, message: WorkerMessage) -> WorkerEnvelope {
@@ -339,8 +356,12 @@ impl Recorder {
             return Ok(binding);
         }
         match &who.token {
-            Some(token) if token_matches(token, binding.token_hash.as_deref().unwrap_or("")) => Ok(binding),
-            _ => Err(CoreError::Refused("unauthorized: worker access token missing or wrong".into())),
+            Some(token) if token_matches(token, binding.token_hash.as_deref().unwrap_or("")) => {
+                Ok(binding)
+            }
+            _ => Err(CoreError::Refused(
+                "unauthorized: worker access token missing or wrong".into(),
+            )),
         }
     }
 
@@ -539,14 +560,40 @@ pub(crate) mod tests {
     async fn legacy_generation_accepts_no_token_only_while_current() {
         let (rec, log, tasks) = setup();
         // A generation launched before tokens: no hash on the binding.
-        tasks.bind("t1", Binding { project: ProjectId::from("p"), generation: "g9".into(), token_hash: None, hook_events: BTreeMap::new() });
+        tasks.bind(
+            "t1",
+            Binding {
+                project: ProjectId::from("p"),
+                generation: "g9".into(),
+                token_hash: None,
+                hook_events: BTreeMap::new(),
+            },
+        );
         let who = WorkerIdentity::new("t1", "g9");
         assert!(rec.authorize(&who).await.is_ok());
         // A token-protected generation refuses no token and a wrong one.
-        tasks.bind("t1", Binding { project: ProjectId::from("p"), generation: "g2".into(), token_hash: Some(hash_token("tok-g2")), hook_events: BTreeMap::new() });
-        assert!(matches!(rec.authorize(&WorkerIdentity::new("t1", "g2")).await, Err(CoreError::Refused(_))));
-        assert!(matches!(rec.authorize(&WorkerIdentity::new("t1", "g2").with_token("wrong")).await, Err(CoreError::Refused(_))));
-        assert!(rec.authorize(&WorkerIdentity::new("t1", "g2").with_token("tok-g2")).await.is_ok());
+        tasks.bind(
+            "t1",
+            Binding {
+                project: ProjectId::from("p"),
+                generation: "g2".into(),
+                token_hash: Some(hash_token("tok-g2")),
+                hook_events: BTreeMap::new(),
+            },
+        );
+        assert!(matches!(
+            rec.authorize(&WorkerIdentity::new("t1", "g2")).await,
+            Err(CoreError::Refused(_))
+        ));
+        assert!(matches!(
+            rec.authorize(&WorkerIdentity::new("t1", "g2").with_token("wrong"))
+                .await,
+            Err(CoreError::Refused(_))
+        ));
+        assert!(rec
+            .authorize(&WorkerIdentity::new("t1", "g2").with_token("tok-g2"))
+            .await
+            .is_ok());
         assert!(log.events().is_empty());
     }
 
