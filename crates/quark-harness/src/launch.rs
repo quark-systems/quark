@@ -92,8 +92,18 @@ impl LaunchVars {
         // `{if:NAME}`: nothing, when placeholder NAME has a value. It keeps an
         // optional group to launches where NAME is set without putting its
         // value on the command line (a key account's secret reference).
+        // `{ifnot:NAME}` is the other way round: nothing when NAME has no
+        // value, so a group only survives a launch that does not set it
+        // (OpenCode's plain `--model`, when no effort asks for a variant).
         if let Some(cond) = name.strip_prefix("if:") {
             return self.value(cond).map(|_| "".into());
+        }
+        if let Some(cond) = name.strip_prefix("ifnot:") {
+            return if self.value(cond).is_some() {
+                None
+            } else {
+                Some("".into())
+            };
         }
         if name == "cwd_toml" {
             // A JSON string is a valid TOML basic string.
@@ -220,6 +230,14 @@ mod tests {
     }
 
     #[test]
+    fn ifnot_drops_an_argument_when_the_placeholder_is_set() {
+        let mut v = vars(Some("a/b"), None);
+        assert_eq!(v.fill("{model}{ifnot:effort}").as_deref(), Some("a/b"));
+        v.effort = Some("high".into());
+        assert_eq!(v.fill("{model}{ifnot:effort}"), None);
+    }
+
+    #[test]
     fn a_condition_keeps_a_group_without_its_value() {
         let mut v = vars(None, None);
         assert_eq!(v.fill("-c x=1{if:env:SECRET}"), None);
@@ -327,6 +345,57 @@ mod tests {
         assert_eq!(
             argv(m, &v),
             ["opencode", "mini", "--standalone", prompt.as_str()]
+        );
+    }
+
+    /// An effort is the model's variant, named after `#` in `--model`
+    /// (OpenCode 2.6.7). With no effort the model goes out plain, and an
+    /// effort without a model names nothing, so OpenCode keeps its own.
+    #[test]
+    fn opencode_names_an_effort_as_a_model_variant() {
+        let reg = ManifestRegistry::builtin();
+        let m = reg.get("opencode").unwrap();
+        let mut v = vars(Some("genesis/glimmer"), Some("xhigh"));
+        v.agent_session = Some("ses_1".into());
+        assert_eq!(
+            argv(m, &v),
+            [
+                "opencode",
+                "mini",
+                "--standalone",
+                "--model",
+                "genesis/glimmer#xhigh",
+                "--session",
+                "ses_1",
+                "--prompt=do it"
+            ]
+        );
+        v.effort = None;
+        assert_eq!(
+            argv(m, &v),
+            [
+                "opencode",
+                "mini",
+                "--standalone",
+                "--model",
+                "genesis/glimmer",
+                "--session",
+                "ses_1",
+                "--prompt=do it"
+            ]
+        );
+        v.model = None;
+        v.effort = Some("xhigh".into());
+        assert_eq!(
+            argv(m, &v),
+            [
+                "opencode",
+                "mini",
+                "--standalone",
+                "--session",
+                "ses_1",
+                "--prompt=do it"
+            ]
         );
     }
 
