@@ -2,7 +2,10 @@
 # quark-verify: launch, doctor, drive and clean up an isolated Quark instance
 # for verification. See ../SKILL.md for the full recipe.
 #
-#   quark-verify launch [--daemon real|mock] [--engine stub|native] [--harness real|fake] [--hosted] [--url URL] [--env K=V]... [--run ID]
+#   quark-verify launch [--daemon real|mock] [--engine stub|native] [--harness real|fake] [--hosted] [--url URL] [--env K=V]... [--allow-daemon URL]... [--run ID]
+#   --allow-daemon names a quarkd other than the run's that its pages may
+#   use; without it, a page from the run's app server can only reach the
+#   run's daemon (see bin/serve.mjs).
 #   quark-verify doctor
 #   quark-verify env                         print the run's variables (eval-able)
 #   quark-verify browser <command> ...       drive the app (bin/browser.mjs)
@@ -73,7 +76,7 @@ start_bg() { # name cmd... ; records instance/<name>.pid, appends to instance/<n
 }
 
 cmd_launch() {
-  local daemon=real engine=stub harness=real hosted=0 target_url="" id="" envs=()
+  local daemon=real engine=stub harness=real hosted=0 target_url="" id="" envs=() allow_daemons=()
   while [ $# -gt 0 ]; do
     case $1 in
       --daemon) daemon=$2; shift 2 ;;
@@ -82,6 +85,7 @@ cmd_launch() {
       --hosted) hosted=1; shift ;;
       --url) target_url=${2%/}; hosted=1; shift 2 ;;
       --run) id=$2; shift 2 ;;
+      --allow-daemon) [[ $2 =~ ^https?://[^/[:space:]]+ ]] || die "--allow-daemon takes an http(s) URL"; allow_daemons+=("$2"); shift 2 ;;
       --env) [[ $2 =~ ^[A-Z_][A-Z0-9_]*= ]] || die "--env takes NAME=VALUE"; envs+=("$2"); shift 2 ;;
       *) die "launch: unknown argument $1" ;;
     esac
@@ -153,6 +157,14 @@ EOF
     # by the daemon) inherits that PATH, a profile-free shell and the journal.
     {
       echo '#!/usr/bin/env bash'
+      # Isolation from the launching shell: the daemon (and the harnesses
+      # it starts) must not pick up the person's own home, connection
+      # config or credentials. --env lines below still win, so an
+      # explicit setting is the only way back in.
+      printf 'unset GH_TOKEN GITHUB_TOKEN QUARK_GITHUB_API QUARK_LINEAR_API BOXD_API_KEY QUARK_AWS_CREDENTIALS_PORT QUARK_CONNECTIONS_DIR\n'
+      printf 'unset ANTHROPIC_API_KEY OPENAI_API_KEY AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN\n'
+      printf 'export HOME=%q\n' "$home"
+      printf 'export QUARK_HOME=%q\n' "$home"
       if [ "$harness" = fake ]; then
         mkdir -p "$inst/fakebin"
         # Each fake runs under a copy of bash named after the harness, so the
@@ -212,7 +224,10 @@ EOF
     start_bg quarkd node "$repo/app/mock/daemon.mjs" --port "$dport" --quiet
   fi
   if [ "$hosted" != 1 ]; then
-    start_bg serve node "$here/serve.mjs" --port "$aport" --daemon "$daemon_url" --dist "$repo/app/dist"
+    local allow_args=()
+    local a
+    for a in ${allow_daemons[@]+"${allow_daemons[@]}"}; do allow_args+=(--allow "$a"); done
+    start_bg serve node "$here/serve.mjs" --port "$aport" --daemon "$daemon_url" --dist "$repo/app/dist" "${allow_args[@]}"
   fi
   start_bg chromium "$(chromium_bin)" --headless=new --no-sandbox --disable-gpu --no-first-run \
     --remote-debugging-address=127.0.0.1 --remote-debugging-port="$cport" \
@@ -227,6 +242,7 @@ QV_HOSTED=$hosted
 QV_DAEMON=$daemon_url
 QV_APP=$app_url
 QV_DAEMON_FOR_APP=http://127.0.0.1:$aport
+QV_ALLOW_DAEMONS=${allow_daemons[*]-}
 QV_CDP=http://127.0.0.1:$cport
 QV_HOME=$home
 QV_TMUX_SOCKET=$sock
@@ -572,7 +588,7 @@ case $sub in
   launch) cmd_launch "$@" ;;
   doctor) cmd_doctor ;;
   env) load; cat "$run_dir/instance/run.env" ;;
-  browser) load; (export QV_CDP QV_APP QV_DAEMON_FOR_APP QV_EVIDENCE QV_HOSTED; node "$here/browser.mjs" "$@") ;;
+  browser) load; (export QV_CDP QV_APP QV_DAEMON QV_DAEMON_FOR_APP QV_ALLOW_DAEMONS QV_EVIDENCE QV_HOSTED; node "$here/browser.mjs" "$@") ;;
   api) cmd_api "$@" ;;
   events) cmd_events "$@" ;;
   tmux) cmd_tmux "$@" ;;

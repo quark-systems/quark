@@ -48,11 +48,29 @@ const out = (p) => {
   return file;
 };
 
+// Daemons this run may talk to: its own app server (the proxy), its own
+// daemon directly, and only the addresses launch was given with
+// --allow-daemon. Anything else is refused here, before navigation, and
+// the guard injected by serve.mjs refuses it again in the page.
+const allowedOrigins = () => new Set([env("QV_APP"), process.env.QV_DAEMON, ...(process.env.QV_ALLOW_DAEMONS ?? "").split(/\s+/).filter(Boolean)]
+  .map((u) => { try { return new URL(u).origin; } catch { return null; } }).filter(Boolean));
+const daemonAllowed = (u) => { try { return allowedOrigins().has(new URL(u).origin); } catch { return false; } };
+
 const browser = await chromium.connectOverCDP(env("QV_CDP"));
 try {
   const ctx = browser.contexts()[0] ?? (await browser.newContext());
   const page = ctx.pages()[0] ?? (await ctx.newPage());
   page.setDefaultTimeout(Number(flags.timeout ?? 10_000));
+  // Driver-side net: abort absolute requests to origins outside the run's
+  // allow list while this call runs (the serve.mjs guard covers the page
+  // between calls, including WebSockets, which Playwright routes cannot).
+  await page.route("**/*", async (route) => {
+    let origin = null;
+    try { origin = new URL(route.request().url()).origin; } catch { /* not a URL */ }
+    if (origin && !allowedOrigins().has(origin)) {
+      await route.abort("blockedbyclient").catch(() => {});
+    } else await route.continue();
+  });
   const scope = flags.in ? page.getByTestId(flags.in) : page;
   const locate = () => {
     const base = pick();
@@ -78,6 +96,9 @@ try {
         await page.goto(`${env("QV_APP")}${hash}`);
       } else {
         const daemon = flags.daemon ?? env("QV_DAEMON_FOR_APP");
+        if (!daemonAllowed(daemon)) {
+          throw new Error(`open: --daemon ${daemon} is not this run's daemon; relaunch with --allow-daemon ${daemon} to use it`);
+        }
         await page.goto(`${env("QV_APP")}?daemon=${encodeURIComponent(daemon)}${hash}`);
       }
       console.log(page.url());
