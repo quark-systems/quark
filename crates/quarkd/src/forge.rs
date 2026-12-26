@@ -1698,18 +1698,19 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let gh = GhForge::new(script.display().to_string());
-        // Three open pull requests, read twice each: before, 24 gh calls
-        // (6 pr views + 18 api reads); after, 15 (6 pr views + 9 api).
-        for n in 1..=3 {
+        // Eight open pull requests, read three times each (three 30 s
+        // refreshes): before, 96 gh calls (24 pr views + 72 api reads);
+        // after, 48 (24 pr views + 24 api reads, comments only once).
+        // At 120 refreshes an hour that is 960 calls, not 3840.
+        for n in 1..=8 {
             let url = format!("https://github.com/a/b/pull/{n}");
-            let first = gh.pull_request(&url).await.unwrap();
-            let second = gh.pull_request(&url).await.unwrap();
-            assert_eq!(first.comments, Some(vec![]));
-            assert_eq!(second.comments, Some(vec![]));
+            for _ in 0..3 {
+                assert_eq!(gh.pull_request(&url).await.unwrap().comments, Some(vec![]));
+            }
         }
         let lines = sent(dir.path());
-        assert_eq!(lines.iter().filter(|l| l.starts_with("pr ")).count(), 6);
-        assert_eq!(lines.iter().filter(|l| l.starts_with("api ")).count(), 9);
+        assert_eq!(lines.iter().filter(|l| l.starts_with("pr ")).count(), 24);
+        assert_eq!(lines.iter().filter(|l| l.starts_with("api ")).count(), 24);
     }
 
     #[test]
