@@ -86,6 +86,8 @@ async fn overview_reports_live_status_and_what_changed_since() {
                     unhealthy: None,
                     unanswered_since: None,
                     parked_at: None,
+                    warning: None,
+                    warning_kind: None,
                     session_ended: false,
                 }],
             },

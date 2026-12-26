@@ -126,6 +126,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0078_transcript_unreadable", additive),
     migration!("0079_project_secret_last_used", additive),
     migration!("0080_pull_request_leftovers", additive),
+    migration!("0081_task_warning", additive),
 ];
 
 /// The schema version a fully migrated database has.

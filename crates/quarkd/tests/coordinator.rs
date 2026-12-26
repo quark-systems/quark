@@ -347,6 +347,8 @@ async fn answering_a_worker_s_decision_tells_the_coordinator() {
                     unhealthy: None,
                     unanswered_since: None,
                     parked_at: None,
+                    warning: None,
+                    warning_kind: None,
                     session_ended: false,
                 }],
             },

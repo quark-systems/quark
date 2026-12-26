@@ -168,6 +168,8 @@ fn task(state: TaskState) -> FleetSnapshot {
             unhealthy: None,
             unanswered_since: None,
             parked_at: None,
+            warning: None,
+            warning_kind: None,
             session_ended: false,
             terminal: None,
         }],

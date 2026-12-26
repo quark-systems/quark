@@ -140,8 +140,44 @@ pub struct Task {
     /// Absent while it is not parked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_at: Option<String>,
+    /// A non-fatal launch warning for the current worker, such as a
+    /// harness that may stop to ask before work outside its worktree,
+    /// or a prepare being retried. Absent while the launch had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// What the warning is: a launch that started but may pause, or a
+    /// prepare being retried before any worker started. Absent with
+    /// `warning`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning_kind: Option<WarningKind>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// What a task's launch warning is about: the worker started but may
+/// pause, or a prepare is being retried before any worker started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WarningKind {
+    Launch,
+    Retry,
+}
+
+impl WarningKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WarningKind::Launch => "launch",
+            WarningKind::Retry => "retry",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "launch" => Some(WarningKind::Launch),
+            "retry" => Some(WarningKind::Retry),
+            _ => None,
+        }
+    }
 }
 
 /// A steering message for a task's worker.

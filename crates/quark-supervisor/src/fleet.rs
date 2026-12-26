@@ -241,8 +241,36 @@ pub struct Worker {
     /// whether its conversation still exists and is being asked again.
     #[serde(default)]
     pub resume_pending: Option<PendingResume>,
+    /// The latest launch warning for the current generation, if any.
+    #[serde(default)]
+    pub warning: Option<WorkerWarning>,
+    /// Transient prepare failures since the last successful launch. The
+    /// launch gives up after a bound, so a passing error that never
+    /// passes fails the task instead of retrying for ever.
+    #[serde(default)]
+    pub prepare_retries: u32,
     /// How the worktree went back, once it has.
     pub released: Option<ReturnOutcome>,
+}
+
+/// What a launch warning is about: the worker started but may pause,
+/// or a prepare is being retried before any worker started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarningKind {
+    #[default]
+    Launch,
+    Retry,
+}
+
+/// A launch warning shown on the task: what may pause the worker, or
+/// that a prepare is being retried and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerWarning {
+    pub generation: String,
+    pub reason: String,
+    #[serde(default)]
+    pub kind: WarningKind,
 }
 
 impl Worker {
@@ -295,6 +323,12 @@ impl Worker {
             .filter(|u| u.generation == current.id)
     }
 
+    /// The warning for the current generation, while it has one.
+    pub fn warning(&self) -> Option<&WorkerWarning> {
+        let current = self.current.as_ref()?;
+        self.warning.as_ref().filter(|w| w.generation == current.id)
+    }
+
     fn apply(&mut self, event: SupervisorEvent, at: SystemTime, seq: Seq) {
         match event {
             SupervisorEvent::Assigned { assignment } => self.assignment = assignment,
@@ -317,6 +351,9 @@ impl Worker {
                 self.unhealthy = None;
                 self.parked = None;
                 self.resume_pending = None;
+                // A new launch starts clean: no warning, no retry count.
+                self.warning = None;
+                self.prepare_retries = 0;
                 match cause {
                     Cause::Recover => {
                         // Keep the previous generation's exit screen: the
@@ -487,6 +524,25 @@ impl Worker {
             SupervisorEvent::Stale { .. }
             | SupervisorEvent::Stalled { .. }
             | SupervisorEvent::Handled { .. } => {}
+            SupervisorEvent::Warning {
+                generation,
+                reason,
+                attempt,
+            } => {
+                let kind = if attempt.is_some() {
+                    if let Some(n) = attempt {
+                        self.prepare_retries = n;
+                    }
+                    WarningKind::Retry
+                } else {
+                    WarningKind::Launch
+                };
+                self.warning = Some(WorkerWarning {
+                    generation,
+                    reason,
+                    kind,
+                });
+            }
         }
     }
 }
@@ -663,6 +719,8 @@ impl ReadModel for Fleet {
                         unhealthy: None,
                         parked: None,
                         resume_pending: None,
+                        warning: None,
+                        prepare_retries: 0,
                         released: None,
                     },
                 );

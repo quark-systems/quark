@@ -37,7 +37,7 @@ mod stall;
 mod supervisor;
 
 pub use events::{Assignment, Cause, SupervisorEvent};
-pub use fleet::{Fleet, Generation, Parked, Steer, SteerStatus, Unhealthy, Worker};
+pub use fleet::{Fleet, Generation, Parked, Steer, SteerStatus, Unhealthy, WarningKind, Worker};
 pub use hosts::{HostPlace, WorkerHosts};
 pub use launch::WorkerUrls;
 pub use pull_requests::{Claimed, PullRequestLookup, TaskWork};
