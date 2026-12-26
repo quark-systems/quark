@@ -160,19 +160,6 @@ fn resolvable(program: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolvable_finds_paths_and_path_names() {
-        assert!(resolvable("/bin/sh"));
-        assert!(!resolvable("/definitely/not/a/program"));
-        assert!(resolvable("sh"));
-        assert!(!resolvable("definitely-not-a-program-quark"));
-    }
-}
-
 pub fn set_size(master: BorrowedFd<'_>, size: TermSize) -> std::io::Result<()> {
     tcsetwinsize(
         master,
@@ -184,4 +171,17 @@ pub fn set_size(master: BorrowedFd<'_>, size: TermSize) -> std::io::Result<()> {
         },
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolvable_finds_paths_and_path_names() {
+        assert!(resolvable("/bin/sh"));
+        assert!(!resolvable("/definitely/not/a/program"));
+        assert!(resolvable("sh"));
+        assert!(!resolvable("definitely-not-a-program-quark"));
+    }
 }

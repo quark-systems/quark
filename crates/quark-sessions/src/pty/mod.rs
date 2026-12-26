@@ -212,7 +212,7 @@ impl SessionBackend for PtySupervisor {
             return Err(CoreError::Invalid("session name is empty".into()));
         }
         let spec = spec.clone();
-        let scope = scope::available().then(|| scope::next_session_unit_name());
+        let scope = scope::available().then(scope::next_session_unit_name);
         let spawned = tokio::task::spawn_blocking(move || {
             spawn::spawn(&spec, scope.as_deref()).map(|s| (s, spec, scope))
         })
@@ -337,10 +337,10 @@ impl SessionBackend for PtySupervisor {
                 }
                 std::thread::spawn(move || {
                     std::thread::sleep(KILL_GRACE);
-                    if s.info.lock().unwrap().alive {
-                        if !scope::kill_scoped_program(s.pid, Signal::KILL) {
-                            scope::kill_scope(&unit, "KILL");
-                        }
+                    if s.info.lock().unwrap().alive
+                        && !scope::kill_scoped_program(s.pid, Signal::KILL)
+                    {
+                        scope::kill_scope(&unit, "KILL");
                     }
                 });
             }

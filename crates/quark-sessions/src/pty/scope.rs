@@ -102,10 +102,7 @@ fn manager_reachable(
             return true;
         }
     }
-    match dbus.and_then(|v| v.to_str()) {
-        Some(v) if !v.is_empty() && v != "disabled:" => true,
-        _ => false,
-    }
+    matches!(dbus.and_then(|v| v.to_str()), Some(v) if !v.is_empty() && v != "disabled:")
 }
 
 pub fn has_program(name: &str) -> bool {
