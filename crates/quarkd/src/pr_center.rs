@@ -86,9 +86,6 @@ pub struct PrCenter {
     /// `(pull request id, head sha)` whose unanswered messages the
     /// coordinator was told would never be answered.
     told_unanswered: Mutex<HashSet<(String, String)>>,
-    /// `(pull request id, head sha)` already asked of a worker host
-    /// while it was connected: asked again only when the head changes.
-    host_warmed: Mutex<HashSet<(String, String)>>,
     /// Pull request ids whose host-unasked check was already told to
     /// the coordinator, so the leftovers check does not report it
     /// a second time.
@@ -184,7 +181,6 @@ impl PrCenter {
             retry_after: RETRY_AFTER,
             flagged: Mutex::default(),
             holds: Mutex::default(),
-            host_warmed: Mutex::default(),
             host_unasked_told: Mutex::default(),
             mentioned_uncommitted: Mutex::default(),
             told_unanswered: Mutex::default(),
@@ -359,13 +355,17 @@ impl PrCenter {
         }
     }
 
-    /// Ask a worker host about an open pull request's head while it is
-    /// connected, once per head, so a kept answer exists when the host
-    /// goes to sleep before checks turn green. Local workers are a
-    /// no-op; an unasked host is never woken, and a failed ask is
-    /// retried on the next head.
+    /// Ask a worker host about an open or draft pull request's head
+    /// while it is connected and the worker's turn is over, so a
+    /// trusted answer exists when the host goes to sleep before
+    /// checks turn green. The engine (supervisor) decides whether an
+    /// ask costs anything; this calls it on every refresh, and a
+    /// draft marked ready after its worker stopped is included.
     async fn warm_host(&self, target: &crate::store::PrSyncTarget) {
-        if target.state != quark_systems::PullRequestState::Open {
+        if !matches!(
+            target.state,
+            quark_systems::PullRequestState::Open | quark_systems::PullRequestState::Draft
+        ) {
             return;
         }
         let store = self.store.clone();
@@ -378,23 +378,11 @@ impl PrCenter {
         let Some(head) = owner.pull_request.head_sha.clone() else {
             return;
         };
-        let key = (target.id.clone(), head.clone());
-        if self.host_warmed.lock().unwrap().contains(&key) {
-            return;
-        }
         let Ok((ws, task)) = owner_target(&owner) else {
             return;
         };
-        match self.engine.warm_host_local_work(&ws, &task, &head).await {
-            Ok(Some(_)) => {
-                self.host_warmed.lock().unwrap().insert(key);
-            }
-            Ok(None) => {
-                tracing::debug!(pr = %target.url, "worker host not asked yet");
-            }
-            Err(e) => {
-                tracing::debug!(pr = %target.url, error = %e, "worker host not asked yet");
-            }
+        if let Err(e) = self.engine.warm_host_local_work(&ws, &task, &head).await {
+            tracing::debug!(pr = %target.url, error = %e, "worker host not asked yet");
         }
     }
 

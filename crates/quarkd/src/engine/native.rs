@@ -729,9 +729,14 @@ impl EngineAdapter for NativeEngine {
         if worker.assignment.host.is_none() {
             return Ok(None);
         }
-        // Ask only while connected, never waking the host; the
-        // supervisor keeps a good answer for this head.
-        match self.supervisor.local_work_on_host(&worker, head_sha).await {
+        // The supervisor asks only while the host is connected and
+        // the worker's turn is over, never waking the host, and keeps
+        // a trusted answer for this head.
+        match self
+            .supervisor
+            .warm_host_local_work(&worker, head_sha)
+            .await
+        {
             Ok(work) => Ok(work),
             Err(e) => Err(engine_error(e)),
         }

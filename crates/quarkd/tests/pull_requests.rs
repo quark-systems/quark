@@ -1314,6 +1314,30 @@ async fn a_warm_answer_merges_at_once_when_the_host_is_asleep() {
 }
 
 #[tokio::test]
+async fn a_draft_warms_the_host_before_it_is_marked_ready() {
+    let h = approved().await;
+    // A draft: the refresh asks the host and keeps a clean answer.
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Draft, CheckStatus::Pending));
+    h.center.refresh().await;
+    // Marked ready after the host went to sleep: the kept answer
+    // merges at once.
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .any(|w| matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+    assert!(held_reasons(&h).is_empty());
+}
+
+#[tokio::test]
 async fn one_pull_request_brings_one_host_unasked_report() {
     let h = approved().await;
     h.engine.set_local_work_unasked("ship-pr-center", "abc123");

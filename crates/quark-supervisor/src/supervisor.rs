@@ -834,19 +834,67 @@ impl Supervisor {
                 },
             );
         };
+        self.ask_host_local_work(&place, w, wt, head_sha).await
+    }
+
+    /// Ask a connected host about `head_sha` and keep the answer,
+    /// trusted only if the turn was over both before the ask and on
+    /// the worker as it is when storing: a steer arriving while the
+    /// host was asked clears kept answers first, and must not have
+    /// its old clean answer stored as trusted after it.
+    async fn ask_host_local_work(
+        &self,
+        place: &Arc<dyn crate::hosts::HostPlace>,
+        w: &Worker,
+        wt: &quark_core::worktree::Worktree,
+        head_sha: &str,
+    ) -> Result<Option<quark_worktree::checks::LocalWork>> {
+        let before = self.turn_over(w);
         match place.local_work(wt, head_sha).await {
             Ok(Some(work)) if !work.unknown => {
+                let after = self
+                    .worker(&w.project, &w.task)
+                    .map(|fresh| self.turn_over(&fresh))
+                    .unwrap_or(false);
                 self.host_local_work.lock().unwrap().insert(
-                    key,
+                    (w.project.clone(), w.task.clone(), head_sha.to_string()),
                     KeptLocalWork {
                         work: work.clone(),
-                        stopped: self.turn_over(w),
+                        stopped: before && after,
                     },
                 );
                 Ok(Some(work))
             }
             _ => Ok(None),
         }
+    }
+
+    /// Ask a worker host about `head_sha` while it is connected and
+    /// the worker's turn is over, keeping a trusted answer for when
+    /// the host goes to sleep. Costs no call to the host when it is
+    /// not connected, the turn is still running, or a trusted answer
+    /// for this head is already kept. `Ok(None)` in all those cases.
+    pub async fn warm_host_local_work(
+        &self,
+        w: &Worker,
+        head_sha: &str,
+    ) -> Result<Option<quark_worktree::checks::LocalWork>> {
+        let (Some(host), Some(wt)) = (&w.assignment.host, &w.worktree) else {
+            return Err(CoreError::Backend("worker is not on a worker host".into()));
+        };
+        let Some(place) = self.hosts.as_ref().and_then(|h| h.connected(host)) else {
+            return Ok(None);
+        };
+        if !self.turn_over(w) {
+            return Ok(None);
+        }
+        let key = (w.project.clone(), w.task.clone(), head_sha.to_string());
+        if let Some(kept) = self.host_local_work.lock().unwrap().get(&key).cloned() {
+            if kept.stopped {
+                return Ok(Some(kept.work));
+            }
+        }
+        self.ask_host_local_work(&place, w, wt, head_sha).await
     }
 
     /// Whether the worker's turn was over when asked: the task is done

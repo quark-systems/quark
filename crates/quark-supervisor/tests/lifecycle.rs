@@ -2743,6 +2743,9 @@ impl quark_supervisor::HostPlace for HereAsThere {
         worktree: &quark_core::worktree::Worktree,
         head_sha: &str,
     ) -> quark_core::Result<Option<quark_worktree::checks::LocalWork>> {
+        if self.root.join("localwork-slow").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
         if self.root.join("localwork-old").exists() {
             return Ok(None);
         }
@@ -4942,6 +4945,159 @@ async fn local_work_on_a_worker_host_asks_the_host_and_errors_when_it_cannot() {
     sup.steer(&p, &t, "check again").await.unwrap();
     std::fs::write(there.join("asleep"), "").unwrap();
     assert_eq!(sup.local_work_on_host(&worker, &other).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn warm_asks_only_after_the_turn_and_trusts_it_while_asleep() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = host_supervisor(&env, &pty, there.clone()).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
+    let wt = w.worktree.clone().unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    eventually("a commit", async || {
+        sup.tick().await.unwrap();
+        git(&wt.path, &["rev-list", "--count", "main..HEAD"]).trim() == "1"
+    })
+    .await;
+    let head = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
+    // During the turn (still Running): no ask, nothing kept.
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(
+        sup.warm_host_local_work(&worker, &head).await.unwrap(),
+        None
+    );
+    // Push, so the done check sees nothing unpushed.
+    let bare = env.dir.path().join("remote.git");
+    git(
+        env.dir.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(
+        &env.repo,
+        &["remote", "add", "origin", bare.to_str().unwrap()],
+    );
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+    git(&wt.path, &["push", "-q", "-u", "origin", "quark/t1"]);
+    // Done: the turn is over, so the refresh asks and keeps a
+    // trusted clean answer for this head.
+    sup.steer(&p, &t, "finish it").await.unwrap();
+    eventually("done", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Done
+    })
+    .await;
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    let work = sup
+        .warm_host_local_work(&worker, &head)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(work.commits.is_empty(), "{work:?}");
+    // Asleep: the trusted answer still stands.
+    std::fs::write(there.join("asleep"), "").unwrap();
+    let work = sup
+        .local_work_on_host(&worker, &head)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(work.commits.is_empty(), "{work:?}");
+    // A second refresh while asleep asks nothing and keeps it.
+    assert_eq!(
+        sup.warm_host_local_work(&worker, &head).await.unwrap(),
+        None
+    );
+    let work = sup
+        .local_work_on_host(&worker, &head)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(work.commits.is_empty(), "{work:?}");
+}
+
+#[tokio::test]
+async fn a_steer_drops_the_answer_and_the_refresh_asks_again() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = host_supervisor(&env, &pty, there.clone()).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
+    let wt = w.worktree.clone().unwrap();
+    let head = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
+    sup.steer(&p, &t, "ship").await.unwrap();
+    eventually("in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    assert!(sup
+        .warm_host_local_work(&worker, &head)
+        .await
+        .unwrap()
+        .is_some());
+    // A steer drops the kept answer: asleep, nothing is trusted.
+    sup.steer(&p, &t, "check again").await.unwrap();
+    std::fs::write(there.join("asleep"), "").unwrap();
+    assert_eq!(sup.local_work_on_host(&worker, &head).await.unwrap(), None);
+    // Awake and the turn ended: the refresh asks again.
+    std::fs::remove_file(there.join("asleep")).unwrap();
+    sup.steer(&p, &t, "/exit").await.unwrap();
+    eventually("the generation ended, so the turn is over", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some())
+    })
+    .await;
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    assert!(sup
+        .warm_host_local_work(&worker, &head)
+        .await
+        .unwrap()
+        .is_some());
+    std::fs::write(there.join("asleep"), "").unwrap();
+    let work = sup
+        .local_work_on_host(&worker, &head)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(work.commits.is_empty(), "{work:?}");
+}
+
+#[tokio::test]
+async fn a_steer_during_the_ask_is_not_stored_as_trusted() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("localwork-slow"), "").unwrap();
+    let sup = host_supervisor(&env, &pty, there.clone()).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
+    let wt = w.worktree.clone().unwrap();
+    let head = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
+    sup.steer(&p, &t, "ship").await.unwrap();
+    eventually("in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    // The ask takes 300 ms on the slow host; steer inside it.
+    let warm = sup.warm_host_local_work(&worker, &head);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    sup.steer(&p, &t, "one more thing").await.unwrap();
+    assert!(warm.await.unwrap().is_some());
+    // Asleep, the answer stored during the steer is not trusted.
+    std::fs::write(there.join("asleep"), "").unwrap();
+    assert_eq!(sup.local_work_on_host(&worker, &head).await.unwrap(), None);
 }
 
 #[tokio::test]
