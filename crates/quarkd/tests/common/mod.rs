@@ -29,7 +29,10 @@ pub fn dolt_pids_under(ps_output: &str, home: &Path) -> Vec<u32> {
 }
 
 fn live_dolt_pids(home: &Path) -> Vec<u32> {
-    let Ok(out) = std::process::Command::new("ps").args(["-eo", "pid=,args="]).output() else {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-eo", "pid=,args="])
+        .output()
+    else {
         return Vec::new();
     };
     dolt_pids_under(&String::from_utf8_lossy(&out.stdout), home)
@@ -37,7 +40,10 @@ fn live_dolt_pids(home: &Path) -> Vec<u32> {
 
 fn signal(pids: &[u32], sig: &str) {
     for pid in pids {
-        let _ = std::process::Command::new("kill").arg(sig).arg(pid.to_string()).status();
+        let _ = std::process::Command::new("kill")
+            .arg(sig)
+            .arg(pid.to_string())
+            .status();
     }
 }
 
