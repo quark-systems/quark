@@ -249,8 +249,9 @@ fn echoing_fake(dir: &Path, name: &str) -> PathBuf {
 }
 
 /// An executable-only candidate: `[ -x ]` passes, but opening it to read
-/// the first lines fails.
-fn unreadable(dir: &Path, name: &str) -> PathBuf {
+/// the first lines fails. None when it is still readable anyway — as root,
+/// DAC bypass reads a 0o111 file, so the fixture is not unreadable there.
+fn unreadable(dir: &Path, name: &str) -> Option<PathBuf> {
     let p = dir.join(name);
     write_exe(&p, "#!/bin/sh\necho must-not-run\n");
     #[cfg(unix)]
@@ -258,7 +259,7 @@ fn unreadable(dir: &Path, name: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o111)).unwrap();
     }
-    p
+    std::fs::File::open(&p).ok().map(|_| p)
 }
 
 #[test]
@@ -322,14 +323,16 @@ fn an_unreadable_candidate_is_skipped() {
         for program in ["gh", "git"] {
             let (_dir, shims) = install_with_exe(Path::new("/nonexistent/quarkd"));
             let bad = tempfile::tempdir().unwrap();
-            unreadable(bad.path(), program);
+            let Some(bad) = unreadable(bad.path(), program) else {
+                return;
+            };
             let tmp = tempfile::tempdir().unwrap();
             fake(tmp.path(), program, 42);
             let bin = tmp.path().join("bin");
             let out = run_shell(
                 &shell,
                 &shims,
-                &[&shims, bad.path(), &bin],
+                &[&shims, &bad, &bin],
                 program,
                 &["--version"],
                 b"",
@@ -351,8 +354,10 @@ fn an_unreadable_candidate_alone_gives_127() {
         for program in ["gh", "git"] {
             let (_dir, shims) = install_with_exe(Path::new("/nonexistent/quarkd"));
             let bad = tempfile::tempdir().unwrap();
-            unreadable(bad.path(), program);
-            let out = run_shell(&shell, &shims, &[&shims, bad.path()], program, &[], b"");
+            let Some(bad) = unreadable(bad.path(), program) else {
+                return;
+            };
+            let out = run_shell(&shell, &shims, &[&shims, &bad], program, &[], b"");
             assert_eq!(out.status.code(), Some(127), "{shell:?} {program}");
             assert!(
                 String::from_utf8_lossy(&out.stderr).contains("command not found"),
