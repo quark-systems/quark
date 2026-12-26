@@ -244,19 +244,31 @@ async fn lost_sessions_resume_their_conversation() {
 }
 
 /// The ids a harness's database still holds, shared so a test can drop one
-/// (a deleted session) between recoveries.
+/// (a deleted session) between recoveries. `unknown` makes the check
+/// "cannot tell" (a locked database) until cleared.
 struct ById {
     known: Arc<std::sync::Mutex<Vec<String>>>,
+    unknown: Arc<std::sync::Mutex<bool>>,
 }
 
 impl ById {
     fn new() -> Self {
         Self {
             known: Arc::new(std::sync::Mutex::new(Vec::new())),
+            unknown: Arc::new(std::sync::Mutex::new(false)),
         }
     }
     fn keep(&self, id: &str) {
         self.known.lock().unwrap().push(id.to_string());
+    }
+    fn cannot_tell(&self, yes: bool) {
+        *self.unknown.lock().unwrap() = yes;
+    }
+    fn shared(&self) -> ById {
+        ById {
+            known: self.known.clone(),
+            unknown: self.unknown.clone(),
+        }
     }
 }
 
@@ -270,8 +282,19 @@ impl Conversations for ById {
     ) -> bool {
         false
     }
-    fn session_exists(&self, _: &quark_core::harness::HarnessManifest, session: &str) -> bool {
-        self.known.lock().unwrap().iter().any(|x| x == session)
+    fn session_state(
+        &self,
+        _: &quark_core::harness::HarnessManifest,
+        session: &str,
+    ) -> quark_harness::opencode::SessionState {
+        use quark_harness::opencode::SessionState;
+        if *self.unknown.lock().unwrap() {
+            SessionState::Unknown
+        } else if self.known.lock().unwrap().iter().any(|x| x == session) {
+            SessionState::Present
+        } else {
+            SessionState::Absent
+        }
     }
 }
 
@@ -307,9 +330,7 @@ async fn resume_by_session_id_carries_the_id_twice() {
         let sup = env
             .supervisor(Arc::new(PtySupervisor::new()))
             .await
-            .with_conversations(Arc::new(ById {
-                known: known.known.clone(),
-            }));
+            .with_conversations(Arc::new(known.shared()));
         sup.recover().await.unwrap();
         assert_eq!(sup.tick().await.unwrap().recovered, 1);
         let new = sup.task(&p, &t).unwrap().1.current.unwrap();
@@ -374,6 +395,146 @@ async fn a_gone_session_starts_fresh_instead_of_creating_it() {
             && got.iter().any(|l| l.contains("Fix the parser."))
     })
     .await;
+}
+
+fn retry_config(env: &Env, window_ms: u64) -> quark_supervisor::Config {
+    let mut c = env.config();
+    c.session_check_window = std::time::Duration::from_millis(window_ms);
+    c.session_check_interval = std::time::Duration::from_millis(0);
+    c
+}
+
+async fn resume_unknown_count(env: &Env) -> usize {
+    env.log()
+        .read(Seq::ZERO, 1000)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind.as_str() == "supervisor.resume_unknown")
+        .count()
+}
+
+/// A session check that cannot tell (a locked database) is asked again
+/// on later ticks, and a readable database then resumes the same id.
+#[tokio::test]
+async fn a_cannot_tell_session_check_that_clears_resumes_the_same_id() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let (p, t) = ids("t1");
+    let first = {
+        let sup = env.supervisor(pty.clone()).await;
+        sup.spawn(ses_request(&env, "t1"))
+            .await
+            .unwrap()
+            .current
+            .unwrap()
+    };
+    let id = first.agent_session.clone().unwrap();
+    let known = ById::new();
+    known.cannot_tell(true);
+    let sup = env
+        .supervisor_with(pty.clone(), retry_config(&env, 60_000))
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    sup.recover().await.unwrap();
+    pty.kill(&first.session).await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().recovered, 0);
+    assert_eq!(sup.task(&p, &t).unwrap().1.current.unwrap().id, first.id);
+    assert!(sup.task(&p, &t).unwrap().1.resume_pending().is_some());
+    // Other tasks go on while this one is retried: a new spawn works.
+    let other = env.supervisor(pty.clone()).await;
+    other.spawn(env.request("t2")).await.unwrap();
+    known.cannot_tell(false);
+    known.keep(&id);
+    assert_eq!(sup.tick().await.unwrap().recovered, 1);
+    let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(new.cause, Cause::Recover);
+    assert_eq!(new.agent_session.as_deref(), Some(id.as_str()));
+    assert!(sup.task(&p, &t).unwrap().1.resume_pending().is_none());
+    assert_eq!(resume_unknown_count(&env).await, 0);
+}
+
+/// A session check that cannot tell for good starts fresh after the
+/// limit, and the task's log says so in plain words, once.
+#[tokio::test]
+async fn a_cannot_tell_session_check_for_good_starts_fresh_and_says_so() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let (p, t) = ids("t1");
+    let first = {
+        let sup = env.supervisor(pty.clone()).await;
+        sup.spawn(ses_request(&env, "t1"))
+            .await
+            .unwrap()
+            .current
+            .unwrap()
+    };
+    let id = first.agent_session.clone().unwrap();
+    let known = ById::new();
+    known.cannot_tell(true);
+    let sup = env
+        .supervisor_with(pty.clone(), retry_config(&env, 300))
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    sup.recover().await.unwrap();
+    pty.kill(&first.session).await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().recovered, 0);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(sup.tick().await.unwrap().recovered, 1);
+    let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_ne!(new.agent_session.as_deref(), Some(id.as_str()));
+    eventually("the fresh worker", async || {
+        received(&env, "t1", &new.id)
+            .iter()
+            .any(|l| l.contains("could not tell whether your previous conversation still exists"))
+    })
+    .await;
+    assert_eq!(resume_unknown_count(&env).await, 1);
+    // A further tick does not record it again or start another worker.
+    assert_eq!(sup.tick().await.unwrap().recovered, 0);
+    assert_eq!(resume_unknown_count(&env).await, 1);
+    assert_eq!(sup.task(&p, &t).unwrap().1.current.unwrap().id, new.id);
+}
+
+/// A restart of quarkd in the middle of the retries neither starts a
+/// second worker nor loses the pending check.
+#[tokio::test]
+async fn a_restart_in_the_middle_of_session_check_retries_keeps_the_check() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let (p, t) = ids("t1");
+    let first = {
+        let sup = env.supervisor(pty.clone()).await;
+        sup.spawn(ses_request(&env, "t1"))
+            .await
+            .unwrap()
+            .current
+            .unwrap()
+    };
+    let id = first.agent_session.clone().unwrap();
+    let known = ById::new();
+    known.cannot_tell(true);
+    let sup = env
+        .supervisor_with(pty.clone(), retry_config(&env, 60_000))
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    sup.recover().await.unwrap();
+    pty.kill(&first.session).await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().recovered, 0);
+    // A fresh supervisor over the same log: the pending check is there.
+    let sup2 = env
+        .supervisor_with(pty.clone(), retry_config(&env, 60_000))
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    sup2.recover().await.unwrap();
+    assert_eq!(sup2.tick().await.unwrap().recovered, 0);
+    assert_eq!(sup2.task(&p, &t).unwrap().1.current.unwrap().id, first.id);
+    known.cannot_tell(false);
+    known.keep(&id);
+    assert_eq!(sup2.tick().await.unwrap().recovered, 1);
+    let new = sup2.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(new.agent_session.as_deref(), Some(id.as_str()));
+    assert_eq!(sup2.tick().await.unwrap().recovered, 0);
 }
 
 /// An explicit relaunch on another model keeps its current behaviour: a
@@ -2963,9 +3124,7 @@ async fn a_session_id_worker_is_parked_then_woken_on_the_same_id() {
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
         .await
-        .with_conversations(Arc::new(ById {
-            known: known.known.clone(),
-        }));
+        .with_conversations(Arc::new(known.shared()));
     let (p, t) = ids("t1");
     let first = sup
         .spawn(ses_request(&env, "t1"))
@@ -3004,6 +3163,101 @@ async fn a_session_id_worker_is_parked_then_woken_on_the_same_id() {
         })
     })
     .await;
+}
+
+/// Waking a parked worker whose session check cannot tell waits and
+/// asks again, keeping the waiting message undelivered until it wakes
+/// on the same id.
+#[tokio::test]
+async fn a_parked_worker_waits_for_a_cannot_tell_check_then_wakes_on_the_same_id() {
+    let env = Env::new();
+    let mut config = retry_config(&env, 60_000);
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let id = first.agent_session.clone().unwrap();
+    known.keep(&id);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    known.cannot_tell(true);
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().woken, 0);
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
+    known.cannot_tell(false);
+    assert_eq!(sup.tick().await.unwrap().woken, 1);
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
+    eventually("the waiting message, once", async || {
+        received(&env, "t1", &woken.id)
+            .iter()
+            .filter(|l| *l == "- fix the failing check")
+            .count()
+            == 1
+    })
+    .await;
+    assert_eq!(resume_unknown_count(&env).await, 0);
+}
+
+/// Waking a parked worker whose session check cannot tell for good
+/// starts fresh after the limit and says so once.
+#[tokio::test]
+async fn a_parked_worker_whose_check_cannot_tell_for_good_wakes_fresh() {
+    let env = Env::new();
+    let mut config = retry_config(&env, 300);
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let id = first.agent_session.clone().unwrap();
+    known.keep(&id);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    known.cannot_tell(true);
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().woken, 0);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(sup.tick().await.unwrap().woken, 1);
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    assert_ne!(woken.agent_session.as_deref(), Some(id.as_str()));
+    eventually("the fresh wake", async || {
+        let got = received(&env, "t1", &woken.id);
+        got.iter()
+            .any(|l| l.contains("could not tell whether your previous conversation still exists"))
+            && got.iter().any(|l| l == "- fix the failing check")
+    })
+    .await;
+    assert_eq!(resume_unknown_count(&env).await, 1);
 }
 
 #[tokio::test]
@@ -3128,17 +3382,13 @@ async fn a_session_id_worker_on_a_worker_host_resumes_after_a_crash() {
     .await;
 }
 
-/// Without proof the id is still there — gone, cannot tell, an older
-/// relay, or a link lost mid-check — a session-id worker on a worker
-/// host starts a new conversation under a new id, never the old one.
+/// Without proof the id is still there — gone, or an older relay — a
+/// session-id worker on a worker host starts a new conversation under a
+/// new id at once, never the old one. "Cannot tell" (a locked database,
+/// a link lost mid-check) is retried first; see the tests below.
 #[tokio::test]
 async fn a_session_id_worker_on_a_worker_host_starts_fresh_without_proof() {
-    for marker in [
-        "opencode-sessions",
-        "session-unknown",
-        "session-old",
-        "session-lost",
-    ] {
+    for marker in ["opencode-sessions", "session-old"] {
         let env = Env::new();
         let pty = Arc::new(PtySupervisor::new());
         let there = env.dir.path().join("there");
@@ -3175,6 +3425,77 @@ async fn a_session_id_worker_on_a_worker_host_starts_fresh_without_proof() {
                 .any(|l| l.contains(&format!("--session {new_id}")))
         })
         .await;
+    }
+}
+
+/// On a worker host, a "cannot tell" that clears resumes the same id.
+#[tokio::test]
+async fn a_session_id_worker_on_a_worker_host_waits_for_a_cannot_tell_check() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor_with(pty.clone(), retry_config(&env, 60_000))
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = ses_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    let id = first.agent_session.clone().unwrap();
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("session-unknown"), "").unwrap();
+    pty.kill(&first.session).await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().recovered, 0);
+    assert_eq!(sup.task(&p, &t).unwrap().1.current.unwrap().id, first.id);
+    std::fs::remove_file(there.join("session-unknown")).unwrap();
+    std::fs::write(there.join("opencode-sessions"), format!("{id}\n")).unwrap();
+    assert_eq!(sup.tick().await.unwrap().recovered, 1);
+    let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(new.cause, Cause::Recover);
+    assert_eq!(new.agent_session.as_deref(), Some(id.as_str()));
+    assert_eq!(resume_unknown_count(&env).await, 0);
+}
+
+/// On a worker host, a "cannot tell" that does not clear — a locked
+/// database or a link lost mid-check — starts fresh after the limit
+/// and says so once.
+#[tokio::test]
+async fn a_session_id_worker_on_a_worker_host_starts_fresh_after_a_cannot_tell_window() {
+    for marker in ["session-unknown", "session-lost"] {
+        let env = Env::new();
+        let pty = Arc::new(PtySupervisor::new());
+        let there = env.dir.path().join("there");
+        let sup = env
+            .supervisor_with(pty.clone(), retry_config(&env, 300))
+            .await
+            .with_hosts(Arc::new(HereAsThere {
+                root: there.clone(),
+                reads: Arc::default(),
+            }));
+        let (p, t) = ids("t1");
+        let mut req = ses_request(&env, "t1");
+        req.assignment.host = Some(quark_core::HostId::from("m1"));
+        let first = sup.spawn(req).await.unwrap().current.unwrap();
+        let id = first.agent_session.clone().unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        std::fs::write(there.join(marker), "").unwrap();
+        pty.kill(&first.session).await.unwrap();
+        assert_eq!(sup.tick().await.unwrap().recovered, 0, "{marker}");
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert_eq!(sup.tick().await.unwrap().recovered, 1, "{marker}");
+        let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+        assert_ne!(new.agent_session.as_deref(), Some(id.as_str()), "{marker}");
+        eventually("the fresh worker", async || {
+            std::fs::read_to_string(new.dir.join("received"))
+                .unwrap_or_default()
+                .contains("could not tell whether your previous conversation still exists")
+        })
+        .await;
+        assert_eq!(resume_unknown_count(&env).await, 1, "{marker}");
     }
 }
 
@@ -3256,6 +3577,47 @@ async fn a_session_id_worker_on_a_worker_host_is_not_parked_without_proof() {
     let w = sup.task(&p, &t).unwrap().1;
     assert!(w.parked_since().is_none());
     assert_eq!(w.current.unwrap().id, g.id);
+}
+
+/// Waking a parked worker on a worker host whose check cannot tell
+/// waits and asks again, then wakes on the same id.
+#[tokio::test]
+async fn a_parked_worker_on_a_worker_host_waits_for_a_cannot_tell_check() {
+    let env = Env::new();
+    let mut config = retry_config(&env, 60_000);
+    config.park_after = Some(std::time::Duration::ZERO);
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = ses_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    let id = first.agent_session.clone().unwrap();
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("opencode-sessions"), format!("{id}\n")).unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    std::fs::write(there.join("session-unknown"), "").unwrap();
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().woken, 0);
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
+    std::fs::remove_file(there.join("session-unknown")).unwrap();
+    assert_eq!(sup.tick().await.unwrap().woken, 1);
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
+    assert_eq!(resume_unknown_count(&env).await, 0);
 }
 
 #[tokio::test]

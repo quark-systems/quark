@@ -140,6 +140,22 @@ pub struct Parked {
     pub since: SystemTime,
 }
 
+/// A session check that could not tell whether the conversation still
+/// exists, waiting to be asked again on a later tick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingResume {
+    pub generation: String,
+    /// When the first "cannot tell" was seen.
+    pub first_at: SystemTime,
+    /// When it was last asked again.
+    pub last_at: SystemTime,
+    /// How many times it has been asked, counting the first.
+    pub checks: u32,
+    /// Whether the log already says a new conversation was started
+    /// because it still could not be told.
+    pub noted: bool,
+}
+
 /// The worker generation currently on a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Generation {
@@ -217,6 +233,10 @@ pub struct Worker {
     /// its task waited, not ended.
     #[serde(default)]
     pub parked: Option<Parked>,
+    /// Set while the current generation's session check could not tell
+    /// whether its conversation still exists and is being asked again.
+    #[serde(default)]
+    pub resume_pending: Option<PendingResume>,
     /// How the worktree went back, once it has.
     pub released: Option<ReturnOutcome>,
 }
@@ -254,6 +274,15 @@ impl Worker {
             .map(|p| p.since)
     }
 
+    /// The pending session check for the current generation, while one
+    /// is waiting to be asked again.
+    pub fn resume_pending(&self) -> Option<&PendingResume> {
+        let current = self.current.as_ref()?;
+        self.resume_pending
+            .as_ref()
+            .filter(|p| p.generation == current.id)
+    }
+
     /// Why the current generation cannot work, while it cannot.
     pub fn health(&self) -> Option<&Unhealthy> {
         let current = self.current.as_ref()?;
@@ -283,6 +312,7 @@ impl Worker {
             } => {
                 self.unhealthy = None;
                 self.parked = None;
+                self.resume_pending = None;
                 match cause {
                     Cause::Recover => {
                         // Keep the previous generation's exit screen: the
@@ -404,6 +434,38 @@ impl Worker {
                         generation,
                         since: at,
                     });
+                }
+            }
+            SupervisorEvent::ResumeCheck { generation } => {
+                if self.current.as_ref().is_some_and(|g| g.id == generation) {
+                    match self
+                        .resume_pending
+                        .as_mut()
+                        .filter(|p| p.generation == generation)
+                    {
+                        Some(p) => {
+                            p.last_at = at;
+                            p.checks += 1;
+                        }
+                        None => {
+                            self.resume_pending = Some(PendingResume {
+                                generation,
+                                first_at: at,
+                                last_at: at,
+                                checks: 1,
+                                noted: false,
+                            });
+                        }
+                    }
+                }
+            }
+            SupervisorEvent::ResumeUnknown { generation } => {
+                if let Some(p) = self
+                    .resume_pending
+                    .as_mut()
+                    .filter(|p| p.generation == generation)
+                {
+                    p.noted = true;
                 }
             }
             SupervisorEvent::Released { outcome } => self.released = Some(outcome),
@@ -585,6 +647,7 @@ impl ReadModel for Fleet {
                         steers: Vec::new(),
                         unhealthy: None,
                         parked: None,
+                        resume_pending: None,
                         released: None,
                     },
                 );

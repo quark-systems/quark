@@ -93,10 +93,12 @@ pub trait HostPlace: Send + Sync {
     /// `session`, as [`crate::Conversations::session_exists`] reads this
     /// machine, so a worker there that resumes by id can resume, be
     /// parked and be woken like a local one. `None` when the host's relay
-    /// is too old to know the question; [`quark_harness::opencode::SessionState::Unknown`]
+    /// is too old to know the question: not proof, so the caller starts
+    /// fresh at once and does not park. [`quark_harness::opencode::SessionState::Unknown`]
     /// when it cannot tell (a locked or unreadable database, a malformed
-    /// id). Both are "not proven", so the caller starts fresh and does
-    /// not park. An `Err` means the check did not run (the link ended).
+    /// id): the caller asks again over about a minute before starting
+    /// fresh. An `Err` means the check did not run (the link ended) and
+    /// is likewise "cannot tell".
     async fn opencode_session_exists(
         &self,
         _session: &str,

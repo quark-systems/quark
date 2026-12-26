@@ -136,6 +136,15 @@ pub enum SupervisorEvent {
     /// held. Its worktree is kept, and the next message wakes it with its
     /// conversation resumed. Cleared by the next generation.
     Parked { generation: String, idle_secs: u64 },
+    /// The session check for `generation` could not tell whether its
+    /// conversation still exists, so waking or recovery waits and asks
+    /// again on a later tick instead of starting fresh. Recorded again
+    /// for each re-ask; cleared by the next generation.
+    ResumeCheck { generation: String },
+    /// After re-asking, the session check for `generation` still could
+    /// not tell, so a new conversation was started. Recorded once, in
+    /// plain words in the task's log, for that generation.
+    ResumeUnknown { generation: String },
     /// Worker messages up to and including `through` have been turned into
     /// task transitions.
     Handled { through: Seq },
@@ -159,6 +168,8 @@ impl SupervisorEvent {
             SupervisorEvent::Stale { .. } => "stale",
             SupervisorEvent::Stalled { .. } => "stalled",
             SupervisorEvent::Parked { .. } => "parked",
+            SupervisorEvent::ResumeCheck { .. } => "resume_check",
+            SupervisorEvent::ResumeUnknown { .. } => "resume_unknown",
             SupervisorEvent::Handled { .. } => "handled",
             SupervisorEvent::Released { .. } => "released",
         };
