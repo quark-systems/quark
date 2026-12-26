@@ -127,7 +127,8 @@ impl Default for Models {
 /// Launch command. `{model}`, `{effort}`, `{prompt}`, `{prompt_file}` and
 /// `{cwd}` are substituted anywhere inside an argument; an argument whose
 /// placeholder has no value is dropped. `optional` flags go just before the
-/// first argument carrying `{prompt}` or `{prompt_file}`, else at the end.
+/// first argument carrying `{prompt}` or `{prompt_file}` (before the flag in
+/// front of it, whose value it may be), else at the end.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Launch {

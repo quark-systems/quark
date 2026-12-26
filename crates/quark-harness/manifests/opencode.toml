@@ -15,8 +15,18 @@ discovery = "opencode models"
 catalog = ["opencode", "models"]
 catalog_format = "lines"
 
+# Checked against OpenCode 2.6.7 only. `mini` is its interactive command that
+# takes --model. The top-level command has no such flag, and with the model in
+# its config instead it now and then starts before that config is read and
+# sends the brief to a hosted model. `opencode run` exits after one message.
+#   --standalone  a private server, so a worker neither starts the user's
+#                 background service nor stops when that restarts.
+#   --prompt=     one argument, so a brief starting with a dash is no flag.
+# The user's OpenCode permission rules stay in force, on purpose. By default it
+# asks before reading a `.env` file; Quark does not notice that prompt yet, so a
+# person has to answer it in the worker's terminal.
 [launch]
-argv = ["opencode", "--prompt", "{prompt}"]
+argv = ["opencode", "mini", "--standalone", "--prompt={prompt}"]
 optional = [["--model", "{model}"]]
 prompt_via = "argv"
 

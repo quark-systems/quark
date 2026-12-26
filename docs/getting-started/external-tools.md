@@ -49,6 +49,8 @@ The coordinator and workers are CLI agents. Each has a manifest in `crates/quark
 | Oh My Pi | `omp` | Vendor installer |
 | Rovo Dev | `rovo` | Vendor installer |
 
+OpenCode workers are checked with OpenCode 2.6.7. Quark starts them as `opencode mini --standalone --model <model> --prompt=<brief>`: OpenCode's minimal interactive interface, with a private server for each worker rather than your background service. Your OpenCode config and logins apply and are not changed. Its permission rules apply too: Quark neither overrides a rule that denies something nor opens `.env` files to workers. By default OpenCode asks before it reads a `.env` file. Quark does not notice that prompt yet, so the worker waits, still shown as running, until a person answers in its terminal. Older versions have not been checked; one without `opencode mini` or these flags exits as soon as it starts. Compare `opencode --version`, and update with `opencode upgrade`.
+
 A manifest's `models.list` command, if any, also runs to list models (`crates/quark-harness/src/catalog.rs`).
 
 Some quota readers also run a harness's own CLI (`crates/quark-dispatch/src/local/`): `agy -p /quota --output-format json` for Antigravity's quota (with stand-in `open` and `xdg-open` first on its `PATH`, so it never opens a browser), `grok models` to let the Grok CLI renew a rejected session, and `claude doctor` to let Claude Code renew an expired one. Gemini CLI is not run; its OAuth client is read from its installed `oauth2.js` to renew an expired token in memory.

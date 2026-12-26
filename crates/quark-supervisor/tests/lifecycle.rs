@@ -1152,6 +1152,45 @@ exit = "/exit"
     env.manifests = Arc::new(quark_harness::ManifestRegistry::with([manifest]));
 }
 
+/// Logs what each read of its terminal returned, in hex, one read a line.
+/// It looks every 50 ms, as an interface does between redraws.
+const READS_AGENT: &str = r#"#!/bin/sh
+dir=$(dirname "$QUARK_STATUS_FILE")
+stty raw -echo
+echo "ready for work"
+while :; do
+  dd bs=4096 count=1 2>/dev/null | od -An -v -tx1 | tr -d ' \n' >> "$dir/received"
+  echo >> "$dir/received"
+  sleep 0.05
+done
+"#;
+
+/// OpenCode takes two Escapes to interrupt, and reads two that arrive
+/// together as one Alt+Escape.
+#[tokio::test]
+async fn interrupt_keys_arrive_one_at_a_time() {
+    let mut env = Env::new();
+    paste_agent(&mut env, READS_AGENT, "none");
+    let mut m = (**env.manifests.get("fake").unwrap()).clone();
+    m.keys.interrupt = vec!["Escape".into(), "Escape".into()];
+    env.manifests = Arc::new(quark_harness::ManifestRegistry::with([m]));
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    // The brief is a paste followed by Enter.
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .concat()
+            .ends_with("1b5b3230317e0d")
+    })
+    .await;
+    sup.interrupt(&p, &t).await.unwrap();
+    eventually("both Escapes, each in a read of its own", async || {
+        received(&env, "t1", &g.id).ends_with(&["1b".to_string(), "1b".to_string()])
+    })
+    .await;
+}
+
 /// Shows a still loading screen for longer than `ready_quiet`, throwing
 /// away anything typed meanwhile, before its composer is live.
 const SLOW_START_AGENT: &str = r#"#!/bin/sh
