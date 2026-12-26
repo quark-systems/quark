@@ -149,9 +149,12 @@ pub struct Launch {
     /// string `"separator"` puts `--` in front of it (only for an agent
     /// whose parser was confirmed to treat `--` as end-of-options), or
     /// any other string is put on a neutral first line above the brief,
-    /// so the argument no longer starts with a dash. Required when a
-    /// launch template takes `{prompt}` on its own; flag-embedded
-    /// (`--prompt={prompt}`) and pasted briefs need none.
+    /// so the argument no longer starts with a dash. Optional: a
+    /// manifest that omits it (for example one a person wrote before the
+    /// field existed) gets the neutral first line `Task:`, which is safe
+    /// for any parser. Flag-embedded (`--prompt={prompt}`) and pasted
+    /// briefs need none. The built-in manifests all set it; a test
+    /// enforces that, so a built-in never relies on the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dash_prompt: Option<String>,
     /// Arguments added to continue the agent's latest conversation in its
@@ -431,13 +434,6 @@ impl HarnessManifest {
                 .any(|a| a.contains("{prompt}") || a.contains("{prompt_file}"))
         {
             return bad("launch.prompt_via is argv but no argument has {prompt}".into());
-        }
-        if self.launch.dash_prompt.is_none()
-            && [&self.launch.argv, &self.launch.resume_argv]
-                .iter()
-                .any(|t| t.iter().any(|a| a == "{prompt}"))
-        {
-            return bad("launch takes {prompt} as a bare argument but sets no dash_prompt".into());
         }
         if let Some(id) = &self.launch.session_id {
             let mut args = (self.launch.argv.iter()).chain(self.launch.optional.iter().flatten());

@@ -183,7 +183,16 @@ pub fn resume_argv(m: &HarnessManifest, vars: &LaunchVars) -> Option<Vec<String>
         return None;
     }
     let mut out = argv(m, vars);
-    out.extend(m.launch.resume.iter().cloned());
+    // The resume flags must come before a `--` put in front of a
+    // dash-leading brief: after `--` they would be message text, not
+    // options, and the conversation would not be resumed. (No built-in
+    // manifest combines `dash_prompt = "separator"` with `resume`, but
+    // a person's own may.)
+    if let Some(at) = out.iter().position(|a| a == "--") {
+        out.splice(at..at, m.launch.resume.iter().cloned());
+    } else {
+        out.extend(m.launch.resume.iter().cloned());
+    }
     Some(out)
 }
 
@@ -204,7 +213,9 @@ fn fill_argv(m: &HarnessManifest, template: &[String], vars: &LaunchVars) -> Vec
     // A brief that is a bare positional argument (`{prompt}` on its own) and
     // starts with a dash (`- fix this`, `--help`, `--` itself) would be read
     // as an option by the agent's parser. The manifest says how to keep it
-    // one argument (`launch.dash_prompt`): `"separator"` puts `--` in front,
+    // one argument (`launch.dash_prompt`, defaulting to the neutral first
+    // line `Task:` when a person's older manifest omits it): `"separator"`
+    // puts `--` in front,
     // only for an agent whose parser was confirmed to honour `--` as
     // end-of-options; any other value is a neutral first line put above the
     // brief, for agents where `--` was not confirmed (or was shown not to
@@ -228,10 +239,13 @@ fn fill_argv(m: &HarnessManifest, template: &[String], vars: &LaunchVars) -> Vec
                         Some(prefix) => {
                             out[i] = format!("{prefix}\n{prompt}");
                         }
-                        // No choice in the manifest: validation refuses
-                        // built-in manifests like this, and a synthetic
-                        // one keeps the brief as written.
-                        None => {}
+                        // No choice in the manifest (a person's older
+                        // one, before the field existed): the neutral
+                        // first line, safe for any parser. Built-in
+                        // manifests all set the field; a test enforces it.
+                        None => {
+                            out[i] = format!("Task:\n{prompt}");
+                        }
                     }
                 }
             }
@@ -490,6 +504,36 @@ mod tests {
             }
         }
         assert!(checked >= 10, "only {checked} commands take the prompt");
+    }
+
+    /// A manifest without `dash_prompt` (a person's older one) still
+    /// gets the neutral first line, and a separator manifest's resume
+    /// flags go before the `--`, not after it where they would be
+    /// message text.
+    #[test]
+    fn the_default_prefix_and_resume_before_the_separator() {
+        let reg = ManifestRegistry::builtin();
+        let mut m = (**reg.get("omp").unwrap()).clone();
+        let mut v = vars(None, None);
+        v.prompt = Some("- fix this".into());
+        m.launch.dash_prompt = None;
+        assert_eq!(argv(&m, &v).last().unwrap(), "Task:\n- fix this");
+        m.launch.dash_prompt = Some("separator".into());
+        m.launch.resume = vec!["--continue".into()];
+        let got = resume_argv(&m, &v).unwrap();
+        assert_eq!(
+            got.windows(3)
+                .find(|w| w[0] == "--continue")
+                .map(|w| w.to_vec()),
+            Some(vec!["--continue".into(), "--".into(), "- fix this".into()]),
+            "{got:?}"
+        );
+        // A plain brief: the resume flag still goes last, as before.
+        v.prompt = Some("do it".into());
+        assert_eq!(
+            resume_argv(&m, &v).unwrap().windows(2).last().unwrap(),
+            ["do it", "--continue"]
+        );
     }
 
     /// An effort is the model's variant, named after `#` in `--model`
