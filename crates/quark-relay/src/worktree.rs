@@ -144,6 +144,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answers_with_a_query_for_a_rebased_old_head() {
+        let (dir, wt) = feat_repo();
+        let old = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["-C", wt.to_str().unwrap(), "rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        sh(
+            dir.path(),
+            "git checkout -q main && printf m > main.txt && git add . && git commit -qm main",
+        );
+        sh(&wt, "git rebase -q main");
+        let new = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["-C", wt.to_str().unwrap(), "rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        assert_ne!(old, new);
+        sh(&wt, &format!("git checkout -q -d {old}"));
+        let got = run(&Request {
+            worktree: wt.clone(),
+            head_sha: Some(new),
+            query: LocalWorkQuery {
+                rebased_from: vec![old],
+                base: None,
+            },
+        })
+        .await;
+        assert!(got.error.is_none(), "{got:?}");
+        assert_eq!(got.local_work.unwrap(), LocalWork::default());
+    }
+
+    #[tokio::test]
     async fn a_primary_checkout_or_a_bad_head_is_an_error_not_zero() {
         let (dir, _wt) = feat_repo();
         let got = run(&Request {

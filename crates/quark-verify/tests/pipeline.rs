@@ -168,6 +168,96 @@ async fn verifies_the_head_and_the_rebased_head() {
     assert_eq!(git(&f.checkout, &["status", "--porcelain"]), "");
 }
 
+struct RecordingRecorder {
+    seen: std::sync::Mutex<Vec<(String, String, String)>>,
+    /// The origin's feature head when the record was made: still the old
+    /// head, so the record precedes the push.
+    head_at_record: std::sync::Mutex<Option<String>>,
+    origin: std::path::PathBuf,
+    fail: bool,
+}
+
+#[async_trait::async_trait]
+impl quark_verify::RebasedRecorder for RecordingRecorder {
+    async fn record(
+        &self,
+        pull_request: &str,
+        from_sha: &str,
+        to_sha: &str,
+    ) -> quark_core::Result<()> {
+        if self.fail {
+            return Err(quark_core::CoreError::Backend("recording failed".into()));
+        }
+        *self.head_at_record.lock().unwrap() = Some(git(&self.origin, &["rev-parse", "feature"]));
+        self.seen
+            .lock()
+            .unwrap()
+            .push((pull_request.into(), from_sha.into(), to_sha.into()));
+        Ok(())
+    }
+}
+
+fn rebasing_target(f: &Fixture, recorder: std::sync::Arc<RecordingRecorder>) -> PipelineTarget {
+    let mut t = target(f, RepoGates::default());
+    t.push_rebased = true;
+    t.on_rebased = Some(recorder as std::sync::Arc<dyn quark_verify::RebasedRecorder>);
+    t
+}
+
+#[tokio::test]
+async fn a_rebased_head_is_recorded_before_it_is_pushed() {
+    let f = fixture();
+    let origin = git(&f.work, &["config", "--get", "remote.origin.url"]);
+    let recorder = std::sync::Arc::new(RecordingRecorder {
+        seen: std::sync::Mutex::default(),
+        head_at_record: std::sync::Mutex::default(),
+        origin: std::path::PathBuf::from(&origin),
+        fail: false,
+    });
+    let p = NativePipeline::new(&f.scratch);
+    p.set_target(ProjectId::from("p"), rebasing_target(&f, recorder.clone()));
+    let mut c = change(&f);
+    c.pull_request = Some("https://github.com/o/app/pull/1".into());
+    let old = c.head.clone();
+    let v = p.rebase_and_reverify(&c).await.unwrap();
+    assert_ne!(v.head, old);
+    assert_eq!(
+        *recorder.seen.lock().unwrap(),
+        vec![(
+            "https://github.com/o/app/pull/1".into(),
+            old.clone(),
+            v.head.clone()
+        )]
+    );
+    assert_eq!(
+        git(std::path::Path::new(&origin), &["rev-parse", "feature"]),
+        v.head
+    );
+    // At record time the push had not happened yet.
+    assert_eq!(*recorder.head_at_record.lock().unwrap(), Some(old));
+}
+
+#[tokio::test]
+async fn a_recording_failure_stops_the_push() {
+    let f = fixture();
+    let origin = git(&f.work, &["config", "--get", "remote.origin.url"]);
+    let recorder = std::sync::Arc::new(RecordingRecorder {
+        seen: std::sync::Mutex::default(),
+        head_at_record: std::sync::Mutex::default(),
+        origin: std::path::PathBuf::from(&origin),
+        fail: true,
+    });
+    let p = NativePipeline::new(&f.scratch);
+    p.set_target(ProjectId::from("p"), rebasing_target(&f, recorder));
+    let c = change(&f);
+    assert!(p.rebase_and_reverify(&c).await.is_err());
+    // Nothing was pushed: origin still has the old head.
+    assert_eq!(
+        git(std::path::Path::new(&origin), &["rev-parse", "feature"]),
+        c.head
+    );
+}
+
 #[tokio::test]
 async fn a_conflicting_rebase_is_reported() {
     let f = fixture();

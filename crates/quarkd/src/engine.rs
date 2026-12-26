@@ -1331,6 +1331,17 @@ pub struct StubEngine {
     local_work_unasked: Mutex<HashSet<(String, String)>>,
     /// Kept answers from `warm_host_local_work`, by `(task, head)`.
     warm_local_work: Mutex<HashMap<(String, String), LocalWork>>,
+    /// Every query `local_work` was asked with, as `(task, head, query)`.
+    local_work_queries: Mutex<Vec<(String, String, quark_worktree::checks::LocalWorkQuery)>>,
+}
+
+impl StubEngine {
+    /// The queries `local_work` was last asked with.
+    pub fn local_work_queries(
+        &self,
+    ) -> Vec<(String, String, quark_worktree::checks::LocalWorkQuery)> {
+        self.local_work_queries.lock().unwrap().clone()
+    }
 }
 
 impl StubEngine {
@@ -1918,8 +1929,13 @@ impl EngineAdapter for StubEngine {
         _ws: &WorkspaceRef,
         task_id: &str,
         head_sha: &str,
-        _query: &quark_worktree::checks::LocalWorkQuery,
+        query: &quark_worktree::checks::LocalWorkQuery,
     ) -> Result<LocalWork, EngineError> {
+        self.local_work_queries.lock().unwrap().push((
+            task_id.into(),
+            head_sha.into(),
+            query.clone(),
+        ));
         if self
             .local_work_unasked
             .lock()

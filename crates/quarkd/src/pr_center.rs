@@ -774,19 +774,23 @@ impl PrCenter {
                         .flatten()
                         .map(|(from, to)| {
                             format!(
-                                "Quark rebased this branch from {} to {to} and pushed the \
-                                 rebased head. Your worktree may still be on the old head: \
-                                 fetch and reset it to {to} (git fetch origin {to} && git reset --hard {to}) \
-                                 before building on it, and do not push over {to}.\n\n",
-                                short_sha(&from)
+                                "\n\nQuark rebased this branch from {from} to {to} and pushed \
+                                 the rebased head. Your worktree may still be on the old head. \
+                                 Only if `git status` is clean and HEAD is {from}, fetch and \
+                                 reset to the rebased head (`git fetch origin {to} && git reset --hard {to}`). \
+                                 Otherwise keep your work: commit it, then move it onto the rebased \
+                                 head with `git rebase --onto {to} {from}`, and do not push over {to}."
                             )
                         })
                 }
                 None => None,
             };
             for (on, problem, message) in worker_problems(pr) {
+                // The note goes at the end: `automatic_message` recognises
+                // Quark's own messages by how they start, and a note in
+                // front would make them look like a person's message.
                 let message = match &rebase_note {
-                    Some(note) => format!("{note}{message}"),
+                    Some(note) => format!("{message}{note}"),
                     None => message,
                 };
                 let key = (pr.id.clone(), on, problem);
@@ -1501,11 +1505,6 @@ fn retry_wait(after: Duration, tries: u32) -> Duration {
         .min(RETRY_MAX)
 }
 
-/// A commit id cut to a readable length for a message.
-fn short_sha(sha: &str) -> String {
-    sha.chars().take(12).collect()
-}
-
 /// The first line of `text`, cut to a readable length for a hold reason.
 fn first_line(text: &str) -> String {
     let line: String = text
@@ -2165,6 +2164,33 @@ mod tests {
             message.contains("gh api repos/o/r/pulls/7/comments"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_rebase_note_at_the_end_keeps_every_automatic_message_automatic() {
+        const URL: &str = "https://github.com/o/r/pull/7";
+        let note = "\n\nQuark rebased this branch from aaaa to bbbb and pushed the rebased head.";
+        for text in [
+            format!("Your pull request {URL} has merge conflicts with main. Fix them.{note}"),
+            format!("Checks failed on your pull request {URL}. Read the failures.{note}"),
+            format!(
+                "Your pull request {URL} targets main, whose own pull request has merged.{note}"
+            ),
+            format!("matt requested changes on your pull request {URL}:\n\nRename it.{note}"),
+            format!("matt commented on your pull request {URL}:\n\nWhy a loop here?{note}"),
+            format!("One of Quark's review loop failed on your pull request {URL}.{note}"),
+            // Without the note they are automatic too, and a person's
+            // message is not, even when it mentions the pull request.
+            format!("Your pull request {URL} has merge conflicts with main. Fix them."),
+            format!("Checks failed on your pull request {URL}. Read the failures."),
+            "Please look again at the pull request.".to_string(),
+        ] {
+            assert_eq!(
+                automatic_message(&text, URL),
+                !text.starts_with("Please look"),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]

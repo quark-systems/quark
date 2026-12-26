@@ -1935,6 +1935,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rebased_from_walks_the_chain_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quark.db");
+        let url = "https://github.com/o/r/pull/1";
+        {
+            let store = Store::open(&path).unwrap();
+            store.record_pr_rebase(url, "a", "b").unwrap();
+            store.record_pr_rebase(url, "b", "c").unwrap();
+            // A duplicate record changes nothing.
+            store.record_pr_rebase(url, "a", "b").unwrap();
+            assert_eq!(store.rebased_from(url, "c").unwrap(), vec!["a", "b"]);
+            assert_eq!(store.rebased_from(url, "b").unwrap(), vec!["a"]);
+            assert_eq!(store.rebased_from(url, "a").unwrap(), Vec::<String>::new());
+            assert_eq!(
+                store.latest_rebase(url, "c").unwrap(),
+                Some(("b".to_string(), "c".to_string()))
+            );
+        }
+        // Reopened from disk: the chain is still there.
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.rebased_from(url, "c").unwrap(), vec!["a", "b"]);
+    }
+
     fn store_with_pr() -> (Store, String) {
         let store = Store::open_in_memory().unwrap();
         let p = store

@@ -414,15 +414,6 @@ pub struct LocalWork {
     pub unknown: bool,
 }
 
-/// What `path` holds past `head_sha`, by content. Quark itself rebases a
-/// worker's branch and force-pushes it, so commit ids in the worktree may
-/// be old while the content is exactly the head's: `log --cherry-pick
-/// --right-only` drops commits whose patch-id matches one on the head,
-/// so a pure rebase (and a squash merge) counts as nothing, while a
-/// rebase whose conflict resolution changed content still counts.
-/// The head is fetched first when it is not present; if it still cannot
-/// be told, `unknown` is set rather than assuming nothing is there.
-/// `head_sha` must be a full commit id; anything else is `unknown`.
 /// Context Quark already knows about a pull request's head, so a worktree
 /// holding an earlier shape of it is not mistaken for unpushed work.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -439,6 +430,15 @@ pub struct LocalWorkQuery {
     pub base: Option<String>,
 }
 
+/// What `path` holds past `head_sha`, by content. Quark itself rebases a
+/// worker's branch and force-pushes it, so commit ids in the worktree may
+/// be old while the content is exactly the head's: `log --cherry-pick
+/// --right-only` drops commits whose patch-id matches one on the head,
+/// so a pure rebase (and a squash merge) counts as nothing, while a
+/// rebase whose conflict resolution changed content still counts.
+/// The head is fetched first when it is not present; if it still cannot
+/// be told, `unknown` is set rather than assuming nothing is there.
+/// `head_sha` must be a full commit id; anything else is `unknown`.
 pub async fn local_work_in(path: &Path, head_sha: &str) -> LocalWork {
     local_work_with(path, head_sha, &LocalWorkQuery::default()).await
 }
@@ -499,10 +499,10 @@ pub async fn local_work_with(path: &Path, head_sha: &str, query: &LocalWorkQuery
                     .await
                     .is_none()
                 {
-                    return LocalWork {
-                        unknown: true,
-                        ..Default::default()
-                    };
+                    // One unreadable old head must not hold the merge:
+                    // skip it and let the content and patch checks below
+                    // judge the worktree on their own.
+                    continue;
                 }
             }
             let ancestor = git_timed(path, &["merge-base", "--is-ancestor", &head, from])
@@ -545,7 +545,7 @@ pub async fn local_work_with(path: &Path, head_sha: &str, query: &LocalWorkQuery
             "--cherry-pick",
             "--right-only",
             "--reverse",
-            "--format=%H %s",
+            "--format=%H%x09%s",
             &format!("{head_sha}...HEAD"),
         ],
     )
@@ -558,40 +558,43 @@ pub async fn local_work_with(path: &Path, head_sha: &str, query: &LocalWorkQuery
     };
     let mut commits: Vec<(String, String)> = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .filter_map(|l| l.split_once(' '))
-        .filter(|(h, s)| !h.is_empty() && !s.is_empty())
-        .map(|(h, s)| (h.to_string(), s.to_string()))
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let (h, s) = l.split_once('\t').unwrap_or((l, ""));
+            // A commit with no subject is still work: name it, do not
+            // drop it.
+            (
+                h.to_string(),
+                if s.is_empty() {
+                    "(no message)".to_string()
+                } else {
+                    s.to_string()
+                },
+            )
+        })
         .collect();
-    if let Some(base) = &query.base {
-        // Commits on the base branch are the base's, not work left
-        // behind: a worker that merged or rebased onto main locally, or
-        // a worktree on a newer main after the merge. Only the
-        // remote-tracking ref counts, as last fetched from the forge.
-        let remote_ref = format!("refs/remotes/origin/{base}");
-        if git_timed(path, &["rev-parse", "--verify", "--quiet", &remote_ref])
-            .await
-            .is_none()
-        {
-            git_timed(path, &["fetch", "--quiet", "origin", base]).await;
+    if !commits.is_empty() {
+        if let Some(base) = &query.base {
+            // Commits on the base branch are the base's, not work left
+            // behind: a worker that merged or rebased onto main locally, or
+            // a worktree on a newer main after the merge. Only the
+            // remote-tracking ref counts, as last fetched from the forge.
+            // When it cannot be read (a stacked pull request whose base
+            // was deleted, say), the commits stand as found instead of
+            // calling the answer unknown: they are real work either way.
+            let remote_ref = format!("refs/remotes/origin/{base}");
+            if git_timed(path, &["rev-parse", "--verify", "--quiet", &remote_ref])
+                .await
+                .is_none()
+            {
+                git_timed(path, &["fetch", "--quiet", "origin", base]).await;
+            }
+            if let Some(base_out) = git_timed(path, &["rev-list", &remote_ref]).await {
+                let base_text = String::from_utf8_lossy(&base_out.stdout).into_owned();
+                let on_base: std::collections::HashSet<&str> = base_text.lines().collect();
+                commits.retain(|(h, _)| !on_base.contains(h.as_str()));
+            }
         }
-        if git_timed(path, &["rev-parse", "--verify", "--quiet", &remote_ref])
-            .await
-            .is_none()
-        {
-            return LocalWork {
-                unknown: true,
-                ..Default::default()
-            };
-        }
-        let Some(base_out) = git_timed(path, &["rev-list", &remote_ref]).await else {
-            return LocalWork {
-                unknown: true,
-                ..Default::default()
-            };
-        };
-        let base_text = String::from_utf8_lossy(&base_out.stdout).into_owned();
-        let on_base: std::collections::HashSet<&str> = base_text.lines().collect();
-        commits.retain(|(h, _)| !on_base.contains(h.as_str()));
     }
     let uncommitted = git_timed(path, &["status", "--porcelain"])
         .await
@@ -1370,7 +1373,12 @@ mod tests {
             &path,
             "git init -q -b main && git config user.email t@example.com && git config user.name T",
         );
-        commit_in(&path, "f.txt", "one\ntwo\nthree\nfour\nfive\n", "base");
+        commit_in(
+            &path,
+            "f.txt",
+            "one\ntwo\nthree\nfour\nfive\nsix\nseven\n",
+            "base",
+        );
         sh(&path, "git checkout -q -b feat");
         commit_in(
             &path,
@@ -1386,7 +1394,12 @@ mod tests {
         let (_dir, path) = lines_repo();
         let old = head_of(&path).await;
         sh(&path, "git checkout -q main");
-        commit_in(&path, "f.txt", "one\ntwo\nmain\nfour\nfive\n", "main edit");
+        commit_in(
+            &path,
+            "f.txt",
+            "one\ntwo\nmain\nfour\nfive\nsix\nseven\n",
+            "main edit",
+        );
         sh(&path, "git checkout -q feat");
         sh(&path, "git rebase -q main");
         let new = head_of(&path).await;
@@ -1503,18 +1516,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_base_only_on_a_local_branch_is_unknown_not_clean() {
+    async fn a_base_only_on_a_local_branch_reports_commits_as_found() {
         let (_dir, path) = repo_with_feat();
         let head = head_of(&path).await;
         sh(&path, "git checkout -q main");
         commit_in(&path, "main.txt", "m\n", "main work");
-        // No origin: `origin/main` cannot be read, so base commits
-        // cannot be told from work. Never call that "nothing left".
+        // No origin: `origin/main` cannot be read, so the base cannot
+        // exempt anything. The commits stand as found, not unknown.
         let q = LocalWorkQuery {
             rebased_from: vec![],
             base: Some("main".into()),
         };
         let work = local_work_with(&path, &head, &q).await;
-        assert!(work.unknown, "{work:?}");
+        assert_eq!(work.commits, vec!["main work".to_string()], "{work:?}");
+        assert!(!work.unknown);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_old_head_is_skipped_not_unknown() {
+        let (_dir, path) = repo_with_feat();
+        // The head before "add b": HEAD holds one real commit past it.
+        let head = git::try_read(&path, ["rev-parse", "HEAD~1"])
+            .await
+            .unwrap()
+            .unwrap();
+        let lost = "1".repeat(40);
+        let q = LocalWorkQuery {
+            rebased_from: vec![lost],
+            base: None,
+        };
+        // HEAD is one past the head: the real commit is still found,
+        // despite the lost id in the chain.
+        let work = local_work_with(&path, &head, &q).await;
+        assert_eq!(work.commits, vec!["add a".to_string()], "{work:?}");
+        assert!(!work.unknown);
+    }
+
+    #[tokio::test]
+    async fn a_commit_with_no_subject_is_kept() {
+        let (_dir, path) = repo_with_feat();
+        let head = head_of(&path).await;
+        sh(&path, "git commit -q --allow-empty -m ''");
+        let work = local_work_in(&path, &head).await;
+        assert!(
+            work.commits.contains(&"(no message)".to_string()),
+            "{work:?}"
+        );
+        assert!(!work.unknown);
     }
 }
