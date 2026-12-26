@@ -157,28 +157,79 @@ fn throttle() -> &'static std::sync::Mutex<Throttle> {
     SHARED.get_or_init(|| std::sync::Mutex::new(Throttle::default()))
 }
 
-/// Whether `gh` answered with GitHub limiting requests. The whole output
-/// counts: `gh auth status --json` exits 0 even when an account's error
-/// in its JSON is a rate limit, so `ok` proves nothing there.
-fn is_rate_limited(a: &Answer) -> bool {
-    let e = format!(
-        "{}{}",
-        String::from_utf8_lossy(&a.stdout),
-        a.stderr.to_ascii_lowercase()
-    )
-    .to_ascii_lowercase();
+/// The words GitHub uses when it is limiting requests.
+fn rate_limit_words(text: &str) -> bool {
+    let e = text.to_ascii_lowercase();
     e.contains("rate limit")
         || e.contains("abuse detection")
         || e.contains("http 429")
         || e.contains("too many requests")
 }
 
+/// The `error` fields of `gh auth status --json hosts`, and only those:
+/// the JSON is structured, unlike the free text of a pull request body.
+fn auth_status_errors(stdout: &[u8]) -> Vec<String> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(stdout) else {
+        return Vec::new();
+    };
+    v.get("hosts")
+        .and_then(serde_json::Value::as_object)
+        .map(|hosts| {
+            hosts
+                .values()
+                .flat_map(|accounts| accounts.as_array().cloned().unwrap_or_default())
+                .filter_map(|a| {
+                    a.get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether `gh` answered with GitHub limiting requests. A call that
+/// succeeded is never a rate limit, whatever its output says (a pull
+/// request or comment may quote "API rate limit exceeded" itself). A
+/// failed call is judged on gh's stderr only; `gh auth status --json`
+/// is the one exception, judged on each account's `error` field, since
+/// it exits 0 even when an account's error is a rate limit.
+fn is_rate_limited(args: &[&str], a: &Answer) -> bool {
+    if args.first() == Some(&"auth") && args.get(1) == Some(&"status") && args.contains(&"--json") {
+        return rate_limit_words(&a.stderr)
+            || auth_status_errors(&a.stdout)
+                .iter()
+                .any(|e| rate_limit_words(e));
+    }
+    !a.ok && rate_limit_words(&a.stderr)
+}
+
+/// The text a rate-limit wait is read from: the auth JSON's error field
+/// when that is what reported it, else gh's stderr.
+fn rate_limit_text(args: &[&str], a: &Answer) -> String {
+    if args.first() == Some(&"auth") && args.get(1) == Some(&"status") && args.contains(&"--json") {
+        if let Some(e) = auth_status_errors(&a.stdout)
+            .into_iter()
+            .find(|e| rate_limit_words(e))
+        {
+            return e;
+        }
+    }
+    a.stderr.clone()
+}
+
+/// Longest a wait read from GitHub may be: a nonsense or far-future
+/// value must not stop quarkd's GitHub work for days.
+const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(60 * 60);
+
 /// How long to wait after a rate limit, from GitHub's words when it gives
 /// one (`Retry-After: 60`, `X-RateLimit-Reset: <epoch>`, "try again in
-/// 60 seconds"), else growing with the number of limits in a row
-/// (30 s, 60 s, 120 s, capped at 5 min).
-fn rate_limit_wait(stderr: &str, fails: u32) -> Duration {
-    let e = stderr.to_ascii_lowercase();
+/// 60 seconds"), capped at [`MAX_RATE_LIMIT_WAIT`]; a past or missing
+/// reset, and no wait named, use the growing wait (30 s, 60 s, 120 s,
+/// capped at 5 min).
+fn rate_limit_wait(text: &str, fails: u32) -> Duration {
+    let growing = || Duration::from_secs((30u64 << fails.min(4)).min(300));
+    let e = text.to_ascii_lowercase();
     let after_num = |key: &str| -> Option<u64> {
         let i = e.find(key)? + key.len();
         e[i..]
@@ -190,14 +241,17 @@ fn rate_limit_wait(stderr: &str, fails: u32) -> Duration {
             .ok()
     };
     if let Some(secs) = after_num("retry-after") {
-        return Duration::from_secs(secs.max(1));
+        return Duration::from_secs(secs.clamp(1, MAX_RATE_LIMIT_WAIT.as_secs()));
     }
     if let Some(epoch) = after_num("x-ratelimit-reset") {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        return Duration::from_secs(epoch.saturating_sub(now).max(1));
+        if epoch > now {
+            return Duration::from_secs((epoch - now).min(MAX_RATE_LIMIT_WAIT.as_secs()));
+        }
+        // Past: the reset already passed, so fall through to growing.
     }
     if let Some(rest) = e.split("try again in ").nth(1) {
         if let Ok(secs) = rest
@@ -206,10 +260,10 @@ fn rate_limit_wait(stderr: &str, fails: u32) -> Duration {
             .collect::<String>()
             .parse::<u64>()
         {
-            return Duration::from_secs(secs.max(1));
+            return Duration::from_secs(secs.clamp(1, MAX_RATE_LIMIT_WAIT.as_secs()));
         }
     }
-    Duration::from_secs((30u64 << fails.min(4)).min(300))
+    growing()
 }
 
 fn throttle_notify() -> &'static tokio::sync::Notify {
@@ -245,9 +299,8 @@ fn record_throttle(args: &[&str], a: &Answer) {
     let mut changed = false;
     {
         let mut t = throttle().lock().unwrap();
-        if is_rate_limited(a) {
-            let text = format!("{}{}", String::from_utf8_lossy(&a.stdout), a.stderr);
-            let wait = rate_limit_wait(&text, t.fails);
+        if is_rate_limited(args, a) {
+            let wait = rate_limit_wait(&rate_limit_text(args, a), t.fails);
             t.fails += 1;
             t.until = Some(Instant::now() + wait);
             changed = true;
@@ -685,21 +738,66 @@ mod tests {
             rate_limit_wait("HTTP 403: API rate limit exceeded", 9),
             Duration::from_secs(300)
         );
-        assert!(is_rate_limited(&answer(
-            false,
-            "HTTP 403: API rate limit exceeded for user ID 1"
-        )));
-        assert!(is_rate_limited(&answer(
-            false,
-            "You have triggered an abuse detection mechanism"
-        )));
-        assert!(!is_rate_limited(&answer(
-            false,
-            "HTTP 401: Bad credentials"
-        )));
-        // Exit 0 does not disprove it: auth status reports limits in JSON.
-        assert!(is_rate_limited(&answer(true, "rate limit")));
-        // An auth-status answer never clears the hold on its own (see
-        // record_throttle); that is covered by its `auth` guard.
+        // Huge and past waits never stop work for days.
+        assert_eq!(
+            rate_limit_wait("HTTP 429\nRetry-After: 99999999", 0),
+            Duration::from_secs(3600)
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(
+            rate_limit_wait(&format!("X-RateLimit-Reset: {}", now + 7200), 0),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            rate_limit_wait(&format!("X-RateLimit-Reset: {}", now.saturating_sub(60)), 1),
+            Duration::from_secs(60)
+        );
+        assert!(is_rate_limited(
+            &["api", "repos/o/r"],
+            &answer(false, "HTTP 403: API rate limit exceeded for user ID 1")
+        ));
+        assert!(is_rate_limited(
+            &["api", "repos/o/r"],
+            &answer(false, "You have triggered an abuse detection mechanism")
+        ));
+        assert!(!is_rate_limited(
+            &["api", "repos/o/r"],
+            &answer(false, "HTTP 401: Bad credentials")
+        ));
+        // A successful call is never a rate limit, whatever its text
+        // says: pull request bodies quote these words themselves.
+        assert!(!is_rate_limited(
+            &["pr", "view", "https://github.com/o/r/pull/1"],
+            &answer(true, "API rate limit exceeded\nRetry-After: 99999999")
+        ));
+        // Auth status JSON: only an account's error field counts.
+        let json = Answer {
+            ok: true,
+            stdout: br#"{"hosts":{"github.com":[{"state":"error","error":"HTTP 403: API rate limit exceeded for user ID 1","active":true,"host":"github.com","login":"matt"}]}}"#.to_vec(),
+            ..Default::default()
+        };
+        assert!(is_rate_limited(
+            &[
+                "auth",
+                "status",
+                "--hostname",
+                "github.com",
+                "--json",
+                "hosts"
+            ],
+            &json
+        ));
+        let clean = Answer {
+            ok: true,
+            stdout: br#"{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"matt"}]}}"#.to_vec(),
+            ..Default::default()
+        };
+        assert!(!is_rate_limited(
+            &["auth", "status", "--json", "hosts"],
+            &clean
+        ));
     }
 }
