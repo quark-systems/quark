@@ -1,22 +1,48 @@
-import AppKit
 import QuarkKit
 import SwiftUI
+#if canImport(AppKit)
+import AppKit
+public typealias PlatformColor = NSColor
+#else
+import UIKit
+public typealias PlatformColor = UIColor
+#endif
 
-// How Quark's state words look, shared by the menubar and the widgets.
+// How Quark's state words look, shared by QuarkBar, its widgets and the iPhone and iPad app.
+
+extension PlatformColor {
+    fileprivate static var quiet: PlatformColor {
+        #if canImport(AppKit)
+        return .tertiaryLabelColor
+        #else
+        return .tertiaryLabel
+        #endif
+    }
+}
+
+extension Color {
+    fileprivate init(platform: PlatformColor) {
+        #if canImport(AppKit)
+        self.init(nsColor: platform)
+        #else
+        self.init(uiColor: platform)
+        #endif
+    }
+}
 
 extension Tone {
-    public var nsColor: NSColor {
+    public var platformColor: PlatformColor {
         switch self {
         case .busy: return .systemBlue
         case .needsYou: return .systemPurple
         case .ready: return .systemGreen
         case .failed: return .systemRed
         case .parked: return .systemOrange
-        case .idle, .unknown: return .tertiaryLabelColor
+        case .idle, .unknown: return .quiet
         }
     }
 
-    public var color: Color { Color(nsColor: nsColor) }
+    public var color: Color { Color(platform: platformColor) }
 
     public var label: String {
         switch self {
@@ -53,15 +79,17 @@ extension ToneCounts {
 
 extension ActivityStatus {
     /// The activity dot: busy blue while running, purple when it needs you.
-    public var nsColor: NSColor {
+    public var platformColor: PlatformColor {
         switch self {
         case .running: return .systemBlue
         case .needsYou: return .systemPurple
         case .ok: return .systemGreen
         case .failed: return .systemRed
-        case .info, .unknown: return .tertiaryLabelColor
+        case .info, .unknown: return .quiet
         }
     }
+
+    public var color: Color { Color(platform: platformColor) }
 }
 
 extension ActivityActor {

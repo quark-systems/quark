@@ -17,6 +17,8 @@ public struct Health: Codable, Equatable, Sendable {
     public var apiMin: Int?
     /// Optional capabilities (quark_systems::FEATURES).
     public var features: [String]?
+    /// Which Quark this is; another one has another id and its own events.
+    public var instanceId: String?
 
     /// The `/v1` contract this QuarkBar is built for (quark_systems::API_CONTRACT).
     public static let apiContract = 1
@@ -420,8 +422,8 @@ public enum ActivityRefKind: String, Codable, Sendable, UnknownDecodable {
 
 // MARK: Events
 
-/// One frame of `GET /v1/events` (WebSocket). Only `notice.posted` payloads
-/// are decoded; for everything else the type alone says what to read again.
+/// One frame of `GET /v1/events` (WebSocket). Only `notice.posted` payloads are decoded
+/// whole; for everything else the type and what it is about say what to read again.
 public struct Event: Decodable, Equatable, Sendable {
     public var seq: Int64
     public var projectId: String?
@@ -429,8 +431,11 @@ public struct Event: Decodable, Equatable, Sendable {
     public var ts: String
     /// The update, for `notice.posted`.
     public var notice: Notice?
+    /// The worker it is about, where its payload names one.
+    public var taskId: String?
 
     enum CodingKeys: String, CodingKey { case seq, projectId, type, ts, payload }
+    private struct About: Decodable { var taskId: String? }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -439,6 +444,7 @@ public struct Event: Decodable, Equatable, Sendable {
         type = try c.decode(String.self, forKey: .type)
         ts = try c.decode(String.self, forKey: .ts)
         notice = type == "notice.posted" ? try? c.decode(Notice.self, forKey: .payload) : nil
+        taskId = (try? c.decode(About.self, forKey: .payload))?.taskId
     }
 }
 

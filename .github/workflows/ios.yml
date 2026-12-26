@@ -1,0 +1,64 @@
+name: iOS
+
+# The iPhone and iPad app: builds it, runs its unit tests and drives it in the simulator
+# against a made-up Quark Cloud (ios/scripts/stub.mjs). Its screenshots are artifacts.
+on:
+  push:
+    branches: [main]
+    paths: ["ios/**", "apple/**", ".github/workflows/ios.yml"]
+  pull_request:
+    paths: ["ios/**", "apple/**", ".github/workflows/ios.yml"]
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # iOS 26's SDK needs Xcode 26.
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Pick simulators
+        run: |
+          xcodebuild -version
+          pick() { xcrun simctl list devices available -j | jq -r --arg n "$1" '[.devices | to_entries[] | select(.key | contains("iOS-26")) | .value[] | select(.name | startswith($n))] | last | .udid // empty'; }
+          echo "IPHONE=$(pick 'iPhone 17')" >> "$GITHUB_ENV"
+          echo "IPAD=$(pick 'iPad')" >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild build-for-testing -project ios/Quark.xcodeproj -scheme Quark -destination "id=$IPHONE" \
+            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- 2>&1 \
+            | tee "$RUNNER_TEMP/build.log" | grep -E "(error|warning):|BUILD|TEST" || { tail -40 "$RUNNER_TEMP/build.log"; exit 1; }
+      - name: Test
+        run: |
+          for device in IPHONE IPAD; do
+            # A simulator's first start takes minutes on a runner: not on the tests' time.
+            xcrun simctl bootstatus "${!device}" -b > /dev/null
+            node ios/scripts/stub.mjs & stub=$!
+            xcodebuild test-without-building -project ios/Quark.xcodeproj -scheme Quark -destination "id=${!device}" \
+              -derivedDataPath "$RUNNER_TEMP/dd" -resultBundlePath "$RUNNER_TEMP/$device.xcresult" -parallel-testing-enabled NO \
+              > "$RUNNER_TEMP/$device.log" 2>&1 || failed="$failed $device"
+            kill $stub
+            grep -E "Test Case|\*\* TEST" "$RUNNER_TEMP/$device.log" || tail -60 "$RUNNER_TEMP/$device.log"
+            grep -A 150 "error:" "$RUNNER_TEMP/$device.log" | head -400 || true
+            xcrun xcresulttool export attachments --path "$RUNNER_TEMP/$device.xcresult" --output-path "$RUNNER_TEMP/shots/$device" || true
+          done
+          [ -z "$failed" ] || { echo "failed on:$failed"; exit 1; }
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-screenshots
+          path: ${{ runner.temp }}/shots
+          retention-days: 14
+      - name: Build for a device
+        # Release, unsigned: what an archive compiles.
+        run: |
+          set -o pipefail
+          xcodebuild build -project ios/Quark.xcodeproj -scheme Quark -configuration Release -destination "generic/platform=iOS" \
+            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO 2>&1 | grep -E "(error|warning):|BUILD"

@@ -1,0 +1,41 @@
+# Quark for iPhone and iPad
+
+A SwiftUI app (iOS and iPadOS 26) for the moments Quark needs you: answer decisions, talk to a
+project's coordinator, watch its workers. It signs in to Quark Cloud and is a client only:
+every fact and action goes through quarkd's `/v1` API (`api/openapi.json`) and Quark Cloud's own.
+Setting up projects, agents and dispatch stays on a computer.
+
+## Build
+
+Open `ios/Quark.xcodeproj` in Xcode 26 or later and run the `Quark` scheme. The client code is
+the shared package in [`apple/`](../apple), which QuarkBar uses too.
+
+The UI tests drive the app against a made-up Quark Cloud, which must be running and fresh:
+
+```sh
+node ios/scripts/stub.mjs &
+xcodebuild test -project ios/Quark.xcodeproj -scheme Quark -destination 'platform=iOS Simulator,name=iPhone 17'
+```
+
+CI (`.github/workflows/ios.yml`) runs them on an iPhone and an iPad and keeps the screenshots.
+
+## How it works
+
+- **Sign-in.** The system's sign-in sheet opens `/v1/auth/github/start` with PKCE and comes back
+  to `quark://signed-in`. The refresh token is in the Keychain, on this device only.
+- **Tokens** travel in headers, never in a URL. Requests use `URLSession.quark`, which keeps
+  nothing on disk.
+- **Live updates.** One WebSocket on `/v1/events` while the app is on screen. `EventFollower`
+  compares it with `/v1/health` and reconnects when it went quiet.
+- **Sleep.** Reading never wakes a sleeping Quark; its Projects' states come from Quark Cloud
+  meanwhile. **Wake**, an answer and a message do. The app says it is in use only while it is on
+  screen and was touched in the last 10 minutes.
+- **Sending.** `Outbox` keeps answers and messages on disk until they arrive, sending each with an
+  `Idempotency-Key`. What can't be delivered stays, with the reason.
+- What was last read is kept on the device, unreadable while it is locked.
+
+## Layout
+
+- `Quark/Model`: the connections (`AppModel`) and one connection as shown (`LiveQuark`).
+- `Quark/Views`: the screens.
+- `QuarkTests`, `QuarkUITests`, `scripts/stub.mjs`: the tests and the made-up Quark Cloud.

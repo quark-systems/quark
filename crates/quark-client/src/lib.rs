@@ -11,7 +11,7 @@
 //!   refresh holds the store's lock and re-reads the secret first: the other
 //!   app may have just rotated it.
 //!
-//! QuarkKit (mac/Sources/QuarkKit) implements the same file, lock, Keychain
+//! QuarkKit (apple/Sources/QuarkKit) implements the same file, lock, Keychain
 //! items and notification in Swift; `tests/vectors` holds what both check.
 
 pub mod cloud;

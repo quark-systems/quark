@@ -151,7 +151,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                 e.actor.label,
                 e.atDate.map { ago($0, now: store.now) },
             ].compactMap { $0 }.joined(separator: " · ")
-            menu.addItem(action(twoLine(e.text, detail, dot: e.status.nsColor)) { Opener.open(DeskLink(e)) })
+            menu.addItem(action(twoLine(e.text, detail, dot: e.status.platformColor)) { Opener.open(DeskLink(e)) })
         }
     }
 
@@ -189,7 +189,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     private func projectItem(_ p: ProjectSummary) -> NSMenuItem {
-        let mi = action(twoLine(p.name, p.line(), dot: p.tone.nsColor)) { Opener.open(.project(p.id)) }
+        let mi = action(twoLine(p.name, p.line(), dot: p.tone.platformColor)) { Opener.open(.project(p.id)) }
         mi.submenu = projectMenu(p)
         return mi
     }
@@ -211,7 +211,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         sub.addItem(.sectionHeader(title: p.workers.isEmpty ? "No workers" : "Workers"))
         for w in p.workers {
             let detail = [w.tone.label, w.note, w.harness.map(store.harnessName)].compactMap { $0 }.joined(separator: " · ")
-            sub.addItem(action(twoLine(w.title, detail, dot: w.tone.nsColor)) { Opener.open(.worker(w.id)) })
+            sub.addItem(action(twoLine(w.title, detail, dot: w.tone.platformColor)) { Opener.open(.worker(w.id)) })
         }
         return sub
     }
