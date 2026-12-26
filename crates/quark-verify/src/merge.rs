@@ -13,11 +13,19 @@
 //!    moving under the gates, or a forge read that failed.
 //!    A pull request with no checks at all (a repo without CI) has none to
 //!    wait for, so once the forge reports the rebased head it merges that.
+//!    With [`MergeRecheck::SameFiles`], a head behind its base is first
+//!    compared by file: if the base changed no file the pull request
+//!    changes (files in [`LandRequest::recheck_exempt`] do not count, when
+//!    the trial merge is clean) and a trial merge onto the newest tip is
+//!    clean, the gates and checks on the head as it is stand and rule 1 is
+//!    skipped. A file in common, a trial-merge conflict, or anything that
+//!    cannot be read falls through to the rebase above.
 //! 2. The gates must pass on exactly the head that merges.
 //! 3. The pull request's own checks must be green (or absent).
-//! 4. The [`NativeGuard`] re-reads main and decides: fresh head, and while
-//!    main is red only a change that passes every failing check, unless a
-//!    person overrode the episode.
+//! 4. The [`NativeGuard`] re-reads main and decides: fresh head (or, for a
+//!    file-disjoint `same_files` merge, a head whose base tip is still the
+//!    one compared), and while main is red only a change that passes every
+//!    failing check, unless a person overrode the episode.
 //! 5. The forge merges only that head; a head that moved since is refused
 //!    by the forge itself.
 //!
@@ -33,12 +41,31 @@ use quark_core::verify::{Change, Verdict, VerifyPipeline};
 use quark_core::{CoreError, EventId, EventLog, HostId, NewEvent, ProjectId, Result, Seq, TaskId};
 use serde::{Deserialize, Serialize};
 
-use crate::forge::{parse_pull_url, Forge, MergeMethod, PullState};
+use crate::forge::{parse_pull_url, Forge, MergeMethod, PullHead, PullState};
 use crate::guard::{NativeGuard, Target};
 use crate::health::{classify, HealthState};
 use crate::kinds;
 use crate::pipeline::{forge_remote, NativePipeline, PipelineTarget, RepoGates};
 use crate::rules::Reason;
+
+/// When a merge re-checks a finished pull request whose base has moved on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeRecheck {
+    /// Rebase onto the base's newest commit, push it, and wait for its
+    /// checks: the default.
+    #[default]
+    Always,
+    /// Merge on the checks the head already passed when the base changed
+    /// no file the pull request changes and the trial merge is clean;
+    /// otherwise rebase and re-check as [`MergeRecheck::Always`].
+    SameFiles,
+}
+
+/// The files left out of the `same_files` comparison by default.
+pub fn default_recheck_exempt() -> Vec<String> {
+    vec!["CHANGELOG.md".to_string()]
+}
 
 /// One merge to attempt.
 #[derive(Debug, Clone)]
@@ -60,6 +87,27 @@ pub struct LandRequest {
     pub gates: RepoGates,
     /// Where the gates run and leave their logs.
     pub scratch: PathBuf,
+    /// When to re-check before merging.
+    pub recheck: MergeRecheck,
+    /// Files left out of the `same_files` file comparison.
+    pub recheck_exempt: Vec<String>,
+}
+
+impl Default for LandRequest {
+    fn default() -> Self {
+        Self {
+            project: ProjectId::new(String::new()),
+            task: None,
+            pull_request: String::new(),
+            method: None,
+            checkout: PathBuf::new(),
+            repo_name: String::new(),
+            gates: RepoGates::default(),
+            scratch: PathBuf::new(),
+            recheck: MergeRecheck::default(),
+            recheck_exempt: default_recheck_exempt(),
+        }
+    }
 }
 
 /// The task name a [`LandRequest`] with no task is verified under.
@@ -162,6 +210,12 @@ pub struct Merged {
     /// kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// Why the merge took the way it did, in plain words: which way was
+    /// taken and why (a `same_files` merge on the checks it had, or a
+    /// re-check because both sides changed a file). Absent for merges
+    /// recorded before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Payload of a [`kinds::STANDING_APPROVAL`] event: whether green pull
@@ -170,6 +224,15 @@ pub struct Merged {
 pub struct StandingApproval {
     pub repo: String,
     pub on: bool,
+}
+
+/// What a `same_files` attempt ended in.
+enum SameFilesOutcome {
+    /// The merge is decided: merged, or refused on the head as it is.
+    Done(Landing),
+    /// Bring the head up to date and check again, as `always` does.
+    /// The note says why, when there is a reason worth naming.
+    Fallback(Option<String>),
 }
 
 /// The native guarded merge. One per daemon: its guard keeps red-main
@@ -297,6 +360,17 @@ impl GuardedMerge {
             head: pull.sha.clone(),
         };
 
+        // `same_files`: a head behind its base may merge on the checks it
+        // already passed, when main changed no file it changes. Anything
+        // else falls through to the rebase below, as `always` does.
+        let mut recheck_note: Option<String> = None;
+        if req.recheck == MergeRecheck::SameFiles {
+            match self.try_same_files(req, &pull, &change, method).await? {
+                SameFilesOutcome::Done(landing) => return Ok(landing),
+                SameFilesOutcome::Fallback(note) => recheck_note = note,
+            }
+        }
+
         // Rules 1 and 2: rebase onto the current tip and verify that head.
         let tip = self.forge.branch_tip(&repo, &pull.base).await?;
         let pipeline = NativePipeline::new(&req.scratch);
@@ -410,16 +484,44 @@ impl GuardedMerge {
                 _ => Landing::refused(Some(verdict), decision.message),
             });
         }
-        self.forge
-            .merge(&repo, number, &change.head, method)
-            .await?;
+        self.merge_and_record(
+            req,
+            &repo,
+            number,
+            &change,
+            &pull.base,
+            method,
+            &verdict,
+            recheck_note,
+        )
+        .await
+    }
+
+    /// The forge merges exactly `change.head`, and the merge is recorded.
+    /// A head that moved since is refused by the forge itself.
+    async fn merge_and_record(
+        &self,
+        req: &LandRequest,
+        repo: &str,
+        number: u64,
+        change: &Change,
+        base: &str,
+        method: MergeMethod,
+        verdict: &Verdict,
+        note: Option<String>,
+    ) -> Result<Landing> {
+        if let Some(note) = &note {
+            tracing::info!(pr = %req.pull_request, "{note}");
+        }
+        self.forge.merge(repo, number, &change.head, method).await?;
         let merged = Merged {
             pull_request: req.pull_request.clone(),
-            repo,
+            repo: repo.to_string(),
             head: change.head.clone(),
             method,
             outside: false,
-            base: Some(pull.base.clone()),
+            base: Some(base.to_string()),
+            note,
         };
         let event = NewEvent::typed(
             self.host.clone(),
@@ -433,9 +535,201 @@ impl GuardedMerge {
             tracing::warn!(error = %e, "could not record a merge");
         }
         Ok(Landing {
-            verdict: Some(verdict),
-            outcome: Outcome::Merged { head: change.head },
+            verdict: Some(verdict.clone()),
+            outcome: Outcome::Merged {
+                head: change.head.clone(),
+            },
         })
+    }
+
+    /// A `same_files` merge: gates and checks on the head as it is, then,
+    /// when the head is behind its base, the file comparison and trial
+    /// merge. Disjoint and clean merges on that head; everything else
+    /// falls back to the rebase in [`Self::land`].
+    async fn try_same_files(
+        &self,
+        req: &LandRequest,
+        pull: &PullHead,
+        change: &Change,
+        method: MergeMethod,
+    ) -> Result<SameFilesOutcome> {
+        let (repo, number) = parse_pull_url(&req.pull_request)?;
+        // Gates on exactly the head that would merge: no rebase, no push.
+        let pipeline = NativePipeline::new(&req.scratch);
+        pipeline.set_target(
+            req.project.clone(),
+            PipelineTarget {
+                checkout: req.checkout.clone(),
+                remote: forge_remote(&req.checkout, &repo).await,
+                repo_name: req.repo_name.clone(),
+                base: pull.base.clone(),
+                tip: None,
+                gates: req.gates.clone(),
+                push_rebased: false,
+            },
+        );
+        let verdict = pipeline.verify(change).await?;
+        if !verdict.passed() {
+            let failed: Vec<String> = verdict
+                .stages
+                .iter()
+                .filter(|s| !s.passed)
+                .map(|s| s.summary.clone())
+                .collect();
+            return Ok(SameFilesOutcome::Done(Landing::refused(
+                Some(verdict),
+                format!(
+                    "the gates did not pass on {}: {}",
+                    short(&change.head),
+                    failed.join("; ")
+                ),
+            )));
+        }
+        // Rule 3, on the head as it is: a check that ran green on an older
+        // head never counts for a newer one, and this head is the one that
+        // merges.
+        let (runs, statuses) = self.forge.checks(&repo, &change.head).await?;
+        match classify(&change.head, &runs, &statuses).state {
+            HealthState::Red => {
+                let own = classify(&change.head, &runs, &statuses);
+                return Ok(SameFilesOutcome::Done(Landing::refused(
+                    Some(verdict),
+                    format!("its checks failed: {}", own.red.join(", ")),
+                )));
+            }
+            HealthState::Pending => {
+                return Ok(SameFilesOutcome::Done(Landing::waiting(
+                    Some(verdict),
+                    "its checks are still running",
+                )));
+            }
+            HealthState::Green | HealthState::None => {}
+        }
+        // An unreadable main is an error, as in `always`.
+        let tip = self.forge.branch_tip(&repo, &pull.base).await?;
+        if tip == change.head {
+            return Ok(SameFilesOutcome::Fallback(None));
+        }
+        let unreadable = || {
+            SameFilesOutcome::Fallback(Some(
+                "checked again: the files main and this pull request changed could not \
+                 be read, so it was brought up to date"
+                    .to_string(),
+            ))
+        };
+        let remote = forge_remote(&req.checkout, &repo).await;
+        if git_out(
+            &req.checkout,
+            &["fetch", "--quiet", &remote, &pull.base, &pull.branch],
+        )
+        .await
+        .is_err()
+        {
+            return Ok(unreadable());
+        }
+        let Ok(base) = git_out(&req.checkout, &["merge-base", &tip, &change.head]).await else {
+            return Ok(unreadable());
+        };
+        if base == tip {
+            return Ok(SameFilesOutcome::Fallback(None));
+        }
+        let (Ok(pr_diff), Ok(main_diff)) = (
+            git_out(
+                &req.checkout,
+                &["diff", "--name-status", "-M", &base, &change.head],
+            )
+            .await,
+            git_out(&req.checkout, &["diff", "--name-status", "-M", &base, &tip]).await,
+        ) else {
+            return Ok(unreadable());
+        };
+        let (pr_files, main_files) = (changed_files(&pr_diff), changed_files(&main_diff));
+        let mut common: Vec<String> = pr_files
+            .iter()
+            .filter(|f| main_files.contains(f))
+            .cloned()
+            .collect();
+        common.sort();
+        common.dedup();
+        let in_common: Vec<&String> = common
+            .iter()
+            .filter(|f| !is_recheck_exempt(f, &req.recheck_exempt))
+            .collect();
+        if !in_common.is_empty() {
+            return Ok(SameFilesOutcome::Fallback(Some(format!(
+                "checked again: both changed {}",
+                in_common
+                    .iter()
+                    .map(|f| f.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))));
+        }
+        // Only exempt files (or none) are in common: they do not count
+        // when the trial merge onto the newest tip is clean.
+        match trial_merge_clean(&req.checkout, &req.scratch, &change.head, &tip).await {
+            Err(_) => return Ok(unreadable()),
+            Ok(true) => {}
+            Ok(false) => {
+                return Ok(SameFilesOutcome::Fallback(Some(
+                    "checked again: merging onto main's newest commit does not merge cleanly, \
+                     so it was brought up to date"
+                        .to_string(),
+                )));
+            }
+        }
+        let note = if common.is_empty() {
+            "merged on the checks it had: main changed no file this pull request changes"
+                .to_string()
+        } else {
+            format!(
+                "merged on the checks it had: main changed no file this pull request \
+                 changes besides the left-out {}",
+                common.join(", ")
+            )
+        };
+        // Rules 4 and 5, with the freshness rule replaced by the comparison
+        // above: the guard re-reads main, and a newer tip than the one
+        // compared refuses the merge.
+        let turn = self.turn(&req.project);
+        let _turn = turn.lock().await;
+        self.guard.set_target(
+            req.project.clone(),
+            Target {
+                repo: repo.clone(),
+                branch: pull.base.clone(),
+            },
+        );
+        let decision = self.guard.decide_disjoint(&change, &verdict, &tip).await?;
+        if !decision.allow {
+            if let Some(ep) = self.guard.episode(&req.project) {
+                if ep.decision.is_none() {
+                    let short: String = ep.commit.chars().take(12).collect();
+                    self.guard
+                        .decision_filed(&req.project, &format!("red-main-{short}"))
+                        .await?;
+                }
+            }
+            return Ok(SameFilesOutcome::Done(match decision.reason {
+                Reason::StaleHead | Reason::HeadUnreadable | Reason::MainUnknown => {
+                    Landing::waiting(Some(verdict), decision.message)
+                }
+                _ => Landing::refused(Some(verdict), decision.message),
+            }));
+        }
+        Ok(SameFilesOutcome::Done(
+            self.merge_and_record(
+                req,
+                &repo,
+                number,
+                change,
+                &pull.base,
+                method,
+                &verdict,
+                Some(note),
+            )
+            .await?,
+        ))
     }
 
     /// Record a merge that happened on the forge, outside [`Self::land`],
@@ -461,6 +755,7 @@ impl GuardedMerge {
             method: MergeMethod::default(),
             outside: true,
             base: Some(pull.base.clone()),
+            note: None,
         };
         let mut event = NewEvent::typed(
             self.host.clone(),
@@ -609,6 +904,114 @@ fn short(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
 }
 
+/// Whether `path` is left out of the `same_files` comparison: named in
+/// `exempt` exactly, or by its file name (so `CHANGELOG.md` covers
+/// `docs/CHANGELOG.md` too).
+fn is_recheck_exempt(path: &str, exempt: &[String]) -> bool {
+    exempt.iter().any(|e| {
+        e == path
+            || std::path::Path::new(path)
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy() == *e)
+    })
+}
+
+/// Every path `git diff --name-status` names, both sides of a rename or
+/// copy, so a file counts on either side under its old and its new path.
+fn changed_files(diff: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in diff.lines() {
+        let mut fields = line.split('\t');
+        let Some(status) = fields.next() else {
+            continue;
+        };
+        let paths: Vec<&str> = fields.collect();
+        if status.starts_with('R') || status.starts_with('C') {
+            out.extend(paths.iter().map(|p| p.to_string()));
+        } else if let Some(first) = paths.first() {
+            out.push((*first).to_string());
+        }
+    }
+    out
+}
+
+/// Run git in `dir`; its stdout on success, the first stderr line as an
+/// error otherwise.
+async fn git_out(dir: &std::path::Path, args: &[&str]) -> Result<String> {
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_COMMITTER_NAME", "quark")
+        .env("GIT_COMMITTER_EMAIL", "quark@localhost")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| CoreError::Backend(format!("git: {e}")))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        Err(CoreError::Backend(format!(
+            "git {}: {}",
+            args.first().unwrap_or(&""),
+            err.lines().next().unwrap_or("failed").trim()
+        )))
+    }
+}
+
+/// Whether `tip` merges cleanly onto `head`, tried in a scratch worktree
+/// that is removed either way. `Ok(false)` is a conflict; `Err` is a
+/// worktree or git failure, which the caller treats as unreadable.
+async fn trial_merge_clean(
+    checkout: &std::path::Path,
+    scratch: &std::path::Path,
+    head: &str,
+    tip: &str,
+) -> Result<bool> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = scratch.join(format!("same-files-trial-{nanos}"));
+    if let Some(parent) = dir.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| CoreError::Backend(format!("{}: {e}", parent.display())))?;
+    }
+    let dir_str = dir.to_string_lossy().into_owned();
+    git_out(
+        checkout,
+        &["worktree", "add", "--quiet", "--detach", &dir_str, head],
+    )
+    .await?;
+    let clean = git_status(&dir, &["merge", "--no-commit", "--no-ff", "--quiet", tip])
+        .await
+        .map(|(code, _)| code == 0)
+        .unwrap_or(false);
+    let _ = git_out(checkout, &["worktree", "remove", "--force", &dir_str]).await;
+    Ok(clean)
+}
+
+/// Run git in `dir` and return its exit code and stdout. An `Err` is a
+/// spawn failure only: a conflict is a code, not an error.
+async fn git_status(dir: &std::path::Path, args: &[&str]) -> Result<(i32, String)> {
+    let out = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_COMMITTER_NAME", "quark")
+        .env("GIT_COMMITTER_EMAIL", "quark@localhost")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| CoreError::Backend(format!("git: {e}")))?;
+    Ok((
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -732,12 +1135,49 @@ mod tests {
                     ..RepoGates::default()
                 },
                 scratch: self.dir.path().join("scratch"),
+                recheck: MergeRecheck::default(),
+                recheck_exempt: default_recheck_exempt(),
             }
         }
 
         async fn land(&self, check: &str) -> Landing {
             self.merge.land(&self.request(check)).await.unwrap()
         }
+
+        fn request_for(&self, url: &str, check: &str) -> LandRequest {
+            let mut req = self.request(check);
+            req.pull_request = url.to_string();
+            req.recheck = MergeRecheck::SameFiles;
+            req
+        }
+
+        async fn land_same_files(&self, check: &str) -> Landing {
+            let req = self.request_for(URL, check);
+            self.merge.land(&req).await.unwrap()
+        }
+    }
+
+    /// Write `content` to `file` on the checkout's current branch and commit.
+    fn commit_content(dir: &Path, file: &str, content: &str) -> String {
+        std::fs::write(dir.join(file), content).unwrap();
+        git(dir, &["add", file]);
+        git(dir, &["commit", "-qm", file]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// Main moves on, changing `file`; the forge reports the new tip green
+    /// and `head` behind it.
+    fn main_moves(r: &Repo, file: &str, content: &str) -> (String, String) {
+        let old = r.origin_sha("b");
+        git(&r.checkout, &["checkout", "-q", "main"]);
+        commit_content(&r.checkout, file, content);
+        git(&r.checkout, &["push", "-q", "origin", "main"]);
+        let main = r.origin_sha("main");
+        r.forge.set_tip("acme/app", "main", &main);
+        r.forge.set_checks(&main, vec![ci("success")], vec![]);
+        r.forge.set_checks(&old, vec![ci("success")], vec![]);
+        r.forge.set_behind(&main, &old, 1);
+        (old, main)
     }
 
     fn ci(conclusion: &str) -> CheckRun {
@@ -1196,5 +1636,230 @@ mod tests {
         assert!(r.merge.all_closed(&[stray]).await.unwrap());
         let unread = "https://github.com/acme/app/pull/3".to_string();
         assert!(r.merge.all_closed(&[unread]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn same_files_disjoint_merges_without_a_push() {
+        let r = Repo::new();
+        let (old, _main) = main_moves(&r, "other", "other");
+        let l = r.land_same_files("test -f feature").await;
+        assert_eq!(l.outcome, Outcome::Merged { head: old.clone() });
+        assert_eq!(r.origin_sha("b"), old, "the head was not pushed");
+        assert_eq!(
+            r.forge.merges(),
+            vec![("acme/app".into(), 1, old, MergeMethod::Squash)]
+        );
+        let events = r.log.read(Seq::ZERO, 100).await.unwrap();
+        let merged: Merged = events
+            .iter()
+            .find(|e| e.kind.as_str() == kinds::MERGED)
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(
+            merged.note.as_deref(),
+            Some("merged on the checks it had: main changed no file this pull request changes")
+        );
+    }
+
+    #[tokio::test]
+    async fn same_files_common_file_is_brought_up_to_date_and_checked_again() {
+        let r = Repo::new();
+        // A base file both sides change, on different lines.
+        git(&r.checkout, &["checkout", "-q", "main"]);
+        commit_content(&r.checkout, "shared.txt", "one\ntwo\nthree\n");
+        git(&r.checkout, &["push", "-q", "origin", "main"]);
+        git(&r.checkout, &["checkout", "-q", "-B", "b"]);
+        commit_content(&r.checkout, "shared.txt", "ONE\ntwo\nthree\n");
+        git(&r.checkout, &["push", "-q", "-f", "origin", "b"]);
+        let old = r.origin_sha("b");
+        let mut pull = r.forge.pull_request("acme/app", 1).await.unwrap();
+        pull.sha = old.clone();
+        r.forge.set_pull("acme/app", 1, pull);
+        git(&r.checkout, &["checkout", "-q", "main"]);
+        commit_content(&r.checkout, "shared.txt", "one\ntwo\nTHREE\n");
+        git(&r.checkout, &["push", "-q", "origin", "main"]);
+        let main = r.origin_sha("main");
+        r.forge.set_tip("acme/app", "main", &main);
+        r.forge.set_checks(&main, vec![ci("success")], vec![]);
+        r.forge.set_checks(&old, vec![ci("success")], vec![]);
+        r.forge.set_behind(&main, &old, 1);
+        // The gate needs main's file too: it runs on the rebased head.
+        let l = r.land_same_files("true").await;
+        let rebased = r.origin_sha("b");
+        assert_ne!(rebased, old, "the head was brought up to date");
+        assert!(refusal(&l).contains("rebased and pushed"), "{l:?}");
+        assert!(l.verdict.unwrap().passed());
+        assert!(r.forge.merges().is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_files_changelog_only_in_common_merges_as_it_is() {
+        let r = Repo::new();
+        git(&r.checkout, &["checkout", "-q", "main"]);
+        commit_content(&r.checkout, "CHANGELOG.md", "one\ntwo\nthree\n");
+        git(&r.checkout, &["push", "-q", "origin", "main"]);
+        git(&r.checkout, &["checkout", "-q", "-B", "b"]);
+        commit_content(&r.checkout, "CHANGELOG.md", "ONE\ntwo\nthree\n");
+        git(&r.checkout, &["push", "-q", "-f", "origin", "b"]);
+        let old = r.origin_sha("b");
+        let mut pull = r.forge.pull_request("acme/app", 1).await.unwrap();
+        pull.sha = old.clone();
+        r.forge.set_pull("acme/app", 1, pull);
+        git(&r.checkout, &["checkout", "-q", "main"]);
+        commit_content(&r.checkout, "CHANGELOG.md", "one\ntwo\nTHREE\n");
+        git(&r.checkout, &["push", "-q", "origin", "main"]);
+        let main = r.origin_sha("main");
+        r.forge.set_tip("acme/app", "main", &main);
+        r.forge.set_checks(&main, vec![ci("success")], vec![]);
+        r.forge.set_checks(&old, vec![ci("success")], vec![]);
+        r.forge.set_behind(&main, &old, 1);
+        let l = r.land_same_files("true").await;
+        assert_eq!(l.outcome, Outcome::Merged { head: old.clone() });
+        assert_eq!(r.origin_sha("b"), old);
+    }
+
+    #[tokio::test]
+    async fn same_files_rename_on_one_side_counts_as_common() {
+        let r = Repo::new();
+        git(&r.checkout, &["checkout", "-q", "main"]);
+        commit_content(&r.checkout, "old.txt", "x\n");
+        git(&r.checkout, &["push", "-q", "origin", "main"]);
+        git(&r.checkout, &["checkout", "-q", "-B", "b"]);
+        git(&r.checkout, &["mv", "old.txt", "new.txt"]);
+        git(&r.checkout, &["commit", "-qm", "rename"]);
+        git(&r.checkout, &["push", "-q", "-f", "origin", "b"]);
+        let old = r.origin_sha("b");
+        let mut pull = r.forge.pull_request("acme/app", 1).await.unwrap();
+        pull.sha = old.clone();
+        r.forge.set_pull("acme/app", 1, pull);
+        git(&r.checkout, &["checkout", "-q", "main"]);
+        commit_content(&r.checkout, "old.txt", "y\n");
+        git(&r.checkout, &["push", "-q", "origin", "main"]);
+        let main = r.origin_sha("main");
+        r.forge.set_tip("acme/app", "main", &main);
+        r.forge.set_checks(&main, vec![ci("success")], vec![]);
+        r.forge.set_checks(&old, vec![ci("success")], vec![]);
+        r.forge.set_behind(&main, &old, 1);
+        let l = r.land_same_files("true").await;
+        assert!(
+            r.forge.merges().is_empty(),
+            "a rename in common is not disjoint"
+        );
+        assert!(
+            r.origin_sha("b") != old || refusal(&l).contains("does not rebase cleanly"),
+            "{l:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_files_conflict_falls_back_to_a_rebase() {
+        let r = Repo::new();
+        git(&r.checkout, &["checkout", "-q", "main"]);
+        commit_content(&r.checkout, "shared.txt", "one\ntwo\n");
+        git(&r.checkout, &["push", "-q", "origin", "main"]);
+        git(&r.checkout, &["checkout", "-q", "-B", "b"]);
+        commit_content(&r.checkout, "shared.txt", "ONE\ntwo\n");
+        git(&r.checkout, &["push", "-q", "-f", "origin", "b"]);
+        let old = r.origin_sha("b");
+        let mut pull = r.forge.pull_request("acme/app", 1).await.unwrap();
+        pull.sha = old.clone();
+        r.forge.set_pull("acme/app", 1, pull);
+        git(&r.checkout, &["checkout", "-q", "main"]);
+        commit_content(&r.checkout, "shared.txt", "MAIN\ntwo\n");
+        git(&r.checkout, &["push", "-q", "origin", "main"]);
+        let main = r.origin_sha("main");
+        r.forge.set_tip("acme/app", "main", &main);
+        r.forge.set_checks(&main, vec![ci("success")], vec![]);
+        r.forge.set_checks(&old, vec![ci("success")], vec![]);
+        r.forge.set_behind(&main, &old, 1);
+        let l = r.land_same_files("true").await;
+        assert!(refusal(&l).contains("does not rebase cleanly"), "{l:?}");
+        assert_eq!(r.origin_sha("b"), old);
+        assert!(r.forge.merges().is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_files_unreadable_main_falls_back() {
+        let r = Repo::new();
+        let old = r.origin_sha("b");
+        commit(&r.checkout, "other");
+        git(&r.checkout, &["push", "-q", "origin", "main"]);
+        // The forge reports a tip the clone does not have: the file
+        // comparison cannot be read, so `always` decides.
+        r.forge.set_tip("acme/app", "main", &"a".repeat(40));
+        r.forge.set_checks(&old, vec![ci("success")], vec![]);
+        let l = r.land_same_files("true").await;
+        assert!(
+            refusal(&l).contains("does not have the forge's tip"),
+            "{l:?}"
+        );
+        assert_eq!(r.origin_sha("b"), old, "nothing was pushed");
+        assert!(r.forge.merges().is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_files_merges_the_head_it_verified_not_an_older_one() {
+        let r = Repo::new();
+        let (_old, _main) = main_moves(&r, "other", "other");
+        // A push in between: a new head, green on its own, with a file
+        // the old head did not have. The gate names it.
+        git(&r.checkout, &["checkout", "-q", "b"]);
+        commit(&r.checkout, "feature2");
+        git(&r.checkout, &["push", "-q", "origin", "b"]);
+        let head = r.origin_sha("b");
+        r.forge.set_checks(&head, vec![ci("success")], vec![]);
+        r.forge.set_behind(&_main, &head, 1);
+        let mut pull = r.forge.pull_request("acme/app", 1).await.unwrap();
+        pull.sha = head.clone();
+        r.forge.set_pull("acme/app", 1, pull);
+        let l = r.land_same_files("test -f feature2").await;
+        assert_eq!(l.outcome, Outcome::Merged { head: head.clone() });
+        assert_eq!(
+            r.forge.merges(),
+            vec![("acme/app".into(), 1, head, MergeMethod::Squash)]
+        );
+    }
+
+    #[tokio::test]
+    async fn same_files_two_finished_pull_requests_in_a_row() {
+        let r = Repo::new();
+        git(&r.checkout, &["checkout", "-q", "-b", "b2"]);
+        commit(&r.checkout, "feature2");
+        git(&r.checkout, &["push", "-q", "origin", "b2"]);
+        git(&r.checkout, &["checkout", "-q", "main"]);
+        let head2 = r.origin_sha("b2");
+        r.forge.set_pull(
+            "acme/app",
+            2,
+            PullHead {
+                sha: head2.clone(),
+                branch: "b2".into(),
+                base: "main".into(),
+                state: PullState::Open,
+            },
+        );
+        let (head1, _main) = main_moves(&r, "other1", "other1");
+        r.forge.set_checks(&head2, vec![ci("success")], vec![]);
+        r.forge.set_behind(&_main, &head2, 1);
+        let l = r.land_same_files("test -f feature").await;
+        assert_eq!(
+            l.outcome,
+            Outcome::Merged {
+                head: head1.clone()
+            }
+        );
+        // Main moves again before the second one is compared.
+        git(&r.checkout, &["checkout", "-q", "main"]);
+        commit_content(&r.checkout, "other2", "other2");
+        git(&r.checkout, &["push", "-q", "origin", "main"]);
+        let main2 = r.origin_sha("main");
+        r.forge.set_tip("acme/app", "main", &main2);
+        r.forge.set_checks(&main2, vec![ci("success")], vec![]);
+        r.forge.set_behind(&main2, &head2, 2);
+        let req = r.request_for("https://github.com/acme/app/pull/2", "test -f feature2");
+        let l = r.merge.land(&req).await.unwrap();
+        assert_eq!(l.outcome, Outcome::Merged { head: head2 });
+        assert_eq!(r.origin_sha("b2"), r.forge.merges()[1].2);
     }
 }

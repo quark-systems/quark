@@ -19,6 +19,8 @@ export function settingStates(project: Project, s: ProjectSettings | null, a: Pr
   if (project.icon || project.icon_color) set("icon", { changed: true });
   if (persona?.project_override) set("persona", { changed: true });
   if (project.standing_approval) set("merge-when-green", { changed: true });
+  if (project.merge_recheck === "same_files" || (project.merge_recheck_exempt?.length && project.merge_recheck_exempt.join() !== "CHANGELOG.md"))
+    set("recheck-before-merge", { changed: true });
   if (project.merge_targets?.any_branch?.length) set("merge-targets", { changed: true });
   if (project.hidden) set("hide", { changed: true });
   if (project.archived_at) set("archive", { changed: true });

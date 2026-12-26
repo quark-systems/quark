@@ -592,6 +592,34 @@ pub trait EngineAdapter: Send + Sync {
         method: Option<MergeMethod>,
     ) -> Result<(), EngineError>;
 
+    /// [`EngineAdapter::merge_pull_request`] with the Project's re-check
+    /// setting: `same_files` may merge a head behind its base on the checks
+    /// it already passed when the base changed no file it changes.
+    async fn merge_pull_request_with_recheck(
+        &self,
+        ws: &WorkspaceRef,
+        task_id: &str,
+        url: &str,
+        method: Option<MergeMethod>,
+        _recheck: quark_systems::MergeRecheck,
+        _exempt: &[String],
+    ) -> Result<(), EngineError> {
+        self.merge_pull_request(ws, task_id, url, method).await
+    }
+
+    /// [`EngineAdapter::merge_untasked_pull_request`] with the Project's
+    /// re-check setting.
+    async fn merge_untasked_pull_request_with_recheck(
+        &self,
+        ws: &WorkspaceRef,
+        url: &str,
+        method: Option<MergeMethod>,
+        _recheck: quark_systems::MergeRecheck,
+        _exempt: &[String],
+    ) -> Result<(), EngineError> {
+        self.merge_untasked_pull_request(ws, url, method).await
+    }
+
     /// Merge the pull request at `url`, one no task owns (the workspace's
     /// coordinator opened it itself), through the same guarded merge. `Ok`
     /// and errors as for [`EngineAdapter::merge_pull_request`].

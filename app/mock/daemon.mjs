@@ -507,7 +507,9 @@ function startSwitch(proj, to) {
 function settingsOf(proj) {
   const rules = rulesOf(proj);
   return {
-    project_id: proj.id, standing_approval: proj.standing_approval, delivery: proj.delivery ?? "gated",
+    project_id: proj.id, standing_approval: proj.standing_approval,
+    merge_recheck: proj.merge_recheck ?? "always", merge_recheck_exempt: proj.merge_recheck_exempt ?? ["CHANGELOG.md"],
+    delivery: proj.delivery ?? "gated",
     agent_config: proj.agent_config, compaction: compactionOf(proj.id), verification: verificationOf(proj),
     dispatch: { source: rules.source, rules: rules.rules.length, default_candidates: rules.default.length, classifier: "none", error: null },
     memory: {
@@ -2320,6 +2322,14 @@ const server = http.createServer(async (req, res) => {
       proj.standing_approval = b.standing_approval;
       proj.updated_at = now();
       emit("project.updated", { ...proj }, proj.id);
+    }
+    if (b.merge_recheck !== undefined) {
+      if (!["always", "same_files"].includes(b.merge_recheck)) return invalid(res, "merge_recheck must be always or same_files");
+      proj.merge_recheck = b.merge_recheck;
+    }
+    if (b.merge_recheck_exempt !== undefined) {
+      if (!Array.isArray(b.merge_recheck_exempt) || b.merge_recheck_exempt.some((f) => typeof f !== "string")) return invalid(res, "merge_recheck_exempt must be a list of file names");
+      proj.merge_recheck_exempt = b.merge_recheck_exempt;
     }
     return send(res, 200, settingsOf(proj));
   }

@@ -1621,6 +1621,20 @@ test("settings: grouped, searchable, filterable; a suggestion jumps to its setti
   s = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/settings")).json());
   expect(s.standing_approval).toBe(!before);
 
+  // Re-check before a merge defaults to Always; switching to the same-files
+  // choice shows the files left out, and sticks on the daemon.
+  await expect(page.getByTestId("recheck-before-merge-select")).toContainText("Always");
+  await page.getByTestId("recheck-before-merge-select").click();
+  await page.getByRole("option", { name: "Only when main changed the same files" }).click();
+  await expect(page.getByTestId("recheck-before-merge-exempt")).toHaveValue("CHANGELOG.md");
+  s = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/settings")).json());
+  expect(s.merge_recheck).toBe("same_files");
+  expect(s.merge_recheck_exempt).toEqual(["CHANGELOG.md"]);
+  await page.getByTestId("recheck-before-merge-select").click();
+  await page.getByRole("option", { name: "Always" }).click();
+  s = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/settings")).json());
+  expect(s.merge_recheck).toBe("always");
+
   // Gates are kept by the coordinator: a change is asked of it, in its inbox.
   await page.getByTestId("gates-ask").fill("Run the journeys on every PR");
   await page.getByTestId("gates-ask-send").click();

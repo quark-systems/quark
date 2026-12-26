@@ -318,6 +318,29 @@ impl NativeGuard {
     /// fails refuses the merge as [`Reason::HeadUnreadable`], and the message
     /// says which read failed and how.
     pub async fn decide(&self, change: &Change, verdict: &Verdict) -> Result<Decision> {
+        self.decide_inner(change, verdict, None).await
+    }
+
+    /// A `same_files` merge whose head is behind `expected_tip` but touches
+    /// no file the base changed since the merge base. The freshness rule
+    /// is replaced by that comparison: the guard still re-reads main and
+    /// applies the red-main rules, and refuses when main's tip is no
+    /// longer the one compared.
+    pub async fn decide_disjoint(
+        &self,
+        change: &Change,
+        verdict: &Verdict,
+        expected_tip: &str,
+    ) -> Result<Decision> {
+        self.decide_inner(change, verdict, Some(expected_tip)).await
+    }
+
+    async fn decide_inner(
+        &self,
+        change: &Change,
+        verdict: &Verdict,
+        disjoint_tip: Option<&str>,
+    ) -> Result<Decision> {
         if verdict.head != change.head {
             return Ok(Decision {
                 allow: false,
@@ -342,10 +365,11 @@ impl NativeGuard {
         let t = self.target(&change.project)?;
         let head = &change.head[..change.head.len().min(12)];
         let mut attempt = 1;
-        let (o, behind) = loop {
+        let (o, behind, observed_tip) = loop {
             // Held for one read, not across the pause.
             let turn = self.turn.lock().await;
             let (o, tip) = self.observe_locked(&change.project, &t).await?;
+            let observed_tip = tip.clone();
             let behind = match tip {
                 Ok(tip) => self
                     .forge
@@ -370,7 +394,7 @@ impl NativeGuard {
                     attempt += 1;
                     tokio::time::sleep(self.read_pause).await;
                 }
-                _ => break (o, behind),
+                _ => break (o, behind, observed_tip),
             }
         };
         let _turn = self.turn.lock().await;
@@ -383,9 +407,18 @@ impl NativeGuard {
                 (ran, settled) = ran_checks(&runs, &statuses);
             }
         }
+        let freshness = match (disjoint_tip, &behind) {
+            // Compared against this tip and still that tip: the file
+            // comparison, not freshness, is what lets a behind head merge.
+            (Some(expected), Ok(_)) if observed_tip.as_ref().is_ok_and(|t| t == expected) => {
+                Freshness::Fresh
+            }
+            (Some(_), Ok(_)) => Freshness::Stale,
+            _ => Freshness::from_behind(behind.as_ref().ok().copied()),
+        };
         let facts = MergeFacts {
             head: change.head.clone(),
-            freshness: Freshness::from_behind(behind.as_ref().ok().copied()),
+            freshness,
             // The verdict passed on this head, which is the gate evidence.
             gates: None,
             main: o.status,

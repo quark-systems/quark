@@ -837,6 +837,8 @@ mod tests {
             delivery: Some(DeliveryPolicy::Direct),
             project_repo_path: None,
             standing_approval: false,
+            merge_recheck: Default::default(),
+            merge_recheck_exempt: quark_systems::default_merge_recheck_exempt(),
             merge_targets: Default::default(),
             archived_at: None,
             hidden: false,

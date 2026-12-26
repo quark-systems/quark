@@ -93,9 +93,21 @@ pub async fn patch(
                 standing_approval: Some(on),
                 ..Default::default()
             };
-            db(&state, move |s| s.update_project(&id, update)).await?
+            let pid = id.clone();
+            db(&state, move |s| s.update_project(&pid, update)).await?
         }
         None => project,
+    };
+    let project = if input.merge_recheck.is_some() || input.merge_recheck_exempt.is_some() {
+        let update = UpdateProject {
+            merge_recheck: input.merge_recheck,
+            merge_recheck_exempt: input.merge_recheck_exempt,
+            ..Default::default()
+        };
+        let pid = id.clone();
+        db(&state, move |s| s.update_project(&pid, update)).await?
+    } else {
+        project
     };
     Ok(Json(read(&state, project).await?))
 }
@@ -214,6 +226,8 @@ async fn read(state: &AppState, project: Project) -> Result<ProjectSettings, Api
     Ok(ProjectSettings {
         project_id: project.id,
         standing_approval: project.standing_approval,
+        merge_recheck: project.merge_recheck,
+        merge_recheck_exempt: project.merge_recheck_exempt,
         delivery: project.delivery.unwrap_or(DeliveryPolicy::Gated),
         agent_config: project.agent_config,
         compaction,

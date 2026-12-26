@@ -1578,15 +1578,29 @@ pub async fn merge(
         ))));
     }
     crate::review_loop::ready_to_merge(forge, pr).await?;
+    // The Project's re-check setting, read fresh for each merge: two
+    // finished pull requests in a row are each compared against main's
+    // newest commit, and a setting changed between them takes effect.
+    let (recheck, exempt) = {
+        let store = store.clone();
+        let project_id = pr.project_id.clone();
+        match tokio::task::spawn_blocking(move || store.get_project(&project_id)).await {
+            Ok(Ok(project)) => (project.merge_recheck, project.merge_recheck_exempt),
+            _ => (
+                quark_systems::MergeRecheck::Always,
+                quark_systems::default_merge_recheck_exempt(),
+            ),
+        }
+    };
     match target {
         Target::Task(ws, task) => {
             engine
-                .merge_pull_request(&ws, &task, &pr.url, method)
+                .merge_pull_request_with_recheck(&ws, &task, &pr.url, method, recheck, &exempt)
                 .await?
         }
         Target::Untasked(ws) => {
             engine
-                .merge_untasked_pull_request(&ws, &pr.url, method)
+                .merge_untasked_pull_request_with_recheck(&ws, &pr.url, method, recheck, &exempt)
                 .await?;
             // The merge is recorded with no task, which already wakes the
             // coordinator: the PR center need not tell it again.
