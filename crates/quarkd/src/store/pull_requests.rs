@@ -797,8 +797,13 @@ impl Store {
             .collect()
     }
 
-    /// What the store knows about telling the engine of a merge, for
-    /// [`Store::merge_tell_state`].
+    /// What the store knows about telling the engine of pull request
+    /// `pr_id` merging for task `task_id`: whether it was told already
+    /// in the `landed` state it is in now, in the other state, or not at
+    /// all; whether the pull request merged before the hold rules; and
+    /// whether the task has another open pull request. The PR center
+    /// uses it to tell each merge once, and once more when the rest of
+    /// the task lands.
     pub fn merge_tell_state(
         &self,
         pr_id: &str,
@@ -843,7 +848,9 @@ impl Store {
         })
     }
 
-    /// Records that the engine was told of a merge, for [`Store::merge_told`].
+    /// Records that the engine was told of pull request `pr_id` merging
+    /// for task `task_id` in the `landed` state it was told in, so
+    /// [`Store::merge_tell_state`] reports it as told.
     pub fn mark_merge_told_for_task(&self, pr_id: &str, task_id: &str, landed: bool) -> Result<()> {
         self.write(|tx, _| {
             tx.execute(

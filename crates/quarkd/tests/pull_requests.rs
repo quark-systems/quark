@@ -1385,6 +1385,8 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
                         unhealthy: None,
                         unanswered_since: None,
                         parked_at: None,
+                        warning: None,
+                        warning_kind: None,
                         session_ended: false,
                     }],
                 },
@@ -1404,12 +1406,12 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
             rusqlite::params![project.id, task_id, URL],
         )
         .unwrap();
-        // As a database from before migration 0081: no merge_tells, no
-        // pre_feature_merged, at version 80.
+        // As a database from before migration 0082: no merge_tells, no
+        // pre_feature_merged, at version 81 (with 0081_task_warning).
         conn.execute_batch(
             "DROP TABLE merge_tells;
              ALTER TABLE pull_requests DROP COLUMN pre_feature_merged;
-             PRAGMA user_version = 80;",
+             PRAGMA user_version = 81;",
         )
         .unwrap();
         project.id
@@ -1459,6 +1461,8 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
                     unhealthy: None,
                     unanswered_since: None,
                     parked_at: None,
+                    warning: None,
+                    warning_kind: None,
                     session_ended: false,
                 }],
             },
@@ -1507,6 +1511,8 @@ async fn a_merged_pull_request_leaves_a_task_with_another_open_pull_request_alon
                     unhealthy: None,
                     unanswered_since: None,
                     parked_at: None,
+                    warning: None,
+                    warning_kind: None,
                     session_ended: false,
                 }],
             },
