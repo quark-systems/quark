@@ -166,6 +166,34 @@ async fn save_replace_and_remove_a_classifier_key() {
 }
 
 #[tokio::test]
+async fn a_damaged_envelope_is_not_reported_as_a_plain_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, secrets) = setup(dir.path());
+    secrets
+        .set(
+            "quark/classifier",
+            "quark-classifier-key-v2|system1|https://api.typesafe.ai/v1/systemone|sk-test-secret",
+        )
+        .await
+        .unwrap();
+    let (status, got) = call(
+        &app,
+        "GET",
+        "/v1/classifier-key?service=quark/classifier",
+        None,
+    )
+    .await;
+    assert_eq!(status, 500, "{got}");
+    assert!(
+        got["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("enter the key again"),
+        "{got}"
+    );
+}
+
+#[tokio::test]
 async fn a_daemon_that_keeps_no_secrets_refuses_to_save() {
     let dir = tempfile::tempdir().unwrap();
     let (_app, _secrets) = setup(dir.path());

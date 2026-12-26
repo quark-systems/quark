@@ -291,15 +291,18 @@ impl SystemOne {
         }
         // Enveloped (saved through Quark): binding-checked like the
         // store path. Plain items people made themselves pass through.
-        self.unbilled(service, &stored, settings)
+        self.key_if_bound_here(service, &stored, settings)
     }
 
-    /// A stored value as the key to send: an enveloped value (saved
-    /// through Quark) is bound to the provider and server it was saved
-    /// for, so a mismatch asks for the key again; a plain value is a
-    /// hand-placed key, used as before. The same check runs on every
-    /// read path, so changing only the URL cannot redirect a saved key.
-    fn unbilled(
+    /// A stored value as the key to send, when it is bound for here:
+    /// an enveloped value (saved through Quark) is bound to the
+    /// provider and server it was saved for, so a mismatch asks for
+    /// the key again; a plain value is a hand-placed key, used as
+    /// before. A value claiming an envelope but not decoding (cut
+    /// off, or a later version) fails closed. The same check runs on
+    /// every read path, so changing only the URL cannot redirect a
+    /// saved key.
+    fn key_if_bound_here(
         &self,
         service: &str,
         stored: &str,
@@ -315,6 +318,10 @@ impl SystemOne {
             Some(_) => Err(format!(
                 "classifier credential for {service} was saved for a different \
                  provider or server; enter the key again for this one"
+            )),
+            None if crate::rules::classifier_key_damaged(stored) => Err(format!(
+                "classifier credential for {service} is damaged or from a newer Quark; \
+                 enter the key again"
             )),
             None => Ok(stored.to_string()),
         }
@@ -341,7 +348,7 @@ impl SystemOne {
         if stored.is_empty() {
             return Err(format!("no secret is saved for {service}"));
         }
-        self.unbilled(service, &stored, settings)
+        self.key_if_bound_here(service, &stored, settings)
     }
 
     async fn key(&self, settings: &ClassifierSettings) -> Result<Option<String>, String> {
@@ -739,6 +746,23 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_damaged_or_newer_envelope_is_refused_not_sent() {
+        let (_, settings) = credential_settings();
+        for damaged in [
+            "quark-classifier-key-v1|system1", // cut off
+            "quark-classifier-key-v1|system1|https://api.typesafe.ai/v1/systemone", // no key
+            "quark-classifier-key-v2|system1|https://api.typesafe.ai/v1/systemone|sk-secret",
+        ] {
+            let err = fake(Some(damaged), None, false)
+                .key(&settings)
+                .await
+                .unwrap_err();
+            assert!(err.contains("enter the key again"), "{damaged}: {err}");
+            assert!(!err.contains("sk-secret"), "{err}");
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn the_macos_path_checks_an_envelope_too() {
@@ -753,6 +777,14 @@ mod tests {
         let s = SystemOne::default().with_security(security.display().to_string());
         let err = s.key(&settings).await.unwrap_err();
         assert!(err.contains("different provider or server"), "{err}");
+        assert!(!err.contains("sk-macos-secret"), "{err}");
+        // A damaged envelope fails closed here too.
+        crate::local::support::write_script(
+            &security,
+            "#!/bin/sh\nprintf 'quark-classifier-key-v2|system1|https://api.typesafe.ai/v1/systemone|sk-macos-secret\\n'\n",
+        );
+        let err = s.key(&settings).await.unwrap_err();
+        assert!(err.contains("enter the key again"), "{err}");
         assert!(!err.contains("sk-macos-secret"), "{err}");
         // A plain item the user made themselves still passes through.
         crate::local::support::write_script(&security, "#!/bin/sh\nprintf 'sk-macos-secret\\n'\n");

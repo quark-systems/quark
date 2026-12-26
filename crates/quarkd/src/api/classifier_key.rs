@@ -82,6 +82,11 @@ pub fn binding_text(provider: &str, url: Option<&str>) -> Result<ClassifierBindi
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(invalid("url must start with http:// or https://"));
     }
+    // The envelope's separators are positional: a `|` in either field
+    // would move the key into the wrong slot.
+    if provider.contains('|') || url.contains('|') {
+        return Err(invalid("provider and url may not contain |"));
+    }
     Ok(ClassifierBinding {
         provider: provider.into(),
         url: quark_dispatch::rules::endpoint(url),
@@ -106,16 +111,26 @@ async fn status(state: &AppState, service: &str) -> Result<ClassifierKeyStatus, 
     // One value holds key and binding together, so one lookup answers
     // both: saved, and the provider and server it was saved for.
     let (saved, kept_in, binding) = match secrets.lookup(service).await {
-        Lookup::Found(stored) => (
-            true,
-            secrets.kept(service).map(|k| k.place),
-            quark_dispatch::rules::decode_classifier_key(&stored).map(|(provider, url, _)| {
-                ClassifierBinding {
-                    provider: provider.into(),
-                    url: url.into(),
-                }
-            }),
-        ),
+        Lookup::Found(stored) => {
+            // A damaged or newer envelope is not a plain key: fail
+            // closed rather than report it as saved and unbound.
+            if quark_dispatch::rules::classifier_key_damaged(&stored) {
+                return Err(store_failed(format!(
+                    "classifier credential for {service} is damaged or from a newer Quark; \
+                     enter the key again"
+                )));
+            }
+            (
+                true,
+                secrets.kept(service).map(|k| k.place),
+                quark_dispatch::rules::decode_classifier_key(&stored).map(|(provider, url, _)| {
+                    ClassifierBinding {
+                        provider: provider.into(),
+                        url: url.into(),
+                    }
+                }),
+            )
+        }
         Lookup::Absent => (false, None, None),
         Lookup::Failed(e) => return Err(store_failed(e)),
     };
@@ -134,7 +149,7 @@ fn server_origin(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return "unknown".into();
     };
-    let authority = rest.split('/').next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = authority.rsplit('@').next().unwrap_or(authority);
     format!("{scheme}://{host}")
 }
@@ -275,6 +290,12 @@ mod tests {
             input("quark/classifier/binding", "system1", None, "k"),
             input("quark/classifier", "llama", None, "k"),
             input("quark/classifier", "system1", Some("api.typesafe.ai"), "k"),
+            input(
+                "quark/classifier",
+                "system1",
+                Some("https://api.typesafe.ai/v1|systemone"),
+                "k",
+            ),
             input("quark/classifier", "system1", None, ""),
             input("quark/classifier", "system1", None, "a\nb"),
         ] {
@@ -293,6 +314,11 @@ mod tests {
         assert_eq!(
             server_origin("http://localhost:11434/v1/systemone"),
             "http://localhost:11434"
+        );
+        assert_eq!(server_origin("https://host?token=secret"), "https://host");
+        assert_eq!(
+            server_origin("https://host#frag?token=secret"),
+            "https://host"
         );
         assert_eq!(server_origin("not a url"), "unknown");
     }
