@@ -204,8 +204,10 @@ impl NativeDispatch {
     ) -> Result<Arc<Self>, EngineError> {
         let roots = Arc::new(Roots::default());
         let accounts = Arc::new(LateAccounts::default());
+        let local = LocalSpawner::new(parts.host.clone(), supervisor.clone());
         let spawner = Arc::new(RecordingSpawner {
-            inner: Arc::new(LocalSpawner::new(parts.host.clone(), supervisor.clone())),
+            remotes: local.remotes.clone(),
+            inner: Arc::new(local),
             failures: Mutex::default(),
         });
         let dispatcher = Dispatcher::open(
@@ -243,7 +245,7 @@ impl NativeDispatch {
     /// under its harness's default configuration.
     /// Hosts besides this one that tasks may be spawned on.
     pub fn worker_hosts(&self) -> Arc<std::sync::RwLock<std::collections::BTreeSet<HostId>>> {
-        self.spawner.inner.remotes.clone()
+        self.spawner.remotes.clone()
     }
 
     pub fn set_accounts(&self, accounts: Arc<dyn Accounts>) {
@@ -1003,6 +1005,7 @@ impl Configs for Roots {
 /// The local supervisor, remembering why a spawn failed.
 struct RecordingSpawner {
     inner: Arc<dyn Spawner>,
+    remotes: Arc<std::sync::RwLock<std::collections::BTreeSet<HostId>>>,
     failures: Mutex<HashMap<Key, String>>,
 }
 
@@ -1344,6 +1347,7 @@ mod tests {
             .unwrap();
         let ok = RecordingSpawner {
             inner: Arc::new(FakeInner(true)),
+            remotes: Arc::new(std::sync::RwLock::new(Default::default())),
             failures: Mutex::default(),
         };
         assert!(ok
@@ -1359,6 +1363,7 @@ mod tests {
         // A failed spawn leaves the stamp as it was.
         let failed = RecordingSpawner {
             inner: Arc::new(FakeInner(false)),
+            remotes: Arc::new(std::sync::RwLock::new(Default::default())),
             failures: Mutex::default(),
         };
         assert!(failed
@@ -1379,6 +1384,7 @@ mod tests {
             .unwrap();
         let failed = RecordingSpawner {
             inner: Arc::new(FakeInner(false)),
+            remotes: Arc::new(std::sync::RwLock::new(Default::default())),
             failures: Mutex::default(),
         };
         assert!(failed
