@@ -155,11 +155,17 @@ const GH_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, Default)]
 pub struct GhForge {
     gh: Gh,
+    /// Finished check results by `(repo, sha)`: a completed head's
+    /// checks never change, so merge attempts do not re-read them.
+    checks: std::sync::Arc<Mutex<HashMap<(String, String), (Vec<CheckRun>, Vec<CommitStatus>)>>>,
 }
 
 impl GhForge {
     pub fn new(gh: impl Into<String>) -> Self {
-        Self { gh: Gh::new(gh) }
+        Self {
+            gh: Gh::new(gh),
+            checks: Default::default(),
+        }
     }
 
     async fn api<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -261,6 +267,10 @@ impl Forge for GhForge {
     async fn checks(&self, repo: &str, sha: &str) -> Result<(Vec<CheckRun>, Vec<CommitStatus>)> {
         check_repo(repo)?;
         check_sha(sha)?;
+        let key = (repo.to_string(), sha.to_string());
+        if let Some(cached) = self.checks.lock().unwrap().get(&key) {
+            return Ok(cached.clone());
+        }
         let runs: RunsJson = self
             .api(&format!(
                 "repos/{repo}/commits/{sha}/check-runs?per_page=100"
@@ -269,7 +279,20 @@ impl Forge for GhForge {
         let status: StatusJson = self
             .api(&format!("repos/{repo}/commits/{sha}/status"))
             .await?;
-        Ok((runs.check_runs, status.statuses.unwrap_or_default()))
+        let got = (runs.check_runs, status.statuses.unwrap_or_default());
+        // Only finished heads are cached: a pending run may still move.
+        if got
+            .0
+            .iter()
+            .all(|r| r.status.as_deref() == Some("completed"))
+            && got
+                .1
+                .iter()
+                .all(|s| matches!(s.state.as_deref(), Some("success" | "failure" | "error")))
+        {
+            self.checks.lock().unwrap().insert(key, got.clone());
+        }
+        Ok(got)
     }
 
     async fn behind_by(&self, repo: &str, base: &str, head: &str) -> Result<u64> {
@@ -567,6 +590,33 @@ impl Forge for FakeForge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finished_checks_are_read_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = dir.path().join("gh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$2\" in\n\
+                 *check-runs*) echo '{{\"check_runs\":[{{\"id\":1,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\"}}]}}';;\n\
+                 *status) echo '{{\"statuses\":[]}}';;\nesac\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let forge = GhForge::new(script.display().to_string());
+        let sha = "a".repeat(40);
+        let first = forge.checks("acme/app", &sha).await.unwrap();
+        let second = forge.checks("acme/app", &sha).await.unwrap();
+        assert_eq!(first, second);
+        // Two merge attempts, two gh calls total, not four.
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
+    }
 
     #[test]
     fn validates_inputs() {

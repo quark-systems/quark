@@ -314,6 +314,36 @@ fn record_throttle(args: &[&str], a: &Answer) {
     }
 }
 
+/// The wait until GitHub's reset, from `gh api -i` response headers,
+/// when the core limit is exhausted (`X-RateLimit-Remaining: 0`).
+/// Capped at one hour; `None` when no usable reset is shown.
+fn parse_reset_header(stdout: &[u8]) -> Option<Duration> {
+    let mut reset: Option<u64> = None;
+    let mut remaining: Option<u64> = None;
+    for line in String::from_utf8_lossy(stdout).lines() {
+        if line.is_empty() {
+            break;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        match k.trim().to_ascii_lowercase().as_str() {
+            "x-ratelimit-reset" => reset = v.trim().parse().ok(),
+            "x-ratelimit-remaining" => remaining = v.trim().parse().ok(),
+            _ => {}
+        }
+    }
+    if remaining != Some(0) {
+        return None;
+    }
+    let reset = reset?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    (reset > now).then(|| Duration::from_secs((reset - now).min(3600)))
+}
+
 /// The GitHub CLI, run by quarkd.
 #[derive(Debug, Clone)]
 pub struct Gh {
@@ -396,6 +426,19 @@ impl Gh {
         if !priority {
             wait_for_throttle().await;
         }
+        let answer = self.run_once(args, input, max, limit).await?;
+        self.record_answer(args, answer).await
+    }
+
+    /// One `gh` run: no throttle wait, no recording. The reset-time
+    /// probe uses this so it never waits or recurses.
+    async fn run_once(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        max: usize,
+        limit: Duration,
+    ) -> Result<Answer, Error> {
         let trouble = self.gate.trouble().await;
         let mut cmd = Command::new(self.program()?);
         cmd.args(args)
@@ -440,7 +483,45 @@ impl Gh {
         if !answer.ok && lacks_login {
             answer.help = trouble.and_then(|t| self.help(&t));
         }
-        record_throttle(args, &answer);
+        Ok(answer)
+    }
+
+    /// Record an answer in the shared hold, learning the real reset
+    /// time from response headers when GitHub is limiting.
+    async fn record_answer(&self, args: &[&str], answer: Answer) -> Result<Answer, Error> {
+        if is_rate_limited(args, &answer) {
+            let had_hold = throttle()
+                .lock()
+                .unwrap()
+                .until
+                .is_some_and(|u| u > Instant::now());
+            record_throttle(args, &answer);
+            if !had_hold {
+                // `gh`'s error text holds no reset time; one `gh api -i`
+                // request does. Never `gh api rate_limit`: it claimed
+                // thousands left minutes before the hourly limit hit.
+                if let Ok(probe) = self
+                    .run_once(
+                        &["api", "-i", "user"],
+                        None,
+                        64 * 1024,
+                        Duration::from_secs(15),
+                    )
+                    .await
+                {
+                    if let Some(reset) = parse_reset_header(&probe.stdout) {
+                        let until = Instant::now() + reset;
+                        let mut t = throttle().lock().unwrap();
+                        if t.until.is_none_or(|u| u < until) {
+                            t.until = Some(until);
+                            throttle_notify().notify_waiters();
+                        }
+                    }
+                }
+            }
+        } else {
+            record_throttle(args, &answer);
+        }
         Ok(answer)
     }
 
@@ -692,6 +773,30 @@ mod tests {
             stderr: stderr.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn reset_header_gives_the_real_wait() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let headers = |reset: u64, remaining: u64| {
+            format!(
+                "HTTP/2 403\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: {remaining}\r\nX-RateLimit-Reset: {reset}\r\n\r\n{{}}"
+            )
+        };
+        assert_eq!(
+            parse_reset_header(headers(now + 687, 0).as_bytes()),
+            Some(Duration::from_secs(687))
+        );
+        assert_eq!(
+            parse_reset_header(headers(now + 7200, 0).as_bytes()),
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(parse_reset_header(headers(now + 60, 4991).as_bytes()), None);
+        assert_eq!(parse_reset_header(headers(now - 60, 0).as_bytes()), None);
+        assert_eq!(parse_reset_header(b"HTTP/2 200\r\n\r\n{}"), None);
     }
 
     #[test]
