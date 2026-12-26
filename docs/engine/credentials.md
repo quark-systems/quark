@@ -110,10 +110,11 @@ nothing under Quark's own `quark/` names; on Linux it is read through
 the store above (`LocalSecrets`: the keyring when the record names it,
 else the sealed file), through the same `quark_supervisor::Secrets` code
 the supervisor uses for workers. A key saved through Quark is bound to
-the provider and server it was saved for (kept beside it, as
-`<service>/binding`); changing either refuses the key until it is
-entered again, so an editor who changed only the server cannot send the
-old key to a new one. A refused or missing credential goes through the
+the provider and server it was saved for: the binding rides in the same
+store value as the key, written in a single `set`, and every read path
+(the secret store on Linux, `security` on macOS) checks it, so changing
+either refuses the key until it is entered again, and a crash or a
+failed replace never leaves a key without its binding. A refused or missing credential goes through the
 classifier's normal `on_failure` handling — set `TYPESAFE_API_KEY` in
 quarkd's environment instead, or use a credential-free local Ollama
 classifier. Either way the read is time-bounded and never prompts: a
@@ -182,8 +183,8 @@ Quark never waits for: see
 - `GET /v1/classifier-key?service=quark/classifier`: whether a classifier
   key is saved, where it is kept and what provider and server it was
   saved for. `PUT` the same with `{service, provider, url?, value}`
-  saves or replaces it (bound to that provider and server); `DELETE`
-  removes it and its binding. The value never comes back.
+  saves or replaces it (bound to that provider and server, in the same
+  value); `DELETE` removes it. The value never comes back.
 - `PUT /v1/accounts/{id}/host-token {token}`, `DELETE` the same: the
   account comes back with `host_token: {hint, set_at}`.
 - `GET /v1/projects/{id}/credentials`: `{github_token: {hint, set_at} | null}`.
