@@ -320,7 +320,11 @@ pub async fn trial_merge(dir: &Path, ours: &str, theirs: &str) -> Result<Option<
 /// The throwaway-index trial merge used on git before 2.38 (see
 /// [`trial_merge`]). Public so tests can exercise it on any git, not only
 /// where the `--write-tree` form is missing.
-pub async fn trial_merge_legacy(dir: &Path, ours: &str, theirs: &str) -> Result<Option<TrialMerge>> {
+pub async fn trial_merge_legacy(
+    dir: &Path,
+    ours: &str,
+    theirs: &str,
+) -> Result<Option<TrialMerge>> {
     let Some(base) = git::try_read(dir, ["merge-base", ours, theirs]).await? else {
         return Ok(None);
     };
@@ -328,10 +332,7 @@ pub async fn trial_merge_legacy(dir: &Path, ours: &str, theirs: &str) -> Result<
     // the merge never reads or writes the repo's real index.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let index = std::env::temp_dir().join(format!(
-        "quark-merge-tree-{}-{n}",
-        std::process::id()
-    ));
+    let index = std::env::temp_dir().join(format!("quark-merge-tree-{}-{n}", std::process::id()));
     let _ = tokio::fs::remove_file(&index).await;
     let env = [("GIT_INDEX_FILE", index.to_string_lossy().into_owned())];
     let result = async {
@@ -465,7 +466,10 @@ mod tests {
                 merged_tree: None,
             })
         );
-        let clean = trial_merge_legacy(repo, "main", "only").await.unwrap().unwrap();
+        let clean = trial_merge_legacy(repo, "main", "only")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(clean.conflicts.is_empty());
         // main's x.txt plus only's z.txt: neither side's tree alone.
         assert_ne!(
@@ -482,9 +486,15 @@ mod tests {
                 .unwrap()
                 .as_deref()
         );
-        assert_eq!(before, git::read(repo, ["status", "--porcelain=v1"]).await.unwrap());
+        assert_eq!(
+            before,
+            git::read(repo, ["status", "--porcelain=v1"]).await.unwrap()
+        );
         // Bad refs are inconclusive, never a clean merge.
-        assert_eq!(trial_merge_legacy(repo, "main", "nope").await.unwrap(), None);
+        assert_eq!(
+            trial_merge_legacy(repo, "main", "nope").await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

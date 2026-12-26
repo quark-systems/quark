@@ -21,8 +21,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_env(dir, args, &[])
-        .await
+    run_env(dir, args, &[]).await
 }
 
 /// Run `git -C <dir> <args>` with extra environment, e.g. `GIT_INDEX_FILE`
