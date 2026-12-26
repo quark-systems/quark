@@ -173,7 +173,7 @@ public struct Artifact: Codable, Equatable, Identifiable, Sendable {
 /// A pull request with its checks (`GET /v1/pull-requests/{id}`).
 public struct PullRequest: Codable, Equatable, Identifiable, Sendable {
     public enum State: String, Codable, Sendable, UnknownDecodable { case open, draft, merged, closed, unknown }
-    public enum Checks: String, Codable, Sendable, UnknownDecodable { case passing, failing, pending, none, unknown }
+    public enum Checks: String, Codable, Sendable, UnknownDecodable { case passing, failing, pending, cancelled, none, unknown }
 
     public struct Check: Codable, Equatable, Sendable {
         public enum Status: String, Codable, Sendable, UnknownDecodable { case pending, success, failure, neutral, cancelled, unknown }
@@ -184,7 +184,10 @@ public struct PullRequest: Codable, Equatable, Identifiable, Sendable {
         public var conclusion: String?
         public var detailsUrl: String?
 
-        public var isFailed: Bool { status == .failure || status == .cancelled }
+        /// A cancelled check stopped before it finished: it says nothing about the
+        /// change, so it is not a failure (app/GLOSSARY.md, app/src/prs.ts).
+        public var isCancelled: Bool { status == .cancelled }
+        public var isFailed: Bool { status == .failure }
         /// How it went, in the app's words (app/src/prs.ts).
         public var outcome: String {
             if let c = conclusion, !c.isEmpty { return c.replacingOccurrences(of: "_", with: " ") }

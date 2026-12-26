@@ -103,7 +103,7 @@ struct PullRequestView: View {
 
     private func row(_ check: PullRequest.Check) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Circle().fill(check.isFailed ? .red : check.status == .pending ? .yellow : check.status == .success ? .green : .secondary)
+            Circle().fill(check.isFailed ? .red : check.isCancelled ? .secondary : check.status == .pending ? .yellow : check.status == .success ? .green : .secondary)
                 .frame(width: 9, height: 9).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(check.name).lineLimit(2)
@@ -132,6 +132,7 @@ struct PullRequestView: View {
         case .passing: return "Checks passing"
         case .failing: return "Checks failing"
         case .pending: return "Checks running"
+        case .cancelled: return "A check was cancelled"
         case .none, .unknown: return "No checks"
         }
     }
@@ -142,6 +143,7 @@ struct PullRequestView: View {
         case .passing: return "checkmark.circle"
         case .failing: return "xmark.octagon"
         case .pending: return "clock"
+        case .cancelled: return "circle.slash"
         case .none, .unknown: return "minus.circle"
         }
     }
