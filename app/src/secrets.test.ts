@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clashWith, envProblem, hostMatches, hostProblem, oldCopiesText, secretsHome, secretsOffText, sentAsOf, usedLine, workerSees, type ProjectSecret } from "./secrets";
+import { clashWith, envProblem, hostMatches, hostProblem, oldCopiesText, secretsHome, secretsOffText, sentAsOf, usedAgo, usedLine, workerSees, type ProjectSecret } from "./secrets";
 
 const hf: ProjectSecret = {
   id: "sec_hf0001", name: "Hugging Face", env: "HF_TOKEN", hosts: ["huggingface.co", "*.huggingface.co"],
@@ -62,5 +62,19 @@ describe("project secrets", () => {
     expect(usedLine({ ...hf, mode: "value" })).toBe("In the worker's environment");
     expect(sentAsOf("Authorization", "Bearer ")).toBe("bearer");
     expect(sentAsOf("X-Other", "")).toBe("other");
+  });
+});
+
+describe("usedAgo", () => {
+  it("does not claim a secret was never used when Quark has no record", () => {
+    expect(usedAgo(null)).toBe("No use recorded yet");
+    expect(usedAgo(undefined)).toBe("No use recorded yet");
+  });
+
+  it("shows how long ago a recorded use was", () => {
+    const ago = (minutes: number) => new Date(Date.now() - minutes * 60000).toISOString();
+    expect(usedAgo(ago(0))).toBe("used just now");
+    expect(usedAgo(ago(12))).toBe("used 12 min ago");
+    expect(usedAgo(ago(120))).toBe("used 2 h ago");
   });
 });

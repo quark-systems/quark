@@ -244,14 +244,18 @@ impl Failover {
         note: String,
         lease: &Lease,
     ) -> Result<(), EngineError> {
+        let (account_env, secret_ids) = with_cloud(&ws.project_id, lease.env.clone());
         let action = TaskControl::Relaunch {
             harness: None,
             model: None,
             effort: None,
             note,
-            account_env: with_cloud(&ws.project_id, lease.env.clone()),
+            account_env,
         };
-        self.engine.control(ws, engine_id, &action).await
+        self.engine.control(ws, engine_id, &action).await?;
+        // Started with these secrets: stamp them only now.
+        crate::project_secrets::record_used(&ws.project_id, &secret_ids);
+        Ok(())
     }
 
     /// Where the task runs and which accounts it may move among; `None` for
@@ -360,8 +364,12 @@ where
 
 /// `env` and the AWS credentials of the Project's cloud account, if it chose
 /// one: a relaunch's environment replaces the one it started with.
-fn with_cloud(project: &str, mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+fn with_cloud(
+    project: &str,
+    mut env: Vec<(String, String)>,
+) -> (Vec<(String, String)>, Vec<String>) {
     env.extend(crate::cloud_credentials::env_for(project));
-    env.extend(crate::project_secrets::env_for(project));
-    env
+    let (secrets_env, secret_ids) = crate::project_secrets::resolve(project);
+    env.extend(secrets_env);
+    (env, secret_ids)
 }

@@ -797,7 +797,7 @@ pub async fn relaunch_task(
 ) -> Result<StatusCode, ApiError> {
     let input = input.map(|Json(i)| i).unwrap_or_default();
     let (ws, task) = engine_target(&state, id.clone()).await?;
-    let account_env = relaunch_account(&state, &id, &input).await?;
+    let (account_env, secret_project, secret_ids) = relaunch_account(&state, &id, &input).await?;
     let note = input
         .note
         .filter(|n| !n.trim().is_empty())
@@ -810,6 +810,9 @@ pub async fn relaunch_task(
         account_env,
     };
     state.engine.control(&ws, &task, &action).await?;
+    // The relaunch started with these secrets: stamp them only now, so
+    // a control that failed stamps nothing.
+    crate::project_secrets::record_used(&secret_project, &secret_ids);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -820,11 +823,11 @@ async fn relaunch_account(
     state: &AppState,
     id: &str,
     input: &RelaunchTask,
-) -> Result<Vec<(String, String)>, ApiError> {
+) -> Result<(Vec<(String, String)>, String, Vec<String>), ApiError> {
     let task_id = id.to_string();
     let task = db(state, move |s| s.get_task(&task_id)).await?;
     let Some(harness) = input.harness.clone().or(task.harness) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), String::new(), Vec::new()));
     };
     let pid = task.project_id.clone();
     let project = db(state, move |s| s.get_project(&pid)).await?;
@@ -852,8 +855,9 @@ async fn relaunch_account(
     let mut env = lease.map(|l| l.env).unwrap_or_default();
     // A relaunch's environment replaces the one the worker started with.
     env.extend(crate::cloud_credentials::env_for(&project.id));
-    env.extend(crate::project_secrets::env_for(&project.id));
-    Ok(env)
+    let (secrets_env, secret_ids) = crate::project_secrets::resolve(&project.id);
+    env.extend(secrets_env);
+    Ok((env, project.id, secret_ids))
 }
 
 #[derive(Debug, Deserialize, IntoParams)]

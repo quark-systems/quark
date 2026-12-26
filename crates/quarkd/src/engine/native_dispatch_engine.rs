@@ -205,7 +205,7 @@ impl NativeDispatch {
         let roots = Arc::new(Roots::default());
         let accounts = Arc::new(LateAccounts::default());
         let spawner = Arc::new(RecordingSpawner {
-            inner: LocalSpawner::new(parts.host.clone(), supervisor.clone()),
+            inner: Arc::new(LocalSpawner::new(parts.host.clone(), supervisor.clone())),
             failures: Mutex::default(),
         });
         let dispatcher = Dispatcher::open(
@@ -1002,7 +1002,7 @@ impl Configs for Roots {
 
 /// The local supervisor, remembering why a spawn failed.
 struct RecordingSpawner {
-    inner: LocalSpawner,
+    inner: Arc<dyn Spawner>,
     failures: Mutex<HashMap<Key, String>>,
 }
 
@@ -1028,11 +1028,16 @@ impl Spawner for RecordingSpawner {
             .extend(crate::cloud_credentials::env_for(request.project.as_str()));
         // Its custom secrets: a stand-in for one at the edge, a reference
         // the supervisor resolves for one with the real value.
-        request
-            .assignment
-            .env
-            .extend(crate::project_secrets::env_for(request.project.as_str()));
+        let project = request.project.as_str().to_string();
+        let (secrets_env, secret_ids) = crate::project_secrets::resolve(&project);
+        request.assignment.env.extend(secrets_env);
         let res = self.inner.spawn(host, request).await;
+        if res.is_ok() {
+            // The worker started with these: stamp them. A spawn that
+            // failed before the process started stamps nothing, and a
+            // stamp that fails never undoes the spawn.
+            crate::project_secrets::record_used(&project, &secret_ids);
+        }
         if let Err(e) = &res {
             self.failures
                 .lock()
@@ -1270,5 +1275,123 @@ mod tests {
             ["codex:-", "pi:-", "claude:sonnet"].map(String::from)
         );
         assert_eq!(order(false)[0], "claude:opus");
+    }
+
+    struct FakeInner(bool);
+
+    #[async_trait]
+    impl Spawner for FakeInner {
+        async fn spawn(&self, _host: &HostId, _request: SpawnRequest) -> quark_core::Result<()> {
+            if self.0 {
+                Ok(())
+            } else {
+                Err(quark_core::CoreError::Invalid("spawn failed".into()))
+            }
+        }
+
+        async fn has(
+            &self,
+            _host: &HostId,
+            _project: &ProjectId,
+            _task: &TaskId,
+        ) -> quark_core::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    fn spawn_request(project: &str) -> SpawnRequest {
+        use quark_supervisor::Assignment;
+        SpawnRequest {
+            project: ProjectId::from(project),
+            task: TaskId::from("task-1"),
+            assignment: Assignment {
+                title: "t".into(),
+                brief: "b".into(),
+                repo: PathBuf::from("/tmp/repo"),
+                branch: "main".into(),
+                base: None,
+                harness: "fake".into(),
+                model: None,
+                effort: None,
+                isolation: quark_core::IsolationMode::Native,
+                policy: Default::default(),
+                env: Default::default(),
+                host: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_started_worker_stamps_its_secrets_a_failed_spawn_stamps_nothing() {
+        use crate::store::{ProjectSecretRow, Store};
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        crate::project_secrets::serve(store.clone());
+        let secret = |id: &str, project: &str| ProjectSecretRow {
+            id: id.into(),
+            project_id: project.into(),
+            name: "HF".into(),
+            env: "HF_TOKEN".into(),
+            hosts: vec![],
+            header: String::new(),
+            prefix: String::new(),
+            mode: "value".into(),
+            hint: "abcd".into(),
+            set_at: "2026-12-21T00:00:00Z".into(),
+            last_used: None,
+        };
+        store
+            .put_project_secret(&secret("sec_a00001", "p-stamp"))
+            .unwrap();
+        let ok = RecordingSpawner {
+            inner: Arc::new(FakeInner(true)),
+            failures: Mutex::default(),
+        };
+        assert!(ok
+            .spawn(&HostId::from("local"), spawn_request("p-stamp"))
+            .await
+            .is_ok());
+        let stamped = store
+            .project_secret("p-stamp", "sec_a00001")
+            .unwrap()
+            .unwrap()
+            .last_used;
+        assert!(stamped.is_some(), "a started worker stamps its secret");
+        // A failed spawn leaves the stamp as it was.
+        let failed = RecordingSpawner {
+            inner: Arc::new(FakeInner(false)),
+            failures: Mutex::default(),
+        };
+        assert!(failed
+            .spawn(&HostId::from("local"), spawn_request("p-stamp"))
+            .await
+            .is_err());
+        assert_eq!(
+            store
+                .project_secret("p-stamp", "sec_a00001")
+                .unwrap()
+                .unwrap()
+                .last_used,
+            stamped
+        );
+        // A fresh project: a failed spawn stamps nothing at all.
+        store
+            .put_project_secret(&secret("sec_b00001", "p-fail"))
+            .unwrap();
+        let failed = RecordingSpawner {
+            inner: Arc::new(FakeInner(false)),
+            failures: Mutex::default(),
+        };
+        assert!(failed
+            .spawn(&HostId::from("local"), spawn_request("p-fail"))
+            .await
+            .is_err());
+        assert_eq!(
+            store
+                .project_secret("p-fail", "sec_b00001")
+                .unwrap()
+                .unwrap()
+                .last_used,
+            None
+        );
     }
 }

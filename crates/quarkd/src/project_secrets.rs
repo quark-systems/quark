@@ -309,17 +309,40 @@ pub fn env_of(rows: &[ProjectSecretRow]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The environment `project`'s workers start with for its secrets.
-pub fn env_for(project: &str) -> Vec<(String, String)> {
+/// The environment `project`'s workers start with for its secrets, and
+/// the ids of the secrets it holds. The ids let a launch that really
+/// started stamp [`record_used`] for exactly those secrets.
+pub fn resolve(project: &str) -> (Vec<(String, String)>, Vec<String>) {
     let Some(store) = STORE.get() else {
-        return vec![];
+        return (vec![], vec![]);
     };
     match store.project_secrets(project) {
-        Ok(rows) => env_of(&rows),
+        Ok(rows) => (env_of(&rows), rows.into_iter().map(|r| r.id).collect()),
         Err(e) => {
             tracing::warn!(%project, error = %e, "could not read the Project's secrets");
-            vec![]
+            (vec![], vec![])
         }
+    }
+}
+
+/// The environment `project`'s workers start with for its secrets.
+pub fn env_for(project: &str) -> Vec<(String, String)> {
+    resolve(project).0
+}
+
+/// Stamps `ids` of `project` as given to a worker, at the current time.
+/// Best effort: a failure is logged (ids and project only, never a
+/// value) and never stops or delays the launch that just started.
+/// Call only once the launch is known to have started.
+pub fn record_used(project: &str, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    let Some(store) = STORE.get() else {
+        return;
+    };
+    if let Err(e) = store.mark_project_secrets_used(project, ids, &crate::now_rfc3339()) {
+        tracing::warn!(%project, secrets = ids.len(), error = %e, "could not record that a worker received a secret");
     }
 }
 
@@ -412,6 +435,7 @@ mod tests {
             mode: mode.into(),
             hint: "abcd".into(),
             set_at: String::new(),
+            last_used: None,
         };
         let env = env_of(&[
             row("sec_a00001", "HF_TOKEN", "edge"),

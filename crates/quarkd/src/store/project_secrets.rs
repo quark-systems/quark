@@ -26,10 +26,14 @@ pub struct ProjectSecretRow {
     /// Its last 4 characters.
     pub hint: String,
     pub set_at: String,
+    /// When a worker last received this value, or `None` when Quark has
+    /// no record: no launch since recording started, or the value was
+    /// replaced. Only the time, never anything from the value.
+    pub last_used: Option<String>,
 }
 
 const SELECT: &str =
-    "SELECT id, project_id, name, env, hosts, header, prefix, mode, hint, set_at FROM project_secrets";
+    "SELECT id, project_id, name, env, hosts, header, prefix, mode, hint, set_at, last_used FROM project_secrets";
 
 fn row_from(r: &rusqlite::Row) -> rusqlite::Result<ProjectSecretRow> {
     let hosts: String = r.get(4)?;
@@ -44,6 +48,7 @@ fn row_from(r: &rusqlite::Row) -> rusqlite::Result<ProjectSecretRow> {
         mode: r.get(7)?,
         hint: r.get(8)?,
         set_at: r.get(9)?,
+        last_used: r.get(10)?,
     })
 }
 
@@ -84,10 +89,10 @@ impl Store {
         let hosts = serde_json::to_string(&row.hosts).unwrap_or_else(|_| "[]".into());
         self.write(|tx, _| {
             tx.execute(
-                "INSERT INTO project_secrets (id, project_id, name, env, hosts, header, prefix, mode, hint, set_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "INSERT INTO project_secrets (id, project_id, name, env, hosts, header, prefix, mode, hint, set_at, last_used)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT (id) DO UPDATE SET name = ?3, env = ?4, hosts = ?5, header = ?6, prefix = ?7,
-                    mode = ?8, hint = ?9, set_at = ?10",
+                    mode = ?8, hint = ?9, set_at = ?10, last_used = ?11",
                 params![
                     row.id,
                     row.project_id,
@@ -98,9 +103,34 @@ impl Store {
                     row.prefix,
                     row.mode,
                     row.hint,
-                    row.set_at
+                    row.set_at,
+                    row.last_used
                 ],
             )?;
+            Ok(())
+        })
+    }
+
+    /// Stamps `when` (RFC 3339) as the last time each of `ids` was given
+    /// to a worker of `project_id`. Only the ids and the time are stored.
+    /// Callers treat an error as ignorable: a launch must never fail
+    /// because the stamp could not be written.
+    pub fn mark_project_secrets_used(
+        &self,
+        project_id: &str,
+        ids: &[String],
+        when: &str,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.write(|tx, _| {
+            for id in ids {
+                tx.execute(
+                    "UPDATE project_secrets SET last_used = ?1 WHERE project_id = ?2 AND id = ?3",
+                    params![when, project_id, id],
+                )?;
+            }
             Ok(())
         })
     }
@@ -132,6 +162,7 @@ mod tests {
             mode: mode.into(),
             hint: "abcd".into(),
             set_at: "2026-12-21T00:00:00Z".into(),
+            last_used: None,
         }
     }
 
@@ -163,5 +194,50 @@ mod tests {
         assert!(s.project_secret("p2", "sec_a00001").unwrap().is_none());
         s.delete_project_secret("p1", "sec_a00001").unwrap();
         assert!(s.project_secrets("p1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn last_used_is_null_until_marked_and_stays_put_by_a_read() {
+        let s = Store::open_in_memory().unwrap();
+        s.put_project_secret(&row("sec_a00001", "p1", "HF_TOKEN", "edge"))
+            .unwrap();
+        s.put_project_secret(&row("sec_b00001", "p1", "GROQ_API_KEY", "value"))
+            .unwrap();
+        assert_eq!(
+            s.project_secret("p1", "sec_a00001").unwrap().unwrap().last_used,
+            None
+        );
+        // Listing (a read) never stamps anything.
+        let _ = s.project_secrets("p1").unwrap();
+        assert_eq!(
+            s.project_secret("p1", "sec_a00001").unwrap().unwrap().last_used,
+            None
+        );
+        // A launch stamps only the ids given, only in its own project.
+        s.mark_project_secrets_used("p1", &["sec_a00001".into()], "2026-12-22T00:00:00Z")
+            .unwrap();
+        assert_eq!(
+            s.project_secret("p1", "sec_a00001").unwrap().unwrap().last_used,
+            Some("2026-12-22T00:00:00Z".into())
+        );
+        assert_eq!(
+            s.project_secret("p1", "sec_b00001").unwrap().unwrap().last_used,
+            None
+        );
+        s.mark_project_secrets_used("p2", &["sec_a00001".into()], "2026-12-23T00:00:00Z")
+            .unwrap();
+        assert_eq!(
+            s.project_secret("p1", "sec_a00001").unwrap().unwrap().last_used,
+            Some("2026-12-22T00:00:00Z".into())
+        );
+        // A later launch moves it; an empty list is a no-op.
+        s.mark_project_secrets_used("p1", &[], "2026-12-24T00:00:00Z")
+            .unwrap();
+        s.mark_project_secrets_used("p1", &["sec_a00001".into()], "2026-12-24T00:00:00Z")
+            .unwrap();
+        assert_eq!(
+            s.project_secret("p1", "sec_a00001").unwrap().unwrap().last_used,
+            Some("2026-12-24T00:00:00Z".into())
+        );
     }
 }

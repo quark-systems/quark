@@ -2282,7 +2282,7 @@ const server = http.createServer(async (req, res) => {
       if (!b || typeof b.env !== "string") return invalid(res, "env is required");
       const old = sid ? list.find((x) => x.id === sid) : null;
       if (sid && !old) return notFound(res);
-      const rec = { ...(old ?? { id: `sec_${hex40().slice(0, 8)}`, since: new Date().toISOString(), last_used: null }), name: b.name, env: b.env, hosts: b.hosts ?? [], header: b.header ?? "", prefix: b.prefix ?? "", mode: b.mode, hint: b.value ? String(b.value).slice(-4) : old?.hint ?? "" };
+      const rec = { ...(old ?? { id: `sec_${hex40().slice(0, 8)}`, since: new Date().toISOString(), last_used: null }), name: b.name, env: b.env, hosts: b.hosts ?? [], header: b.header ?? "", prefix: b.prefix ?? "", mode: b.mode, hint: b.value ? String(b.value).slice(-4) : old?.hint ?? "", ...(b.value ? { since: new Date().toISOString(), last_used: null } : {}) };
       if (old) Object.assign(old, rec); else list.push(rec);
       return send(res, 200, rec);
     }
