@@ -94,7 +94,7 @@ test("dispatch queue: what waits and why, who runs where, pausing, and a project
   await page.getByTestId("dispatch-tab-queue").click();
   await queue.getByTestId("queue-pause").click();
   await expect(queue.getByTestId("queue-paused")).toHaveCount(0);
-  await post("/v1/projects/quark/dispatch/queue", { paused: false }, "PUT");
+  await post("/v1/projects/quark/dispatch/queue", { paused: false, max_workers: null }, "PUT");
 });
 
 for (const width of [1400, 1024]) {
