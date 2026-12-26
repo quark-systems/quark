@@ -1498,12 +1498,15 @@ impl Supervisor {
         task: &TaskId,
         key: &str,
         answer: &str,
+        answered_by: &str,
     ) -> Result<String> {
         if prompt::is_prompt_key(key) {
             return self.answer_prompt(project, task, key, answer).await;
         }
         if prompt::is_permission_key(key) {
-            return self.answer_permission(project, task, key, answer).await;
+            return self
+                .answer_permission(project, task, key, answer, answered_by)
+                .await;
         }
         self.refresh().await?;
         let record = self.ledger.states().get(project, task);
@@ -2753,6 +2756,7 @@ impl Supervisor {
         task: &TaskId,
         key: &str,
         answer: &str,
+        answered_by: &str,
     ) -> Result<String> {
         let lock_key = (project.clone(), task.clone());
         let _guard = self.lock(&lock_key).await;
@@ -2793,6 +2797,16 @@ impl Supervisor {
             }
         };
         let decision = prompt.decision(answer).map_err(CoreError::Invalid)?;
+        if decision == "always" && answered_by == "coordinator" {
+            // `always` saves an approval for the project beyond this
+            // session: only the user may choose it.
+            return Err(CoreError::Refused(
+                "`always` saves an approval for the project beyond this session, so only \
+                 the user may choose it; put it to the user with ask_user instead of \
+                 answering it yourself"
+                    .into(),
+            ));
+        }
         self.recorder
             .set_permission_answer(task, &g.id, &request_id, decision);
         Ok(format!(

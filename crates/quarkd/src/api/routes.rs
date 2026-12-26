@@ -1339,7 +1339,17 @@ pub(crate) async fn answer(
             let id = id.clone();
             db(state, move |s| s.get_decision(&id)).await?
         };
-        let engine_answer = worker_answer(&decision, input.answer.trim(), why.as_deref());
+        let engine_answer = if target
+            .engine_id
+            .starts_with(quark_supervisor::prompt::PERMISSION_KEY_PREFIX)
+        {
+            // A harness permission request: the worker accepts only the
+            // choice itself, so send the picked option's number, never
+            // the prose a framed question is relayed in.
+            permission_engine_answer(&decision, input.answer.trim())?
+        } else {
+            worker_answer(&decision, input.answer.trim(), why.as_deref())
+        };
         state
             .engine
             .answer(&ws, &target.engine_id, &engine_answer, &answered_by)
@@ -1438,6 +1448,76 @@ fn worker_answer(d: &quark_systems::Decision, answer: &str, why: Option<&str>) -
         out.push_str(&format!("\n\nWhy: {w}"));
     }
     out
+}
+
+/// The number of the choice `answer` picks among `d`'s options, for a
+/// harness permission request: its number (`2`, `2.`, `2. Allow always`),
+/// its exact label, or its short name (`Allow once`, `Allow always`,
+/// `Reject`) or decision name (`once`, `always`, `reject`) — case,
+/// surrounding spaces, quotes and one final full stop aside. Anything
+/// else is refused, so the question stays open and the answerer is
+/// told which choices there are.
+fn permission_engine_answer(d: &quark_systems::Decision, answer: &str) -> Result<String, ApiError> {
+    let a = answer.trim().trim_matches(['"', '\'']).trim();
+    let a = a.strip_suffix('.').map(str::trim).unwrap_or(a);
+    let refused = || {
+        ApiError::invalid(format!(
+            "\"{answer}\" names none of the choices: {}",
+            d.brief
+                .options
+                .iter()
+                .enumerate()
+                .map(|(i, o)| format!("{}. {}", i + 1, o.label))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ))
+    };
+    let digits: String = a.chars().take_while(char::is_ascii_digit).collect();
+    if !digits.is_empty() {
+        let rest = a[digits.len()..].trim_start();
+        if rest.is_empty() || rest.starts_with(['.', ')']) {
+            let n: usize = digits.parse().map_err(|_| refused())?;
+            if (1..=d.brief.options.len()).contains(&n) {
+                let label = rest.trim_start_matches(['.', ')']).trim();
+                if label.is_empty()
+                    || label.eq_ignore_ascii_case(&d.brief.options[n - 1].label)
+                    || short_name(n - 1, &d.brief.options).eq_ignore_ascii_case(label)
+                {
+                    return Ok(n.to_string());
+                }
+            }
+        }
+    }
+    for (i, o) in d.brief.options.iter().enumerate() {
+        let short = short_name(i, &d.brief.options);
+        if a.eq_ignore_ascii_case(&o.label) || a.eq_ignore_ascii_case(&short) {
+            return Ok((i + 1).to_string());
+        }
+    }
+    for (i, o) in d.brief.options.iter().enumerate() {
+        let name = match o.label.to_lowercase().as_str() {
+            s if s.starts_with("allow once") => "once",
+            s if s.starts_with("allow always") => "always",
+            s if s.starts_with("reject") => "reject",
+            _ => continue,
+        };
+        if a.eq_ignore_ascii_case(name) {
+            return Ok((i + 1).to_string());
+        }
+    }
+    Err(refused())
+}
+
+/// The short name of option `i` (`Allow once`, `Allow always`, `Reject`),
+/// from its label's first words.
+fn short_name(i: usize, options: &[quark_systems::DecisionOption]) -> String {
+    let label = options[i].label.to_lowercase();
+    match label.as_str() {
+        s if s.starts_with("allow once") => "Allow once".into(),
+        s if s.starts_with("allow always") => "Allow always".into(),
+        s if s.starts_with("reject") => "Reject".into(),
+        _ => options[i].label.clone(),
+    }
 }
 
 /// Where an answer can come from.
@@ -2423,4 +2503,70 @@ pub(super) fn router() -> axum::Router<AppState> {
         // POST serves the custom methods `/v1/coordinators/{id}:run` and
         // `:compact`.
         .route("/v1/coordinators/{id}", post(run_coordinator_command))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quark_systems::{Decision, DecisionBrief, DecisionOption};
+
+    fn framed(labels: &[&str]) -> Decision {
+        Decision {
+            brief: DecisionBrief {
+                options: labels
+                    .iter()
+                    .map(|l| DecisionOption {
+                        label: (*l).into(),
+                        consequence: None,
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_permission_relay_sends_only_the_chosen_number() {
+        let d = framed(&["Allow once", "Allow always", "Reject"]);
+        for (answer, want) in [
+            ("1", "1"),
+            ("2.", "2"),
+            ("1. Allow once", "1"),
+            ("Allow once", "1"),
+            ("allow always", "2"),
+            ("Reject", "3"),
+            ("once", "1"),
+            ("always", "2"),
+            ("reject", "3"),
+            ("\"Allow once.\"", "1"),
+        ] {
+            assert_eq!(
+                permission_engine_answer(&d, answer).unwrap(),
+                want,
+                "{answer}"
+            );
+        }
+        // No `always` in the options: it is refused, as is a sentence.
+        let no_save = framed(&["Allow once", "Reject"]);
+        assert_eq!(permission_engine_answer(&no_save, "2").unwrap(), "2");
+        assert!(permission_engine_answer(&no_save, "always").is_err());
+        assert!(permission_engine_answer(&no_save, "2. Allow always").is_err());
+        for refused in [
+            "allow",
+            "They answered: Allow once",
+            "I won't allow once",
+            "Should I allow once?",
+            "Do not allow always",
+            "1. Reject",
+            "4",
+        ] {
+            let err = permission_engine_answer(&d, refused).unwrap_err();
+            assert!(
+                err.message().contains("1. Allow once"),
+                "{refused}: {}",
+                err.message()
+            );
+        }
+    }
 }
