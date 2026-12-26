@@ -114,6 +114,9 @@ enum LeftoversState {
     Still,
     /// A check could not be made (no worktree answer, head unfetchable).
     Unknown,
+    /// The worker's host could not be asked and no kept answer exists:
+    /// ends at the report limit, like a host-unasked merge hold.
+    HostUnasked,
 }
 
 /// What stands between an automatic merge and the merge.
@@ -127,6 +130,11 @@ struct MergeHolds {
     uncommitted: bool,
     /// A check (messages or local work) could not be made.
     unknown: bool,
+    /// The worktree check could not be made because the worker's host
+    /// could not be asked (asleep, older relay, lost link) and no kept
+    /// answer exists. Bounded: held only until `hold_report_after`,
+    /// then told and let go, unlike every other hold.
+    host_unasked: bool,
     /// Messages the worker has not answered and cannot answer any
     /// more: its worker finished, failed or was replaced.
     unanswerable: Vec<String>,
@@ -684,6 +692,52 @@ impl PrCenter {
             return true;
         }
         let key = (pr.id.clone(), pr.head_sha.clone().unwrap_or_default());
+        // A hold that is only "the host could not be asked" ends at
+        // the report limit: tell the coordinator once that the check
+        // was not made, and let the merge go on. Every other hold
+        // (unanswered messages, known commits, an unknown on this
+        // machine) still waits after the report.
+        let host_only = found.host_unasked
+            && !found.unknown
+            && !found.blocking.is_empty()
+            && found
+                .blocking
+                .iter()
+                .all(|b| b.starts_with("worker host could not be asked"));
+        if host_only {
+            let elapsed = {
+                let mut holds = self.holds.lock().unwrap();
+                let entry = holds.entry(key.clone()).or_insert(Hold {
+                    since: Instant::now(),
+                    reported: false,
+                });
+                (entry.since.elapsed(), entry.reported)
+            };
+            if elapsed.0 < self.hold_report_after && !elapsed.1 {
+                return false;
+            }
+            if !elapsed.1 {
+                let reason = format!(
+                    "automatic merge of {} went on without checking its worker host: \
+                     the host could not be asked whether the worker has unpushed commits \
+                     after waiting, and no kept answer for this head exists. Check the \
+                     worktree by hand if it matters.",
+                    pr.url
+                );
+                match self.engine.merge_held(&ws, &task, &pr.url, &reason).await {
+                    Ok(()) => {
+                        if let Some(h) = self.holds.lock().unwrap().get_mut(&key) {
+                            h.reported = true;
+                        }
+                        tracing::info!(pr = %pr.url, "told the coordinator the host check was not made; merging anyway");
+                    }
+                    Err(e) => {
+                        tracing::warn!(pr = %pr.url, error = %e, "coordinator not told the host check was not made");
+                    }
+                }
+            }
+            return true;
+        }
         let report = {
             let mut holds = self.holds.lock().unwrap();
             let entry = holds.entry(key.clone()).or_insert(Hold {
@@ -834,6 +888,44 @@ impl PrCenter {
                         self.leftovers_unknown_reported.lock().unwrap().remove(&id);
                         continue;
                     }
+                    LeftoversState::HostUnasked => {
+                        // The host could not be asked and no kept answer
+                        // exists: let the task finish after the report
+                        // limit, telling the coordinator once that the
+                        // check was not made.
+                        let first_seen = *self
+                            .leftovers_unknown_since
+                            .lock()
+                            .unwrap()
+                            .entry(id.clone())
+                            .or_insert_with(Instant::now);
+                        let report = first_seen.elapsed() >= self.hold_report_after
+                            && !self
+                                .leftovers_unknown_reported
+                                .lock()
+                                .unwrap()
+                                .contains(&id);
+                        if !report {
+                            continue;
+                        }
+                        if let Ok((ws, task)) = owner_target(&owner) {
+                            let reason = format!(
+                                "{} landed but whether anything was left could not be told \
+                                 because its worker host could not be asked after waiting; \
+                                 letting the task finish. Check the worktree by hand if it \
+                                 matters.",
+                                owner.pull_request.url
+                            );
+                            let _ = self
+                                .engine
+                                .merge_held(&ws, &task, &owner.pull_request.url, &reason)
+                                .await;
+                            self.leftovers_unknown_reported
+                                .lock()
+                                .unwrap()
+                                .insert(id.clone());
+                        }
+                    }
                     LeftoversState::Unknown => {
                         // Nothing can be told, ever again, once the
                         // worktree is gone or the head will not fetch:
@@ -936,6 +1028,7 @@ impl PrCenter {
             return LeftoversState::Made;
         }
         let mut unknown = false;
+        let mut host_unasked = false;
         for head in &heads {
             match self.engine.local_work(&ws, &task, head).await {
                 Ok(work) if work.commits.is_empty() && !work.unknown => {
@@ -945,11 +1038,14 @@ impl PrCenter {
                 Err(crate::engine::EngineError::TaskNotFound(_)) => {
                     return LeftoversState::Made;
                 }
+                Err(crate::engine::EngineError::HostUnasked(_)) => host_unasked = true,
                 Err(_) => unknown = true,
                 _ => {}
             }
         }
-        if unknown {
+        if host_unasked && !unknown {
+            LeftoversState::HostUnasked
+        } else if unknown {
             LeftoversState::Unknown
         } else {
             LeftoversState::Still
@@ -1062,6 +1158,14 @@ impl PrCenter {
                     found.unknown |= work.unknown;
                 }
                 Err(crate::engine::EngineError::TaskNotFound(_)) => {}
+                Err(crate::engine::EngineError::HostUnasked(_)) => {
+                    found.host_unasked = true;
+                    found.blocking.push(
+                        "worker host could not be asked whether the worker has unpushed \
+                         commits: waiting to check again"
+                            .to_string(),
+                    );
+                }
                 Err(e) => {
                     tracing::debug!(pr = %pr.url, error = %e, "local work not read");
                     found.unknown = true;
@@ -1166,6 +1270,7 @@ fn ends_on_its_own(e: &PrError) -> bool {
         PrError::Engine(
             EngineError::Command(_)
             | EngineError::Unreachable(_)
+            | EngineError::HostUnasked(_)
             | EngineError::Parse(_)
             | EngineError::Io(_),
         )

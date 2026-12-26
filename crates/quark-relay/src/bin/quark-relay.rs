@@ -15,6 +15,8 @@
 //! see `quark_relay::opencode`).
 //! `quark-relay opencode-session`: whether OpenCode's database holds one
 //! exact session id (JSON on stdin, see `quark_relay::opencode_session`).
+//! `quark-relay worktree`: what a task's worktree holds that is not pushed
+//! (JSON on stdin, see `quark_relay::worktree`).
 //! `quark-relay gh-shim <gh arguments>`: a worker's `gh` (see
 //! `quark_gh::shim`), and `quark-relay gh-env <command>`: a command whose
 //! `gh` is that one.
@@ -25,7 +27,8 @@ const USAGE: &str =
                      [--listen-port N] [--token-file PATH] | quark-relay accept [--listen ADDR] \
                      [--listen-port N] | quark-relay prepare | \
                      quark-relay conversation | quark-relay bob | \
-                     quark-relay opencode | quark-relay opencode-session | quark-relay version";
+                     quark-relay opencode | quark-relay opencode-session | \
+                     quark-relay worktree | quark-relay version";
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
@@ -116,6 +119,33 @@ async fn main() {
                 };
             let db = quark_transcript::opencode::db_from_env();
             let answer = quark_relay::opencode_session::run(&req, db.as_deref());
+            println!("{}", serde_json::to_string(&answer).unwrap_or_default());
+        }
+        Some("worktree") => {
+            let req: quark_relay::worktree::Request =
+                match serde_json::from_reader(std::io::stdin().lock()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("quark-relay worktree: {e}");
+                        std::process::exit(2);
+                    }
+                };
+            // The caller bounds this too (90 s through the link); the
+            // relay's bound is shorter, so its own "timed out" answer
+            // reaches the caller instead of the caller's limit firing
+            // first.
+            let answer = match tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                quark_relay::worktree::run(&req),
+            )
+            .await
+            {
+                Ok(a) => a,
+                Err(_) => quark_relay::worktree::Answer {
+                    error: Some("worktree check timed out".into()),
+                    ..Default::default()
+                },
+            };
             println!("{}", serde_json::to_string(&answer).unwrap_or_default());
         }
         Some("serve") => {

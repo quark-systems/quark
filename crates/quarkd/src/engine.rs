@@ -32,21 +32,10 @@ use quark_systems::{
 };
 use serde::{Deserialize, Serialize};
 
-/// What a worker's worktree holds past a pull request's head.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LocalWork {
-    /// Subjects of local commits whose content is not on the head,
-    /// oldest first. A rebase that only rewrote commit ids counts as
-    /// nothing: comparison is by patch, not by id.
-    pub commits: Vec<String>,
-    /// Uncommitted or untracked changes in the worktree. Mentioned to
-    /// the coordinator, never a reason to hold a merge.
-    pub uncommitted: bool,
-    /// Whether the commits or the tree could not be told: the head was
-    /// not fetched and could not be, or git failed. A hold must wait
-    /// and say so rather than assume nothing is there.
-    pub unknown: bool,
-}
+/// What a worker's worktree holds past a pull request's head, read by
+/// [`quark_worktree::checks::local_work_in`] here and by the relay on a
+/// worker host.
+pub use quark_worktree::checks::LocalWork;
 
 /// Addresses one engine workspace (a Project's home). Location-neutral so a
 /// cloud runtime can become another kind of location later.
@@ -331,6 +320,12 @@ pub enum EngineError {
     /// same call can go through once it connects.
     #[error("{0}")]
     Unreachable(String),
+    /// A worker host could not be asked about its worktree at all (asleep,
+    /// an older relay, a lost link, or git could not say) and no kept
+    /// answer for this head exists. Kept apart from every other failure:
+    /// a merge hold for this reason is bounded, not held for good.
+    #[error("worker host could not be asked: {0}")]
+    HostUnasked(String),
     /// The guarded merge refused a pull request, with the reason a person
     /// reads. `retry` says the same merge can go through later with no one
     /// acting on the pull request: its rebased head waits for checks, its
@@ -1273,6 +1268,8 @@ pub struct StubEngine {
     local_work: Mutex<HashMap<String, LocalWork>>,
     /// Local work by `(engine task id, head sha)`, for follow-ups.
     local_work_by_head: Mutex<HashMap<(String, String), LocalWork>>,
+    /// `(engine task id, head sha)` whose host could not be asked.
+    local_work_unasked: Mutex<HashSet<(String, String)>>,
 }
 
 impl StubEngine {
@@ -1325,6 +1322,14 @@ impl StubEngine {
                 ..Default::default()
             },
         );
+    }
+
+    /// `task_id`'s host could not be asked about `head_sha`.
+    pub fn set_local_work_unasked(&self, task_id: &str, head_sha: &str) {
+        self.local_work_unasked
+            .lock()
+            .unwrap()
+            .insert((task_id.into(), head_sha.into()));
     }
 
     /// What `task_id`'s worker's screen shows.
@@ -1777,6 +1782,16 @@ impl EngineAdapter for StubEngine {
         task_id: &str,
         head_sha: &str,
     ) -> Result<LocalWork, EngineError> {
+        if self
+            .local_work_unasked
+            .lock()
+            .unwrap()
+            .contains(&(task_id.into(), head_sha.into()))
+        {
+            return Err(EngineError::HostUnasked(format!(
+                "worker host could not be asked about head {head_sha}"
+            )));
+        }
         if let Some(work) = self
             .local_work_by_head
             .lock()

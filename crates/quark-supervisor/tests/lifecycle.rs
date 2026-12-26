@@ -2370,6 +2370,59 @@ impl quark_supervisor::HostPlace for HereAsThere {
         }))
     }
 
+    /// The host's unpushed check, as marker files: `unpushed-old` is a
+    /// relay too old to know the question, `unpushed-lost` ends the
+    /// link mid-check, `unpushed-unknown` cannot tell; otherwise the
+    /// worktree's real git count, as the relay would read it.
+    async fn unpushed_commits(
+        &self,
+        worktree: &quark_core::worktree::Worktree,
+    ) -> quark_core::Result<quark_supervisor::Unpushed> {
+        use quark_supervisor::Unpushed;
+        if self.root.join("unpushed-old").exists() {
+            return Ok(Unpushed::NotAsked);
+        }
+        if self.root.join("unpushed-lost").exists() {
+            return Err(quark_core::CoreError::Backend(
+                "the relay link ended before the command finished".into(),
+            ));
+        }
+        if self.root.join("unpushed-timeout").exists() {
+            return Err(quark_core::CoreError::Backend(
+                "no answer from the relay in 90s; the command's outcome is unknown".into(),
+            ));
+        }
+        if self.root.join("unpushed-unknown").exists() {
+            return Ok(Unpushed::Unknown);
+        }
+        Ok(
+            match quark_worktree::checks::unpushed_commits_in(&worktree.path, Some(&worktree.repo))
+                .await
+            {
+                Some(n) => Unpushed::Known(n),
+                None => Unpushed::Unknown,
+            },
+        )
+    }
+
+    async fn local_work(
+        &self,
+        worktree: &quark_core::worktree::Worktree,
+        head_sha: &str,
+    ) -> quark_core::Result<Option<quark_worktree::checks::LocalWork>> {
+        if self.root.join("localwork-old").exists() {
+            return Ok(None);
+        }
+        if self.root.join("localwork-lost").exists() {
+            return Err(quark_core::CoreError::Backend(
+                "the relay link ended before the command finished".into(),
+            ));
+        }
+        Ok(Some(
+            quark_worktree::checks::local_work_in(&worktree.path, head_sha).await,
+        ))
+    }
+
     async fn prepare(
         &self,
         _: &quark_core::HarnessManifest,
@@ -3726,6 +3779,212 @@ async fn done_with_unpushed_commits_is_asked_to_push_once_then_fails() {
         TaskState::Failed,
         "a task that stays unpushed is not marked done"
     );
+}
+
+/// A supervisor with one worker host, `m1`, rooted at `there`.
+async fn host_supervisor(
+    env: &Env,
+    pty: &Arc<PtySupervisor>,
+    there: std::path::PathBuf,
+) -> Supervisor {
+    env.supervisor(pty.clone())
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there,
+            reads: Arc::default(),
+        }))
+}
+
+fn host_request(env: &Env, task: &str) -> quark_supervisor::SpawnRequest {
+    let mut req = env.request(task);
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    req
+}
+
+#[tokio::test]
+async fn done_on_a_worker_host_with_unpushed_commits_is_asked_then_fails() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = host_supervisor(&env, &pty, there).await;
+    let (p, t) = ids("t1");
+    let g = sup
+        .spawn(host_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    sup.steer(&p, &t, "finish it").await.unwrap();
+    eventually("asked to push", async || {
+        sup.tick().await.unwrap();
+        std::fs::read_to_string(g.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+            .iter()
+            .any(|l| l.contains("on no remote"))
+    })
+    .await;
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
+    sup.steer(&p, &t, "finish it again").await.unwrap();
+    eventually("failed plainly", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Failed
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn done_on_a_worker_host_finishes_once_the_commit_is_pushed() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = host_supervisor(&env, &pty, there).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
+    let wt = w.worktree.clone().unwrap();
+    let g = w.current.clone().unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    sup.steer(&p, &t, "finish it").await.unwrap();
+    eventually("asked to push", async || {
+        sup.tick().await.unwrap();
+        std::fs::read_to_string(g.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+            .iter()
+            .any(|l| l.contains("on no remote"))
+    })
+    .await;
+    // The worker pushes: a bare remote, then the branch with upstream.
+    let bare = env.dir.path().join("remote.git");
+    git(
+        env.dir.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(
+        &env.repo,
+        &["remote", "add", "origin", bare.to_str().unwrap()],
+    );
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+    git(&wt.path, &["push", "-q", "-u", "origin", "quark/t1"]);
+    sup.steer(&p, &t, "finish it again").await.unwrap();
+    eventually("done", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Done
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn done_on_a_worker_host_finishes_when_the_check_cannot_be_made() {
+    for marker in [
+        "unpushed-old",
+        "unpushed-lost",
+        "unpushed-timeout",
+        "unpushed-unknown",
+    ] {
+        let env = Env::new();
+        let pty = Arc::new(PtySupervisor::new());
+        let there = env.dir.path().join("there");
+        std::fs::create_dir_all(&there).unwrap();
+        std::fs::write(there.join(marker), "").unwrap();
+        let sup = host_supervisor(&env, &pty, there).await;
+        let (p, t) = ids("t1");
+        sup.spawn(host_request(&env, "t1")).await.unwrap();
+        sup.steer(&p, &t, "commit it").await.unwrap();
+        sup.steer(&p, &t, "finish it").await.unwrap();
+        eventually("done despite the unmade check", async || {
+            sup.tick().await.unwrap();
+            sup.task(&p, &t).unwrap().0.state == TaskState::Done
+        })
+        .await;
+        // The done report says the check was not made, once.
+        let said = env
+            .log()
+            .read(quark_core::Seq::ZERO, 1000)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| e.decode::<quark_core::worker::WorkerEnvelope>().ok())
+            .filter(|e| {
+                matches!(&e.message, quark_core::worker::WorkerMessage::Report { note, .. }
+                    if note.contains("could not check for unpushed commits"))
+            })
+            .count();
+        assert_eq!(said, 1, "marker {marker}");
+    }
+}
+
+#[tokio::test]
+async fn local_work_on_a_worker_host_asks_the_host_and_errors_when_it_cannot() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = host_supervisor(&env, &pty, there.clone()).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
+    let wt = w.worktree.clone().unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    eventually("a commit", async || {
+        sup.tick().await.unwrap();
+        git(&wt.path, &["rev-list", "--count", "main..HEAD"]).trim() == "1"
+    })
+    .await;
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    let head = git(&env.repo, &["rev-parse", "main"]).trim().to_string();
+    let work = sup
+        .local_work_on_host(&worker, &head)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.commits, vec!["x".to_string()], "{work:?}");
+    // An older relay and a lost link fall back to the kept answer for
+    // this head, never to "nothing there".
+    std::fs::write(there.join("localwork-old"), "").unwrap();
+    let work = sup
+        .local_work_on_host(&worker, &head)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.commits, vec!["x".to_string()]);
+    std::fs::remove_file(there.join("localwork-old")).unwrap();
+    std::fs::write(there.join("localwork-lost"), "").unwrap();
+    let work = sup
+        .local_work_on_host(&worker, &head)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.commits, vec!["x".to_string()]);
+    std::fs::remove_file(there.join("localwork-lost")).unwrap();
+    // Asleep, the kept answer still stands; another head has none.
+    std::fs::write(there.join("asleep"), "").unwrap();
+    let work = sup
+        .local_work_on_host(&worker, &head)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.commits, vec!["x".to_string()]);
+    let other = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_eq!(sup.local_work_on_host(&worker, &other).await.unwrap(), None);
+    // A kept clean answer (head is HEAD) also stands while asleep.
+    std::fs::remove_file(there.join("asleep")).unwrap();
+    let clean = sup
+        .local_work_on_host(&worker, &other)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(clean.commits.is_empty(), "{clean:?}");
+    std::fs::write(there.join("asleep"), "").unwrap();
+    let clean = sup
+        .local_work_on_host(&worker, &other)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(clean.commits.is_empty(), "{clean:?}");
 }
 
 #[tokio::test]

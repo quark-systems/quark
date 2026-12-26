@@ -38,7 +38,7 @@ mod supervisor;
 
 pub use events::{Assignment, Cause, SupervisorEvent};
 pub use fleet::{Fleet, Generation, Parked, Steer, SteerStatus, Unhealthy, Worker};
-pub use hosts::{HostPlace, WorkerHosts};
+pub use hosts::{HostPlace, Unpushed, WorkerHosts};
 pub use launch::WorkerUrls;
 pub use pull_requests::{Claimed, PullRequestLookup, TaskWork};
 pub use ready::dialog_key;
