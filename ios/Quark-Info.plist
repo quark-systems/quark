@@ -18,6 +18,18 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<!-- quark://pair, in the QR code of a sign-in code: the Camera app opens it here. -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>systems.quark.ios</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>quark</string>
+			</array>
+		</dict>
+	</array>
 	<!-- Only HTTPS and the system's own encryption. -->
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>

@@ -105,8 +105,9 @@ check as well, the gateway would forward the ID token (for example as
 The desktop app and the iPhone and iPad app add a hosted listener as *Another
 address*: over `https`, or over plain `http` when it is a Tailscale name
 (`http://<machine>.<tailnet>.ts.net:<port>`), since Tailscale encrypts that
-traffic. QuarkBar and the iPhone and iPad app can't sign in with a code yet, so
-they reach only a listener that checks nobody.
+traffic. Each asks for a code when the Quark does. On an iPhone or iPad, the
+Camera app opens the QR code in Quark. On a Mac, the desktop app, QuarkBar and
+the CLI share one sign-in per address.
 
 Native clients cannot pass a browser sign-in proxy, so they don't reach a
 hosted workspace behind one.

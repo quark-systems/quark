@@ -102,13 +102,17 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         fitHostedRows(menu)
     }
 
-    /// Each Quark Cluster signed in from the desktop app, with what waits on you
-    /// there. Clicking one opens the app on it in a window of its own.
+    /// Each Quark Cluster and each Quark at another address added in the desktop app, with what
+    /// waits on you there. Clicking one opens the app on it in a window of its own.
     private func addOtherConnections() {
-        let all = remotes.summaries
+        addConnections("Quark Cloud", remotes.summaries.filter { !$0.isDirect })
+        addConnections("Other addresses", remotes.summaries.filter(\.isDirect))
+    }
+
+    private func addConnections(_ title: String, _ all: [RemoteConnections.Summary]) {
         guard !all.isEmpty else { return }
         menu.addItem(.separator())
-        menu.addItem(.sectionHeader(title: "Quark Cloud"))
+        menu.addItem(.sectionHeader(title: title))
         for r in all {
             let (detail, dot): (String, NSColor) = {
                 switch r.state {

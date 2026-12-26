@@ -27,10 +27,18 @@ struct RootView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        if let live = model.live {
-            MainView().environment(live).id(live.home.id)
-        } else {
-            NavigationStack { SignInView() }
+        @Bindable var model = model
+        Group {
+            if let live = model.live {
+                MainView().environment(live).id(live.home.id)
+            } else {
+                NavigationStack { SignInView() }
+            }
+        }
+        .sheet(isPresented: $model.isPairing) {
+            NavigationStack {
+                SignInView().toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { model.isPairing = false } } }
+            }
         }
     }
 }

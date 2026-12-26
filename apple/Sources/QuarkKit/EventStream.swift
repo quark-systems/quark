@@ -91,7 +91,7 @@ public actor EventFollower {
             } catch QuarkError.asleep {
                 out.yield(.asleep)
                 return
-            } catch QuarkError.status(401, _), CloudError.signedOut, CloudError.notSignedIn {
+            } catch QuarkError.status(401, _), QuarkError.needsCode, CloudError.signedOut, CloudError.notSignedIn {
                 out.yield(.signedOut)
                 return
             } catch {
@@ -170,7 +170,7 @@ public actor EventFollower {
             guard current() else { return }
             switch error {
             case QuarkError.asleep: leave(socket, .asleep)
-            case QuarkError.status(401, _), CloudError.signedOut, CloudError.notSignedIn: leave(socket, .signedOut)
+            case QuarkError.status(401, _), QuarkError.needsCode, CloudError.signedOut, CloudError.notSignedIn: leave(socket, .signedOut)
             case QuarkError.saving: leave(socket, .disconnected("Quark is saving a snapshot"))
             default:
                 // One slow answer proves nothing; two in a row and the stream is no better off.

@@ -65,7 +65,7 @@ final class LiveQuark {
         self.cloud = cloud
         self.files = files
         cache = files.read(Cache.self, Files.name("cache", home)) ?? Cache()
-        let route = Route(home: home, cloud: cloud)
+        let route = Route(home: home, cloud: cloud, signIns: DeviceSignIns(store: ConnectionStore(dir: files.dir)))
         outbox = Outbox(file: files.dir.appending(path: Files.name("outbox", home))) { out in
             guard let client = await route.client else { throw URLError(.cannotFindHost) }
             try await client.deliver(out)
@@ -78,16 +78,18 @@ final class LiveQuark {
     actor Route {
         private var home: Home
         let cloud: QuarkCloud
+        let signIns: DeviceSignIns
 
-        init(home: Home, cloud: QuarkCloud) {
+        init(home: Home, cloud: QuarkCloud, signIns: DeviceSignIns) {
             self.home = home
             self.cloud = cloud
+            self.signIns = signIns
         }
 
         func set(_ home: Home) { self.home = home }
 
         var client: QuarkClient? {
-            if home.isDirect { return home.directClient }
+            if home.isDirect { return home.directClient(signIns) }
             guard let runtime = home.runtime, let address = runtime.address, let base = URL(string: address), base.scheme != nil else { return nil }
             let control = home.control, cloud = self.cloud, id = runtime.id
             return QuarkClient(base: base, bearer: { try await cloud.clusterToken(control, cluster: id).token })
@@ -310,9 +312,9 @@ final class LiveQuark {
             self.follower = nil
             if Task.isCancelled { return }
             if end == .signedOut, home.isDirect {
-                phase = .offline("This address asks for a sign-in the app can't give")
-                await pause(30)
-                continue
+                // A code starts over (`AppModel.add`).
+                phase = .signedOut
+                return
             }
             if end == .signedOut {
                 // Its own token was refused; Quark Cloud has the last word on the sign-in.

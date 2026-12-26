@@ -105,6 +105,9 @@ public struct Connection: Codable, Equatable, Identifiable, Sendable {
         return id
     }
 
+    /// A Quark someone runs themselves, at an address other than this computer's own.
+    public var isDirect: Bool { id.hasPrefix("daemon:") }
+
     /// Where QuarkBar talks to it now: Local and Hosted at their address, a Cluster at the
     /// address its last token named.
     public var url: URL? { URL(string: address) }

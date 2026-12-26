@@ -133,6 +133,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0085_devices", additive),
     migration!("0086_pr_rebases", additive),
     migration!("0087_paired_devices", additive),
+    migration!("0088_devices_paired", additive),
 ];
 
 /// The schema version a fully migrated database has.

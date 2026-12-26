@@ -20,11 +20,16 @@ final class QuarkAddressTests: XCTestCase {
         }
     }
 
+    private func signIns(_ web: FakeWeb) -> DeviceSignIns {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        return DeviceSignIns(store: ConnectionStore(dir: dir), secrets: FileSecrets(dir: dir), session: web.session)
+    }
+
     private let health = #"{"status":"ok","version":"0.6.0","engine":"native","last_seq":4}"#
 
     func testFindsWhereAQuarkAnswers() async throws {
         let web = FakeWeb { [health] in $0.url.hasPrefix("https:") ? .fail(.cannotConnectToHost) : .json(health) }
-        let found = try await QuarkAddress.find("box.tail1234.ts.net:7381", session: web.session)
+        let found = try await QuarkAddress.find("box.tail1234.ts.net:7381", signIns: signIns(web))
         XCTAssertEqual(found.address.absoluteString, "http://box.tail1234.ts.net:7381")
         XCTAssertEqual(found.health.version, "0.6.0")
         XCTAssertNil(web.requests.last?.headers["authorization"])
@@ -33,7 +38,7 @@ final class QuarkAddressTests: XCTestCase {
     func testSaysWhatAnsweredInstead() async {
         func problem(_ answer: FakeWeb.Answer) async -> QuarkAddress.Problem? {
             let web = FakeWeb { _ in answer }
-            do { _ = try await QuarkAddress.find("quark.example.com", session: web.session) } catch { return error as? QuarkAddress.Problem }
+            do { _ = try await QuarkAddress.find("quark.example.com", signIns: signIns(web)) } catch { return error as? QuarkAddress.Problem }
             return nil
         }
         let page = await problem(.json("<html>"))

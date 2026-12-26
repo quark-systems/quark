@@ -10,8 +10,9 @@ use crate::now_rfc3339;
 const MOST: i64 = 20;
 
 impl Store {
-    /// Notifies this device from now on, or at its new token. Its id.
-    pub fn register_device(&self, d: &RegisterDevice) -> Result<String> {
+    /// Notifies this device from now on, or at its new token, until the sign-in
+    /// `paired` it called with ends. Its id.
+    pub fn register_device(&self, d: &RegisterDevice, paired: Option<&str>) -> Result<String> {
         let token = d.push_token.to_ascii_lowercase();
         let name: String = d.name.trim().chars().take(80).collect();
         self.write(|tx, _events| {
@@ -21,10 +22,10 @@ impl Store {
                 params![token, d.public_key],
             )?;
             let id = tx.query_row(
-                "INSERT INTO devices (id, public_key, push_token, sandbox, name, registered_at, seen_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+                "INSERT INTO devices (id, public_key, push_token, sandbox, name, registered_at, seen_at, paired_device)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
                  ON CONFLICT(public_key) DO UPDATE
-                 SET push_token = ?3, sandbox = ?4, name = ?5, seen_at = ?6
+                 SET push_token = ?3, sandbox = ?4, name = ?5, seen_at = ?6, paired_device = ?7
                  RETURNING id",
                 params![
                     format!("dev_{}", uuid::Uuid::now_v7().simple()),
@@ -32,7 +33,8 @@ impl Store {
                     token,
                     d.sandbox,
                     name,
-                    now_rfc3339()
+                    now_rfc3339(),
+                    paired
                 ],
                 |r| r.get(0),
             )?;

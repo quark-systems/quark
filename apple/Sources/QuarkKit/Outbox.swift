@@ -107,6 +107,7 @@ public final class Outbox {
             case .status(429, _): return .again
             case let .status(code, _) where code >= 500 || code == 408: return ambiguous(out)
             case let .status(_, message): return .stop(message)
+            case .needsCode: return .stop(e.localizedDescription)
             case .notHTTP: return ambiguous(out)
             }
         }

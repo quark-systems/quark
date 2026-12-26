@@ -31,6 +31,19 @@ final class QuarkUITests: XCTestCase {
         XCTAssertTrue(shown, "not shown: \(text). On screen:\n\(shown ? "" : app.debugDescription)", line: line)
     }
 
+    /// Has the stub do something to its Quark. The first request of a test's own process can take
+    /// long on a runner: wait past its timeout, so that a failure says why.
+    private func stub(_ what: String) {
+        let done = expectation(description: what)
+        var request = URLRequest(url: URL(string: "\(cloud)/stub/\(what)")!)
+        request.timeoutInterval = 45
+        URLSession.shared.dataTask(with: request) { _, response, error in
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 204, "\(String(describing: error))")
+            done.fulfill()
+        }.resume()
+        wait(for: [done], timeout: 60)
+    }
+
     private func tab(_ name: String) { app.buttons[name].firstMatch.tap() }
 
     func test1AsksForAnAddress() {
@@ -130,16 +143,7 @@ final class QuarkUITests: XCTestCase {
         shot("10 Activity")
 
         // Asleep: what was read stays, and an answer wakes it.
-        // The first request of a test's own process can take long on a runner: wait past its
-        // timeout, so that a failure says why.
-        let slept = expectation(description: "asleep")
-        var request = URLRequest(url: URL(string: "\(cloud)/stub/sleep")!)
-        request.timeoutInterval = 45
-        URLSession.shared.dataTask(with: request) { _, response, error in
-            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 204, "\(String(describing: error))")
-            slept.fulfill()
-        }.resume()
-        wait(for: [slept], timeout: 60)
+        stub("sleep")
         tab("Needs you")
         see("Quark is asleep")
         see("Keep the old import format")
@@ -173,6 +177,15 @@ final class QuarkUITests: XCTestCase {
         app.textFields["Name"].firstMatch.typeText("Workshop")
         address.tap()
         address.typeText("\(cloud)/direct\n")
+        // It asks who is calling.
+        let code = app.textFields["Code"].firstMatch
+        XCTAssertTrue(code.waitForExistence(timeout: 15))
+        code.tap()
+        code.typeText("WRNG-CODE\n")
+        see("That code doesn't work")
+        shot("14b Asks for a code")
+        code.tap()
+        code.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 9) + "BCDF-GHJK\n")
         see("Connection: Workshop")
         tab("Projects")
         find("Orchard").tap()
@@ -181,10 +194,22 @@ final class QuarkUITests: XCTestCase {
         box.tap()
         box.typeText("Thanks")
         app.buttons["Send"].tap()
-        // Over its live connection, without a sign-in.
+        // Over its live connection, with this device's own sign-in.
         see("Thanks")
         shot("15 Connected to an address")
         app.navigationBars.buttons.firstMatch.tap()
+
+        // Signed out from another device: a new code brings it back, under the same name.
+        stub("sign-out")
+        see("is not signed in to this Quark")
+        shot("15b Signed out")
+        app.buttons["Sign in"].firstMatch.tap()
+        see("Sign in again")
+        XCTAssertTrue(code.waitForExistence(timeout: 15))
+        code.tap()
+        code.typeText("BCDF-GHJK\n")
+        XCTAssertTrue(find("is not signed in to this Quark").waitForNonExistence(timeout: 15))
+        see("Connection: Workshop")
 
         app.buttons["connection"].firstMatch.tap()
         see("Acme")

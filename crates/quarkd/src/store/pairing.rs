@@ -68,9 +68,11 @@ impl Store {
         })
     }
 
-    /// Ends a device's sign-in. False when there is none by that id.
+    /// Ends a device's sign-in, and the notifications it registered for with
+    /// it. False when there is none by that id.
     pub fn delete_paired_device(&self, id: &str) -> Result<bool> {
         self.write(|tx, _events| {
+            tx.execute("DELETE FROM devices WHERE paired_device = ?1", [id])?;
             Ok(tx.execute("DELETE FROM paired_devices WHERE id = ?1", [id])? > 0)
         })
     }

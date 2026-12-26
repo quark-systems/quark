@@ -142,10 +142,10 @@ private struct StatusLine: View {
             case let .offline(why):
                 row("\(why)\(age)" + (live.home.isOnTailnet ? " · Check that Tailscale is on" : ""), icon: "wifi.exclamationmark")
             case .signedOut:
-                row("You are signed out.", icon: "person.crop.circle.badge.xmark") { Button("Sign in") { isSigningIn = true } }
+                row(live.home.isDirect ? "This \(UIDevice.current.model) is not signed in to this Quark." : "You are signed out.", icon: "person.crop.circle.badge.xmark") { Button("Sign in") { isSigningIn = true } }
             }
         }
-        .sheet(isPresented: $isSigningIn) { NavigationStack { SignInView(address: live.home.control) } }
+        .sheet(isPresented: $isSigningIn) { NavigationStack { SignInView(again: live.home) } }
     }
 
     /// " · as of 5 min. ago", when what is on screen is not current.
