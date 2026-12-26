@@ -279,7 +279,9 @@ impl Server {
         } else {
             let file = write_env_file(&self.socket, &filed)?;
             guard = Some(SecretEnvGuard(file.clone()));
-            wrapped_argv(&spec.argv, &file)
+            // A bash wrapper when exported functions ride in `-e`:
+            // dash drops `BASH_FUNC_*` before `exec`, bash keeps them.
+            wrapped_argv(&spec.argv, &file, !via_e.is_empty())
         };
         c.args(&argv);
         let target = match self.output(c, "new-window").await {
@@ -343,18 +345,21 @@ fn env_file_content(env: &[(String, String)]) -> String {
 }
 
 /// The argv that sources `file` (deleting it first thing) and then runs
-/// `argv`, or the user's shell when `argv` is empty.
-fn wrapped_argv(argv: &[String], file: &Path) -> Vec<String> {
+/// `argv`, or the user's shell when `argv` is empty. `use_bash` picks
+/// bash as the wrapper when exported `BASH_FUNC_*` functions ride in
+/// `-e`: dash drops them before `exec`, bash preserves them.
+fn wrapped_argv(argv: &[String], file: &Path, use_bash: bool) -> Vec<String> {
     let script = if argv.is_empty() {
         "set -a; . \"$1\"; rm -f -- \"$1\"; exec \"${SHELL:-/bin/sh}\""
     } else {
         "set -a; . \"$1\"; rm -f -- \"$1\"; shift; exec \"$@\""
     };
+    let shell = if use_bash { "bash" } else { "/bin/sh" };
     let mut out = vec![
-        "/bin/sh".to_string(),
+        shell.to_string(),
         "-c".to_string(),
         script.to_string(),
-        "sh".to_string(),
+        shell.to_string(),
         file.display().to_string(),
     ];
     out.extend(argv.iter().cloned());
@@ -557,17 +562,20 @@ mod tests {
         // as DATABASE_PASSWORD carries its value the same way as a
         // token. The wrapped argv carries only the file path.
         let file = Path::new("/run/quark/env-1-2");
-        let wrapped = wrapped_argv(&["agent".into(), "--flag".into()], file);
+        let wrapped = wrapped_argv(&["agent".into(), "--flag".into()], file, false);
         assert_eq!(wrapped[0], "/bin/sh");
-        assert_eq!(wrapped[3], "sh");
+        assert_eq!(wrapped[3], "/bin/sh");
         assert_eq!(wrapped[4], file.display().to_string());
         assert_eq!(wrapped[5..], ["agent", "--flag"]);
         let joined = wrapped.join(" ");
         assert!(!joined.contains("pw-123") && !joined.contains("tok-123"));
         assert!(!joined.contains("-e "));
         assert!(wrapped[2].contains("rm -f"));
+        // With exported functions, the wrapper is bash (dash drops them).
+        let wrapped = wrapped_argv(&["bash".into()], file, true);
+        assert_eq!(wrapped[0], "bash");
         // Empty argv falls back to the user's shell, still sourced.
-        let wrapped = wrapped_argv(&[], file);
+        let wrapped = wrapped_argv(&[], file, false);
         assert_eq!(wrapped.len(), 5);
         assert!(wrapped[2].contains("SHELL"));
         // Only valid shell names may be pasted into the env file.
@@ -746,6 +754,53 @@ mod tests {
             !args.contains("tok-xyz"),
             "token in tmux arguments:\n{args}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_bash_window_keeps_the_exported_shim_function() {
+        if std::process::Command::new("tmux")
+            .arg("-V")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+            || !Path::new("/bin/bash").is_file()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::new("tmux", dir.path().join("tmux.sock")).unwrap();
+        let out_file = dir.path().join("got.txt");
+        let spec = WindowSpec {
+            name: "shimkeep".into(),
+            argv: vec![
+                "bash".into(),
+                "-c".into(),
+                format!(
+                    "gh > {}; printf '%s' \"$MARKER\" >> {}",
+                    out_file.display(),
+                    out_file.display()
+                ),
+            ],
+            cwd: Some(dir.path().to_path_buf()),
+            env: vec![
+                ("BASH_FUNC_gh%%".into(), "() { printf 'shim-gh'; }".into()),
+                ("MARKER".into(), "-marker".into()),
+            ],
+        };
+        server.start_window(&spec).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let got = loop {
+            if let Ok(got) = std::fs::read_to_string(&out_file) {
+                if got.len() == "shim-gh-marker".len() {
+                    break got;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "pane never wrote");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(got, "shim-gh-marker");
+        server.kill().await;
     }
 
     #[tokio::test]

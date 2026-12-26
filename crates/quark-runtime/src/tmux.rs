@@ -117,10 +117,18 @@ impl TmuxSessions {
 /// The pane command for `argv`: source and delete `env_file` first when
 /// the session has variables, then `exec` the program. The file path is
 /// the only env-related word in it -- no value ever appears here.
-fn pane_command(argv: &[String], env_file: Option<&str>) -> String {
+/// `use_bash` runs the sourcing through bash when exported
+/// `BASH_FUNC_*` functions ride in `-e`: dash drops them before
+/// `exec`, bash preserves them.
+fn pane_command(argv: &[String], env_file: Option<&str>, use_bash: bool) -> String {
     let exec = format!("exec {}", quote::line(argv));
     match env_file {
         None => exec,
+        Some(path) if use_bash => format!(
+            "exec bash -c 'set -a; . \"$1\"; rm -f -- \"$1\"; shift; exec \"$@\"' bash {} {}",
+            quote::word(path),
+            quote::line(argv)
+        ),
         Some(path) => format!(
             "set -a; . {}; rm -f -- {}; {}",
             quote::word(path),
@@ -239,7 +247,7 @@ impl SessionBackend for TmuxSessions {
                 }
             }
         };
-        let command = pane_command(&spec.argv, env_file.as_deref());
+        let command = pane_command(&spec.argv, env_file.as_deref(), !via_e.is_empty());
         let cols = spec.size.cols.to_string();
         let rows = spec.size.rows.to_string();
         let cwd = spec.cwd.to_string_lossy().into_owned();
@@ -597,14 +605,29 @@ mod tests {
 
     #[test]
     fn pane_command_carries_no_env_value() {
-        let cmd = pane_command(&["agent".into(), "--flag".into()], Some("/tmp/quark-env-1"));
+        let cmd = pane_command(
+            &["agent".into(), "--flag".into()],
+            Some("/tmp/quark-env-1"),
+            false,
+        );
         assert!(
             cmd.starts_with(
                 "set -a; . /tmp/quark-env-1; rm -f -- /tmp/quark-env-1; exec agent --flag"
             ),
             "{cmd}"
         );
-        assert_eq!(pane_command(&["agent".into()], None), "exec agent");
+        let cmd = pane_command(
+            &["bash".into(), "-c".into(), "gh".into()],
+            Some("/tmp/quark-env-1"),
+            true,
+        );
+        assert!(
+            cmd.starts_with(
+                "exec bash -c 'set -a; . \"$1\"; rm -f -- \"$1\"; shift; exec \"$@\"' bash /tmp/quark-env-1 bash -c gh"
+            ),
+            "{cmd}"
+        );
+        assert_eq!(pane_command(&["agent".into()], None, false), "exec agent");
         let content = env_file_content(&[(
             "DATABASE_PASSWORD".to_string(),
             "p'w $HOME `id`\nsecond".to_string(),
@@ -709,8 +732,11 @@ mod tests {
             .find(|c| c.argv.iter().any(|a| a == "new-session"))
             .expect("new-session");
         let pane = new_session.argv.last().unwrap();
-        assert!(pane.contains("set -a; . /tmp/quark-env-"), "{pane}");
-        assert!(pane.contains("rm -f -- /tmp/quark-env-"), "{pane}");
+        // With BASH_FUNC_* present the pane runs through bash, which
+        // preserves exported functions; the file is still sourced and
+        // deleted by the wrapper.
+        assert!(pane.starts_with("exec bash -c 'set -a; . \"$1\""), "{pane}");
+        assert!(pane.contains("/tmp/quark-env-"), "{pane}");
         // The sweep ran before any session command.
         assert!(
             cmds.first()
