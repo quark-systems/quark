@@ -29,6 +29,22 @@ serde = { version = "1", features = ["derive"] }
 notify = "8"
 url = "2"
 
+# Same small-debug defaults as the workspace root: line tables for this
+# crate, none for dependencies, no incremental data. Release is unchanged.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+incremental = false
+
+[profile.test.package."*"]
+debug = false
+
 [profile.release]
 codegen-units = 1
 lto = true

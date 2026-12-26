@@ -56,6 +56,28 @@ npm run e2e             # Playwright against the demo daemon
 The worktree parity tests compare with treehouse 3.1.2 (`selfhost/treehouse.sh`, or `TREEHOUSE_BIN`) and pass vacuously without it; CI installs it.
 CI (`.github/workflows/ci.yml`) runs the same checks on every pull request.
 
+## Build sizes
+
+The `dev` and `test` profiles in the root `Cargo.toml` (and `app/src-tauri/Cargo.toml`) keep only line tables for the workspace's own crates, carry no debug information for dependencies, and disable incremental compilation. A `quarkd` test binary was about 800 MB with full debug information, 83–87% of it debug data; with these profiles it is a fraction of that, and no incremental data accumulates in `target/debug`. Panics and backtraces still name a file and line for Quark's own crates. The `release` profile is unchanged.
+
+### Full debug information for a debugger session
+
+Only for the build you are about to debug, restore full debug information for one command — do not change `Cargo.toml` for this:
+
+```sh
+CARGO_PROFILE_TEST_DEBUG=2 cargo test -p quarkd --test activity
+CARGO_PROFILE_DEV_DEBUG=2 cargo build -p quarkd
+```
+
+These environment variables override `Cargo.toml` for that invocation only (a full-debug `test` build also needs `CARGO_INCREMENTAL=1` if you want incremental data back for that build; it is not needed for a one-off debugging session). The next build without them returns to the small defaults. Debugging a *dependency* needs a per-package override too: the environment variable does not beat the `package."*"` setting, so add a temporary section to the root `Cargo.toml` for the one crate, build, and revert it:
+
+```toml
+[profile.dev.package.<dependency-name>]
+debug = 2
+```
+
+(use `[profile.test.package.<dependency-name>]` for a test build). Expect a large binary while it is in place.
+
 After changing the API, regenerate the contract with `cargo run -p quarkd -- openapi > api/openapi.json`.
 
 ## Agent skills
