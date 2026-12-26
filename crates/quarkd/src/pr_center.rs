@@ -1474,13 +1474,14 @@ pub async fn merge(
         )));
     }
     // Do not merge on a state that cannot be read: a fresh read must
-    // succeed and still show an open, mergeable pull request, or the
-    // merge waits (a forge error ends on its own, so standing approval
-    // tries again). The stored record may be stale after a rate limit.
+    // succeed and still show the pull request mergeable, or the merge
+    // waits (a forge error ends on its own, so standing approval tries
+    // again). The stored record may be stale after a rate limit; an
+    // already-final state is left for the engine to refuse as before.
     let fresh = forge.pull_request(&pr.url).await?;
-    if fresh.state.is_final() || !matches!(fresh.mergeable, Mergeability::Mergeable) {
+    if !matches!(fresh.mergeable, Mergeability::Mergeable) {
         return Err(PrError::Forge(ForgeError::Command(format!(
-            "pull request state could not be confirmed as open and mergeable (state {:?}, mergeable {:?})",
+            "pull request state could not be confirmed as mergeable (state {:?}, mergeable {:?})",
             fresh.state, fresh.mergeable
         ))));
     }
