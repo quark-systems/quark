@@ -60,3 +60,18 @@ test("secrets turned off: Accounts says why there is no key or token to add", as
   await expect(page.getByTestId("set-key")).toHaveCount(0);
   await expect(page.getByTestId("sign-in-with-token")).toHaveCount(0);
 });
+
+test("on a Cluster a new secret is an environment variable by default, with the edge as the safer choice and no list of services", async ({ page }) => {
+  await page.route("**/v1/projects/*/secrets", (route) => route.fulfill({ json: { secrets: [], rules, where: "cloud" } }));
+  await page.goto("/?daemon=http://127.0.0.1:7392#/p/quark/settings/connections");
+  const box = page.getByTestId("project-secrets");
+  await box.getByRole("button", { name: "Add a secret" }).first().click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("radio", { name: /Environment variable/ })).toBeChecked();
+  await expect(dialog).toContainText("Added at the edge (safer)");
+  await expect(dialog).not.toContainText("Hugging Face");
+  await expect(dialog).not.toContainText("Start from");
+  await expect(dialog).toContainText("The agent can read this value.");
+  await dialog.getByText("Added at the edge (safer)").click();
+  await expect(dialog).toContainText("Allowed hosts");
+});

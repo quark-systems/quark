@@ -250,12 +250,19 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         Ok(t) => t.capture(quark_telemetry::events::daemon_started()),
         Err(e) => tracing::warn!(error = %e, "telemetry unavailable"),
     }
+    // Projects' custom secrets go into their workers' environment, and
+    // their values out of every screen and transcript from the start. The
+    // Keychain is left until a launch reads it: reading every item at start
+    // could ask the person to allow each one.
+    project_secrets::serve(store.clone());
+    if !matches!(secret_store, secrets::DefaultStore::Keychain(_)) {
+        let (store, secrets) = (store.clone(), secret_store.clone());
+        tokio::spawn(async move { project_secrets::remember_values(&store, &secrets).await });
+    }
     let credentials = Arc::new(credentials::Credentials::new(
         store.clone(),
         Arc::new(secret_store),
     ));
-    // Projects' custom secrets go into their workers' environment.
-    project_secrets::serve(store.clone());
     // Move legacy Keychain items to their owners before they are used.
     if config.remote.is_none() && capabilities.keychain && cfg!(target_os = "macos") {
         let projects: Vec<String> = store

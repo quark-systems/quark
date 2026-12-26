@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { api, ApiError } from "../api";
 import {
-  clashWith, envProblem, hostMatches, hostProblem, oldCopiesText, PLACE, PRESETS, secretsOffText, SENT_AS, sentAsOf, usedAgo, usedLine, workerSees,
+  clashWith, envProblem, hostMatches, hostProblem, oldCopiesText, PLACE, secretsOffText, SENT_AS, sentAsOf, usedAgo, usedLine, workerSees,
   type NewSecret, type ProjectSecret, type ProjectSecrets as Data, type SentAs,
 } from "../secrets";
 import { Banner, Button, Dialog, Field, Icon, IconButton, Menu, OptionCards, SecretField, Select, StatePill, TextInput, TokenInput, useToast } from "../ui";
@@ -25,7 +25,7 @@ export function ProjectSecrets({ pid, projectName }: { pid: string; projectName:
   const toast = useToast();
   const [data, setData] = useState<Data | null>(null);
   const [failed, setFailed] = useState(false);
-  const [editing, setEditing] = useState<{ secret: ProjectSecret | null; preset?: string; valueOnly?: boolean } | null>(null);
+  const [editing, setEditing] = useState<{ secret: ProjectSecret | null; valueOnly?: boolean } | null>(null);
   const [removing, setRemoving] = useState<ProjectSecret | null>(null);
   const load = useCallback(async () => {
     try { setData(await api.projectSecrets(pid)); setFailed(false); } catch { setFailed(true); }
@@ -51,10 +51,9 @@ export function ProjectSecrets({ pid, projectName }: { pid: string; projectName:
             <span className="grid size-7 flex-none place-items-center text-dim"><Icon name="lock" size={18} /></span>
             <div className="flex min-w-[200px] flex-1 flex-col">
               <span className="font-semibold">No secrets yet</span>
-              <span className="text-s text-dim">Add one when a tool needs a key, such as HF_TOKEN for Hugging Face.</span>
+              <span className="text-s text-dim">Add one when a tool or library reads a key from an environment variable, such as HF_TOKEN.</span>
             </div>
             <div className="ml-auto flex flex-wrap items-center gap-2">
-              <Button onClick={() => setEditing({ secret: null, preset: "huggingface" })}>Add Hugging Face</Button>
               <Button onClick={() => setEditing({ secret: null })} data-testid="secret-add">Add a secret</Button>
             </div>
           </div>
@@ -70,7 +69,7 @@ export function ProjectSecrets({ pid, projectName }: { pid: string; projectName:
                 <span className="text-s text-dim wrap-anywhere">{[usedLine(s), s.kept_in ? `kept in ${PLACE[s.kept_in]}` : null, usedAgo(s.last_used)].filter(Boolean).join(" · ")}</span>
               </div>
               {!off && <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
-                {s.mode === "edge" ? <StatePill state="done" label="Added at the edge" /> : <StatePill state="warn" label={local || data.rules.value_mode ? "Real value" : "Off: real value not allowed"} />}
+                {s.mode === "edge" ? <StatePill state="done" label="Added at the edge" /> : <StatePill state={local || data.rules.value_mode ? "idle" : "warn"} label={local || data.rules.value_mode ? "Environment variable" : "Off: your org allows only the edge"} />}
                 <Button kind="quiet" onClick={() => setEditing({ secret: s, valueOnly: true })} aria-label={`Replace the value of ${s.name}`}>Replace value</Button>
                 <Menu label={`More for ${s.name}`} align="end" groups={[
                   { actions: [{ label: "Edit…", testid: "secret-edit", onSelect: () => setTimeout(() => setEditing({ secret: s }), 0) }] },
@@ -88,7 +87,7 @@ export function ProjectSecrets({ pid, projectName }: { pid: string; projectName:
       )}
       {oldCopies && <span className="text-s text-dim" data-testid="secrets-old-copies">{oldCopies}</span>}
       {editing && (
-        <SecretDialog pid={pid} projectName={projectName} secret={editing.secret} preset={editing.preset} valueOnly={editing.valueOnly} data={data}
+        <SecretDialog pid={pid} projectName={projectName} secret={editing.secret} valueOnly={editing.valueOnly} data={data}
           onClose={() => setEditing(null)}
           saved={async (name, added) => { await load(); toast(added ? `${name} is added` : `${name} is saved`); }} />
       )}
@@ -101,31 +100,25 @@ export function ProjectSecrets({ pid, projectName }: { pid: string; projectName:
 }
 
 /** Add a secret, edit one, or replace its value. */
-function SecretDialog({ pid, projectName, secret, preset, valueOnly, data, onClose, saved }: {
-  pid: string; projectName: string; secret: ProjectSecret | null; preset?: string; valueOnly?: boolean; data: Data;
+function SecretDialog({ pid, projectName, secret, valueOnly, data, onClose, saved }: {
+  pid: string; projectName: string; secret: ProjectSecret | null; valueOnly?: boolean; data: Data;
   onClose: () => void; saved: (name: string, added: boolean) => Promise<void>;
 }) {
   const { rules, secrets: all } = data;
   const local = data.where === "local";
   const keptIn = PLACE[data.storage?.place ?? "keychain"];
-  const start = PRESETS.find((p) => p.id === preset);
-  const [from, setFrom] = useState(start?.id ?? (secret ? "custom" : ""));
-  const [name, setName] = useState(secret?.name ?? start?.name ?? "");
-  const [env, setEnv] = useState(secret?.env ?? start?.env ?? "");
-  const [hosts, setHosts] = useState<string[]>(secret?.hosts ?? start?.hosts ?? []);
-  const [sent, setSent] = useState<SentAs>(secret ? sentAsOf(secret.header, secret.prefix) : start?.sent ?? "bearer");
+  const [name, setName] = useState(secret?.name ?? "");
+  const [env, setEnv] = useState(secret?.env ?? "");
+  const [hosts, setHosts] = useState<string[]>(secret?.hosts ?? []);
+  const [sent, setSent] = useState<SentAs>(secret ? sentAsOf(secret.header, secret.prefix) : "bearer");
   const [header, setHeader] = useState(secret?.header ?? "");
   const [prefix, setPrefix] = useState(secret?.prefix ?? "");
-  const [mode, setMode] = useState<"edge" | "value">(local ? "value" : secret?.mode ?? "edge");
+  // An environment variable works with any tool, so it is the usual choice; the edge is the safer one where a
+  // tool only sends the key in a web request header. An org that allows only the edge starts there.
+  const [mode, setMode] = useState<"edge" | "value">(local ? "value" : secret?.mode ?? (rules.value_mode ? "value" : "edge"));
   const [value, setValue] = useState("");
   const [refused, setRefused] = useState<string | null>(null);
 
-  const pick = (id: string) => {
-    const p = PRESETS.find((x) => x.id === id);
-    setFrom(id);
-    if (!p) return;
-    setName(p.name); setEnv(p.env); setHosts(p.hosts); setSent(p.sent);
-  };
   const how = SENT_AS.find((x) => x.id === sent)!;
   const h = sent === "other" ? header.trim() : how.header;
   const pre = sent === "other" ? prefix : how.prefix;
@@ -163,37 +156,29 @@ function SecretDialog({ pid, projectName, secret, preset, valueOnly, data, onClo
         <p className="m-0 text-dim">{projectName}'s workers keep using {secret?.env}. {secret?.mode === "edge" ? "Requests use the new value within a minute; the old one is deleted." : "Workers started from now on get the new value."}</p>
       ) : (
         <>
-          {!secret && (
-            <Field label="Start from" hint="Fills in the form for a common tool. You can change every field.">
-              <Select value={from} onValueChange={pick} aria-label="Start from" testid="secret-preset">
-                <option value="" disabled>Choose a tool</option>
-                {PRESETS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
-              </Select>
-            </Field>
-          )}
           <div className="grid grid-cols-[repeat(auto-fit,minmax(200px,1fr))] gap-4">
             <Field label="Name" hint="Shown to you and to the project's agents.">
-              <TextInput value={name} placeholder="Hugging Face" onChange={(e) => setName(e.target.value)} data-testid="secret-name" />
+              <TextInput value={name} placeholder="Model downloads" onChange={(e) => setName(e.target.value)} data-testid="secret-name" />
             </Field>
             <Field label="Variable" hint="The environment variable your tool reads." error={env && envBad ? envBad : undefined}>
-              <TextInput mono value={env} placeholder="HF_TOKEN" invalid={!!(env && envBad)} onChange={(e) => setEnv(e.target.value.toUpperCase())} data-testid="secret-env" />
+              <TextInput mono value={env} placeholder="MY_API_KEY" invalid={!!(env && envBad)} onChange={(e) => setEnv(e.target.value.toUpperCase())} data-testid="secret-env" />
             </Field>
           </div>
           {local ? (
-            <Banner tone="info" title="Workers get the real value.">
-              Local projects have no edge to add the key on the way out, so the agent can read it. Quark keeps it in {keptIn} and hides it in transcripts.
+            <Banner tone="info" title="Workers get it as an environment variable.">
+              Any tool or library can read it, and so can the agent. Quark keeps it in {keptIn} and hides it in the transcripts, screens and logs it shows.
             </Banner>
           ) : (
-            <Field label="How agents get it" group>
+            <Field label="How workers get it" group>
               <OptionCards name="secret-mode" value={mode} onChange={setMode} options={[
-                { value: "edge", label: "Added at the edge (recommended)", description: "Workers get a stand-in. Quark adds the real key on requests to the hosts below, so the agent never sees it." },
-                ...(rules.value_mode || mode === "value" ? [{ value: "value" as const, label: "Real value in the worker", description: "For tools that sign with the key, put it in a URL, or use it offline. Weaker: the agent can read it." }] : []),
+                ...(rules.value_mode || mode === "value" ? [{ value: "value" as const, label: "Environment variable", description: "The real value, for any CLI or library. The agent can read it too." }] : []),
+                { value: "edge", label: "Added at the edge (safer)", description: "Only when the tool sends the key in a web request header. Workers get a stand-in and the agent never sees the key." },
               ]} />
             </Field>
           )}
           {!local && mode === "value" && (
-            <Banner tone="danger" title="The agent can read this value.">
-              It can print it, send it to its model provider or post it anywhere the project can reach. Quark hides it in the transcripts and logs it keeps, nothing more. Use it only for keys you can revoke.
+            <Banner tone="neutral" title="The agent can read this value.">
+              Quark gives it only to {projectName}'s workers, keeps it sealed until a worker starts, and hides it in the transcripts, screens and logs it shows. Use a key you can revoke.
             </Banner>
           )}
           {edge && (

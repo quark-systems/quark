@@ -69,16 +69,6 @@ export const SENT_AS = [
 ] as const;
 export type SentAs = (typeof SENT_AS)[number]["id"];
 
-/** Starting forms for common tools. Only a form: the person can change every field. */
-export const PRESETS: { id: string; label: string; name: string; env: string; hosts: string[]; sent: SentAs }[] = [
-  { id: "huggingface", label: "Hugging Face", name: "Hugging Face", env: "HF_TOKEN", hosts: ["huggingface.co", "*.huggingface.co"], sent: "bearer" },
-  { id: "openai-compatible", label: "OpenAI-compatible API", name: "", env: "OPENAI_API_KEY", hosts: [], sent: "bearer" },
-  { id: "replicate", label: "Replicate", name: "Replicate", env: "REPLICATE_API_TOKEN", hosts: ["api.replicate.com"], sent: "bearer" },
-  { id: "groq", label: "Groq", name: "Groq", env: "GROQ_API_KEY", hosts: ["api.groq.com"], sent: "bearer" },
-  { id: "npm", label: "npm registry", name: "npm", env: "NPM_TOKEN", hosts: ["registry.npmjs.org"], sent: "bearer" },
-  { id: "custom", label: "Something else", name: "", env: "", hosts: [], sent: "bearer" },
-];
-
 /** Variables Quark sets itself, which a secret can't take over. */
 const RESERVED = [/^QUARK_/, /^AWS_/, /^CLAUDE_/, /^ANTHROPIC_/, /^CODEX_/, /^OPENAI_BASE_URL$/, /^KIRO_/, /^BOB_/, /^GH_TOKEN$/, /^GITHUB_TOKEN$/, /^GIT_/,
   /^PATH$/, /^HOME$/, /^USER$/, /^SHELL$/, /^LANG$/, /^TERM$/, /^SSL_CERT_FILE$/, /^REQUESTS_CA_BUNDLE$/, /^NODE_EXTRA_CA_CERTS$/, /^CURL_CA_BUNDLE$/, /^LD_/, /^DYLD_/];
