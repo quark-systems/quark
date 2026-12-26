@@ -54,6 +54,7 @@ fn test_state(
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     }
 }
 

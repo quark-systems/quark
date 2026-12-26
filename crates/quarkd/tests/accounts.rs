@@ -92,6 +92,7 @@ fn setup_with(forwarded: &'static [&'static str]) -> Setup {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
     Setup {
         projector: Projector::new(store.clone(), engine.clone())

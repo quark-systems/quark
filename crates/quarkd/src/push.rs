@@ -1,21 +1,24 @@
 //! Notifications on the owner's iPhone and iPad (`docs/engine/push.md`).
 //!
-//! On a runtime of Quark Cloud's, what the away policy says to tell the
-//! person now also goes to their devices. Each notification is sealed here to
-//! one device's key: Quark Cloud passes it to Apple without being able to read
-//! it. An answered decision takes its notification away again.
+//! What the away policy says to tell the person now also goes to their
+//! devices: through Quark Cloud from a runtime of its, else straight to Apple
+//! when this quarkd has a push key ([`crate::own_push`]). Each notification is
+//! sealed here to one device's key, so nobody on the way can read it. An
+//! answered decision takes its notification away again.
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine;
 use hpke::aead::ChaCha20Poly1305;
 use hpke::kdf::HkdfSha256;
 use hpke::kem::X25519HkdfSha256;
 use hpke::{Deserializable, Kem, OpModeS, Serializable};
+use quark_apns::{Kind, Message, Sent, MAX_SEALED};
 use quark_core::ProjectId;
 use quark_systems::{AwayOccasion, Decision, DecisionState, Event, EventType, Notice, NoticeKind};
 use quark_triggers::{Occasion, Reach};
@@ -35,8 +38,6 @@ const MAX_OPTIONS: usize = 4;
 const MAX_OPTION: usize = 120;
 const MAX_TITLE: usize = 120;
 const MAX_BODY: usize = 600;
-/// What Quark Cloud takes of one, sealed.
-const MAX_SEALED: usize = 3500;
 
 /// How long a list of devices is good for.
 const DEVICES_FOR: Duration = Duration::from_secs(60);
@@ -46,7 +47,7 @@ const RETRY_AFTER: [Duration; 3] = [
     Duration::from_secs(60),
 ];
 
-/// One of the owner's devices.
+/// One of the person's devices.
 #[derive(Clone, Deserialize)]
 pub struct Device {
     pub id: String,
@@ -54,32 +55,24 @@ pub struct Device {
     pub public_key: String,
 }
 
-/// How it reaches the person; Quark Cloud's `Kind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Kind {
-    Urgent,
-    Normal,
-    Quiet,
-    Background,
+/// How sealed notifications get to Apple.
+#[async_trait]
+pub trait Carrier: Send + Sync + 'static {
+    /// The devices to seal for.
+    async fn devices(&self) -> anyhow::Result<Vec<Device>>;
+    /// Sends them, and says what became of each, in order.
+    async fn push(&self, messages: &[Message]) -> anyhow::Result<Vec<Sent>>;
 }
 
-/// One sealed notification for one device.
-#[derive(Clone, Serialize)]
-pub struct Message {
-    pub device: String,
-    pub sealed: String,
-    pub collapse: String,
-    pub kind: Kind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Sent {
-    Sent,
-    Gone,
-    #[serde(other)]
-    Failed,
+/// Through Quark Cloud, which knows the owner's devices.
+#[async_trait]
+impl Carrier for Core {
+    async fn devices(&self) -> anyhow::Result<Vec<Device>> {
+        Core::devices(self).await
+    }
+    async fn push(&self, messages: &[Message]) -> anyhow::Result<Vec<Sent>> {
+        Core::push(self, messages).await
+    }
 }
 
 /// What the phone opens. Every field but `about` is optional there.
@@ -212,7 +205,7 @@ fn notice(n: &Notice, project: &str) -> Option<Out> {
     })
 }
 
-/// Apple takes 64 bytes, and Quark Cloud and Apple see it: a hash, so it
+/// Apple takes 64 bytes, and whoever passes it on sees it: a hash, so it
 /// says nothing.
 fn collapse(id: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -253,7 +246,7 @@ fn sealed_to(out: &Out, d: &Device) -> Option<Message> {
     (sealed.len() <= MAX_SEALED).then(|| Message {
         device: d.id.clone(),
         sealed,
-        collapse: out.collapse.clone(),
+        collapse: Some(out.collapse.clone()),
         kind: out.kind,
     })
 }
@@ -330,8 +323,8 @@ async fn project_name(state: &AppState, id: &str) -> Option<String> {
         .map(|p| p.name)
 }
 
-/// Sends the owner's devices what happens from now on.
-pub fn spawn(state: AppState, core: Arc<Core>) -> tokio::task::JoinHandle<()> {
+/// Sends the person's devices what happens from now on.
+pub fn spawn(state: AppState, carrier: Arc<dyn Carrier>) -> tokio::task::JoinHandle<()> {
     // Sending waits on the network; the stream doesn't wait for it.
     let (tx, mut rx) = mpsc::channel::<Out>(256);
     let open = state.store.list_decisions(Some(DecisionState::Open));
@@ -366,13 +359,13 @@ pub fn spawn(state: AppState, core: Arc<Core>) -> tokio::task::JoinHandle<()> {
                     .is_none_or(|(at, _)| at.elapsed() > DEVICES_FOR)
                 {
                     // An old list is better than none.
-                    if let Some(d) = read_devices(&core).await {
+                    if let Some(d) = read_devices(&*carrier).await {
                         devices = Some((tokio::time::Instant::now(), d));
                     }
                 }
                 let Some((_, to)) = &devices else { continue };
                 let messages: Vec<Message> = to.iter().filter_map(|d| sealed_to(&o, d)).collect();
-                if deliver(&core, messages).await {
+                if deliver(&*carrier, messages).await {
                     devices = None;
                 }
             }
@@ -384,14 +377,14 @@ pub fn spawn(state: AppState, core: Arc<Core>) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// The owner's devices, asked for again while Quark Cloud doesn't answer.
-async fn read_devices(core: &Core) -> Option<Vec<Device>> {
+/// The devices, asked for again while they can't be read.
+async fn read_devices(carrier: &dyn Carrier) -> Option<Vec<Device>> {
     let mut waits = RETRY_AFTER.iter();
     loop {
-        match core.devices().await {
+        match carrier.devices().await {
             Ok(d) => return Some(d),
             Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "the owner's devices can't be read")
+                tracing::warn!(error = %format!("{e:#}"), "the devices to notify can't be read")
             }
         }
         tokio::time::sleep(*waits.next()?).await;
@@ -399,18 +392,18 @@ async fn read_devices(core: &Core) -> Option<Vec<Device>> {
 }
 
 /// Sends them, again those that failed. Whether a device is gone.
-async fn deliver(core: &Core, mut messages: Vec<Message>) -> bool {
+async fn deliver(carrier: &dyn Carrier, mut messages: Vec<Message>) -> bool {
     let mut gone = false;
     let mut waits = RETRY_AFTER.iter();
     while !messages.is_empty() {
-        match core.push(&messages).await {
+        match carrier.push(&messages).await {
             Ok(results) => {
                 gone |= results.contains(&Sent::Gone);
                 let mut r = results.into_iter();
                 messages.retain(|_| r.next() == Some(Sent::Failed));
             }
             Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "Quark Cloud took no notifications")
+                tracing::warn!(error = %format!("{e:#}"), "no notifications were taken")
             }
         }
         match waits.next() {
@@ -502,7 +495,7 @@ mod tests {
         let (d, secret) = device();
         let m = sealed_to(&o, &d).unwrap();
         assert_eq!(m.kind, Kind::Urgent);
-        assert!(!m.collapse.contains("dec_1"));
+        assert!(!m.collapse.unwrap().contains("dec_1"));
         let v = opened(&m.sealed, &secret);
         assert_eq!(v["about"], "decision");
         assert_eq!(v["title"], "Orchard");

@@ -215,6 +215,7 @@ fn served(dir: &Path) -> Served {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
 
     let project = store

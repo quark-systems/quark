@@ -448,6 +448,19 @@ struct ServeArgs {
         default_value_t = false
     )]
     hosted_allow_anyone_unsafe: bool,
+    /// Apple's push key (.p8 file), for notifications this quarkd sends to
+    /// iPhones and iPads connected to it (docs/engine/push.md).
+    #[arg(long, env = "QUARKD_APNS_KEY_FILE")]
+    apns_key_file: Option<PathBuf>,
+    /// The push key's id, as Apple lists it.
+    #[arg(long, env = "QUARKD_APNS_KEY_ID")]
+    apns_key_id: Option<String>,
+    /// The Apple developer team the push key is of.
+    #[arg(long, env = "QUARKD_APNS_TEAM")]
+    apns_team: Option<String>,
+    /// The app's bundle id, for a build of your own.
+    #[arg(long, env = "QUARKD_APNS_APP", default_value = "systems.quark.ios")]
+    apns_app: String,
     /// OIDC issuer whose ID tokens the hosted listener requires.
     #[arg(long, env = "QUARKD_HOSTED_OIDC_ISSUER")]
     hosted_oidc_issuer: Option<String>,
@@ -920,6 +933,12 @@ async fn run(
                 hosted: args.hosted,
                 hosted_auth,
                 hosted_allow_anyone_unsafe: args.hosted_allow_anyone_unsafe,
+                push_key: quarkd::own_push::PushKey {
+                    file: args.apns_key_file,
+                    id: args.apns_key_id,
+                    team: args.apns_team,
+                    app: args.apns_app,
+                },
                 disable_keychain: args.disable_keychain,
                 disable_sandbox: args.disable_sandbox,
                 disable_updates: args.disable_updates,

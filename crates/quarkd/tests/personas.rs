@@ -43,6 +43,7 @@ fn app(home: &std::path::Path) -> Router {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     })
 }
 

@@ -87,7 +87,7 @@ final class LiveQuark {
         func set(_ home: Home) { self.home = home }
 
         var client: QuarkClient? {
-            if home.isDirect { return URL(string: home.control).map { QuarkClient(base: $0) } }
+            if home.isDirect { return home.directClient }
             guard let runtime = home.runtime, let address = runtime.address, let base = URL(string: address), base.scheme != nil else { return nil }
             let control = home.control, cloud = self.cloud, id = runtime.id
             return QuarkClient(base: base, bearer: { try await cloud.clusterToken(control, cluster: id).token })

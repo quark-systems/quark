@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import QuarkKit
@@ -43,6 +44,20 @@ final class WorkTests: XCTestCase {
         XCTAssertEqual(r.url, "https://quark.test/dp/dp_1/v1/tasks/t_1:relaunch")
         XCTAssertEqual(r.headers["x-quark-wake"], "1")
         XCTAssertEqual(r.headers["prefer"], "wait=50")
+    }
+
+    func testRegistersThisDeviceWithAQuarkAtItsOwnAddress() async throws {
+        let web = FakeWeb { _ in .json(#"{"id":"dev_1","notifications":true}"#) }
+        let key = Curve25519.KeyAgreement.PrivateKey().publicKey
+        let said = try await QuarkClient(base: base, session: web.session)
+            .register(token: Data([0xAB, 0x01]), sandbox: true, key: key, name: "iPhone")
+        XCTAssertEqual(said.id, "dev_1")
+        let r = try XCTUnwrap(web.requests.first)
+        XCTAssertEqual(r.url, "https://quark.test/dp/dp_1/v1/devices")
+        let sent = try XCTUnwrap(r.json as? [String: Any])
+        XCTAssertEqual(sent["push_token"] as? String, "ab01")
+        XCTAssertEqual(sent["name"] as? String, "iPhone")
+        XCTAssertEqual(sent["public_key"] as? String, CloudSignIn.base64url(key.rawRepresentation))
     }
 
     func testReadingNeverWakesAndAnIdCannotLeaveItsPath() async throws {

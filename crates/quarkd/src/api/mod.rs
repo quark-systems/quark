@@ -15,6 +15,7 @@ mod dashboard;
 mod decision_beads;
 mod decision_records;
 mod decisions;
+mod devices;
 mod diagnostics;
 mod dispatch;
 mod error;
@@ -128,6 +129,8 @@ pub struct AppState {
     pub coordinator: Option<Arc<quark_coordinator::Coordinator>>,
     /// Side chats with the coordinators; `None` serves 503 on their routes.
     pub side_chats: Option<Arc<crate::side_chats::SideChats>>,
+    /// Whether this quarkd has a push key of its own ([`crate::own_push`]).
+    pub pushes: bool,
 }
 
 /// One API module: its routes and its part of the OpenAPI document.
@@ -298,6 +301,10 @@ const MODULES: &[Module] = &[
     Module {
         router: collections::router,
         openapi: <collections::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: devices::router,
+        openapi: <devices::Api as OpenApi>::openapi,
     },
     Module {
         router: preferences::router,

@@ -75,6 +75,7 @@ pub mod nudge;
 pub mod org_agents;
 pub mod outbox;
 pub mod overview;
+pub mod own_push;
 pub mod person_agents;
 pub mod pr_center;
 pub mod pr_conflicts;
@@ -760,6 +761,15 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         chat_input.clone(),
         outbox::INTERVAL,
     ));
+    // A runtime of Quark Cloud's sends through it.
+    let own_push = if config.remote.is_some() {
+        None
+    } else {
+        config.push_key.load().unwrap_or_else(|e| {
+            tracing::error!(error = %format!("{e:#}"), "no notifications on iPhone and iPad");
+            None
+        })
+    };
     let state = AppState {
         store,
         engine,
@@ -775,6 +785,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         beads,
         coordinator: native_turns,
         side_chats: Some(side_chats),
+        pushes: own_push.is_some(),
     };
     // Drawer shells run in quark-ptyd beside the workers, so only with the
     // native engine; a core serves none (`api::core_router`).
@@ -805,6 +816,13 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     let memory_triage_task = api::spawn_memory_triage(state.clone());
     let memory_curator_task = api::spawn_memory_curator(state.clone());
     let mut remote_tasks = Vec::new();
+    if let Some(push) = own_push {
+        let own = own_push::Own {
+            store: state.store.clone(),
+            push: Arc::new(push),
+        };
+        remote_tasks.push(push::spawn(state.clone(), Arc::new(own)));
+    }
     // A hosted core's token-gated app, served on the hosted listener below.
     let mut hosted_core_app = None;
     if let (Some(r), Some((core, http))) = (config.remote.clone(), core.clone()) {

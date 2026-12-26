@@ -290,6 +290,7 @@ async fn harness_routes() {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
         sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
         layout: quarkd::provision::Layout::new(dir.path().join("quark-home")),
         harnesses,

@@ -48,6 +48,8 @@ pub struct Config {
     /// `--hosted-allow-anyone-unsafe`: start a hosted listener with no
     /// caller check anyway (warning at every start; secrets stay refused).
     pub hosted_allow_anyone_unsafe: bool,
+    /// Apple's push key, for notifications this quarkd sends itself.
+    pub push_key: crate::own_push::PushKey,
     /// Individual feature overrides (`Some(true)` disables, `Some(false)` forces on,
     /// `None` follows the default for hosted vs desktop mode).
     pub disable_keychain: Option<bool>,
@@ -249,6 +251,7 @@ mod tests {
             hosted: false,
             hosted_auth: Default::default(),
             hosted_allow_anyone_unsafe: false,
+            push_key: Default::default(),
             disable_keychain: None,
             disable_sandbox: None,
             disable_updates: None,

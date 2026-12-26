@@ -61,6 +61,7 @@ fn harness() -> Harness {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
     Harness {
         home,

@@ -100,6 +100,7 @@ fn harness() -> H {
         beads: Default::default(),
         coordinator: None,
         side_chats: Some(side),
+        pushes: false,
     });
     H {
         app,

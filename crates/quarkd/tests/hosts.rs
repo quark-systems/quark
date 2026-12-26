@@ -101,6 +101,7 @@ fn fixture() -> Fixture {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
     Fixture {
         _home: home,

@@ -2085,6 +2085,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "quark-apns"
+version = "0.5.0-beta.3"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "quark-auth"
 version = "0.5.0-beta.3"
 dependencies = [
@@ -2152,6 +2169,7 @@ dependencies = [
  "deadpool-postgres",
  "getrandom 0.3.4",
  "http-body-util",
+ "quark-apns",
  "quark-auth",
  "quark-build",
  "quark-redact",
@@ -2530,6 +2548,7 @@ dependencies = [
  "minisign",
  "minisign-verify",
  "notify",
+ "quark-apns",
  "quark-auth",
  "quark-backends",
  "quark-build",

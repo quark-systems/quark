@@ -83,6 +83,7 @@ async fn rig(with_triggers: bool) -> Rig {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
     let project = store
         .create_project(CreateProject {

@@ -52,6 +52,7 @@ fn setup(dir: &Path) -> (axum::Router, Arc<MemorySecrets>) {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
     (app, secrets)
 }
@@ -228,6 +229,7 @@ async fn a_daemon_that_keeps_no_secrets_refuses_to_save() {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     };
     let mut rt = quarkd::runtime::DaemonRuntime::default();
     rt.capabilities.keychain = false;

@@ -81,6 +81,29 @@ extension Data {
     }
 }
 
+/// What a Quark at its own address says to a device that asks for notifications.
+public struct RegisteredDevice: Decodable, Sendable {
+    /// Nil when it sends none.
+    public var id: String?
+    public var notifications: Bool
+}
+
+extension QuarkClient {
+    /// Has this Quark notify this device at `token`, with its own push key if it has one.
+    public func register(token: Data, sandbox: Bool, key: Curve25519.KeyAgreement.PublicKey, name: String) async throws -> RegisteredDevice {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "push_token": token.map { String(format: "%02x", $0) }.joined(), "sandbox": sandbox,
+            "public_key": CloudSignIn.base64url(key.rawRepresentation), "name": name,
+        ])
+        return try await send("POST", "/v1/devices", body: body, timeout: 15)
+    }
+
+    /// Ends this Quark's notifications to a device it registered.
+    public func unregister(device: String) async throws {
+        try await data("DELETE", "/v1/devices/\(Self.segment(device))", timeout: 15)
+    }
+}
+
 extension QuarkCloud {
     /// Has this sign-in's device notified at `token`. Whether that Quark Cloud sends notifications.
     public func register(_ control: String, token: Data, sandbox: Bool, key: Curve25519.KeyAgreement.PublicKey) async throws -> Bool {

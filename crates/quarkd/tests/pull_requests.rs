@@ -66,6 +66,7 @@ async fn harness() -> Harness {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
     let project = store
         .create_project(CreateProject {
@@ -1793,10 +1794,11 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
         // As a database from before migration 0084: merge_tells and
         // pre_feature_merged are present (0082 already ran), but no
         // host_unasked_tells, at version 83 (with 0083_task_warnings
-        // present). The first Store::open migrated to 84, so the new
-        // table is dropped to make the upgrade run again.
+        // present). The first Store::open migrated to the latest, so the
+        // newer tables are dropped to make the upgrade run again.
         conn.execute_batch(
-            "DROP TABLE host_unasked_tells;
+            "DROP TABLE devices;
+             DROP TABLE host_unasked_tells;
              PRAGMA user_version = 83;",
         )
         .unwrap();

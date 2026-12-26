@@ -1320,11 +1320,11 @@ impl Core {
     /// each, in order.
     pub async fn push(
         &self,
-        messages: &[crate::push::Message],
-    ) -> anyhow::Result<Vec<crate::push::Sent>> {
+        messages: &[quark_apns::Message],
+    ) -> anyhow::Result<Vec<quark_apns::Sent>> {
         #[derive(serde::Deserialize)]
         struct Results {
-            results: Vec<crate::push::Sent>,
+            results: Vec<quark_apns::Sent>,
         }
         let res = self
             .http

@@ -83,6 +83,7 @@ async fn metrics_count_the_projects_own_events() {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
     let project = store
         .create_project(CreateProject {
