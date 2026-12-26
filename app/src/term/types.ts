@@ -24,6 +24,24 @@ export interface TermAdapter {
 /** Fallback when the stylesheet's `--font-terminal` stack isn't available (tests, early paint). */
 export const TERM_FONT = '"JetBrains Mono", "DejaVu Sans Mono", "Liberation Mono", "Noto Color Emoji", monospace';
 
+/** The bundled fallback for OpenCode's spinner glyphs (U+1FBE6, U+1FBE7), drawn in
+ * `spinner.ttf`: no installed font on a headless Linux host covers them. */
+export const SPINNER_FONT = '"Quark Spinner"';
+
+/**
+ * Puts the spinner font after every named font in a stack and before its generic
+ * `monospace`, so a user's terminal font always wins and the fallback only draws
+ * the two glyphs no named font has. Cell width comes from "W", which this font
+ * does not contain, so ordinary text keeps its size. */
+export function withSpinnerFont(family: string): string {
+  if (family.includes(SPINNER_FONT)) return family;
+  const parts = family.split(",").map((p) => p.trim()).filter(Boolean);
+  const generic = parts.lastIndexOf("monospace");
+  if (generic >= 0) parts.splice(generic, 0, SPINNER_FONT);
+  else parts.push(SPINNER_FONT);
+  return parts.join(", ");
+}
+
 // ANSI palettes and the transparent, CSS-driven theme are adapted from MonoCode
 // (https://github.com/hardbeat920/monocode), MIT, Copyright (c) 2026 Nick.
 export const ANSI_DARK = {

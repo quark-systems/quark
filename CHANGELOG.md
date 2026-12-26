@@ -20,6 +20,7 @@ page lists every merged pull request.
 
 ### Fixed
 
+- OpenCode's spinner no longer shows as an empty box in the terminal. Its `mini` interface draws the spinner with U+1FBE6 and U+1FBE7, which no font on a headless Linux host covers; the app now bundles a two-glyph fallback font for just those characters, after the user's terminal font, so ordinary text keeps its size.
 - Starting a coordinator just after the last tmux window closed no longer fails with "server exited unexpectedly".
 - A worker that had moved to a branch of its own, with changes it hadn't committed, can start again on its worker host.
   Quark leaves its files and branch as they were; until now it tried to switch branches and failed over the changes.
