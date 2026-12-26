@@ -36,6 +36,10 @@ pub fn router(recorder: Arc<Recorder>) -> Router {
     Router::new()
         .route("/mcp/{task}/{generation}", post(mcp))
         .route("/hooks/{task}/{generation}/{event}", post(hook))
+        .route(
+            "/hooks/{task}/{generation}/permission-answer/{request_id}",
+            get(permission_answer),
+        )
         .route("/memory/{task}/{generation}", get(memory))
         .with_state(recorder)
 }
@@ -123,6 +127,25 @@ async fn hook(
     match crate::hook::ingest(&recorder, &who, &event, &body, id).await {
         Ok(id) => Json(json!({ "id": id })).into_response(),
         Err(e) => reply(e),
+    }
+}
+
+/// The answer a person gave the permission request `request_id`, for the
+/// harness's plugin to pick up and reply to the harness with. `404` while
+/// no answer is waiting, so the plugin keeps polling.
+async fn permission_answer(
+    State(recorder): State<Arc<Recorder>>,
+    Path((task, generation, request_id)): Path<(String, String, String)>,
+) -> Response {
+    let who = WorkerIdentity::new(task, generation);
+    match recorder.binding_of(&who.task, &who.generation).await {
+        Ok(binding) if binding.generation == who.generation => {}
+        Ok(_) => return reply(CoreError::Refused("worker generation was replaced".into())),
+        Err(e) => return reply(e),
+    }
+    match recorder.permission_answer(&who.task, &who.generation, &request_id) {
+        Some(decision) => Json(json!({ "decision": decision })).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -236,6 +259,31 @@ mod tests {
             assert_eq!(send(&app, req).await.0, StatusCode::OK);
         }
         assert_eq!(log.events().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn permission_answers_wait_for_the_plugin() {
+        let (rec, _, _) = setup();
+        let app = router(rec.clone());
+        let get = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
+        assert_eq!(
+            send(&app, get("/hooks/t1/g2/permission-answer/per_1")).await.0,
+            StatusCode::NOT_FOUND
+        );
+        rec.set_permission_answer(&quark_core::TaskId::from("t1"), "g2", "per_1", "reject");
+        let (s, b) = send(&app, get("/hooks/t1/g2/permission-answer/per_1")).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(b["decision"], "reject");
+        // A replaced generation does not pick up the answer.
+        assert_eq!(
+            send(&app, get("/hooks/t1/g1/permission-answer/per_1")).await.0,
+            StatusCode::CONFLICT
+        );
+        rec.clear_permission_answer(&quark_core::TaskId::from("t1"), "g2", "per_1");
+        assert_eq!(
+            send(&app, get("/hooks/t1/g2/permission-answer/per_1")).await.0,
+            StatusCode::NOT_FOUND
+        );
     }
 
     struct Fixed;

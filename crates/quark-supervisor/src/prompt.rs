@@ -76,40 +76,140 @@ impl Prompt {
     /// The index of the choice `answer` names: its number (`2`, `2.`,
     /// `2. Yes`), or a label it matches. `Err` says why not.
     pub fn choice(&self, answer: &str) -> Result<usize, String> {
-        let a = answer.trim();
-        let digits: String = a.chars().take_while(char::is_ascii_digit).collect();
-        let rest = a[digits.len()..].trim_start();
-        if !digits.is_empty() && (rest.is_empty() || rest.starts_with(['.', ')', ' ', ':'])) {
-            let n: usize = digits.parse().map_err(|_| self.refusal(a))?;
-            return (1..=self.options.len())
-                .contains(&n)
-                .then(|| n - 1)
-                .ok_or_else(|| self.refusal(a));
-        }
-        let lower = a.to_lowercase();
-        if let Some(i) = self.options.iter().position(|o| o.to_lowercase() == lower) {
-            return Ok(i);
-        }
-        let starts: Vec<usize> = (0..self.options.len())
-            .filter(|&i| self.options[i].to_lowercase().starts_with(&lower))
-            .collect();
-        match starts.as_slice() {
-            [i] => Ok(*i),
-            _ => Err(self.refusal(a)),
-        }
+        choose_in(&self.options, answer)
     }
 
-    fn refusal(&self, answer: &str) -> String {
-        let list: Vec<String> = self
-            .options
+}
+
+/// The index of the choice `answer` names among `options`: its number
+/// (`2`, `2.`, `2. Yes`), or a label it matches. `Err` says why not.
+pub fn choose_in(options: &[String], answer: &str) -> Result<usize, String> {
+    let a = answer.trim();
+    let refusal = || {
+        let list: Vec<String> = options
             .iter()
             .enumerate()
             .map(|(i, o)| format!("{}. {o}", i + 1))
             .collect();
         format!(
-            "\"{answer}\" names none of the prompt's choices; answer with one number: {}",
+            "\"{a}\" names none of the prompt's choices; answer with one number: {}",
             list.join("; ")
         )
+    };
+    let digits: String = a.chars().take_while(char::is_ascii_digit).collect();
+    let rest = a[digits.len()..].trim_start();
+    if !digits.is_empty() && (rest.is_empty() || rest.starts_with(['.', ')', ' ', ':'])) {
+        let n: usize = digits.parse().map_err(&refusal)?;
+        return (1..=options.len()).contains(&n).then(|| n - 1).ok_or_else(&refusal);
+    }
+    let lower = a.to_lowercase();
+    if let Some(i) = options.iter().position(|o| o.to_lowercase() == lower) {
+        return Ok(i);
+    }
+    let starts: Vec<usize> = (0..options.len())
+        .filter(|&i| options[i].to_lowercase().starts_with(&lower))
+        .collect();
+    match starts.as_slice() {
+        [i] => Ok(*i),
+        _ => Err(refusal()),
+    }
+}
+
+/// Key prefix of a decision raised for a harness permission request,
+/// after the harness's request id (`opencode-perm-per_…`).
+pub const PERMISSION_KEY_PREFIX: &str = "opencode-perm-";
+
+/// Whether a decision key is a harness permission request's.
+pub fn is_permission_key(key: &str) -> bool {
+    key.starts_with(PERMISSION_KEY_PREFIX)
+}
+
+/// The decision key for a harness permission request.
+pub fn permission_key(request_id: &str) -> String {
+    format!("{PERMISSION_KEY_PREFIX}{request_id}")
+}
+
+/// A harness permission request, as the worker is asked it. The harness's
+/// words (`action`, `resources`) are untrusted: shown truncated, never
+/// acted on. `has_save` is whether the harness would let `always` approve
+/// anything (OpenCode offers it only when its `save` patterns are
+/// non-empty); the `always` choice says what that approval changes.
+pub struct PermissionPrompt {
+    pub key: String,
+    pub options: Vec<String>,
+    /// The harness decision each option sends: `once`, `always` or
+    /// `reject`, in the same order as `options`.
+    pub decisions: Vec<&'static str>,
+}
+
+/// The prompt for a permission request `request_id` asking for `action`
+/// on `resources`, with an `always` choice when `has_save`.
+pub fn permission(
+    request_id: &str,
+    action: &str,
+    resources: &[String],
+    has_save: bool,
+) -> PermissionPrompt {
+    let mut options = vec!["Allow once".to_string()];
+    let mut decisions = vec!["once"];
+    if has_save {
+        options.push(
+            "Allow always — saves an approval for this project, so OpenCode \
+             does not ask again for these"
+                .to_string(),
+        );
+        decisions.push("always");
+    }
+    options.push("Reject".to_string());
+    decisions.push("reject");
+    PermissionPrompt {
+        key: permission_key(request_id),
+        options,
+        decisions,
+    }
+}
+
+impl PermissionPrompt {
+    /// The question the worker is recorded asking, in the shape the app
+    /// shows as buttons (app/src/screenPrompt.ts): the same lead and
+    /// `Choices:` list as a screen prompt, but the answer is sent to the
+    /// harness, not pressed on the worker's screen.
+    pub fn question(&self, action: &str, resources: &[String]) -> String {
+        let mut q = String::from(
+            "My terminal shows a prompt waiting for a keypress (a permission or approval \
+             request, or a menu), so I cannot go on until it is answered.",
+        );
+        q.push_str("\n\n```\n");
+        q.push_str(&format!("OpenCode asks before: {action}"));
+        for r in resources.iter().take(5) {
+            q.push('\n');
+            q.push_str(&truncate(r, 200));
+        }
+        if resources.len() > 5 {
+            q.push_str(&format!("\n… and {} more", resources.len() - 5));
+        }
+        q.push_str("\n```");
+        q.push_str("\n\nChoices:");
+        for (i, o) in self.options.iter().enumerate() {
+            q.push_str(&format!("\n{}. {o}", i + 1));
+        }
+        q.push_str("\n\nAnswer with the number of the choice (or its label); Quark sends it \
+             to OpenCode.");
+        q
+    }
+
+    /// The harness decision `answer` names, by number or label.
+    pub fn decision(&self, answer: &str) -> Result<&'static str, String> {
+        let i = choose_in(&self.options, answer)?;
+        Ok(self.decisions[i])
+    }
+}
+
+/// `text` cut to `max` characters, with `…` when cut.
+fn truncate(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_string(),
     }
 }
 
