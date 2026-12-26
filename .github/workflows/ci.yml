@@ -33,7 +33,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          # The merge commit's first parent (HEAD^1), for the diff below.
+          fetch-depth: 2
       - id: gate
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then
@@ -41,8 +42,11 @@ jobs:
             echo "run-tauri=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # Diff the merge commit against its first parent, not the
+          # pull request's base.sha: base.sha can be older than main, and
+          # then main's own changes would look like this pull request's.
           # A diff that will not read means unsure: run everything.
-          if ! files="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")"; then
+          if ! files="$(git diff --name-only HEAD^1 HEAD)"; then
             echo "run-rust=true" >> "$GITHUB_OUTPUT"
             echo "run-tauri=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -54,11 +58,21 @@ jobs:
             case "$file" in
               app/src-tauri/*|crates/quark-client/*) run_tauri=true ;;
             esac
+            # Files outside crates/ that the rust job reads. Searched
+            # crates/ for include_str!, CARGO_MANIFEST_DIR joins and
+            # read("...") reaching outside crates/; add a new read here.
+            # BEGIN rust-reads-outside-crates
+            case "$file" in
+              app/src/cloud.ts|app/package.json|app/scripts/e2e-serve.mjs|api/openapi.json|selfhost/*|Cargo.toml|app/src-tauri/Cargo.toml|app/src-tauri/tauri.conf.json) run_rust=true ;;
+            esac
+            # END rust-reads-outside-crates
             # The rust job stays out only when every change is one the
             # workspace tests cannot read: app/ outside src-tauri, ios/,
-            # mac/, apple/ or docs/. src-tauri itself is covered above.
+            # mac/, apple/, docs/, or the root documents no test reads
+            # (CHANGELOG.md, AGENTS.md, CONTRIBUTING.md, README.md,
+            # THIRD_PARTY_NOTICES.md). src-tauri itself is covered above.
             case "$file" in
-              app/*|ios/*|mac/*|apple/*|docs/*) ;;
+              app/*|ios/*|mac/*|apple/*|docs/*|CHANGELOG.md|AGENTS.md|CONTRIBUTING.md|README.md|THIRD_PARTY_NOTICES.md) ;;
               *) run_rust=true ;;
             esac
           done <<< "$files"
@@ -132,14 +146,9 @@ jobs:
         run: node --test ../crates/quark-harness/tests/*.test.mjs
       - name: /v1 API compatible with the last release
         run: ../packaging/api-compat.sh
-      # The browser suite costs most of this job, and pull requests do not
-      # pay for it: it runs on main, where the job still runs for every
-      # commit. Run the touched specs locally before opening a pull request
+      # The browser suite is its own workflow (browser.yml), on main only;
+      # run the touched specs locally before opening a pull request
       # (see AGENTS.md).
-      - run: npx playwright install --with-deps chromium
-        if: github.event_name != 'pull_request'
-      - run: npm run e2e
-        if: github.event_name != 'pull_request'
       - name: Tauri system dependencies
         if: needs.changes.outputs.run-tauri == 'true'
         run: |

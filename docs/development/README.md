@@ -63,12 +63,13 @@ CI does not run the same checks everywhere: the heavy runs go on `main` only, wh
 | DCO sign-off (`sign-off`) | Every pull request | — |
 | Rust job: fmt, clippy, tests, upgrade test (`rust`) | When a changed file can affect the workspace (skipped for `app/` outside `app/src-tauri`, `ios/`, `mac/`, `apple/` and `docs/` only) | Every commit |
 | Desktop app: build, unit tests, packaging and plugin scripts, API check (`desktop-app`) | Every pull request | Every commit |
-| Desktop app: browser suite (`npm run e2e`) | Run the touched specs locally before opening the pull request (see `AGENTS.md`) | Every commit, after the other `desktop-app` steps |
+| Desktop app: browser suite (`npm run e2e`, `browser.yml`) | Run the touched specs locally before opening the pull request (see `AGENTS.md`) | When `app/` or the workflow changes |
 | Desktop app: `app/src-tauri` fmt, clippy, tests | When `app/src-tauri/` or `crates/quark-client/` changed | Every commit |
 | Terraform (`terraform`) | When its paths change | When its paths change |
-| iOS, Mac, images, release dry run | — | When their paths change (release: the `packaging/`, `mac/scripts/` or workflow paths) |
+| iOS, Mac, release dry run | — | When their paths change (release: the `packaging/`, `mac/scripts/` or workflow paths) |
+| Images (`images.yml`) | — | Every push to `main` (no path filter on main) |
 
-To run a heavy one by hand on a branch, open the workflow in the Actions tab, choose **Run workflow**, pick the branch and run it: iOS, Mac, Images and Release all take a manual run (Release's `sign` input defaults to off, so it stays an unsigned dry run). The browser suite has no manual run: run it locally with `cd app && npm run e2e`.
+To run a heavy one by hand on a branch, open the workflow in the Actions tab, choose **Run workflow**, pick the branch and run it: Browser, iOS, Mac, Images and Release all take a manual run (Release's `sign` input defaults to off, so it stays an unsigned dry run).
 
 ## Build sizes
 
