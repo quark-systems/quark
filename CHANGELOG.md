@@ -57,6 +57,8 @@ page lists every merged pull request.
   "this Mac": it may be a Linux server.
 - Quark Cloud on EKS adds a machine when a runtime or worker host finds no room, up to `worker_max_nodes`, and removes
   one that has been empty for 10 minutes. Until now it stayed at the number of warm machines, however full they were.
+- A worker's work is saved within seconds of the end of each turn, also right after its host woke. When a crash of the
+  host may have undone the newest work, the worker's conversation says so where it happened.
 - A worker host that only waits for a machine with room is no longer reset and replaced as if it were broken. It says
   what it waits for, and starts once there is room.
 - Cancelling or clearing a worker works while its worker host is asleep. Cancel takes effect at once, and Clear wakes the

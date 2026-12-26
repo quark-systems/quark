@@ -8,8 +8,9 @@ import type { CompactionSettings } from "./settings";
 /**
  * `compaction`: the harness compacted the conversation here; `text` says who and at what size, and
  * `compaction` the same as data. `compaction_summary`: the summary it left, as Markdown, right after.
+ * `notice`: something Quark says about the conversation, not part of it.
  */
-export type TranscriptRole = "user" | "assistant" | "thinking" | "tool_call" | "tool_result" | "compaction" | "compaction_summary";
+export type TranscriptRole = "user" | "assistant" | "thinking" | "tool_call" | "tool_result" | "compaction" | "compaction_summary" | "notice";
 /** What the harness's log recorded about a compaction; fields it does not record are absent. */
 export interface CompactionInfo {
   /** The harness by its display name: "Claude Code", "Kiro". */

@@ -33,6 +33,13 @@ describe("groupTurns", () => {
     expect(g[2].parts.map((p) => p.kind)).toEqual(["text"]);
   });
 
+  it("shows a notice between turns, and never as the agent working", () => {
+    const g = groupTurns([item("user"), item("assistant", { text: "Done." }), item("notice", { text: "It crashed." })]);
+    expect(g.map((t) => t.notice?.text)).toEqual([undefined, "It crashed."]);
+    expect(g[1].live).toBe(false);
+    expect(groupTurns([item("user"), item("notice"), item("tool_call")])[2].parts).toHaveLength(1);
+  });
+
   it("attaches a compaction's summary to it and keeps the reply after it a message", () => {
     const summary = "## Overview\nCoordinator.\n## Goal\nShip.";
     const g = groupTurns([

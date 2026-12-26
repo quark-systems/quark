@@ -10,6 +10,7 @@ import { compactedSince } from "./compaction";
 import { useScrollAnchor } from "./hooks";
 import { Icon } from "./Icon";
 import { placePending, PendingPrompt } from "./pending";
+import { NoticeRow } from "./NoticeRow";
 import { TurnView } from "./Turn";
 import { breakLabel, groupTurns } from "./turns";
 import "./transcript.css";
@@ -94,7 +95,9 @@ export function Transcript({ items, agent, actions = false, project, children, e
               {label && <div className="tx-break" role="separator"><span>{label}</span></div>}
               {t.compaction
                 ? <CompactionCard compaction={t.compaction} summary={t.summary} />
-                : <TurnView turn={t} />}
+                : t.notice
+                  ? <NoticeRow notice={t.notice} />
+                  : <TurnView turn={t} />}
             </React.Fragment>
           );
         })}
