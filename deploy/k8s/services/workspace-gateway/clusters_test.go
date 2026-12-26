@@ -596,6 +596,17 @@ func TestAnAnswerWaitsForTheClusterToWake(t *testing.T) {
 		t.Fatalf("resumes %d, answers %d, starting %d", resumes, answers, starting)
 	}
 
+	// One that arrives during another's wake finds the actor running and quarkd still starting: it waits too.
+	mu.Lock()
+	starting = 2
+	mu.Unlock()
+	if w := send(f, hold); w.Code != 200 {
+		t.Fatalf("during another wake: %d %s", w.Code, w.Body)
+	}
+	if _, resumes := wk.counts(); resumes != 1 || answers != 2 || starting != 0 {
+		t.Fatalf("during another wake: resumes %d, answers %d, starting %d", resumes, answers, starting)
+	}
+
 	// Without X-Quark-Wake nothing wakes, however long it would wait.
 	f = newClusterFixture(t, 200)
 	wk = newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)

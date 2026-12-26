@@ -824,7 +824,8 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 	page := wantsPage(r)
 	mayWake := page || r.Header.Get(wakeHeader) == "1"
 	ok, asleep, wk := c.g.check(r.Context(), ref, mayWake)
-	if wait := preferredWait(r); wait > 0 && mayWake && !page && !ok {
+	// The actor of a Cluster that another request is waking runs before quarkd in it answers, so running is not enough.
+	if wait := preferredWait(r); wait > 0 && mayWake && !page && !(ok && c.answers(r.Context(), dp, ref)) {
 		wk, ok = c.waitAwake(r.Context(), dp, ref, wait-time.Since(arrived), wk)
 	}
 	if asleep {

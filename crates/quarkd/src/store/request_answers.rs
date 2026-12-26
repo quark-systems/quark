@@ -15,12 +15,13 @@ pub struct RequestAnswer {
 }
 
 impl Store {
-    /// The answer kept under `key`.
-    pub fn request_answer(&self, key: &str) -> Result<Option<RequestAnswer>> {
+    /// The answer kept under `key`, unless it was made before `expired`.
+    pub fn request_answer(&self, key: &str, expired: &str) -> Result<Option<RequestAnswer>> {
         self.read(|c| {
             Ok(c.query_row(
-                "SELECT fingerprint, status, body FROM request_answers WHERE key = ?1",
-                [key],
+                "SELECT fingerprint, status, body FROM request_answers
+                 WHERE key = ?1 AND created_at >= ?2",
+                [key, expired],
                 |r| {
                     Ok(RequestAnswer {
                         fingerprint: r.get(0)?,
@@ -59,5 +60,37 @@ impl Store {
             )?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_expired_answer_is_no_answer_and_makes_room_for_a_new_one() {
+        let store = Store::open_in_memory().unwrap();
+        let answer = |body: &str| RequestAnswer {
+            fingerprint: "f".into(),
+            status: 200,
+            body: body.into(),
+        };
+        let (past, future) = ("2000-01-01T00:00:00Z", "9999-01-01T00:00:00Z");
+        store
+            .keep_request_answer("k", &answer("one"), past)
+            .unwrap();
+        assert_eq!(
+            store.request_answer("k", past).unwrap(),
+            Some(answer("one"))
+        );
+        // Nothing swept it yet, but its time is over.
+        assert_eq!(store.request_answer("k", future).unwrap(), None);
+        store
+            .keep_request_answer("k", &answer("two"), future)
+            .unwrap();
+        assert_eq!(
+            store.request_answer("k", past).unwrap(),
+            Some(answer("two"))
+        );
     }
 }

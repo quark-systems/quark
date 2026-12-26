@@ -15,7 +15,7 @@
 //!   repeat run again: a message twice is better than a message lost.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{MatchedPath, Request, State};
@@ -47,30 +47,19 @@ const KEY_MAX: usize = 128;
 /// The largest request and answer handled, as axum's own limit for JSON bodies.
 const BODY_MAX: usize = 2 * 1024 * 1024;
 
+/// One lock per key being worked on. Every listener has a router of its own
+/// (loopback, public, hosted) over the one store, so this is the process's.
+static AT_WORK: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Mutex::default);
+
 #[derive(Clone)]
 pub(super) struct Idempotency {
     store: Arc<Store>,
-    /// One lock per key being worked on.
-    at_work: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
 }
 
 impl Idempotency {
     pub(super) fn new(store: Arc<Store>) -> Self {
-        Self {
-            store,
-            at_work: Arc::default(),
-        }
-    }
-
-    fn lock_of(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut at_work = self.at_work.lock().unwrap_or_else(|e| e.into_inner());
-        at_work.retain(|_, l| l.strong_count() > 0);
-        if let Some(l) = at_work.get(key).and_then(Weak::upgrade) {
-            return l;
-        }
-        let l = Arc::new(tokio::sync::Mutex::new(()));
-        at_work.insert(key.to_string(), Arc::downgrade(&l));
-        l
+        Self { store }
     }
 
     async fn run(self, key: String, req: Request, next: Next) -> Result<Response, ApiError> {
@@ -84,10 +73,13 @@ impl Idempotency {
         })?;
         let fingerprint = fingerprint(parts.uri.path(), &body);
 
-        let lock = self.lock_of(&key);
+        let lock = lock_of(&key);
         let _held = lock.lock().await;
-        let (store, k) = (self.store.clone(), key.clone());
-        if let Some(kept) = blocking(move || store.request_answer(&k)).await? {
+        let expired = (time::OffsetDateTime::now_utc() - KEPT)
+            .format(&Rfc3339)
+            .expect("UTC formats");
+        let (store, k, since) = (self.store.clone(), key.clone(), expired.clone());
+        if let Some(kept) = blocking(move || store.request_answer(&k, &since)).await? {
             return replay(kept, &fingerprint);
         }
 
@@ -104,9 +96,6 @@ impl Idempotency {
             status: parts.status.as_u16(),
             body: body.to_vec(),
         };
-        let expired = (time::OffsetDateTime::now_utc() - KEPT)
-            .format(&Rfc3339)
-            .expect("UTC formats");
         // The work is done: failing to note that must not read as a failure,
         // which would have the client send it again.
         let store = self.store.clone();
@@ -115,6 +104,17 @@ impl Idempotency {
         }
         Ok(Response::from_parts(parts, Body::from(body)))
     }
+}
+
+fn lock_of(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut at_work = AT_WORK.lock().unwrap_or_else(|e| e.into_inner());
+    at_work.retain(|_, l| l.strong_count() > 0);
+    if let Some(l) = at_work.get(key).and_then(Weak::upgrade) {
+        return l;
+    }
+    let l = Arc::new(tokio::sync::Mutex::new(()));
+    at_work.insert(key.to_string(), Arc::downgrade(&l));
+    l
 }
 
 /// The middleware: see the module docs.
