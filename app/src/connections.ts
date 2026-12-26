@@ -221,18 +221,31 @@ export function addressId(address: string): string {
 }
 
 /**
- * A typed quarkd address as the app keeps it, or why it can't be one. Plain http is only for
- * this computer: the desktop app refuses it elsewhere, and a token must not travel over it.
+ * Whether `hostname` is a machine's full name on a Tailscale network, `<machine>.<tailnet>.ts.net`.
+ * Tailscale encrypts everything sent to it, so plain http is safe there. Its short name or
+ * 100.x address can't be told from another network's, so those don't count. The desktop app's
+ * content security policy (tauri.conf.json) and Info.plist allow the same names.
  */
-export function parseAddress(typed: string): { address: string } | { problem: string } {
+function onTailnet(hostname: string): boolean {
+  return /^[^.]+\.[^.]+\.ts\.net$/.test(hostname);
+}
+
+/**
+ * A typed address as the app keeps it, or why it can't be one. Plain http is only for this
+ * computer and, for a quarkd, a Tailscale name: the desktop app refuses it elsewhere, and a
+ * token must not travel over it. Quark Cloud's sign-in always needs https away from this computer.
+ */
+export function parseAddress(typed: string, kind: "cloud" | "address" = "address"): { address: string } | { problem: string } {
   const text = typed.trim();
   if (!text) return { problem: "Enter an address." };
   let u: URL;
   try { u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : (/^(localhost|127\.0\.0\.1)([:/]|$)/i.test(text) ? "http://" : "https://") + text); }
   catch { return { problem: "That isn't an address. It looks like https://quark.example.com." }; }
   if (u.protocol !== "https:" && u.protocol !== "http:") return { problem: "The address starts with https://." };
-  if (u.protocol === "http:" && !/(^|\.)localhost$/.test(u.hostname) && u.hostname !== "127.0.0.1") {
-    return { problem: "Use https:// for an address that isn't on this computer." };
+  const here = /(^|\.)localhost$/.test(u.hostname) || u.hostname === "127.0.0.1";
+  if (u.protocol === "http:" && !here && !(kind === "address" && onTailnet(u.hostname))) {
+    return { problem: kind === "cloud" ? "Use https:// for an address that isn't on this computer."
+      : "Use https:// for an address that isn't on this computer. Over Tailscale, http:// works with the machine's full name, ending in .ts.net." };
   }
   return { address: (u.origin + u.pathname).replace(/\/+$/, "") };
 }
