@@ -77,6 +77,10 @@ Restart=on-failure
 RestartSec=2
 # Workers live in the PTY supervisor quarkd starts; let them outlive a quarkd restart.
 KillMode=process
+# Workers run in their own systemd scopes, so under memory pressure
+# systemd-oomd takes a worker's scope first. This keeps quarkd itself
+# out of that choice when the unit is the one that has to give.
+OOMScoreAdjust=-500
 
 [Install]
 WantedBy=default.target

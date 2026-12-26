@@ -97,6 +97,43 @@ The supervisor holds no state the log does not have; its in-memory watch data (s
 
 The tests in `crates/quark-supervisor/tests/lifecycle.rs` drive each of these against real pseudo-terminals, real git worktrees and the SQLite log, with a shell script as the agent.
 
+## Memory pressure: one worker's cgroup
+
+On Linux with a systemd user manager, `quark-ptyd` runs in a transient scope
+of its own (`quark-ptyd-<hash>.scope`, `systemd-run --user --scope
+--collect`), and every PTY session gets one too (`quark-session-<pid>-<n>.scope`).
+quarkd, ptyd and every worker used to share `quarkd.service`'s cgroup, so
+systemd-oomd killing that cgroup took quarkd, ptyd and every worker at once.
+Now a memory kill takes one worker's scope, and a restart of
+`quarkd.service` cannot take ptyd or workers with it (`KillMode=process`
+already kept the direct children; the scope keeps the rest).
+
+`systemd-run --scope` is used, not the D-Bus `StartTransientUnit` API: it
+forks, waits for the program and returns its exit code, so the supervisor's
+existing child-waiting, exit codes, signals and kill paths keep working, and
+the program still gets its own session and controlling terminal. A scope
+kill signals the program's process group, with `systemctl --user kill` on
+the scope as backup; `--collect` removes the scope once its program exits,
+so stopping, parking and recovering a worker leaves no empty scope. A scope
+killed externally (for example by systemd-oomd) ends the session exactly
+like a crash: the supervision pass recovers or fails that one worker, and
+the others are untouched.
+
+`systemd-run --user` finds the user manager through
+`$XDG_RUNTIME_DIR/systemd/private` when `DBUS_SESSION_BUS_ADDRESS` is
+`disabled:` (as a self-hosted quarkd sets it, so `gh` never waits on a
+locked keyring), and it inherits the caller's environment, so workers get
+no session bus they did not have. Without systemd (containers, no user bus,
+macOS) or when a scope cannot be made, sessions start exactly as before,
+with one warning; every systemd call is time-limited and a failed probe is
+cached, so isolation never fails or delays a launch.
+
+Scopes cannot take `OOMScoreAdjust` on systemd 249 (`systemd-run` rejects
+it for `--scope`), so quarkd's own protection is its unit: the WSL
+installer sets `OOMScoreAdjust=-500` on `quarkd.service`, and a
+self-hosted service can add the same drop-in. See
+[Build from source](../getting-started/build-from-source.md#running-quarkd-as-a-systemd-user-service-linux).
+
 ## What each agent's workers get
 
 Whichever of the six main agents a worker runs on, it gets the same from Quark: Quark's tools (the `quark` MCP server at `QUARK_MCP_URL`), a signal when each turn ends, its conversation in the app, a resumed conversation after a restart, and a nudge when it stops on an error that passes by itself. `every_main_agents_workers_get_the_same_from_quark` (`quarkd/src/native.rs`) fails when one of them lacks any of these.
