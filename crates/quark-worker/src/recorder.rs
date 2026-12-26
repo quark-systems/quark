@@ -131,19 +131,21 @@ impl Recorder {
         request_id: &str,
         decision: &str,
     ) {
-        self.pending_permission_answers
-            .lock()
-            .unwrap()
-            .insert(
-                (task.clone(), generation.to_string(), request_id.to_string()),
-                decision.to_string(),
-            );
+        self.pending_permission_answers.lock().unwrap().insert(
+            (task.clone(), generation.to_string(), request_id.to_string()),
+            decision.to_string(),
+        );
     }
 
     /// The answer waiting for `(task, generation, request_id)`, if any.
     /// Not consumed: the plugin reads it, replies to the harness, and the
     /// harness's own reply event clears it.
-    pub fn permission_answer(&self, task: &TaskId, generation: &str, request_id: &str) -> Option<String> {
+    pub fn permission_answer(
+        &self,
+        task: &TaskId,
+        generation: &str,
+        request_id: &str,
+    ) -> Option<String> {
         self.pending_permission_answers
             .lock()
             .unwrap()
@@ -153,10 +155,11 @@ impl Recorder {
 
     /// Drop the answer waiting for one request, once it has been answered.
     pub fn clear_permission_answer(&self, task: &TaskId, generation: &str, request_id: &str) {
-        self.pending_permission_answers
-            .lock()
-            .unwrap()
-            .remove(&(task.clone(), generation.to_string(), request_id.to_string()));
+        self.pending_permission_answers.lock().unwrap().remove(&(
+            task.clone(),
+            generation.to_string(),
+            request_id.to_string(),
+        ));
     }
 
     /// Where the MCP `artifact` tool publishes.

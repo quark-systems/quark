@@ -2638,15 +2638,19 @@ impl Supervisor {
         };
         self.recorder
             .clear_permission_answer(&env.task, &env.generation, request_id);
-        self.permissions
-            .lock()
-            .unwrap()
-            .remove(&(project.clone(), env.task.clone(), request_id.clone()));
+        self.permissions.lock().unwrap().remove(&(
+            project.clone(),
+            env.task.clone(),
+            request_id.clone(),
+        ));
         let open = self
             .ledger
             .states()
             .get(project, &env.task)
-            .is_some_and(|r| r.open_decisions.contains(&prompt::permission_key(request_id)));
+            .is_some_and(|r| {
+                r.open_decisions
+                    .contains(&prompt::permission_key(request_id))
+            });
         if !open {
             return 0;
         }
@@ -2672,18 +2676,13 @@ impl Supervisor {
     /// was interrupted, or the worker ended, so the harness dropped the
     /// request. Returns how many were closed.
     async fn close_permissions(&self, project: &ProjectId, task: &TaskId) -> usize {
-        let Some(keys): Option<Vec<String>> = self
-            .ledger
-            .states()
-            .get(project, task)
-            .map(|r| {
-                r.open_decisions
-                    .iter()
-                    .filter(|k| prompt::is_permission_key(k))
-                    .cloned()
-                    .collect()
-            })
-        else {
+        let Some(keys): Option<Vec<String>> = self.ledger.states().get(project, task).map(|r| {
+            r.open_decisions
+                .iter()
+                .filter(|k| prompt::is_permission_key(k))
+                .cloned()
+                .collect()
+        }) else {
             return 0;
         };
         self.permissions
@@ -2697,7 +2696,9 @@ impl Supervisor {
                 .await
             {
                 Ok(()) => n += 1,
-                Err(e) => tracing::info!(task = %task, error = %e, "a permission question changes nothing"),
+                Err(e) => {
+                    tracing::info!(task = %task, error = %e, "a permission question changes nothing")
+                }
             }
         }
         n
@@ -2706,10 +2707,11 @@ impl Supervisor {
     /// Whether a harness permission request is open on the task, so
     /// steering would land in the harness's prompt instead of the agent.
     fn has_open_permission(&self, project: &ProjectId, task: &TaskId) -> bool {
-        self.ledger
-            .states()
-            .get(project, task)
-            .is_some_and(|r| r.open_decisions.iter().any(|k| prompt::is_permission_key(k)))
+        self.ledger.states().get(project, task).is_some_and(|r| {
+            r.open_decisions
+                .iter()
+                .any(|k| prompt::is_permission_key(k))
+        })
     }
 
     /// Answer a harness permission request: stash the decision for the
@@ -2756,9 +2758,7 @@ impl Supervisor {
                 (request_id.clone(), prompt::permission(&request_id, true))
             }
         };
-        let decision = prompt
-            .decision(answer)
-            .map_err(CoreError::Invalid)?;
+        let decision = prompt.decision(answer).map_err(CoreError::Invalid)?;
         self.recorder
             .set_permission_answer(task, &g.id, &request_id, decision);
         Ok(format!(

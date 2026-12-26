@@ -267,7 +267,9 @@ mod tests {
         let app = router(rec.clone());
         let get = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
         assert_eq!(
-            send(&app, get("/hooks/t1/g2/permission-answer/per_1")).await.0,
+            send(&app, get("/hooks/t1/g2/permission-answer/per_1"))
+                .await
+                .0,
             StatusCode::NOT_FOUND
         );
         rec.set_permission_answer(&quark_core::TaskId::from("t1"), "g2", "per_1", "reject");
@@ -276,12 +278,16 @@ mod tests {
         assert_eq!(b["decision"], "reject");
         // A replaced generation does not pick up the answer.
         assert_eq!(
-            send(&app, get("/hooks/t1/g1/permission-answer/per_1")).await.0,
+            send(&app, get("/hooks/t1/g1/permission-answer/per_1"))
+                .await
+                .0,
             StatusCode::CONFLICT
         );
         rec.clear_permission_answer(&quark_core::TaskId::from("t1"), "g2", "per_1");
         assert_eq!(
-            send(&app, get("/hooks/t1/g2/permission-answer/per_1")).await.0,
+            send(&app, get("/hooks/t1/g2/permission-answer/per_1"))
+                .await
+                .0,
             StatusCode::NOT_FOUND
         );
     }

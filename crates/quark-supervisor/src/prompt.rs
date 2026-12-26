@@ -78,7 +78,6 @@ impl Prompt {
     pub fn choice(&self, answer: &str) -> Result<usize, String> {
         choose_in(&self.options, answer)
     }
-
 }
 
 /// The index of the choice `answer` names among `options`: its number
@@ -100,7 +99,10 @@ pub fn choose_in(options: &[String], answer: &str) -> Result<usize, String> {
     let rest = a[digits.len()..].trim_start();
     if !digits.is_empty() && (rest.is_empty() || rest.starts_with(['.', ')', ' ', ':'])) {
         let n: usize = digits.parse().map_err(|_| refusal())?;
-        return (1..=options.len()).contains(&n).then(|| n - 1).ok_or_else(|| refusal());
+        return (1..=options.len())
+            .contains(&n)
+            .then(|| n - 1)
+            .ok_or_else(|| refusal());
     }
     let lower = a.to_lowercase();
     if let Some(i) = options.iter().position(|o| o.to_lowercase() == lower) {
@@ -189,8 +191,10 @@ impl PermissionPrompt {
         for (i, o) in self.options.iter().enumerate() {
             q.push_str(&format!("\n{}. {o}", i + 1));
         }
-        q.push_str("\n\nAnswer with the number of the choice (or its label); Quark sends it \
-             to OpenCode.");
+        q.push_str(
+            "\n\nAnswer with the number of the choice (or its label); Quark sends it \
+             to OpenCode.",
+        );
         q
     }
 

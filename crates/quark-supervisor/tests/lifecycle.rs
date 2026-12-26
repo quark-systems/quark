@@ -7,15 +7,15 @@ use std::sync::Arc;
 
 use common::{eventually, git, received, Env};
 use quark_core::session::{SessionBackend, SessionSpec};
-use quark_core::worktree::ReturnOutcome;
 use quark_core::worker::{Transport, WorkerMessage};
+use quark_core::worktree::ReturnOutcome;
 use quark_core::{CoreError, NewEvent, ProjectId, Seq, TaskEvent, TaskId, WorkerProtocol};
-use quark_worker::WorkerIdentity;
 use quark_sessions::pty::PtySupervisor;
 use quark_supervisor::{
     Cause, Conversations, Nudge, Relaunch, SteerStatus, Supervisor, SupervisorEvent,
 };
 use quark_systems::TaskState;
+use quark_worker::WorkerIdentity;
 
 fn ids(task: &str) -> (ProjectId, TaskId) {
     (ProjectId::from("p"), TaskId::from(task))
@@ -1710,9 +1710,13 @@ async fn an_opencode_permission_request_is_asked_and_answered_through_the_plugin
         .answer(&p, &t, "opencode-perm-per_1", "maybe")
         .await
         .is_err());
-    sup.answer(&p, &t, "opencode-perm-per_1", "1").await.unwrap();
+    sup.answer(&p, &t, "opencode-perm-per_1", "1")
+        .await
+        .unwrap();
     assert_eq!(
-        sup.recorder().permission_answer(&t, &g.id, "per_1").as_deref(),
+        sup.recorder()
+            .permission_answer(&t, &g.id, "per_1")
+            .as_deref(),
         Some("once")
     );
     assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::NeedsDecision);
@@ -1723,7 +1727,10 @@ async fn an_opencode_permission_request_is_asked_and_answered_through_the_plugin
         record.state == TaskState::Running && w.steers[0].status() != SteerStatus::Queued
     })
     .await;
-    assert!(sup.recorder().permission_answer(&t, &g.id, "per_1").is_none());
+    assert!(sup
+        .recorder()
+        .permission_answer(&t, &g.id, "per_1")
+        .is_none());
 
     // Without `save` patterns there is no `always`; `2` rejects.
     say(&sup, &g.id, asked("per_2", false)).await;
@@ -1736,9 +1743,13 @@ async fn an_opencode_permission_request_is_asked_and_answered_through_the_plugin
         .answer(&p, &t, "opencode-perm-per_2", "3")
         .await
         .is_err());
-    sup.answer(&p, &t, "opencode-perm-per_2", "2").await.unwrap();
+    sup.answer(&p, &t, "opencode-perm-per_2", "2")
+        .await
+        .unwrap();
     assert_eq!(
-        sup.recorder().permission_answer(&t, &g.id, "per_2").as_deref(),
+        sup.recorder()
+            .permission_answer(&t, &g.id, "per_2")
+            .as_deref(),
         Some("reject")
     );
     say(&sup, &g.id, replied("per_2", "reject")).await;
@@ -1754,7 +1765,9 @@ async fn an_opencode_permission_request_is_asked_and_answered_through_the_plugin
         .await
         .unwrap();
     assert_eq!(
-        sup.recorder().permission_answer(&t, &g.id, "per_3").as_deref(),
+        sup.recorder()
+            .permission_answer(&t, &g.id, "per_3")
+            .as_deref(),
         Some("always")
     );
     say(&sup, &g.id, replied("per_3", "always")).await;
@@ -1827,7 +1840,11 @@ async fn a_worker_ending_while_asking_closes_its_permission_question() {
     pty.input(&g.session, b"/exit\r").await.unwrap();
     eventually("the question closed when the worker ended", async || {
         sup.tick().await.unwrap();
-        !sup.task(&p, &t).unwrap().0.open_decisions.contains("opencode-perm-per_1")
+        !sup.task(&p, &t)
+            .unwrap()
+            .0
+            .open_decisions
+            .contains("opencode-perm-per_1")
     })
     .await;
 }

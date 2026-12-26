@@ -163,7 +163,9 @@ mod tests {
             .await
             .unwrap();
         let env: WorkerEnvelope = log.events()[1].decode().unwrap();
-        assert!(matches!(env.message, WorkerMessage::PermissionReplied { reply, .. } if reply == "once"));
+        assert!(
+            matches!(env.message, WorkerMessage::PermissionReplied { reply, .. } if reply == "once")
+        );
         // A reply the harness never offers is refused, and an asked body
         // without its request is not a message.
         let bad = json!({
@@ -177,8 +179,14 @@ mod tests {
             Err(CoreError::Invalid(_))
         ));
         assert!(matches!(
-            ingest(&rec, &who, "permission_asked", &json!({"tool": "permission_asked"}), None)
-                .await,
+            ingest(
+                &rec,
+                &who,
+                "permission_asked",
+                &json!({"tool": "permission_asked"}),
+                None
+            )
+            .await,
             Err(CoreError::Invalid(_))
         ));
         assert_eq!(log.events().len(), 2);
