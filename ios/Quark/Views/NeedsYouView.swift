@@ -5,7 +5,7 @@ import SwiftUI
 /// Everything that waits on the person, oldest first.
 struct NeedsYouView: View {
     @Environment(LiveQuark.self) private var live
-    /// One Project's only, inside that Project.
+    /// One Project's only, over that Project.
     var project: String?
 
     private var items: [AttentionItem] { live.attention.filter { project == nil || $0.projectId == project } }
@@ -31,7 +31,7 @@ struct NeedsYouView: View {
             }
         }
         .refreshable { await live.readAll() }
-        .navigationTitle(project == nil ? "Needs you" : "")
+        .navigationTitle("Needs you")
     }
 }
 
@@ -46,17 +46,9 @@ private struct AttentionCard: View {
     let item: AttentionItem
     let showsProject: Bool
 
-    private var place: Place {
-        switch item.kind {
-        case .decision: return .decision(item.targetId)
-        case .worker: return .worker(id: item.targetId, title: item.title, project: item.projectId)
-        case .pullRequest, .unknown: return .project(item.projectId)
-        }
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            NavigationLink(value: place) {
+            NavigationLink(value: Place(item)) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         if showsProject { ProjectLabel(id: item.projectId, fallback: item.projectName) }

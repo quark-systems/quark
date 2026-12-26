@@ -55,35 +55,72 @@ private struct ProjectRow: View {
     }
 }
 
-/// One Project: its activity, what needs the person, its coordinator and its workers.
+/// One Project: its coordinator, with what waits on the person at the top, its workers and
+/// its activity.
 struct ProjectView: View {
-    enum Part: String, CaseIterable { case activity = "Activity", needsYou = "Needs you", chat = "Chat", workers = "Workers" }
+    enum Part: String, CaseIterable { case chat = "Chat", workers = "Workers", activity = "Activity" }
 
     @Environment(LiveQuark.self) private var live
     let id: String
-    @State private var part = Part.activity
+    @State private var part = Part.chat
+    @State private var isAnswering = false
+
+    private var asks: [AttentionItem] { live.attention.filter { $0.projectId == id } }
 
     var body: some View {
         Group {
             switch part {
             case .activity: ActivityView(project: id)
-            case .needsYou: NeedsYouView(project: id)
             case .chat: ConversationView(of: .coordinator(project: id))
             case .workers: WorkersView(project: id)
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            Picker("Show", selection: $part) {
-                ForEach(Part.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            VStack(spacing: 0) {
+                Picker("Show", selection: $part) {
+                    ForEach(Part.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(.bar)
+                if let first = asks.first { needsYou(first) }
             }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .background(.bar)
         }
+        .sheet(isPresented: $isAnswering) {
+            NavigationStack {
+                NeedsYouView(project: id)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { isAnswering = false } } }
+                    .withPlaces()
+            }
+            .presentationDetents([.medium, .large])
+            .presentationBackground(Color(.systemBackground)) // glass lets the conversation behind show through its text
+        }
+        .onChange(of: asks.isEmpty) { _, none in if none { isAnswering = false } }
         .navigationTitle(live.project(id)?.name ?? "Project")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .principal) { ProjectLabel(id: id).font(.headline) } }
+    }
+
+    /// What waits on the person here, one tap from an answer.
+    private func needsYou(_ first: AttentionItem) -> some View {
+        Button { isAnswering = true } label: {
+            HStack(spacing: 10) {
+                ToneDot(tone: .needsYou)
+                Text(Prose.inline(first.title)).lineLimit(1)
+                Spacer(minLength: 4)
+                Text(asks.count == 1 ? "Needs you" : "\(asks.count) need you").fontWeight(.semibold).foregroundStyle(.purple).fixedSize()
+                Image(systemName: "chevron.down").imageScale(.small).foregroundStyle(.secondary)
+            }
+            .font(.subheadline)
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .background(.purple.opacity(0.12))
+        .background(.bar)
+        .accessibilityIdentifier("project-needs-you")
     }
 }
 

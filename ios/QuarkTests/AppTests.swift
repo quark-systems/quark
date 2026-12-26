@@ -14,20 +14,27 @@ final class ProseTests: XCTestCase {
     }
 }
 
-final class TurnTests: XCTestCase {
-    func testAnAgentsStepsFoldIntoOne() throws {
+final class TalkRowTests: XCTestCase {
+    func testUpdatesNobodyAnsweredShareARow() throws {
         let items = try JSONDecoder.quark.decode([TranscriptItem].self, from: Data(#"""
-        [{"id":1,"role":"user","text":"Hi","is_error":false,"truncated":false},
-         {"id":2,"role":"thinking","text":"Hm","is_error":false,"truncated":false},
-         {"id":3,"role":"tool_call","text":"{}","tool":{"kind":"shell","title":"Run"},"is_error":false,"truncated":false},
-         {"id":4,"role":"tool_result","text":"out","is_error":false,"truncated":false},
-         {"id":5,"role":"tool_call","text":"{}","tool_name":"Read","is_error":false,"truncated":false},
-         {"id":6,"role":"assistant","text":"Done","is_error":false,"truncated":false},
-         {"id":7,"role":"assistant","text":"","is_error":false,"truncated":false}]
+        [{"id":1,"role":"user","text":"Hi","ts":"2026-12-24T10:00:00Z","is_error":false,"truncated":false},
+         {"id":2,"role":"assistant","text":"Hello","ts":"2026-12-24T10:00:05Z","is_error":false,"truncated":false},
+         {"id":3,"role":"user","text":"Engine note: one","ts":"2026-12-24T10:01:00Z","is_error":false,"truncated":false},
+         {"id":4,"role":"user","text":"Engine note: two","ts":"2026-12-24T10:02:00Z","is_error":false,"truncated":false},
+         {"id":5,"role":"user","text":"Later","ts":"2026-12-24T12:30:00Z","is_error":false,"truncated":false}]
         """#.utf8))
-        let turns = Turn.group(items)
-        XCTAssertEqual(turns.map(\.id), [1, 2, 6])
-        guard case let .steps(steps) = turns[1].kind else { return XCTFail() }
-        XCTAssertEqual(steps.map(\.step), ["Hm", "Run", "Read"])
+        let rows = TalkRow.rows(Turn.group(items))
+        XCTAssertEqual(rows.map(\.id), [1, 3, 5])
+        guard case let .quiet(quiet) = rows[1].kind else { return XCTFail() }
+        XCTAssertEqual(quiet.map(\.id), [3, 4])
+        XCTAssertNil(rows[1].breakBefore)
+        XCTAssertNotNil(rows[2].breakBefore)
+    }
+
+    func testTheDesktopAppsLinksOpenHere() {
+        XCTAssertEqual(Place(link: "#/t/tsk_1", title: "Sort", project: "prj_1"), .worker(id: "tsk_1", title: "Sort", project: "prj_1"))
+        XCTAssertEqual(Place(link: "#/p/prj_2/decisions/dec_1", title: "", project: "prj_1"), .decision("dec_1"))
+        XCTAssertEqual(Place(link: "#/p/prj_2/a/plan", title: "Plan", project: "prj_1"), .artifact(slug: "plan", title: "Plan", project: "prj_2"))
+        XCTAssertNil(Place(link: "#/hosts", title: "", project: "prj_1"))
     }
 }

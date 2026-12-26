@@ -18,6 +18,9 @@ page lists every merged pull request.
   [What is copied, and what a crash can still cost](docs/engine/remote-core.md#durability-d-b).
 - An iPhone and iPad app, to build from source for now (`ios/`): sign in to Quark Cloud, see your projects, answer what
   needs you, talk to coordinators and follow workers. Looking never wakes a sleeping Quark; answering does.
+  A PR with a failed check opens with its checks and a button that asks its worker to fix it; a stopped worker can be
+  relaunched. Conversations show what was said, with the work between folded into a line and what the engine sent,
+  background jobs, decisions, memories, artifacts and started workers as cards.
 - OpenCode workers get Quark's tools, so they report, ask questions and finish as other workers do, and Quark knows when
   they are working and when they are idle. Quark adds the tools for each launch and leaves your OpenCode config and
   permission rules as they are. Checked with OpenCode 2.6.7.

@@ -41,6 +41,8 @@ final class LiveQuark {
     /// Grows when quarkd went back in time or is another one. What was read before then,
     /// and the place to read on from, count for nothing.
     private(set) var epoch = 0
+    /// What was sent since the app opened and arrived, by `Outgoing` id.
+    private(set) var arrived: Set<String> = []
     /// Decisions answered here that quarkd's list may still hold.
     private var answered: Set<String> = []
 
@@ -131,6 +133,8 @@ final class LiveQuark {
 
     func decision(_ id: String) -> Decision? { cache.decisions.first { $0.id == id } }
 
+    func decision(_ number: Int64, project: String) -> Decision? { cache.decisions.first { $0.number == number && $0.projectId == project } }
+
     /// The answer on its way to a decision.
     func answer(to decision: String) -> Outbox.Item? {
         outbox.items.last { $0.out.target == .decision(decision) }
@@ -145,15 +149,20 @@ final class LiveQuark {
 
     // ---- acting ----
 
-    func send(_ target: Outgoing.Target, _ text: String) {
+    /// Sends it, and returns the id it travels under.
+    @discardableResult
+    func send(_ target: Outgoing.Target, _ text: String) -> String? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty else { return nil }
         if case let .decision(id) = target, let old = answer(to: id) { outbox.discard(old.id) }
-        outbox.send(Outgoing(target, text: text, by: home.user.name))
+        let out = Outgoing(target, text: text, by: home.user.name)
+        outbox.send(out)
         lastTouch = Date()
+        return out.id
     }
 
     private func delivered(_ out: Outgoing) {
+        arrived.insert(out.id)
         if case let .decision(id) = out.target { answered.insert(id) }
         switch out.target {
         case let .coordinator(p): bump("chat:\(p)")
