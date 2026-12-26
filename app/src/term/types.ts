@@ -24,14 +24,17 @@ export interface TermAdapter {
 /** Fallback when the stylesheet's `--font-terminal` stack isn't available (tests, early paint). */
 export const TERM_FONT = '"JetBrains Mono", "DejaVu Sans Mono", "Liberation Mono", "Noto Color Emoji", monospace';
 
-/** The bundled fallback for OpenCode's spinner glyphs (U+1FBE6, U+1FBE7), drawn in
- * `spinner.ttf`: no installed font on a headless Linux host covers them. */
+/** The bundled fallback for OpenCode's spinner glyphs, drawn in
+ * `spinner.ttf`: the 17 BLOCK OCTANT characters (U+1CD06–U+1CDCB) and
+ * U+1FBE6/U+1FBE7 that no installed font on a headless Linux host covers.
+ * Every other character OpenCode's spinner styles use is a common block
+ * element or geometric shape, left to the user's fonts. */
 export const SPINNER_FONT = '"Quark Spinner"';
 
 /**
  * Puts the spinner font after every named font in a stack and before its generic
  * `monospace`, so a user's terminal font always wins and the fallback only draws
- * the two glyphs no named font has. Cell width comes from "W", which this font
+ * the glyphs no named font has. Cell width comes from "W", which this font
  * does not contain, so ordinary text keeps its size. */
 export function withSpinnerFont(family: string): string {
   if (family.includes(SPINNER_FONT)) return family;
