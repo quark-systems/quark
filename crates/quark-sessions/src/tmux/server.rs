@@ -231,10 +231,23 @@ impl Server {
         if let Some(cwd) = &spec.cwd {
             c.arg("-c").arg(cwd);
         }
-        for (k, v) in &spec.env {
+        // Secret variables never go in `-e` arguments: tmux has no way to
+        // set a variable without an argument, so a token in `-e` shows in
+        // the tmux client's `ps` line. They go in a private (0600) file
+        // beside the socket instead, which the pane shell sources and
+        // removes before running the program; the file holds only the
+        // secrets, so it is gone the moment the program starts.
+        let (plain, secret) = partition_env(&spec.env);
+        for (k, v) in &plain {
             c.arg("-e").arg(format!("{k}={v}"));
         }
-        c.args(&spec.argv);
+        let argv = if secret.is_empty() {
+            spec.argv.clone()
+        } else {
+            let file = write_secret_env(&self.socket, &secret)?;
+            wrapped_argv(&spec.argv, &file)
+        };
+        c.args(&argv);
         let target = self.output(c, "new-window").await?.trim().to_string();
         if existing {
             self.run(&[
@@ -266,6 +279,85 @@ impl Server {
         c.arg("kill-server");
         let _ = c.output().await;
     }
+}
+
+/// Whether an environment variable's name marks it secret, so it must not
+/// ride in a tmux `-e` argument. Names, not values: a value is secret
+/// exactly when the variable is one of the token/secret variables the
+/// supervisor sets, and any name carrying one of those words is treated
+/// the same way rather than guessed at by value.
+fn is_secret_env(k: &str) -> bool {
+    k.contains("TOKEN")
+        || k.contains("SECRET")
+        || k.contains("API_KEY")
+        || k == "QUARK_WORKER_AUTHORIZATION"
+        || k == "GH_TOKEN"
+        || k == "GITHUB_TOKEN"
+}
+
+fn partition_env(env: &[(String, String)]) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    env.iter()
+        .cloned()
+        .partition(|(k, _)| !is_secret_env(k))
+}
+
+/// One `KEY='value'` assignment per line, single quotes escaped, so the
+/// pane shell can source the file with `.` and read every value exactly.
+fn env_file_content(secret: &[(String, String)]) -> String {
+    secret
+        .iter()
+        .map(|(k, v)| format!("{}='{}'\n", k, v.replace('\'', "'\\''")))
+        .collect()
+}
+
+/// The argv that sources `file` (deleting it first thing) and then runs
+/// `argv`, or the user's shell when `argv` is empty.
+fn wrapped_argv(argv: &[String], file: &Path) -> Vec<String> {
+    let script = if argv.is_empty() {
+        "set -a; . \"$1\"; rm -f -- \"$1\"; exec \"${SHELL:-/bin/sh}\""
+    } else {
+        "set -a; . \"$1\"; rm -f -- \"$1\"; shift; exec \"$@\""
+    };
+    let mut out = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        script.to_string(),
+        "sh".to_string(),
+        file.display().to_string(),
+    ];
+    out.extend(argv.iter().cloned());
+    out
+}
+
+static SECRET_ENV_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Writes `secret` to a fresh 0600 file beside `socket` and returns it.
+fn write_secret_env(socket: &Path, secret: &[(String, String)]) -> Result<PathBuf, ServerError> {
+    let dir = socket.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    for _ in 0..10 {
+        let n = SECRET_ENV_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = dir.join(format!("env-{}-{n}", std::process::id()));
+        #[cfg(unix)]
+        let mut opts = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)?;
+        #[cfg(not(unix))]
+        let mut opts = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)?;
+        use std::io::Write as _;
+        if opts.write_all(env_file_content(secret).as_bytes()).is_ok() {
+            return Ok(file);
+        }
+    }
+    Err(ServerError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not make a private file for secret environment",
+    )))
 }
 
 /// How often, and how far apart, a server that is stopping is asked again.
