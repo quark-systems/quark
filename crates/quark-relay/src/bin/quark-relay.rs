@@ -156,6 +156,7 @@ async fn main() {
                 std::process::exit(2);
             }
             tracing_subscriber_init();
+            tokio::spawn(quark_relay::memory::watch());
             if let Err(e) = quark_relay::accept::run(listen, port).await {
                 eprintln!("quark-relay accept: {e}");
                 std::process::exit(1);

@@ -2209,6 +2209,7 @@ dependencies = [
  "quark-runtime",
  "quark-transcript",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

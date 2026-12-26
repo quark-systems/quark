@@ -99,6 +99,9 @@ page lists every merged pull request.
   earlier, and Quark took it for the same host: old agents ran on with old files, and the next checkpoint replaced the
   newer one on GitHub. Now Quark notices, ends those agents, and starts each worker again from its last checkpoint. A
   checkpoint never overwrites one it doesn't know: that one is kept under `refs/quark/wip-kept/`.
+- One worker's command no longer takes a whole Quark Cloud worker host down with it. When the host is almost out of
+  memory, Quark ends the largest command a worker runs there and tells its agent why; the agent and the other workers
+  carry on.
 - A worker host that runs but lost its connection is no longer put back to an old snapshot. Quark keeps asking for the
   connection, then puts the host to sleep and wakes it, which keeps its work. Pausing a Quark Cloud runtime for a
   snapshot no longer cancels a worker host that is waking up.
