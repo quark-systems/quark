@@ -73,7 +73,6 @@ Environment=PATH=/home/you/.local/bin:/usr/local/bin:/usr/bin:/bin
 Restart=on-failure
 RestartSec=2
 KillMode=process
-OOMScoreAdjust=-500
 
 [Install]
 WantedBy=default.target
@@ -89,13 +88,13 @@ starts, and quarkd puts `quark-ptyd` and every worker session in its own
 transient systemd scope, so a memory kill takes one worker, not all of
 them (see [Supervision](../engine/supervision.md#memory-pressure-one-workers-cgroup)).
 
-`OOMScoreAdjust=-500` makes systemd-oomd pick a worker's build over
-quarkd itself under memory pressure. It is a recommendation, not a
-requirement: Quark works without it, it just loses the tie-break. A
-scope cannot take `OOMScoreAdjust` on systemd 249, so this unit is the
-only place it can go. Do not set `ManagedOOMPreference` instead: on
-systemd 249 it is ignored for cgroups not owned by root, which a user
-service's cgroups are not. Keep `DBUS_SESSION_BUS_ADDRESS=disabled:` on the
+Do not add `OOMScoreAdjust` to the unit, and do not set
+`ManagedOOMPreference`: a user manager cannot lower a process's OOM
+score (checked on systemd 249: the value stays 0), systemd-oomd picks
+whole cgroups by pressure rather than by the kernel OOM score, and
+children inherit the score, so it would protect a worker's build as
+much as quarkd. The scopes are what keep a memory kill to one worker.
+Keep `DBUS_SESSION_BUS_ADDRESS=disabled:` on the
 service when `gh` would otherwise wait on a locked keyring: scope
 creation still works through `$XDG_RUNTIME_DIR/systemd/private`, and
 workers get no session bus they did not have.

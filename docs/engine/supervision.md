@@ -115,7 +115,12 @@ the program still gets its own session and controlling terminal: it runs
 under `setsid -c` inside the scope, because `systemd-run` alone execs it
 in the caller's process group. A scope
 kill signals the program's process group, with `systemctl --user kill` on
-the scope as backup; `--collect` removes the scope once its program exits,
+the scope as backup; `--collect` removes the scope once its program exits.
+Every scope is created with a fixed `--description` (`Quark worker
+session`, `Quark PTY supervisor`): without one systemd uses the whole
+command line as the description and writes it to the journal, and a
+worker's argv holds its complete instructions and a generation id
+that is also its access token.
 so stopping, parking and recovering a worker leaves no empty scope. A scope
 killed externally (for example by systemd-oomd) ends the session exactly
 like a crash: the supervision pass recovers or fails that one worker, and
@@ -130,14 +135,15 @@ macOS) or when a scope cannot be made, sessions start exactly as before,
 with one warning; every systemd call is time-limited and a failed probe is
 cached, so isolation never fails or delays a launch.
 
-Scopes cannot take `OOMScoreAdjust` on systemd 249 (`systemd-run` rejects
-it for `--scope`), so quarkd's own protection is its unit: the WSL
-installer sets `OOMScoreAdjust=-500` on `quarkd.service`, and a
-self-hosted service can add the same drop-in. Do not rely on
-`ManagedOOMPreference` for a user service: on systemd 249 it is ignored
-for cgroups not owned by root, which a user manager's cgroups are not.
-The scopes are the protection; the unit setting is only a tie-break. See
-[Build from source](../getting-started/build-from-source.md#running-quarkd-as-a-systemd-user-service-linux).
+The scopes are the protection, not a score setting. Do not set
+`OOMScoreAdjust` on `quarkd.service` or `ManagedOOMPreference` for a
+user service: a user manager cannot lower a process's OOM score
+(checked on systemd 249: `-p OOMScoreAdjust=-500` leaves
+`/proc/self/oom_score_adj` at 0, and `--scope` rejects the property
+outright), systemd-oomd picks whole cgroups by pressure rather than
+by the kernel OOM score, children inherit the score, and
+`ManagedOOMPreference` is ignored for cgroups not owned by root.
+See [Build from source](../getting-started/build-from-source.md#running-quarkd-as-a-systemd-user-service-linux).
 
 ## What each agent's workers get
 

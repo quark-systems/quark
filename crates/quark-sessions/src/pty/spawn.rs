@@ -75,12 +75,17 @@ pub fn spawn(spec: &SessionSpec, scope: Option<&str>) -> std::io::Result<Spawned
         let mut cmd = match scope.filter(|_| scoped) {
             Some(unit) => {
                 let argv = if super::scope::has_program("setsid") {
-                    let mut argv = super::scope::scope_args(unit);
+                    let mut argv = super::scope::scope_args(unit, "Quark worker session");
                     argv.extend(["setsid".into(), "-c".into(), program.clone()]);
                     argv.extend(args.iter().cloned());
                     argv
                 } else {
-                    super::scope::scope_command(unit, std::path::Path::new(&program), &args)
+                    super::scope::scope_command(
+                        unit,
+                        "Quark worker session",
+                        std::path::Path::new(&program),
+                        &args,
+                    )
                 };
                 let mut cmd = Command::new("systemd-run");
                 cmd.args(argv);

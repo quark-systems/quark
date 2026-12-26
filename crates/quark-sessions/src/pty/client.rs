@@ -74,7 +74,7 @@ impl PtyClient {
         let unit = scoped.then(|| super::scope::ptyd_unit_name(&client.socket));
         let mut cmd = if let Some(unit) = &unit {
             let mut cmd = std::process::Command::new("systemd-run");
-            cmd.args(super::scope::scope_args(unit));
+            cmd.args(super::scope::scope_args(unit, "Quark PTY supervisor"));
             // `systemd-run` execs in the caller's session; `setsid`
             // gives ptyd its own, so it truly outlives quarkd.
             if super::scope::has_program("setsid") {

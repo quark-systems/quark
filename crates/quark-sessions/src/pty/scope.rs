@@ -119,7 +119,7 @@ fn probe() -> bool {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     );
-    let mut args = scope_args(&unit);
+    let mut args = scope_args(&unit, "Quark scope probe");
     args.push("/bin/true".into());
     run_with_timeout("systemd-run", &args, PROBE_TIMEOUT)
         .map(|status| status.success())
@@ -128,19 +128,30 @@ fn probe() -> bool {
 
 /// The argv after `systemd-run` for running a program in a scope.
 /// `--quiet` keeps "Running scope as unit: ..." off the worker's screen.
-pub fn scope_args(unit: &str) -> Vec<String> {
+/// `description` is fixed text with nothing from the program's
+/// arguments: without it systemd uses the whole command line as the
+/// unit's description and writes it to the journal, and a worker's
+/// argv holds its complete instructions and a generation id that is
+/// also its access token.
+pub fn scope_args(unit: &str, description: &str) -> Vec<String> {
     vec![
         "--user".into(),
         "--scope".into(),
         "--collect".into(),
         "--quiet".into(),
         format!("--unit={unit}"),
+        format!("--description={description}"),
     ]
 }
 
 /// The full argv for `systemd-run` running `program <args...>` in `unit`.
-pub fn scope_command(unit: &str, program: &std::path::Path, args: &[String]) -> Vec<String> {
-    let mut argv = scope_args(unit);
+pub fn scope_command(
+    unit: &str,
+    description: &str,
+    program: &std::path::Path,
+    args: &[String],
+) -> Vec<String> {
+    let mut argv = scope_args(unit, description);
     argv.push(program.to_string_lossy().into_owned());
     argv.extend(args.iter().cloned());
     argv
@@ -332,6 +343,7 @@ mod tests {
     fn scope_command_wraps_the_program_and_quietly() {
         let argv = scope_command(
             "quark-session-1-2",
+            "Quark worker session",
             std::path::Path::new("/bin/sh"),
             &["-c".to_string(), "echo hi".to_string()],
         );
@@ -343,11 +355,42 @@ mod tests {
                 "--collect",
                 "--quiet",
                 "--unit=quark-session-1-2",
+                "--description=Quark worker session",
                 "/bin/sh",
                 "-c",
                 "echo hi"
             ]
         );
+    }
+
+    #[test]
+    fn scope_args_always_sets_a_fixed_description() {
+        assert!(scope_args("quark-ptyd-1", "Quark PTY supervisor")
+            .contains(&"--description=Quark PTY supervisor".to_string()));
+    }
+
+    #[test]
+    fn scope_description_never_contains_the_program_arguments() {
+        // A worker's argv holds its instructions and a generation id
+        // that is also its access token; systemd would use the whole
+        // command line as the unit description without --description.
+        let secret = "generation-token-xyz";
+        let argv = scope_command(
+            "quark-session-1-2",
+            "Quark worker session",
+            std::path::Path::new("/bin/sh"),
+            &["-c".to_string(), format!("run --token {secret}")],
+        );
+        let description = argv
+            .iter()
+            .find(|a| a.starts_with("--description="))
+            .expect("scope argv always sets --description");
+        assert_eq!(description, "--description=Quark worker session");
+        assert!(!description.contains(secret));
+        assert!(!description.contains("/bin/sh"));
+        // The program and its arguments come after the description.
+        let desc_pos = argv.iter().position(|a| a == description).unwrap();
+        assert!(argv[desc_pos + 1..].contains(&"/bin/sh".to_string()));
     }
 
     #[test]
