@@ -10,8 +10,9 @@ GET /activity -> {"busy", "waiting", "lastActivity", "nextScheduled", "openWrite
 edit, for idle suspend (idle.go). Any probe failure is a 5xx here, so the gateway never suspends on a bad probe.
 GET /eviction -> {"sigterm"}: when workspace-entrypoint (PID1) last got SIGTERM, unix seconds, 0: never. The gateway
 polls it and sync-suspends the actor before Substrate's 30-minute eviction window runs out (idle.go).
-GET /state-copy?had=<part>[&fresh=1|&check=1] -> what changed in a core's home since that part, as `quarkd state-copy pack`
-writes it: 200 with X-Quark-State-Part, 204: nothing, 409: this home is older than the copy (its sandbox crashed); with check=1 only that.
+GET /state-copy?had=<part>[&fresh=1|&fresh=even-behind|&check=1] -> what changed in a core's home since that part, as `quarkd state-copy pack`
+writes it: 200 with X-Quark-State-Part, 204: nothing, 409: this home is older than the copy (its sandbox crashed); with check=1 only that,
+with fresh=even-behind a part anyway.
 POST /state-copy?to=<part> with a copy's parts -> stops Quark and its agents, makes the home what they say (`quarkd
 state-copy restore`) and has workspace-entrypoint start Quark again. Cores only (statecopy.go).
 GET /tcp/<port>: WebSocket bridge to a loopback port (SSH and workspace ports).
@@ -815,8 +816,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         args = [*STATE_COPY, "pack"]
         if "had" in query:
             args += ["--had", query["had"]]
-        if query.get("fresh") == "1":
+        if "fresh" in query:
             args.append("--fresh")
+        if query.get("fresh") == "even-behind":
+            args.append("--even-behind")
         if query.get("check") == "1":
             args.append("--check")
         try:

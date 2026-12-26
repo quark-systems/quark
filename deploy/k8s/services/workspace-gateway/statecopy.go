@@ -92,6 +92,15 @@ func stateKeyPart(dp, key string) (statePart, bool) {
 	return p, err == nil && p.key(dp) == key
 }
 
+// stateNext is which part a core is asked for (quarkd state_copy.rs Next).
+type stateNext int
+
+const (
+	stateChanges stateNext = iota
+	stateWhole
+	stateWholeEvenBehind // only for a copy that was given up: a core that is behind is restored otherwise
+)
+
 type stateObject struct {
 	key  string
 	size int64
@@ -110,7 +119,7 @@ type stateCore interface {
 	Actor(ctx context.Context, ref actorRef) (*ateapi.Actor, error)
 	StateBehind(ctx context.Context, ref actorRef, had statePart) (bool, error)
 	// PackState: errStateNothing, errStateBehind and errStateUnsupported are answers.
-	PackState(ctx context.Context, ref actorRef, had *statePart, fresh bool) (io.ReadCloser, statePart, error)
+	PackState(ctx context.Context, ref actorRef, had *statePart, next stateNext) (io.ReadCloser, statePart, error)
 	// RestoreState: errStateRefused when the core tried and could not.
 	RestoreState(ctx context.Context, ref actorRef, to statePart, size int64, parts io.Reader) error
 }
@@ -298,9 +307,14 @@ func (s *stateCopies) copy(ctx context.Context, dp string, ref actorRef, c *stat
 	if err := s.look(ctx, dp, c); err != nil {
 		return false, err
 	}
-	gaveUp := c.failed >= stateRestoreTries
-	fresh := gaveUp || c.last != nil && (c.later > max(c.first, stateMinGrowth) || c.last.part+1 >= stateMaxParts)
-	body, at, err := s.core.PackState(ctx, ref, c.last, fresh)
+	what := stateChanges
+	switch {
+	case c.failed >= stateRestoreTries:
+		what = stateWholeEvenBehind
+	case c.last != nil && (c.later > max(c.first, stateMinGrowth) || c.last.part+1 >= stateMaxParts):
+		what = stateWhole
+	}
+	body, at, err := s.core.PackState(ctx, ref, c.last, what)
 	switch {
 	case errors.Is(err, errStateNothing):
 		return false, nil
@@ -613,13 +627,16 @@ func (p *ateProvisioner) StateBehind(ctx context.Context, ref actorRef, had stat
 	return false, err
 }
 
-func (p *ateProvisioner) PackState(ctx context.Context, ref actorRef, had *statePart, fresh bool) (io.ReadCloser, statePart, error) {
+func (p *ateProvisioner) PackState(ctx context.Context, ref actorRef, had *statePart, next stateNext) (io.ReadCloser, statePart, error) {
 	q := url.Values{}
 	if had != nil {
 		q.Set("had", had.String())
 	}
-	if fresh {
+	switch next {
+	case stateWhole:
 		q.Set("fresh", "1")
+	case stateWholeEvenBehind:
+		q.Set("fresh", "even-behind")
 	}
 	resp, err := p.stateCopy(ctx, ref, http.MethodGet, q, 0, nil)
 	if err != nil {

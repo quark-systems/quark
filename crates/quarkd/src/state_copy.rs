@@ -31,7 +31,8 @@
 //! process of its own (`quarkd state-copy`): opening and closing a database
 //! file drops the locks the same process holds on it. Git repositories
 //! and Dolt databases only add data and then move a pointer to it, so
-//! pointers are read first ([`data_last`]). Anything else is as of some
+//! pointers are read first, and their data is looked for after
+//! ([`data_last`]). Anything else is as of some
 //! moment during the read.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,6 +56,8 @@ pub const DIR: &str = "state-copy";
 const STAGED: &str = "restore.";
 /// Files are compared and sent in pieces of this size.
 const CHUNK: usize = 256 * 1024;
+/// How often data that moves while it is read is looked for.
+const DATA_LOOKS: usize = 3;
 /// A file changed this shortly before it was read may change again without
 /// its time showing it: it is read again next time.
 const FRESH: Duration = Duration::from_secs(2);
@@ -164,12 +167,25 @@ enum Entry {
 }
 
 type Entries = BTreeMap<String, Entry>;
+type Paths = BTreeMap<String, Kind>;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Index {
     at: At,
     /// `None` after a restore: the next part starts a new generation.
     entries: Option<Entries>,
+}
+
+/// Which part [`StateCopy::pack`] is to make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// What changed since the copy's last part.
+    Changes,
+    /// Everything, as a new generation.
+    Whole,
+    /// Everything, even from a home that is behind the copy: the copy was
+    /// given up.
+    WholeEvenBehind,
 }
 
 /// What [`StateCopy::pack`] did.
@@ -231,20 +247,21 @@ impl StateCopy {
     }
 
     /// Write to `out` what changed since part `had`, the last one of the
-    /// copy (`None`: there is no copy). `fresh` starts a new generation,
-    /// from this home as it is, even if it is behind the copy. A part is
-    /// preceded by a line saying which it is.
-    pub fn pack(&self, had: Option<At>, fresh: bool, out: impl Write) -> anyhow::Result<Packed> {
+    /// copy (`None`: there is no copy), or everything, as `next` says. A part
+    /// is preceded by a line saying which it is.
+    pub fn pack(&self, had: Option<At>, next: Next, out: impl Write) -> anyhow::Result<Packed> {
         let _one = only_one(&self.home)?;
         // The last part packed, if the copy has it; else the one before.
         let (last, before) = (self.read_index("last.json"), self.read_index("before.json"));
         let newest = last.as_ref().map(|i| i.at);
         let since = match had {
             None => None,
-            Some(had) if !fresh && newest.is_none_or(|n| had > n) => return Ok(Packed::Behind),
+            Some(had) if next != Next::WholeEvenBehind && newest.is_none_or(|n| had > n) => {
+                return Ok(Packed::Behind)
+            }
             Some(had) => [last, before].into_iter().flatten().find(|i| i.at == had),
         };
-        let since = since.filter(|_| !fresh);
+        let since = since.filter(|_| next == Next::Changes);
         let (at, was) = match since {
             Some(Index {
                 at,
@@ -287,16 +304,47 @@ impl StateCopy {
             now: Entries::new(),
             with_database: BTreeSet::new(),
         };
-        let paths = self.scan()?;
-        for gone in was.iter().flatten().filter_map(|(p, e)| {
-            let same_kind = paths.get(p).is_some_and(|kind| *kind == Kind::of(e));
-            (!same_kind).then_some(p)
-        }) {
-            part.record(&Record::Gone { path: gone.clone() })?;
+        let gone = |paths: &Paths, data: bool| -> Vec<Record> {
+            was.iter()
+                .flatten()
+                .filter(|(p, e)| data_last(p) == data && paths.get(*p) != Some(&Kind::of(e)))
+                .map(|(p, _)| Record::Gone { path: p.clone() })
+                .collect()
+        };
+        let mut paths = self.scan(vec![PathBuf::new()])?;
+        paths.retain(|p, _| !data_last(p));
+        for r in gone(&paths, false) {
+            part.record(&r)?;
         }
-        let (first, last): (Vec<_>, Vec<_>) = paths.iter().partition(|(p, _)| !data_last(p));
-        for (path, kind) in first.into_iter().chain(last) {
+        for (path, kind) in &paths {
             self.pack_path(&mut part, path, *kind)?;
+        }
+        // Only now, so that it has what the pointers just read point to. Data
+        // moved while it is read (a repack) is looked for again.
+        let stores: Vec<PathBuf> = paths
+            .iter()
+            .filter(|(p, k)| **k == Kind::Dir && holds_data(p))
+            .map(|(p, _)| p.into())
+            .collect();
+        for look in 0..DATA_LOOKS {
+            let data = self.scan(stores.clone())?;
+            if look == 0 {
+                for r in gone(&data, true) {
+                    part.record(&r)?;
+                }
+            }
+            for (path, kind) in &data {
+                if data_last(path) && !part.now.contains_key(path) {
+                    self.pack_path(&mut part, path, *kind)?;
+                }
+            }
+            let moved = data
+                .keys()
+                .any(|p| data_last(p) && !part.now.contains_key(p));
+            paths.extend(data);
+            if !moved {
+                break;
+            }
         }
         // Gone since the scan. A log left behind would not fit its database.
         for path in was.iter().flat_map(|w| w.keys()) {
@@ -346,10 +394,10 @@ impl StateCopy {
         Ok(Packed::Part(at))
     }
 
-    /// Every path that belongs in the copy.
-    fn scan(&self) -> anyhow::Result<BTreeMap<String, Kind>> {
-        let mut found = BTreeMap::new();
-        for (path, kind) in walk(&self.root, &self.home)? {
+    /// Every path in `dirs`, relative to the root, that belongs in the copy.
+    fn scan(&self, dirs: Vec<PathBuf>) -> anyhow::Result<Paths> {
+        let mut found = Paths::new();
+        for (path, kind) in walk(&self.root, &self.home, dirs)? {
             match path.to_str() {
                 Some(p) => {
                     found.insert(p.to_string(), kind);
@@ -464,11 +512,10 @@ impl Kind {
     }
 }
 
-/// Every path under `root` that belongs in the copy, relative to it, a
-/// directory before what it holds.
-fn walk(root: &Path, home: &Path) -> anyhow::Result<Vec<(PathBuf, Kind)>> {
+/// Every path in `dirs` of `root` that belongs in the copy, relative to
+/// `root`, a directory before what it holds.
+fn walk(root: &Path, home: &Path, mut dirs: Vec<PathBuf>) -> anyhow::Result<Vec<(PathBuf, Kind)>> {
     let mut found = Vec::new();
-    let mut dirs = vec![PathBuf::new()];
     while let Some(dir) = dirs.pop() {
         let full = root.join(&dir);
         let entries = match fs::read_dir(&full) {
@@ -511,6 +558,11 @@ fn data_last(path: &str) -> bool {
     let mut parts = path.split('/').rev();
     let name = parts.next().unwrap_or_default();
     parts.any(|p| p == "objects" || (p == "noms" && name != "manifest"))
+}
+
+/// Whether the directory at `path` holds such data.
+fn holds_data(path: &str) -> bool {
+    matches!(path.rsplit('/').next(), Some("objects" | "noms"))
 }
 
 fn has_sqlite_magic(f: &mut File) -> bool {
@@ -699,7 +751,15 @@ fn remove(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        // Its directory may be a file by now.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(())
+        }
         Err(e) => Err(e),
     }
 }
@@ -809,7 +869,7 @@ pub fn restore(root: &Path, home: &Path, parts: impl Read, to: At) -> anyhow::Re
         None => bail!("no parts to restore"),
     }
     let new: BTreeMap<PathBuf, Kind> = walk_all(staged.path())?;
-    let old = walk(root, home)?;
+    let old = walk(root, home, vec![PathBuf::new()])?;
     // Deepest first, so directories are empty when their turn comes.
     let mut gone: BTreeSet<&PathBuf> = old
         .iter()
@@ -915,7 +975,7 @@ mod tests {
         /// What the gateway does: ask, and keep the answer.
         fn save(&mut self) -> Packed {
             let mut out = Vec::new();
-            let packed = self.copy().pack(self.had, false, &mut out).unwrap();
+            let packed = self.copy().pack(self.had, Next::Changes, &mut out).unwrap();
             if let Packed::Part(at) = packed {
                 if at.part == 0 {
                     self.parts.clear();
@@ -1020,27 +1080,33 @@ mod tests {
         e.write("f", "22");
         let mut out = Vec::new();
         assert_eq!(
-            e.copy().pack(e.had, false, &mut out).unwrap(),
+            e.copy().pack(e.had, Next::Changes, &mut out).unwrap(),
             Packed::Part(at(1, 1))
         );
         // That part never reached the copy: the same is asked for again.
         assert_eq!(
-            e.copy().pack(e.had, false, &mut Vec::new()).unwrap(),
+            e.copy()
+                .pack(e.had, Next::Changes, &mut Vec::new())
+                .unwrap(),
             Packed::Part(at(1, 1))
         );
         assert!(!e.copy().behind(at(1, 1)));
         fs::write(keep("last.json"), snapshot).unwrap();
         assert!(e.copy().behind(at(1, 1)) && !e.copy().behind(at(1, 0)));
         fs::remove_file(keep("before.json")).unwrap();
-        let ask = |had, fresh| e.copy().pack(had, fresh, &mut Vec::new()).unwrap();
-        assert_eq!(ask(Some(at(1, 1)), false), Packed::Behind);
+        let ask = |had, next| e.copy().pack(had, next, &mut Vec::new()).unwrap();
+        assert_eq!(ask(Some(at(1, 1)), Next::Changes), Packed::Behind);
+        assert_eq!(ask(Some(at(1, 1)), Next::Whole), Packed::Behind);
         // A home that lost everything is behind any copy.
         fs::remove_dir_all(e.root().join(".quark").join(DIR)).unwrap();
-        assert_eq!(ask(Some(at(1, 0)), false), Packed::Behind);
+        assert_eq!(ask(Some(at(1, 0)), Next::Changes), Packed::Behind);
         // With no copy at all there is nothing to be behind.
-        assert_eq!(ask(None, false), Packed::Part(at(1, 0)));
+        assert_eq!(ask(None, Next::Changes), Packed::Part(at(1, 0)));
         // The gateway gave the copy up: later than any of its generations.
-        assert_eq!(ask(Some(at(4, 7)), true), Packed::Part(at(5, 0)));
+        assert_eq!(
+            ask(Some(at(4, 7)), Next::WholeEvenBehind),
+            Packed::Part(at(5, 0))
+        );
     }
 
     #[test]
@@ -1165,10 +1231,61 @@ mod tests {
     }
 
     #[test]
+    fn a_repository_copied_while_it_is_committed_to_is_whole() {
+        let mut e = Env::new();
+        let repo = e.root().join("ws");
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "0"]);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for n in 1.. {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    fs::write(repo.join("f"), n.to_string()).unwrap();
+                    git(&repo, &["add", "f"]);
+                    git(&repo, &["commit", "-q", "-m", "n"]);
+                }
+            });
+            let copies: Vec<_> = (0..6)
+                .map(|_| {
+                    e.save();
+                    (e.parts.clone(), e.had.unwrap())
+                })
+                .collect();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            for (parts, to) in copies {
+                let copy = Env::new();
+                copy.restore_from(&parts, to).unwrap();
+                git(
+                    &copy.root().join("ws"),
+                    &["rev-list", "--objects", "--all", "--quiet"],
+                );
+            }
+        });
+    }
+
+    #[test]
     fn pointers_are_read_before_what_they_point_to() {
         assert!(data_last("ws/.git/objects/ab/cdef"));
         assert!(data_last("beads/p/.dolt/noms/vvvv"));
         assert!(!data_last("beads/p/.dolt/noms/manifest"));
         assert!(!data_last("ws/.git/refs/heads/main"));
+        assert!(holds_data("ws/.git/objects") && !data_last("ws/.git/objects"));
     }
 }

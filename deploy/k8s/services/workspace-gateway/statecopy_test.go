@@ -107,15 +107,15 @@ func (f *fakeCore) StateBehind(_ context.Context, _ actorRef, had statePart) (bo
 	return f.behind(had), nil
 }
 
-func (f *fakeCore) PackState(_ context.Context, _ actorRef, had *statePart, fresh bool) (io.ReadCloser, statePart, error) {
+func (f *fakeCore) PackState(_ context.Context, _ actorRef, had *statePart, next stateNext) (io.ReadCloser, statePart, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch {
-	case had != nil && !fresh && f.behind(*had):
+	case had != nil && next != stateWholeEvenBehind && f.behind(*had):
 		return nil, statePart{}, errStateBehind
 	case had == nil:
 		f.at = statePart{f.at.generation + 1, 0}
-	case fresh:
+	case next != stateChanges:
 		f.at = statePart{max(f.at.generation, had.generation) + 1, 0}
 	case f.changed == "":
 		return nil, statePart{}, errStateNothing
@@ -220,6 +220,19 @@ func TestStateCopyStartsOver(t *testing.T) {
 	}
 	if got := r.store.keys(); got != "3.0 3.1 4.0" {
 		t.Fatalf("the last two generations: %s", got)
+	}
+}
+
+// A core that went back just when a new generation is due is restored first, not copied as it is.
+func TestStateCopyRestoresBeforeItStartsOver(t *testing.T) {
+	r := newStateRig()
+	r.look("all")
+	snapshot := r.core.at
+	r.look(strings.Repeat("x", stateMinGrowth+1))
+	r.core.at = snapshot
+	r.look("old")
+	if len(r.core.restored) != 1 || r.store.keys() != "1.0 1.1" {
+		t.Fatalf("%d restores, parts %s", len(r.core.restored), r.store.keys())
 	}
 }
 
@@ -339,7 +352,7 @@ func TestStateCopyEndpoint(t *testing.T) {
 	u, _ := url.Parse(srv.URL)
 	p := &ateProvisioner{pairPort: 8081, pair: &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(u)}}}
 	ctx, ref := context.Background(), clusterRef("dp_a")
-	r, at, err := p.PackState(ctx, ref, &statePart{3, 3}, true)
+	r, at, err := p.PackState(ctx, ref, &statePart{3, 3}, stateWhole)
 	if err != nil || at != (statePart{3, 4}) || asked != "GET fresh=1&had=3.3" {
 		t.Fatalf("%v %v %q", err, at, asked)
 	}
@@ -348,7 +361,7 @@ func TestStateCopyEndpoint(t *testing.T) {
 	}
 	for c, want := range map[int]error{204: errStateNothing, 409: errStateBehind, 404: errStateUnsupported, 500: errStateRefused} {
 		code = c
-		if _, _, err := p.PackState(ctx, ref, nil, false); !errors.Is(err, want) {
+		if _, _, err := p.PackState(ctx, ref, nil, stateChanges); !errors.Is(err, want) {
 			t.Fatalf("%d: %v", c, err)
 		}
 	}

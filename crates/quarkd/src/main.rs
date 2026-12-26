@@ -28,6 +28,9 @@ enum StateCopyCommand {
         /// Start a new generation.
         #[arg(long)]
         fresh: bool,
+        /// Also from a home that is older than the copy, which was given up.
+        #[arg(long, requires = "fresh")]
+        even_behind: bool,
         /// Write nothing: only exit with 4 or 3.
         #[arg(long, requires = "had")]
         check: bool,
@@ -753,16 +756,26 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
             Ok(())
         }
         Command::StateCopy { home, what } => {
-            use quarkd::state_copy::{restore, Packed, StateCopy};
+            use quarkd::state_copy::{restore, Next, Packed, StateCopy};
             let home = home.unwrap_or_else(config::default_home);
             let root = PathBuf::from(std::env::var_os("HOME").context("$HOME is not set")?);
             match what {
-                StateCopyCommand::Pack { had, fresh, check } => {
+                StateCopyCommand::Pack {
+                    had,
+                    fresh,
+                    even_behind,
+                    check,
+                } => {
                     let copy = StateCopy::new(root, home);
+                    let next = match (fresh, even_behind) {
+                        (false, _) => Next::Changes,
+                        (true, false) => Next::Whole,
+                        (true, true) => Next::WholeEvenBehind,
+                    };
                     let packed = match had {
                         Some(had) if check && copy.behind(had) => Packed::Behind,
                         _ if check => Packed::Nothing,
-                        _ => copy.pack(had, fresh, std::io::stdout().lock())?,
+                        _ => copy.pack(had, next, std::io::stdout().lock())?,
                     };
                     match packed {
                         Packed::Part(_) => Ok(()),

@@ -668,6 +668,8 @@ class StateCopyTests(unittest.TestCase):
             (self.dir / "calls").read_text(),
             "state-copy pack --had 1.1\nstate-copy pack --had 1.1 --fresh\n",
         )
+        self.ask("GET", "had=1.1&fresh=even-behind")
+        self.assertIn("pack --had 1.1 --fresh --even-behind\n", (self.dir / "calls").read_text())
         self.ask("GET", "had=1.1&check=1")
         self.assertIn("pack --had 1.1 --check\n", (self.dir / "calls").read_text())
         for says, code in (("nothing", 204), ("behind", 409), ("broken", 500)):
