@@ -524,7 +524,9 @@ cmd_cleanup() {
   done
   if [ -n "$id" ]; then QUARK_VERIFY_RUN=$id; export QUARK_VERIFY_RUN; fi
   local fail=0
-  if [ "$stale" = 1 ] && [ -z "$id" ] && [ -z "${QUARK_VERIFY_RUN:-}" ] && [ ! -f "$base/current" ]; then
+  # --stale is stale-only, always: it must never fall through to the
+  # normal cleanup, which stops the current run even when it is live.
+  if [ "$stale" = 1 ]; then
     cmd_cleanup_stale || fail=1
     exit $fail
   fi
