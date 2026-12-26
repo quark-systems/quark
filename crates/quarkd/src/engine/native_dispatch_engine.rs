@@ -125,7 +125,15 @@ impl DispatchParts {
             hosts: Arc::new(quark_hosts::EventHosts::new(log.clone(), host.clone())),
             log,
             host,
-            classifier: Arc::new(quark_dispatch::SystemOne::default()),
+            // The daemon's own secret store, so a classifier's
+            // `keychain:` credential on Linux resolves the same way
+            // every other secret does (system keyring or sealed file).
+            // On macOS SystemOne keeps reading `security` directly, so
+            // an item the user stored themselves keeps working.
+            classifier: Arc::new(
+                quark_dispatch::SystemOne::default()
+                    .with_secrets(Arc::new(crate::secrets::default_store())),
+            ),
             quota: Arc::new(crate::native_dispatch::quota(config)),
             families: crate::native_dispatch::families(config),
             settings: Settings {
