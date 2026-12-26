@@ -288,6 +288,24 @@ impl quark_supervisor::Secrets for LocalSecrets {
             }
         }
     }
+
+    async fn lookup(&self, service: &str) -> quark_supervisor::Lookup {
+        // Absent means only that this home's record names no such
+        // service. A record naming the keyring that cannot answer is a
+        // failure, not absence: the entry may still be there.
+        let _turn = self.turn.read().await;
+        let record = match self.load() {
+            Ok(r) => r,
+            Err(e) => return quark_supervisor::Lookup::Failed(e),
+        };
+        if !record.secrets.contains_key(service) {
+            return quark_supervisor::Lookup::Absent;
+        }
+        match self.get(service).await {
+            Ok(v) => quark_supervisor::Lookup::Found(v),
+            Err(e) => quark_supervisor::Lookup::Failed(e),
+        }
+    }
 }
 
 #[async_trait]

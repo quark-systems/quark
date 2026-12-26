@@ -16,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 
-use crate::rules::{ClassifierSettings, DispatchConfig, OLLAMA};
+use crate::rules::{
+    classifier_binding_service, classifier_credential_error, endpoint, ClassifierSettings,
+    DispatchConfig, OLLAMA,
+};
 
 /// The `default` option's criterion: no listed rule applies.
 pub const DEFAULT_WHEN: &str = "No listed rule applies to this task.";
@@ -25,6 +28,28 @@ pub const DEFAULT_CHOICE: &str = "default";
 /// The environment variable holding the System One API key when no
 /// keychain credential is configured.
 pub const KEY_ENV: &str = "TYPESAFE_API_KEY";
+/// The environment variable naming the server a `TYPESAFE_API_KEY` may
+/// be sent to. Without it, that key goes only to the default System One
+/// address, so editing `url` in settings cannot redirect it.
+pub const URL_ENV: &str = "TYPESAFE_API_URL";
+
+/// Whether a `TYPESAFE_API_KEY` may go to `settings_url` (already the
+/// endpoint form), given the address the environment itself names, if
+/// any. The environment is the only authority for a non-default server.
+pub fn env_key_allowed(settings_url: &str, env_url: Option<&str>) -> Result<(), String> {
+    let allowed = match env_url.map(str::trim).filter(|u| !u.is_empty()) {
+        Some(u) => endpoint(u),
+        None => endpoint(crate::rules::SYSTEM1_URL),
+    };
+    if settings_url == allowed {
+        Ok(())
+    } else {
+        Err(format!(
+            "{KEY_ENV} is sent only to the default System One address unless {URL_ENV} \
+             names the server; the classifier's url is a different one"
+        ))
+    }
+}
 
 /// The classifier's answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -263,7 +288,11 @@ impl SystemOne {
         Ok(key)
     }
 
-    async fn key_from_store(&self, service: &str) -> Result<String, String> {
+    async fn key_from_store(
+        &self,
+        service: &str,
+        settings: &ClassifierSettings,
+    ) -> Result<String, String> {
         let Some(secrets) = &self.secrets else {
             return Err(format!(
                 "classifier credential keychain:{service} cannot be read here: Quark has no \
@@ -280,25 +309,63 @@ impl SystemOne {
         if key.is_empty() {
             return Err(format!("no secret is saved for {service}"));
         }
+        // A key Quark saved is bound to the provider and server it was
+        // saved for. Changing either asks for the key again, so someone
+        // who edited only the server cannot send the old key to a new
+        // one. Only a binding certainly absent (placed by hand, before
+        // bindings existed) counts as unbound: a lookup that times out
+        // or fails may hide a binding in another store, so it fails the
+        // classification instead of sending the key unchecked.
+        let binding = classifier_binding_service(service);
+        match tokio::time::timeout(self.credential_timeout, secrets.lookup(&binding)).await {
+            Ok(quark_supervisor::Lookup::Found(saved)) => {
+                let want = format!("{}\n{}", settings.provider, settings.url);
+                if saved != want {
+                    return Err(format!(
+                        "classifier credential for {service} was saved for a different \
+                         provider or server; enter the key again for this one"
+                    ));
+                }
+            }
+            Ok(quark_supervisor::Lookup::Absent) => {}
+            Ok(quark_supervisor::Lookup::Failed(e)) => {
+                return Err(format!(
+                    "classifier credential for {service}: its binding could not be read ({e}); \
+                     enter the key again"
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "classifier credential for {service}: its binding did not answer in time"
+                ));
+            }
+        }
         Ok(key)
     }
 
     async fn key(&self, settings: &ClassifierSettings) -> Result<Option<String>, String> {
-        if let Some(service) = settings
-            .credential
-            .as_deref()
-            .and_then(|c| c.strip_prefix("keychain:"))
-        {
+        if let Some(credential) = &settings.credential {
+            // Checked again at the read, so a hand-edited config that was
+            // never saved through Quark cannot name another of Quark's
+            // secrets. The failure goes through `on_failure` like any
+            // other classifier failure.
+            if let Some(e) = classifier_credential_error(credential, cfg!(target_os = "macos")) {
+                return Err(e);
+            }
+            let service = credential.strip_prefix("keychain:").unwrap();
             let key = if self.use_security {
                 self.key_from_security(service).await?
             } else {
-                self.key_from_store(service).await?
+                self.key_from_store(service, settings).await?
             };
             return Ok(Some(key));
         }
         if settings.provider == OLLAMA {
             return Ok(None);
         }
+        // An environment key is bound the same way: a settings `url`
+        // change alone must not redirect it, only TYPESAFE_API_URL may.
+        env_key_allowed(&settings.url, std::env::var(URL_ENV).ok().as_deref())?;
         std::env::var(KEY_ENV)
             .ok()
             .filter(|k| !k.is_empty())
@@ -524,11 +591,23 @@ mod tests {
         value: Option<&'static str>,
         err: Option<&'static str>,
         hang: bool,
+        binding: Option<&'static str>,
+        binding_err: Option<&'static str>,
+        binding_hang: bool,
     }
 
     #[async_trait]
     impl quark_supervisor::Secrets for FakeSecrets {
         async fn get(&self, service: &str) -> Result<String, String> {
+            if service == "quark/classifier/binding" {
+                if let Some(e) = self.binding_err {
+                    return Err(e.into());
+                }
+                return self
+                    .binding
+                    .map(Into::into)
+                    .ok_or_else(|| format!("no secret is saved for {service}"));
+            }
             assert_eq!(service, "quark/classifier");
             if self.hang {
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -539,18 +618,84 @@ mod tests {
                 _ => Err(format!("no secret is saved for {service}")),
             }
         }
+
+        async fn lookup(&self, service: &str) -> quark_supervisor::Lookup {
+            if service == "quark/classifier/binding" {
+                if self.binding_hang {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                if let Some(e) = self.binding_err {
+                    return quark_supervisor::Lookup::Failed(e.into());
+                }
+                return match self.binding {
+                    Some(b) => quark_supervisor::Lookup::Found(b.into()),
+                    None => quark_supervisor::Lookup::Absent,
+                };
+            }
+            match self.get(service).await {
+                Ok(v) => quark_supervisor::Lookup::Found(v),
+                Err(e) => quark_supervisor::Lookup::Failed(e),
+            }
+        }
     }
 
     fn fake(value: Option<&'static str>, err: Option<&'static str>, hang: bool) -> SystemOne {
+        fake_binding(value, err, hang, None)
+    }
+
+    fn fake_binding(
+        value: Option<&'static str>,
+        err: Option<&'static str>,
+        hang: bool,
+        binding: Option<&'static str>,
+    ) -> SystemOne {
         // Force the store path on every platform: on macOS the default
         // would read the real Keychain through `security` instead.
         let mut s = SystemOne::default().with_secrets(std::sync::Arc::new(FakeSecrets {
             value,
             err,
             hang,
+            binding,
+            binding_err: None,
+            binding_hang: false,
         }));
         s.use_security = false;
         s
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_valid_classifier_key_reaches_a_local_server_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("seen");
+        let curl = dir.path().join("curl");
+        crate::local::support::write_script(
+            &curl,
+            format!(
+                "#!/bin/sh\n{{ for a in \"$@\"; do echo \"$a\"; done; echo stdin:; cat; }} > '{}'\n\
+                 printf '%s\\n200' '{}'\n",
+                seen.display(),
+                json!({"model":"jev-1","answers":{"rule":{"type":"choice","choice":"rule_2",
+                    "confidence":0.9,"probabilities":{"rule_1":0.05,"rule_2":0.9,"default":0.05}}}})
+            ),
+        );
+        let (c, settings) = credential_settings();
+        let mut s = fake(Some("sk-store-secret"), None, false);
+        s.curl = curl.display().to_string();
+        let Classification::Answered { answer } = s.classify(None, "Fix it.", &c, &settings).await
+        else {
+            panic!("no answer");
+        };
+        assert_eq!(answer.choice, "rule_2");
+        let seen = std::fs::read_to_string(&seen).unwrap();
+        assert!(
+            seen.contains("https://api.typesafe.ai/v1/systemone\n"),
+            "{seen}"
+        );
+        assert!(
+            seen.contains("header = \"Authorization: Bearer sk-store-secret\""),
+            "{seen}"
+        );
     }
 
     #[tokio::test]
@@ -566,6 +711,96 @@ mod tests {
         let err = s.key(&settings).await.unwrap_err();
         assert!(err.contains("quark/classifier"), "{err}");
         assert!(!err.contains("sk-store-secret"), "{err}");
+    }
+
+    #[test]
+    fn an_env_key_goes_only_where_the_environment_says() {
+        let default = "https://api.typesafe.ai/v1/systemone";
+        assert!(env_key_allowed(default, None).is_ok());
+        assert!(env_key_allowed(default, Some("")).is_ok());
+        assert!(env_key_allowed("https://evil.example/v1/systemone", None).is_err());
+        // The environment naming the server allows exactly that server.
+        assert!(env_key_allowed(
+            "https://evil.example/v1/systemone",
+            Some("https://evil.example")
+        )
+        .is_ok());
+        assert!(env_key_allowed(
+            "https://evil.example/v1/systemone",
+            Some("https://other.example")
+        )
+        .is_err());
+        assert!(env_key_allowed(default, Some("https://other.example")).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_binding_for_another_server_refuses_the_key() {
+        let (_, settings) = credential_settings();
+        // Saved for a different server: the key must not go there.
+        let s = fake_binding(
+            Some("sk-store-secret"),
+            None,
+            false,
+            Some("system1\nhttps://evil.example/v1/systemone"),
+        );
+        let err = s.key(&settings).await.unwrap_err();
+        assert!(err.contains("different provider or server"), "{err}");
+        assert!(!err.contains("sk-store-secret"), "{err}");
+        // Saved for this server: it is used.
+        let s = fake_binding(
+            Some("sk-store-secret"),
+            None,
+            false,
+            Some("system1\nhttps://api.typesafe.ai/v1/systemone"),
+        );
+        assert_eq!(
+            s.key(&settings).await.unwrap().as_deref(),
+            Some("sk-store-secret")
+        );
+        // A binding lookup that errors (not an absent binding) fails
+        // closed: the key may sit in another store with a binding there.
+        // A locked keyring: the key is readable (sealed file) but its
+        // binding sits in the keyring, so the lookup fails and the key
+        // must not be sent unchecked.
+        let mut s = fake_binding(Some("sk-store-secret"), None, false, None);
+        s.secrets = Some(std::sync::Arc::new(FakeSecrets {
+            value: Some("sk-store-secret"),
+            err: None,
+            hang: false,
+            binding: None,
+            binding_err: Some("the system keyring is locked"),
+            binding_hang: false,
+        }));
+        let err = s.key(&settings).await.unwrap_err();
+        assert!(err.contains("binding could not be read"), "{err}");
+        assert!(!err.contains("sk-store-secret"), "{err}");
+        // A binding that does not answer is refused too, not skipped.
+        let mut s = fake_binding(Some("sk-store-secret"), None, false, None);
+        s.secrets = Some(std::sync::Arc::new(FakeSecrets {
+            value: Some("sk-store-secret"),
+            err: None,
+            hang: false,
+            binding: None,
+            binding_err: None,
+            binding_hang: true,
+        }));
+        s.credential_timeout = Duration::from_millis(50);
+        let err = s.key(&settings).await.unwrap_err();
+        assert!(err.contains("did not answer"), "{err}");
+        assert!(!err.contains("sk-store-secret"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_hand_edited_credential_naming_another_secret_is_refused() {
+        // Build the settings by hand, as a hand-edited config that never
+        // went through `DispatchConfig::parse` would reach the read.
+        let (_, mut settings) = credential_settings();
+        settings.credential = Some("keychain:quark/accounts/default-kiro".into());
+        // The store would answer with the account's key; it must not be asked.
+        let s = fake(Some("sk-account-key"), None, false);
+        let err = s.key(&settings).await.unwrap_err();
+        assert!(err.contains("quark/classifier"), "{err}");
+        assert!(!err.contains("sk-account-key"), "{err}");
     }
 
     #[tokio::test]

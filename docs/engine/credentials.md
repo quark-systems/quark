@@ -94,24 +94,32 @@ another machine takes along what is in the file, not what is in the keyring.
 | Host token | an account of a harness with `account.host_token_env` (Claude Code) | `quark/accounts/<id>/host-token` | Accounts › Worker hosts | that variable (`CLAUDE_CODE_OAUTH_TOKEN`) on launches on a worker host, where the account's config directory does not reach |
 | GitHub token | a Project | `quark/projects/<pid>/github-token` | Project Settings › GitHub token | the Project's clones and `gh` on worker hosts |
 | Project secret | a Project | `quark/projects/<pid>/secrets/<id>` | Project Settings › Connections › Secrets | the variable it names, in the Project's workers |
-| Classifier key | the dispatch classifier | any `keychain:<service>` named in `classifier.credential` | macOS: `security add-generic-password` (any account). Linux: no screen yet — see [below](#classifier-credential) | the System-1 call for a `system1` classifier |
+| Classifier key | the dispatch classifier | `quark/classifier` or `quark/classifier/<name>` (Linux; on macOS also any service the user made themselves) | macOS: `security add-generic-password` (any account). Linux: no screen yet — see [below](#classifier-credential) | the System-1 call for a `system1` classifier |
 
 ## Classifier credential
 
 A `classifier.credential` of `keychain:<service>` names a System-1 key by
-service, never the key itself. On macOS it is read with `security
-find-generic-password -s <service> -w`, under any account, so an item the
-user stored themselves keeps working; on Linux it is read through the
-store above (`LocalSecrets`: the keyring when the record names it, else
-the sealed file), through the same `quark_supervisor::Secrets` code the
-supervisor uses for workers. There is no screen or API yet to save a
-classifier key into that store, so on Linux an entry that is not already
-there is refused, and the failure goes through the classifier's normal
-`on_failure` handling — set `TYPESAFE_API_KEY` in quarkd's environment
-instead, or use a credential-free local Ollama classifier. Either way
-the read is time-bounded and never prompts: a locked or unanswering
-keyring is a clear failure naming the service, not a wait, and the
-value never reaches a log, event, API answer or command line.
+service, never the key itself. It may name only `quark/classifier` or a
+name under it, checked exactly (case, spaces and `..` count) when the
+settings are saved and again when the key is read: the store also holds
+`quark/accounts/…`, `quark/projects/…` and `quark/hosts/…`, and a
+classifier must never send one of those to a server of choice. On macOS
+it is read with `security find-generic-password -s <service> -w`, under
+any account, so an item the user stored themselves keeps working, but
+nothing under Quark's own `quark/` names; on Linux it is read through
+the store above (`LocalSecrets`: the keyring when the record names it,
+else the sealed file), through the same `quark_supervisor::Secrets` code
+the supervisor uses for workers. A key saved through Quark is bound to
+the provider and server it was saved for (kept beside it, as
+`<service>/binding`); changing either refuses the key until it is
+entered again, so an editor who changed only the server cannot send the
+old key to a new one. A refused or missing credential goes through the
+classifier's normal `on_failure` handling — set `TYPESAFE_API_KEY` in
+quarkd's environment instead, or use a credential-free local Ollama
+classifier. Either way the read is time-bounded and never prompts: a
+locked or unanswering keyring is a clear failure naming the service, not
+a wait, and the value never reaches a log, event, API answer or command
+line.
 
 ## Worker access tokens
 

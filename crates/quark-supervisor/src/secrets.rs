@@ -21,10 +21,31 @@ pub const HOST_PREFIX: &str = "QUARK_HOST_SECRET_";
 /// The scheme of a Keychain reference.
 pub const KEYCHAIN: &str = "keychain:";
 
+/// The outcome of looking a secret up: found, certainly absent, or the
+/// store could not say. Callers that must fail closed (a classifier's
+/// binding) use [`Secrets::lookup`], never `get`'s error text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    Found(String),
+    Absent,
+    Failed(String),
+}
+
 /// Reads a secret by its Keychain service name.
 #[async_trait]
 pub trait Secrets: Send + Sync {
     async fn get(&self, service: &str) -> Result<String, String>;
+
+    /// Like [`Secrets::get`], but tells an absent entry from a failed
+    /// lookup. The default knows only found or failed, so a caller that
+    /// must distinguish them is safe with any store that does not
+    /// override this.
+    async fn lookup(&self, service: &str) -> Lookup {
+        match self.get(service).await {
+            Ok(v) => Lookup::Found(v),
+            Err(e) => Lookup::Failed(e),
+        }
+    }
 }
 
 /// The reference variable for `var`'s secret in `service`.
