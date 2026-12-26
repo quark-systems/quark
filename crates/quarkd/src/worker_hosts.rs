@@ -1009,7 +1009,7 @@ async fn probe_opencode_config(
     home: &Path,
     socket: &str,
 ) -> quark_core::Result<Option<quark_harness::opencode::ConfigPresence>> {
-    use quark_core::session::{Output, SessionBackend, SessionSpec, TermSize};
+    use quark_core::session::{SessionBackend, SessionSpec, TermSize};
     let sessions = TmuxSessions::with_socket(exec, socket);
     let name = format!("quark-probe-{}", uuid::Uuid::new_v4().simple());
     let spec = SessionSpec {
@@ -1026,40 +1026,31 @@ async fn probe_opencode_config(
         host: None,
     };
     let info = sessions.create(&spec).await?;
-    // A polled screen can end without the pane's exit (a transient
-    // tmux error), so attach again until the exit is seen or the
-    // attempts run out; the pane stays under its name meanwhile.
-    let mut out = String::new();
-    for _ in 0..3 {
-        let mut stream = match sessions.attach(&info.id).await {
-            Ok(stream) => stream,
-            Err(_) => continue,
-        };
-        let read = async {
-            let mut seen = String::new();
-            let mut exited = false;
-            while let Some(chunk) = stream.next().await {
-                match chunk {
-                    Output::Bytes { data } => seen.push_str(&String::from_utf8_lossy(&data)),
-                    Output::Exited { .. } => {
-                        exited = true;
-                        break;
-                    }
-                }
-            }
-            (seen, exited)
-        };
-        match tokio::time::timeout(Duration::from_secs(10), read).await {
-            Ok((seen, true)) => {
-                out.push_str(&seen);
+    // Poll the screen until the pane's two lines show and the pane
+    // has ended; the pane stays under its name (remain-on-exit), so
+    // a screen read that races its exit still sees them.
+    let mut presence = None;
+    for _ in 0..40 {
+        if let Ok(snap) = sessions.snapshot(&info.id).await {
+            if let Some(got) =
+                quark_harness::opencode::parse_config_probe(&String::from_utf8_lossy(&snap.bytes))
+            {
+                presence = Some(got);
                 break;
             }
-            Ok((seen, false)) => out.push_str(&seen),
-            Err(_) => break,
         }
+        let ended = sessions
+            .list()
+            .await
+            .ok()
+            .is_some_and(|all| all.iter().any(|i| i.id == info.id && !i.alive));
+        if ended {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let _ = sessions.kill(&info.id).await;
-    Ok(quark_harness::opencode::parse_config_probe(&out))
+    Ok(presence)
 }
 
 /// Run `quark-relay prepare` on the host and read its answer. An
