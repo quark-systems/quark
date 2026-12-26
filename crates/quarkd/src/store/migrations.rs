@@ -128,7 +128,10 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0080_pull_request_leftovers", additive),
     migration!("0081_task_warning", additive),
     migration!("0082_merge_tells", additive),
+<<<<<<< HEAD
     migration!("0083_task_warnings", additive),
+=======
+>>>>>>> 2a0a47fe (Renumber the host-unasked telling migration to 0084)
     migration!("0084_host_unasked_tells", additive),
 ];
 
