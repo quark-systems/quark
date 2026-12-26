@@ -134,7 +134,7 @@ pub fn by_words(mut all: BTreeMap<String, String>, query: &str, limit: usize) ->
 /// `sh <tools>/quark-memory <key>`, `... <words...>` to search, or no
 /// argument for the list. It is short enough for the brief to name, and
 /// holds no token: the token comes from the worker's environment, sent to
-/// curl as a `--config -` line on standard input (as in the worker hooks),
+/// curl as a `-H @-` header on standard input (as in the worker hooks),
 /// never in curl's arguments. With no token -- a worker launched before
 /// the token existed -- it asks without a header, as before.
 pub const MEMORY_SCRIPT: &str = "\
@@ -152,7 +152,7 @@ else\n\
   for w in \"$@\"; do query=\"$query%20$w\"; done\n\
 fi\n\
 if [ -n \"$QUARK_WORKER_TOKEN\" ]; then\n\
-  printf 'header = \"Authorization: Bearer %s\"\\n' \"$QUARK_WORKER_TOKEN\" | curl -fsS -m 10 --config - \"$url$query\"\n\
+  printf 'Authorization: Bearer %s\\n' \"$QUARK_WORKER_TOKEN\" | curl -fsS -m 10 -H @- \"$url$query\"\n\
 else\n\
   curl -fsS -m 10 \"$url$query\"\n\
 fi\n";
@@ -439,11 +439,11 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let script = format!(
-            "#!/bin/sh\nuse_config=0\nfor a in \"$@\"; do [ \"$a\" = \"--config\" ] && use_config=1; done\n\
+            "#!/bin/sh\nuse_stdin=0; prev=\"\"\nfor a in \"$@\"; do if {{ [ \"$prev\" = \"-H\" ] && [ \"$a\" = \"@-\" ]; }} || {{ [ \"$prev\" = \"--config\" ] && [ \"$a\" = \"-\" ]; }}; then use_stdin=1; fi; prev=\"$a\"; done\n\
              : > \"$CURL_LOG.args\"; for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$CURL_LOG.args\"; done\n\
-             if [ \"$use_config\" = 1 ]; then cat > \"$CURL_LOG.config\"; fi\n\
-             {{ printf 'ARGS\\n'; cat \"$CURL_LOG.args\"; if [ \"$use_config\" = 1 ]; then printf 'STDIN\\n'; cat \"$CURL_LOG.config\"; fi; }} >> \"$CURL_LOG\"\n\
-             if [ \"$use_config\" = 1 ]; then set --; prev=\"\"; while IFS= read -r a; do if [ \"$prev\" = \"--config\" ] && [ \"$a\" = \"-\" ]; then a=\"$CURL_LOG.config\"; fi; set -- \"$@\" \"$a\"; prev=\"$a\"; done < \"$CURL_LOG.args\"; exec {real} \"$@\"; else exec {real} \"$@\" </dev/null; fi\n"
+             if [ \"$use_stdin\" = 1 ]; then cat > \"$CURL_LOG.stdin\"; fi\n\
+             {{ printf 'ARGS\\n'; cat \"$CURL_LOG.args\"; if [ \"$use_stdin\" = 1 ]; then printf 'STDIN\\n'; cat \"$CURL_LOG.stdin\"; fi; }} >> \"$CURL_LOG\"\n\
+             if [ \"$use_stdin\" = 1 ]; then set --; prev=\"\"; while IFS= read -r a; do if [ \"$prev\" = \"-H\" ] && [ \"$a\" = \"@-\" ]; then a=\"@$CURL_LOG.stdin\"; fi; if [ \"$prev\" = \"--config\" ] && [ \"$a\" = \"-\" ]; then a=\"$CURL_LOG.stdin\"; fi; set -- \"$@\" \"$a\"; prev=\"$a\"; done < \"$CURL_LOG.args\"; exec {real} \"$@\"; else exec {real} \"$@\" </dev/null; fi\n"
         );
         let curl = dir.path().join("curl");
         std::fs::write(&curl, script).unwrap();
