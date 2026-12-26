@@ -25,10 +25,8 @@ fn hex(bytes: &[u8]) -> String {
 /// Constant-time equality for hash strings.
 pub fn token_matches(token: &str, expected_hash: &str) -> bool {
     let got = hash_token(token);
-    if got.len() != expected_hash.len() {
-        return false;
-    }
-    let mut diff = 0u8;
+    // No early exit on a mismatch; the length difference is folded in.
+    let mut diff = (got.len() ^ expected_hash.len()) as u8;
     for (a, b) in got.bytes().zip(expected_hash.bytes()) {
         diff |= a ^ b;
     }

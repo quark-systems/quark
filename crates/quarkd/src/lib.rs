@@ -233,6 +233,8 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     let db_path = config.db_path();
     let store =
         Arc::new(Store::open(&db_path).with_context(|| format!("opening {}", db_path.display()))?);
+    // Again now that the store has created its database files.
+    tighten_home(&config.home);
     // Telemetry: off unless the person chose a level (docs/configuration/telemetry.md).
     match quark_telemetry::init(
         &config.home,
