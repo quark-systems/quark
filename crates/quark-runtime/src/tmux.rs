@@ -119,22 +119,31 @@ impl TmuxSessions {
 /// the only env-related word in it -- no value ever appears here.
 /// `use_bash` runs the sourcing through bash when exported
 /// `BASH_FUNC_*` functions ride in `-e`: dash drops them before
-/// `exec`, bash preserves them.
-fn pane_command(argv: &[String], env_file: Option<&str>, use_bash: bool) -> String {
-    let exec = format!("exec {}", quote::line(argv));
+/// `exec`, bash preserves them. That form is separate words for
+/// `new-session` (not one shell string): tmux runs a single command
+/// string through `default-shell /bin/sh`, which drops the functions
+/// before `exec bash` ever starts, while separate words reach bash
+/// directly.
+fn pane_words(argv: &[String], env_file: Option<&str>, use_bash: bool) -> Vec<String> {
     match env_file {
-        None => exec,
-        Some(path) if use_bash => format!(
-            "exec bash -c 'set -a; . \"$1\"; rm -f -- \"$1\"; shift; exec \"$@\"' bash {} {}",
+        None => vec![format!("exec {}", quote::line(argv))],
+        Some(path) if use_bash => {
+            let mut words = vec![
+                "bash".into(),
+                "-c".into(),
+                "set -a; . \"$1\"; rm -f -- \"$1\"; shift; exec \"$@\"".into(),
+                "bash".into(),
+                path.to_string(),
+            ];
+            words.extend(argv.iter().cloned());
+            words
+        }
+        Some(path) => vec![format!(
+            "set -a; . {}; rm -f -- {}; exec {}",
+            quote::word(path),
             quote::word(path),
             quote::line(argv)
-        ),
-        Some(path) => format!(
-            "set -a; . {}; rm -f -- {}; {}",
-            quote::word(path),
-            quote::word(path),
-            exec
-        ),
+        )],
     }
 }
 
@@ -247,7 +256,17 @@ impl SessionBackend for TmuxSessions {
                 }
             }
         };
-        let command = pane_command(&spec.argv, env_file.as_deref(), !via_e.is_empty());
+        // Bash preserves exported functions; /bin/sh drops them. Use
+        // bash only when the host has one, else the function is
+        // unusable anyway and /bin/sh still runs the session.
+        let use_bash = !via_e.is_empty()
+            && env_file.is_some()
+            && self
+                .exec
+                .run(&Cmd::new(["bash", "--version"]))
+                .await
+                .is_ok_and(|o| o.success());
+        let words = pane_words(&spec.argv, env_file.as_deref(), use_bash);
         let cols = spec.size.cols.to_string();
         let rows = spec.size.rows.to_string();
         let cwd = spec.cwd.to_string_lossy().into_owned();
@@ -284,7 +303,7 @@ impl SessionBackend for TmuxSessions {
             args.push("-e".into());
             args.push(format!("{k}={v}"));
         }
-        args.push(command);
+        args.extend(words);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         // Every error path removes the env file first: a lost link or a
         // failed `new-session` must not leave a file holding all of the
@@ -604,30 +623,40 @@ mod tests {
     }
 
     #[test]
-    fn pane_command_carries_no_env_value() {
-        let cmd = pane_command(
+    fn pane_words_carry_no_env_value() {
+        let words = pane_words(
             &["agent".into(), "--flag".into()],
             Some("/tmp/quark-env-1"),
             false,
         );
-        assert!(
-            cmd.starts_with(
-                "set -a; . /tmp/quark-env-1; rm -f -- /tmp/quark-env-1; exec agent --flag"
-            ),
-            "{cmd}"
+        assert_eq!(
+            words,
+            vec!["set -a; . /tmp/quark-env-1; rm -f -- /tmp/quark-env-1; exec agent --flag"]
         );
-        let cmd = pane_command(
+        // Bash form: separate words, so tmux hands them to bash
+        // directly instead of through /bin/sh.
+        let words = pane_words(
             &["bash".into(), "-c".into(), "gh".into()],
             Some("/tmp/quark-env-1"),
             true,
         );
-        assert!(
-            cmd.starts_with(
-                "exec bash -c 'set -a; . \"$1\"; rm -f -- \"$1\"; shift; exec \"$@\"' bash /tmp/quark-env-1 bash -c gh"
-            ),
-            "{cmd}"
+        assert_eq!(
+            words,
+            vec![
+                "bash",
+                "-c",
+                "set -a; . \"$1\"; rm -f -- \"$1\"; shift; exec \"$@\"",
+                "bash",
+                "/tmp/quark-env-1",
+                "bash",
+                "-c",
+                "gh",
+            ]
         );
-        assert_eq!(pane_command(&["agent".into()], None, false), "exec agent");
+        assert_eq!(
+            pane_words(&["agent".into()], None, false),
+            vec!["exec agent"]
+        );
         let content = env_file_content(&[(
             "DATABASE_PASSWORD".to_string(),
             "p'w $HOME `id`\nsecond".to_string(),
@@ -731,18 +760,84 @@ mod tests {
             .iter()
             .find(|c| c.argv.iter().any(|a| a == "new-session"))
             .expect("new-session");
-        let pane = new_session.argv.last().unwrap();
-        // With BASH_FUNC_* present the pane runs through bash, which
+        // With BASH_FUNC_* present the pane runs through bash as
+        // separate words (not one shell string through /bin/sh), which
         // preserves exported functions; the file is still sourced and
         // deleted by the wrapper.
-        assert!(pane.starts_with("exec bash -c 'set -a; . \"$1\""), "{pane}");
-        assert!(pane.contains("/tmp/quark-env-"), "{pane}");
+        let tail = &new_session.argv[new_session.argv.len() - 6..];
+        assert_eq!(tail[0], "bash");
+        assert_eq!(tail[1], "-c");
+        assert_eq!(
+            tail[2],
+            "set -a; . \"$1\"; rm -f -- \"$1\"; shift; exec \"$@\""
+        );
+        assert_eq!(tail[3], "bash");
+        assert!(tail[4].starts_with("/tmp/quark-env-"), "{tail:?}");
+        assert_eq!(tail[5], "agent");
         // The sweep ran before any session command.
         assert!(
             cmds.first()
                 .is_some_and(|c| c.argv.join(" ").contains("quark-env-*")),
             "stale env files are swept first: {cmds:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_bash_window_keeps_the_exported_shim_function() {
+        if std::process::Command::new("tmux")
+            .arg("-V")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+            || !std::path::Path::new("/bin/bash").is_file()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(crate::LocalRuntime::new(HostId::from("local")));
+        let socket = format!("quark-test-{}", std::process::id());
+        let tmux = TmuxSessions::with_socket(rt, &socket);
+        let out_file = dir.path().join("got.txt");
+        let spec = SessionSpec {
+            task: None,
+            name: "shimkeep".into(),
+            cwd: dir.path().to_path_buf(),
+            argv: vec![
+                "bash".into(),
+                "-c".into(),
+                format!(
+                    "gh > {}; printf '%s' \"$MARKER\" >> {}",
+                    out_file.display(),
+                    out_file.display()
+                ),
+            ],
+            env: BTreeMap::from([
+                (
+                    "BASH_FUNC_gh%%".to_string(),
+                    "() { printf 'shim-gh'; }".to_string(),
+                ),
+                ("MARKER".to_string(), "-marker".to_string()),
+            ]),
+            size: TermSize {
+                cols: 100,
+                rows: 30,
+            },
+            host: None,
+        };
+        tmux.create(&spec).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let got = loop {
+            if let Ok(got) = std::fs::read_to_string(&out_file) {
+                if got.len() == "shim-gh-marker".len() {
+                    break got;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "pane never wrote");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(got, "shim-gh-marker");
+        tmux.kill(&SessionId("shimkeep".into())).await.unwrap();
     }
 
     #[tokio::test]

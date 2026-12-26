@@ -279,9 +279,11 @@ impl Server {
         } else {
             let file = write_env_file(&self.socket, &filed)?;
             guard = Some(SecretEnvGuard(file.clone()));
-            // A bash wrapper when exported functions ride in `-e`:
-            // dash drops `BASH_FUNC_*` before `exec`, bash keeps them.
-            wrapped_argv(&spec.argv, &file, !via_e.is_empty())
+            // A bash wrapper when exported functions ride in `-e` and
+            // this machine has bash: dash drops `BASH_FUNC_*` before
+            // `exec`, bash keeps them. Without bash the function is
+            // unusable anyway, so /bin/sh still runs the session.
+            wrapped_argv(&spec.argv, &file, !via_e.is_empty() && bash_available())
         };
         c.args(&argv);
         let target = match self.output(c, "new-window").await {
@@ -342,6 +344,11 @@ fn env_file_content(env: &[(String, String)]) -> String {
     env.iter()
         .map(|(k, v)| format!("{}='{}'\n", k, v.replace('\'', "'\\''")))
         .collect()
+}
+
+/// Whether bash exists on this machine, for the `BASH_FUNC_*` wrapper.
+fn bash_available() -> bool {
+    Path::new("/bin/bash").is_file() || Path::new("/usr/bin/bash").is_file()
 }
 
 /// The argv that sources `file` (deleting it first thing) and then runs
