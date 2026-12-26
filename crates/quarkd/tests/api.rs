@@ -643,6 +643,85 @@ async fn steer_cancel_and_relaunch_reach_the_engine_task() {
     assert_eq!(note, "tests pass; open the PR");
 }
 
+/// [`call`] with an `Idempotency-Key`; also whether the answer was a replay.
+async fn call_keyed(app: &Router, uri: &str, key: &str, body: Value) -> (StatusCode, Value, bool) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header("idempotency-key", key)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let replayed = res.headers().contains_key("idempotent-replayed");
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        replayed,
+    )
+}
+
+#[tokio::test]
+async fn a_message_sent_again_with_its_key_reaches_the_worker_once() {
+    let h = harness().await;
+    let tid = project_with_task(&h, Some("/tmp/quark-ws")).await;
+    let uri = format!("/v1/tasks/{tid}/messages");
+    let hi = json!({"text": "use the new API"});
+
+    // Two at once, as when a phone gives up waiting and tries again.
+    let (a, b) = tokio::join!(
+        call_keyed(&h.app, &uri, "k1", hi.clone()),
+        call_keyed(&h.app, &uri, "k1", hi.clone())
+    );
+    assert_eq!((a.0, b.0), (StatusCode::NO_CONTENT, StatusCode::NO_CONTENT));
+    assert!(a.2 != b.2, "one is the other's answer");
+    assert_eq!(h.engine.writes().len(), 1);
+
+    // Another message is another key, even with the same words.
+    assert!(!call_keyed(&h.app, &uri, "k2", hi.clone()).await.2);
+    assert_eq!(h.engine.writes().len(), 2);
+
+    // A key names one message.
+    let (status, e, _) = call_keyed(&h.app, &uri, "k1", json!({"text": "other"})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(e["error"]["code"], "idempotency_key_reused");
+
+    // A refused one is not kept, so it can be put right and sent again.
+    let (status, _, _) = call_keyed(&h.app, &uri, "k3", json!({"text": " "})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, replayed) = call_keyed(&h.app, &uri, "k3", hi.clone()).await;
+    assert_eq!((status, replayed), (StatusCode::NO_CONTENT, false));
+
+    let (status, _, _) = call_keyed(&h.app, &uri, &"k".repeat(200), hi).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn an_answer_sent_again_with_its_key_is_not_a_conflict() {
+    let h = harness().await;
+    project_with_task(&h, Some("/tmp/quark-ws")).await;
+    h.engine.set_holds(vec![Hold {
+        id: "fix-login:flag".into(),
+        task_id: Some("fix-login".into()),
+        question: "Ship behind a flag?".into(),
+        answer: None,
+        answered_by: None,
+        brief: Default::default(),
+    }]);
+    h.projector.refresh_all().await.unwrap();
+    let (_, open) = call(&h.app, "GET", "/v1/decisions?state=open", None).await;
+    let uri = format!("/v1/decisions/{}:answer", open[0]["id"].as_str().unwrap());
+    let yes = json!({"answer": "Yes", "answered_by": "matt"});
+    let first = call_keyed(&h.app, &uri, "k", yes.clone()).await;
+    assert_eq!((first.0, first.2), (StatusCode::OK, false));
+    let again = call_keyed(&h.app, &uri, "k", yes.clone()).await;
+    assert_eq!(again, (StatusCode::OK, first.1, true));
+    let (status, _) = call(&h.app, "POST", &uri, Some(yes)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
 #[tokio::test]
 async fn answering_a_decision_reaches_the_engine_and_records_who() {
     let h = harness().await;

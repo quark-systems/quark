@@ -57,6 +57,25 @@ func (f *fakeWaker) Resume(context.Context, actorRef) error {
 	return err
 }
 
+// failedWake waits for g to note a failed Resume, which it does just after the fake's done says it returned.
+func failedWake(t *testing.T, g *gateway) wake {
+	t.Helper()
+	for range 500 {
+		g.mu.Lock()
+		w := g.wakes[testRef]
+		g.mu.Unlock()
+		if !w.ended.IsZero() {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	ok, w := g.awake(context.Background(), testRef)
+	if ok || w.err == nil {
+		t.Fatalf("want a failed wake, got ok=%v %+v", ok, w)
+	}
+	return w
+}
+
 func (f *fakeWaker) counts() (states, resumes int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -109,9 +128,9 @@ func TestAwakeFailedResumeShowsErrorAndBacksOff(t *testing.T) {
 	g := wakingGateway(f)
 	g.awake(context.Background(), testRef)
 	<-f.done
-	ok, w := g.awake(context.Background(), testRef)
-	if ok || w.err == nil || !strings.Contains(shortErr(w.err), "no worker has room") {
-		t.Fatalf("want the failure shown, got ok=%v %+v", ok, w)
+	w := failedWake(t, g)
+	if !strings.Contains(shortErr(w.err), "no worker has room") {
+		t.Fatalf("want the failure shown, got %+v", w)
 	}
 	if _, resumes := f.counts(); resumes != 1 {
 		t.Fatalf("within the backoff: want 1 resume, got %d", resumes)
@@ -231,7 +250,7 @@ func TestFullClusterWakeShowsAsAFailure(t *testing.T) {
 	g := wakingGateway(f)
 	g.awake(context.Background(), testRef)
 	<-f.done
-	_, w := g.awake(context.Background(), testRef)
+	w := failedWake(t, g)
 	rec := httptest.NewRecorder()
 	wakingPage(rec, w)
 	body := rec.Body.String()

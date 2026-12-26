@@ -157,7 +157,10 @@ pub async fn update(
     post,
     path = "/v1/side-chats/{id}/messages",
     tag = "side-chats",
-    params(("id" = String, Path, description = "Side chat id")),
+    params(
+        ("id" = String, Path, description = "Side chat id"),
+        ("Idempotency-Key" = Option<String>, Header, description = "Any text made up for this message. Sent again with the same key, it is not repeated: the first answer comes back")
+    ),
     request_body = SideChatAsk,
     responses(
         (status = 202, body = SideChat),

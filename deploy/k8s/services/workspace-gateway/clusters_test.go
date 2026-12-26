@@ -554,6 +554,95 @@ func TestAMessageSentDuringASnapshotIsHeld(t *testing.T) {
 	}
 }
 
+// A phone's answer to a sleeping Cluster is one request: it wakes the Cluster, waits until quarkd there is up (not only
+// the actor), and reaches it once.
+func TestAnAnswerWaitsForTheClusterToWake(t *testing.T) {
+	defer func(d time.Duration) { wakePoll = d }(wakePoll)
+	wakePoll = 5 * time.Millisecond
+	send := func(f *clusterFixture, h map[string]string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/dp/dp_abc/v1/decisions/d1:answer", strings.NewReader(`{"answer":"yes"}`))
+		r.Header.Set("Authorization", "Bearer "+f.token(t, nil))
+		for k, v := range h {
+			r.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		f.c.ServeHTTP(w, r)
+		return w
+	}
+	hold := map[string]string{"X-Quark-Wake": "1", "Prefer": "respond-async, wait=10"}
+
+	f := newClusterFixture(t, 200)
+	var mu sync.Mutex
+	starting, answers := 2, 0
+	f.core.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.URL.Path == "/v1/health" && starting > 0: // workspace-web before quarkd is up
+			starting--
+			w.WriteHeader(http.StatusBadGateway)
+		case r.URL.Path == "/v1/health":
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			answers++
+		}
+	})
+	wk := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	f.c.g.waker = wk
+	if w := send(f, hold); w.Code != 200 {
+		t.Fatalf("held: %d %s", w.Code, w.Body)
+	}
+	if _, resumes := wk.counts(); resumes != 1 || answers != 1 || starting != 0 {
+		t.Fatalf("resumes %d, answers %d, starting %d", resumes, answers, starting)
+	}
+
+	// Without X-Quark-Wake nothing wakes, however long it would wait.
+	f = newClusterFixture(t, 200)
+	wk = newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	f.c.g.waker = wk
+	if w := send(f, map[string]string{"Prefer": "wait=10"}); w.Code != 503 || w.Header().Get("X-Quark-Workspace-Asleep") != "1" {
+		t.Fatalf("no wake asked: %d %v", w.Code, w.Header())
+	}
+	if _, resumes := wk.counts(); resumes != 0 {
+		t.Fatalf("woke it: %d", resumes)
+	}
+
+	// The wait ends with the ordinary "waking" answer, and nothing reached the core: the client sends it again.
+	wk.release = make(chan struct{})
+	if w := send(f, map[string]string{"X-Quark-Wake": "1", "Prefer": "wait=1"}); w.Code != 503 || !strings.Contains(w.Body.String(), "waking") {
+		t.Fatalf("a long wake: %d %s", w.Code, w.Body)
+	}
+	select {
+	case <-f.seen:
+		t.Fatal("reached the core after the client was told to try again")
+	default:
+	}
+	close(wk.release)
+	<-wk.done
+}
+
+func TestPreferredWait(t *testing.T) {
+	for header, want := range map[string]time.Duration{
+		"":                       0,
+		"wait=20":                20 * time.Second,
+		"respond-async, Wait=5":  5 * time.Second,
+		`wait="7"; foo`:          7 * time.Second,
+		"wait=600":               maxWait,
+		"wait=99999999999999999": maxWait,
+		"wait=-1":                0,
+		"wait=soon":              0,
+		"waiting=9":              0,
+	} {
+		r := httptest.NewRequest("POST", "/", nil)
+		if header != "" {
+			r.Header.Set("Prefer", header)
+		}
+		if got := preferredWait(r); got != want {
+			t.Errorf("%q: %v, want %v", header, got, want)
+		}
+	}
+}
+
 // A core keeps only the open internet from a workspace's policy (no user token, Bob or Kiro rules, which are for u-<id>
 // actors), plus its own rules, and GitHub's only when Quark Cloud adds tokens at egress.
 func TestCoreEgressPolicy(t *testing.T) {
