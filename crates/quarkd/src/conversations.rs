@@ -8,9 +8,10 @@
 //! instead of starting over from its brief.
 //!
 //! A host that came back as it was earlier still has a log, older than the
-//! copy. Its clones are marked ([`BEHIND`]) when it is noticed, and until a
-//! marked worker's conversation is put back its log is not copied over the
-//! newer one here.
+//! copy, and may even be of an earlier session. Its clones are marked
+//! ([`BEHIND`]) when it is noticed, and nothing there is copied over the
+//! newer one here until the worker's conversation is put back or it is
+//! started again ([`starting`]).
 //!
 //! IBM Bob (one database for every worker) and Antigravity (one index for
 //! every folder) keep theirs in files shared by the host's workers, which
@@ -43,7 +44,7 @@ const KEEP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// the login's home.
 const PACK: &str = r#"set -e
 if [ -f "$1/.git/$3" ]; then
-  [ "$2" != "$4" ] || { echo behind; exit 0; }
+  [ -z "$4" ] || { echo behind; exit 0; }
   rm -f "$1/.git/$3"
 fi
 state="$(wc -c < "$2" | tr -d ' ')-$(tail -c 4096 "$2" | cksum | tr ' ' -)"
@@ -95,6 +96,16 @@ tar -xzf "$4" -C "$HOME"
 cat "$new" > "$2"
 touch "$2"
 echo restored"#;
+
+/// The worker in `cwd` is about to start: from here on what it logs is its
+/// conversation, whatever the host went back to before.
+pub async fn starting(rt: &dyn Exec, cwd: &Path) -> quark_core::Result<()> {
+    let marker = cwd.join(".git").join(BEHIND).to_string_lossy().into_owned();
+    rt.run(&Cmd::new(["rm", "-f", "--", marker.as_str()]))
+        .await?
+        .check("unmarking the worker's conversation")?;
+    Ok(())
+}
 
 /// What the copy of one worker's conversation is of.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -460,15 +471,17 @@ if [ -n "$p" ]; then echo "{\"found\":true,\"path\":\"$p\"}"; else echo '{"found
         assert_eq!(std::fs::read_to_string(&log).unwrap(), long);
         assert!(sess.join("session.json").exists());
 
-        // Its worker started a new session instead: that one is copied from now on.
-        let new = there.join(".kiro/sessions/h/sess_2");
-        std::fs::create_dir_all(&new).unwrap();
-        let new = new.join("messages.jsonl");
-        std::fs::write(&new, "n\n").unwrap();
+        // Back to when an earlier session was its newest: the copy is of a later one.
+        let old = there.join(".kiro/sessions/h/sess_0");
+        std::fs::create_dir_all(&old).unwrap();
+        let old = old.join("messages.jsonl");
+        std::fs::write(&old, "o\n").unwrap();
         std::fs::write(&marker, "").unwrap();
-        let saved = copies.save(&rt, kiro, &cwd, &new);
-        assert_eq!(saved.await.unwrap(), Saved::Copied);
-        assert!(!marker.exists());
+        let save_old = || copies.save(&rt, kiro, &cwd, &old);
+        assert_eq!(save_old().await.unwrap(), Saved::Behind);
+        // Once its worker starts on that one, it is the one to copy.
+        starting(&rt, &cwd).await.unwrap();
+        assert_eq!(save_old().await.unwrap(), Saved::Copied);
 
         // Nothing is left behind on the host.
         let left = std::fs::read_dir(there.join(".quark")).unwrap().count();

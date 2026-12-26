@@ -339,17 +339,17 @@ impl TranscriptTap {
             reread.remove(source);
             return;
         }
-        batch.entries.retain(|(_, e)| {
-            e.ts.as_deref()
+        let new = |ts: &Option<String>| {
+            ts.as_deref()
                 .and_then(|ts| time::OffsetDateTime::parse(ts, &Rfc3339).ok())
                 .is_some_and(|ts| ts > read_at)
-        });
-        if batch.entries.is_empty() {
-            batch.rate_limit = None;
-            batch.api_error = None;
-            batch.auth_error = None;
-            batch.agent_wrote = false;
-        }
+        };
+        batch.entries.retain(|(_, e)| new(&e.ts));
+        // Each by its own time: a harness can log one without an entry.
+        batch.rate_limit = batch.rate_limit.take().filter(|l| new(&l.ts));
+        batch.api_error = batch.api_error.take().filter(|e| new(&e.ts));
+        batch.auth_error = batch.auth_error.take().filter(|e| new(&e.ts));
+        batch.agent_wrote &= !batch.entries.is_empty();
     }
 
     /// Appends what a read of `path` found and moves its cursor on.
@@ -549,6 +549,17 @@ mod tests {
         tap.leave_out_known(&source, 0, &mut batch);
         assert_eq!(batch.entries.len(), 1);
         assert_eq!(batch.entries[0].1.ts.as_deref(), Some(stamps[1]));
+
+        // A new error logged without an entry still counts, and an old one doesn't.
+        for (ts, kept) in [(stamps[0], false), (stamps[1], true)] {
+            let mut batch = lines(&[]);
+            batch.api_error = Some(ApiError {
+                ts: Some(ts.into()),
+                message: None,
+            });
+            tap.leave_out_known(&source, 0, &mut batch);
+            assert_eq!(batch.api_error.is_some(), kept);
+        }
 
         // Past what had been read, everything is new again.
         let mut batch = lines(&stamps);

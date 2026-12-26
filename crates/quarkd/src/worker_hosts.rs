@@ -877,6 +877,9 @@ impl quark_supervisor::HostPlace for Place {
         folder: &Path,
         env: &BTreeMap<String, String>,
     ) -> quark_core::Result<Option<bool>> {
+        if let Err(e) = crate::conversations::starting(self.exec.as_ref(), folder).await {
+            tracing::warn!(folder = %folder.display(), error = %e, "the worker's conversation won't be copied off its host until it next starts");
+        }
         let req = quark_relay::prepare::Request {
             manifest: manifest.clone(),
             folder: folder.to_path_buf(),
