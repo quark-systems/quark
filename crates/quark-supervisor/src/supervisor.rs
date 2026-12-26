@@ -953,6 +953,15 @@ impl Supervisor {
             Some(h) => Some(self.host_ready(h).await?),
         };
         let generation = uuid::Uuid::new_v4().simple().to_string();
+        // 256 bits of token, in the environment only. Only its hash is
+        // recorded, so a restart can still check it without the log ever
+        // holding the token.
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let token_hash = quark_worker::hash_token(&token);
         let dir = place
             .as_ref()
             .map_or_else(|| self.config.state_dir.clone(), |p| p.state_dir())
@@ -961,6 +970,7 @@ impl Supervisor {
             .join(&generation);
         if place.is_none() {
             std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
+            harden_dirs(&self.config.state_dir, &dir);
         }
         let urls = place.as_ref().map(|p| p.worker_urls());
         let steers: Vec<_> = w.undelivered().cloned().collect();
@@ -1013,6 +1023,7 @@ impl Supervisor {
             inherited: &inherited,
             agent_session: agent_session.as_deref(),
             urls: urls.as_ref().or(self.config.worker_urls.as_ref()),
+            token: Some(&token),
             resume,
         })?;
         if let Some(warning) = &plan.warning {
@@ -1160,6 +1171,7 @@ impl Supervisor {
                 model,
                 effort,
                 agent_session,
+                token_hash: Some(token_hash),
             },
         )
         .await?;
@@ -2652,7 +2664,7 @@ impl Supervisor {
         if !first || record.open_decisions.contains(&p.key) {
             return 0;
         }
-        let envelope = WorkerIdentity::new(env.task.clone(), env.generation.clone()).envelope(
+        let envelope = WorkerIdentity::new(env.task.clone(), env.generation.clone()).via_file().envelope(
             Transport::Hook,
             WorkerMessage::Ask {
                 key: p.key.clone(),
@@ -3631,7 +3643,7 @@ impl Supervisor {
         }
         if let Some(p) = ask.filter(|p| !open(&p.key)) {
             tracing::info!(%task, key = %p.key, "a prompt waits on the worker's screen; asking it");
-            let envelope = WorkerIdentity::new(task.clone(), &g.id).envelope(
+            let envelope = WorkerIdentity::new(task.clone(), &g.id).via_file().envelope(
                 Transport::Screen,
                 WorkerMessage::Ask {
                     key: p.key.clone(),
@@ -3946,7 +3958,7 @@ impl Watch {
     fn new(task: &TaskId, g: &Generation, repo: Option<&Path>) -> Self {
         Self {
             generation: g.id.clone(),
-            status: StatusFile::new(g.status_file(), WorkerIdentity::new(task.clone(), &g.id))
+            status: StatusFile::new(g.status_file(), WorkerIdentity::new(task.clone(), &g.id).via_file())
                 .with_repo(repo.and_then(origin_web_url)),
             screen: 0,
             active_at: Instant::now(),
@@ -4115,9 +4127,34 @@ fn visible(text: &str) -> bool {
 fn write_file(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
+        harden_dirs(dir, dir);
     }
-    std::fs::write(path, text)
+    std::fs::write(path, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
+
+/// Tighten `dir` and the folders below `root` down to it to 0700, so
+/// worker files are readable by the user only. Best effort: an unusual
+/// file system that refuses mode changes keeps the worker going.
+#[cfg(unix)]
+fn harden_dirs(root: &Path, dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if d != root.parent().unwrap_or_else(|| Path::new("")) {
+            let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+        }
+        if d == root { break; }
+        cur = d.parent();
+    }
+}
+#[cfg(not(unix))]
+fn harden_dirs(_root: &Path, _dir: &Path) {}
 
 fn io(path: &Path, e: std::io::Error) -> CoreError {
     CoreError::Backend(format!("{}: {e}", path.display()))

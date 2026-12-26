@@ -385,6 +385,7 @@ mod tests {
             inherited: &Default::default(),
             agent_session: None,
             urls: Some(&urls),
+            token: Some("test-token"),
             resume: false,
         })
         .unwrap();

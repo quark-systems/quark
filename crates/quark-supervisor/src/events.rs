@@ -88,6 +88,13 @@ pub enum SupervisorEvent {
         /// harness that takes one from Quark. Older events leave it out.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_session: Option<String>,
+        /// SHA-256 hex of the generation's access token. Only the hash is
+        /// recorded, so the log can rebuild the check after a restart
+        /// without ever holding the token. Older events leave it out:
+        /// those generations accept their generation id alone, only
+        /// while they are current.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_hash: Option<String>,
     },
     /// A steering message for the task's worker, kept until delivered.
     Steer { id: String, text: String },
