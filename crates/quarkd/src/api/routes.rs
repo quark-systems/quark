@@ -1342,10 +1342,7 @@ pub(crate) async fn answer(
             let id = id.clone();
             db(state, move |s| s.get_decision(&id)).await?
         };
-        let engine_answer = if target
-            .engine_id
-            .starts_with(quark_supervisor::prompt::PERMISSION_KEY_PREFIX)
-        {
+        let engine_answer = if quark_supervisor::prompt::is_permission_hold_id(&target.engine_id) {
             // A harness permission request: send the decision's name,
             // never the prose a framed question is relayed in.
             let engine_answer = permission_engine_answer(&decision, input.answer.trim())?;
@@ -2592,7 +2589,7 @@ mod tests {
     }
 
     #[test]
-    fn a_permission_relay_sends_only_the_chosen_number() {
+    fn a_permission_relay_sends_the_decision_name() {
         let d = framed(&["Allow once", "Allow always", "Reject"]);
         for (answer, want) in [
             ("1", "once"),

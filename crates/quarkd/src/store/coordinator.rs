@@ -118,11 +118,10 @@ impl Store {
                         |r| r.get(0),
                     )
                     .optional()?;
-                if engine_id.as_deref().is_some_and(|id| {
-                    id.rsplit(':')
-                        .next()
-                        .is_some_and(quark_supervisor::prompt::is_permission_key)
-                }) {
+                if engine_id
+                    .as_deref()
+                    .is_some_and(quark_supervisor::prompt::is_permission_hold_id)
+                {
                     let original =
                         quark_supervisor::prompt::permission_original_decisions(&old.question)
                             .or_else(|| {
