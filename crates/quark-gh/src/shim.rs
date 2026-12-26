@@ -11,9 +11,12 @@
 //!
 //! `PATH` alone misses two ways to `gh`, so [`env`] sets more variables:
 //!
-//! - `gh auth setup-git` writes `gh`'s absolute path into git's config. The
-//!   same helpers are given again through `GIT_CONFIG_COUNT`, with the script
-//!   in place of `gh`. Git's config files are not touched.
+//! - `gh auth setup-git` writes `gh`'s absolute path into git's config. A
+//!   `git` script comes first on `PATH` too ([`git_run`]): when git runs, it
+//!   gives the helpers git would read in that directory again through
+//!   `GIT_CONFIG_COUNT`, with the `gh` script in place of `gh`. Git's config
+//!   files are not touched, and a repository's own helpers are read in that
+//!   repository, so they are not overridden by a helper read elsewhere.
 //! - A login shell may set `PATH` anew (Debian's `/etc/profile` does), and
 //!   agents run commands in `bash -lc`. bash then reads the file `BASH_ENV`
 //!   names, which puts the script first again. An interactive bash doesn't
@@ -32,6 +35,9 @@ use crate::{Gate, Gh, Keyring, BUS, NO_BUS};
 pub const COMMAND: &str = "gh-shim";
 /// Runs a command with [`env`] set: `quark-relay gh-env <command...>`.
 pub const ENV_COMMAND: &str = "gh-env";
+/// The first argument the `git` script gives quarkd or `quark-relay`:
+/// `git-shim <shim directory> <git arguments>`.
+pub const GIT_COMMAND: &str = "git-shim";
 const MARK: &str = "# Quark's gh: never waits on a keyring prompt.";
 /// Longest the wrapper looks at the keyring: someone waits for `gh`.
 const LOOK: Duration = Duration::from_secs(2);
@@ -55,7 +61,7 @@ fn quote(p: &Path) -> String {
     format!("'{}'", p.to_string_lossy().replace('\'', r"'\''"))
 }
 
-/// Write the script to `dir`, running `exe`, and the file for bash.
+/// Write the scripts to `dir`, running `exe`, and the file for bash.
 pub fn install(dir: &Path, exe: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let text = format!("#!/bin/sh\n{MARK}\nexec {} {COMMAND} \"$@\"\n", quote(exe));
@@ -66,7 +72,17 @@ pub fn install(dir: &Path, exe: &Path) -> std::io::Result<()> {
          case $PATH in {dir_q}:*) ;; *) PATH={dir_q}:$PATH ;; esac\n"
     );
     script(&dir.join(BASH_FILE), &bash)?;
-    script(&dir.join("gh"), &text)
+    script(&dir.join("gh"), &text)?;
+    // Git by name gets the same treatment as `gh`: [`git_run`] reads the
+    // helpers of the directory it runs in, so a repository's own helpers
+    // are kept, with `gh` replaced by the script above.
+    script(
+        &dir.join("git"),
+        &format!(
+            "#!/bin/sh\n{MARK} git\nexec {} {GIT_COMMAND} {dir_q} \"$@\"\n",
+            quote(exe)
+        ),
+    )
 }
 
 /// Write to `file` a script that runs a command with [`env`] through `exe`,
@@ -96,9 +112,11 @@ fn script(file: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, file)
 }
 
-/// The variables that make `gh` the script in `dir` for a program started
-/// in `cwd`, on top of this process's own.
-pub fn env(dir: &Path, cwd: &Path) -> Vec<(String, String)> {
+/// The variables that make `gh` the script in `dir`, on top of this
+/// process's own, without touching git's helpers. Safe to bake into a
+/// process's environment: a `git` on the `PATH` the scripts put first
+/// ([`git_run`]) reads the helpers of the directory it runs in instead.
+pub fn base_env(dir: &Path) -> Vec<(String, String)> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let rest = std::env::split_paths(&path).filter(|d| d != dir);
     let mut out = Vec::new();
@@ -114,7 +132,17 @@ pub fn env(dir: &Path, cwd: &Path) -> Vec<(String, String)> {
         out.push((OWN_BASH_ENV.into(), own));
     }
     out.push((BASH_ENV.into(), bash));
-    let helpers = through(&helpers(cwd), &gh);
+    out
+}
+
+/// [`base_env`], plus git's helpers as they read in `cwd` with `gh` replaced
+/// by the script. Only for a program starting in `cwd`: the variables
+/// override git's config files, so a helper read in one directory must not
+/// be carried into another.
+pub fn env(dir: &Path, cwd: &Path) -> Vec<(String, String)> {
+    let mut out = base_env(dir);
+    let gh = dir.join("gh");
+    let helpers = through(&helpers(dir, cwd), &gh);
     if !helpers.is_empty() {
         let had: usize = std::env::var("GIT_CONFIG_COUNT")
             .ok()
@@ -138,16 +166,41 @@ pub fn inherited() -> Vec<(String, String)> {
     }
     std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .filter(|(k, _)| {
-            ["PATH", FUNCTION, BASH_ENV, OWN_BASH_ENV].contains(&k.as_str())
-                || k.starts_with("GIT_CONFIG_")
-        })
+        .filter(|(k, _)| ["PATH", FUNCTION, BASH_ENV, OWN_BASH_ENV].contains(&k.as_str()))
         .collect()
 }
 
-/// Git's credential helpers in `cwd`, in the order git takes them.
-fn helpers(cwd: &Path) -> Vec<(String, String)> {
-    let out = Command::new("git")
+/// The first `git` on `PATH` that is not one of Quark's scripts, skipping
+/// `exclude` (the scripts' directory, which may come first).
+fn find_real_git(exclude: &Path) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|d| d != exclude)
+        .map(|d| d.join("git"))
+        .find(|p| is_executable(p) && !is_shim(p))
+}
+
+fn is_executable(p: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+/// Git's credential helpers in `cwd`, in the order git takes them, read with
+/// the real `git` so this does not run through a script again.
+fn helpers(exclude: &Path, cwd: &Path) -> Vec<(String, String)> {
+    let Some(git) = find_real_git(exclude) else {
+        return Vec::new();
+    };
+    let out = Command::new(&git)
         .args(["config", "--null", "--get-regexp"])
         .arg(r"^credential\.(.*\.)?helper$")
         .current_dir(cwd)
@@ -230,6 +283,33 @@ pub async fn run(args: Vec<OsString>) -> i32 {
         cmd.env(BUS, NO_BUS);
         if let Some(help) = gh.help(&t) {
             eprintln!("{help}");
+        }
+    }
+    become_it(cmd)
+}
+
+/// Become the real `git` with `args`, giving it the credential helpers of
+/// the directory it runs in with `gh` replaced by the script in `dir`, so a
+/// helper that runs `gh` does not wait on a keyring prompt. Helpers already
+/// given through `GIT_CONFIG_*` keep their place ahead of these.
+pub fn git_run(dir: &Path, args: Vec<OsString>) -> i32 {
+    let Some(git) = find_real_git(dir) else {
+        eprintln!("git: command not found");
+        return 127;
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
+    let mut cmd = Command::new(&git);
+    cmd.args(&args);
+    let helpers = through(&helpers(dir, &cwd), &dir.join("gh"));
+    if !helpers.is_empty() {
+        let had: usize = std::env::var("GIT_CONFIG_COUNT")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        cmd.env("GIT_CONFIG_COUNT", (had + helpers.len()).to_string());
+        for (i, (k, v)) in helpers.into_iter().enumerate() {
+            cmd.env(format!("GIT_CONFIG_KEY_{}", had + i), k);
+            cmd.env(format!("GIT_CONFIG_VALUE_{}", had + i), v);
         }
     }
     become_it(cmd)

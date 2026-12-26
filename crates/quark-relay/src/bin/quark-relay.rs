@@ -34,6 +34,16 @@ async fn main() {
     let raw = || std::env::args_os().skip(2).collect::<Vec<_>>();
     match args.first().map(String::as_str) {
         Some(quark_gh::shim::COMMAND) => std::process::exit(quark_gh::shim::run(raw()).await),
+        Some(quark_gh::shim::GIT_COMMAND) => {
+            let mut rest = raw().into_iter();
+            let Some(dir) = rest.next() else {
+                std::process::exit(2);
+            };
+            std::process::exit(quark_gh::shim::git_run(
+                std::path::Path::new(&dir),
+                rest.collect(),
+            ))
+        }
         Some(quark_gh::shim::ENV_COMMAND) => {
             let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
             let shims = home.unwrap_or_default().join(quark_relay::prepare::SHIMS);

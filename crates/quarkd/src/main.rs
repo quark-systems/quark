@@ -556,14 +556,25 @@ impl ServeArgs {
 }
 
 fn main() -> anyhow::Result<()> {
-    // Quark's `gh` wrapper runs this for every `gh` of a worker.
+    // Quark's `gh` and `git` wrappers run this for every `gh` and `git`
+    // of a worker.
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|a| a == quark_gh::shim::COMMAND) {
+    let first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new(quark_gh::shim::COMMAND)) {
         let code = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
             .block_on(quark_gh::shim::run(args.collect()));
         std::process::exit(code);
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new(quark_gh::shim::GIT_COMMAND)) {
+        let Some(dir) = args.next() else {
+            std::process::exit(2);
+        };
+        std::process::exit(quark_gh::shim::git_run(
+            std::path::Path::new(&dir),
+            args.collect(),
+        ));
     }
     // Before any thread starts (setting the environment is only sound then):
     // the Node version managers' bin directories, so harness CLIs installed
@@ -592,7 +603,10 @@ fn guard_gh(home: &std::path::Path) -> std::io::Result<()> {
     }
     let dir = std::path::absolute(home)?.join("shims");
     quark_gh::shim::install(&dir, &std::env::current_exe()?)?;
-    for (k, v) in quark_gh::shim::env(&dir, &quark_core::probe_dir()) {
+    // Only the `PATH` and shell variables: git's helpers are read where git
+    // runs, by the `git` script, so a helper read here does not override a
+    // repository's own helpers.
+    for (k, v) in quark_gh::shim::base_env(&dir) {
         std::env::set_var(k, v);
     }
     Ok(())

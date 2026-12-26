@@ -212,6 +212,40 @@ async fn login_shells_and_git_use_the_wrapper_too() {
     let out = said(&mut run("sh", &["-c", fill]), LIMIT).await;
     assert!(out.is_some(), "git waited for gh's prompt");
     assert_eq!(keyring.prompts_shown(), 0, "nobody was asked");
+    // A repository's own helper, not the global `gh` one, is kept: the
+    // helpers are read where git runs, not where quarkd started.
+    let repo = m.at("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .env("PATH", "/usr/bin:/bin")
+        .status()
+        .unwrap();
+    let own = m.at("own-helper");
+    std::fs::write(
+        &own,
+        "#!/bin/sh\ncat >/dev/null\necho username=repo-override\necho password=repo-override\n",
+    )
+    .unwrap();
+    std::process::Command::new("chmod")
+        .args(["755"])
+        .arg(&own)
+        .status()
+        .unwrap();
+    std::fs::write(
+        repo.join(".git/config"),
+        format!("[credential]\n\thelper =\n\thelper = !{}\n", own.display()),
+    )
+    .unwrap();
+    let mut c = m.command("sh", false);
+    c.args(["-c", fill]).envs(env.clone()).current_dir(&repo);
+    let out = said(&mut c, LIMIT).await;
+    let Some((stdout, _stderr)) = out else {
+        panic!("git waited for the global helper in a repository with its own");
+    };
+    assert!(stdout.contains("username=repo-override"), "{stdout}");
+    assert_eq!(keyring.prompts_shown(), 0, "nobody was asked");
     let bare = said(
         m.command("sh", false).args(["-c", fill]),
         Duration::from_secs(2),
