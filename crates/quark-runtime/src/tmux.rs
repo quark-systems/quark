@@ -562,6 +562,7 @@ fn parse_session(line: &str) -> Option<SessionInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use quark_core::host::{Runtime, RuntimeKind};
     use quark_core::session::{SessionSpec, TermSize};
     use quark_core::HostId;
