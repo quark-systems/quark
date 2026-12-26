@@ -24516,7 +24516,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "The most workers this machine runs at once, across every\nProject, at least 1; absent is no machine limit. Only allowed\nfor every Project together.",
+            "description": "The most workers this machine runs at once, across every\nProject, at least 1. Absent leaves the stored limit\nunchanged; `null` clears it. Only allowed for every Project\ntogether.",
             "minimum": 0
           },
           "max_workers": {
@@ -24525,7 +24525,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "The most workers the Project runs at once, at least 1; absent\nleaves it to the hosts. Not allowed for every Project together.",
+            "description": "The most workers the Project runs at once, at least 1.\nAbsent leaves the stored limit unchanged; `null` clears it.\nNot allowed for every Project together.",
             "minimum": 0
           },
           "paused": {

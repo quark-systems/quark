@@ -576,6 +576,14 @@ impl Dispatcher {
             .and_then(|p| self.pressure_gate.check(p.read()))
     }
 
+    /// The stored controls for `project`, or the default when none
+    /// were ever set. Used to keep a field a request omits.
+    pub async fn controls(&self, project: &ProjectId) -> Controls {
+        let mut s = self.state.lock().await;
+        let _ = self.refresh(&mut s).await;
+        s.controls.get(project).copied().unwrap_or_default()
+    }
+
     /// The engine-wide machine limit, when one is set.
     pub async fn machine_max_workers(&self) -> Option<u32> {
         let mut s = self.state.lock().await;

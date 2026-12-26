@@ -160,9 +160,6 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     }
     let hosted = config.is_hosted();
     let capabilities = config.capabilities();
-    // Say what the previous run ended as (a kill, or an unknown stop),
-    // before anything can overwrite its marker.
-    startup_notice::begin(&config.home, env!("CARGO_PKG_VERSION"));
     // A hosted core (a Quark Cluster in a Kubernetes actor) serves its
     // token-gated API and the web app on the hosted listener.
     if config.remote.is_some() && hosted && config.hosted_listen.is_none() {
@@ -886,8 +883,28 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding {}", config.listen))?;
     tracing::info!(addr = %listener.local_addr()?, db = %db_path.display(), "quarkd listening");
+    // Bind the hosted listener too, before deciding what the previous
+    // run ended as: a second quarkd that fails to bind (port in use,
+    // a refused setting) must leave the running one's marker, clean
+    // and stop-result files and notice untouched.
+    let hosted_listener = match config.hosted_listen {
+        Some(hosted_addr) => Some(
+            TcpListener::bind(hosted_addr)
+                .await
+                .with_context(|| format!("binding hosted listener {hosted_addr}"))?,
+        ),
+        None => None,
+    };
+    if let Some(l) = &hosted_listener {
+        tracing::info!(
+            addr = %l.local_addr()?,
+            web_dir = ?config.web_dir,
+            "quarkd hosted listener ready"
+        );
+    }
+    startup_notice::begin(&config.home, env!("CARGO_PKG_VERSION"));
 
-    if let Some(hosted_addr) = config.hosted_listen {
+    if let Some(hosted_listener) = hosted_listener {
         let activity = runtime.activity.clone();
         let hosted_app = match hosted_core_app {
             Some(app) => app,
@@ -897,14 +914,6 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             )),
         };
         let hosted_app = guard::count_writes(hosted_app, activity);
-        let hosted_listener = TcpListener::bind(hosted_addr)
-            .await
-            .with_context(|| format!("binding hosted listener {hosted_addr}"))?;
-        tracing::info!(
-            addr = %hosted_listener.local_addr()?,
-            web_dir = ?config.web_dir,
-            "quarkd hosted listener ready"
-        );
         let (tx, mut rx_loopback) = tokio::sync::watch::channel(false);
         let mut rx_hosted = tx.subscribe();
         let sig = tokio::spawn({

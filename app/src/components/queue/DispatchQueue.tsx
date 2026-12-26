@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, DispatchQueue as Queue, NotAvailable, QueueControls } from "../../api";
 import { href } from "../../nav";
-import { backlogBars, controlsOf, queueView } from "../../queue";
+import { backlogBars, controlsOf, globalPauseControls, queueView } from "../../queue";
 import { unlistedIds } from "../../shell/groups";
 import { useShowHidden } from "../../shell/reveal";
 import { loadAccounts, useStore } from "../../store";
@@ -68,7 +68,7 @@ export function DispatchQueue({ project }: { project?: string }) {
 
   const mine = project ? controlsOf(queue, project) : null;
   const paused = !!queue && (queue.paused || !!mine?.paused);
-  const pauseMine = () => (mine ? set({ paused: !mine.paused, max_workers: mine.max_workers }, project) : set({ paused: !queue?.paused }));
+  const pauseMine = () => (mine ? set({ paused: !mine.paused, max_workers: mine.max_workers }, project) : queue && set(globalPauseControls(queue)));
   const pause = queue && !(project && queue.paused) && (
     <Button disabled={busy} onClick={() => void pauseMine()} data-testid="queue-pause">
       {paused ? "Resume dispatch" : project ? "Pause this project" : "Pause all dispatch"}
