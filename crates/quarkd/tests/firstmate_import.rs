@@ -53,9 +53,10 @@ impl Drop for Harness {
 }
 
 fn harness() -> Harness {
+    common::sweep_dead_test_homes();
     let store = Arc::new(Store::open_in_memory().unwrap());
     let engine = Arc::new(StubEngine::new());
-    let home = tempfile::tempdir().unwrap();
+    let home = common::test_home();
     let harnesses = Arc::new(HarnessRegistry::new(
         quarkd::harness::builtin(),
         common::agent_host(home.path()),
