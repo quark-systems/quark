@@ -53,7 +53,9 @@ function guardScript() {
   return `<script>/* quark-verify daemon guard: this run's daemon only */
 (()=>{const ALLOWED=new Set(${allowedJson});ALLOWED.add(location.origin);
 const isAbs=u=>/^[a-z][a-z0-9+.-]*:\\/\\//i.test(u);
-const ok=u=>{try{if(!isAbs(u))return true;return ALLOWED.has(new URL(u).origin);}catch{return false;}};
+// WebSocket URLs use ws:/wss: for the same host and port as the http(s)
+// origin the allow list holds, so normalize the scheme before checking.
+const ok=u=>{try{if(!isAbs(u))return true;const n=new URL(u);n.protocol=n.protocol==="ws:"?"http:":n.protocol==="wss:"?"https:":n.protocol;return ALLOWED.has(n.origin);}catch{return false;}};
 const blocked=u=>{const e=new Error("quark-verify: blocked a request to "+u+" (not this run's daemon; relaunch with --allow-daemon to use it)");e.name="QuarkVerifyBlocked";return e;};
 try{const q=new URLSearchParams(location.search);const d=q.get("daemon");
 if(!d||!ALLOWED.has(new URL(d).origin)){q.set("daemon",location.origin);history.replaceState(null,"",location.pathname+"?"+q+location.hash);}}catch{}

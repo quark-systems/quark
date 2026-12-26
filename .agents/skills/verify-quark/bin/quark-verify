@@ -242,13 +242,14 @@ QV_HOSTED=$hosted
 QV_DAEMON=$daemon_url
 QV_APP=$app_url
 QV_DAEMON_FOR_APP=http://127.0.0.1:$aport
-QV_ALLOW_DAEMONS=${allow_daemons[*]-}
 QV_CDP=http://127.0.0.1:$cport
 QV_HOME=$home
 QV_TMUX_SOCKET=$sock
 QV_EVIDENCE=$run_dir/evidence
 QV_COMMIT=$(git -C "$repo" rev-parse --short HEAD)
 EOF
+  # Shell-quoted: a space-separated list must survive sourcing run.env.
+  printf 'QV_ALLOW_DAEMONS=%q\n' "${allow_daemons[*]-}" >>"$inst/run.env"
   echo "$id" >"$base/current"
   wait_http "$daemon_url/v1/health" 60 "the daemon"
   wait_http "$app_url" 20 "the app server"

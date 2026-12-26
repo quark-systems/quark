@@ -121,6 +121,11 @@ try {
         catch (e) { resolve("threw"); }
       }), otherUrl);
       check("page WebSocket to another quarkd is refused", wsOther !== "opened", wsOther);
+      const wsOwn = await page.evaluate((u) => {
+        try { const ws = new WebSocket(u.replace(/^http/, "ws") + "/v1/events"); ws.onerror = () => {}; return "constructed"; }
+        catch (e) { return String(e.name || e.message); }
+      }, appUrl);
+      check("page WebSocket to its own app server is not blocked (ws scheme normalized)", wsOwn === "constructed", wsOwn);
       // Told to use another quarkd: guard rewrites before any request.
       await page.goto(`${appUrl}/?daemon=${otherUrl}/#/p/x`);
       check("told ?daemon= rewrites to the app server", page.url() === `${appUrl}/?daemon=${encodeURIComponent(appUrl)}#/p/x`, page.url());
