@@ -1180,11 +1180,15 @@ pub enum StubWrite {
         task_id: String,
         url: String,
         method: Option<MergeMethod>,
+        recheck: quark_systems::MergeRecheck,
+        exempt: Vec<String>,
     },
     MergeUntaskedPullRequest {
         project_id: String,
         url: String,
         method: Option<MergeMethod>,
+        recheck: quark_systems::MergeRecheck,
+        exempt: Vec<String>,
     },
     PullRequestMerged {
         task_id: String,
@@ -1766,10 +1770,36 @@ impl EngineAdapter for StubEngine {
         if let Some((reason, retry)) = self.merge_refusal.lock().unwrap().clone() {
             return Err(EngineError::MergeRefused { reason, retry });
         }
+        self.merge_pull_request_with_recheck(
+            _ws,
+            task_id,
+            url,
+            method,
+            quark_systems::MergeRecheck::Always,
+            &[],
+        )
+        .await
+    }
+
+    async fn merge_pull_request_with_recheck(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        url: &str,
+        method: Option<MergeMethod>,
+        recheck: quark_systems::MergeRecheck,
+        exempt: &[String],
+    ) -> Result<(), EngineError> {
+        *self.merge_attempts.lock().unwrap() += 1;
+        if let Some((reason, retry)) = self.merge_refusal.lock().unwrap().clone() {
+            return Err(EngineError::MergeRefused { reason, retry });
+        }
         self.accept(StubWrite::MergePullRequest {
             task_id: task_id.into(),
             url: url.into(),
             method,
+            recheck,
+            exempt: exempt.to_vec(),
         })
     }
 
@@ -1779,6 +1809,24 @@ impl EngineAdapter for StubEngine {
         url: &str,
         method: Option<MergeMethod>,
     ) -> Result<(), EngineError> {
+        self.merge_untasked_pull_request_with_recheck(
+            ws,
+            url,
+            method,
+            quark_systems::MergeRecheck::Always,
+            &[],
+        )
+        .await
+    }
+
+    async fn merge_untasked_pull_request_with_recheck(
+        &self,
+        ws: &WorkspaceRef,
+        url: &str,
+        method: Option<MergeMethod>,
+        recheck: quark_systems::MergeRecheck,
+        exempt: &[String],
+    ) -> Result<(), EngineError> {
         *self.merge_attempts.lock().unwrap() += 1;
         if let Some((reason, retry)) = self.merge_refusal.lock().unwrap().clone() {
             return Err(EngineError::MergeRefused { reason, retry });
@@ -1787,6 +1835,8 @@ impl EngineAdapter for StubEngine {
             project_id: ws.project_id.clone(),
             url: url.into(),
             method,
+            recheck,
+            exempt: exempt.to_vec(),
         })
     }
 

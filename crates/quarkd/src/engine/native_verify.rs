@@ -77,6 +77,7 @@ impl NativeVerify {
     }
 
     /// [`Self::merge`] with the Project's re-check setting.
+    #[allow(clippy::too_many_arguments)]
     pub async fn merge_with_recheck(
         &self,
         supervisor: &Supervisor,
@@ -95,6 +96,10 @@ impl NativeVerify {
             .into_iter()
             .find(|(_, w)| &w.task == task)
             .ok_or_else(|| EngineError::TaskNotFound(task.to_string()))?;
+        // A pull request outlives its task: one a cancelled, failed or
+        // blocked task left open still merges, and the merge lands the
+        // task. Refusing it would strand the pull request, as no other
+        // state ever comes back to it.
         let opened = task_pull_requests(&record);
         if !opened.is_empty() && !opened.iter().any(|pr| pr == url) {
             return Err(EngineError::Invalid(format!(
@@ -178,6 +183,7 @@ impl NativeVerify {
     /// One guarded merge of `url` from `checkout`, with the repo's gates,
     /// keeping the run's evidence under the task's (or the coordinator's)
     /// verify directory.
+    #[allow(clippy::too_many_arguments)]
     async fn land(
         &self,
         ws: &WorkspaceRef,

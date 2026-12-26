@@ -318,30 +318,37 @@ impl NativeGuard {
     /// fails refuses the merge as [`Reason::HeadUnreadable`], and the message
     /// says which read failed and how.
     pub async fn decide(&self, change: &Change, verdict: &Verdict) -> Result<Decision> {
-        self.decide_inner(change, verdict, None).await
+        self.decide_inner(change, verdict, verdict, None).await
     }
 
     /// A `same_files` merge whose head is behind `expected_tip` but touches
     /// no file the base changed since the merge base. The freshness rule
-    /// is replaced by that comparison: the guard still re-reads main and
-    /// applies the red-main rules, and refuses when main's tip is no
-    /// longer the one compared.
+    /// is replaced by that comparison, and `gates` is the verdict for the
+    /// head brought up to date with `expected_tip` (run in scratch, not
+    /// pushed), which is not `change.head`: the two are never passed off
+    /// as one another. The guard still re-reads main and refuses when its
+    /// tip is no longer the one compared. A behind head may merge only
+    /// while main is clear or a person overrode the guardrail: passing a
+    /// failing check on a head that does not contain main's newest commit
+    /// proves nothing about the merged result.
     pub async fn decide_disjoint(
         &self,
         change: &Change,
-        verdict: &Verdict,
+        gates: &Verdict,
         expected_tip: &str,
     ) -> Result<Decision> {
-        self.decide_inner(change, verdict, Some(expected_tip)).await
+        self.decide_inner(change, gates, gates, Some(expected_tip))
+            .await
     }
 
     async fn decide_inner(
         &self,
         change: &Change,
         verdict: &Verdict,
+        gates: &Verdict,
         disjoint_tip: Option<&str>,
     ) -> Result<Decision> {
-        if verdict.head != change.head {
+        if disjoint_tip.is_none() && verdict.head != change.head {
             return Ok(Decision {
                 allow: false,
                 reason: Reason::GatesNotPassed,
@@ -351,11 +358,23 @@ impl NativeGuard {
                 ),
             });
         }
-        if !verdict.passed() {
+        if disjoint_tip.is_some() && gates.head == change.head {
+            // A disjoint decision needs a verdict for a different commit:
+            // the head brought up to date with the tip.
             return Ok(Decision {
                 allow: false,
                 reason: Reason::GatesNotPassed,
-                message: verdict
+                message: format!(
+                    "the gates ran on {}, the head as it is, not on the head brought up to date with the tip",
+                    gates.head
+                ),
+            });
+        }
+        if !gates.passed() {
+            return Ok(Decision {
+                allow: false,
+                reason: Reason::GatesNotPassed,
+                message: gates
                     .conflict
                     .as_ref()
                     .map(|c| format!("rebase conflict: {c}"))
@@ -429,6 +448,28 @@ impl NativeGuard {
             branch: t.branch.clone(),
         };
         let mut d = merge_decision(&facts);
+        // A head behind main does not contain main's newest commit, so its
+        // green run of a failing check says nothing about the merged
+        // result: `FixesMain` and `RedOffPulls` do not apply to it. It
+        // merges only while main is clear or a person overrode the
+        // guardrail; otherwise the caller brings it up to date and
+        // checks again, as `always` does.
+        if disjoint_tip.is_some()
+            && d.allow
+            && matches!(behind, Ok(n) if n > 0)
+            && !matches!(o.status, MainStatus::Clear | MainStatus::Overridden)
+        {
+            d = Decision {
+                allow: false,
+                reason: Reason::MainRed,
+                message: format!(
+                    "{} is not clear and this head does not contain {}'s newest commit, so \
+                     its passing checks prove nothing about the merged result; bringing it \
+                     up to date and checking again",
+                    t.branch, t.branch
+                ),
+            };
+        }
         if let (Reason::HeadUnreadable, Err(why)) = (d.reason, behind) {
             d.message = format!("{why} (read {attempt} times)");
         }
