@@ -170,6 +170,7 @@ a.tx-wake-worker:hover { text-decoration: underline; }
 .tx-command-status { flex: none; font-size: 11px; color: var(--fg-faint); }
 /* A compaction: a card across the conversation, its summary folded away until asked for. */
 .tx-compact { align-self: stretch; display: flex; flex-direction: column; margin: 6px 0; border: 1px dashed var(--line-2); border-radius: var(--radius-m); background: var(--surface-1); }
+.tx-notice .tx-compact-mark { color: var(--yellow); }
 .tx-compact.live { border-style: solid; border-color: var(--line-2); }
 .tx-compact.live .tx-compact-mark { color: var(--fg); }
 .tx-compact-elapsed { font-size: 11px; font-weight: 400; color: var(--fg-faint); font-variant-numeric: tabular-nums; }

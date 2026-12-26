@@ -28021,7 +28021,8 @@
           "tool_call",
           "tool_result",
           "compaction",
-          "compaction_summary"
+          "compaction_summary",
+          "notice"
         ]
       },
       "TranscriptStatus": {

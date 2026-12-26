@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use quark_dispatch::local::bob::{BobCursor, TaskMessage};
+use quark_systems::{TranscriptEntry, TranscriptRole};
 use quark_transcript::opencode;
 use quark_transcript::{locate_since, read_from, ApiError, RateLimit, SessionFormat, SessionRoots};
 
@@ -493,7 +494,8 @@ impl TranscriptTap {
 
     /// Drops the entries of `batch`, read from byte `start`, that were
     /// recorded before their log went back with its host: those logged by
-    /// the last read, in the part being read again.
+    /// the last read, in the part being read again. The first such batch
+    /// starts with a notice that it went back.
     fn leave_out_known(
         &self,
         source: &TranscriptSource,
@@ -520,6 +522,9 @@ impl TranscriptTap {
         batch.api_error = batch.api_error.take().filter(|e| new(&e.ts));
         batch.auth_error = batch.auth_error.take().filter(|e| new(&e.ts));
         batch.agent_wrote &= !batch.entries.is_empty();
+        if batch.restarted {
+            batch.entries.insert(0, (start, went_back()));
+        }
     }
 
     /// Appends what a read of `path` found and moves its cursor on.
@@ -729,6 +734,26 @@ pub fn coordinator_on_bob(store: &Store, project_id: &str) -> bool {
     })
 }
 
+/// What a transcript says where its log went back with its host.
+const WENT_BACK: &str = "This worker's host crashed. The worker carries on from \
+     its last checkpoint: the newest work above, after that checkpoint, may be lost.";
+
+fn went_back() -> TranscriptEntry {
+    use time::format_description::well_known::Rfc3339;
+    TranscriptEntry {
+        role: TranscriptRole::Notice,
+        text: WENT_BACK.into(),
+        tool_name: None,
+        tool_call_id: None,
+        is_error: false,
+        truncated: false,
+        ts: time::OffsetDateTime::now_utc().format(&Rfc3339).ok(),
+        tool: None,
+        turn_end: false,
+        compaction: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,6 +790,13 @@ mod tests {
         tap.leave_out_known(&source, 0, &mut batch);
         assert_eq!(batch.entries.len(), 1);
         assert_eq!(batch.entries[0].1.ts.as_deref(), Some(stamps[1]));
+
+        // The first read after it went back says so, before what came since.
+        let mut batch = lines(&stamps);
+        batch.restarted = true;
+        tap.leave_out_known(&source, 0, &mut batch);
+        let roles: Vec<_> = batch.entries.iter().map(|(_, e)| e.role).collect();
+        assert_eq!(roles, [TranscriptRole::Notice, TranscriptRole::User]);
 
         // A new error logged without an entry still counts, and an old one doesn't.
         for (ts, kept) in [(stamps[0], false), (stamps[1], true)] {

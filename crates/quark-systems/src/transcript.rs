@@ -25,6 +25,9 @@ pub enum TranscriptRole {
     /// as Markdown. It follows its `compaction` entry; a reader that sees one
     /// without a `compaction` before it shows it as a compaction of its own.
     CompactionSummary,
+    /// Something Quark says about the conversation, not part of it: that
+    /// what comes before may be lost, say.
+    Notice,
 }
 
 /// What started a compaction.
