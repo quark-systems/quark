@@ -56,6 +56,7 @@ console = Console(width=None if sys.stdout.isatty() else 200)
 WORKER = "pod:ate-workspaces/ate.dev/worker-pool=workspace"  # gVisor worker: runs untrusted agent code
 GATEWAY = "pod:agent-system/app=workspace-gateway"
 SSH = "pod:agent-system/app=ssh-gateway"
+AUTOSCALER = "pod:agent-system/app=worker-autoscaler"
 CREDS = "pod:agent-system/app=github-credential-provider"
 BEDROCK = "pod:agent-system/app=bedrock-finops-proxy"
 OAUTH2 = "pod:oauth2-proxy/app.kubernetes.io/name=oauth2-proxy"
@@ -80,6 +81,8 @@ POD_IDENTITY = "ip:169.254.170.23:80"
 KUBELET = "node:10250"
 NODE_EXPORTER = "node:9100"
 GATEWAY_T = "svc:agent-system/workspace-gateway:8080"
+CLUSTERS_T = "svc:agent-system/workspace-gateway-clusters:8090"
+KUBE_API_T = "svc:default/kubernetes:443"  # KUBE_API, wherever this cluster's Service CIDR puts it
 CREDS_T = "svc:agent-system/github-credential-provider:50051"
 BEDROCK_T = "svc:agent-system/bedrock-proxy:8080"
 ROUTER = "svc:ate-system/atenet-router:8444"
@@ -177,6 +180,16 @@ PROBES: list[tuple[str, str, str, str]] = [
     (SSH, IMDS, "deny", "node credentials"),
     (SSH, GATEWAY_T, "deny", "the gateway trusts identity headers; only oauth2-proxy may call it"),
     (SSH, CREDS_T, "deny", "not a client of the credential provider"),
+    # worker-autoscaler (k8s/eks/platform/autoscaler.yaml): sizes the worker pool. Only on EKS for Quark Cloud, where
+    # `--only worker-autoscaler` runs these; skipped where it isn't deployed.
+    (AUTOSCALER, CLUSTERS_T, "allow", "who waits for room, and retiring a worker"),
+    (AUTOSCALER, KUBE_API_T, "allow", "the pool's size and its pods' deletion cost"),
+    (AUTOSCALER, GATEWAY_T, "deny", "the gateway trusts identity headers; only oauth2-proxy may call it"),
+    (AUTOSCALER, CREDS_T, "deny", "not a client of the credential provider"),
+    (AUTOSCALER, ATE_API, "deny", "it has no Substrate rights; the gateway retires workers for it"),
+    (AUTOSCALER, POD_IDENTITY, "deny", "it needs no AWS credentials"),
+    (AUTOSCALER, IMDS, "deny", "node credentials"),
+    (AUTOSCALER, INTERNET, "deny", "in-cluster only"),
     # github-credential-provider: GitHub App key and user tokens.
     (CREDS, INTERNET, "allow", "GitHub API, Secrets Manager, DynamoDB"),
     (CREDS, POD_IDENTITY, "allow", "AWS credentials"),
@@ -419,6 +432,11 @@ def main() -> None:
     ):
         console.print("[yellow]ssh-gateway is not deployed (SSH is disabled); skipping its probes[/]")
         probes = [p for p in probes if p[0] != SSH]
+    if any(p[0] == AUTOSCALER for p in probes) and not kubectl(
+        "get", "deployment", "-n", "agent-system", "worker-autoscaler", "--ignore-not-found", "-o", "name"
+    ):
+        console.print("[yellow]worker-autoscaler is not deployed; skipping its probes[/]")
+        probes = [p for p in probes if p[0] != AUTOSCALER]
     addr = {t: resolve(t) for t in {p[1] for p in probes}}
     by_source: dict[str, list[tuple[str, str]]] = {}
     for src, tgt, _, _ in probes:

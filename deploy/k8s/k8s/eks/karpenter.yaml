@@ -1,5 +1,5 @@
 # gVisor worker nodes from Karpenter (karpenter.tf): one node per WorkerPool worker pod (platform/workerpool.yaml),
-# launched when one is pending and removed once empty, so worker capacity follows the pool down to zero.
+# launched when one is pending and removed once empty. worker-autoscaler (platform/autoscaler.yaml) sizes the pool.
 # scripts/eks.py fills in the EKS_* values from Terraform and installs the Karpenter chart first.
 apiVersion: karpenter.k8s.aws/v1
 kind: EC2NodeClass

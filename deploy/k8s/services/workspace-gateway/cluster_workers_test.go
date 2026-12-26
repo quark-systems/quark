@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http/httptest"
@@ -183,6 +184,19 @@ func TestClusterMachineLifecycle(t *testing.T) {
 	}
 	if got := f.prov.deleted; len(got) != 2 || got[0] != (actorRef{"dp-abc", "w-w1"}) || got[1] != (actorRef{"dp-abc", "core"}) {
 		t.Fatalf("deleted %v", got)
+	}
+}
+
+// While every machine is full the core is told so in the words it waits on, not that the host is broken.
+func TestClusterMachineWaitsForRoom(t *testing.T) {
+	f, _, _ := newWorkerFixture(t)
+	f.prov.provErr = fmt.Errorf("resume actor: %w", status.Error(codes.ResourceExhausted, "no worker has room for the actor"))
+	if w := f.do("PUT", "/_clusters/dp_abc/machines/w1", "svc-token", ""); w.Code != 503 || !strings.Contains(w.Body.String(), noMachineRoom) {
+		t.Fatalf("no room: %d %s", w.Code, w.Body)
+	}
+	f.prov.provErr = status.Error(codes.Internal, "broken")
+	if w := f.do("PUT", "/_clusters/dp_abc/machines/w1", "svc-token", ""); w.Code != 502 {
+		t.Fatalf("broken: %d %s", w.Code, w.Body)
 	}
 }
 

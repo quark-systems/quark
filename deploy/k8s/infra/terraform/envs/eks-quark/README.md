@@ -6,8 +6,10 @@ cluster per environment, sized to scale workers to zero.
 What it creates:
 
 - VPC and EKS with a small arm64 `system` node group. gVisor worker nodes come from
-  **Karpenter** (`karpenter.tf`, NodePool in `k8s/eks/karpenter.yaml`), so worker capacity
-  follows the WorkerPool instead of running fixed nodes.
+  **Karpenter** (`karpenter.tf`, NodePool in `k8s/eks/karpenter.yaml`), one per
+  WorkerPool worker. `worker-autoscaler` (`k8s/eks/platform/autoscaler.yaml`) sizes the pool
+  between `worker_warm_nodes` and `worker_max_nodes`: it adds a worker when a runtime or
+  worker host finds no room, and removes one that has been empty for 10 minutes.
 - One **RDS Postgres** for Substrate and Quark Cloud (`rds.tf`). Quark Cloud's login is a
   Secrets Manager secret (`quark_cloud_db_secret_arn`).
 - **DynamoDB** tables for workspace-gateway (`dynamodb.tf`) and a **KMS key** that seals

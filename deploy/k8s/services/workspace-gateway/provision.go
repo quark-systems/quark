@@ -63,6 +63,7 @@ type ateProvisioner struct {
 	pair             *http.Client // DialContext through atenet-router
 	pollEvery        time.Duration
 	control          func() (ateapi.ControlClient, func(), error) // tests; nil: dial ate-api
+	noRoom           func(ref actorRef)                           // told of each resume refused for want of room (capacity.go); may be nil
 
 	connMu sync.Mutex
 	conn   *grpc.ClientConn // shared by every call; replaced when the CA bundle changes
@@ -356,6 +357,7 @@ func (p *ateProvisioner) Provision(ctx context.Context, ref actorRef, persona st
 		case ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_UNSPECIFIED:
 			if !resumed {
 				if _, err := c.ResumeActor(ctx, &ateapi.ResumeActorRequest{Actor: obj}); err != nil && status.Code(err) != codes.Aborted {
+					p.refused(ref, err)
 					return fmt.Errorf("resume actor: %w", err)
 				}
 				resumed = true
@@ -595,7 +597,15 @@ func (p *ateProvisioner) Resume(ctx context.Context, ref actorRef) error {
 	if status.Code(err) == codes.Aborted {
 		return nil
 	}
+	p.refused(ref, err)
 	return err
+}
+
+// refused passes on that a resume of ref failed for want of room.
+func (p *ateProvisioner) refused(ref actorRef, err error) {
+	if p.noRoom != nil && status.Code(err) == codes.ResourceExhausted {
+		p.noRoom(ref)
+	}
 }
 
 // Activity reads what Quark is doing from the workspace endpoint (GET /activity). Call it only for a RUNNING actor:

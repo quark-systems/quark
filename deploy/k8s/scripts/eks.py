@@ -38,8 +38,8 @@ Commands, in the order `up` runs them:
                 github-credential-provider, quark-control and the workspace image the Cluster templates run); see
                 "Images" below. Waits while CI is still building them.
   image-policy  sigstore policy-controller and the policies that make the cluster refuse unsigned Quark pods
-  deploy        images and image-policy, then workspace-gateway, github-credential-provider, the WorkerPool and Cluster
-                templates (k8s/eks/platform),
+  deploy        images and image-policy, then workspace-gateway, github-credential-provider, worker-autoscaler, the
+                WorkerPool and Cluster templates (k8s/eks/platform),
                 then Quark Cloud (k8s/eks/cloud), as a Quark Cloud release (below). Only from a clean checkout of a
                 commit on origin/main; --hotfix allows a commit that isn't on main (marked hotfix), never uncommitted
                 changes.
@@ -64,6 +64,7 @@ import argparse
 import base64
 import contextlib
 import hashlib
+import hmac
 import importlib.util
 import io
 import json
@@ -664,6 +665,18 @@ def cluster_api_token(inst: Instance) -> str:
     return token
 
 
+def capacity_api_token(cluster_token: str) -> str:
+    """worker-autoscaler's token for the gateway's /_capacity: made from the cluster API token, which it can't be
+    turned back into, so there is nothing more to keep."""
+    return hmac.new(cluster_token.encode(), b"worker-autoscaler", hashlib.sha256).hexdigest()
+
+
+def pool_replicas(live: str, warm: int) -> int:
+    """The worker pool's size for a deploy: worker-autoscaler's live one (empty: no pool yet), or the warm workers if
+    that is more. Setting fewer than are live would take workers with sandboxes running on them."""
+    return max(int(live or 0), warm)
+
+
 def signing_key(inst: Instance, image: str) -> str:
     name = f"{inst.cluster}/quark-cloud/signing-key"
     if not (key := sm_get(inst, name)):
@@ -745,6 +758,7 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
     db = json.loads(sm_get(inst, o["quark_cloud_db_secret_arn"]) or "{}")
     token = cluster_api_token(inst)
     tables = o["gateway_tables"]
+    warm = int(o["worker_warm_nodes"])
     values = {
         "EKS_REGION": inst.region,
         "EKS_PUBLIC_URL": inst.url,
@@ -759,6 +773,12 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
         "EKS_CLUSTER_WORKER_HOSTS": str(int(o.get("cluster_worker_hosts", 1))),
         "EKS_CLUSTER_SNAPSHOT_EVERY": str(o.get("cluster_snapshot_every", "4h")),
         "EKS_ECR_REGISTRY": o["ecr_registry"],
+        "EKS_WORKER_MIN": str(warm),
+        "EKS_WORKER_MAX": str(max(1, warm, int(o["worker_max_nodes"]))),
+        "EKS_KUBE_API_IP": run(
+            inst.kc("-n", "default", "get", "service", "kubernetes", "-o", "jsonpath={.spec.clusterIP}"),
+            capture=True,
+        ).strip(),
         "WORKSPACE_GATEWAY_IMAGE": pinned["platform/workspace-gateway"],
         "GITHUB_PROVIDER_IMAGE": pinned["platform/github-credential-provider"],
     }
@@ -781,10 +801,13 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
             manifests["data"][egress.name] = egress.read_text()
     for d in docs:
         if d["kind"] == "WorkerPool":
-            d["spec"]["replicas"] = int(o["worker_warm_nodes"])
+            live = run(inst.kc("-n", d["metadata"]["namespace"], "get", "workerpool", d["metadata"]["name"],
+                               "--ignore-not-found", "-o", "jsonpath={.spec.replicas}"), capture=True)  # fmt: skip
+            d["spec"]["replicas"] = pool_replicas(live.strip(), warm)
     apply_docs(inst, [d for d in docs if d["kind"] == "Namespace"])
     apply_docs(inst, [
         secret("quark-cluster-api", "agent-system", {"token": token}),
+        secret("worker-autoscaler", "agent-system", {"token": capacity_api_token(token)}),
         # The provider refreshes people's GitHub sign-ins with Quark Cloud's App client.
         secret("quark-cloud-github", "agent-system",
                {"client-id": app["client-id"], "client-secret": app["client-secret"]}),
@@ -837,7 +860,7 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
     ])  # fmt: skip
     apply_docs(inst, [d for d in docs if d["kind"] != "Namespace"])
     for ns, dep in [("agent-system", "workspace-gateway"), ("agent-system", "github-credential-provider"),
-                    ("quark-cloud", "quark-control")]:  # fmt: skip
+                    ("agent-system", "worker-autoscaler"), ("quark-cloud", "quark-control")]:  # fmt: skip
         run(inst.kc("-n", ns, "rollout", "status", f"deployment/{dep}", "--timeout=5m"))
     console.print(f"[green]Quark Cloud is up[/] at {inst.url}, release {rel['id']}")
 

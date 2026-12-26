@@ -116,6 +116,20 @@ struct Doctor {
     step: usize,
 }
 
+/// How a Quark Cluster says that every machine under it is full (its gateway's
+/// `noMachineRoom`, and Substrate's own words from an older gateway).
+const NO_ROOM: [&str; 2] = ["no machine has room", "no worker has room"];
+
+/// How often a worker host that waits for room asks again. Asking is also what
+/// has the Cluster add a machine.
+const ROOM_RETRY: Duration = Duration::from_secs(15);
+
+/// Whether a worker host is down only for want of a machine with room. It isn't
+/// broken: a fresh one would need the same room, and lose what this one saved.
+fn waits_for_room(reason: &str) -> bool {
+    NO_ROOM.iter().any(|w| reason.contains(w))
+}
+
 impl Doctor {
     /// The host is stuck going to sleep: straight to a fresh one, unless
     /// that was tried already.
@@ -1293,6 +1307,19 @@ impl Connection {
                 }
                 Err(e) => {
                     let reason = format!("{e:#}");
+                    if waits_for_room(&reason) {
+                        tracing::info!(host = %id, error = %reason, "worker host waits for a machine with room");
+                        doctor = Doctor::default();
+                        failures = 0;
+                        self.health(Health::Unreachable {
+                            reason:
+                                "waiting for a machine with room; a new one takes a few minutes"
+                                    .into(),
+                        })
+                        .await;
+                        tokio::time::sleep(ROOM_RETRY).await;
+                        continue;
+                    }
                     tracing::warn!(host = %id, error = %reason, "worker host not connected");
                     let now = Instant::now();
                     let step = match self.going_to_sleep().await {
@@ -1978,6 +2005,17 @@ mod tests {
         assert_eq!(d.stuck_asleep(t0), Some(Repair::Replace));
         assert_eq!(d.stuck_asleep(t0 + Duration::from_secs(60)), None);
         assert_eq!(d.stuck_asleep(t0 + REPAIR_AFTER * 3), Some(Repair::GiveUp));
+    }
+
+    #[test]
+    fn a_host_without_a_machine_waits_for_room() {
+        for reason in [
+            r#"gateway answered 503: {"code":"no_room","message":"no machine has room for the worker host yet; ask again"}"#,
+            "resume actor: rpc error: code = ResourceExhausted desc = no worker has room for the actor",
+        ] {
+            assert!(waits_for_room(reason), "{reason}");
+        }
+        assert!(!waits_for_room("machine w1 did not dial in"));
     }
 
     fn write(dir: &Path, name: &str, text: &str) {

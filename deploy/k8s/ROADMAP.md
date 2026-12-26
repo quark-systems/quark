@@ -24,7 +24,7 @@ quark8s is in early development. Local kind clusters are tested end to end; the 
 ## Next: ready for more teams
 
 - **Production HA and node tuning:** per-AZ NAT gateways, Multi-AZ RDS, dedicated worker snapshot volumes with `noatime`, and tag-prefix ECR lifecycle policies
-- **Autoscaling:** scale worker pools and EKS worker nodes up and down with active workspace demand
+- **Autoscaling:** worker pools and nodes follow demand on `eks-quark` (`worker-autoscaler`); bring it to the quark8s environments, and pack lightly used workers onto fewer nodes
 - **Workspace disk quotas and CA trust:** enforce disk usage limits on `/home/dev` (`durableDir`) and import the Substrate egress MITM CA into Chrome (NSS) and Java trust stores
 - **Security hardening:** WAF and rate limits, mTLS across all internal hops, automatic CA bundle reload in `bedrock-finops-proxy`, and least-privilege gateway permissions
 - **Observability and alerting:** OTLP/ADOT metrics and traces for Substrate, plus Alertmanager routing for cluster and workspace alerts

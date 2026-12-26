@@ -675,6 +675,11 @@ func (d *ddbIdleStore) Seen(ctx context.Context, dp string, at time.Time) error 
 	return d.update(ctx, "CLUSTER#"+dp, "SET idle_seen = :t", map[string]types.AttributeValue{":t": n(at.Unix())})
 }
 
+// RetryWake has a Cluster's core that is asleep woken by the controller's next passes (gateway.keepWaking).
+func (d *ddbIdleStore) RetryWake(ctx context.Context, dp string, at time.Time) error {
+	return d.update(ctx, "CLUSTER#"+dp, "SET idle_wake_at = :t", map[string]types.AttributeValue{":t": n(at.Unix())})
+}
+
 func (d *ddbIdleStore) MarkAsleep(ctx context.Context, pk string) error {
 	return d.update(ctx, pk, "REMOVE idle_awake_since", nil)
 }

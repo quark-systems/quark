@@ -254,3 +254,35 @@ func TestFullClusterWakeShowsAsAFailure(t *testing.T) {
 		t.Fatal("want no failure shown")
 	}
 }
+
+// A core that found no room is woken by the idle controller later; any other failure, and any other actor, is not.
+func TestACoreWithoutRoomKeepsWaking(t *testing.T) {
+	full := status.Error(codes.ResourceExhausted, "no worker has room for the actor")
+	for _, tc := range []struct {
+		name string
+		ref  actorRef
+		err  error
+		want string
+	}{
+		{"a core without room", clusterRef("dp_abc"), full, "dp_abc"},
+		{"a core that failed otherwise", clusterRef("dp_abc"), status.Error(codes.Internal, "broken"), ""},
+		{"no core", testRef, full, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+			f.resumeErr = tc.err
+			g := wakingGateway(f)
+			kept := make(chan string, 1)
+			g.retryWake = func(_ context.Context, dp string, _ time.Time) error { kept <- dp; return nil }
+			g.resume(tc.ref)
+			got := ""
+			select {
+			case got = <-kept:
+			case <-time.After(100 * time.Millisecond):
+			}
+			if got != tc.want {
+				t.Fatalf("kept waking %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

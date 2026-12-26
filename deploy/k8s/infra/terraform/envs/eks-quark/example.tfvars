@@ -9,7 +9,8 @@ extra_tags = {
   Environment = "dev"
 }
 
-# One warm worker node keeps the first wake fast (0: nothing runs while idle); Karpenter adds nodes up to the cap.
+# One warm worker node keeps the first wake fast (0: nothing runs while idle); more are added up to the cap as
+# runtimes and worker hosts need room, and removed once empty.
 worker_warm_nodes = 1
 worker_max_nodes  = 3
 # cluster_worker_hosts = 1 # general worker hosts per runtime (0-8); a runtime core reads it on a fresh boot
