@@ -46,6 +46,9 @@ pub const RECENT: Duration = Duration::minutes(15);
 pub const QUEUED_LONG: Duration = Duration::minutes(5);
 /// How often the setup checks (which run programs) are read again.
 pub const SETUP_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How soon a warning ("couldn't check GitHub just now") is read again, so
+/// a short GitHub rate limit clears without waiting for [`SETUP_EVERY`].
+pub const SETUP_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
 /// A worker's work not checkpointed for this long is worth telling.
 pub const UNSAVED_LONG: Duration = Duration::minutes(10);
 /// Remaining quota at or under which an account counts as out.
@@ -628,7 +631,7 @@ fn machine(i: &Inputs, out: &mut Vec<HealthCheck>) {
                     c.why.trim_end_matches('.')
                 )
             } else if github_unsure {
-                "Quark couldn't check its GitHub sign-in, so PRs may be out of date.".into()
+                "Quark couldn't check GitHub just now, so PRs may be out of date.".into()
             } else {
                 "Quark is low on disk space.".into()
             },
@@ -750,13 +753,24 @@ pub struct Probe {
 
 type SetupCache = Mutex<HashMap<PathBuf, (Instant, SetupReport)>>;
 
+/// A cached setup reading is stale at the short interval while its
+/// GitHub check is a warning, so a stale bad result does not stay.
+fn setup_stale(at: Instant, r: &SetupReport) -> bool {
+    let warn = r
+        .checks
+        .iter()
+        .any(|c| c.id == "gh_auth" && c.status == CheckStatus::Warn);
+    at.elapsed() >= if warn { SETUP_RECHECK } else { SETUP_EVERY }
+}
+
 fn setup_cache() -> &'static SetupCache {
     static CACHE: OnceLock<SetupCache> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
 impl Probe {
-    /// The setup checks, read again when older than [`SETUP_EVERY`] or
+    /// The setup checks, read again when older than [`SETUP_EVERY`] — or
+    /// [`SETUP_RECHECK`] while the GitHub check is only a warning — or
     /// `fresh`.
     async fn setup(&self, fresh: bool) -> SetupReport {
         if !fresh {
@@ -764,7 +778,7 @@ impl Probe {
             if let Some((at, r)) = cached {
                 // A stale reading is served while a fresh one is read, so a
                 // caller never waits on the probes once there is one.
-                if at.elapsed() >= SETUP_EVERY {
+                if setup_stale(at, &r) {
                     setup_cache()
                         .lock()
                         .unwrap()
@@ -1126,6 +1140,50 @@ mod tests {
             c.detail.as_deref(),
             Some("couldn't check: gh gave no answer in 10 s")
         );
+    }
+
+    #[test]
+    fn a_github_rate_limit_warning_keeps_health_up_and_rechecks_soon() {
+        let setup = SetupReport {
+            ready: true,
+            checks: vec![setup::Check {
+                id: "gh_auth".into(),
+                title: "Signed in to GitHub".into(),
+                status: CheckStatus::Warn,
+                required: true,
+                detail:
+                    "couldn't check GitHub just now: GitHub is rate limiting requests right now"
+                        .into(),
+                why: "Quark reads and merges pull requests as you.".into(),
+                fix: None,
+            }],
+        };
+        let h = fold(Inputs {
+            now: Some(now()),
+            setup: Some(setup.clone()),
+            ..Default::default()
+        });
+        // Health stays up (degraded, not down) and new workers can start.
+        assert_eq!(h.level, HealthLevel::Degraded);
+        let c = h.checks.iter().find(|c| c.id == "machine.gh_auth").unwrap();
+        assert!(!c.blocks_work);
+        assert!(
+            c.title.contains("couldn't check GitHub just now"),
+            "{}",
+            c.title
+        );
+        assert!(!c.title.contains("missing"), "{}", c.title);
+        // The warning is rechecked at the short interval, not SETUP_EVERY.
+        assert!(setup_stale(Instant::now() - SETUP_RECHECK, &setup));
+        assert!(!setup_stale(Instant::now(), &setup));
+        let ok = SetupReport {
+            ready: true,
+            checks: vec![setup::Check {
+                status: CheckStatus::Ok,
+                ..setup.checks[0].clone()
+            }],
+        };
+        assert!(!setup_stale(Instant::now() - SETUP_RECHECK, &ok));
     }
 
     #[test]
