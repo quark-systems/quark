@@ -129,6 +129,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0081_task_warning", additive),
     migration!("0082_merge_tells", additive),
     migration!("0083_task_warnings", additive),
+    migration!("0084_host_unasked_tells", additive),
 ];
 
 /// The schema version a fully migrated database has.

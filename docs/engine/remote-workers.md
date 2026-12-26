@@ -91,6 +91,7 @@ behind the contracts it already uses, by routing on the placement, so its
 | Generation state dir | `~/.quark/workers/<project>/<task>/<gen>` on the Mac | The same path under the host's home (`HostPlace::state_dir`), the brief and env file written private (umask 077) over `Exec`. |
 | Harness config | `quark_harness::prepare_folder` (trust, hooks) | `quark-relay prepare` runs the same code on the host, under its home, and says whether the hooks reach quarkd. |
 | Transcripts (`Conversations`) | harness session files on the Mac | `quark-relay conversation` finds the log on the host and quarkd reads it by offset over `Exec`; `quark-relay bob` reads IBM Bob's database there, and `quark-relay opencode` one session of OpenCode's. `quark-relay opencode-session` says whether the host's own OpenCode database holds one exact session id, so an OpenCode worker there resumes, is parked and wakes like a local one. |
+| Unpushed work | `quark_worktree::checks` on the worktree | `quark-relay worktree` answers the same check on the host's own linked worktree, read-only and time-bounded; an older relay prints usage, which quarkd reads as "not asked". |
 
 `SessionSpec` and `WorktreeRequest` gain an optional `host: Option<HostId>`.
 `None` is the local machine, so every existing caller is unchanged.

@@ -1246,6 +1246,341 @@ async fn an_unknown_local_work_check_holds_instead_of_assuming_nothing() {
 }
 
 #[tokio::test]
+async fn a_host_that_cannot_be_asked_holds_then_tells_once_and_merges() {
+    let h = approved().await;
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    // A center that still waits: the host-unasked hold holds, and
+    // nothing is told yet.
+    let waiting = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::from_secs(60 * 60));
+    waiting.refresh().await;
+    assert!(h
+        .engine
+        .writes()
+        .iter()
+        .all(|w| !matches!(w, StubWrite::MergePullRequest { .. })));
+    assert!(held_reasons(&h).is_empty());
+    // The report limit passes: told once that the check was not
+    // made, and the merge goes on.
+    let past = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    past.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .any(|w| matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+    let held = held_reasons(&h);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].contains("could not be asked"), "{held:?}");
+    // Told once: a further pass merges without telling again.
+    past.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn a_warm_answer_merges_at_once_when_the_host_is_asleep() {
+    let h = approved().await;
+    // Checks not green yet: the refresh asks the host and keeps a
+    // clean answer, but does not merge.
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Pending));
+    h.center.refresh().await;
+    assert!(h
+        .engine
+        .writes()
+        .iter()
+        .all(|w| !matches!(w, StubWrite::MergePullRequest { .. })));
+    // The host goes to sleep, then checks turn green: the kept
+    // answer merges at once, with no report.
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .any(|w| matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+    assert!(held_reasons(&h).is_empty());
+}
+
+#[tokio::test]
+async fn a_draft_warms_the_host_before_it_is_marked_ready() {
+    let h = approved().await;
+    // A draft: the refresh asks the host and keeps a clean answer.
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Draft, CheckStatus::Pending));
+    h.center.refresh().await;
+    // Marked ready after the host went to sleep: the kept answer
+    // merges at once.
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .any(|w| matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+    assert!(held_reasons(&h).is_empty());
+}
+
+#[tokio::test]
+async fn one_pull_request_brings_one_host_unasked_report() {
+    let h = approved().await;
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    // The bounded wait tells once and the merge goes on.
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    assert!(h
+        .engine
+        .writes()
+        .iter()
+        .any(|w| matches!(w, StubWrite::MergePullRequest { .. })));
+    // The pull request lands with leftovers: the leftovers check
+    // finds the host unasked again, but does not report a second
+    // time and does not keep the task open.
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    assert_eq!(held_reasons(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_telling_waits_for_the_next_pass_instead_of_merging() {
+    let h = approved().await;
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    h.engine.fail_writes(Some("coordinator unreachable"));
+    h.center.refresh().await;
+    assert!(h
+        .engine
+        .writes()
+        .iter()
+        .all(|w| !matches!(w, StubWrite::MergePullRequest { .. })));
+    assert!(held_reasons(&h).is_empty());
+    h.engine.fail_writes(None);
+    h.center.refresh().await;
+    assert!(h
+        .engine
+        .writes()
+        .iter()
+        .any(|w| matches!(w, StubWrite::MergePullRequest { .. })));
+    assert_eq!(held_reasons(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn a_host_unasked_report_survives_a_restart() {
+    let h = approved().await;
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    // A fresh PR center over the same store: the host report is
+    // not told again, and the leftovers finish at once.
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    let center = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn host_unasked_leftovers_are_not_said_while_another_pull_request_is_open() {
+    const OPEN: &str = "https://github.com/quark-systems/quark/pull/17";
+    let h = harness().await;
+    h.store
+        .apply_snapshot(
+            &h.project_id,
+            &FleetSnapshot {
+                tasks: vec![EngineTask {
+                    id: "ship-pr-center".into(),
+                    title: "PR center".into(),
+                    kind: Some(TaskKind::Ship),
+                    state: TaskState::InReview,
+                    state_note: None,
+                    state_source: None,
+                    harness: Some("claude".into()),
+                    pull_request_url: Some(URL.into()),
+                    pull_request_urls: vec![URL.into(), OPEN.into()],
+                    terminal: None,
+                    worktree: None,
+                    worktree_at: None,
+                    agent_session: None,
+                    host: None,
+                    unhealthy: None,
+                    unanswered_since: None,
+                    parked_at: None,
+                    warnings: Vec::new(),
+                    session_ended: false,
+                }],
+            },
+        )
+        .unwrap();
+    h.forge.set(
+        OPEN,
+        forge_pr(PullRequestState::Draft, CheckStatus::Success),
+    );
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    h.center.refresh().await;
+    // The merged pull request is told with no leftovers, and the
+    // task stays open for the other one.
+    assert_eq!(merged_writes(&h), vec![Vec::<String>::new()]);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+    // Leftovers recorded before the sibling opened are not said
+    // about while it is open.
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let pr_id = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["url"].as_str() == Some(URL))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.store.mark_merge_left(&pr_id, "a local commit").unwrap();
+    h.center.refresh().await;
+    assert!(held_reasons(&h).is_empty());
+    assert_eq!(h.store.leftovers_ids().unwrap(), vec![pr_id]);
+}
+
+#[tokio::test]
+async fn a_pre_feature_merge_with_leftovers_clears_without_a_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("quark.db");
+    let project_id = {
+        let store = Arc::new(Store::open(&path).unwrap());
+        let project = store
+            .create_project(CreateProject {
+                name: "Quark".into(),
+                repos: vec![RepoSource {
+                    url: "https://github.com/quark-systems/quark.git".into(),
+                    name: Some("quark".into()),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        store
+            .set_project_status(
+                &project.id,
+                ProjectStatus::Ready,
+                None,
+                Some(ws.to_str().unwrap()),
+                None,
+            )
+            .unwrap();
+        store
+            .apply_snapshot(
+                &project.id,
+                &FleetSnapshot {
+                    tasks: vec![EngineTask {
+                        id: "ship-pr-center".into(),
+                        title: "PR center".into(),
+                        kind: Some(TaskKind::Ship),
+                        state: TaskState::InReview,
+                        state_note: None,
+                        state_source: None,
+                        harness: Some("claude".into()),
+                        pull_request_url: Some(URL.into()),
+                        pull_request_urls: Vec::new(),
+                        terminal: None,
+                        worktree: None,
+                        worktree_at: None,
+                        agent_session: None,
+                        host: None,
+                        unhealthy: None,
+                        unanswered_since: None,
+                        parked_at: None,
+                        warnings: Vec::new(),
+                        session_ended: false,
+                    }],
+                },
+            )
+            .unwrap();
+        let task_id = store.list_tasks(&project.id).unwrap()[0].id.clone();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO pull_requests (id, project_id, task_id, url, provider, repo, number,
+                title, state, head_ref, base_ref, head_sha, mergeable, checks_state,
+                review_decision, merged_at, synced_at, created_at, pre_feature_merged)
+             VALUES ('pr_1', ?1, ?2, ?3, 'github', 'quark-systems/quark', 16,
+                'PR center', 'merged', 'claude/pr-center', 'main', 'abc123', 'mergeable',
+                'passing', 'none', '2026-10-02T17:00:00Z', '2026-10-02T17:00:00Z',
+                '2026-10-02T16:00:00Z', 1)",
+            rusqlite::params![project.id, task_id, URL],
+        )
+        .unwrap();
+        project.id
+    };
+    let store = Arc::new(Store::open(&path).unwrap());
+    let engine = Arc::new(StubEngine::new());
+    engine.set_local_work_unasked("ship-pr-center", "abc123");
+    store.mark_merge_left("pr_1", "a local commit").unwrap();
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    let forge = Arc::new(StubForge::new());
+    forge.set(URL, merged);
+    let center = PrCenter::new(store.clone(), engine.clone(), forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    center.refresh().await;
+    // No report, leftovers cleared, task finishes.
+    assert!(engine
+        .writes()
+        .iter()
+        .all(|w| !matches!(w, StubWrite::MergeHeld { .. })));
+    assert!(store.leftovers_ids().unwrap().is_empty());
+    assert_eq!(
+        store.list_tasks(&project_id).unwrap()[0].state,
+        TaskState::Done
+    );
+}
+
+#[tokio::test]
+async fn host_unasked_leftovers_finish_after_the_report_limit() {
+    let h = harness().await;
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+    let held = held_reasons(&h);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].contains("could not be asked"), "{held:?}");
+}
+
+#[tokio::test]
 async fn uncommitted_changes_do_not_hold_but_are_mentioned() {
     let h = approved().await;
     h.engine.set_local_work(
@@ -1450,13 +1785,28 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
             rusqlite::params![project.id, task_id, URL],
         )
         .unwrap();
-        // As a database from before migration 0082: no merge_tells, no
-        // pre_feature_merged, at version 81 (with 0081_task_warning).
+        conn.execute(
+            "UPDATE pull_requests SET pre_feature_merged = 1 WHERE id = 'pr_1'",
+            [],
+        )
+        .unwrap();
+        // As a database from before migration 0084: merge_tells and
+        // pre_feature_merged are present (0082 already ran), but no
+        // host_unasked_tells, at version 83 (with 0083_task_warnings
+        // present). The first Store::open migrated to 84, so the new
+        // table is dropped to make the upgrade run again.
         conn.execute_batch(
-            "DROP TABLE merge_tells;
-             ALTER TABLE pull_requests DROP COLUMN pre_feature_merged;
-             ALTER TABLE tasks DROP COLUMN warnings;
-             PRAGMA user_version = 81;",
+            "DROP TABLE host_unasked_tells;
+             PRAGMA user_version = 83;",
+        )
+        .unwrap();
+        // The telling 0082 seeded for a merged pull request of a
+        // running task (migration 0082 already ran, so it does not
+        // seed again here).
+        conn.execute(
+            "INSERT INTO merge_tells (pull_request_id, task_id, landed, told_at)
+             VALUES ('pr_1', ?1, 0, '2026-10-02T17:00:00Z')",
+            rusqlite::params![task_id],
         )
         .unwrap();
         project.id
@@ -1480,6 +1830,7 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
         .retry_after(Duration::ZERO)
         .hold_report_after(Duration::ZERO);
     // Still running: the seeded telling stops the false report.
+    engine.set_local_work_unasked("ship-pr-center", "abc123");
     center.refresh().await;
     assert!(merged_writes_of(&engine).is_empty());
     // The worker reports done: the task lands, and is told once, with
@@ -1522,6 +1873,11 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
         })
         .collect();
     assert_eq!(writes, vec![Vec::<String>::new()], "{writes:?}");
+    // A merge from before the hold rules gives no host alarm,
+    // even though the host could not be asked.
+    assert!(engine.writes().iter().all(
+        |w| !matches!(w, StubWrite::MergeHeld { reason, .. } if reason.contains("could not be asked"))
+    ));
     assert!(store.leftovers_ids().unwrap().is_empty());
     assert_eq!(
         store.list_tasks(&project_id).unwrap()[0].state,

@@ -19,6 +19,7 @@ quark-gh.workspace = true
 quark-runtime.workspace = true
 quark-harness.workspace = true
 quark-transcript.workspace = true
+quark-worktree.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 rustix = { version = "1.1", features = ["fs", "param", "process"] }
