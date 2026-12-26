@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# dolt-pids <root> [ps-output-file]
+#
+# Print the pids of `dolt sql-server` processes that belong to the run
+# rooted at <root>, one per line. A process belongs to the run only when
+# its --config path is <root> itself or lies under <root>/, i.e. the
+# config bd wrote for a Beads database under the run's home
+# (<root>/instance/home/beads/<id>/.beads/dolt-server-config.yaml).
+# The process name alone never matches: other runs, the user's own
+# Quark and live tests run the same binary with configs elsewhere.
+# A config path that is merely a prefix sibling (e.g. /runs/abc2 for
+# root /runs/abc) does not match.
+#
+# With no second argument, the process table is read from
+# `ps -eo pid=,args=`; otherwise that file is read instead, which is
+# how the tests feed it fixtures. Exits 0 even when nothing matches.
+set -euo pipefail
+
+[ $# -ge 1 ] || { echo "usage: dolt-pids <root> [ps-output-file]" >&2; exit 2; }
+root=$1
+root=${root%/}
+[ -n "$root" ] || { echo "dolt-pids: empty root" >&2; exit 2; }
+
+if [ $# -ge 2 ]; then
+  input=$2
+else
+  input=$(mktemp)
+  trap 'rm -f "$input"' EXIT
+  ps -eo pid=,args= >"$input" || exit 0
+fi
+
+awk -v root="$root" '
+  {
+    # Fields: pid, executable, subcommand, --config, config path, ...
+    # The executable may be an absolute path; only the subcommand and
+    # the config path identify the run.
+    if ($3 != "sql-server") next
+    cfg = ""
+    if ($4 == "--config" && NF >= 5) cfg = $5
+    else if ($4 ~ /^--config=/) { sub(/^--config=/, "", $4); cfg = $4 }
+    if (cfg == root || index(cfg, root "/") == 1) print $1
+  }' "$input"
