@@ -99,6 +99,55 @@ final class WorkTests: XCTestCase {
         XCTAssertNil(try read(#""state":"merged","mergeable":"unknown","checks_state":"failing"}"#).fixRequest)
     }
 
+    func testACancelledCheckIsNotAFailure() throws {
+        let pr = try JSONDecoder.quark.decode(PullRequest.self, from: Data(#"""
+        {"id":"pr_1","project_id":"prj_1","url":"https://example.com/pull/7","repo":"acme/orchard","number":7,"base_ref":"main",
+         "checks":[{"name":"lint","status":"success"},{"name":"test","status":"cancelled","conclusion":"cancelled","details_url":"https://example.com/run/2"}],
+         "state":"open","mergeable":"mergeable","checks_state":"cancelled"}
+        """#.utf8))
+        XCTAssertEqual(pr.checksState, .cancelled)
+        XCTAssertEqual(pr.checks.first { $0.name == "test" }?.isCancelled, true)
+        XCTAssertFalse(pr.checks.contains { $0.isFailed })
+        // Neither rank outranks the other: by name, as with the desktop app.
+        XCTAssertEqual(pr.sortedChecks.map(\.name), ["lint", "test"])
+        XCTAssertEqual(pr.checks.first { $0.name == "test" }?.outcome, "cancelled")
+        // A cancelled check says nothing about the change: no fix is asked for.
+        XCTAssertNil(pr.fixRequest)
+    }
+
+    func testAFailingCheckWinsOverACancelledOne() throws {
+        let pr = try JSONDecoder.quark.decode(PullRequest.self, from: Data(#"""
+        {"id":"pr_1","project_id":"prj_1","url":"https://example.com/pull/7","repo":"acme/orchard","number":7,"base_ref":"main",
+         "checks":[{"name":"test","status":"failure"},{"name":"lint","status":"cancelled"}],
+         "state":"open","mergeable":"mergeable","checks_state":"failing"}
+        """#.utf8))
+        XCTAssertEqual(pr.sortedChecks.map(\.name), ["test", "lint"])
+        XCTAssertEqual(pr.fixRequest, """
+        Have the pull request https://example.com/pull/7 fixed.
+
+        These checks fail:
+        - test: failed
+
+        Find the cause, fix it on the same branch and push.
+        """)
+    }
+
+    func testFutureCheckStatesAndActivityKindsDecodeAsUnknown() throws {
+        let entry = try JSONDecoder.quark.decode(ActivityEntry.self, from: Data(#"""
+        {"seq":1,"at":"2026-12-24T10:00:00Z","project_id":"prj_1","kind":"checks_cancelled","actor":{"kind":"quark"},"text":"A check was cancelled","status":"info"}
+        """#.utf8))
+        XCTAssertEqual(entry.kind, .checksCancelled)
+        let future = try JSONDecoder.quark.decode(ActivityEntry.self, from: Data(#"""
+        {"seq":2,"at":"2026-12-24T10:00:00Z","project_id":"prj_1","kind":"checks_something_new","actor":{"kind":"quark"},"text":"?","status":"info"}
+        """#.utf8))
+        XCTAssertEqual(future.kind, .unknown)
+        let pr = try JSONDecoder.quark.decode(PullRequest.self, from: Data(#"""
+        {"id":"pr_1","project_id":"prj_1","url":"https://example.com/pull/7","repo":"acme/orchard","number":7,
+         "checks":[],"state":"open","mergeable":"mergeable","checks_state":"some_future_state"}
+        """#.utf8))
+        XCTAssertEqual(pr.checksState, .unknown)
+    }
+
     func testDecodesADecisionWithTheRecommendedOptionFirst() throws {
         let d = try JSONDecoder.quark.decode(Decision.self, from: Data(#"""
         {"id":"dec_1","number":12,"project_id":"prj_1","question":"Which store?","state":"open","opened_at":"2026-12-24T10:00:00Z",

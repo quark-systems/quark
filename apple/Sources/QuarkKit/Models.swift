@@ -381,7 +381,7 @@ public enum ActivityKind: String, Codable, Sendable, UnknownDecodable {
     case taskFailed = "task_failed", taskBlocked = "task_blocked", taskCancelled = "task_cancelled"
     case decisionOpened = "decision_opened", decisionAnswered = "decision_answered"
     case prOpened = "pr_opened", prUpdated = "pr_updated", prMerged = "pr_merged", prClosed = "pr_closed"
-    case checksFailed = "checks_failed", checksPassed = "checks_passed"
+    case checksFailed = "checks_failed", checksPassed = "checks_passed", checksCancelled = "checks_cancelled"
     case memoryProposed = "memory_proposed", memoryDecided = "memory_decided"
     case issueCreated = "issue_created", issueClosed = "issue_closed"
     case artifactPublished = "artifact_published", artifactUpdated = "artifact_updated"
