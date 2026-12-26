@@ -6,12 +6,13 @@ on:
   push:
     branches: [main]
     paths: ["ios/**", "apple/**", ".github/workflows/ios.yml"]
-  pull_request:
-    paths: ["ios/**", "apple/**", ".github/workflows/ios.yml"]
+  workflow_dispatch:
 
+# Main only, and not piled up: one running, the newest waiting, older
+# waiting runs dropped. A hand run gets a group of its own.
 concurrency:
-  group: ios-${{ github.ref }}
-  cancel-in-progress: true
+  group: ios-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: read

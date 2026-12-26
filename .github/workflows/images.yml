@@ -17,20 +17,15 @@ on:
   push:
     branches: [main, "hotfix/**"] # scripts/eks.py --hotfix accepts images signed from a hotfix/* branch
     tags: ["v*"]
-  pull_request:
-    paths:
-      - .github/workflows/images.yml
-      - deploy/aws/control/**
-      - deploy/k8s/images/base/**
-      - deploy/k8s/services/workspace-gateway/**
-      - deploy/k8s/services/github-credential-provider/**
   workflow_dispatch:
 
 permissions: {}
 
+# Main only, and not piled up: one running, the newest waiting, older
+# waiting runs dropped. Hotfix, tag and hand runs get a group of their own.
 concurrency:
-  group: images-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: images-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io/${{ github.repository }}

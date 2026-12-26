@@ -1,8 +1,8 @@
 name: Release
 
 # Builds Quark for Mac (Apple silicon) and Windows, and quarkd for Linux (which Windows runs
-# in WSL). A `v*` tag publishes a GitHub Release with them once its assets check out; a pull request that
-# changes the release files, or a manual run, builds them as a dry run (artifacts only).
+# in WSL). A `v*` tag publishes a GitHub Release with them once its assets check out; a push to
+# main that changes the release files, or a manual run, builds them as a dry run (artifacts only).
 #
 # Signing is used when its secrets exist, so unsigned dry runs work without any:
 # - Mac: APPLE_CERTIFICATE (base64 Developer ID Application .p12), APPLE_CERTIFICATE_PASSWORD,
@@ -19,9 +19,9 @@ name: Release
 # token doesn't trigger other workflows).
 on:
   push:
-    tags: ["v*"]
-  pull_request:
+    branches: [main]
     paths: [".github/workflows/release.yml", "packaging/**", "mac/scripts/**"]
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       sign:
@@ -29,9 +29,14 @@ on:
         type: boolean
         default: false
 
+# Main pushes only, and not piled up: one running, the newest waiting,
+# older waiting runs dropped. A tag or hand run gets a group of its own.
+# A main push is a dry run: nothing below signs, publishes or touches the
+# feed unless the ref is a `v*` tag (publish, feed, QUARK_BUILD) or a
+# `sign` manual run (the release environment, the signing secrets).
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: true
+  group: release-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
