@@ -182,9 +182,8 @@ pub async fn check_with(
         Some((path, _)) => Some(gh_auth_probe(&Gh::new(path.to_string_lossy())).await),
         None => None,
     };
-    let (gh_auth, keyring_unusable) = gh_auth.map_or((None, false), |(probe, unusable)| {
-        (Some(probe), unusable)
-    });
+    let (gh_auth, keyring_unusable) =
+        gh_auth.map_or((None, false), |(probe, unusable)| (Some(probe), unusable));
     let infos = harnesses.list(true).await;
 
     let brew_fix = |formula: &str| {
@@ -276,7 +275,11 @@ pub async fn check_with(
     checks.push(if crate::credentials::org_github_unlinked() {
         org_github_check(opts.github_connect_url.as_deref())
     } else {
-        gh_auth_check(gh_auth.as_ref(), opts.github_connect_url.as_deref(), keyring_unusable)
+        gh_auth_check(
+            gh_auth.as_ref(),
+            opts.github_connect_url.as_deref(),
+            keyring_unusable,
+        )
     });
     if !opts.hosted {
         checks.push(github_ssh_check(github_ssh.as_ref(), gh.is_some()));
@@ -530,7 +533,11 @@ fn sign_in_fix(connect_url: Option<&str>, keyring_unusable: bool) -> Fix {
     }
 }
 
-fn gh_auth_check(probe: Option<&GhAuth>, connect_url: Option<&str>, keyring_unusable: bool) -> Check {
+fn gh_auth_check(
+    probe: Option<&GhAuth>,
+    connect_url: Option<&str>,
+    keyring_unusable: bool,
+) -> Check {
     let check = |status, detail: String, fix| Check {
         id: "gh_auth".into(),
         title: "Signed in to GitHub".into(),
@@ -1296,7 +1303,11 @@ mod tests {
         let fix = c.fix.as_ref().unwrap();
         assert_eq!(fix.command, quark_gh::SIGN_IN);
         assert_eq!(fix.label, "Sign in without the keyring");
-        assert!(c.detail.contains("a file only you can read"), "{}", c.detail);
+        assert!(
+            c.detail.contains("a file only you can read"),
+            "{}",
+            c.detail
+        );
 
         // A named connect page wins over the keyring form.
         let c = gh_auth_check(
@@ -1304,10 +1315,17 @@ mod tests {
             Some("https://example.test/connect"),
             true,
         );
-        assert_eq!(c.fix.as_ref().unwrap().url.as_deref(), Some("https://example.test/connect"));
+        assert_eq!(
+            c.fix.as_ref().unwrap().url.as_deref(),
+            Some("https://example.test/connect")
+        );
 
         // Hosted mode points failed GitHub auth at the platform connect URL.
-        let hosted = gh_auth_check(Some(&GhAuth::Accounts(vec![])), Some("/settings/github"), false);
+        let hosted = gh_auth_check(
+            Some(&GhAuth::Accounts(vec![])),
+            Some("/settings/github"),
+            false,
+        );
         assert_eq!(hosted.status, CheckStatus::Missing);
         let fix = hosted.fix.unwrap();
         assert_eq!(fix.label, "Connect GitHub");

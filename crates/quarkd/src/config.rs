@@ -169,12 +169,9 @@ impl Config {
             let trimmed = u.trim();
             return (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
-        self.remote.as_ref().map(|r| {
-            format!(
-                "{}/console/settings",
-                r.control_plane.trim_end_matches('/')
-            )
-        })
+        self.remote
+            .as_ref()
+            .map(|r| format!("{}/console/settings", r.control_plane.trim_end_matches('/')))
     }
 }
 

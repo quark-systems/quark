@@ -53,6 +53,10 @@ page lists every merged pull request.
   GitHub CLI waited there for a password prompt nobody could see, for Quark and for its workers. Now it uses the
   sign-in in its own config file, or Quark says that the sign-in may be in the locked keyring and
   [how to sign in without it](docs/getting-started/external-tools.md#gh-on-a-linux-machine-nobody-signs-in-to).
+- Setup's "Connect GitHub" no longer opens a blank page on a self-hosted Quark. A deployment that names no connect
+  page (`QUARKD_GITHUB_CONNECT_URL`) now shows the terminal sign-in instead; on a Linux host whose keyring can't be
+  read, that sign-in keeps the sign-in in a file only you can read, so it never waits on a keyring prompt. An address
+  the web app has no page for now says so, with a way back to All projects.
 - Setup says it couldn't check your GitHub sign-in when GitHub doesn't answer, instead of "not signed in", and the PR
   center says above the list when it couldn't read GitHub and PRs may be out of date.
 - QuarkBar notices when its live connection has gone quiet, and reconnects.
