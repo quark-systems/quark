@@ -29,6 +29,7 @@ $Q launch                                                    # real quarkd, stub
 $Q launch --daemon mock                                      # the app against app/mock/daemon.mjs (demo data, quiet)
 $Q launch --engine native                                    # quarkd's own engine, with real harnesses
 $Q launch --engine native --harness fake                     # agents run bin/fake-agent: no account or network needed
+$Q launch --allow-daemon http://127.0.0.1:24299              # let this run's pages use that quarkd too (see below)
 ```
 
 Launch builds `app/dist` (`npm ci` first if `app/node_modules` is missing) and `quarkd` (`cargo build -p quarkd --bin quarkd`; it runs the native engine's PTY supervisor itself as `quarkd ptyd`), then starts, each on a free port and in its own process group:
@@ -38,6 +39,8 @@ Launch builds `app/dist` (`npm ci` first if `app/node_modules` is missing) and `
 - headless Chromium with a CDP port and its own profile.
 
 It is ready when it prints `launched run <id>` and the run's variables (`QV_APP`, `QV_DAEMON`, `QV_CDP`, `QV_TMUX_SOCKET`, `QV_EVIDENCE`, `QV_COMMIT`).
+
+**A page from the run's app server talks to the run's daemon, and to no other quarkd.** `bin/serve.mjs` injects a guard into `index.html` before the app loads: a missing or unallowed `?daemon=` is rewritten to the app server's own origin (the proxy to the run's daemon), and `fetch`, `XMLHttpRequest` and `WebSocket` refuse any origin that is not the app server or an `--allow-daemon` one. `browser open --daemon` refuses an address that is not the run's app server, the run's daemon (`QV_DAEMON`) or an `--allow-daemon` one. The only way to use another quarkd is to ask at launch: `--allow-daemon <url>` (repeatable), recorded as `QV_ALLOW_DAEMONS`. `bin/test-daemon-guard.mjs` proves the guard against stand-in quarkds on random ports; run it with `PW_CHROMIUM=<chromium-1217 path> node .agents/skills/verify-quark/bin/test-daemon-guard.mjs` (use `--no-browser` for the HTTP-only checks).
 Later commands act on that run (`$QUARK_VERIFY_RUN`, else the last launch recorded in `$QUARK_VERIFY_HOME/current`), so set `QUARK_VERIFY_RUN=<id>` when two runs are up.
 Runs live under `$QUARK_VERIFY_HOME` (default `~/.cache/quark-verify`); keep it short, because the tmux socket path must fit in about 100 bytes and launch refuses otherwise.
 
@@ -108,7 +111,7 @@ Native engine: `$Q journey native` runs a Project end to end on `--engine native
 
 While the run is up, a person can test the same instance by hand:
 
-- open `QV_APP` (from `$Q env`) in a browser; the app's status bar shows the daemon it talks to;
+- open `QV_APP` (from `$Q env`) in a browser; with no `?daemon=` the page is rewritten to the run's daemon (see above), and the app's status bar shows the daemon it talks to;
 - attach to the engine's windows with `tmux -S "$QV_TMUX_SOCKET" attach` (detach with the tmux prefix and `d`; never kill windows from there);
 - on another machine, forward the ports first (`ssh -L <port>:127.0.0.1:<port> ...`).
 
@@ -145,6 +148,8 @@ The dolt servers need their own step: `bd init --server` (run by quarkd for each
 - The stub engine provisions a Project without cloning anything and never opens a coordinator window, so worker and coordinator terminals need `--engine native`.
 - With `--engine native` and real harnesses, a Project's coordinator runs its harness for real in the private tmux server, which needs that harness signed in; `--harness fake` needs no account.
 - Secrets saved in a run go to its own sealed file (`<home>/secrets`): the daemon gets no session bus, so it can't reach your keyring. To test the keyring, pass `--env DBUS_SESSION_BUS_ADDRESS=...` naming a private bus.
+- The daemon always starts with `QUARK_HOME=<run>/instance/home` (and `--home` naming the same place), so Quark's own state — its user `config.yaml`/`dispatch.yaml`, placeholder logins — never reads your `~/.quark`. Credential variables (`GH_TOKEN`, `GITHUB_TOKEN`, `QUARK_GITHUB_API`, `QUARK_LINEAR_API`, `BOXD_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AWS_*`, …) are unset, so a harness that signs in with a token has to be given it with `--env ANTHROPIC_API_KEY=…` (or the like); `--env` settings are applied after that scrub and are the only way back in.
+- `HOME` is the run's own (`<run>/instance/home`) for the stub engine and for `--harness fake`, so nothing leaks in from your home. With `--engine native --harness real` the caller's `HOME` is kept instead: a real harness (OpenCode, Claude Code, …) finds its sign-in and configuration there, and without it the run cannot work. Use `--harness fake` for hermetic runs.
 - Repositories can be local: the form takes an absolute path to a bare repo with a `main` branch (not a `file://` URL), which works offline.
 - The first `launch` builds quarkd and the app and can take minutes; later launches reuse the builds.
 - The app server serves the production build. After changing `app/src`, launch a new run (or rebuild with `npm run build` in `app/` and reload with `browser open`).
