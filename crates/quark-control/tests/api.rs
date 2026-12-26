@@ -110,6 +110,7 @@ async fn app_with(idp: Arc<dyn quark_control::idp::IdentityProvider>) -> Option<
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     });
     Some(quark_control::router(app))
 }
@@ -972,6 +973,7 @@ async fn sign_in_without_a_provider_app_is_unavailable() {
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let challenge = B64.encode(Sha256::digest(b"v".repeat(43)));
     let res = app
@@ -1894,6 +1896,7 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let who = person();
     let mine = (who.split(':').next().unwrap().parse::<u128>().unwrap() % 1_000_000_000_000) as i64;
@@ -2436,6 +2439,7 @@ async fn a_cluster_that_cant_be_made_waits_for_try_again_instead_of_piling_up() 
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let who = person();
     let (session, _) = browser_sign_in(&r, &who, &[]).await;
@@ -3393,6 +3397,7 @@ async fn any_member_starts_a_project_and_only_its_owner_or_an_admin_deletes_it()
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let ann = sign_in(&r, &person()).await;
     let at = ann["access_token"].as_str().unwrap();
@@ -3567,6 +3572,7 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let ada = sign_in(&r, &person()).await;
     let at = ada["access_token"].as_str().unwrap();
@@ -4894,6 +4900,7 @@ async fn a_runtime_whose_core_lost_its_code_is_made_again_with_a_new_one() {
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let me = sign_in(&r, &person()).await;
     let at = me["access_token"].as_str().unwrap();
@@ -5020,6 +5027,7 @@ async fn an_allowlisted_quark_cloud_lets_in_only_the_people_it_knows() {
             Arc::new(FakeLookup),
         )
         .unwrap(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
 
     // The deployment admin always gets in. The rule is stored for the whole
@@ -5484,6 +5492,7 @@ async fn the_instance_admin_sees_the_fleet_and_its_alarms() {
         kiro: Arc::new(FakeKiro),
         sign_in: quark_control::sign_in::Policy::parse("open", &admin_id, Arc::new(FakeLookup))
             .unwrap(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let a = sign_in(&r, &admin).await;
     let at = a["access_token"].as_str().unwrap();
@@ -5645,6 +5654,7 @@ async fn the_instance_admin_sees_a_runtimes_workers_and_holds_a_node() {
         kiro: Arc::new(FakeKiro),
         sign_in: quark_control::sign_in::Policy::parse("open", &admin_id, Arc::new(FakeLookup))
             .unwrap(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let a = sign_in(&r, &admin).await;
     let at = a["access_token"].as_str().unwrap();
@@ -5853,6 +5863,7 @@ async fn a_person_signs_codex_in_with_chatgpt() {
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let ada = sign_in(&r, &person()).await;
     let at = ada["access_token"].as_str().unwrap();
@@ -6038,6 +6049,7 @@ async fn a_person_signs_claude_in_with_an_api_key() {
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let ada = sign_in(&r, &person()).await;
     let at = ada["access_token"].as_str().unwrap();
@@ -6213,6 +6225,7 @@ async fn a_person_signs_kiro_in_with_a_builder_id() {
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let ada = sign_in(&r, &person()).await;
     let at = ada["access_token"].as_str().unwrap();
@@ -6365,4 +6378,166 @@ async fn a_person_signs_kiro_in_with_a_builder_id() {
     );
     let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
     assert_eq!(v["agents"][0]["method"], "api_key", "{v}");
+}
+
+/// Apple, as it answers: a token starting `dead` is an app that was removed.
+#[derive(Default)]
+struct FakePush(std::sync::Mutex<Vec<(String, String)>>);
+
+#[async_trait]
+impl quark_control::push::Push for FakePush {
+    fn ready(&self) -> bool {
+        true
+    }
+    async fn send(
+        &self,
+        to: &quark_control::push::Device,
+        m: &quark_control::push::Message,
+    ) -> quark_control::push::Sent {
+        if to.push_token.starts_with("dead") {
+            return quark_control::push::Sent::Gone;
+        }
+        let sent = (to.push_token.clone(), m.sealed.clone());
+        self.0.lock().unwrap().push(sent);
+        quark_control::push::Sent::Sent
+    }
+}
+
+/// An org of whoever holds `access`, and its registered runtime with its token.
+async fn runtime_of(r: &axum::Router, access: &str) -> (String, String) {
+    let at = Some(access);
+    let (_, org, _) = call(r, "POST", "/v1/orgs", at, Some(json!({"name": "Orchard"}))).await;
+    let org = org["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/orgs/{org}/data-planes");
+    let body = json!({"name": "orchard", "region": "us-west-2"});
+    let (s, made, _) = call(r, "POST", &path, at, Some(body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let dp = made["data_plane"]["id"].as_str().unwrap().to_string();
+    let key = KeyPair::generate().unwrap();
+    let reg = json!({"code": made["registration_code"], "jwk": key.public(),
+                     "address": "https://core.test/dp", "version": "0.5.0"});
+    let path = format!("/v1/data-planes/{dp}/register");
+    let (s, v, _) = call(r, "POST", &path, None, Some(reg)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let token = Issuer::new(v["core_issuer"].as_str().unwrap(), key)
+        .core(
+            &dp,
+            URL,
+            &org,
+            Duration::from_secs(300),
+            OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+    (dp, token)
+}
+
+#[tokio::test]
+async fn a_runtime_notifies_its_owners_devices_until_they_sign_out() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        return;
+    };
+    let push = Arc::new(FakePush::default());
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: None,
+        sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
+        sign_in: Default::default(),
+        push: push.clone(),
+    }));
+
+    let who = person();
+    let phone = sign_in(&r, &who).await;
+    let access = phone["access_token"].as_str().unwrap().to_string();
+    let refresh = phone["refresh_token"].as_str().unwrap().to_string();
+    let token = |start: &str| {
+        format!(
+            "{start}{:060x}",
+            N.fetch_add(1, Ordering::SeqCst) as i128
+                + OffsetDateTime::now_utc().unix_timestamp_nanos()
+        )
+    };
+    let key = B64.encode([7u8; 32]);
+    let register = |bearer: String, refresh: String, push_token: String, key: String| {
+        let r = r.clone();
+        async move {
+            let body =
+                json!({"refresh_token": refresh, "push_token": push_token, "public_key": key});
+            let (s, v, _) = call(&r, "POST", "/v1/me/devices", Some(&bearer), Some(body)).await;
+            (s, v)
+        }
+    };
+    let first = token("aaaa");
+    let (s, d) = register(access.clone(), refresh.clone(), first.clone(), key.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    assert_eq!(d["notifications"], true);
+    // The same phone again, at a token Apple changed, is the same device.
+    let second = token("bbbb");
+    let (_, again) = register(access.clone(), refresh.clone(), second.clone(), key.clone()).await;
+    assert_eq!(again["id"], d["id"]);
+    for (t, k) in [
+        ("not hex".to_string(), key.clone()),
+        (token("aaaa"), "short".into()),
+    ] {
+        let (s, _) = register(access.clone(), refresh.clone(), t, k).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+    // Someone else's sign-in can't be registered to.
+    let other = sign_in(&r, &person()).await;
+    let theirs = other["access_token"].as_str().unwrap().to_string();
+    let (s, _) = register(theirs.clone(), refresh.clone(), token("cccc"), key.clone()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let id = d["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/me/devices/{id}");
+    let (s, _, _) = call(&r, "DELETE", &path, Some(&theirs), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    let (dp, core) = runtime_of(&r, &access).await;
+    let devices = format!("/v1/data-planes/{dp}/devices");
+    let (s, listed, _) = call(&r, "GET", &devices, Some(&core), None).await;
+    assert_eq!(s, StatusCode::OK, "{listed}");
+    // The runtime learns whom to seal to, never the push token.
+    assert_eq!(listed, json!({"devices": [{"id": id, "public_key": key}]}));
+    let (s, _, _) = call(&r, "GET", &devices, Some(&access), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let send = format!("/v1/data-planes/{dp}/push");
+    let messages = json!({"messages": [
+        {"device": id, "sealed": "c2VhbGVk", "collapse": "dec_1", "kind": "urgent"},
+        {"device": "dev_unknown", "sealed": "c2VhbGVk"},
+    ]});
+    let (s, sent, _) = call(&r, "POST", &send, Some(&core), Some(messages.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{sent}");
+    assert_eq!(sent["results"], json!(["sent", "gone"]));
+    assert_eq!(*push.0.lock().unwrap(), [(second, "c2VhbGVk".to_string())]);
+    let long = json!({"messages": [{"device": id, "sealed": "a".repeat(4000)}]});
+    let (s, _, _) = call(&r, "POST", &send, Some(&core), Some(long)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // A device whose app was removed is forgotten.
+    let _ = register(access.clone(), refresh.clone(), token("dead"), key.clone()).await;
+    let (_, sent, _) = call(&r, "POST", &send, Some(&core), Some(messages)).await;
+    assert_eq!(sent["results"][0], "gone");
+    let (_, listed, _) = call(&r, "GET", &devices, Some(&core), None).await;
+    assert_eq!(listed["devices"], json!([]));
+
+    // Signing the phone out ends its notifications.
+    let _ = register(access.clone(), refresh.clone(), token("dddd"), key).await;
+    let (_, listed, _) = call(&r, "GET", &devices, Some(&core), None).await;
+    assert_eq!(listed["devices"].as_array().unwrap().len(), 1);
+    let out = json!({"refresh_token": refresh});
+    call(&r, "POST", "/v1/auth/logout", None, Some(out)).await;
+    let (_, listed, _) = call(&r, "GET", &devices, Some(&core), None).await;
+    assert_eq!(listed["devices"], json!([]));
 }

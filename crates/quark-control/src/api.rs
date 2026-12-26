@@ -99,6 +99,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/me/identities", get(my_identities))
         .route("/v1/me/sessions", get(my_sessions))
         .route("/v1/me/sessions/{id}", delete(end_my_session))
+        .route("/v1/me/devices", post(crate::push::register))
+        .route("/v1/me/devices/{id}", delete(crate::push::forget))
         .route("/v1/me/agents", get(my_agents))
         .route(
             "/v1/me/agents/{kind}",
@@ -252,6 +254,11 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/data-planes/{dp}/agent-policies",
             get(core_agent_policies),
         )
+        .route(
+            "/v1/data-planes/{dp}/devices",
+            get(crate::push::core_devices),
+        )
+        .route("/v1/data-planes/{dp}/push", post(crate::push::core_push))
         .route("/v1/data-planes/{dp}/machines", get(core_machines))
         .route(
             "/v1/data-planes/{dp}/machines/{name}",

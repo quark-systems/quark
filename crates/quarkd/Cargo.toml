@@ -65,6 +65,7 @@ minisign-verify = "0.2"
 semver = "1"
 jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto"] }
 ring = "0.17"
+hpke = { version = "0.14", default-features = false, features = ["alloc", "chacha", "x25519", "getrandom"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs", "process"] }

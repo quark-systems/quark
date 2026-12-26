@@ -1292,6 +1292,55 @@ impl Core {
         Ok(res.error_for_status()?.json().await?)
     }
 
+    /// The owner's devices that take notifications ([`crate::push`]). None
+    /// from an older Quark Cloud, or one without a push key.
+    pub async fn devices(&self) -> anyhow::Result<Vec<crate::push::Device>> {
+        #[derive(serde::Deserialize)]
+        struct Devices {
+            devices: Vec<crate::push::Device>,
+        }
+        let res = self
+            .http
+            .get(format!(
+                "{}/v1/data-planes/{}/devices",
+                self.cfg.reach(),
+                self.cfg.data_plane
+            ))
+            .bearer_auth(self.core_token()?)
+            .send()
+            .await?;
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        let d: Devices = res.error_for_status()?.json().await?;
+        Ok(d.devices)
+    }
+
+    /// Hands sealed notifications to Quark Cloud, which says what became of
+    /// each, in order.
+    pub async fn push(
+        &self,
+        messages: &[crate::push::Message],
+    ) -> anyhow::Result<Vec<crate::push::Sent>> {
+        #[derive(serde::Deserialize)]
+        struct Results {
+            results: Vec<crate::push::Sent>,
+        }
+        let res = self
+            .http
+            .post(format!(
+                "{}/v1/data-planes/{}/push",
+                self.cfg.reach(),
+                self.cfg.data_plane
+            ))
+            .bearer_auth(self.core_token()?)
+            .json(&json!({ "messages": messages }))
+            .send()
+            .await?;
+        let r: Results = res.error_for_status()?.json().await?;
+        Ok(r.results)
+    }
+
     /// Hands a sign-in the owner kept in this runtime to their account on
     /// Quark Cloud, which keeps it at the Quark Cluster's edge
     /// ([`crate::person_agents::move_kept`]).

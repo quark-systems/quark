@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Request, StatusCode};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use quark_auth::{Issuer, Jwk, Jwks, KeyPair, Person, Role, TokenKind, Verifier};
@@ -34,36 +34,36 @@ fn api_router(home: &std::path::Path) -> Router {
 type BuildApi = fn(AppState, Arc<quarkd::runtime::DaemonRuntime>, &[String]) -> Router;
 
 fn build_api(home: &std::path::Path, build: BuildApi) -> Router {
+    build(state(home), Arc::new(Default::default()), &[])
+}
+
+fn state(home: &std::path::Path) -> AppState {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let harnesses = Arc::new(HarnessRegistry::new(
         quarkd::harness::builtin(),
         HostEnv::default(),
     ));
-    build(
-        AppState {
-            store: store.clone(),
-            engine: Arc::new(StubEngine::new()),
-            harnesses: harnesses.clone(),
-            accounts: Arc::new(quarkd::accounts::Accounts::new(
-                store,
-                harnesses,
-                Arc::new(quarkd::accounts::StubQuota::new()),
-                &["CLAUDE_CONFIG_DIR"],
-            )),
-            sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
-            layout: Layout::new(home),
-            chat: Arc::new(RecordingInput::new()),
-            forge: Arc::new(quarkd::forge::StubForge::new()),
-            events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
-            triggers: None,
-            compaction: Default::default(),
-            beads: Default::default(),
-            coordinator: None,
-            side_chats: None,
-        },
-        Arc::new(Default::default()),
-        &[],
-    )
+    AppState {
+        store: store.clone(),
+        engine: Arc::new(StubEngine::new()),
+        harnesses: harnesses.clone(),
+        accounts: Arc::new(quarkd::accounts::Accounts::new(
+            store,
+            harnesses,
+            Arc::new(quarkd::accounts::StubQuota::new()),
+            &["CLAUDE_CONFIG_DIR"],
+        )),
+        sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
+        layout: Layout::new(home),
+        chat: Arc::new(RecordingInput::new()),
+        forge: Arc::new(quarkd::forge::StubForge::new()),
+        events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+        triggers: None,
+        compaction: Default::default(),
+        beads: Default::default(),
+        coordinator: None,
+        side_chats: None,
+    }
 }
 
 struct Gate {
@@ -373,6 +373,8 @@ async fn a_websocket_upgrade_may_carry_its_token_in_the_query() {
 struct FakeCp {
     jwk: Mutex<Option<Jwk>>,
     beats: Mutex<Vec<Value>>,
+    pushed: Mutex<Vec<Value>>,
+    asked_devices: Mutex<u32>,
 }
 
 async fn fake_cp() -> (String, Arc<FakeCp>) {
@@ -408,6 +410,30 @@ async fn fake_cp() -> (String, Arc<FakeCp>) {
                     }
                     _ => StatusCode::UNAUTHORIZED,
                 }
+            }),
+        )
+        .route(
+            "/v1/data-planes/{dp}/devices",
+            get(|State(cp): State<Arc<FakeCp>>| async move {
+                let mut asked = cp.asked_devices.lock().unwrap();
+                *asked += 1;
+                // Quark Cloud restarts the first time.
+                if *asked == 1 {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+                }
+                // Any X25519 key: what is sealed is tested beside `push`.
+                let key = "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08";
+                (StatusCode::OK, Json(json!({"devices": [{"id": "dev_1", "public_key": key}]})))
+            }),
+        )
+        .route(
+            "/v1/data-planes/{dp}/push",
+            post(|State(cp): State<Arc<FakeCp>>, Json(b): Json<Value>| async move {
+                let mut pushed = cp.pushed.lock().unwrap();
+                pushed.push(b["messages"][0].clone());
+                // Apple is busy the first time.
+                let sent = if pushed.len() == 1 { "failed" } else { "sent" };
+                Json(json!({"results": [sent]}))
             }),
         )
         .with_state(cp.clone());
@@ -745,4 +771,69 @@ async fn a_core_takes_its_registration_code_from_a_file_once() {
     Core::start(cfg, home.path(), &secrets, reqwest::Client::new())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_decision_goes_to_the_owners_devices_and_its_answer_clears_it() {
+    let (internal, cp) = fake_cp().await;
+    let home = tempfile::tempdir().unwrap();
+    let secrets = MemorySecrets::new();
+    secrets
+        .set(remote_core::REGISTRATION_SERVICE, "reg_secret")
+        .await
+        .unwrap();
+    let cfg = cfg_with(
+        "http://quark.localhost:1",
+        Some(&internal),
+        "http://localhost:8090/dp/dp_1",
+    );
+    let core = Core::start(cfg, home.path(), &secrets, reqwest::Client::new())
+        .await
+        .unwrap();
+    let state = state(home.path());
+    let store = state.store.clone();
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Orchard".into(),
+            goal: None,
+            workspace_path: None,
+            repos: vec![],
+            agent_config: None,
+            dispatch_preset: None,
+            delivery: None,
+        })
+        .unwrap();
+    let before = store
+        .ask_from_coordinator(&project.id, "b", "Keep it?", Default::default(), None)
+        .unwrap();
+    let task = quarkd::push::spawn(state, Arc::new(core));
+    let d = store
+        .ask_from_coordinator(&project.id, "k", "Ship it?", Default::default(), None)
+        .unwrap();
+    store.answer_decision(&d.id, "Yes", "Sam").unwrap();
+    // The quarkd before this one may have sent this one.
+    store.answer_decision(&before.id, "Yes", "Sam").unwrap();
+
+    // The question, sent again after Apple was busy, then its answer.
+    let pushed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let p = cp.pushed.lock().unwrap().clone();
+            if p.len() >= 4 {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    assert_eq!(pushed[0], pushed[1]);
+    assert_eq!(pushed[1]["kind"], "urgent");
+    assert_eq!(pushed[2]["kind"], "background");
+    assert_eq!(pushed[1]["collapse"], pushed[2]["collapse"]);
+    assert_eq!(pushed[3]["kind"], "background");
+    assert_ne!(pushed[3]["collapse"], pushed[2]["collapse"]);
+    // Quark Cloud and Apple are shown nothing of it.
+    let seen = serde_json::to_string(&pushed).unwrap();
+    assert!(!seen.contains("Ship") && !seen.contains("Orchard") && !seen.contains(&d.id));
 }

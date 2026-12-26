@@ -88,6 +88,7 @@ pub mod project_sources;
 pub(crate) mod project_transfer;
 pub mod projector;
 pub mod provision;
+pub mod push;
 pub mod recovery;
 pub mod remote_core;
 pub mod remote_nodes;
@@ -835,6 +836,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             core.clone()
                 .spawn_github(Arc::new(secrets::default_store())),
         );
+        remote_tasks.push(push::spawn(state.clone(), core.clone()));
         remote_tasks.push(core.clone().spawn_org_agents(
             state.accounts.clone(),
             quark_harness::consents::path(&state.layout.home),
