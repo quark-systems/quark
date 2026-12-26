@@ -16,7 +16,7 @@ with the reason; a worker never starts without a variable it should have.
 | on Linux, hosted or not | the system keyring when it is usable, else a sealed file ([below](#on-linux)) |
 | on macOS | the login Keychain, account name `quark` |
 | on macOS, hosted | nowhere, unless started with `--disable-keychain=false` (then the Keychain): it can ask on the Mac's own screen, where nobody may be looking |
-| hosted with neither `--hosted-oidc-issuer` nor `--hosted-trust-gateway` | nowhere, unless started with `--disable-keychain=false`: anyone who reaches the listener could set them ([hosted-listener.md](hosted-listener.md)) |
+| hosted with neither `--hosted-oidc-issuer` nor `--hosted-trust-gateway` | nowhere, unless started with `--hosted-allow-anyone-unsafe` and `--disable-keychain=false`: quarkd refuses to start without a caller check, so this row only applies with the unsafe override ([hosted-listener.md](hosted-listener.md)) |
 | as a data-plane core | Secrets Manager, or a sealed file with a key handed in ([remote-core.md](remote-core.md)) |
 | with `--disable-keychain=true` (`QUARKD_DISABLE_KEYCHAIN=true`) | nowhere |
 

@@ -45,6 +45,9 @@ pub struct Config {
     pub hosted: bool,
     /// How the hosted listener checks its callers.
     pub hosted_auth: crate::hosted_auth::HostedAuth,
+    /// `--hosted-allow-anyone-unsafe`: start a hosted listener with no
+    /// caller check anyway (warning at every start; secrets stay refused).
+    pub hosted_allow_anyone_unsafe: bool,
     /// Individual feature overrides (`Some(true)` disables, `Some(false)` forces on,
     /// `None` follows the default for hosted vs desktop mode).
     pub disable_keychain: Option<bool>,
@@ -245,6 +248,7 @@ mod tests {
             web_dir: None,
             hosted: false,
             hosted_auth: Default::default(),
+            hosted_allow_anyone_unsafe: false,
             disable_keychain: None,
             disable_sandbox: None,
             disable_updates: None,

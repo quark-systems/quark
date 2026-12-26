@@ -26,13 +26,35 @@ the build's eight-character hash may be cached for a year, and anything
 else — including error answers — is revalidated.
 
 The flags also read `QUARKD_HOSTED_OIDC_ISSUER`, `QUARKD_HOSTED_OIDC_AUDIENCE`,
-`QUARKD_HOSTED_OIDC_HEADER`, `QUARKD_HOSTED_OIDC_EMAIL` and
-`QUARKD_HOSTED_TRUST_GATEWAY`. An issuer together with the trust flag, or OIDC
-options without an issuer, stop quarkd at start.
+`QUARKD_HOSTED_OIDC_HEADER`, `QUARKD_HOSTED_OIDC_EMAIL`,
+`QUARKD_HOSTED_TRUST_GATEWAY` and `QUARKD_HOSTED_ALLOW_ANYONE_UNSAFE`. An issuer
+together with the trust flag, or OIDC options without an issuer, stop quarkd
+at start.
 
-With neither setting quarkd starts, logs a warning and stores no secrets
-([credentials.md](credentials.md#where-they-are-kept)). **A later release
-refuses to start the hosted listener without one.**
+With neither setting quarkd **refuses to start**, before opening the home,
+the database or any listener: the hosted listener would serve the web app
+and the browser `/v1` API — terminals included — to anyone who can reach
+it (secrets stay refused either way, see
+[credentials.md](credentials.md#where-they-are-kept)). A loopback bind is
+no exception: loopback is per-machine, not per-user, so other users of the
+machine and any reverse proxy, port-forward or tunnel reaching `127.0.0.1`
+can call it too. Pick one of the ways out above, or start open on purpose
+with the unsafe override:
+
+```sh
+quarkd serve --hosted-listen <addr> --hosted-allow-anyone-unsafe
+# or QUARKD_HOSTED_ALLOW_ANYONE_UNSAFE=true
+```
+
+The override starts quarkd as before and logs the warning at every start.
+It switches on nothing else: secrets stay refused as above, and a caller
+check set alongside it still stays in force. An existing open setup stops
+at its next update until its owner adds one of the lines above.
+
+A hosted core (`--role core` with `--hosted-listen`) is not refused on
+this ground: its hosted listener is behind the control plane's token gate
+and route policy, not this listener's check
+([remote-core.md](remote-core.md#in-a-kubernetes-actor)).
 
 Keys are fetched on the first token and again when a token names an unknown
 `kid`, at most once a minute (a failed fetch counts), so a key rotation at the

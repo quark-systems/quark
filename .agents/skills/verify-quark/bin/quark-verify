@@ -225,7 +225,9 @@ EOF
       local e
       for e in ${envs[@]+"${envs[@]}"}; do printf 'export %s=%q\n' "${e%%=*}" "${e#*=}"; done
       if [ "$hosted" = 1 ]; then
-        printf 'exec %q --home %q --listen %q --engine %q --hosted-listen %q --web-dir %q\n' \
+        # Isolated run on a temporary home, loopback only: no caller check
+        # exists to configure here, so name the unsafe override explicitly.
+        printf 'exec %q --home %q --listen %q --engine %q --hosted-listen %q --hosted-allow-anyone-unsafe --web-dir %q\n' \
           "$target/debug/quarkd" "$home" "127.0.0.1:$dport" "$engine" "127.0.0.1:$aport" "$repo/app/dist"
       else
         printf 'exec %q --home %q --listen %q --engine %q --allow-origin %q\n' \

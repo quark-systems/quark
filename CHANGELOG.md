@@ -8,6 +8,22 @@ page lists every merged pull request.
 
 ## Unreleased
 
+### Security
+
+- **Upgrade path — read first:** a `quarkd` started with `--hosted-listen` and
+  neither `--hosted-oidc-issuer`/`--hosted-oidc-audience` nor
+  `--hosted-trust-gateway` now **refuses to start** (loopback binds included),
+  instead of warning. Existing open setups stop at their next update until
+  their owner picks a way out. Add one of these to the start command:
+  `--hosted-oidc-issuer <url> --hosted-oidc-audience <client id>`, or
+  `--hosted-trust-gateway` only behind a gateway that checks every caller, or
+  `--hosted-allow-anyone-unsafe` (`QUARKD_HOSTED_ALLOW_ANYONE_UNSAFE=true`) to
+  start open anyway, with a warning at every start. Secrets stay refused
+  under the override. A hosted core (`--role core`) is unaffected: its
+  listener is behind the control plane's token gate. See
+  [Hosted listener](docs/engine/hosted-listener.md). Quark in a Kubernetes
+  workspace can now save secrets, since its gateway checks every caller.
+
 ### Added
 
 - Groundwork for the iPhone and iPad app: a message or an answer sent again after a lost connection arrives once, and one
