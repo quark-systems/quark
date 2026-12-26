@@ -112,6 +112,9 @@ pub struct DispatchParts {
     pub pool: Option<Arc<dyn quark_dispatch::IdlePool>>,
     /// Why no worker may start now ([`crate::memory_guard`]).
     pub hold: Option<quark_dispatch::Hold>,
+    /// This machine's overload signal; `None` never holds new
+    /// workers for pressure (tests, and hosts without `/proc`).
+    pub pressure: Option<Arc<dyn quark_dispatch::PressureSource>>,
 }
 
 impl DispatchParts {
@@ -142,6 +145,7 @@ impl DispatchParts {
             },
             pool: None,
             hold: None,
+            pressure: Some(Arc::new(quark_dispatch::FilePressureSource::default())),
         }
     }
 }
@@ -230,7 +234,7 @@ impl NativeDispatch {
                 guard: None,
                 hold: parts.hold,
                 pool: parts.pool,
-                pressure: Some(Arc::new(quark_dispatch::FilePressureSource::default())),
+                pressure: parts.pressure,
             },
             parts.settings,
         )

@@ -284,6 +284,7 @@ async fn starts_tasks_through_native_dispatch() {
             settings: Settings::default(),
             pool: None,
             hold: None,
+            pressure: None,
         },
         sup.clone(),
     )
@@ -479,6 +480,7 @@ async fn a_reviewer_reads_the_pull_requests_branch_and_leaves_nothing_behind() {
             settings: Settings::default(),
             pool: None,
             hold: None,
+            pressure: None,
         },
         sup.clone(),
     )
