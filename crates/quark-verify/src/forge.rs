@@ -29,8 +29,6 @@ pub trait Forge: Send + Sync {
     /// The check runs and commit statuses on `sha`.
     async fn checks(&self, repo: &str, sha: &str) -> Result<(Vec<CheckRun>, Vec<CommitStatus>)>;
 
-    /// How many commits of `base` the commit `head` lacks; 0 means `head`
-    /// contains `base`.
     async fn behind_by(&self, repo: &str, base: &str, head: &str) -> Result<u64>;
 
     /// Pull request `number`'s head and state; [`CoreError::NotFound`] when
@@ -151,24 +149,15 @@ pub fn parse_pull_url(url: &str) -> Result<(String, u64)> {
 
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Finished check results for one `(repo, sha)`.
-type CachedChecks = (Vec<CheckRun>, Vec<CommitStatus>);
-
 /// GitHub through `gh api`.
 #[derive(Debug, Clone, Default)]
 pub struct GhForge {
     gh: Gh,
-    /// Finished check results by `(repo, sha)`: a completed head's
-    /// checks never change, so merge attempts do not re-read them.
-    checks: std::sync::Arc<Mutex<HashMap<(String, String), CachedChecks>>>,
 }
 
 impl GhForge {
     pub fn new(gh: impl Into<String>) -> Self {
-        Self {
-            gh: Gh::new(gh),
-            checks: Default::default(),
-        }
+        Self { gh: Gh::new(gh) }
     }
 
     async fn api<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -177,11 +166,14 @@ impl GhForge {
     }
 
     /// Run `gh` with `args`: its stdout, or its first stderr line as the
-    /// error, prefixed with `gh api <path>`.
+    /// error, prefixed with `gh api <path>`. Goes first instead of
+    /// waiting out a rate-limit hold: these reads guard a merge, and a
+    /// refused read answers at once rather than holding the engine's
+    /// turn for up to an hour.
     async fn gh(&self, args: &[&str], path: &str) -> Result<Vec<u8>> {
         let out = self
             .gh
-            .run(args, GH_TIMEOUT)
+            .run_now(args, GH_TIMEOUT)
             .await
             .map_err(|e| CoreError::Backend(format!("gh api {path}: {e}")))?;
         if !out.ok {
@@ -268,12 +260,11 @@ impl Forge for GhForge {
     }
 
     async fn checks(&self, repo: &str, sha: &str) -> Result<(Vec<CheckRun>, Vec<CommitStatus>)> {
+        // Always fresh: a merge decision reads checks right before it
+        // merges. A cached answer can miss a check that appears later
+        // or a rerun, and an empty or one-check list is not "finished".
         check_repo(repo)?;
         check_sha(sha)?;
-        let key = (repo.to_string(), sha.to_string());
-        if let Some(cached) = self.checks.lock().unwrap().get(&key) {
-            return Ok(cached.clone());
-        }
         let runs: RunsJson = self
             .api(&format!(
                 "repos/{repo}/commits/{sha}/check-runs?per_page=100"
@@ -282,20 +273,7 @@ impl Forge for GhForge {
         let status: StatusJson = self
             .api(&format!("repos/{repo}/commits/{sha}/status"))
             .await?;
-        let got = (runs.check_runs, status.statuses.unwrap_or_default());
-        // Only finished heads are cached: a pending run may still move.
-        if got
-            .0
-            .iter()
-            .all(|r| r.status.as_deref() == Some("completed"))
-            && got
-                .1
-                .iter()
-                .all(|s| matches!(s.state.as_deref(), Some("success" | "failure" | "error")))
-        {
-            self.checks.lock().unwrap().insert(key, got.clone());
-        }
-        Ok(got)
+        Ok((runs.check_runs, status.statuses.unwrap_or_default()))
     }
 
     async fn behind_by(&self, repo: &str, base: &str, head: &str) -> Result<u64> {
@@ -596,7 +574,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn finished_checks_are_read_once() {
+    async fn checks_are_read_fresh_every_time() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
@@ -617,8 +595,8 @@ mod tests {
         let first = forge.checks("acme/app", &sha).await.unwrap();
         let second = forge.checks("acme/app", &sha).await.unwrap();
         assert_eq!(first, second);
-        // Two merge attempts, two gh calls total, not four.
-        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
+        // No cache: a merge decision never trusts a stored answer.
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 4);
     }
 
     #[test]
