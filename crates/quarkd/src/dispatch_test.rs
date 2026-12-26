@@ -18,6 +18,8 @@ use quark_systems::{
     DispatchStatus, DispatchTest, DispatchTestCandidate, HarnessAuth, HarnessInfo, QuotaState,
 };
 
+use quark_dispatch::{judge_without_quota, ProviderFamilies, Verdict};
+
 use crate::crew_dispatch::{CrewDispatchConfig, Profile};
 use crate::dispatch::{self, Resolved};
 use crate::harness::HarnessRegistry;
@@ -60,6 +62,7 @@ pub fn build(
             status: DispatchStatus::NotConsulted,
             reason: None,
             notes: Vec::new(),
+            selected: None,
             output: None,
         },
         classifier: dispatch::no_classifier(),
@@ -138,6 +141,7 @@ pub fn build(
                 status: r.status,
                 reason: r.reason,
                 notes: r.notes,
+                selected: r.selected,
                 output: r.output,
             };
             lead
@@ -405,7 +409,44 @@ fn checks(p: &Profile, engine: Option<&DispatchCandidate>, host: &Host) -> Vec<D
             )
         }
     };
+    // Without an engine resolution (no classifier, or the resolution was
+    // not run), judge the profile as dispatch does without a quota
+    // snapshot: a budget candidate needs no quota, and a candidate with
+    // no provider family is not eligible. A provider Quark has no reader
+    // for needs the snapshot, so it keeps the account check below.
+    let static_verdict = if engine.is_none() {
+        judge_without_quota(
+            &quark_dispatch::Profile {
+                harness: p.harness.clone(),
+                model: p.model.clone(),
+                effort: p.effort.clone(),
+                provider: p.provider.clone(),
+                floor: p.floor.as_ref().map(|f| quark_dispatch::rules::Floor {
+                    scope: f.scope.clone(),
+                    min_percent: f.min_percent.as_f64().unwrap_or(0.0),
+                    provider: f.provider.clone(),
+                }),
+                pricing: p.pricing.clone(),
+                ..Default::default()
+            },
+            &ProviderFamilies::builtin(),
+        )
+    } else {
+        None
+    };
     let quota = match engine {
+        None if matches!(static_verdict, Some(Verdict::NotEligible { .. })) => {
+            (false, static_verdict.as_ref().unwrap().reason().clone())
+        }
+        None if matches!(static_verdict, Some(Verdict::Budget)) => {
+            // No provider quota to check, but a named pool still needs a
+            // ready account with headroom, as it does when the resolution
+            // ran: the budget mark does not make an exhausted pool usable.
+            (
+                own_quota.0,
+                format!("budget: no quota to check; {}", own_quota.1),
+            )
+        }
         None => own_quota,
         Some(e) => {
             let evidence = e
@@ -543,6 +584,7 @@ default:
             candidates: vec![],
             profile: None,
             fallback: None,
+            selected: None,
             classifier_consulted: false,
             classifier_model: None,
             confidence: None,
@@ -646,6 +688,141 @@ default:
     }
 
     #[tokio::test]
+    async fn multi_provider_candidates_agree_with_dispatch_without_a_snapshot() {
+        let registry = registry();
+        let infos = infos(&registry, &["opencode", "pi", "claude-code"]).await;
+        let host = Host {
+            harnesses: &registry,
+            infos: &infos,
+            accounts: &[],
+        };
+        let yaml = r#"
+classifier:
+  provider: "none"
+rules:
+  - when: "Anything."
+    select: "ordered"
+    use:
+      - { harness: "opencode", model: "genesis/glimmer" }
+      - { harness: "pi", model: "genesis/glimmer", provider: "genesis" }
+      - { harness: "opencode", model: "genesis/glimmer", pricing: "budget" }
+default:
+  - { harness: "claude-code" }
+"#;
+        let config = crate::crew_dispatch::compile(yaml, None).unwrap();
+        let t = build("p", &config, Resolved::NotRun("no workspace".into()), &host);
+        assert_eq!(t.candidates.len(), 4);
+        let bare = &t.candidates[0];
+        assert!(!bare.passed, "{bare:?}");
+        assert!(
+            bare.reason
+                .contains("no provider family for harness opencode"),
+            "{}",
+            bare.reason
+        );
+        assert!(
+            bare.reason.contains("pricing: \"budget\""),
+            "{}",
+            bare.reason
+        );
+        assert!(!check(bare, DispatchCheckKind::QuotaHeadroom).passed);
+        // A declared provider needs the quota snapshot; without one the
+        // account check stands, as it does for every other harness.
+        assert!(t.candidates[1].passed, "{:?}", t.candidates[1]);
+        // The budget mark makes the candidate eligible, as dispatch does.
+        assert!(t.candidates[2].passed, "{:?}", t.candidates[2]);
+        assert!(
+            check(&t.candidates[2], DispatchCheckKind::QuotaHeadroom)
+                .detail
+                .contains("budget: no quota to check"),
+            "{}",
+            check(&t.candidates[2], DispatchCheckKind::QuotaHeadroom).detail
+        );
+
+        // When the resolution ran, its verdict governs: an unreadable
+        // provider fails the candidate even though no account quota is read.
+        let mut ran = off();
+        ran.status = DispatchStatus::Clear;
+        ran.rule = Some(DispatchRule {
+            id: "rule_1".into(),
+            when: Some("Anything.".into()),
+        });
+        ran.candidates = vec![
+            DispatchCandidate {
+                harness: "opencode".into(),
+                model: Some("genesis/glimmer".into()),
+                passed: false,
+                reason: "provider genesis not in the quota snapshot".into(),
+                evidence: None,
+            },
+            DispatchCandidate {
+                harness: "pi".into(),
+                model: Some("genesis/glimmer".into()),
+                passed: true,
+                reason: "budget-based: no quota".into(),
+                evidence: None,
+            },
+        ];
+        ran.profile = Some(DispatchChoice {
+            harness: "pi".into(),
+            model: Some("genesis/glimmer".into()),
+            effort: None,
+            account: None,
+        });
+        let t = build("p", &config, Resolved::Ran(Box::new(ran)), &host);
+        assert_eq!(t.candidates.len(), 2);
+        assert!(!t.candidates[0].passed);
+        assert!(t.candidates[0].reason.contains("provider genesis"));
+        assert!(t.candidates[1].passed);
+    }
+
+    #[tokio::test]
+    async fn a_budget_candidate_still_needs_a_pool_account_with_headroom() {
+        // The budget mark drops the provider quota check only: with every
+        // account in the named pool exhausted, the candidate cannot start
+        // a worker, as dispatch would refuse it too.
+        let registry = registry();
+        let infos = infos(&registry, &["claude-code"]).await;
+        let accounts = [account(
+            "acc_1",
+            "claude-code",
+            &["max"],
+            AuthState::Configured,
+            0.0,
+        )];
+        let host = Host {
+            harnesses: &registry,
+            infos: &infos,
+            accounts: &accounts,
+        };
+        let yaml = r#"
+classifier:
+  provider: "none"
+rules:
+  - when: "Anything."
+    select: "ordered"
+    use:
+      - { harness: "claude-code", model: "claude-sonnet-5", pool: "max", pricing: "budget" }
+default:
+  - { harness: "claude-code" }
+"#;
+        let config = crate::crew_dispatch::compile(yaml, None).unwrap();
+        let t = build("p", &config, Resolved::NotRun("no workspace".into()), &host);
+        let budget = &t.candidates[0];
+        assert!(!budget.passed, "{budget:?}");
+        assert!(
+            !check(budget, DispatchCheckKind::QuotaHeadroom).passed,
+            "{budget:?}"
+        );
+        assert!(
+            check(budget, DispatchCheckKind::QuotaHeadroom)
+                .detail
+                .contains("budget: no quota to check"),
+            "{budget:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_matched_rule_lists_the_candidates_the_resolution_weighed() {
         let registry = registry();
         let infos = infos(&registry, &["claude-code", "codex"]).await;
@@ -695,6 +872,7 @@ default:
                 account: None,
             }),
             fallback: None,
+            selected: None,
             classifier_consulted: true,
             classifier_model: Some("jev-1.13.0".into()),
             confidence: Some(0.91),

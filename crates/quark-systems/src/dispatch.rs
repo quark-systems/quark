@@ -139,6 +139,10 @@ pub struct DispatchResolution {
     pub reason: Option<String>,
     /// Further notes from the resolution, such as an unranked candidate.
     pub notes: Vec<String>,
+    /// How the chosen candidate was picked, e.g. which earlier candidates
+    /// were passed over and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<String>,
     /// The resolution's output as the engine printed it, kept for scoring.
     pub output: Option<String>,
 }

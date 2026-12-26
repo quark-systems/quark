@@ -17885,6 +17885,13 @@
             ],
             "description": "Why the status is not `clear`."
           },
+          "selected": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How the chosen candidate was picked, e.g. which earlier candidates\nwere passed over and why."
+          },
           "status": {
             "$ref": "#/components/schemas/DispatchStatus"
           }

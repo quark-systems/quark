@@ -248,6 +248,30 @@ fn provider_of<'a>(p: &'a Profile, families: &'a ProviderFamilies) -> Option<&'a
     p.provider.as_deref().or_else(|| families.get(&p.harness))
 }
 
+/// Why a profile with no provider family cannot be judged yet.
+pub fn no_family_reason(harness: &str) -> String {
+    format!(
+        "no provider family for harness {harness}: declare provider on the profile, \
+         or set pricing: \"budget\" on the profile if there is no quota to check for it"
+    )
+}
+
+/// The verdict a profile gets without any quota snapshot: `budget` (no
+/// quota to check) or not eligible (no provider family). `None` when the
+/// verdict needs quota evidence, so callers share this judgement instead
+/// of copying it.
+pub fn judge_without_quota(c: &Profile, families: &ProviderFamilies) -> Option<Verdict> {
+    if c.is_budget() {
+        return Some(Verdict::Budget);
+    }
+    if provider_of(c, families).is_none() {
+        return Some(Verdict::NotEligible {
+            reason: no_family_reason(&c.harness),
+        });
+    }
+    None
+}
+
 struct Judge<'a> {
     quota: &'a QuotaSnapshot,
     families: &'a ProviderFamilies,
@@ -310,27 +334,22 @@ impl Judge<'_> {
 
     fn evaluate(&self, c: &Profile) -> Candidate {
         let p = provider_of(c, self.families);
-        if c.is_budget() {
-            return Candidate::new(c, p, Verdict::Budget);
+        if let Some(verdict) = judge_without_quota(c, self.families) {
+            return Candidate::new(c, p, verdict);
         }
         let Some(p) = p else {
-            return Candidate::new(
-                c,
-                None,
-                Verdict::NotEligible {
-                    reason: format!(
-                        "no provider family for harness {}; declare provider on the profile",
-                        c.harness
-                    ),
-                },
-            );
+            unreachable!("judge_without_quota covers a profile with no provider")
         };
         let Some(prov) = self.quota.provider(p) else {
             return Candidate::new(
                 c,
                 Some(p),
                 Verdict::Unranked {
-                    reason: format!("provider {p} not in the quota snapshot"),
+                    reason: format!(
+                        "provider {p} not in the quota snapshot: Quark has no quota reader for {p}, \
+                         or its reading failed. Set pricing: \"budget\" on the profile if there is \
+                         no quota to check for {p}"
+                    ),
                     unknown: true,
                 },
             );
@@ -748,8 +767,7 @@ fn select(
             let skipped: Vec<String> = cands
                 .iter()
                 .take(verified.unwrap_or(0))
-                .filter(|c| c.verdict.eligible() && unverifiable(c))
-                .map(|c| c.profile.label())
+                .map(|c| format!("{} ({})", c.profile.label(), c.verdict.reason()))
                 .collect();
             match (verified, first) {
                 (None, None) => {
@@ -762,7 +780,7 @@ fn select(
                         "first eligible profile in listed order".into()
                     } else {
                         format!(
-                            "first eligible profile in listed order with readable quota, past {} (unverifiable quota)",
+                            "first eligible profile in listed order with readable quota, past {}",
                             skipped.join(", ")
                         )
                     });
@@ -1002,7 +1020,14 @@ mod tests {
         let r = run(&answered("rule_3", 0.9), &q);
         assert_eq!(r.status, Status::Clear);
         assert_eq!(r.profile().unwrap().harness, "claude");
-        assert!(r.selected.unwrap().contains("past codex:-"));
+        assert!(
+            r.selected
+                .as_deref()
+                .unwrap_or_default()
+                .contains("codex:- (provider codex not in the quota snapshot"),
+            "{:?}",
+            r.selected
+        );
         // No candidate's quota reads: the first eligible one is taken.
         let r = run(&answered("rule_3", 0.9), &quota(serde_json::json!([])));
         assert_eq!(r.status, Status::Clear);
@@ -1114,6 +1139,75 @@ mod tests {
         let q = two(0.3, 0.1);
         let r = resolve(&c, &settings(), Some(&answered("rule_1", 0.9)), Ok(&q), &f);
         assert_eq!(r.profile().unwrap().harness, "claude");
+    }
+
+    #[test]
+    fn multi_provider_harnesses_without_a_provider_or_a_budget_mark() {
+        let f = ProviderFamilies::builtin();
+        let empty = quota(serde_json::json!([]));
+        for harness in ["pi", "omp", "opencode"] {
+            let c = config(&format!(
+                r#"{{"rules":[{{"when":"x","select":"ordered","use":[{{"harness":"{harness}","model":"genesis/glimmer"}},{{"harness":"claude"}}]}}]}}"#
+            ));
+            let q = two(0.3, 0.1);
+            let r = resolve(&c, &settings(), Some(&answered("rule_1", 0.9)), Ok(&q), &f);
+            assert_eq!(r.profile().unwrap().harness, "claude", "{harness}");
+            assert!(
+                r.selected
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(&format!("no provider family for harness {harness}")),
+                "{harness}: {:?}",
+                r.selected
+            );
+            let v = &r.candidates[0].verdict;
+            assert!(!v.eligible(), "{harness}: {v:?}");
+            assert!(
+                v.reason()
+                    .contains(&format!("no provider family for harness {harness}")),
+                "{harness}: {}",
+                v.reason()
+            );
+            assert!(
+                v.reason().contains("pricing: \"budget\""),
+                "{harness}: {}",
+                v.reason()
+            );
+            // The same judgement, without a quota snapshot.
+            let p = &c.rules[0].profiles[0];
+            assert_eq!(
+                judge_without_quota(p, &f),
+                Some(Verdict::NotEligible {
+                    reason: no_family_reason(harness)
+                })
+            );
+            // A declared provider Quark cannot read stays unverifiable,
+            // and its reason says how to mark it instead.
+            let c = config(&format!(
+                r#"{{"rules":[{{"when":"x","use":[{{"harness":"{harness}","model":"genesis/glimmer","provider":"genesis"}},{{"harness":"claude"}}]}}]}}"#
+            ));
+            let r = resolve(&c, &settings(), Some(&answered("rule_1", 0.9)), Ok(&q), &f);
+            assert_eq!(r.profile().unwrap().harness, "claude", "{harness}");
+            let reason = r.candidates[0].verdict.reason();
+            assert!(
+                reason.contains("provider genesis not in the quota snapshot"),
+                "{reason}"
+            );
+            assert!(reason.contains("pricing: \"budget\""), "{reason}");
+            // pricing: budget makes it eligible, first in ordered order.
+            let c = config(&format!(
+                r#"{{"rules":[{{"when":"x","select":"ordered","use":[{{"harness":"{harness}","model":"genesis/glimmer","pricing":"budget"}},{{"harness":"claude"}}]}}]}}"#
+            ));
+            let r = resolve(
+                &c,
+                &settings(),
+                Some(&answered("rule_1", 0.9)),
+                Ok(&empty),
+                &f,
+            );
+            assert_eq!(r.profile().unwrap().harness, harness);
+            assert_eq!(r.candidates[0].verdict, Verdict::Budget);
+        }
     }
 
     #[test]

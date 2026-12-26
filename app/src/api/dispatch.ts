@@ -12,7 +12,7 @@ export interface DispatchRecord {
   id: string; task_id: string; project_id: string; trigger: DispatchTrigger; decided_by: DispatchDecider;
   summary: string;
   rule?: { id: string; when?: string | null } | null;
-  resolution: { status: DispatchStatus; reason?: string | null; notes: string[]; output?: string | null };
+  resolution: { status: DispatchStatus; reason?: string | null; notes: string[]; selected?: string | null; output?: string | null };
   candidates: DispatchCandidate[];
   /** `account` is an `Account.id` (quark#23), the task's account when the spawn was recorded; null when unknown. */
   chosen: { harness: string; model?: string | null; effort?: string | null; account?: string | null };

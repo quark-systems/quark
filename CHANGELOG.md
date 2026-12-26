@@ -32,6 +32,7 @@ page lists every merged pull request.
   shows why, with a Retry that works, in the terminal drawer too. A diagram whose code didn't load says so instead of
   "does not parse".
 - The unsent message in a side chat is kept when you leave it or reload.
+- Dispatch rules for Pi, OpenCode and OMP no longer silently skip a candidate whose provider Quark cannot read quota for: the reason now says to mark it `pricing: "budget"` (no quota to check), the rule test judges it as dispatch does, and the rule editor has a “No quota to check” toggle with a warning on a candidate dispatch can never choose. “Why this agent” now shows how the chosen candidate was picked, including candidates passed over.
 - QuarkBar notices when its live connection has gone quiet, and reconnects.
 - Project secrets, account API keys and project tokens can be saved when Quark runs on Linux, also hosted. They go to
   the system keyring when it is unlocked, otherwise to a sealed file in Quark's home, and the app shows where each one

@@ -39,7 +39,7 @@ pub use events::{Choice, Controls, Decider, DispatchEvent, Request};
 pub use pools::{Accounts, NoAccounts, PoolAccount, StaticAccounts};
 pub use quota::{FixedQuota, LocalQuota, ProviderFamilies, QuotaSnapshot, QuotaSource};
 pub use resolve::{
-    resolve, resolve_rule, Resolution, Status, CLASSIFIER_ESCALATED, COORDINATOR_MATCHED,
-    ONLY_DEFAULT,
+    judge_without_quota, no_family_reason, resolve, resolve_rule, Candidate, Resolution, Status,
+    Verdict, CLASSIFIER_ESCALATED, COORDINATOR_MATCHED, ONLY_DEFAULT,
 };
 pub use rules::{ClassifierSettings, DispatchConfig, Profile, Select};
