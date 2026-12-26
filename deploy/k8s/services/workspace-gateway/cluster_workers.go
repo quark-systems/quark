@@ -56,6 +56,9 @@ const workerRelayPort = 8445
 // workerHostSuspendTimeout bounds a worker host's suspend: its memory snapshot and the upload (about 7 minutes for 24 GiB).
 var workerHostSuspendTimeout = 30 * time.Minute
 
+// workerHostWakeTimeout bounds a worker host's wake, which outlives the request that asked for it.
+var workerHostWakeTimeout = 10 * time.Minute
+
 // linkBootWait bounds how long a link waits for a just-woken worker's relay to listen.
 var linkBootWait = 2 * time.Minute
 
@@ -199,7 +202,11 @@ func (c *clusters) serveMachines(w http.ResponseWriter, r *http.Request, dp, res
 			clusterError(w, http.StatusBadGateway, "provision_failed", "the org's agents: "+err.Error())
 			return
 		}
-		if err := c.g.prov.Provision(r.Context(), ref, workerTemplate, opts); err != nil {
+		// The wake runs on when the core goes away: the core's own snapshot cuts its connections, and a wake
+		// cancelled with one left the host asleep, or running with nobody asking for its link.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), workerHostWakeTimeout)
+		defer cancel()
+		if err := c.g.prov.Provision(ctx, ref, workerTemplate, opts); err != nil {
 			slog.Error("worker provision", "dp", dp, "machine", name, "err", err)
 			if status.Code(err) == codes.ResourceExhausted {
 				clusterError(w, http.StatusServiceUnavailable, "no_room", noMachineRoom)

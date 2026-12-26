@@ -2860,8 +2860,10 @@ impl Supervisor {
                 return Ok(());
             }
         }
+        // First, so the conversation is looked for on a host that is there.
+        let on_host = self.retake_host_worktree(project, task, w).await?;
         self.bring_back_conversation(w).await;
-        let resume = self.resumable(w).await;
+        let resume = self.resumable(w).await?;
         let what = if resume {
             "the same conversation, resumed"
         } else {
@@ -2871,7 +2873,7 @@ impl Supervisor {
             "Your previous session {how}. This is {what} in the same worktree, which \
              still has all of your work: check `git status` and the log, then carry on."
         );
-        if self.retake_host_worktree(project, task, w).await? {
+        if on_host {
             note = format!(
                 "Your previous session {how}. This is {what}. If your worker host restarted, \
                  your worktree was restored from Quark's last checkpoint of it, taken every few \
@@ -2990,7 +2992,7 @@ impl Supervisor {
             || w.unanswered().is_some()
             || w.health().is_some()
             || prompt::detect(&ready::viewport(snap)).is_some()
-            || !self.resumable(w).await
+            || !self.resumable(w).await.unwrap_or(false)
         {
             return Ok(0);
         }
@@ -3051,7 +3053,7 @@ impl Supervisor {
         // and the task's worktree taken again: a replaced host has lost it.
         let on_host = self.retake_host_worktree(project, task, &w).await?;
         self.bring_back_conversation(&w).await;
-        let resume = self.resumable(&w).await;
+        let resume = self.resumable(&w).await?;
         let mut note = String::from("You were stopped while you waited, to free resources. ");
         note.push_str(match (resume, on_host) {
             (true, _) => "This resumes your conversation in the same worktree. ",
@@ -3128,39 +3130,41 @@ impl Supervisor {
 
     /// Whether the worker's next generation can continue its conversation:
     /// its harness resumes, and has logged a conversation in the worktree
-    /// since this task took it. On a worker host the host is asked, while
-    /// it is connected.
-    async fn resumable(&self, w: &Worker) -> bool {
+    /// since this task took it. A worker host is asked; one that is not
+    /// connected is an error, to try again, rather than a worker started
+    /// without a conversation it has.
+    async fn resumable(&self, w: &Worker) -> Result<bool> {
         let Some(worktree) = &w.worktree else {
-            return false;
+            return Ok(false);
         };
         let harness = w
             .current
             .as_ref()
             .map_or(&w.assignment.harness, |g| &g.harness);
         let Some(m) = self.manifests.resolve(harness) else {
-            return false;
+            return Ok(false);
         };
         if !m.launch.can_resume() {
-            return false;
+            return Ok(false);
         }
         match &w.assignment.host {
-            None => self
+            None => Ok(self
                 .conversations
                 .as_ref()
-                .is_some_and(|c| c.exists(m, &worktree.path, &w.assignment.env, w.worktree_at)),
+                .is_some_and(|c| c.exists(m, &worktree.path, &w.assignment.env, w.worktree_at))),
             Some(h) => {
-                let Some(place) = self.hosts.as_ref().and_then(|hs| hs.connected(h)) else {
-                    return false;
-                };
-                match place
+                let place = || self.hosts.as_ref().and_then(|hs| hs.connected(h));
+                let gone = || CoreError::Backend(format!("worker host {h} is not connected"));
+                let there = place().ok_or_else(gone)?;
+                match there
                     .has_conversation(m, &worktree.path, w.worktree_at)
                     .await
                 {
-                    Ok(found) => found,
+                    Ok(found) => Ok(found),
+                    Err(_) if place().is_none() => Err(gone()),
                     Err(e) => {
                         tracing::warn!(task = %w.task, host = %h, error = %e, "could not look for the worker's conversation on its host");
-                        false
+                        Ok(false)
                     }
                 }
             }

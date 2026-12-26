@@ -58,6 +58,11 @@ page lists every merged pull request.
   earlier, and Quark took it for the same host: old agents ran on with old files, and the next checkpoint replaced the
   newer one on GitHub. Now Quark notices, ends those agents, and starts each worker again from its last checkpoint. A
   checkpoint never overwrites one it doesn't know: that one is kept under `refs/quark/wip-kept/`.
+- A worker host that runs but lost its connection is no longer put back to an old snapshot. Quark keeps asking for the
+  connection, then puts the host to sleep and wakes it, which keeps its work. Pausing a Quark Cloud runtime for a
+  snapshot no longer cancels a worker host that is waking up.
+- A worker restarted after its worker host was lost resumes its conversation. If the host was not connected yet, Quark
+  found no conversation there and started a new one.
 - Workers' work is saved at the end of each turn, not only every 5 minutes, soon after a host reconnects, and a minute
   after a save failed. System health says when a worker's work hasn't been saved for 10 minutes.
 - A worker whose host crashed is no longer failed after two restarts, as if it had crashed itself. Workers lost together
