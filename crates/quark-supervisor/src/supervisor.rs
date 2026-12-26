@@ -73,21 +73,32 @@ fn lost(w: &Worker, code: Option<i32>) -> bool {
 
 /// Whether a `done` summary says no pull request is meant: a report, an
 /// investigation, or local-only work, rather than a change left unpushed.
+/// Phrases match whole words only, so "no problems" or "no prior behaviour
+/// changed" do not count as saying no pull request is meant.
 fn says_no_pr_meant(summary: &str) -> bool {
-    let s = summary.to_ascii_lowercase();
-    [
-        "no pull request",
-        "no pr",
-        "no push",
-        "none is meant",
-        "local only",
-        "local-only",
-        "report only",
-        "no code change",
-        "nothing to push",
-    ]
-    .iter()
-    .any(|phrase| s.contains(phrase))
+    let words: Vec<String> = summary
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    let phrases: &[&[&str]] = &[
+        &["no", "pull", "request"],
+        &["no", "pr"],
+        &["no", "push"],
+        &["none", "is", "meant"],
+        &["local", "only"],
+        &["local", "only"],
+        &["report", "only"],
+        &["no", "code", "change"],
+        &["nothing", "to", "push"],
+    ];
+    // "local-only" splits into the same words as "local only".
+    phrases.iter().any(|phrase| {
+        words
+            .windows(phrase.len())
+            .any(|w| w.iter().zip(phrase.iter()).all(|(a, b)| a == b))
+    })
 }
 
 /// Commits in `w`'s worktree that are on no remote, for a local worker:
@@ -4883,6 +4894,17 @@ mod tests {
             Some("  \n"),
         )
         .is_none());
+    }
+
+    #[test]
+    fn says_no_pr_meant_matches_whole_words_only() {
+        assert!(says_no_pr_meant("No PR needed; this was a report."));
+        assert!(says_no_pr_meant("no pull request is meant, only local work"));
+        assert!(says_no_pr_meant("Local-only investigation, nothing to push."));
+        assert!(!says_no_pr_meant("Fixed it; no problems remain."));
+        assert!(!says_no_pr_meant("No prior behaviour changed."));
+        assert!(!says_no_pr_meant("No process left running."));
+        assert!(!says_no_pr_meant("Pushed the fix and opened the pull request."));
     }
 
     #[test]
