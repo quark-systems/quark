@@ -28,7 +28,7 @@ import { HealthBanner } from "./shell/SystemHealth";
 import { UpdatedBar } from "./shell/UpdatedBar";
 
 /** Screens that say something without the window's connection. */
-const APART = new Set(["connections", "about", "updates", "catalogue"]);
+const APART = new Set(["connections", "about", "updates", "catalogue", "notfound"]);
 
 export function App() {
   const [palette, setPalette] = useState(false);

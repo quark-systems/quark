@@ -29,6 +29,7 @@ import { Setup } from "./screens/Setup";
 import { Updates } from "./screens/Updates";
 import { Privacy } from "./screens/Privacy";
 import { About } from "./screens/About";
+import { NotFound } from "./screens/NotFound";
 import { ProjectFrame } from "./shell/ProjectHeader";
 
 type Screens = { [N in Route["name"]]: (r: Extract<Route, { name: N }>) => React.ReactNode };
@@ -70,6 +71,7 @@ export const SCREENS: Screens = {
   privacy: () => <Privacy />,
   about: () => <About />,
   catalogue: () => <Catalogue />,
+  notfound: () => <NotFound />,
 };
 
 /** Renders the current route's screen. */
