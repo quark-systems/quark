@@ -3,7 +3,7 @@
 //!
 //! Each side chat is its own harness session, run one turn at a time in
 //! the harness's non-interactive mode (`claude -p`, `codex exec`,
-//! `kiro-cli chat --no-interactive`) and resumed by the harness's own
+//! `kiro-cli chat --no-interactive --v3`) and resumed by the harness's own
 //! session id, in a directory of its own under `<home>/side-chats/`. Its
 //! first turn is seeded, not forked: Project memory, the fleet, open
 //! decisions, the coordinator's recent conversation and the anchor's
@@ -240,6 +240,10 @@ pub fn command_line(req: &AskRequest) -> (Vec<String>, Option<String>) {
                 bin,
                 "chat".into(),
                 "--no-interactive".into(),
+                // A headless run that names no engine uses V2 unless the
+                // person's settings say otherwise, and V2 cannot load a V3
+                // agent: "Mode 'quark-side-chat' not found".
+                "--v3".into(),
                 // Read-only shell commands come from the agent's rules
                 // ([`kiro_agent`]), written into the chat's directory.
                 "--agent".into(),
@@ -2158,6 +2162,8 @@ mod tests {
         assert!(argv
             .windows(2)
             .any(|w| w[0] == "--agent" && w[1] == KIRO_AGENT));
+        // Only V3 loads that agent, and Kiro's headless default is V2.
+        assert!(argv.iter().any(|a| a == "--v3"), "{argv:?}");
         let agent = kiro_agent();
         let rules = agent["permissions"]["rules"].as_array().unwrap();
         let rule = |cap: &str, effect: &str| {
