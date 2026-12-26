@@ -361,7 +361,15 @@ async fn save(
         last_used,
     };
     let kept = row.clone();
-    db(state, move |s| s.put_project_secret(&kept)).await?;
+    let replacing = input.value.is_some();
+    if replacing {
+        // A new value: its stamp starts empty (see above).
+        db(state, move |s| s.put_project_secret(&kept)).await?;
+    } else {
+        // No new value: keep whatever stamp the database holds now, in
+        // case a worker received the secret while this edit ran.
+        db(state, move |s| s.put_project_secret_keep_last_used(&kept)).await?;
+    }
     if row.mode == "edge" {
         ps::ensure_host(project);
     }

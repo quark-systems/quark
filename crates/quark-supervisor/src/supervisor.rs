@@ -539,6 +539,7 @@ pub struct Supervisor {
     recorder: Arc<Recorder>,
     config: Config,
     conversations: Option<Arc<dyn Conversations>>,
+    launched: Option<Arc<dyn Launched>>,
     secrets: Option<Arc<dyn crate::Secrets>>,
     memory: Option<Arc<dyn quark_worker::ProjectMemory>>,
     artifacts: Option<Arc<dyn quark_worker::ArtifactSink>>,
@@ -569,6 +570,14 @@ pub struct Supervisor {
 /// landed) offers it back again: the work may have landed since, or the
 /// file that kept it gone.
 pub const RETRY_KEPT: Duration = Duration::from_secs(30 * 60);
+
+/// Notified once a launch's session has started, with the launch's
+/// pre-resolution environment (secret references, not values). Callers
+/// use it to record that the worker received what its environment named;
+/// it must never fail the launch.
+pub trait Launched: Send + Sync {
+    fn launched(&self, project: &ProjectId, env: &std::collections::BTreeMap<String, String>);
+}
 
 impl Supervisor {
     /// A supervisor recovered from `log`. Call [`Supervisor::recover`]
@@ -601,6 +610,7 @@ impl Supervisor {
             recorder,
             config,
             conversations: None,
+            launched: None,
             secrets: None,
             memory: None,
             artifacts: None,
@@ -737,6 +747,12 @@ impl Supervisor {
                 None
             }
         }
+    }
+
+    /// Notified after each launch's session starts ([`Launched`]).
+    pub fn with_launched(mut self, launched: Arc<dyn Launched>) -> Self {
+        self.launched = Some(launched);
+        self
     }
 
     /// Where secret references in a worker's environment are read
@@ -1204,6 +1220,8 @@ impl Supervisor {
         let plan_env = crate::secrets::resolve(plan.env, self.secrets.as_deref())
             .await
             .map_err(CoreError::Invalid)?;
+        // The pre-resolution environment, for the Launched hook below.
+        let launch_env = env.clone();
         let (argv, env) = match &place {
             // Isolation is this machine's; a worker host is the boundary.
             // The environment goes in a private file, not on tmux's command
@@ -1255,6 +1273,12 @@ impl Supervisor {
             }
             (Err(e), None) => return Err(LaunchError::Failed(e)),
         };
+        // The worker started with this environment: let a caller record
+        // what it received (spawn, relaunch, wake and recovery all reach
+        // here). Best effort: a hook never fails a started launch.
+        if let Some(launched) = &self.launched {
+            launched.launched(project, &launch_env);
+        }
         self.record(
             project,
             task,

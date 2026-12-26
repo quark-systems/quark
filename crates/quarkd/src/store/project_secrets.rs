@@ -111,6 +111,38 @@ impl Store {
         })
     }
 
+    /// Adds or replaces a secret's record, keeping the `last_used` the
+    /// database holds now. For an edit without a new value: a worker may
+    /// have received the secret while the edit was in flight, and the
+    /// edit must not erase that stamp. The stamp is read in the same
+    /// write, so nothing can slip between the read and the write.
+    pub fn put_project_secret_keep_last_used(&self, row: &ProjectSecretRow) -> Result<()> {
+        let hosts = serde_json::to_string(&row.hosts).unwrap_or_else(|_| "[]".into());
+        self.write(|tx, _| {
+            tx.execute(
+                "INSERT INTO project_secrets (id, project_id, name, env, hosts, header, prefix, mode, hint, set_at, last_used)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT (id) DO UPDATE SET name = ?3, env = ?4, hosts = ?5, header = ?6, prefix = ?7,
+                    mode = ?8, hint = ?9, set_at = ?10,
+                    last_used = COALESCE(project_secrets.last_used, ?11)",
+                params![
+                    row.id,
+                    row.project_id,
+                    row.name,
+                    row.env,
+                    hosts,
+                    row.header,
+                    row.prefix,
+                    row.mode,
+                    row.hint,
+                    row.set_at,
+                    row.last_used
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Stamps `when` (RFC 3339) as the last time each of `ids` was given
     /// to a worker of `project_id`. Only the ids and the time are stored.
     /// Callers treat an error as ignorable: a launch must never fail
@@ -256,6 +288,27 @@ mod tests {
                 .unwrap()
                 .last_used,
             Some("2026-12-24T00:00:00Z".into())
+        );
+        // An edit without a new value, built from a stale snapshot with
+        // no stamp, keeps the stamp written meanwhile.
+        let stale = row("sec_a00001", "p1", "HF_TOKEN", "edge");
+        assert_eq!(stale.last_used, None);
+        s.put_project_secret_keep_last_used(&stale).unwrap();
+        assert_eq!(
+            s.project_secret("p1", "sec_a00001")
+                .unwrap()
+                .unwrap()
+                .last_used,
+            Some("2026-12-24T00:00:00Z".into())
+        );
+        // Replacing the value (plain put, stamp None) clears it.
+        s.put_project_secret(&stale).unwrap();
+        assert_eq!(
+            s.project_secret("p1", "sec_a00001")
+                .unwrap()
+                .unwrap()
+                .last_used,
+            None
         );
     }
 }
