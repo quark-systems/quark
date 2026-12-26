@@ -1,4 +1,5 @@
 // Accounts screen helpers (quark#23): health and quota labels, grouping and pool parsing.
+import { PLACE } from "./secrets";
 import type { Account, AccountDisposition, AccountQuota, AccountReference, AgentPolicy, AuthState, HarnessInfo, QuotaWindow } from "./api";
 
 export const healthMeta: Record<AuthState, { label: string; cls: string }> = {
@@ -101,7 +102,7 @@ export function ownerText(a: Pick<Account, "owner">): string | null {
 
 /** Where an account's login is, for its row. */
 export function whereText(a: Account): string {
-  if (a.api_key) return a.team_id ? `API key in the Keychain, team ${a.team_id}` : "API key in the Keychain";
+  if (a.api_key) return `API key in ${PLACE[a.key_kept_in ?? "keychain"]}${a.team_id ? `, team ${a.team_id}` : ""}`;
   if (a.token) return a.host_token ? `signs in with its kept token …${a.host_token.hint}` : "no token kept";
   return a.config_dir ?? (a.default ? "the harness's own login" : "no config directory");
 }

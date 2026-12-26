@@ -196,10 +196,26 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 r.kms_key.clone(),
             )),
         }
-    } else if capabilities.keychain {
-        secrets::DefaultStore::Keychain(secrets::Keychain::default())
     } else {
-        secrets::DefaultStore::Disabled
+        match (capabilities.secrets, capabilities.secrets_off) {
+            (quark_systems::SecretsKind::Local, _) => {
+                let local = Arc::new(secrets::local::LocalSecrets::new(
+                    &config.home,
+                    secrets::keyring::Keyring::default(),
+                ));
+                tokio::spawn({
+                    let local = local.clone();
+                    async move { local.clear_old_copies().await }
+                });
+                secrets::DefaultStore::Local(local)
+            }
+            (quark_systems::SecretsKind::Keychain, _) => {
+                secrets::DefaultStore::Keychain(secrets::Keychain::default())
+            }
+            (_, why) => secrets::DefaultStore::Disabled(
+                why.unwrap_or(quark_systems::SecretsOff::Unsupported),
+            ),
+        }
     };
     secrets::set_default_store(secret_store.clone()).map_err(|e| anyhow::anyhow!(e))?;
     native_worktrees::use_home(&config.home);

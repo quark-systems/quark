@@ -409,7 +409,10 @@ struct ServeArgs {
     /// Only these people (ID token `email`) may use the hosted listener.
     #[arg(long, env = "QUARKD_HOSTED_OIDC_EMAIL", value_delimiter = ',')]
     hosted_oidc_email: Vec<String>,
-    /// Disable local Keychain secret storage (default: true when hosted or off macOS).
+    /// Keep no secrets: account keys, tokens, Projects' secrets. By default
+    /// they are kept on Linux (the system keyring or a sealed file) and on
+    /// macOS (the Keychain) unless hosted, but never while the hosted
+    /// listener checks no caller (docs/engine/credentials.md).
     #[arg(long, env = "QUARKD_DISABLE_KEYCHAIN")]
     disable_keychain: Option<bool>,
     /// Disable the loopback HTML artifact preview sandbox (default: true when hosted).

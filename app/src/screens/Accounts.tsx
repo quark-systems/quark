@@ -1,13 +1,13 @@
 // J9 accounts (quark#23): every harness account with its login health and quota, grouped
 // by harness. Add another config directory as an account (log in once with the harness
-// pointed at it), or for IBM Bob an API key kept in the Keychain; put accounts in pools
+// pointed at it), or for IBM Bob an API key Quark keeps; put accounts in pools
 // that dispatch profiles name, or remove one. Each account can be turned off for Quark: disabling
 // or removing one first shows what it touches (running work, every project's dispatch profiles)
 // and Quark's proposal for each profile left without an account, applied once confirmed.
 // Quota readings arrive live as `account.quota_changed`.
 import React, { useEffect, useMemo, useState } from "react";
 import { HarnessConsents } from "../components/HarnessConsents";
-import { Account, AccountChangeAction, AccountChangePlan, AccountDisposition, AgentPolicy, api, HarnessInfo, NotAvailable } from "../api";
+import { Account, AccountChangeAction, AccountChangePlan, AccountDisposition, AgentPolicy, api, HarnessInfo, NotAvailable, type SecretsKind } from "../api";
 import {
   availabilityMeta, dispositionKey, dispositionText, groupByHarness, healthMeta, loginHint, parsePools, placeText, POOL_RE,
   ownerText, proposedDispositions, quotaCls, quotaText, usageText, waysFor, whereText,
@@ -17,6 +17,7 @@ import { isPaused, loadAccounts, setAccounts, useCapabilities, useStore } from "
 import { ago, errText } from "../util";
 import { Unavailable } from "../components/Unavailable";
 import { KeptToken } from "../components/KeptToken";
+import { secretsHome, secretsOffText } from "../secrets";
 import { MY_AGENTS, MyAgents, type RuntimeSignIn } from "../console/MyAgents";
 import { cloud, onCluster } from "../cloud";
 import { WaitingForQuark } from "../ui/QuarkLoader";
@@ -147,7 +148,8 @@ export function Accounts() {
                 </section>
               )
             ) : lists}
-            {!onCluster() && <AddAccount harnesses={harnesses} accounts={accounts} keychainEnabled={caps.keychain} />}
+            {!onCluster() && <AddAccount harnesses={harnesses} accounts={accounts} keychainEnabled={caps.keychain} secrets={caps.secrets} />}
+            {!onCluster() && !caps.keychain && <p className="faint" data-testid="accounts-secrets-off">This Quark doesn't store API keys or tokens. {secretsOffText(caps.secrets_off)}</p>}
           </div>
         )}
       </div>
@@ -310,7 +312,7 @@ function AccountRow({ account: a, onError, keyEnv, harness, keychainEnabled, clo
           </button>
         ) : (
           <button className="btn small" onClick={() => setKeying(true)} disabled={busy} data-testid="set-key"
-            title={`Keep an API key in the Keychain, so quarkd signs in without ${keyEnv} in its environment`}>
+            title={`Keep an API key with Quark, so quarkd signs in without ${keyEnv} in its environment`}>
             Use API key
           </button>
         ))}
@@ -487,7 +489,7 @@ function AccountChange({ account: a, action, onDone, onCancel, onError }: {
   );
 }
 
-function AddAccount({ harnesses, accounts, keychainEnabled }: { harnesses: HarnessInfo[]; accounts: Account[]; keychainEnabled: boolean }) {
+function AddAccount({ harnesses, accounts, keychainEnabled, secrets }: { secrets?: SecretsKind; harnesses: HarnessInfo[]; accounts: Account[]; keychainEnabled: boolean }) {
   // Only harnesses that take more accounts on this machine; before /v1/harnesses answers, the ones listed.
   // (On a Quark Cluster, Connect an agent adds them, with the org's policies.)
   const options = useMemo(() => {
@@ -518,7 +520,7 @@ function AddAccount({ harnesses, accounts, keychainEnabled }: { harnesses: Harne
   // A harness that takes keys and no directories (IBM Bob) adds an API key.
   const keyed = keychainEnabled && !!current?.h?.key_env && !current.h.account_env;
   // A harness that signs in with a token (Claude Code's `claude setup-token`) can add a token account.
-  const tokenable = !keyed && !!current?.h?.host_token_command;
+  const tokenable = keychainEnabled && !keyed && !!current?.h?.host_token_command;
   const tokened = tokenable && (byToken || cloud);
   const badDir = !keyed && !tokened && dir.trim() !== "" && !dir.trim().startsWith("/");
   const badKey = keyed && /[\s"\\]/.test(key.trim());
@@ -571,7 +573,7 @@ function AddAccount({ harnesses, accounts, keychainEnabled }: { harnesses: Harne
           <input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)}
             placeholder="Paste a token" aria-label="Token" className={badToken ? "invalid" : ""} data-testid="account-token" />
           {badToken && <div className="field-error">A token has no spaces, quotes or backslashes.</div>}
-          <div className="hint-line">Make one with <span className="mono">{current?.h?.host_token_command}</span>, signed in as this account. Quark keeps it {onCluster() ? "in the Quark Cluster's secret store" : "in your Keychain"}, never in its database or logs.</div>
+          <div className="hint-line">Make one with <span className="mono">{current?.h?.host_token_command}</span>, signed in as this account. Quark keeps it in {secretsHome(secrets)}, never in its database or logs.</div>
         </>
       ) : keyed ? (
         <>
@@ -579,7 +581,7 @@ function AddAccount({ harnesses, accounts, keychainEnabled }: { harnesses: Harne
             placeholder={`${current?.h?.key_env ?? "API key"}`} aria-label="API key" className={badKey ? "invalid" : ""} />
           {badKey && <div className="field-error">An API key has no spaces, quotes or backslashes.</div>}
           <input value={team} onChange={(e) => setTeam(e.target.value)} placeholder="Team ID (only for a general key)" aria-label="Team ID" />
-          <div className="hint-line">The key is kept {cloud ? "in the Quark Cluster's secret store" : "in your Keychain"}, never in Quark's database or logs.</div>
+          <div className="hint-line">The key is kept in {secretsHome(secrets)}, never in Quark's database or logs.</div>
         </>
       ) : (
         <>

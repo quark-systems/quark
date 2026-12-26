@@ -1,18 +1,99 @@
 # Credentials
 
-Quark keeps the secrets workers sign in with in the macOS Keychain, each
-tied to its owner. A secret never reaches the database, the event log or a
-command line: the store records only that one is kept (its last four
+Quark keeps the secrets workers sign in with in one secret store, each tied
+to its owner. A secret never reaches the database, the event log or a
+command line: the database records only that one is kept (its last four
 characters and when it was set), and a worker's environment carries a
-reference (`QUARK_SECRET_<VAR>=keychain:<service>`) the supervisor resolves
-for the one session it starts (`quark_supervisor::secrets`). All Keychain
-items use account name `quark`.
+reference (`QUARK_SECRET_<VAR>=keychain:<service>`, whichever store it is in)
+the supervisor resolves for the one session it starts
+(`quark_supervisor::secrets`). A secret that can't be read stops that launch
+with the reason; a worker never starts without a variable it should have.
 
-| Credential | Owner | Keychain service | Set in | Used for |
+## Where they are kept
+
+| quarkd runs | Secrets are in |
+|---|---|
+| on Linux, hosted or not | the system keyring when it is usable, else a sealed file ([below](#on-linux)) |
+| on macOS | the login Keychain, account name `quark` |
+| on macOS, hosted | nowhere, unless started with `--disable-keychain=false` (then the Keychain): it can ask on the Mac's own screen, where nobody may be looking |
+| hosted with neither `--hosted-oidc-issuer` nor `--hosted-trust-gateway` | nowhere, unless started with `--disable-keychain=false`: anyone who reaches the listener could set them ([hosted-listener.md](hosted-listener.md)) |
+| as a data-plane core | Secrets Manager, or a sealed file with a key handed in ([remote-core.md](remote-core.md)) |
+| with `--disable-keychain=true` (`QUARKD_DISABLE_KEYCHAIN=true`) | nowhere |
+
+`/v1/health` says which under `capabilities.secrets` (`keychain`, `local`,
+`managed` or `none`, with the reason in `secrets_off`). Where nothing is kept,
+setting a secret answers `501 keychain_disabled` with the reason, and the app
+shows it.
+
+## On Linux
+
+**Which store.** Each time a secret is saved, Quark asks the system keyring
+(the freedesktop Secret Service: GNOME Keyring, KeePassXC, KWallet) whether
+it can take it: the service is running on quarkd's session bus, answers
+within 5 seconds, and its default collection is unlocked. If so the secret goes there.
+Otherwise it goes to the sealed file. A replaced value follows the same rule,
+so it can move. Quark never asks for a keyring to be unlocked, never starts
+one, and never copies a secret from one store to the other on its own.
+
+`GET /v1/projects/{id}/secrets` and the account and token answers say where
+each one is (`kept_in`: `keyring` or `file`), as the app does. `storage`
+there says where the next would go, and what is wrong, if anything.
+
+**Files.** `<home>/secrets/` (usually `~/.quark/secrets/`, mode 0700) holds:
+
+- `secrets.json` (0600): which store has each secret, and the values kept in
+  the file, each sealed with ChaCha20-Poly1305 for its own name.
+- `key` (0600): the 32-byte key they are sealed with, made with the first one.
+
+Quark refuses to use either when another user owns it or can open it, when the
+key is missing or not the one the values were sealed with, and when the record
+is damaged. The error names the file and the fix. It never makes a new key
+while the file still holds sealed values.
+
+**When the keyring is locked or gone.** A desktop keyring is usually unlocked
+by signing in to the desktop. After an unattended restart it stays locked, so
+workers that need a secret kept there don't start, and System health says so.
+Either unlock the keyring, or save the value again: with the keyring locked it
+goes to the file, which needs nobody to unlock it. The old value stays in the
+locked keyring until Quark can delete it, which it does at its next start or
+the next look at the project's secrets with the keyring unlocked; until then
+it is shown (`old_copy`, `storage.old_copies`). The same goes for removing a
+secret. On a machine that must restart unattended, save secrets while no
+keyring is unlocked.
+
+**What protects them, and from whom.**
+
+| | System keyring | Sealed file |
+|---|---|---|
+| Another user of the machine | protected | protected by file permissions |
+| A copy of the disk or a backup | protected by the keyring's password while that is strong | protected only if the copy lacks `key`; with both files anyone can read them |
+| Any program running as the same user, a worker included | **not** protected while unlocked | **not** protected |
+| root | not protected | not protected |
+
+A project's workers get the real value and can read it. Workers run as the
+same user as quarkd, so another project's worker that goes looking can also
+reach either store unless it is isolated. People who can open a hosted Quark
+can set, replace and remove secrets and use its terminals: whoever may pass
+the gateway is trusted with all of it. Quark has no roles outside a Quark
+Cluster.
+
+**Backup and loss.** Back up `secrets.json` and `key` together to be able to
+restore, and keep the copy as safe as the secrets themselves; to back up the
+home without giving them away, leave out `secrets/key`. Quark's own backups
+before an update hold only the databases. Values in the keyring are in the
+keyring's own files, not in the Quark home. If `key` is lost, its values can't
+be recovered: put it back from a backup, or remove those secrets and add them
+again (make new ones where you no longer have the value). A home moved to
+another machine takes along what is in the file, not what is in the keyring.
+
+## Credentials
+
+| Credential | Owner | Service | Set in | Used for |
 |---|---|---|---|---|
 | API key | a key account (Bob), or a default account given one (Kiro) | `quark/accounts/<id>` | Accounts | the harness's `account.key_env` on every launch and quota read (quark#151, #228) |
 | Host token | an account of a harness with `account.host_token_env` (Claude Code) | `quark/accounts/<id>/host-token` | Accounts › Worker hosts | that variable (`CLAUDE_CODE_OAUTH_TOKEN`) on launches on a worker host, where the account's config directory does not reach |
 | GitHub token | a Project | `quark/projects/<pid>/github-token` | Project Settings › GitHub token | the Project's clones and `gh` on worker hosts |
+| Project secret | a Project | `quark/projects/<pid>/secrets/<id>` | Project Settings › Connections › Secrets | the variable it names, in the Project's workers |
 
 ## Host tokens
 
@@ -49,7 +130,7 @@ and `gh` sign-in.
 - `PUT /v1/projects/{id}/github-token {token}`, `DELETE` the same.
 
 Removing an account or deleting a Project forgets its credentials, from the
-Keychain too.
+secret store too.
 
 ## Migration from one token for every host
 

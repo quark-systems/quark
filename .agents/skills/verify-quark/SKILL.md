@@ -141,6 +141,7 @@ Run it after every failed attempt too. Evidence of old runs stays until you dele
 
 - The stub engine provisions a Project without cloning anything and never opens a coordinator window, so worker and coordinator terminals need `--engine native`.
 - With `--engine native` and real harnesses, a Project's coordinator runs its harness for real in the private tmux server, which needs that harness signed in; `--harness fake` needs no account.
+- Secrets saved in a run go to its own sealed file (`<home>/secrets`): the daemon gets no session bus, so it can't reach your keyring. To test the keyring, pass `--env DBUS_SESSION_BUS_ADDRESS=...` naming a private bus.
 - Repositories can be local: the form takes an absolute path to a bare repo with a `main` branch (not a `file://` URL), which works offline.
 - The first `launch` builds quarkd and the app and can take minutes; later launches reuse the builds.
 - The app server serves the production build. After changing `app/src`, launch a new run (or rebuild with `npm run build` in `app/` and reload with `browser open`).

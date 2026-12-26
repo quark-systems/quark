@@ -100,6 +100,7 @@ async fn hosted_listener_serves_app_blocks_cross_origin_and_hides_internal_route
             shells: true,
             local_paths: false,
             secrets: quark_systems::SecretsKind::None,
+            secrets_off: Some(quark_systems::SecretsOff::Disabled),
         },
         github_connect_url: Some("/settings/github".into()),
         activity: Arc::new(ActivityTracker::new()),
@@ -220,7 +221,7 @@ async fn hosted_listener_serves_app_blocks_cross_origin_and_hides_internal_route
         .unwrap();
     assert_eq!(res.status(), StatusCode::CREATED);
 
-    // 6. Q9 & Q10: Keychain endpoints return 501; sandbox returns origin: null.
+    // 6. Q9 & Q10: with no secret store, setting a key returns 501; sandbox returns origin: null.
     let res = hosted
         .clone()
         .oneshot(

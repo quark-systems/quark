@@ -17,7 +17,8 @@ The flags also read `QUARKD_HOSTED_OIDC_ISSUER`, `QUARKD_HOSTED_OIDC_AUDIENCE`,
 `QUARKD_HOSTED_TRUST_GATEWAY`. An issuer together with the trust flag, or OIDC
 options without an issuer, stop quarkd at start.
 
-With neither setting quarkd starts and logs a warning. **A later release
+With neither setting quarkd starts, logs a warning and stores no secrets
+([credentials.md](credentials.md#where-they-are-kept)). **A later release
 refuses to start the hosted listener without one.**
 
 Keys are fetched on the first token and again when a token names an unknown

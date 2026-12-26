@@ -65,6 +65,13 @@ semver = "1"
 jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto"] }
 ring = "0.17"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
+# The system keyring (src/secrets/keyring.rs). MIT, no C library.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5.13", default-features = false, features = ["tokio"] }
+
 [dev-dependencies]
 time = { workspace = true, features = ["macros"] }
 http-body-util = "0.1.5"

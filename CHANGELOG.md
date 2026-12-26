@@ -18,6 +18,11 @@ page lists every merged pull request.
 ### Fixed
 
 - QuarkBar notices when its live connection has gone quiet, and reconnects.
+- Project secrets, account API keys and project tokens can be saved when Quark runs on Linux, also hosted. They go to
+  the system keyring when it is unlocked, otherwise to a sealed file in Quark's home, and the app shows where each one
+  is. [Where secrets are kept](docs/engine/credentials.md#on-linux) says what each protects against, and what to back up.
+- A Quark that stores no secrets says why instead of failing when you add one.
+- Deleting a project deletes the values of its secrets too.
 - The welcome in a new project, Setup, system health and project secrets no longer call the machine Quark runs on
   "this Mac": it may be a Linux server.
 - Quark Cloud on EKS adds a machine when a runtime or worker host finds no room, up to `worker_max_nodes`, and removes

@@ -1,8 +1,9 @@
-// A token Quark keeps in the Keychain for an account (its host token) or a project (its GitHub token).
+// A token Quark keeps for an account (its host token) or a project (its GitHub token).
 // The token itself never comes back from quarkd: once kept, only its last four characters and when it was set show,
 // with Replace and Forget.
 import React, { useState } from "react";
 import { KeptCredential } from "../api";
+import { PLACE } from "../secrets";
 import { ago, errText } from "../util";
 import { Button, FormError, TextInput } from "../ui";
 
@@ -11,9 +12,9 @@ export function badToken(t: string): boolean {
   return /[\s"\\]/.test(t.trim());
 }
 
-/** How a kept token reads: "Kept, ends in 1234, set 3 days ago". */
+/** How a kept token reads: "Kept in your Keychain, ends in 1234, set 3 days ago". */
 export function keptText(k: KeptCredential): string {
-  return `Kept, ends in ${k.hint}, set ${ago(k.set_at)}`;
+  return `Kept${k.kept_in ? ` in ${PLACE[k.kept_in]}` : ""}, ends in ${k.hint}, set ${ago(k.set_at)}`;
 }
 
 export function KeptToken({ kept, what, placeholder, onSave, onForget, testId }: {
