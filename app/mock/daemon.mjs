@@ -1211,6 +1211,8 @@ function seed() {
     quota: quotaReading(62, "max") });
   addAccount({ id: "default-codex", harness: "codex", label: "Default", config_dir: "/home/demo/.codex", default: true,
     health: { state: "configured", detail: "found /home/demo/.codex/auth.json" }, quota: quotaReading(88, "plus") });
+  addAccount({ id: "default-opencode", harness: "opencode", label: "Default", config_dir: "/home/demo/.local/share/opencode", default: true,
+    health: { state: "configured", detail: "found /home/demo/.local/share/opencode/auth.json" } });
   addAccount({ id: "default-bob", harness: "bob", label: "Default", config_dir: "/home/demo/.bob", default: true,
     health: { state: "configured", detail: "found /home/demo/.bob/settings/auth-secrets.json" },
     quota: { state: "known", remaining_percent: 71, plan: "1500 Bobcoins a month", detail: null, checked_at: now(),
@@ -1962,6 +1964,9 @@ const HARNESSES = [
     install: { installed: true, version: "1.0", install_hint: "" }, models: { selection: "automatic" } },
   { id: "kiro", name: "Kiro CLI", roles: ["worker"], efforts: ["low", "medium", "high"],
     install: { installed: true, version: "2.1.0", install_hint: "" }, models: { selection: "free_form", discovery: null } },
+  { id: "opencode", name: "OpenCode", roles: ["worker"], efforts: ["low", "medium", "high", "xhigh"],
+    install: { installed: true, version: "2.6.7", install_hint: "npm install -g opencode-ai" },
+    models: { selection: "provider_qualified", discovery: "opencode models" } },
 ].map((h) => ({
   auth: { state: "configured", detail: null }, supervision: { confidence: "high", source: "hooks" }, transcript: true,
   account_env: ACCOUNT_ENV[h.id] ?? null, key_env: KEY_ENV[h.id] ?? null,
