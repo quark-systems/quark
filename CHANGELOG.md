@@ -47,9 +47,10 @@ page lists every merged pull request.
   A PR with a failed check opens with its checks and a button that asks its worker to fix it; a stopped worker can be
   relaunched. Conversations show what was said, with the work between folded into a line and what the engine sent,
   background jobs, decisions, memories, artifacts and started workers as cards.
-- Groundwork for notifications on iPhone and iPad: a runtime seals what needs you for each of your devices, and a Quark
-  Cloud with an Apple push key sends it. Neither Quark Cloud nor Apple can read it.
-  [Notifications on iPhone and iPad](docs/engine/push.md) says how to turn it on.
+- Notifications on iPhone and iPad: decisions, stopped workers and finished work reach your device while the app is
+  closed, and you can answer a decision from the lock screen. Your Quark seals each one for that device, so neither
+  Quark Cloud nor Apple can read it. A Quark Cloud needs an Apple push key to send them:
+  [Notifications on iPhone and iPad](docs/engine/push.md).
 - OpenCode workers get Quark's tools, so they report, ask questions and finish as other workers do, and Quark knows when
   they are working and when they are idle. Quark adds the tools for each launch and leaves your OpenCode config and
   permission rules as they are. Checked with OpenCode 2.6.7.

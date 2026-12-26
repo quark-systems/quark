@@ -143,6 +143,7 @@ async function cloud(req, res, path) {
   if (path === "/v1/auth/logout") return send(res, 204);
   if (req.headers.authorization !== "Bearer stub-session") return refuse(res, 401, "unauthorized", "sign in");
   if (path === "/v1/me") return send(res, 200, { user: { id: "usr_1", name: "Sam", login: "sam" }, orgs: [{ id: "org_1", name: "Acme", role: "admin" }] });
+  if (path === "/v1/me/devices") return send(res, 200, { id: "dev_1", notifications: true });
   if (path === "/v1/orgs/org_1/data-planes") return send(res, 200, { data_planes: [{ id: "dp_1", name: "sam", status: "active", address: `${base}/dp/dp_1`, created_by: "usr_1" }] });
   if (path === "/v1/orgs/org_1/projects") {
     const doing = { prj_atlas: "needs_you", prj_orchard: awake ? "working" : "needs_you" };

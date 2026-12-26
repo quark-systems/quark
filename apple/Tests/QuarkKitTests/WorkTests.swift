@@ -36,6 +36,15 @@ final class WorkTests: XCTestCase {
         XCTAssertFalse(r.url.contains("secret"))
     }
 
+    func testRelaunchingWakesQuark() async throws {
+        let web = FakeWeb { _ in .json("{}") }
+        try await QuarkClient(base: base, session: web.session).relaunch(worker: "t_1")
+        let r = try XCTUnwrap(web.requests.first)
+        XCTAssertEqual(r.url, "https://quark.test/dp/dp_1/v1/tasks/t_1:relaunch")
+        XCTAssertEqual(r.headers["x-quark-wake"], "1")
+        XCTAssertEqual(r.headers["prefer"], "wait=50")
+    }
+
     func testReadingNeverWakesAndAnIdCannotLeaveItsPath() async throws {
         let web = FakeWeb { _ in .json("[]") }
         let client = QuarkClient(base: base, session: web.session)

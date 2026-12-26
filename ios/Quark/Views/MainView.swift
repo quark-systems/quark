@@ -49,31 +49,52 @@ enum Place: Hashable {
 }
 
 struct MainView: View {
+    @Environment(AppModel.self) private var model
     @Environment(LiveQuark.self) private var live
+    @State private var shown = Shown.needsYou
+    @State private var needsYou: [Place] = []
+
+    private enum Shown { case needsYou, projects, activity }
 
     var body: some View {
-        TabView {
-            Tab("Needs you", systemImage: "tray.full") { Screen { NeedsYouView() } }
+        TabView(selection: $shown) {
+            Tab("Needs you", systemImage: "tray.full", value: Shown.needsYou) { Screen(path: $needsYou) { NeedsYouView() } }
                 .badge(live.attention.count)
-            Tab("Projects", systemImage: "square.stack.3d.up") { Screen { ProjectsView() } }
-            Tab("Activity", systemImage: "waveform.path.ecg") { Screen { ActivityView() } }
+            Tab("Projects", systemImage: "square.stack.3d.up", value: Shown.projects) { Own { ProjectsView() } }
+            Tab("Activity", systemImage: "waveform.path.ecg", value: Shown.activity) { Own { ActivityView() } }
         }
         .tabViewStyle(.sidebarAdaptable)
+        // A notification was tapped: over whatever was open.
+        .onChange(of: model.opening, initial: true) { _, place in
+            guard let place else { return }
+            shown = .needsYou
+            needsYou = [place]
+            model.opening = nil
+        }
     }
 }
 
 /// One tab: its own navigation, the connection at the top and how it is doing.
 private struct Screen<Content: View>: View {
+    @Binding var path: [Place]
     @ViewBuilder var content: Content
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             content
                 .toolbar { ToolbarItem(placement: .topBarLeading) { ConnectionMenu() } }
                 .withPlaces()
                 .withStatus()
         }
     }
+}
+
+/// A tab only the person navigates.
+private struct Own<Content: View>: View {
+    @State private var path: [Place] = []
+    @ViewBuilder var content: Content
+
+    var body: some View { Screen(path: $path) { content } }
 }
 
 extension View {

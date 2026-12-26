@@ -299,9 +299,10 @@ extension QuarkClient {
         try await data("POST", "/v1/tasks/\(Self.segment(worker)):cancel")
     }
 
-    /// Starts a worker that stopped again, where it left off.
+    /// Starts a worker that stopped again, where it left off, waking this Quark for it.
     public func relaunch(worker: String) async throws {
-        try await data("POST", "/v1/tasks/\(Self.segment(worker)):relaunch", timeout: 120)
+        try await data("POST", "/v1/tasks/\(Self.segment(worker)):relaunch",
+                       headers: ["x-quark-wake": "1", "prefer": "wait=50"], timeout: 120)
     }
 
     /// Says the app is on screen and in use, so Quark Cloud doesn't put this Quark to sleep.

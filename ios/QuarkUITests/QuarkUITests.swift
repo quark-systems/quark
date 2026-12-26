@@ -47,6 +47,10 @@ final class QuarkUITests: XCTestCase {
         app.launchEnvironment["QUARK_TEST_CLOUD"] = cloud
         app.launch()
 
+        see("Get notified when something needs you")
+        shot("01a Notifications offered")
+        app.buttons["Not now"].firstMatch.tap()
+
         // A failed worker opens where it can be started again.
         see("Draw the small widget")
         shot("02a Needs you, all")

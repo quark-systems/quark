@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 import Observation
@@ -8,6 +9,9 @@ import UIKit
 @MainActor
 @Observable
 final class AppModel {
+    /// The app's one: a notification's button may start the app without a window.
+    static let shared = AppModel()
+
     private struct Saved: Codable {
         var homes: [Home]
         var current: String?
@@ -17,11 +21,16 @@ final class AppModel {
     private(set) var live: LiveQuark?
     /// The address signed in to last, for the form.
     private(set) var lastAddress = ""
+    /// What a notification asks to be shown, until it is.
+    var opening: Place?
+    @ObservationIgnored let notifications = Notifications()
 
     @ObservationIgnored private let files: Files
     @ObservationIgnored private let cloud: QuarkCloud
     @ObservationIgnored private let network = NWPathMonitor()
     @ObservationIgnored private var isActive = false
+    /// Answers on their way from a notification: they go on without a window.
+    @ObservationIgnored private var acting = 0
 
     init(files: Files = Files()) {
         self.files = files
@@ -31,6 +40,7 @@ final class AppModel {
             homes = saved.homes
             if let h = homes.first(where: { $0.id == saved.current }) ?? homes.first { open(h) }
         }
+        notifications.model = self
         network.pathUpdateHandler = { [weak self] path in
             guard path.status == .satisfied else { return }
             Task { @MainActor in self?.live?.networkChanged() }
@@ -41,7 +51,51 @@ final class AppModel {
     /// The app came to the front, or left it. Nothing stays connected in the background.
     func setActive(_ active: Bool) {
         isActive = active
-        if active { live?.start() } else { live?.stop() }
+        if active { live?.start() } else if acting == 0 { live?.stop() }
+    }
+
+    /// Does `work`, which may outlast the window or have none.
+    func inBackground(_ work: () async -> Void) async {
+        acting += 1
+        let time = UIApplication.shared.beginBackgroundTask()
+        await work()
+        UIApplication.shared.endBackgroundTask(time)
+        acting -= 1
+        if acting == 0, !isActive { live?.stop() }
+    }
+
+    /// The connection a Project is on, shown from now on; `place` opens in it. Nil when none here
+    /// is known to have it: another one must not get what was meant for it.
+    func show(project: String, opening place: Place?) async -> LiveQuark? {
+        if live?.project(project) == nil {
+            guard let home = await owner(of: project) else { return nil }
+            if home.id != live?.home.id { open(home) }
+        }
+        if let place { opening = place }
+        return live
+    }
+
+    /// Looks in what was read on this device, then asks each Quark Cloud: a Project may be new,
+    /// or on a connection not opened here yet.
+    private func owner(of project: String) async -> Home? {
+        if let home = homes.first(where: { LiveQuark.knows(project, in: $0, files: files) }) { return home }
+        for home in homes {
+            guard let org = home.org, let user = home.user else { continue }
+            var runtime = home.runtime
+            if runtime == nil { runtime = try? await cloud.runtime(home.control, org: org.id, of: user.id) }
+            guard let runtime, let there = try? await cloud.projects(home.control, org: org.id, runtime: runtime.id) else { continue }
+            if there.contains(where: { $0.id == project }) { return homes.first { $0.id == home.id } }
+        }
+        return nil
+    }
+
+    /// Whether any Quark Cloud here sends notifications to `token`.
+    func register(token: Data, sandbox: Bool, key: Curve25519.KeyAgreement.PublicKey) async -> Bool {
+        var sends = false
+        for control in Set(homes.filter { !$0.isDirect }.map(\.control)) {
+            if (try? await cloud.register(control, token: token, sandbox: sandbox, key: key)) == true { sends = true }
+        }
+        return sends
     }
 
     func touched() { live?.touched() }
@@ -70,6 +124,7 @@ final class AppModel {
         }
         homes = homes.filter { $0.isDirect || $0.control != control } + found
         open(found.first { $0.id == live?.home.id } ?? first)
+        Task { await notifications.register() }
     }
 
     /// Adds a Quark at its own address and shows it, once it answers there.
@@ -89,6 +144,10 @@ final class AppModel {
             guard let self, let i = self.homes.firstIndex(where: { $0.id == h.id }) else { return }
             self.homes[i] = h
             self.save()
+        }
+        next.onRead = { [weak self] open, projects in
+            guard let self else { return }
+            Task { await self.notifications.keep(decisions: open, projects: projects) }
         }
         live = next
         save()
@@ -130,6 +189,7 @@ final class AppModel {
         guard let address = env["QUARK_TEST_CLOUD"] else { return }
         forget(homes.filter(\.isDirect))
         for h in homes { await signOut(h.control) }
+        notifications.pretend()
         do {
             try await signIn(address: address) { start in
                 let state = URLComponents(url: start, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "state" }?.value ?? ""
