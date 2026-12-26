@@ -2018,6 +2018,8 @@ async fn a_worker_can_answer_only_while_it_can_still_work() {
         !engine.worker_can_answer(&ws, "t1").await.unwrap()
     })
     .await;
+}
+
 /// The queue limits over HTTP with real JSON bodies: an absent field
 /// keeps the stored limit, `null` clears it — for the machine limit
 /// and for a Project's `max_workers`.
