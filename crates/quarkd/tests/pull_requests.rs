@@ -1787,13 +1787,13 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
         )
         .unwrap();
         // As a database from before migration 0082: no merge_tells, no
-        // pre_feature_merged, at version 81 (with 0081_task_warning).
+        // pre_feature_merged, and no host_unasked_tells, at version 83
+        // (with 0083_task_warnings present).
         conn.execute_batch(
             "DROP TABLE merge_tells;
              DROP TABLE host_unasked_tells;
              ALTER TABLE pull_requests DROP COLUMN pre_feature_merged;
-             ALTER TABLE tasks DROP COLUMN warnings;
-             PRAGMA user_version = 81;",
+             PRAGMA user_version = 83;",
         )
         .unwrap();
         project.id
