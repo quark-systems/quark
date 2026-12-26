@@ -1432,8 +1432,7 @@ async fn host_unasked_leftovers_are_not_said_while_another_pull_request_is_open(
                     unhealthy: None,
                     unanswered_since: None,
                     parked_at: None,
-                    warning: None,
-                    warning_kind: None,
+                    warnings: Vec::new(),
                     session_ended: false,
                 }],
             },
@@ -1519,8 +1518,7 @@ async fn a_pre_feature_merge_with_leftovers_clears_without_a_report() {
                         unhealthy: None,
                         unanswered_since: None,
                         parked_at: None,
-                        warning: None,
-                        warning_kind: None,
+                        warnings: Vec::new(),
                         session_ended: false,
                     }],
                 },
@@ -1554,9 +1552,10 @@ async fn a_pre_feature_merge_with_leftovers_clears_without_a_report() {
         .hold_report_after(Duration::ZERO);
     center.refresh().await;
     // No report, leftovers cleared, task finishes.
-    assert!(engine.writes().iter().all(
-        |w| !matches!(w, StubWrite::MergeHeld { .. })
-    ));
+    assert!(engine
+        .writes()
+        .iter()
+        .all(|w| !matches!(w, StubWrite::MergeHeld { .. })));
     assert!(store.leftovers_ids().unwrap().is_empty());
     assert_eq!(
         store.list_tasks(&project_id).unwrap()[0].state,
@@ -1786,14 +1785,28 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
             rusqlite::params![project.id, task_id, URL],
         )
         .unwrap();
-        // As a database from before migration 0082: no merge_tells, no
-        // pre_feature_merged, and no host_unasked_tells, at version 83
-        // (with 0083_task_warnings present).
+        conn
+            .execute(
+                "UPDATE pull_requests SET pre_feature_merged = 1 WHERE id = 'pr_1'",
+                [],
+            )
+            .unwrap();
+        // As a database from before migration 0084: merge_tells and
+        // pre_feature_merged are present (0082 already ran), but no
+        // host_unasked_tells, at version 83 (with 0083_task_warnings
+        // present). The first Store::open migrated to 84, so the new
+        // table is dropped to make the upgrade run again.
         conn.execute_batch(
-            "DROP TABLE merge_tells;
-             DROP TABLE host_unasked_tells;
-             ALTER TABLE pull_requests DROP COLUMN pre_feature_merged;
+            "DROP TABLE host_unasked_tells;
              PRAGMA user_version = 83;",
+        );
+        // The telling 0082 seeded for a merged pull request of a
+        // running task (migration 0082 already ran, so it does not
+        // seed again here).
+        conn.execute(
+            "INSERT INTO merge_tells (pull_request_id, task_id, landed, told_at)
+             VALUES ('pr_1', ?1, 0, '2026-10-02T17:00:00Z')",
+            rusqlite::params![task_id],
         )
         .unwrap();
         project.id

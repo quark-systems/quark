@@ -377,9 +377,7 @@ impl PrCenter {
     /// still finishes the task after the report limit, so a read
     /// error never keeps a task open for good.
     async fn merge_tell_state(&self, owner: &PrOwner) -> Option<crate::store::MergeTellState> {
-        let Some(t) = owner.task.as_ref() else {
-            return None;
-        };
+        let t = owner.task.as_ref()?;
         let store = self.store.clone();
         let (project_id, engine_id, pr_id) = (
             t.project_id.clone(),
@@ -1098,8 +1096,7 @@ impl PrCenter {
                         if self.has_open_sibling(&owner).await {
                             continue;
                         }
-                        if !self.is_pre_feature(&owner).await
-                            && !self.host_unasked_told(&id).await
+                        if !self.is_pre_feature(&owner).await && !self.host_unasked_told(&id).await
                         {
                             let first_seen = *self
                                 .leftovers_unknown_since
