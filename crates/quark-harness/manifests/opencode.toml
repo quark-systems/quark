@@ -22,13 +22,18 @@ catalog_format = "lines"
 #   --standalone  a private server, so a worker neither starts the user's
 #                 background service nor stops when that restarts.
 #   --prompt=     one argument, so a brief starting with a dash is no flag.
-# The user's OpenCode permission rules stay in force, on purpose. By default it
+#   --session     a new conversation takes the id it is given, so Quark knows
+#                 which one is this worker's (`Generation::agent_session`).
+# The user's OpenCode permission rules stay in force, on purpose: Quark adds one
+# rule for each of its own tools and nothing else, and never `--auto`. A rule in
+# the user's agent definition comes later and still wins. By default OpenCode
 # asks before reading a `.env` file; Quark does not notice that prompt yet, so a
 # person has to answer it in the worker's terminal.
 [launch]
 argv = ["opencode", "mini", "--standalone", "--prompt={prompt}"]
-optional = [["--model", "{model}"]]
+optional = [["--model", "{model}"], ["--session", "{agent_session}"]]
 prompt_via = "argv"
+session_id = "ses_{uuid}"
 
 [account]
 config_dir = ".local/share/opencode"
@@ -41,10 +46,22 @@ auth_files = ["auth.json"]
 provider = "none"
 logins = true
 
+# OpenCode takes no MCP server or plugin on its command line. It gets both from a
+# configuration for this one launch in OPENCODE_CONFIG_CONTENT, which it reads on
+# top of the user's own (crates/quark-harness/src/opencode.rs): quarkd's MCP
+# server, called directly, and a plugin that posts these.
+[hooks]
+install = "opencode-plugin"
+
+[hooks.events]
+ready = "ready"
+busy = "busy"
+turn_end = "turn_end"
+
 [turn_signals]
 busy = "extension"
 turn_end = "extension"
-summary = "engine plugin (session.status)"
+summary = "Quark's OpenCode plugin (session.execution events)"
 
 [keys]
 interrupt = ["Escape", "Escape"]

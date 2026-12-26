@@ -17,6 +17,7 @@ pub mod consents;
 pub mod defaults;
 pub mod host;
 pub mod launch;
+pub mod opencode;
 pub mod prepare;
 
 use std::path::{Path, PathBuf};

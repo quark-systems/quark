@@ -480,6 +480,7 @@ fn launch_argv(
         prompt_file: None,
         cwd: Some(root.to_string_lossy().into_owned()),
         worker_dir: None,
+        agent_session: None,
         env: env.iter().cloned().collect(),
     };
     if wiring == Wiring::Bob {

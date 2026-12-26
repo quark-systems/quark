@@ -61,6 +61,8 @@ pub struct LaunchVars {
     /// The folder [`worker_files`] go in for this launch, set for a worker
     /// that gets Quark's tools.
     pub worker_dir: Option<String>,
+    /// The id the agent's new conversation gets (`launch.session_id`).
+    pub agent_session: Option<String>,
     /// The launch environment, for `{env:NAME}`.
     pub env: std::collections::BTreeMap<String, String>,
 }
@@ -74,6 +76,7 @@ impl LaunchVars {
             "prompt_file" => self.prompt_file.as_deref(),
             "cwd" => self.cwd.as_deref(),
             "worker_dir" => self.worker_dir.as_deref(),
+            "agent_session" => self.agent_session.as_deref(),
             _ => self
                 .env
                 .get(name.strip_prefix("env:")?)
@@ -199,6 +202,7 @@ mod tests {
             prompt_file: None,
             cwd: Some("/w/t1".into()),
             worker_dir: None,
+            agent_session: None,
             env: Default::default(),
         }
     }
@@ -302,6 +306,7 @@ mod tests {
         let mut v = vars(Some("genesis/glimmer"), None);
         let brief = "- Fix the parser.\n\n--then \"this\" {too}";
         v.prompt = Some(brief.into());
+        v.agent_session = Some("ses_1".into());
         let prompt = format!("--prompt={brief}");
         assert_eq!(
             argv(m, &v),
@@ -311,11 +316,14 @@ mod tests {
                 "--standalone",
                 "--model",
                 "genesis/glimmer",
+                "--session",
+                "ses_1",
                 prompt.as_str()
             ]
         );
         // With no model, OpenCode uses the one the user configured.
         v.model = None;
+        v.agent_session = None;
         assert_eq!(
             argv(m, &v),
             ["opencode", "mini", "--standalone", prompt.as_str()]
@@ -351,6 +359,7 @@ mod tests {
             v.prompt = Some("PROMPT".into());
             v.prompt_file = Some("PROMPT_FILE".into());
             v.worker_dir = Some("/w/tools".into());
+            v.agent_session = Some("ses_1".into());
             // Every `{env:NAME}` the groups name has a value.
             for a in m.launch.optional.iter().flatten() {
                 for rest in a.split("env:").skip(1) {

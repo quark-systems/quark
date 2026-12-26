@@ -1152,6 +1152,127 @@ exit = "/exit"
     env.manifests = Arc::new(quark_harness::ManifestRegistry::with([manifest]));
 }
 
+/// Like OpenCode: takes its brief and its conversation's id on the command
+/// line and Quark's configuration in the environment.
+const OPENCODE_AGENT: &str = r#"#!/bin/sh
+dir=$(dirname "$QUARK_STATUS_FILE")
+echo "$OPENCODE_CONFIG_CONTENT" > "$dir/config"
+printf '%s\n' "$@" > "$dir/args"
+echo "working: on it" >> "$QUARK_STATUS_FILE"
+while IFS= read -r line; do
+  printf '%s\n' "$line" | tr -d '\033\r' | sed 's/\[20[01]~//g' >> "$dir/received"
+done
+"#;
+
+fn opencode_agent(env: &mut Env) -> quark_supervisor::Config {
+    let agent = env.dir.path().join("agent.sh");
+    std::fs::write(&agent, OPENCODE_AGENT).unwrap();
+    let mut m = (**quark_harness::ManifestRegistry::builtin()
+        .get("opencode")
+        .unwrap())
+    .clone();
+    m.launch
+        .argv
+        .splice(..1, ["sh".to_string(), agent.display().to_string()]);
+    env.manifests = Arc::new(quark_harness::ManifestRegistry::with([m]));
+    let mut config = env.config();
+    // Nothing answers here: the agent never gets Quark's tools.
+    config.worker_urls = Some(quark_supervisor::WorkerUrls {
+        base: "http://127.0.0.1:9/worker".into(),
+    });
+    config.ready_timeout = std::time::Duration::from_millis(500);
+    config
+}
+
+/// An OpenCode worker whose plugin and tools never load keeps running and
+/// reports through its status file.
+#[tokio::test]
+async fn an_opencode_worker_without_its_tools_reports_through_the_status_file() {
+    let mut env = Env::new();
+    let config = opencode_agent(&mut env);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await;
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "opencode".into();
+    req.assignment.effort = None;
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(g.dir.join("tools/server.ts").exists());
+    eventually("the report in the status file", async || {
+        sup.tick().await.unwrap();
+        let events = env.log().read(quark_core::Seq::ZERO, 1000).await.unwrap();
+        events.iter().any(|e| {
+            e.decode::<quark_core::worker::WorkerEnvelope>()
+                .is_ok_and(|m| m.via == quark_core::worker::Transport::File)
+        })
+    })
+    .await;
+    let now = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!((&now.id, now.exited), (&g.id, None), "still the same agent");
+
+    // Quark knows the agent's conversation, and the agent got that id.
+    let session = g.agent_session.expect("an id for the conversation");
+    let args = std::fs::read_to_string(g.dir.join("args")).unwrap();
+    assert!(args.contains(&format!("--session\n{session}\n")), "{args}");
+    let config = std::fs::read_to_string(g.dir.join("config")).unwrap();
+    assert!(config.contains("{env:QUARK_MCP_URL}") && !config.contains("127.0.0.1"));
+    // Nothing for git to pick up.
+    let worktree = sup.task(&p, &t).unwrap().1.worktree.unwrap().path;
+    assert_eq!(git(&worktree, &["status", "--porcelain"]), "");
+}
+
+/// The plugin's signals drive an OpenCode worker's state, and a message sent
+/// while it works and one sent while it is idle each arrive once.
+#[tokio::test]
+async fn an_opencode_workers_turn_signals_show_it_busy_and_idle() {
+    let mut env = Env::new();
+    let config = opencode_agent(&mut env);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await;
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "opencode".into();
+    req.assignment.effort = None;
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    let signal = async |name: &str| {
+        let message = quark_core::WorkerMessage::Signal {
+            signal: name.into(),
+        };
+        let envelope = quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: quark_core::worker::Transport::Hook,
+            message,
+        };
+        sup.recorder().receive(envelope).await.unwrap();
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1
+    };
+    let status = |w: &quark_supervisor::Worker, n: usize| w.steers[n].status();
+    assert!(signal("busy").await.current.unwrap().in_turn);
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    // Read in the middle of the turn, which goes on.
+    let w = signal("busy").await;
+    assert_eq!(status(&w, 0), quark_supervisor::SteerStatus::Read);
+    assert!(w.current.unwrap().in_turn);
+    let w = signal("turn_end").await;
+    assert_eq!(status(&w, 0), quark_supervisor::SteerStatus::Answered);
+    assert!(!w.current.unwrap().in_turn);
+
+    sup.steer(&p, &t, "while idle").await.unwrap();
+    let w = signal("busy").await;
+    assert_eq!(status(&w, 1), quark_supervisor::SteerStatus::Read);
+    assert!(w.current.unwrap().in_turn);
+    assert!(!signal("turn_end").await.current.unwrap().in_turn);
+    eventually("both messages, each once", async || {
+        received(&env, "t1", &g.id) == ["while busy", "while idle"]
+    })
+    .await;
+}
+
 /// Logs what each read of its terminal returned, in hex, one read a line.
 /// It looks every 50 ms, as an interface does between redraws.
 const READS_AGENT: &str = r#"#!/bin/sh

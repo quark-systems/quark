@@ -151,6 +151,10 @@ pub struct Generation {
     pub harness: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The agent's own id for its conversation (OpenCode's `ses_…`), when
+    /// Quark chose it at launch. `session` is the terminal it runs in.
+    #[serde(default)]
+    pub agent_session: Option<String>,
     /// Set once its session ended, with the exit code if one is known.
     pub exited: Option<Option<i32>>,
     /// When it was launched.
@@ -270,6 +274,7 @@ impl Worker {
                 harness,
                 model,
                 effort,
+                agent_session,
             } => {
                 self.unhealthy = None;
                 self.parked = None;
@@ -303,6 +308,7 @@ impl Worker {
                     harness,
                     model,
                     effort,
+                    agent_session,
                     exited: None,
                     started_at: Some(at),
                     // Every launch types a brief or the message that woke it, so the
@@ -711,6 +717,7 @@ mod tests {
                     harness: "codex".into(),
                     model: None,
                     effort: None,
+                    agent_session: None,
                 },
             ),
         ]
@@ -848,6 +855,7 @@ mod tests {
                     harness: "codex".into(),
                     model: None,
                     effort: None,
+                    agent_session: None,
                 },
             )
         };

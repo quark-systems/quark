@@ -1,6 +1,6 @@
 //! The supervisor: spawn, steer, control, watch and recover workers.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -939,6 +939,18 @@ impl Supervisor {
             true => None,
             false => self.memory_section(project, task, &a.brief).await,
         };
+        // A worker host's own environment is not known here.
+        let inherited = match &place {
+            Some(_) => BTreeSet::new(),
+            None => std::env::vars_os()
+                .filter_map(|(name, _)| name.into_string().ok())
+                .collect(),
+        };
+        // A resumed worker goes on with a conversation that has its id.
+        let agent_session = match resume {
+            true => None,
+            false => manifest.launch.new_session_id(),
+        };
         let mut plan = launch::plan(&launch::Inputs {
             manifest: &manifest,
             project,
@@ -953,9 +965,14 @@ impl Supervisor {
             note,
             steers: &steers,
             extra_env: &env,
+            inherited: &inherited,
+            agent_session: agent_session.as_deref(),
             urls: urls.as_ref().or(self.config.worker_urls.as_ref()),
             resume,
         })?;
+        if let Some(warning) = &plan.warning {
+            tracing::warn!(%project, %task, harness = %manifest.id, "{warning}");
+        }
         if let Some(p) = &place {
             crate::hosts::host_env(&mut plan.env, &manifest, p.env(project));
         }
@@ -1021,6 +1038,10 @@ impl Supervisor {
             // default one, with the status file.
             quark_harness::launch::drop_kiro_agent(&mut plan.argv);
         }
+        let watch_ready = !plan.type_brief
+            && plan.warning.is_none()
+            && plan.env.contains_key(launch::env::HOOK_URL)
+            && says_ready(&manifest);
         let mut policy = a.policy.clone();
         for p in [&worktree.path, &dir] {
             if !policy.writable.contains(p) {
@@ -1093,6 +1114,7 @@ impl Supervisor {
                 harness: manifest.id.clone(),
                 model,
                 effort,
+                agent_session,
             },
         )
         .await?;
@@ -1121,7 +1143,23 @@ impl Supervisor {
                 hooks_live.then_some(before_launch),
             )
             .await?;
-        } else if !manifest.launch.dialogs.is_empty() {
+        } else if watch_ready {
+            // Nothing waits for the signal: the agent is at work already.
+            let watch = ReadyWatch {
+                log: self.log.clone(),
+                sessions: self.sessions.clone(),
+                place: place.clone(),
+                task: task.clone(),
+                generation: generation.clone(),
+                session: info.id.clone(),
+                harness: manifest.id.clone(),
+                problem: dir
+                    .join(launch::WORKER_DIR)
+                    .join(quark_harness::opencode::PROBLEM_FILE),
+            };
+            tokio::spawn(watch.run(before_launch, self.config.ready_timeout));
+        }
+        if !plan.type_brief && !manifest.launch.dialogs.is_empty() {
             // A brief on the command line is never typed, so nothing waits
             // for the agent's start-up questions (agy's folder trust); answer
             // them in the background while the agent starts.
@@ -1175,12 +1213,8 @@ impl Supervisor {
     ) -> Result<()> {
         let hooked = hooks_since.is_some() && self.config.worker_urls.is_some();
         let confirm = manifest.turn_signals.busy == "hooks" && hooked;
-        let says_ready = hooked
-            && manifest
-                .hooks
-                .as_ref()
-                .is_some_and(|h| h.events.values().any(|s| s == READY));
-        if says_ready {
+        let wait_for_ready = hooked && says_ready(manifest);
+        if wait_for_ready {
             let mut from = hooks_since.unwrap_or(Seq::ZERO);
             let wait = self.config.ready_timeout;
             if !self
@@ -1265,28 +1299,7 @@ impl Supervisor {
         wait: Duration,
         wanted: impl Fn(&quark_core::WorkerMessage) -> bool,
     ) -> Result<bool> {
-        let deadline = Instant::now() + wait;
-        loop {
-            loop {
-                let events = self.log.read(*after, BATCH).await?;
-                let Some(last) = events.last().map(|e| e.seq) else {
-                    break;
-                };
-                *after = last;
-                let heard = events
-                    .iter()
-                    .filter(|e| is_worker_message(e) && e.task.as_ref() == Some(task))
-                    .filter_map(|e| e.decode::<WorkerEnvelope>().ok())
-                    .any(|env| env.generation == generation && wanted(&env.message));
-                if heard {
-                    return Ok(true);
-                }
-            }
-            if Instant::now() >= deadline {
-                return Ok(false);
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
+        heard(self.log.as_ref(), task, generation, after, wait, wanted).await
     }
 
     /// Wait until the agent looks ready for input: an idle pattern has
@@ -3694,6 +3707,93 @@ fn io(path: &Path, e: std::io::Error) -> CoreError {
     CoreError::Backend(format!("{}: {e}", path.display()))
 }
 
+/// Whether the worker of `generation` sends a message `wanted` accepts
+/// within `wait`, reading `log` from `after` on.
+async fn heard(
+    log: &dyn EventLog,
+    task: &TaskId,
+    generation: &str,
+    after: &mut Seq,
+    wait: Duration,
+    wanted: impl Fn(&quark_core::WorkerMessage) -> bool,
+) -> Result<bool> {
+    let deadline = Instant::now() + wait;
+    loop {
+        loop {
+            let events = log.read(*after, BATCH).await?;
+            let Some(last) = events.last().map(|e| e.seq) else {
+                break;
+            };
+            *after = last;
+            let heard = events
+                .iter()
+                .filter(|e| is_worker_message(e) && e.task.as_ref() == Some(task))
+                .filter_map(|e| e.decode::<WorkerEnvelope>().ok())
+                .any(|env| env.generation == generation && wanted(&env.message));
+            if heard {
+                return Ok(true);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Whether `m`'s hooks say when the agent is up with Quark's tools.
+fn says_ready(m: &HarnessManifest) -> bool {
+    (m.hooks.as_ref()).is_some_and(|h| h.events.values().any(|s| s == READY))
+}
+
+/// Log that a worker nobody types a brief for never said it was ready: it
+/// runs, but without Quark's tools or turn signals.
+struct ReadyWatch {
+    log: Arc<dyn EventLog>,
+    sessions: Arc<dyn SessionBackend>,
+    place: Option<Arc<dyn crate::hosts::HostPlace>>,
+    task: TaskId,
+    generation: String,
+    session: SessionId,
+    harness: String,
+    /// Where the harness's plugin says what went wrong.
+    problem: PathBuf,
+}
+
+impl ReadyWatch {
+    async fn run(self, mut since: Seq, wait: Duration) {
+        let (task, generation) = (&self.task, &self.generation);
+        let ready = |m: &quark_core::WorkerMessage| is_signal(m, READY);
+        match heard(self.log.as_ref(), task, generation, &mut since, wait, ready).await {
+            Ok(false) => {}
+            Ok(true) | Err(_) => return,
+        }
+        // One that already ended is reported as ended.
+        if self.sessions.snapshot(&self.session).await.is_err() {
+            return;
+        }
+        let text = match &self.place {
+            Some(p) => p.read_from(&self.problem, 0).await.map(|(_, b)| b).ok(),
+            None => std::fs::read(&self.problem).ok(),
+        };
+        let reason = problem_line(text.as_deref().unwrap_or_default(), generation);
+        tracing::warn!(%task, harness = %self.harness, %reason, "the agent never said it has Quark's tools and turn signals; it can still report through its status file");
+    }
+}
+
+/// The first line of what a harness's plugin wrote, fit for the log: short,
+/// and without the worker's token (its generation, which its addresses end
+/// in).
+fn problem_line(text: &[u8], generation: &str) -> String {
+    let text = String::from_utf8_lossy(text).replace(generation, "...");
+    let line = text.lines().next().unwrap_or_default();
+    let line: String = line.chars().filter(|c| !c.is_control()).take(300).collect();
+    match line.trim() {
+        "" => "Quark's plugin did not load; the agent's own log says why".into(),
+        line => line.into(),
+    }
+}
+
 /// Answer the start-up questions `manifest` lists (`launch.dialogs`) on
 /// `session`'s screen for up to `wait`, for a harness whose brief rides on
 /// its command line. Stops once an idle pattern shows or the session is
@@ -3765,6 +3865,17 @@ mod tests {
         assert_eq!(path_safe("../x"), ".._x");
         assert_eq!(path_safe(".."), "_");
         assert_eq!(path_safe(""), "_");
+    }
+
+    #[test]
+    fn a_problem_is_one_short_line_without_the_token() {
+        let line = |t: &str| problem_line(t.as_bytes(), "g1secret");
+        assert_eq!(
+            line("no connection (http://q/mcp/t1/g1secret \x1b[31mrefused)\nmore"),
+            "no connection (http://q/mcp/t1/... [31mrefused)"
+        );
+        assert_eq!(line(&"x".repeat(900)).len(), 300);
+        assert!(line("").contains("did not load"));
     }
 
     #[test]
