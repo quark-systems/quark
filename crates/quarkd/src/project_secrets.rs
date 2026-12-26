@@ -484,6 +484,7 @@ mod tests {
 
     #[test]
     fn a_launched_worker_stamps_the_secrets_its_env_names() {
+        use quark_supervisor::Launched;
         use std::collections::BTreeMap;
         let store = std::sync::Arc::new(crate::store::Store::open_in_memory().unwrap());
         serve(store.clone());
