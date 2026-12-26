@@ -2527,6 +2527,29 @@ mod tests {
     }
 
     #[test]
+    fn a_rewritten_permission_question_sends_the_decision_name_not_a_position() {
+        // The original prompt offered Allow once (1), Allow always (2),
+        // Reject (3). The coordinator rewrote it with Reject first.
+        // Picking "Reject" must reach OpenCode as `reject`, never as the
+        // rewritten position 1, which the supervisor would read as
+        // "Allow once" in the original list.
+        let d = framed(&["Reject", "Allow once"]);
+        assert_eq!(permission_engine_answer(&d, "1").unwrap(), "reject");
+        assert_eq!(permission_engine_answer(&d, "Reject").unwrap(), "reject");
+        assert_eq!(
+            permission_engine_answer(&d, "1. Reject").unwrap(),
+            "reject"
+        );
+        assert_eq!(
+            permission_engine_answer(&d, "Allow once").unwrap(),
+            "once"
+        );
+        assert_eq!(permission_engine_answer(&d, "2").unwrap(), "once");
+        // The rewritten list dropped `always`, so it is not offered.
+        assert!(permission_engine_answer(&d, "always").is_err());
+    }
+
+    #[test]
     fn a_permission_relay_sends_only_the_chosen_number() {
         let d = framed(&["Allow once", "Allow always", "Reject"]);
         for (answer, want) in [
