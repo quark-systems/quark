@@ -4,6 +4,7 @@ import SwiftUI
 
 /// Everything that waits on the person, oldest first.
 struct NeedsYouView: View {
+    @Environment(AppModel.self) private var model
     @Environment(LiveQuark.self) private var live
     /// One Project's only, over that Project.
     var project: String?
@@ -13,6 +14,7 @@ struct NeedsYouView: View {
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 12) {
+                if project == nil, model.notifications.isOffered { NotificationOffer(notifications: model.notifications) }
                 ForEach(items) { AttentionCard(item: $0, showsProject: project == nil) }
             }
             .padding(16)
@@ -20,7 +22,7 @@ struct NeedsYouView: View {
             .frame(maxWidth: .infinity)
         }
         .overlay {
-            if items.isEmpty {
+            if items.isEmpty, project != nil || !model.notifications.isOffered {
                 if live.phase == .empty {
                     NoProjects()
                 } else if live.readAt == nil {
@@ -32,6 +34,27 @@ struct NeedsYouView: View {
         }
         .refreshable { await live.readAll() }
         .navigationTitle("Needs you")
+    }
+}
+
+/// Asks once, where the person sees what they would be told about.
+private struct NotificationOffer: View {
+    let notifications: Notifications
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Get notified when something needs you", systemImage: "bell.badge").font(.headline)
+            Text("You can answer from the lock screen. Only this device can read what a notification says.")
+                .font(.subheadline).foregroundStyle(.secondary)
+            HStack {
+                Button("Turn on") { Task { await notifications.turnOn() } }.buttonStyle(.borderedProminent)
+                Button("Not now") { notifications.decline() }.buttonStyle(.bordered)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(.background.secondary, in: .rect(cornerRadius: 16))
+        .accessibilityElement(children: .contain)
     }
 }
 

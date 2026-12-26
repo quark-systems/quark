@@ -4,7 +4,8 @@ import UIKit.UIGestureRecognizerSubclass
 
 @main
 struct QuarkApp: App {
-    @State private var model = AppModel()
+    @UIApplicationDelegateAdaptor private var delegate: AppDelegate
+    @State private var model = AppModel.shared
     @Environment(\.scenePhase) private var scene
 
     var body: some Scene {

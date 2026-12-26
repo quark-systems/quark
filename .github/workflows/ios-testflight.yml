@@ -37,6 +37,23 @@ jobs:
             -destination "generic/platform=iOS" -archivePath "$RUNNER_TEMP/Quark.xcarchive" \
             MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
             CODE_SIGNING_ALLOWED=NO 2>&1 | grep -E "(error|warning):|ARCHIVE"
+      - name: Say what the app may do
+        # An unsigned archive carries no entitlements, and the export keeps only those it finds.
+        # A local signature holds them until then.
+        env:
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          app="$RUNNER_TEMP/Quark.xcarchive/Products/Applications/Quark.app"
+          sign() { # bundle, its .entitlements, its identifier
+            e="$RUNNER_TEMP/$(basename "$2")"
+            sed "s/\$(AppIdentifierPrefix)/$TEAM./" "$2" > "$e"
+            plutil -insert application-identifier -string "$TEAM.$3" "$e"
+            plutil -insert 'com\.apple\.developer\.team-identifier' -string "$TEAM" "$e"
+            if grep -q aps-environment "$e"; then plutil -replace aps-environment -string production "$e"; fi
+            codesign --force --sign - --entitlements "$e" --generate-entitlement-der "$1"
+          }
+          sign "$app/PlugIns/QuarkNotifications.appex" ios/QuarkNotifications.entitlements systems.quark.ios.notifications
+          sign "$app" ios/Quark.entitlements systems.quark.ios
       - name: Sign
         env:
           KEY: ${{ secrets.APP_STORE_API_KEY }}
@@ -66,7 +83,11 @@ jobs:
           codesign --verify --strict "$app"
           # Without its own identifier the app could not use the Keychain.
           codesign -d --entitlements - --xml "$app" 2>/dev/null | plutil -convert json -o - - \
-            | jq -e '."application-identifier" | endswith(".systems.quark.ios")'
+            | jq -e '(."application-identifier" | endswith(".systems.quark.ios")) and ."aps-environment" == "production"
+              and (."keychain-access-groups" | any(endswith(".systems.quark.ios.shared")))'
+          # Without the shared group it could not open a notification.
+          codesign -d --entitlements - --xml "$app/PlugIns/QuarkNotifications.appex" 2>/dev/null | plutil -convert json -o - - \
+            | jq -e '."keychain-access-groups" | any(endswith(".systems.quark.ios.shared"))'
       - name: Upload
         if: inputs.upload
         env:

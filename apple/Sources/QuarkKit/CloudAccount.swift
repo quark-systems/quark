@@ -214,7 +214,7 @@ extension QuarkCloud {
         }
     }
 
-    private func request(_ method: String, _ control: String, _ path: String, body: Data?, bearer: String?) async throws -> Data {
+    func request(_ method: String, _ control: String, _ path: String, body: Data?, bearer: String?) async throws -> Data {
         guard let url = URL(string: control + path) else { throw CloudError.badAddress }
         var req = URLRequest(url: url)
         req.httpMethod = method

@@ -47,6 +47,8 @@ final class LiveQuark {
     private var answered: Set<String> = []
 
     @ObservationIgnored var onHomeChanged: ((Home) -> Void)?
+    /// Called with the open decisions and the Projects, each time they are read.
+    @ObservationIgnored var onRead: ((Set<String>, Set<String>) -> Void)?
     @ObservationIgnored private let cloud: QuarkCloud
     @ObservationIgnored private let files: Files
     @ObservationIgnored private var run: Task<Void, Never>?
@@ -158,6 +160,20 @@ final class LiveQuark {
         outbox.send(out)
         lastTouch = Date()
         return out.id
+    }
+
+    /// Whether what was sent under `id` arrives in time.
+    func arrives(_ id: String, within seconds: Double) async -> Bool {
+        let until = Date().addingTimeInterval(seconds)
+        while !arrived.contains(id), Date() < until, outbox.items.first(where: { $0.id == id })?.failure == nil {
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        return arrived.contains(id)
+    }
+
+    /// Whether a connection had this Project when it was last read.
+    static func knows(_ project: String, in home: Home, files: Files) -> Bool {
+        files.read(Cache.self, Files.name("cache", home))?.projects.contains { $0.id == project } ?? false
     }
 
     private func delivered(_ out: Outgoing) {
@@ -345,6 +361,7 @@ final class LiveQuark {
         if let p = try? await projects { next.projects = p }
         if let d = try? await decisions {
             next.decisions = d
+            onRead?(Set(d.map(\.id)), Set(next.projects.map(\.id)))
         }
         if let a = try? await activity { next.activity = a.entries }
         if let s = try? await status {
