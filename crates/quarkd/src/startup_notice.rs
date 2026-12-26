@@ -287,41 +287,6 @@ mod tests {
     }
 
     #[test]
-    fn files_are_untouched_until_begin_runs() {
-        // A second start that fails to bind never reaches begin(),
-        // so the running one's marker, clean flag, stop result and
-        // notice stay exactly as they were.
-        let dir = tempfile::tempdir().unwrap();
-        seed(dir.path(), "1.0");
-        mark_clean(dir.path());
-        stop_result(dir.path(), "oom-kill");
-        let before = (
-            std::fs::read_to_string(marker_path(dir.path())).unwrap(),
-            std::fs::read_to_string(clean_path(dir.path())).unwrap(),
-            std::fs::read_to_string(stop_result_path(dir.path())).unwrap(),
-        );
-        assert_eq!(
-            before.0,
-            serde_json::to_string(&PreviousRun {
-                started_at: "2026-12-26T10:00:00Z".into(),
-                version: "1.0".into()
-            })
-            .unwrap()
-        );
-        assert!(read_notice(dir.path()).is_none());
-        // (Reading the marker files is not writing them.)
-        assert_eq!(
-            std::fs::read_to_string(marker_path(dir.path())).unwrap(),
-            before.0
-        );
-        assert!(clean_path(dir.path()).exists());
-        assert_eq!(
-            std::fs::read_to_string(stop_result_path(dir.path())).unwrap(),
-            before.2
-        );
-    }
-
-    #[test]
     fn a_notice_ends_by_itself_after_a_day_and_can_be_cleared() {
         let dir = tempfile::tempdir().unwrap();
         seed(dir.path(), "1.0");

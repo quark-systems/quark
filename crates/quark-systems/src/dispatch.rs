@@ -81,14 +81,35 @@ pub struct QueueControls {
     /// The most workers the Project runs at once, at least 1.
     /// Absent leaves the stored limit unchanged; `null` clears it.
     /// Not allowed for every Project together.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "present_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_workers: Option<Option<u32>>,
     /// The most workers this machine runs at once, across every
     /// Project, at least 1. Absent leaves the stored limit
     /// unchanged; `null` clears it. Only allowed for every Project
     /// together.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "present_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub machine_max_workers: Option<Option<u32>>,
+}
+
+/// Deserializes a present `Option<Option<T>>` field: the outer
+/// `Some` means the key was in the request, so a JSON `null`
+/// (`Some(None)`, clear the limit) stays distinct from an absent
+/// key (serde's `default`, keep the stored limit). Plain
+/// `#[serde(default)]` would read `null` as the outer `None`.
+fn present_option<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -467,4 +488,36 @@ pub struct HarnessDefault {
 pub struct HarnessDefaults {
     /// One per harness that has a default, by harness id.
     pub defaults: Vec<HarnessDefault>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_controls_distinguish_absent_null_and_value() {
+        let absent: QueueControls = serde_json::from_str(r#"{"paused":true}"#).unwrap();
+        assert_eq!(absent.max_workers, None);
+        assert_eq!(absent.machine_max_workers, None);
+        let cleared: QueueControls = serde_json::from_str(
+            r#"{"paused":true,"max_workers":null,"machine_max_workers":null}"#,
+        )
+        .unwrap();
+        assert_eq!(cleared.max_workers, Some(None));
+        assert_eq!(cleared.machine_max_workers, Some(None));
+        let set: QueueControls =
+            serde_json::from_str(r#"{"paused":false,"max_workers":3,"machine_max_workers":2}"#)
+                .unwrap();
+        assert_eq!(set.max_workers, Some(Some(3)));
+        assert_eq!(set.machine_max_workers, Some(Some(2)));
+        // Serialization round-trips the distinction.
+        assert_eq!(
+            serde_json::to_string(&cleared).unwrap(),
+            r#"{"paused":true,"max_workers":null,"machine_max_workers":null}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&QueueControls::default()).unwrap(),
+            r#"{"paused":false}"#
+        );
+    }
 }
