@@ -178,7 +178,7 @@ fn resolvable(
     }
     let path = env
         .get("PATH")
-        .map(|v| std::ffi::OsString::from(v))
+        .map(std::ffi::OsString::from)
         .or_else(|| std::env::var_os("PATH"));
     path.map(|path| std::env::split_paths(&path).any(|dir| executable(&dir.join(program))))
         .unwrap_or(false)
