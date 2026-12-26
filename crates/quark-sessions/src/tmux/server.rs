@@ -240,31 +240,44 @@ impl Server {
         if let Some(cwd) = &spec.cwd {
             c.arg("-c").arg(cwd);
         }
-        // Every variable goes in a private (0600) file beside the
-        // socket, never in `-e` arguments: tmux has no way to set a
-        // variable without an argument, so any value in `-e` shows in
-        // the tmux client's `ps` line. A project secret's name is the
-        // user's choice (`DATABASE_PASSWORD`, `PGPASSWORD`, ...), so
-        // guessing which names are secret would leave some exposed;
-        // the file holds all of them, and the pane shell sources it
-        // and removes it before running the program, so it is gone
-        // the moment the program starts.
-        for (k, _) in &spec.env {
+        // Variables go in a private (0600) file beside the socket,
+        // never in `-e` arguments: tmux has no way to set a variable
+        // without an argument, so any value in `-e` shows in the tmux
+        // client's `ps` line. A project secret's name is the user's
+        // choice (`DATABASE_PASSWORD`, `PGPASSWORD`, ...), so guessing
+        // which names are secret would leave some exposed; the file
+        // holds all of them except the fixed `BASH_FUNC_*` shim
+        // exception below, and the pane shell sources it and removes
+        // it before running the program, so it is gone the moment the
+        // program starts.
+        // `BASH_FUNC_*` exported bash functions (Quark's `gh` shim) are
+        // the one fixed exception: they cannot be sourced by the pane
+        // shell, and their value is a function definition, not a secret.
+        // They ride in `-e`; everything else goes in the file.
+        let (via_e, filed): (Vec<_>, Vec<_>) = spec
+            .env
+            .iter()
+            .cloned()
+            .partition(|(k, _)| k.starts_with("BASH_FUNC_"));
+        for (k, _) in &filed {
             if !valid_shell_name(k) {
                 return Err(ServerError::Parse(format!(
                     "environment name {k:?} is not a valid shell name"
                 )));
             }
         }
+        for (k, v) in &via_e {
+            c.arg("-e").arg(format!("{k}={v}"));
+        }
         // The guard deletes the env file when this function returns for
         // any reason -- a failed or cancelled launch included -- unless
         // the window started, in which case the pane shell has already
         // sourced and removed it and the guard is disarmed.
         let mut guard = None;
-        let argv = if spec.env.is_empty() {
+        let argv = if filed.is_empty() {
             spec.argv.clone()
         } else {
-            let file = write_env_file(&self.socket, &spec.env)?;
+            let file = write_env_file(&self.socket, &filed)?;
             guard = Some(SecretEnvGuard(file.clone()));
             wrapped_argv(&spec.argv, &file)
         };
@@ -690,6 +703,48 @@ mod tests {
         assert!(
             args.contains("new-session") || args.contains("new-window"),
             "no session command was recorded:\n{args}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_gh_shim_function_goes_via_tmux_e_not_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorded = dir.path().join("recorded.txt");
+        let fake = dir.path().join("tmux");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \" $* \" in *' has-session '*) exit 0;; esac\nexit 1\n",
+                recorded.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let socket = dir.path().join("tmux.sock");
+        std::fs::write(&socket, "").unwrap();
+        let server = Server::new(&fake, socket).unwrap();
+        let spec = WindowSpec {
+            name: "shimtest".into(),
+            argv: vec!["sh".into(), "-c".into(), "true".into()],
+            cwd: None,
+            env: vec![
+                (
+                    "BASH_FUNC_gh%%".into(),
+                    "() { /tmp/shim/gh \"$@\"; }".into(),
+                ),
+                ("QUARK_WORKER_TOKEN".into(), "tok-xyz".into()),
+            ],
+        };
+        assert!(server.start_window(&spec).await.is_err());
+        let args = std::fs::read_to_string(&recorded).unwrap();
+        assert!(
+            args.contains("BASH_FUNC_gh%%=() { /tmp/shim/gh \"$@\"; }"),
+            "shim function must ride in -e:\n{args}"
+        );
+        assert!(
+            !args.contains("tok-xyz"),
+            "token in tmux arguments:\n{args}"
         );
     }
 
