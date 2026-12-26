@@ -76,20 +76,23 @@ final class Notifications: NSObject {
 
     private func act(_ action: PushAction, on note: PushNote) async {
         guard let model else { return }
-        guard let live = model.show(project: note.project, opening: action == .open ? Place(note) : nil) else { return }
-        guard action != .open, let id = note.id else { return }
         // iOS gives about 30 seconds; this Quark may need longer to wake.
+        let until = Date().addingTimeInterval(22)
+        let place = action == .open ? Place(note) : nil
         await model.inBackground {
+            let live = await Self.within(until) { await model.show(project: note.project, opening: place) } ?? nil
+            guard action != .open, let id = note.id else { return }
+            guard let live else { return await sayUnsent(action, note, isKept: false) }
             var arrived = false
             switch action {
             case let .answer(text):
                 guard let sent = live.send(.decision(id), text) else { return }
-                arrived = await live.arrives(sent, within: 22)
+                arrived = await live.arrives(sent, within: until.timeIntervalSinceNow)
             case .relaunch:
-                arrived = await Self.within(22) { try await live.client.relaunch(worker: id) }
+                arrived = await Self.within(until) { try await live.client.relaunch(worker: id) } != nil
             case .open: return
             }
-            if !arrived { await sayUnsent(action, note) }
+            if !arrived { await sayUnsent(action, note, isKept: action != .relaunch) }
         }
     }
 
@@ -101,23 +104,24 @@ final class Notifications: NSObject {
     }
     #endif
 
-    private static func within(_ seconds: Double, _ work: @escaping @Sendable () async throws -> Void) async -> Bool {
-        await withTaskGroup(of: Bool.self) { group in
-            group.addTask { do { try await work(); return true } catch { return false } }
-            group.addTask { try? await Task.sleep(for: .seconds(seconds)); return false }
-            let first = await group.next() ?? false
+    /// What `work` gives, or nil when it fails or takes past `until`.
+    private static func within<T: Sendable>(_ until: Date, _ work: @escaping @Sendable () async throws -> T) async -> T? {
+        await withTaskGroup(of: T?.self) { group in
+            group.addTask { try? await work() }
+            group.addTask { try? await Task.sleep(for: .seconds(max(0, until.timeIntervalSinceNow))); return nil }
+            let first = await group.next() ?? nil
             group.cancelAll()
             return first
         }
     }
 
-    /// An answer that did not arrive waits in the app, and the person must know.
-    private func sayUnsent(_ action: PushAction, _ note: PushNote) async {
+    /// Tells the person that it did not arrive. `isKept`: it waits in the app, and goes when that opens.
+    private func sayUnsent(_ action: PushAction, _ note: PushNote, isKept: Bool) async {
         let content = UNMutableNotificationContent()
         note.fill(content)
         content.categoryIdentifier = ""
         content.title = action == .relaunch ? "Not relaunched yet" : "Your answer is not sent yet"
-        content.body = "Quark did not answer in time. Open the app to \(action == .relaunch ? "try again" : "send it")."
+        content.body = "Quark did not answer in time. Open the app to \(isKept ? "send it" : "try again")."
         content.sound = .default
         try? await center.add(UNNotificationRequest(identifier: "unsent-\(note.id ?? note.project)", content: content, trigger: nil))
     }

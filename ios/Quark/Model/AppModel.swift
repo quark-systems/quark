@@ -64,11 +64,29 @@ final class AppModel {
         if acting == 0, !isActive { live?.stop() }
     }
 
-    /// The connection a Project is on, shown from now on; `place` opens in it.
-    func show(project: String, opening place: Place?) -> LiveQuark? {
-        if live?.project(project) == nil, let home = homes.first(where: { LiveQuark.knows(project, in: $0, files: files) }) { open(home) }
+    /// The connection a Project is on, shown from now on; `place` opens in it. Nil when none here
+    /// is known to have it: another one must not get what was meant for it.
+    func show(project: String, opening place: Place?) async -> LiveQuark? {
+        if live?.project(project) == nil {
+            guard let home = await owner(of: project) else { return nil }
+            if home.id != live?.home.id { open(home) }
+        }
         if let place { opening = place }
         return live
+    }
+
+    /// Looks in what was read on this device, then asks each Quark Cloud: a Project may be new,
+    /// or on a connection not opened here yet.
+    private func owner(of project: String) async -> Home? {
+        if let home = homes.first(where: { LiveQuark.knows(project, in: $0, files: files) }) { return home }
+        for home in homes {
+            guard let org = home.org, let user = home.user else { continue }
+            var runtime = home.runtime
+            if runtime == nil { runtime = try? await cloud.runtime(home.control, org: org.id, of: user.id) }
+            guard let runtime, let there = try? await cloud.projects(home.control, org: org.id, runtime: runtime.id) else { continue }
+            if there.contains(where: { $0.id == project }) { return homes.first { $0.id == home.id } }
+        }
+        return nil
     }
 
     /// Whether any Quark Cloud here sends notifications to `token`.
