@@ -79,6 +79,7 @@ async fn harness_on(agent: bool) -> Harness {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: true,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2410,5 +2411,43 @@ async fn an_ordinary_question_of_a_task_named_opencode_perm_fix_reaches_the_user
             "The user was asked: Which database?\nThey answered: SQLite".to_string(),
             "matt".to_string()
         )]
+    );
+}
+
+#[tokio::test]
+async fn a_phone_registers_for_notifications_and_can_be_forgotten() {
+    let h = harness().await;
+    let key = "A".repeat(43);
+    let phone = json!({"push_token": "AB".repeat(32), "public_key": key, "name": "iPhone"});
+    let (status, got) = call(&h.app, "POST", "/v1/devices", Some(phone.clone())).await;
+    assert_eq!(
+        (status, &got["notifications"]),
+        (StatusCode::OK, &json!(true))
+    );
+    let id = got["id"].as_str().unwrap().to_string();
+    let (_, again) = call(&h.app, "POST", "/v1/devices", Some(phone)).await;
+    assert_eq!(again["id"], *id);
+
+    let (_, list) = call(&h.app, "GET", "/v1/devices", None).await;
+    assert_eq!(list["devices"][0]["name"], "iPhone");
+    // What reaches the phone is a secret.
+    assert!(!list.to_string().to_lowercase().contains("abab"));
+
+    for wrong in [
+        json!({"push_token": "not hex", "public_key": key}),
+        json!({"push_token": "ab".repeat(32), "public_key": "short"}),
+    ] {
+        let (status, _) = call(&h.app, "POST", "/v1/devices", Some(wrong)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    let uri = format!("/v1/devices/{id}");
+    assert_eq!(
+        call(&h.app, "DELETE", &uri, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(&h.app, "DELETE", &uri, None).await.0,
+        StatusCode::NOT_FOUND
     );
 }

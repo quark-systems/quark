@@ -78,6 +78,7 @@ async fn settings_read_every_switch_and_change_holdout_and_standing_approval() {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
 
     let project = store
@@ -266,6 +267,7 @@ async fn compaction_is_set_in_settings_and_shown_with_the_coordinator_context() 
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
     let project = store
         .create_project(CreateProject {
@@ -370,6 +372,7 @@ async fn the_coordinators_agent_is_changed_through_a_switch() {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
     let project = store
         .create_project(CreateProject {

@@ -87,6 +87,7 @@ fn setup() -> Setup {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
     let failover = Failover::new(store.clone(), engine.clone(), accounts, harnesses);
     // Default accounts keep their logs under the fake home; added accounts

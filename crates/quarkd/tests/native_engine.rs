@@ -2091,6 +2091,7 @@ async fn queue_limits_over_http_keep_absent_and_clear_on_null() {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
     async fn put(app: &axum::Router, uri: String, body: serde_json::Value) -> serde_json::Value {
         let res = app

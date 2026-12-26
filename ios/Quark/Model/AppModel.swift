@@ -32,6 +32,9 @@ final class AppModel {
     @ObservationIgnored private var isActive = false
     /// Answers on their way from a notification: they go on without a window.
     @ObservationIgnored private var acting = 0
+    /// The Quarks at their own address asked to notify this device since the app started. One
+    /// that was out of reach is asked when it answers.
+    @ObservationIgnored private var asked: Set<String> = []
 
     init(files: Files = Files()) {
         self.files = files
@@ -89,6 +92,10 @@ final class AppModel {
     private func owner(of project: String) async -> Home? {
         if let home = homes.first(where: { LiveQuark.knows(project, in: $0, files: files) }) { return home }
         for home in homes {
+            if let client = home.directClient {
+                if let there = try? await client.projects(), there.contains(where: { $0.id == project }) { return home }
+                continue
+            }
             guard let org = home.org, let user = home.user else { continue }
             var runtime = home.runtime
             if runtime == nil { runtime = try? await cloud.runtime(home.control, org: org.id, of: user.id) }
@@ -98,11 +105,25 @@ final class AppModel {
         return nil
     }
 
-    /// Whether any Quark Cloud here sends notifications to `token`.
+    /// Whether any Quark here sends notifications to `token`.
     func register(token: Data, sandbox: Bool, key: Curve25519.KeyAgreement.PublicKey) async -> Bool {
         var sends = false
         for control in Set(homes.filter { !$0.isDirect }.map(\.control)) {
             if (try? await cloud.register(control, token: token, sandbox: sandbox, key: key)) == true { sends = true }
+        }
+        for home in homes where home.isDirect {
+            guard let client = home.directClient else { continue }
+            asked.insert(home.id)
+            do {
+                let said = try await client.register(token: token, sandbox: sandbox, key: key, name: UIDevice.current.name)
+                sends = sends || said.notifications
+                if let i = homes.firstIndex(where: { $0.id == home.id }), homes[i].device != said.id {
+                    homes[i].device = said.id
+                    save()
+                }
+            } catch let error as QuarkError where !error.isTemporary {
+                // It answered: an older one, which sends none.
+            } catch { asked.remove(home.id) }
         }
         return sends
     }
@@ -142,6 +163,7 @@ final class AppModel {
         if let why = found.health.tooOldOrNew { throw QuarkAddress.Problem.noAnswer(why) }
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let home = Home(control: found.address.absoluteString, label: name.isEmpty ? nil : name)
+        asked.remove(home.id)
         if let i = homes.firstIndex(where: { $0.id == home.id }) { homes[i] = home } else { homes.append(home) }
         open(home)
     }
@@ -156,7 +178,10 @@ final class AppModel {
         }
         next.onRead = { [weak self] open, projects in
             guard let self else { return }
-            Task { await self.notifications.keep(decisions: open, projects: projects) }
+            Task {
+                await self.notifications.keep(decisions: open, projects: projects)
+                if home.isDirect, !self.asked.contains(home.id) { await self.notifications.register() }
+            }
         }
         live = next
         save()
@@ -177,8 +202,12 @@ final class AppModel {
             live?.stop()
             live = nil
         }
+        // As kept here: the open connection's copy may be from before this device registered.
+        let kept = homes.filter { ids.contains($0.id) }
         homes.removeAll { ids.contains($0.id) }
-        for h in gone {
+        for h in kept {
+            asked.remove(h.id)
+            if let client = h.directClient, let device = h.device { Task { try? await client.unregister(device: device) } }
             files.remove(Files.name("cache", h))
             files.remove(Files.name("outbox", h))
         }

@@ -98,6 +98,7 @@ fn harness_with(auto_setup: bool) -> Harness {
         compaction: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
         beads: Arc::new({
             let b = Beads::new(Some(bd().into()), "http://127.0.0.1:7380".into());
             if auto_setup {

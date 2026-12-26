@@ -4,12 +4,12 @@ import UIKit
 import UserNotifications
 import WidgetKit
 
-/// Notifications on this device: asking for them, having each Quark Cloud send them, and
+/// Notifications on this device: asking for them, having each Quark send them, and
 /// doing what their buttons say.
 @MainActor
 @Observable
 final class Notifications: NSObject {
-    /// Whether to offer them: a Quark Cloud here sends them, and the person has not been asked.
+    /// Whether to offer them: a Quark here sends them, and the person has not been asked.
     private(set) var isOffered = false
 
     @ObservationIgnored weak var model: AppModel?
@@ -35,7 +35,7 @@ final class Notifications: NSObject {
         Task { await register() }
     }
 
-    /// Tells every Quark Cloud signed in to where this device is. Safe to repeat.
+    /// Tells every Quark Cloud signed in to, and every Quark at its own address, where this device is. Safe to repeat.
     func register() async {
         guard let token, let model, let key = try? PushKey.own() else { return }
         sends = await model.register(token: token, sandbox: isSandbox, key: key.publicKey)

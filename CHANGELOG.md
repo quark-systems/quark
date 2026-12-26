@@ -55,6 +55,9 @@ page lists every merged pull request.
   closed, and you can answer a decision from the lock screen. Your Quark seals each one for that device, so neither
   Quark Cloud nor Apple can read it. A Quark Cloud needs an Apple push key to send them:
   [Notifications on iPhone and iPad](docs/engine/push.md).
+- A Quark you connect to at its own address can notify your iPhone and iPad too, with an Apple push key of its own
+  (`quarkd --apns-key-file`). It sends straight to Apple, sealed for your device, with no Quark Cloud:
+  [A Quark at its own address](docs/engine/push.md#a-quark-at-its-own-address).
 - Widgets on iPhone and iPad: Needs you for the Home Screen and the Lock Screen, and Projects. Tapping one opens what it
   shows. They show what the app or a notification last brought, and say from when once that is an hour old.
 - OpenCode workers get Quark's tools, so they report, ask questions and finish as other workers do, and Quark knows when

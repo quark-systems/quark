@@ -89,6 +89,7 @@ fn harness_with(memory: Option<quarkd::memory_guard::Memory>) -> Harness {
         compaction: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
         beads: Arc::new(
             Beads::new(Some(bd().into()), "http://127.0.0.1:7380".into()).with_auto_setup(),
         ),

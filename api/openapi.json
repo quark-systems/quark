@@ -2200,6 +2200,95 @@
         }
       }
     },
+    "/v1/devices": {
+      "get": {
+        "tags": [
+          "daemon"
+        ],
+        "summary": "The devices this quarkd notifies.",
+        "operationId": "list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotifiedDevices"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "daemon"
+        ],
+        "summary": "Notify this device from now on, or at its new token. Safe to repeat.",
+        "operationId": "register",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterDevice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegisteredDevice"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/devices/{id}": {
+      "delete": {
+        "tags": [
+          "daemon"
+        ],
+        "summary": "Send a device no more notifications, until its app registers again.",
+        "operationId": "forget",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The device's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/diagnostics": {
       "get": {
         "tags": [
@@ -22480,6 +22569,45 @@
           "return"
         ]
       },
+      "NotifiedDevice": {
+        "type": "object",
+        "description": "A device this quarkd notifies.",
+        "required": [
+          "id",
+          "name",
+          "registered_at",
+          "seen_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "registered_at": {
+            "type": "string"
+          },
+          "seen_at": {
+            "type": "string",
+            "description": "When its app last registered."
+          }
+        }
+      },
+      "NotifiedDevices": {
+        "type": "object",
+        "required": [
+          "devices"
+        ],
+        "properties": {
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NotifiedDevice"
+            }
+          }
+        }
+      },
       "Offer": {
         "type": "object",
         "description": "An update this quarkd may install.",
@@ -24851,6 +24979,51 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "RegisterDevice": {
+        "type": "object",
+        "description": "A phone asking for notifications. No `Debug`: the token stays out of logs.",
+        "required": [
+          "push_token",
+          "public_key"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "What to call the device."
+          },
+          "public_key": {
+            "type": "string",
+            "description": "The device's X25519 public key, base64url: what is sent is sealed to it."
+          },
+          "push_token": {
+            "type": "string",
+            "description": "Apple's device token, in hex."
+          },
+          "sandbox": {
+            "type": "boolean",
+            "description": "It is one of Apple's sandbox, as a build run from Xcode gets."
+          }
+        }
+      },
+      "RegisteredDevice": {
+        "type": "object",
+        "required": [
+          "notifications"
+        ],
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Absent when this quarkd sends no notifications."
+          },
+          "notifications": {
+            "type": "boolean",
+            "description": "Whether this quarkd sends notifications."
           }
         }
       },

@@ -63,6 +63,7 @@ fn state(home: &std::path::Path) -> AppState {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     }
 }
 

@@ -113,6 +113,7 @@ fn setup(workspace: &Path) -> Setup {
             beads: Default::default(),
             coordinator: None,
             side_chats: None,
+            pushes: false,
         }),
         _home: home,
         projector: Projector::new(store.clone(), engine.clone())
