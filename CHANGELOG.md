@@ -8,6 +8,10 @@ page lists every merged pull request.
 
 ## Unreleased
 
+### Added
+
+- A pull request whose automatic merge is waiting now says so in the PR list and on its page: what waits (an unanswered message, unpushed commits, a check that could not be made, the last try's refusal or GitHub limiting requests), and since when. Merging by hand still works, and the note goes when the wait ends.
+
 ### Security
 
 - **Your own Quark now asks each device to sign in.** A `quarkd` started with

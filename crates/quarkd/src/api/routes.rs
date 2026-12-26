@@ -452,6 +452,10 @@ pub(super) async fn set_standing_approval(
         .iter()
         .filter_map(|r| r.name.clone())
         .collect();
+    if !on {
+        let pid = project.id.clone();
+        let _ = db(state, move |s| s.clear_merge_waits_for_project(&pid)).await;
+    }
     if repos.is_empty() || project.standing_approval == on {
         return Ok(());
     }

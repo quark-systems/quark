@@ -1,5 +1,6 @@
 // PR center helpers: labels, colors and ordering for pull requests, checks and reviews.
 import type { Check, ChecksState, PullRequest, PullRequestState, Review, ReviewDecision, ReviewRound } from "./api";
+import { ago } from "./util";
 
 export const PR_STATES: { id: PullRequestState; label: string }[] = [
   { id: "open", label: "Open" },
@@ -94,6 +95,18 @@ export function mergeBlocker(pr: PullRequest, below?: PullRequest | null, closed
   if (round && !((round.state === "passed" || round.accepted_by) && round.head_sha === pr.head_sha)) return { reason: roundReason(round, pr), hard: false };
   if (pr.state === "draft") return { reason: "This PR is still a draft.", hard: false };
   return null;
+}
+
+/**
+ * The automatic-merge wait to show for a pull request, or null when
+ * nothing waits. The daemon's text already says what waits and what
+ * the person can do, so an unknown kind still shows it; the `since`
+ * is appended here, in relative words.
+ */
+export function mergeWaitText(pr: PullRequest): string | null {
+  const w = pr.merge_wait;
+  if (!w || pr.state !== "open") return null;
+  return w.since ? `${w.text} Waiting since ${ago(w.since)}.` : w.text;
 }
 
 function roundReason(r: ReviewRound, pr: PullRequest): string {

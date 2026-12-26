@@ -590,6 +590,7 @@ body.resizing iframe, body.resizing .xterm { pointer-events: none; }
 .pr-row .meta { display: flex; gap: 6px; align-items: center; font: 11px var(--mono); color: var(--fg-faint); min-width: 0; white-space: nowrap; }
 .pr-row .meta > * { flex-shrink: 0; }
 .pr-row .meta > .ellipsis, .pr-row .meta > [data-testid=project-label] { flex-shrink: 1; }
+.pr-wait { font-size: 12px; color: var(--fg-dim); min-width: 0; }
 .pr-pills { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 6px; align-items: center; flex: 0 1 auto; min-width: 0; }
 .pr-pills .when { width: 56px; text-align: right; }
 .pr-glyph { width: 16px; text-align: center; font: 600 12px var(--mono); color: var(--fg-faint); flex: none; }

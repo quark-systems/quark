@@ -80,8 +80,21 @@ export interface ReviewRound {
   /** Who accepted the change although the round failed; absent from an older daemon. */
   accepted_by?: string | null;
 }
+/** Why automatic merging waits, in machine-readable form; `text` says the same in plain words. */
+export type MergeWaitKind = "unanswered_message" | "unpushed_commits" | "check_unknown" | "host_unasked" | "brought_up_to_date" | "main_failing" | "github_unavailable" | "refused" | "rate_limited" | (string & {});
+export interface MergeWait {
+  kind: MergeWaitKind;
+  /** Plain words: what waits, and what the person can do. */
+  text: string;
+  since?: string | null;
+  /** When trying resumes; only for `rate_limited`. */
+  until?: string | null;
+  head_sha?: string | null;
+}
 export interface PullRequest {
   id: string; project_id: string; task_id?: string | null; url: string; provider: string; repo: string; number: number;
+  /** Why automatic merging waits; absent when nothing waits or from older daemons. */
+  merge_wait?: MergeWait | null;
   title?: string | null;
   /** The description, Markdown; empty when it has none, absent until the forge has been read. */
   body?: string | null;

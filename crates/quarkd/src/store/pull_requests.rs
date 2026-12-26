@@ -10,9 +10,10 @@ use std::collections::HashSet;
 use base64::Engine as _;
 use quark_systems::{
     Check, CheckStatus, CheckUpdated, ChecksState, CommentUpdated, DiffSide, EventType, Evidence,
-    Mergeability, PrComment, PrCommentKind, PrConversation, PrConversationEntry, PrEntryKind,
-    PrThread, PullRequest, PullRequestRemoved, PullRequestState, Review, ReviewDecision,
-    ReviewState, ReviewUpdated, Task, TaskState, TranscriptEntry, TranscriptRole,
+    MergeWait, MergeWaitKind, Mergeability, PrComment, PrCommentKind, PrConversation,
+    PrConversationEntry, PrEntryKind, PrThread, PullRequest, PullRequestRemoved, PullRequestState,
+    Review, ReviewDecision, ReviewState, ReviewUpdated, Task, TaskState, TranscriptEntry,
+    TranscriptRole,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::de::DeserializeOwned;
@@ -475,6 +476,14 @@ impl Store {
                 apply_comments(tx, events, &old, comments)?;
             }
 
+            // A wait belongs to one open head: it goes when the pull
+            // request merges or closes, or when its head moves.
+            if pr.state.is_final() || pr.head_sha != old.head_sha {
+                tx.execute(
+                    "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1",
+                    [id],
+                )?;
+            }
             let new = get_pr(tx, id)?;
             // A merge finishes the task that opened the pull request once
             // every other pull request it opened landed too (or was closed).
@@ -610,6 +619,10 @@ impl Store {
                    AND task_id IN (SELECT id FROM tasks WHERE project_id = ?1)",
                 params![pr.project_id, pr.url],
             )?;
+            tx.execute(
+                "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1",
+                [id],
+            )?;
             tx.execute("DELETE FROM pull_requests WHERE id = ?1", [id])?;
             let linked: Vec<Task> = {
                 let mut stmt = tx.prepare(&format!(
@@ -679,6 +692,112 @@ impl Store {
             if changed > 0 {
                 emit_pr(tx, events, id)?;
             }
+            Ok(())
+        })
+    }
+
+    /// Records why automatic merging waits on `id`. Emits `pr.updated`
+    /// only when the wait appears or changes; an unchanged wait keeps
+    /// its original `since`, and a new head or kind starts a new wait.
+    /// Returns the stored wait and whether the coordinator was already
+    /// told of it, so callers can tell how long it has lasted.
+    pub fn set_merge_wait(
+        &self,
+        id: &str,
+        head_sha: Option<&str>,
+        kind: MergeWaitKind,
+        text: &str,
+        until: Option<&str>,
+    ) -> Result<(MergeWait, bool)> {
+        let kind_name = enum_str(&kind)?;
+        self.write(|tx, events| {
+            #[allow(clippy::type_complexity)]
+            let existing: Option<(Option<String>, String, String, Option<String>, String, bool)> = tx
+                .query_row(
+                    "SELECT head_sha, kind, text, until, since, reported FROM pr_merge_waits WHERE pull_request_id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, i64>(5)? != 0)),
+                )
+                .optional()?;
+            let unchanged = matches!(&existing, Some((h, k, t, u, _, _))
+                if h.as_deref() == head_sha && k == &kind_name && t == text && u.as_deref() == until);
+            if unchanged {
+                let (_, _, _, _, since, reported) = existing.unwrap();
+                return Ok((
+                    MergeWait {
+                        kind,
+                        text: text.to_string(),
+                        since: Some(since),
+                        until: until.map(str::to_string),
+                        head_sha: head_sha.map(str::to_string),
+                    },
+                    reported,
+                ));
+            }
+            let keep = matches!(&existing, Some((h, k, _, _, _, _)) if h.as_deref() == head_sha && k == &kind_name);
+            let since = if keep {
+                existing.as_ref().unwrap().4.clone()
+            } else {
+                now_rfc3339()
+            };
+            tx.execute(
+                "INSERT INTO pr_merge_waits (pull_request_id, head_sha, kind, text, since, until, reported)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
+                 ON CONFLICT (pull_request_id) DO UPDATE SET head_sha = excluded.head_sha,
+                     kind = excluded.kind, text = excluded.text, since = excluded.since,
+                     until = excluded.until, reported = excluded.reported",
+                params![id, head_sha, kind_name, text, since, until],
+            )?;
+            emit_pr(tx, events, id)?;
+            Ok((
+                MergeWait {
+                    kind,
+                    text: text.to_string(),
+                    since: Some(since),
+                    until: until.map(str::to_string),
+                    head_sha: head_sha.map(str::to_string),
+                },
+                false,
+            ))
+        })
+    }
+
+    /// Clears a pull request's automatic-merge wait. Emits `pr.updated`
+    /// only when one was recorded.
+    pub fn clear_merge_wait(&self, id: &str) -> Result<bool> {
+        self.write(|tx, events| {
+            let changed = tx.execute(
+                "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1",
+                [id],
+            )?;
+            if changed > 0 {
+                emit_pr(tx, events, id)?;
+            }
+            Ok(changed > 0)
+        })
+    }
+
+    /// Clears every automatic-merge wait in a Project, e.g. when its
+    /// standing approval is turned off.
+    pub fn clear_merge_waits_for_project(&self, project_id: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "DELETE FROM pr_merge_waits WHERE pull_request_id IN
+                    (SELECT id FROM pull_requests WHERE project_id = ?1)",
+                [project_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Records that the coordinator was told of the current wait on `id`,
+    /// so a restart does not tell it again.
+    pub fn mark_merge_wait_reported(&self, id: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "UPDATE pr_merge_waits SET reported = 1 WHERE pull_request_id = ?1",
+                [id],
+            )?;
             Ok(())
         })
     }
@@ -1629,6 +1748,32 @@ fn load_children(c: &Connection, pr: &mut PullRequest) -> Result<()> {
     })?;
     pr.reviews = rows.collect::<std::result::Result<_, _>>()?;
     pr.rounds = super::review_rounds::rounds_of(c, &pr.id)?;
+    // A wait is only shown for a Project with standing approval on.
+    let standing: bool = c
+        .query_row(
+            "SELECT standing_approval FROM projects WHERE id = ?1",
+            [&pr.project_id],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
+        )
+        .unwrap_or(false);
+    if standing {
+        pr.merge_wait = c
+            .query_row(
+                "SELECT kind, text, since, until, head_sha FROM pr_merge_waits WHERE pull_request_id = ?1",
+                [&pr.id],
+                |r| {
+                    Ok(MergeWait {
+                        kind: parse_enum(&r.get::<_, String>(0)?)
+                            .unwrap_or(MergeWaitKind::Refused),
+                        text: r.get(1)?,
+                        since: r.get(2)?,
+                        until: r.get(3)?,
+                        head_sha: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+    }
     Ok(())
 }
 
@@ -1874,6 +2019,7 @@ fn pr_from_row(r: &Row) -> rusqlite::Result<PullRequest> {
         synced_at: r.get(23)?,
         sync_error: r.get(24)?,
         missing: r.get(27)?,
+        merge_wait: None,
     })
     .map(|mut pr| {
         pr.evidence = r
@@ -1971,6 +2117,68 @@ mod tests {
             .apply_snapshot(&p.id, &pr_snapshot(TaskState::InReview))
             .unwrap();
         (store, p.id)
+    }
+
+    #[test]
+    fn a_merge_wait_survives_a_restart_unchanged_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quark.db");
+        let (id, since) = {
+            let store = Store::open(&path).unwrap();
+            let p = store
+                .create_project(CreateProject {
+                    name: "Quark".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            store
+                .update_project(
+                    &p.id,
+                    quark_systems::UpdateProject {
+                        standing_approval: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            store
+                .apply_snapshot(&p.id, &pr_snapshot(TaskState::InReview))
+                .unwrap();
+            let pr_id = store.ensure_pull_requests().unwrap()[0].id.clone();
+            let (wait, reported) = store
+                .set_merge_wait(
+                    &pr_id,
+                    Some("h1"),
+                    MergeWaitKind::UnpushedCommits,
+                    "Automatic merging is waiting: unpushed commits.",
+                    None,
+                )
+                .unwrap();
+            assert!(!reported);
+            let since = wait.since.clone().unwrap();
+            // The same wait again keeps its start and does not re-report.
+            let (again, _) = store
+                .set_merge_wait(
+                    &pr_id,
+                    Some("h1"),
+                    MergeWaitKind::UnpushedCommits,
+                    "Automatic merging is waiting: unpushed commits.",
+                    None,
+                )
+                .unwrap();
+            assert_eq!(again.since, Some(since.clone()));
+            (pr_id, since)
+        };
+        // Reopened from disk: the wait, with its start, is still there.
+        let store = Store::open(&path).unwrap();
+        let pr = store.get_pull_request(&id).unwrap();
+        assert_eq!(
+            pr.merge_wait.as_ref().unwrap().kind,
+            MergeWaitKind::UnpushedCommits
+        );
+        assert_eq!(pr.merge_wait.as_ref().unwrap().since, Some(since));
+        assert!(store.clear_merge_wait(&id).unwrap());
+        assert!(store.get_pull_request(&id).unwrap().merge_wait.is_none());
+        assert!(!store.clear_merge_wait(&id).unwrap());
     }
 
     fn inline(id: &str, review: &str, reply_to: Option<&str>, at: &str) -> PrComment {

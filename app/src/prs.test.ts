@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PullRequest } from "./api";
 import { applyEvent, initialState } from "./store";
-import { caseCounts, checkOutcome, closedBelow, countByState, evidenceOutcome, filterPrs, formatBytes, formatMs, mergeBlocker, outOfDate, sortCases, sortChecks, stackedOn, stackOrder, traceViewerUrl } from "./prs";
+import { caseCounts, checkOutcome, closedBelow, countByState, evidenceOutcome, filterPrs, formatBytes, formatMs, mergeBlocker, mergeWaitText, outOfDate, sortCases, sortChecks, stackedOn, stackOrder, traceViewerUrl } from "./prs";
 import { anchorOf } from "./components/diff/model";
 
 const pr = (over: Partial<PullRequest> = {}): PullRequest => ({
@@ -11,6 +11,21 @@ const pr = (over: Partial<PullRequest> = {}): PullRequest => ({
   opened_at: "2026-10-02T10:00:00Z", updated_at: "2026-10-02T10:00:00Z", ...over,
 });
 const ev = (seq: number, type: string, payload: unknown) => ({ seq, type, payload, project_id: "p1", ts: "" });
+
+describe("mergeWaitText", () => {
+  it("shows the wait and when it started", () => {
+    const text = mergeWaitText(pr({ merge_wait: { kind: "unpushed_commits", text: "Automatic merging is waiting: unpushed commits.", since: new Date(Date.now() - 12 * 60000).toISOString() } }));
+    expect(text).toContain("unpushed commits");
+    expect(text).toContain("Waiting since");
+  });
+  it("shows the text for an unknown kind", () => {
+    expect(mergeWaitText(pr({ merge_wait: { kind: "some_new_kind", text: "Automatic merging is waiting: something new." } }))).toBe("Automatic merging is waiting: something new.");
+  });
+  it("shows nothing without a wait or when not open", () => {
+    expect(mergeWaitText(pr())).toBeNull();
+    expect(mergeWaitText(pr({ state: "merged", merge_wait: { kind: "refused", text: "x" } }))).toBeNull();
+  });
+});
 
 describe("PR events", () => {
   it("upserts a full PR from pr.updated and counts activity", () => {

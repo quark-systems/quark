@@ -13,6 +13,7 @@ import { ChangedFiles } from "../components/diff/ChangedFiles";
 import { DiffTarget, PrConversation } from "../components/PrConversation";
 import { FileSource } from "../components/diff/ImageDiff";
 import { StandingApproval } from "../components/StandingApproval";
+import { MergeWaitNote } from "../components/MergeWait";
 import { RoundsPanel } from "../components/Rounds";
 import { EvidencePanel, EvidenceSummary } from "../components/Evidence";
 import { Unavailable } from "../components/Unavailable";
@@ -95,6 +96,7 @@ export function PullRequestView({ id, project: scope }: { id: string; project?: 
       )}
       {pr.missing ? <div className="state-note bad" data-testid="pr-missing">{pr.repo} has no pull request #{pr.number}. It holds no worker up; remove it if it was only mentioned.</div>
         : pr.sync_error && <div className="state-note bad">Could not read the forge{pr.synced_at ? ` (last read ${ago(pr.synced_at)})` : ""}: {pr.sync_error}</div>}
+      <MergeWaitNote pr={pr} />
       <div className="screen pr-detail">
         <section className="pr-diff">
           <div className="tabs" role="tablist">
