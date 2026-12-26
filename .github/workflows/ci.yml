@@ -107,6 +107,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: python3 scripts/check-quarkd-test-groups.py
+      - run: python3 scripts/check-quarkd-test-groups.test.py
       # The native worktree pool's parity tests and the treehouse provider's
       # lifecycle test run against the real treehouse release the pool replaces
       # (crates/quark-worktree/tests/native_parity.rs, tests/provider.rs).
