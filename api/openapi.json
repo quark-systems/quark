@@ -2309,6 +2309,37 @@
         }
       }
     },
+    "/v1/dispatch/queue:start-anyway": {
+      "post": {
+        "tags": [
+          "dispatch"
+        ],
+        "summary": "Start new workers despite machine overload, for a while.",
+        "description": "Running workers are never held; this lifts only the overload hold\non new placements. The hold returns when pressure crosses the\nentry lines again.",
+        "operationId": "start_anyway",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DispatchQueue"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The engine keeps no queue (`unsupported`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/events": {
       "get": {
         "tags": [
@@ -17800,9 +17831,25 @@
             },
             "description": "The most tasks waiting for a worker in each step of the last 6\nhours, oldest first."
           },
+          "machine_max_workers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The most workers this machine runs at once, across every\nProject; absent is no machine limit.",
+            "minimum": 0
+          },
           "paused": {
             "type": "boolean",
             "description": "Dispatch is paused for every Project."
+          },
+          "pressure_hold": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why new workers wait on machine overload, if they do."
           },
           "projects": {
             "type": "array",
@@ -24443,6 +24490,15 @@
           "paused"
         ],
         "properties": {
+          "machine_max_workers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The most workers this machine runs at once, across every\nProject, at least 1; absent is no machine limit. Only allowed\nfor every Project together.",
+            "minimum": 0
+          },
           "max_workers": {
             "type": [
               "integer",

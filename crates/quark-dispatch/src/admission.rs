@@ -78,6 +78,12 @@ pub struct ProjectLimits {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Limits {
     pub host: HostLimits,
+    /// The most workers running at once on this machine, across every
+    /// Project and host. `None` is no machine limit, as before. The
+    /// engine-wide dispatch controls set it; a waiting task keeps its
+    /// place, since placements are tried oldest first.
+    #[serde(default)]
+    pub machine_max_workers: Option<u32>,
     /// Overrides per host.
     #[serde(default)]
     pub hosts: BTreeMap<HostId, HostLimits>,
@@ -155,6 +161,17 @@ pub fn admit(
     limits: &Limits,
     now: OffsetDateTime,
 ) -> Admission {
+    if let Some(max) = limits.machine_max_workers {
+        let total: u32 = hosts.iter().map(|h| h.total()).sum();
+        if total >= max {
+            return Admission::Hold {
+                reason: format!(
+                    "this machine already runs {total} of its {max} workers at once; new workers wait until one finishes"
+                ),
+                refusals: Vec::new(),
+            };
+        }
+    }
     let pl = limits.for_project(project);
     let total: u32 = hosts
         .iter()
@@ -644,6 +661,45 @@ mod tests {
         );
         // Another Project is unaffected.
         assert!(admit(&"q".into(), &hosts, &limits, now).host().is_some());
+    }
+
+    #[test]
+    fn the_machine_limit_counts_every_project_and_no_limit_by_default() {
+        let now = OffsetDateTime::now_utc();
+        let hosts = vec![
+            view(
+                host("a", 0),
+                Some(sample("a", now, 0.1, 0.1, 100)),
+                &[("p", 1), ("q", 1)],
+            ),
+            view(
+                host("b", 0),
+                Some(sample("b", now, 0.1, 0.1, 100)),
+                &[("p", 1)],
+            ),
+        ];
+        // Default: no machine limit, the fourth worker places.
+        assert!(admit(&"r".into(), &hosts, &Limits::default(), now)
+            .host()
+            .is_some());
+        let limits = Limits {
+            machine_max_workers: Some(3),
+            ..Limits::default()
+        };
+        let Admission::Hold { reason, .. } = admit(&"r".into(), &hosts, &limits, now) else {
+            panic!("placed over the machine limit");
+        };
+        assert!(
+            reason.contains("this machine already runs 3 of its 3"),
+            "{reason}"
+        );
+        // One fewer running and it places again.
+        let hosts = vec![view(
+            host("a", 0),
+            Some(sample("a", now, 0.1, 0.1, 100)),
+            &[("p", 1), ("q", 1)],
+        )];
+        assert!(admit(&"r".into(), &hosts, &limits, now).host().is_some());
     }
 
     #[test]

@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- New workers wait when this machine is overloaded: on Linux, memory and disk stall pressure (`/proc/pressure`) and free memory hold new placements until the pressure eases, and the waiting task and system health say why and that it will start by itself. **Start anyway** in Dispatch lifts the hold for 15 minutes. A machine-wide **Workers at once** limit, across every project, sits beside the per-project one.
+- Quark now says when the previous run was killed for memory (systemd's `oom-kill`) or stopped unexpectedly, and which workers were restarted. Clean restarts and updates are not reported as crashes.
+
 - Groundwork for the iPhone and iPad app: a message or an answer sent again after a lost connection arrives once, and one
   sent to a sleeping Quark Cloud runtime can wait for it to wake.
 - Quark Cloud on Kubernetes keeps a running copy of each runtime's state in object storage. A runtime that crashes comes

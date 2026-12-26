@@ -339,6 +339,13 @@ pub const PARK_AFTER: Duration = Duration::from_secs(10 * 60);
 #[async_trait::async_trait]
 pub trait WorkerLimit: Send + Sync {
     async fn max_workers(&self, project: &ProjectId) -> Option<usize>;
+
+    /// The most workers this machine runs at once, across every
+    /// Project; `None` is no machine limit. A relaunch of a finished
+    /// task's worker respects it like dispatch does.
+    async fn machine_max_workers(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Whether a harness has a conversation to continue in a directory, read
@@ -1652,7 +1659,7 @@ impl Supervisor {
             }
         }
         let limit = self.worker_limit.lock().unwrap().clone();
-        let max = match limit {
+        let max = match &limit {
             Some(limit) => limit.max_workers(project).await,
             None => self.config.max_workers,
         };
@@ -1668,6 +1675,22 @@ impl Supervisor {
                 return Err(CoreError::Refused(format!(
                     "no room for another worker in this Project ({running} of {max} running); stop a worker or raise the limit, then try again"
                 )));
+            }
+        }
+        if let Some(limit) = &limit {
+            if let Some(max) = limit.machine_max_workers().await {
+                let running = self
+                    .fleet
+                    .all()
+                    .iter()
+                    .filter(|o| &o.task != task)
+                    .filter(|o| o.current.as_ref().is_some_and(|g| g.exited.is_none()))
+                    .count();
+                if running >= max {
+                    return Err(CoreError::Refused(format!(
+                        "no room for another worker on this machine ({running} of {max} running); stop a worker or raise the limit, then try again"
+                    )));
+                }
             }
         }
         Ok(())

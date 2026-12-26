@@ -42,6 +42,13 @@ pub struct DispatchRecord {
 pub struct DispatchQueue {
     /// Dispatch is paused for every Project.
     pub paused: bool,
+    /// The most workers this machine runs at once, across every
+    /// Project; absent is no machine limit.
+    #[serde(default)]
+    pub machine_max_workers: Option<u32>,
+    /// Why new workers wait on machine overload, if they do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_hold: Option<String>,
     /// Every Project with controls of its own.
     pub projects: Vec<ProjectQueue>,
     /// The most tasks waiting for a worker in each step of the last 6
@@ -75,6 +82,11 @@ pub struct QueueControls {
     /// leaves it to the hosts. Not allowed for every Project together.
     #[serde(default)]
     pub max_workers: Option<u32>,
+    /// The most workers this machine runs at once, across every
+    /// Project, at least 1; absent is no machine limit. Only allowed
+    /// for every Project together.
+    #[serde(default)]
+    pub machine_max_workers: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

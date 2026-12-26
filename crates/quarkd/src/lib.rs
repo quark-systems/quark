@@ -103,6 +103,7 @@ pub mod side_chats;
 pub mod spend;
 mod split_brief;
 pub mod split_plan;
+pub mod startup_notice;
 pub mod state_copy;
 pub mod status;
 pub mod store;
@@ -156,8 +157,17 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             config.listen
         );
     }
+    std::env::set_var("QUARK_HOME", &config.home);
     let hosted = config.is_hosted();
     let capabilities = config.capabilities();
+    // Say what the previous run ended as (a kill, or an unknown stop),
+    // before anything can overwrite its marker.
+    startup_notice::begin(
+        &config.home,
+        env!("CARGO_PKG_VERSION"),
+        cfg!(target_os = "linux").then_some("quarkd.service"),
+        &startup_notice::SystemctlInspector,
+    );
     // A hosted core (a Quark Cluster in a Kubernetes actor) serves its
     // token-gated API and the web app on the hosted listener.
     if config.remote.is_some() && hosted && config.hosted_listen.is_none() {
@@ -657,6 +667,9 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                         memory: memory.clone(),
                         github_connect_url: config.github_connect_url(),
                         places: native.as_ref().map(|n| n.places.clone()),
+                        pressure: Some(std::sync::Arc::new(
+                            quark_dispatch::FilePressureSource::default(),
+                        )),
                     })
                     .with_issues(
                         issues::Issues::new(beads.clone(), store.clone(), layout.home.clone())
@@ -994,6 +1007,9 @@ async fn shutdown_signal() {
         _ = term => {}
     }
     tracing::info!("shutting down");
+    if let Some(home) = std::env::var_os("QUARK_HOME") {
+        startup_notice::mark_clean(std::path::Path::new(&home));
+    }
 }
 
 /// The process-wide telemetry client for tests, at `usage`, recording into a

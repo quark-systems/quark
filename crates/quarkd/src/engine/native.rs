@@ -405,6 +405,17 @@ impl EngineAdapter for NativeEngine {
         }
     }
 
+    async fn start_anyway(&self) -> Result<bool, EngineError> {
+        match &self.dispatch {
+            Some(d) => {
+                d.start_anyway();
+                d.place().await?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     async fn worker_unhealthy(
         &self,
         ws: &WorkspaceRef,

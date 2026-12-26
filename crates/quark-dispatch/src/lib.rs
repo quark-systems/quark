@@ -24,6 +24,7 @@ pub mod classify;
 pub mod dispatcher;
 pub mod events;
 pub mod local;
+pub mod machine_pressure;
 pub mod pools;
 pub mod quota;
 pub mod resolve;
@@ -36,6 +37,9 @@ pub use dispatcher::{
     Spawner, Stage, Tick,
 };
 pub use events::{Choice, Controls, Decider, DispatchEvent, Request};
+pub use machine_pressure::{
+    FilePressureSource, NoPressure, PressureGate, PressureSample, PressureSource, OVERRIDE,
+};
 pub use pools::{Accounts, NoAccounts, PoolAccount, StaticAccounts};
 pub use quota::{FixedQuota, LocalQuota, ProviderFamilies, QuotaSnapshot, QuotaSource};
 pub use resolve::{

@@ -97,18 +97,24 @@ export interface ProjectQueue { project_id: string; paused: boolean; max_workers
 export interface DispatchQueue {
   /** Paused for every project. */
   paused: boolean;
+  /** The most workers this machine runs at once, across every project; absent is no machine limit. */
+  machine_max_workers?: number | null;
+  /** Why new workers wait on machine overload, if they do. */
+  pressure_hold?: string | null;
   /** Only projects whose controls were ever set. */
   projects: ProjectQueue[];
   /** The most tasks waiting in each step of the last 6 hours, oldest first. */
   backlog: { at: string; waiting: number }[];
 }
-export interface QueueControls { paused: boolean; max_workers?: number | null }
+export interface QueueControls { paused: boolean; max_workers?: number | null; machine_max_workers?: number | null }
 
 export const dispatchApi = {
   dispatchQueue: (pid?: string) => req<DispatchQueue>("GET", `/v1/dispatch/queue${pid ? `?project_id=${enc(pid)}` : ""}`),
   /** Pauses or resumes dispatch for one project, or for all of them without `pid`; running workers carry on. */
   setDispatchQueue: (controls: QueueControls, pid?: string) =>
     req<DispatchQueue>("PUT", pid ? `/v1/projects/${enc(pid)}/dispatch/queue` : "/v1/dispatch/queue", controls),
+  /** Start new workers despite machine overload, for a while. */
+  startAnyway: () => req<DispatchQueue>("POST", "/v1/dispatch/queue:start-anyway"),
   /** What the Project's dispatch rules would do with a task description; with a `draft`, what those unsaved rules would do. 409 `dispatch_invalid` when `dispatch.yaml` does not compile. */
   testDispatch: (pid: string, description: string, draft?: DispatchRulesDraft) =>
     req<DispatchTest>("POST", `/v1/projects/${enc(pid)}/dispatch:test`, { description, ...(draft ? { draft } : {}) }),
