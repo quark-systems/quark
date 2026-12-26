@@ -931,16 +931,23 @@ impl Store {
                             cleared_at: None,
                             host: None,
                             parked_at,
-                            warning: et.warning.clone(),
+                            // A finished task has no worker to warn about.
+                            warning: (!et.state.is_finished())
+                                .then(|| et.warning.clone())
+                                .flatten(),
+                            warning_kind: (!et.state.is_finished())
+                                .then_some(et.warning_kind)
+                                .flatten(),
                             created_at: now.clone(),
                             updated_at: now,
                         };
                         tx.execute(
                             "INSERT INTO tasks (id, project_id, engine_id, title, kind, state,
                                  state_note, harness, pull_request_url, created_at, updated_at,
-                                 worktree_path, account_id, worktree_at_ms, parked_at, warning)
+                                 worktree_path, account_id, worktree_at_ms, parked_at, warning,
+                                 warning_kind)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                                 ?15, ?16)",
+                                 ?15, ?16, ?17)",
                             params![
                                 task.id,
                                 task.project_id,
@@ -957,7 +964,8 @@ impl Store {
                                 task.account_id,
                                 worktree_at,
                                 task.parked_at,
-                                task.warning
+                                task.warning,
+                                task.warning_kind.map(quark_systems::WarningKind::as_str)
                             ],
                         )?;
                         record_task_pull_requests(tx, &task.id, et)?;
@@ -988,7 +996,8 @@ impl Store {
                             || old.pull_request_url != pull_request_url
                             || old.cleared_at != cleared_at
                             || old.parked_at != parked_at
-                            || old.warning != et.warning;
+                            || old.warning != et.warning
+                            || old.warning_kind != et.warning_kind;
                         // The worktree is not part of the API's task, so a
                         // move alone updates the row without an event.
                         tx.execute(
@@ -1019,14 +1028,18 @@ impl Store {
                             pull_request_url: pull_request_url.clone(),
                             cleared_at,
                             parked_at,
-                            warning: et.warning.clone(),
+                            // A finished task has no worker to warn about.
+                            warning: (!state.is_finished()).then(|| et.warning.clone()).flatten(),
+                            warning_kind: (!state.is_finished())
+                                .then_some(et.warning_kind)
+                                .flatten(),
                             updated_at: now,
                             ..old.clone()
                         };
                         tx.execute(
                             "UPDATE tasks SET title = ?2, kind = ?3, state = ?4, state_note = ?5,
                                  harness = ?6, pull_request_url = ?7, updated_at = ?8,
-                                 cleared_at = ?9, parked_at = ?10, warning = ?11
+                                 cleared_at = ?9, parked_at = ?10, warning = ?11, warning_kind = ?12
                              WHERE id = ?1",
                             params![
                                 task.id,
@@ -1039,7 +1052,8 @@ impl Store {
                                 task.updated_at,
                                 task.cleared_at,
                                 task.parked_at,
-                                task.warning
+                                task.warning,
+                                task.warning_kind.map(quark_systems::WarningKind::as_str)
                             ],
                         )?;
                         append_event(
@@ -2462,10 +2476,10 @@ fn project_from_row(r: &Row) -> rusqlite::Result<Project> {
 
 const TASK_COLUMNS: &str = "id, project_id, title, kind, state, state_note, harness, \
                             pull_request_url, created_at, updated_at, account_id, failovers, \
-                            COALESCE(model_seen, model), branch, cleared_at, host, parked_at, warning";
+                            COALESCE(model_seen, model), branch, cleared_at, host, parked_at, warning, warning_kind";
 const TASK_SELECT: &str = "SELECT id, project_id, title, kind, state, state_note, harness, \
                            pull_request_url, created_at, updated_at, account_id, failovers, \
-                           COALESCE(model_seen, model), branch, cleared_at, host, parked_at, warning \
+                           COALESCE(model_seen, model), branch, cleared_at, host, parked_at, warning, warning_kind \
                            FROM tasks";
 
 fn task_from_row(r: &Row) -> rusqlite::Result<Task> {
@@ -2496,6 +2510,9 @@ fn task_from_row_at(r: &Row, i: usize) -> rusqlite::Result<Task> {
         host: r.get(i + 15)?,
         parked_at: r.get(i + 16)?,
         warning: r.get(i + 17)?,
+        warning_kind: r
+            .get::<_, Option<String>>(i + 18)?
+            .and_then(|k| quark_systems::WarningKind::parse(&k)),
     })
 }
 
@@ -2818,6 +2835,7 @@ mod tests {
             unanswered_since: None,
             parked_at: None,
             warning: None,
+            warning_kind: None,
             session_ended: false,
             terminal: None,
         }
@@ -2851,6 +2869,35 @@ mod tests {
         let t = &store.list_tasks(&p.id).unwrap()[0];
         assert_eq!(t.host.as_deref(), Some("nyc-1"));
         assert_eq!(serde_json::to_value(t).unwrap()["host"], "nyc-1");
+    }
+
+    #[test]
+    fn a_failed_task_keeps_no_launch_warning() {
+        let store = Store::open_in_memory().unwrap();
+        let p = project(&store);
+        let warned = |state: TaskState| FleetSnapshot {
+            tasks: vec![EngineTask {
+                warning: Some(
+                    "Trying again: could not prepare the worker's harness (try 5 of 5)".into(),
+                ),
+                warning_kind: Some(quark_systems::WarningKind::Retry),
+                ..engine_task("a", state)
+            }],
+        };
+        store
+            .apply_snapshot(&p.id, &warned(TaskState::Running))
+            .unwrap();
+        let t = &store.list_tasks(&p.id).unwrap()[0];
+        assert_eq!(t.warning_kind, Some(quark_systems::WarningKind::Retry));
+        // The engine reports no warning for a finished task; the stored
+        // one goes with it.
+        store
+            .apply_snapshot(&p.id, &warned(TaskState::Failed))
+            .unwrap();
+        let t = &store.list_tasks(&p.id).unwrap()[0];
+        assert_eq!(t.state, TaskState::Failed);
+        assert_eq!(t.warning, None);
+        assert_eq!(t.warning_kind, None);
     }
 
     #[test]

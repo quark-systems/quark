@@ -163,6 +163,7 @@ impl Setup {
                 unanswered_since: None,
                 parked_at: None,
                 warning: None,
+                warning_kind: None,
                 session_ended: false,
             }],
         });
@@ -643,6 +644,7 @@ async fn a_limit_the_worker_passed_and_a_finished_task_are_left_alone() {
             unanswered_since: None,
             parked_at: None,
             warning: None,
+            warning_kind: None,
             session_ended: false,
         }],
     });

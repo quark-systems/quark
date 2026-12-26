@@ -84,6 +84,7 @@ async fn activity_lists_a_project_run_newest_first() {
                     unanswered_since: None,
                     parked_at: None,
                     warning: None,
+                    warning_kind: None,
                     session_ended: false,
                 }],
             },

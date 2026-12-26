@@ -27149,6 +27149,17 @@
               "null"
             ],
             "description": "A non-fatal launch warning for the current worker, such as a\nharness that may stop to ask before work outside its worktree,\nor a prepare being retried. Absent while the launch had none."
+          },
+          "warning_kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WarningKind",
+                "description": "What the warning is: a launch that started but may pause, or a\nprepare being retried before any worker started. Absent with\n`warning`."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -29132,6 +29143,14 @@
             "default": null
           }
         }
+      },
+      "WarningKind": {
+        "type": "string",
+        "description": "What a task's launch warning is about: the worker started but may\npause, or a prepare is being retried before any worker started.",
+        "enum": [
+          "launch",
+          "retry"
+        ]
       },
       "WorkerSummary": {
         "type": "object",
