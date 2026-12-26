@@ -462,7 +462,11 @@ mod tests {
                 checked += 1;
                 let got = fill_argv(m, template, &v);
                 for raw in &m.launch.optional {
-                    if let Some(g) = raw.iter().map(|a| v.fill(a)).collect::<Option<Vec<String>>>() {
+                    if let Some(g) = raw
+                        .iter()
+                        .map(|a| v.fill(a))
+                        .collect::<Option<Vec<String>>>()
+                    {
                         assert!(got.windows(g.len()).any(|w| w == g), "{}: {got:?}", m.id);
                     }
                 }

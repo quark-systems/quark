@@ -88,6 +88,7 @@ busy = "none"
 turn_end = "none"
 idle_patterns = ["fake agent ready"]
 stall_patterns = ["connection was interrupted"]
+fatal_patterns = ["Variant unavailable"]
 [keys]
 interrupt = ["{interrupt}"]
 exit = "/exit"

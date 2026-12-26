@@ -82,6 +82,12 @@ turn_end = "turn_end"
 busy = "extension"
 turn_end = "extension"
 summary = "Quark's OpenCode plugin (session.execution events)"
+# OpenCode has no `models --verbose` in 2.6.7, and `debug config` only lists
+# user-configured providers, so a model may define only some of the efforts
+# above and Quark cannot tell before launch. OpenCode refuses the first turn
+# with this line and sits at its prompt; the supervisor blocks the task at
+# once, with the line, instead of showing a worker that runs nowhere.
+fatal_patterns = ["Variant unavailable"]
 
 [keys]
 interrupt = ["Escape", "Escape"]

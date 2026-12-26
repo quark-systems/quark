@@ -428,6 +428,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn opencode_refuses_a_variant_it_has_none_of() {
+        let pats = quark_harness::builtin()
+            .iter()
+            .find(|m| m.id == "opencode")
+            .expect("opencode manifest")
+            .turn_signals
+            .fatal_patterns
+            .clone();
+        assert_eq!(
+            error_line(
+                "glimmer [low]\nVariant unavailable for genesis/glimmer: low\n\n› ",
+                &pats
+            )
+            .as_deref(),
+            Some("Variant unavailable for genesis/glimmer: low")
+        );
+        assert_eq!(error_line("glimmer [xhigh]\n\n› ", &pats), None);
+    }
+
     fn kiro_patterns() -> Vec<String> {
         quark_harness::builtin()
             .iter()
