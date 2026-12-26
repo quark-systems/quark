@@ -15,7 +15,7 @@ import { api, ApiError, b64ToBytes, NotAvailable, ShellFrame, shellStreamPath, s
 import { getState, onOutput } from "./store";
 import { loadPart } from "./parts";
 import { keepScrollback } from "./term/repaint";
-import { AdapterOptions, TermAdapter, TERM_FONT } from "./term/types";
+import { AdapterOptions, TermAdapter, TERM_FONT, withSpinnerFont } from "./term/types";
 import { cssVar } from "./theme";
 // Here and not beside the emulator, which loads on demand: a style sheet that failed to load then
 // is not asked for again.
@@ -116,7 +116,7 @@ async function openShell(h: TermHandle) {
   };
   let resizeTimer = 0;
   const adapter = createXterm({
-    cols: 120, rows: 30, fontFamily: cssVar("--font-terminal") || TERM_FONT, fontSize: 13, lineHeight: 1.15,
+    cols: 120, rows: 30, fontFamily: withSpinnerFont(cssVar("--font-terminal") || TERM_FONT), fontSize: 13, lineHeight: 1.15,
     renderer: defaultRenderer(),
   }, {
     onData: (d) => { if (h.typing) send({ type: "input", data_b64: utf8ToB64(d) }); },
@@ -239,7 +239,7 @@ async function open(h: TermHandle) {
 
   const createXterm = await loadXterm();
   const opts: AdapterOptions = {
-    cols: info.cols || 120, rows: info.rows || 36, fontFamily: cssVar("--font-terminal") || TERM_FONT, fontSize: 13, lineHeight: 1.15,
+    cols: info.cols || 120, rows: info.rows || 36, fontFamily: withSpinnerFont(cssVar("--font-terminal") || TERM_FONT), fontSize: 13, lineHeight: 1.15,
     renderer: defaultRenderer(),
   };
   let resizeTimer = 0;

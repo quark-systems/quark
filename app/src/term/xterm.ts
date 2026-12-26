@@ -8,6 +8,19 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { AdapterCallbacks, AdapterOptions, TermAdapter, minimumContrast, terminalTheme } from "./types";
 import { cssColor, isLight, SCHEME_EVENT } from "../theme";
 
+// The spinner fallback (see types.ts): register it here, in the on-demand part,
+// and wait for it in open() before xterm measures its cells, so a late load
+// never shifts them. The asset is bundled with this part.
+const spinnerFace = typeof FontFace !== "undefined" && typeof document !== "undefined"
+  ? new FontFace("Quark Spinner", `url(${new URL("./spinner.ttf", import.meta.url).href})`)
+  : null;
+if (spinnerFace && document.fonts) document.fonts.add(spinnerFace);
+
+async function spinnerFontReady(): Promise<void> {
+  if (!spinnerFace || !document.fonts) return;
+  try { await spinnerFace.load(); } catch { /* a missing fallback only costs the spinner glyphs */ }
+}
+
 // Open terminals repaint when the light/dark scheme changes.
 const live = new Set<Terminal>();
 const themeNow = () => terminalTheme(isLight(), cssColor);
@@ -38,6 +51,7 @@ export function createXterm(o: AdapterOptions, cb: AdapterCallbacks): TermAdapte
     get kind() { return kind; },
     async open(host) {
       el = host;
+      await spinnerFontReady();
       term.open(host);
       if (o.renderer !== "dom") {
         try {
