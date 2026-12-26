@@ -429,7 +429,6 @@ mod tests {
             .iter()
             .any(|a| a == "--session" || a == "--continue"));
     }
-    }
 
     #[test]
     fn an_optional_group_never_splits_a_flag_from_the_prompt() {
