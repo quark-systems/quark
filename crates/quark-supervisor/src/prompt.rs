@@ -195,7 +195,11 @@ impl PermissionPrompt {
     }
 
     /// The harness decision `answer` names, by number, label or the
-    /// decision's own name (`once`, `always`, `reject`).
+    /// decision's own name (`once`, `always`, `reject`). A coordinator
+    /// answering on a person's behalf writes the choice into a longer
+    /// sentence ("They answered: Allow once (…)" ): the choice named
+    /// there counts, `always` before `once` so a sentence naming both
+    /// keeps the stronger one.
     pub fn decision(&self, answer: &str) -> Result<&'static str, String> {
         if let Some(d) = self
             .decisions
@@ -204,8 +208,31 @@ impl PermissionPrompt {
         {
             return Ok(d);
         }
-        let i = choose_in(&self.options, answer)?;
-        Ok(self.decisions[i])
+        if let Ok(i) = choose_in(&self.options, answer) {
+            return Ok(self.decisions[i]);
+        }
+        let lower = answer.to_lowercase();
+        for (i, option) in self.options.iter().enumerate().rev() {
+            // The choice's first words, as the option is written.
+            let head: String = option
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            if lower.contains(&head) {
+                return Ok(self.decisions[i]);
+            }
+        }
+        Err(format!(
+            "\"{answer}\" names none of the prompt's choices; answer with one number: {}",
+            self.options
+                .iter()
+                .enumerate()
+                .map(|(i, o)| format!("{}. {o}", i + 1))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ))
     }
 }
 
@@ -909,6 +936,19 @@ Antigravity CLI requires permission to read, edit, and execute files here.
         assert_eq!(p.decision("2. Allow always"), Ok("always"));
         assert_eq!(p.decision("reject"), Ok("reject"));
         assert!(p.decision("maybe").is_err());
+        // A coordinator answering on a person's behalf names the choice
+        // inside a longer sentence.
+        assert_eq!(
+            p.decision(
+                "\"The user was asked. They answered: Allow once (OpenCode reads .env this time)\""
+            ),
+            Ok("once")
+        );
+        assert_eq!(
+            p.decision("They answered: Allow always — saves an approval for this project"),
+            Ok("always")
+        );
+        assert_eq!(p.decision("Answered Reject."), Ok("reject"));
         let q = p.question("read", &["*.env".to_string()]);
         assert!(q.starts_with("My terminal shows a prompt waiting for a keypress"));
         assert!(q.contains("OpenCode asks before: read"));
