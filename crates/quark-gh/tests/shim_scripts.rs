@@ -145,27 +145,21 @@ fn two_shim_directories_do_not_find_each_other() {
         shims2.display(),
         tmp.path().join("bin").display()
     );
-    for program in ["gh"] {
-        let out = Command::new("/usr/bin/timeout")
-            .args([
-                "5",
-                &shims1.join(program).display().to_string(),
-                "auth token",
-            ])
-            .env_clear()
-            .env("PATH", &path)
-            .env("HOME", std::env::temp_dir())
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(42), "{program}");
-        assert!(
-            String::from_utf8(out.stdout)
-                .unwrap()
-                .contains("bus=disabled:"),
-            "{program} must stay off the session bus"
-        );
-    }
+    let out = Command::new("/usr/bin/timeout")
+        .args(["5", &shims1.join("gh").display().to_string(), "auth token"])
+        .env_clear()
+        .env("PATH", &path)
+        .env("HOME", std::env::temp_dir())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(42));
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("bus=disabled:"),
+        "gh must stay off the session bus"
+    );
     let _ = d1;
 }
 
