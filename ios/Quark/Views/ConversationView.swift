@@ -9,6 +9,7 @@ struct ConversationView: View {
     @State private var items: [TranscriptItem] = []
     @State private var sent: [SentMessage] = []
     @State private var isRead = false
+    @State private var epoch: Int?
     @State private var problem: String?
 
     init(of: Conversation) { self.of = of }
@@ -78,6 +79,12 @@ struct ConversationView: View {
     private func read() async {
         do {
             let client = try await live.client
+            let now = live.epoch
+            if epoch != now {
+                items = []
+                sent = []
+                epoch = now
+            }
             var more = true
             while more {
                 let last = items.last?.id

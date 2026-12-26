@@ -35,7 +35,12 @@ final class LiveQuark {
     private var cache: Cache
     let outbox: Outbox
     /// Grows when a conversation, a Project's workers or its activity changed.
-    private(set) var revisions: [String: Int] = [:]
+    private var revisions: [String: Int] = [:]
+    /// Grows with each connect: what a screen could not read before, it can now.
+    private var connects = 0
+    /// Grows when quarkd went back in time or is another one. What was read before then,
+    /// and the place to read on from, count for nothing.
+    private(set) var epoch = 0
     /// Decisions answered here that quarkd's list may still hold.
     private var answered: Set<String> = []
 
@@ -131,7 +136,7 @@ final class LiveQuark {
         outbox.items.last { $0.out.target == .decision(decision) }
     }
 
-    func revision(_ key: String) -> Int { revisions[key, default: 0] }
+    func revision(_ key: String) -> Int { connects + revisions[key, default: 0] }
 
     var client: QuarkClient { get async throws {
         guard let c = await route.client else { throw URLError(.cannotFindHost) }
@@ -194,6 +199,7 @@ final class LiveQuark {
         nap?.cancel()
         run = nil
         beat = nil
+        reload = nil
         follower = nil
         outbox.stop()
         if phase == .live { phase = .connecting }
@@ -238,14 +244,18 @@ final class LiveQuark {
             for await signal in follower.signals() {
                 if Task.isCancelled { return }
                 switch signal {
-                case let .connected(health), let .restarted(health):
+                case .restarted:
+                    // `.connected` follows, and reads everything again.
+                    epoch += 1
+                    answered = []
+                case let .connected(health):
                     refused = 0
                     outbox.isRetrySafe = health.has("idempotency_key")
                     if let why = health.tooOldOrNew { phase = .offline(why); continue }
                     await readAll()
                     if phase != .signedOut { phase = .live }
                     outbox.resume()
-                    for key in revisions.keys { bump(key) }
+                    connects += 1
                 case let .event(event): heard(event)
                 case let .disconnected(why): if phase != .waking { phase = .offline(why) }
                 case .asleep, .signedOut: end = signal

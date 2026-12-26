@@ -8,6 +8,7 @@ struct ActivityView: View {
     var project: String?
     @State private var entries: [ActivityEntry]?
     @State private var hasMore = false
+    @State private var epoch: Int?
     @State private var problem: String?
 
     /// A Project's own, or its part of what was read for all of them until that arrives.
@@ -43,6 +44,8 @@ struct ActivityView: View {
         do {
             let page = try await live.client.activity(project: project)
             if Task.isCancelled { return }
+            if epoch != live.epoch { entries = nil }
+            epoch = live.epoch
             // Keep the older pages already read where the new one reaches them.
             if let old = entries, let last = page.entries.last, old.contains(where: { $0.seq >= last.seq }) {
                 entries = page.entries + old.filter { $0.seq < last.seq }
