@@ -23626,7 +23626,7 @@
               "string",
               "null"
             ],
-            "description": "Not tracked yet: always null."
+            "description": "When a worker last received this value, or null when Quark has\nno record (no launch since recording started, or the value was\nreplaced). Null does not prove the secret was never used."
           },
           "mode": {
             "type": "string",
