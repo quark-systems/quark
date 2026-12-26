@@ -216,11 +216,8 @@ async fn a_locked_keyring_keeps_the_key_in_the_sealed_file() {
     // sealed file and never waits on a prompt.
     let secrets = LocalSecrets::new(
         dir.path(),
-        Keyring::at(format!(
-            "unix:path={}",
-            dir.path().join("no-bus").display()
-        ))
-        .with_timeout(Duration::from_millis(500)),
+        Keyring::at(format!("unix:path={}", dir.path().join("no-bus").display()))
+            .with_timeout(Duration::from_millis(500)),
     );
     secrets
         .set("quark/classifier", "sk-test-secret")
