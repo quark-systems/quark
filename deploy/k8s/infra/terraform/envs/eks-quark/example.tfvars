@@ -23,3 +23,14 @@ worker_max_nodes  = 3
 # https://api.github.com/users/LOGIN), the people they add on the console's Sign-in page, and pending invitees.
 # quark_cloud_sign_in = "allowlist"
 # quark_cloud_admins  = "1234567"
+
+# Operating the deployment from GitHub Actions in your private deployment repo (github_actions.tf, README.md). Name the
+# people's own role first, so that an apply from GitHub doesn't take their access to the cluster away.
+# operator_role_arn = "arn:aws:iam::111122223333:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_Admin_0123456789abcdef"
+# github_actions = {
+#   logs_subjects   = ["repo:my-org/quark-deploy:ref:refs/heads/main"]
+#   deploy_subjects = ["repo:my-org/quark-deploy:environment:production"]
+#   state_bucket    = "my-terraform-state"
+#   # create_provider = true # the account has no token.actions.githubusercontent.com identity provider yet
+#   # infra           = true # also a role that applies Terraform: an administrator of the account
+# }

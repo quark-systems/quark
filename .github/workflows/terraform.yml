@@ -1,0 +1,40 @@
+# Checks the EKS deployment's Terraform (deploy/k8s/infra/terraform/envs/eks-quark): formatting, and that it is valid
+# with its locked providers and modules. No AWS access: it never plans.
+name: Terraform
+
+on:
+  push:
+    branches: [main]
+    paths: ["deploy/k8s/infra/terraform/envs/eks-quark/**", .github/workflows/terraform.yml]
+  pull_request:
+    paths: ["deploy/k8s/infra/terraform/envs/eks-quark/**", .github/workflows/terraform.yml]
+
+permissions:
+  contents: read
+
+env:
+  TERRAFORM_VERSION: "1.14.3"
+  TERRAFORM_SHA256: 178b2a602251bb68b94732aceca2cc1023d87597cb83dba92cab31b6689edb4d # linux_amd64.zip
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: deploy/k8s/infra/terraform/envs/eks-quark
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Terraform
+        run: |
+          zip="$RUNNER_TEMP/terraform.zip"
+          curl -fsSL -o "$zip" "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_amd64.zip"
+          echo "$TERRAFORM_SHA256  $zip" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          unzip -q "$zip" terraform -d "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: terraform fmt -check -diff
+      - run: terraform init -backend=false -input=false -lockfile=readonly
+      - run: terraform validate

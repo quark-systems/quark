@@ -45,6 +45,13 @@ Images come from CI, not from the machine running `eks.py`: it deploys the signe
 (nodes' CPU, memory and disk). `eks.py monitoring` runs that step alone. In-cluster only; reach Grafana with a
 port-forward.
 
+Later releases can run from GitHub Actions in that private repo instead of someone's machine, with no AWS key stored:
+set `operator_role_arn` and `github_actions` (see `example.tfvars`), apply once by hand, and have its workflows assume
+the roles in the `github_actions_role_arns` output. `logs` reads pods and logs, `deploy` runs `eks.py deploy`, and the
+optional `infra` applies Terraform and so administers the account. Trust `deploy` through a GitHub environment with
+required reviewers, so that a person approves each run. The roles trust exact subjects: a repo's own `sub` claim may
+carry owner and repo ids (`repo:OWNER@ID/REPO@ID:...`), and changes when the repo is transferred or renamed.
+
 After the first apply, delegate `platform_hostname` from the parent domain by adding the
 `route53_name_servers` output as NS records at your DNS provider; the ACM certificates
 validate once that resolves.
