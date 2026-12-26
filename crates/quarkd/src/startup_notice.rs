@@ -29,84 +29,19 @@ pub struct PreviousRun {
     pub version: String,
 }
 
-/// What systemd reports about a unit, from `systemctl --user show`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct UnitState {
-    /// `Result` such as `success`, `oom-kill`, `exit-code`.
-    pub result: Option<String>,
-    pub exec_main_status: Option<i64>,
-    pub inactive_exit_timestamp: Option<String>,
+/// The file `ExecStopPost` in the documented unit writes before a
+/// restart, with systemd's `$SERVICE_RESULT` (`oom-kill`, `exit-code`,
+/// `success`, ...). `systemctl show` cannot be trusted for this: the
+/// Result is reset when the service starts again, so a kill that was
+/// reported at exit reads as `success` from inside the new run. The
+/// file survives the restart; where the unit does not write it,
+/// only an unexpected stop is said.
+fn stop_result_path(home: &Path) -> PathBuf {
+    home.join("last-stop-result")
 }
 
-/// Reads unit state without root or journal access.
-pub trait UnitInspector: Send + Sync {
-    fn show(&self, unit: &str) -> Option<UnitState>;
-}
-
-/// No inspection (non-Linux, tests that do not care).
-#[derive(Debug, Default)]
-pub struct NoInspector;
-
-impl UnitInspector for NoInspector {
-    fn show(&self, _unit: &str) -> Option<UnitState> {
-        None
-    }
-}
-
-/// The real inspector: one time-limited `systemctl --user show`.
-#[derive(Debug, Default)]
-pub struct SystemctlInspector;
-
-impl UnitInspector for SystemctlInspector {
-    fn show(&self, unit: &str) -> Option<UnitState> {
-        use std::io::Read;
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
-        let mut child = Command::new("systemctl")
-            .args([
-                "--user",
-                "show",
-                unit,
-                "-p",
-                "Result",
-                "-p",
-                "ExecMainStatus",
-                "-p",
-                "InactiveExitTimestamp",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                _ => {
-                    let _ = child.kill();
-                    return None;
-                }
-            }
-        }
-        let mut out = String::new();
-        child.stdout.take()?.read_to_string(&mut out).ok()?;
-        let mut state = UnitState::default();
-        for line in out.lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                match k {
-                    "Result" => state.result = Some(v.to_string()),
-                    "ExecMainStatus" => state.exec_main_status = v.parse().ok(),
-                    "InactiveExitTimestamp" => state.inactive_exit_timestamp = Some(v.to_string()),
-                    _ => {}
-                }
-            }
-        }
-        Some(state)
-    }
-}
+/// How long a notice stays once written, then it ends by itself.
+pub const NOTICE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// What the next start should say, if anything.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,6 +52,10 @@ pub struct StartupNotice {
     /// Workers the supervisor restarted after this start, by task.
     #[serde(default)]
     pub restarted: Vec<String>,
+    /// When the notice was written (RFC 3339); it ends after
+    /// [`NOTICE_TTL`].
+    #[serde(default)]
+    pub written_at: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,19 +74,23 @@ impl StartupNotice {
     }
 
     pub fn summary(&self) -> String {
+        // Say nothing about workers until recovery has actually
+        // restarted some and named them.
         let restarted = match self.restarted.len() {
-            0 => "No workers needed restarting.".to_string(),
-            1 => format!("1 worker was restarted: {}.", self.restarted[0]),
-            n => format!("{n} workers were restarted: {}.", self.restarted.join(", ")),
+            0 => String::new(),
+            1 => format!(" 1 worker was restarted: {}.", self.restarted[0]),
+            n => format!(
+                " {n} workers were restarted: {}.",
+                self.restarted.join(", ")
+            ),
         };
         match self.kind {
             NoticeKind::OomKill => format!(
-                "It started at {since} and the system killed it for memory. {restarted} \
-                 Running workers were not stopped by this.",
+                "It started at {since} and the system killed it for memory.{restarted}",
                 since = self.since
             ),
             NoticeKind::Unexpected => format!(
-                "It started at {since} and ended without a clean stop, and the cause could not be told. {restarted}",
+                "It started at {since} and ended without a clean stop, and the cause could not be told.{restarted}",
                 since = self.since
             ),
         }
@@ -156,7 +99,7 @@ impl StartupNotice {
     pub fn detail(&self) -> Option<String> {
         match self.kind {
             NoticeKind::OomKill => {
-                Some("systemd reported Result=oom-kill for quarkd.service".into())
+                Some("the service recorded Result=oom-kill when it stopped".into())
             }
             NoticeKind::Unexpected => None,
         }
@@ -188,36 +131,40 @@ fn write_json(path: &Path, value: &impl Serialize) {
 /// Record this run, deciding what the previous one ended as. Call
 /// once at startup, before serving. `version` is the build's
 /// version string; a change from the previous run is an update.
-/// `unit` is the service unit name on Linux (`quarkd.service`),
-/// `None` elsewhere.
-pub fn begin(home: &Path, version: &str, unit: Option<&str>, inspector: &dyn UnitInspector) {
+/// The cause comes from the `ExecStopPost` file, not from
+/// `systemctl show`, whose Result resets on restart.
+pub fn begin(home: &Path, version: &str) {
     let previous = read_json::<PreviousRun>(&marker_path(home));
     let clean = clean_path(home).exists();
     let _ = std::fs::remove_file(clean_path(home));
+    let stop_result = std::fs::read_to_string(stop_result_path(home))
+        .ok()
+        .map(|s| s.trim().to_string());
+    let _ = std::fs::remove_file(stop_result_path(home));
     if let Some(prev) = previous {
         if prev.version != version {
             // An update: not a crash.
         } else if clean {
             // A graceful stop.
-        } else if let Some(unit) = unit {
-            let state = inspector.show(unit);
-            // Only oom-kill names a cause; every other unclean end
-            // (including a missing Result) is just unexpected.
-            let kind = if state.as_ref().and_then(|s| s.result.as_deref()) == Some("oom-kill") {
-                Some(NoticeKind::OomKill)
+        } else {
+            // Only an oom-kill recorded at stop time names a cause;
+            // every other unclean end is just unexpected.
+            let kind = if stop_result.as_deref() == Some("oom-kill") {
+                NoticeKind::OomKill
             } else {
-                Some(NoticeKind::Unexpected)
+                NoticeKind::Unexpected
             };
-            if let Some(kind) = kind {
-                write_json(
-                    &notice_path(home),
-                    &StartupNotice {
-                        kind,
-                        since: prev.started_at,
-                        restarted: Vec::new(),
-                    },
-                );
-            }
+            write_json(
+                &notice_path(home),
+                &StartupNotice {
+                    kind,
+                    since: prev.started_at,
+                    restarted: Vec::new(),
+                    written_at: OffsetDateTime::now_utc()
+                        .format(&Rfc3339)
+                        .unwrap_or_default(),
+                },
+            );
         }
     }
     write_json(
@@ -238,7 +185,13 @@ pub fn mark_clean(home: &Path) {
 
 /// The notice for system health, if one was written.
 pub fn read_notice(home: &Path) -> Option<StartupNotice> {
-    read_json(&notice_path(home))
+    let notice = read_json::<StartupNotice>(&notice_path(home))?;
+    let written = OffsetDateTime::parse(&notice.written_at, &Rfc3339).ok()?;
+    if OffsetDateTime::now_utc() - written >= time::Duration::try_from(NOTICE_TTL).ok()? {
+        clear_notice(home);
+        return None;
+    }
+    Some(notice)
 }
 
 /// Clear the notice, once a person has seen it (the app does this
@@ -264,29 +217,6 @@ pub fn note_restarted(home: &Path, tasks: Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
-    struct FakeInspector(Mutex<HashMap<String, UnitState>>);
-
-    impl UnitInspector for FakeInspector {
-        fn show(&self, unit: &str) -> Option<UnitState> {
-            self.0.lock().unwrap().get(unit).cloned()
-        }
-    }
-
-    fn fake(result: Option<&str>) -> FakeInspector {
-        let mut m = HashMap::new();
-        m.insert(
-            "quarkd.service".into(),
-            UnitState {
-                result: result.map(Into::into),
-                exec_main_status: None,
-                inactive_exit_timestamp: None,
-            },
-        );
-        FakeInspector(Mutex::new(m))
-    }
 
     fn seed(home: &Path, version: &str) {
         write_json(
@@ -298,23 +228,18 @@ mod tests {
         );
     }
 
+    fn stop_result(home: &Path, result: &str) {
+        std::fs::write(stop_result_path(home), result).unwrap();
+    }
+
     #[test]
     fn first_start_and_clean_stop_write_no_notice() {
         let dir = tempfile::tempdir().unwrap();
-        begin(
-            dir.path(),
-            "1.0",
-            Some("quarkd.service"),
-            &fake(Some("oom-kill")),
-        );
+        begin(dir.path(), "1.0");
         assert!(read_notice(dir.path()).is_none());
         mark_clean(dir.path());
-        begin(
-            dir.path(),
-            "1.0",
-            Some("quarkd.service"),
-            &fake(Some("oom-kill")),
-        );
+        stop_result(dir.path(), "success");
+        begin(dir.path(), "1.0");
         assert!(read_notice(dir.path()).is_none());
     }
 
@@ -322,51 +247,65 @@ mod tests {
     fn an_update_is_not_a_crash() {
         let dir = tempfile::tempdir().unwrap();
         seed(dir.path(), "1.0");
-        begin(
-            dir.path(),
-            "1.1",
-            Some("quarkd.service"),
-            &fake(Some("oom-kill")),
-        );
+        stop_result(dir.path(), "oom-kill");
+        begin(dir.path(), "1.1");
         assert!(read_notice(dir.path()).is_none());
     }
 
     #[test]
-    fn an_oom_kill_is_named() {
+    fn a_recorded_oom_kill_is_named_and_says_nothing_about_workers_yet() {
         let dir = tempfile::tempdir().unwrap();
         seed(dir.path(), "1.0");
-        begin(
-            dir.path(),
-            "1.0",
-            Some("quarkd.service"),
-            &fake(Some("oom-kill")),
-        );
+        stop_result(dir.path(), "oom-kill");
+        begin(dir.path(), "1.0");
         let n = read_notice(dir.path()).unwrap();
         assert_eq!(n.kind, NoticeKind::OomKill);
         assert!(n.title().contains("killed for using too much memory"));
+        assert!(!n.summary().contains("restarted"), "{}", n.summary());
         note_restarted(dir.path(), vec!["t1".into(), "t2".into()]);
         assert!(read_notice(dir.path())
             .unwrap()
             .summary()
-            .contains("t1, t2"));
+            .contains("2 workers were restarted: t1, t2"));
     }
 
     #[test]
-    fn an_unknown_stop_says_only_what_is_known() {
-        for result in [Some("success"), Some("exit-code"), None] {
+    fn without_a_recorded_result_only_an_unexpected_stop_is_said() {
+        for result in [None, Some("success"), Some("exit-code")] {
             let dir = tempfile::tempdir().unwrap();
             seed(dir.path(), "1.0");
-            begin(dir.path(), "1.0", Some("quarkd.service"), &fake(result));
+            if let Some(r) = result {
+                stop_result(dir.path(), r);
+            }
+            begin(dir.path(), "1.0");
             let n = read_notice(dir.path()).unwrap();
             assert_eq!(n.kind, NoticeKind::Unexpected, "{result:?}");
             assert!(n.detail().is_none());
             assert!(n.summary().contains("2026-12-26T10:00:00Z"));
             assert!(n.summary().contains("could not be told"));
         }
-        // Non-Linux: no unit, no notice.
+    }
+
+    #[test]
+    fn a_notice_ends_by_itself_after_a_day_and_can_be_cleared() {
         let dir = tempfile::tempdir().unwrap();
         seed(dir.path(), "1.0");
-        begin(dir.path(), "1.0", None, &NoInspector);
+        stop_result(dir.path(), "oom-kill");
+        begin(dir.path(), "1.0");
+        assert!(read_notice(dir.path()).is_some());
+        clear_notice(dir.path());
+        assert!(read_notice(dir.path()).is_none());
+        // Written two days ago: expired on read.
+        begin(dir.path(), "1.0");
+        write_json(
+            &notice_path(dir.path()),
+            &StartupNotice {
+                kind: NoticeKind::OomKill,
+                since: "2026-12-24T10:00:00Z".into(),
+                restarted: Vec::new(),
+                written_at: "2026-12-24T10:00:00Z".into(),
+            },
+        );
         assert!(read_notice(dir.path()).is_none());
     }
 }

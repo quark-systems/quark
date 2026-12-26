@@ -81,6 +81,10 @@ KillMode=process
 # worker's scope, not quarkd, ptyd and every worker at once. Do not add
 # OOMScoreAdjust: a user manager cannot lower it, and systemd-oomd
 # picks cgroups by pressure, not by the kernel OOM score.
+# Record how the service ended before a restart: Result is reset
+# when the service starts again, so this file is the only record
+# that survives (see docs/getting-started/build-from-source.md).
+ExecStopPost=/bin/sh -c 'echo "$SERVICE_RESULT" > "$${QUARK_HOME:-$$HOME/.quark}/last-stop-result"'
 
 [Install]
 WantedBy=default.target

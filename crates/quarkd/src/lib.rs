@@ -121,6 +121,7 @@ pub mod worker_files;
 pub mod worker_hosts;
 pub mod worktree;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::engine::EngineAdapter;
@@ -157,17 +158,11 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             config.listen
         );
     }
-    std::env::set_var("QUARK_HOME", &config.home);
     let hosted = config.is_hosted();
     let capabilities = config.capabilities();
     // Say what the previous run ended as (a kill, or an unknown stop),
     // before anything can overwrite its marker.
-    startup_notice::begin(
-        &config.home,
-        env!("CARGO_PKG_VERSION"),
-        cfg!(target_os = "linux").then_some("quarkd.service"),
-        &startup_notice::SystemctlInspector,
-    );
+    startup_notice::begin(&config.home, env!("CARGO_PKG_VERSION"));
     // A hosted core (a Quark Cluster in a Kubernetes actor) serves its
     // token-gated API and the web app on the hosted listener.
     if config.remote.is_some() && hosted && config.hosted_listen.is_none() {
@@ -482,6 +477,11 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             .clone()
             .run_removals(std::time::Duration::from_secs(10)),
     );
+    let pressure_hold_fn: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>> =
+        dispatch.as_ref().map(|d| {
+            let d = d.clone();
+            Arc::new(move || d.pressure_hold()) as Arc<dyn Fn() -> Option<String> + Send + Sync>
+        });
     let dispatch_task = dispatch.map(|d| {
         d.set_accounts(Arc::new(engine::native_dispatch_engine::StoreAccounts(
             accounts.clone(),
@@ -667,9 +667,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                         memory: memory.clone(),
                         github_connect_url: config.github_connect_url(),
                         places: native.as_ref().map(|n| n.places.clone()),
-                        pressure: Some(std::sync::Arc::new(
-                            quark_dispatch::FilePressureSource::default(),
-                        )),
+                        pressure_hold: pressure_hold_fn.clone(),
                     })
                     .with_issues(
                         issues::Issues::new(beads.clone(), store.clone(), layout.home.clone())
@@ -794,6 +792,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         supervisor: native.as_ref().map(|n| n.supervisor.clone()),
         shells,
         places: native.as_ref().map(|n| n.places.clone()),
+        pressure_hold: pressure_hold_fn,
     });
     let decision_beads_task = api::spawn_decision_beads(state.clone());
     let task_issues_task = api::spawn_task_issues(state.clone());
@@ -848,9 +847,12 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         if hosted {
             hosted_core_app = Some(public);
         } else {
+            let home = config.home.clone();
             remote_tasks.push(tokio::spawn(async move {
-                if let Err(e) =
-                    remote_core::serve_public(r.public_listen, public, shutdown_signal()).await
+                if let Err(e) = remote_core::serve_public(r.public_listen, public, async move {
+                    shutdown_signal(home).await
+                })
+                .await
                 {
                     tracing::error!(error = %format!("{e:#}"), "core API stopped");
                 }
@@ -905,9 +907,12 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         );
         let (tx, mut rx_loopback) = tokio::sync::watch::channel(false);
         let mut rx_hosted = tx.subscribe();
-        let sig = tokio::spawn(async move {
-            shutdown_signal().await;
-            let _ = tx.send(true);
+        let sig = tokio::spawn({
+            let home = config.home.clone();
+            async move {
+                shutdown_signal(home).await;
+                let _ = tx.send(true);
+            }
         });
         let (r1, r2) = tokio::join!(
             axum::serve(listener, loopback_app).with_graceful_shutdown(async move {
@@ -922,7 +927,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         r2?;
     } else {
         axum::serve(listener, loopback_app)
-            .with_graceful_shutdown(shutdown_signal())
+            .with_graceful_shutdown(shutdown_signal(config.home.clone()))
             .await?;
     }
     for t in remote_tasks {
@@ -989,7 +994,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(home: PathBuf) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -1007,9 +1012,7 @@ async fn shutdown_signal() {
         _ = term => {}
     }
     tracing::info!("shutting down");
-    if let Some(home) = std::env::var_os("QUARK_HOME") {
-        startup_notice::mark_clean(std::path::Path::new(&home));
-    }
+    startup_notice::mark_clean(&home);
 }
 
 /// The process-wide telemetry client for tests, at `usage`, recording into a

@@ -162,7 +162,13 @@ pub fn admit(
     now: OffsetDateTime,
 ) -> Admission {
     if let Some(max) = limits.machine_max_workers {
-        let total: u32 = hosts.iter().map(|h| h.total()).sum();
+        // This machine only: workers on worker hosts are not counted,
+        // so the cap never holds work meant for another host.
+        let total: u32 = hosts
+            .iter()
+            .filter(|h| h.host.runtime == quark_core::host::RuntimeKind::Local)
+            .map(|h| h.total())
+            .sum();
         if total >= max {
             return Admission::Hold {
                 reason: format!(
@@ -699,6 +705,22 @@ mod tests {
             Some(sample("a", now, 0.1, 0.1, 100)),
             &[("p", 1), ("q", 1)],
         )];
+        assert!(admit(&"r".into(), &hosts, &limits, now).host().is_some());
+        // Workers on a worker host do not count against this machine.
+        let mut remote = host("remote", 0);
+        remote.runtime = quark_core::host::RuntimeKind::Hosted;
+        let hosts = vec![
+            view(
+                host("a", 0),
+                Some(sample("a", now, 0.1, 0.1, 100)),
+                &[("p", 1)],
+            ),
+            view(
+                remote,
+                Some(sample("remote", now, 0.1, 0.1, 100)),
+                &[("p", 5)],
+            ),
+        ];
         assert!(admit(&"r".into(), &hosts, &limits, now).host().is_some());
     }
 

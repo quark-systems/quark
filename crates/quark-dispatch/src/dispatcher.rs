@@ -1023,21 +1023,30 @@ impl Dispatcher {
             }
         }
         // One reading per pass: every waiting task sees the same hold,
-        // and the gate's hysteresis is not re-rolled per task.
-        let pressure = self
-            .parts
-            .pressure
-            .as_ref()
-            .and_then(|p| self.pressure_gate.check(p.read()));
+        // and the gate's hysteresis is not re-rolled per task. Only
+        // placements on this machine are held by it; a worker host
+        // takes its work as usual. Recovery and wakes never reach
+        // this loop, so they are never held.
+        let local_hosts: std::collections::HashSet<HostId> = views
+            .iter()
+            .filter(|v| v.host.runtime == quark_core::host::RuntimeKind::Local)
+            .map(|v| v.host.id.clone())
+            .collect();
+        let pressure = if local_hosts.is_empty() {
+            None
+        } else {
+            self.parts
+                .pressure
+                .as_ref()
+                .and_then(|p| self.pressure_gate.check(p.read()))
+        };
         for (_, key, held) in chosen {
             let (project, task) = &key;
-            // A person's pause, then machine overload, then what
-            // quarkd itself has no room for. Recovery and wakes never
-            // reach this loop, so they are never held.
+            // A person's pause, then what quarkd itself has no room
+            // for. Machine overload is applied after admission, to
+            // local placements only.
             let hold = if s.paused(project) {
                 Some(PAUSED.to_string())
-            } else if let Some(reason) = &pressure {
-                Some(reason.clone())
             } else {
                 self.parts.hold.as_ref().and_then(|h| h())
             };
@@ -1091,6 +1100,24 @@ impl Dispatcher {
                     out.held += 1;
                 }
                 Admission::Place { host, notes } => {
+                    if local_hosts.contains(&host) {
+                        if let Some(reason) = &pressure {
+                            if held.as_deref() != Some(reason.as_str()) {
+                                self.record(
+                                    &mut s,
+                                    project,
+                                    Some(task),
+                                    DispatchEvent::Held {
+                                        reason: reason.clone(),
+                                        refusals: Vec::new(),
+                                    },
+                                )
+                                .await?;
+                            }
+                            out.held += 1;
+                            continue;
+                        }
+                    }
                     self.record(
                         &mut s,
                         project,

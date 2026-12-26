@@ -12433,6 +12433,26 @@
         }
       }
     },
+    "/v1/system-health:dismiss": {
+      "post": {
+        "tags": [
+          "daemon"
+        ],
+        "summary": "Dismiss the \"Quark was killed / stopped unexpectedly\" notice.\nIt also ends by itself after a day.",
+        "operationId": "dismiss",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SystemHealth"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/tasks/{id}": {
       "get": {
         "tags": [

@@ -438,6 +438,8 @@ pub struct Tick {
     pub resumed_spawns: usize,
     /// Done tasks' worktrees given back to the pool.
     pub released: usize,
+    /// Tasks whose worker was relaunched after an exit, in order.
+    pub recovered_tasks: Vec<TaskId>,
     /// Idle waiting workers stopped ([`Config::park_after`]).
     pub parked: usize,
     /// Parked workers started again because they were needed.
@@ -535,6 +537,9 @@ type Key = (ProjectId, TaskId);
 /// same log and session backend therefore picks up where a crashed one
 /// stopped: [`Supervisor::recover`] adopts the sessions that survived and
 /// [`Supervisor::tick`] relaunches the ones that did not.
+/// Called with the tasks a supervision pass recovered.
+pub type RecoveredHook = Arc<dyn Fn(&[TaskId]) + Send + Sync>;
+
 pub struct Supervisor {
     log: Arc<dyn EventLog>,
     ledger: TaskLedger,
@@ -571,6 +576,9 @@ pub struct Supervisor {
     /// before reporting done with unpushed commits.
     unpushed_nudged: Mutex<HashSet<(ProjectId, TaskId, String)>>,
     handling: tokio::sync::Mutex<Seq>,
+    /// Notified with the tasks a pass recovered, so the daemon can
+    /// name them (e.g. in a kill notice).
+    recovered_hook: Option<RecoveredHook>,
 }
 
 /// How often a done task whose worktree was kept (it held work that had not
@@ -632,6 +640,7 @@ impl Supervisor {
             give_backs: Mutex::default(),
             unpushed_nudged: Mutex::default(),
             handling: tokio::sync::Mutex::new(handled),
+            recovered_hook: None,
         })
     }
 
@@ -656,6 +665,13 @@ impl Supervisor {
     /// supervisor, not the other way round.
     pub fn with_worker_limit(&self, limit: Arc<dyn WorkerLimit>) {
         *self.worker_limit.lock().unwrap() = Some(limit);
+    }
+
+    /// Notified, once per pass, with the tasks whose workers a pass
+    /// relaunched after an exit.
+    pub fn with_recovered_hook(mut self, hook: RecoveredHook) -> Self {
+        self.recovered_hook = Some(hook);
+        self
     }
 
     /// Where pull requests workers give by number are looked up. Without it
@@ -1679,11 +1695,14 @@ impl Supervisor {
         }
         if let Some(limit) = &limit {
             if let Some(max) = limit.machine_max_workers().await {
+                // This machine only: workers on worker hosts do not
+                // count against the machine's cap.
                 let running = self
                     .fleet
                     .all()
                     .iter()
                     .filter(|o| &o.task != task)
+                    .filter(|o| o.assignment.host.is_none())
                     .filter(|o| o.current.as_ref().is_some_and(|g| g.exited.is_none()))
                     .count();
                 if running >= max {
@@ -2544,8 +2563,16 @@ impl Supervisor {
         loop {
             timer.tick().await;
             match self.tick().await {
-                Ok(t) if t != Tick::default() => tracing::debug!(?t, "supervision pass"),
-                Ok(_) => {}
+                Ok(t) => {
+                    if !t.recovered_tasks.is_empty() {
+                        if let Some(hook) = &self.recovered_hook {
+                            hook(&t.recovered_tasks);
+                        }
+                    }
+                    if t != Tick::default() {
+                        tracing::debug!(?t, "supervision pass");
+                    }
+                }
                 Err(e) => tracing::warn!(error = %e, "supervision pass failed"),
             }
         }
@@ -3640,6 +3667,7 @@ impl Supervisor {
         {
             Ok(_) => {
                 t.recovered += 1;
+                t.recovered_tasks.push(task.clone());
                 Ok(())
             }
             // The host is connected but its harness will not prepare: a

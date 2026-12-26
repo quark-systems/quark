@@ -332,6 +332,12 @@ impl NativeDispatch {
         self.place().await
     }
 
+    /// Why new workers wait on this machine's overload, from the
+    /// dispatcher's gate.
+    pub fn pressure_hold(&self) -> Option<String> {
+        self.dispatcher.pressure_hold()
+    }
+
     /// Lift the overload hold for a while, then place what may start.
     pub fn start_anyway(&self) {
         self.dispatcher.start_anyway();

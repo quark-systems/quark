@@ -722,7 +722,9 @@ fn overload(i: &Inputs, out: &mut Vec<HealthCheck>) {
         id: "machine.overloaded".into(),
         area: "machine".into(),
         state: HealthState::Watching,
-        blocks_work: true,
+        // A hold that ends by itself is degraded, not down: local
+        // placements wait, other hosts still take work.
+        blocks_work: false,
         title: "New workers wait: this machine is overloaded.".into(),
         summary:
             "Running workers carry on. New workers start by themselves when the pressure eases; \
@@ -752,7 +754,10 @@ fn killed(i: &Inputs, out: &mut Vec<HealthCheck>) {
         detail: notice.detail(),
         since: Some(notice.since.clone()),
         projects: Vec::new(),
-        action: None,
+        action: Some(HealthAction {
+            label: "Dismiss".into(),
+            target: "dismiss-kill".into(),
+        }),
     });
 }
 
@@ -797,8 +802,9 @@ pub struct Probe {
     pub memory: Option<MemoryGuard>,
     pub github_connect_url: Option<String>,
     pub places: Option<crate::worker_hosts::Places>,
-    /// This machine's overload signal, read for the health display.
-    pub pressure: Option<Arc<dyn quark_dispatch::PressureSource>>,
+    /// Why new workers wait on this machine's overload, from the
+    /// dispatcher's gate.
+    pub pressure_hold: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
 }
 
 type SetupCache = Mutex<HashMap<PathBuf, (Instant, SetupReport)>>;
@@ -894,14 +900,7 @@ impl Probe {
             .unwrap_or_default();
         let setup = self.setup(fresh).await;
         let secrets = self.accounts.credentials().secrets().storage().await;
-        let pressure_hold = self.pressure.as_ref().and_then(|p| {
-            p.read()
-                .filter(quark_dispatch::machine_pressure::is_overloaded)
-                .map(|_| {
-                    "this machine is overloaded (see the waiting workers for the readings)"
-                        .to_string()
-                })
-        });
+        let pressure_hold = self.pressure_hold.as_ref().and_then(|f| f());
         let startup_notice = crate::startup_notice::read_notice(&self.home);
         fold(Inputs {
             now: Some(now),
@@ -1256,16 +1255,17 @@ mod tests {
                 kind: crate::startup_notice::NoticeKind::OomKill,
                 since: "2026-12-26T10:00:00Z".into(),
                 restarted: vec!["t1".into()],
+                written_at: "2026-12-18T15:00:00Z".into(),
             }),
             ..Default::default()
         });
-        assert_eq!(h.level, HealthLevel::Down);
+        assert_eq!(h.level, HealthLevel::Degraded);
         let over = h
             .checks
             .iter()
             .find(|c| c.id == "machine.overloaded")
             .unwrap();
-        assert!(over.blocks_work);
+        assert!(!over.blocks_work);
         assert!(over.summary.contains("Start anyway"));
         let killed = h.checks.iter().find(|c| c.id == "machine.killed").unwrap();
         assert!(killed.title.contains("killed for using too much memory"));
