@@ -39,15 +39,53 @@ const FILE_ENV: &str = "OPENCODE_CONFIG";
 /// OpenCode has no Quark tools.
 pub const PROBLEM_FILE: &str = "problem";
 
+/// Whether OpenCode's database holds a session with exactly an id, as far
+/// as it could be told. [`Unknown`](Self::Unknown) means the database
+/// could not be read (locked, a different schema, a malformed id), so a
+/// caller must not resume on a guess: a resume of a gone id would silently
+/// create a new conversation under the old id.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    Present,
+    Absent,
+    #[default]
+    Unknown,
+}
+
+/// Whether `id` is the shape of an OpenCode session id Quark gives a
+/// worker: `ses_` then letters, digits, `-` or `_`. Anything else (a path,
+/// a query, whitespace, another harness's id) is not looked up.
+pub fn well_formed_session_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("ses_") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.len() <= 128
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Whether OpenCode's database at `db` holds a session with exactly `id`
 /// (OpenCode 2.6.7: the `session_v2` table, keyed by id). Read-only, never
 /// writing beside the database: `mode=ro`, or `immutable=1` when the WAL
-/// file is gone (every committed page is then in the main file). A missing
-/// database, a different schema, or any error is "not there", so a worker
-/// starts a new conversation instead of being pointed at an id `--session`
-/// would silently create. The check is by id alone: Quark chose the id, so
-/// no other worker's or the user's session can carry it.
-pub fn session_exists(db: &Path, id: &str) -> bool {
+/// file is gone (every committed page is then in the main file). A
+/// `busy_timeout` of two seconds bounds a locked database. A missing
+/// database is [`SessionState::Absent`]; a database that cannot be read is
+/// [`SessionState::Unknown`], never a guess either way. The check is by
+/// id alone: Quark chose the id, so no other worker's or the user's
+/// session can carry it.
+pub fn session_state(db: &Path, id: &str) -> SessionState {
+    if !well_formed_session_id(id) {
+        return SessionState::Unknown;
+    }
+    if !db.exists() {
+        return SessionState::Absent;
+    }
+    if !db.is_file() {
+        return SessionState::Unknown;
+    }
     use rusqlite::{params, Connection, OpenFlags};
     let run = |immutable: bool| -> Result<bool, rusqlite::Error> {
         let uri = format!(
@@ -66,7 +104,8 @@ pub fn session_exists(db: &Path, id: &str) -> bool {
         Ok(found)
     };
     match run(false) {
-        Ok(found) => found,
+        Ok(true) => SessionState::Present,
+        Ok(false) => SessionState::Absent,
         Err(_) => {
             let wal = db.with_file_name(format!(
                 "{}-wal",
@@ -76,12 +115,22 @@ pub fn session_exists(db: &Path, id: &str) -> bool {
             // file a read-only open would have to create `-shm`, and the
             // main file already holds every committed page.
             if !wal.exists() && is_wal(db) {
-                run(true).unwrap_or(false)
+                match run(true) {
+                    Ok(true) => SessionState::Present,
+                    Ok(false) => SessionState::Absent,
+                    Err(_) => SessionState::Unknown,
+                }
             } else {
-                false
+                SessionState::Unknown
             }
         }
     }
+}
+
+/// [`session_state`], as a yes/no for a caller that only ever starts
+/// fresh on anything but a proven [`SessionState::Present`].
+pub fn session_exists(db: &Path, id: &str) -> bool {
+    session_state(db, id) == SessionState::Present
 }
 
 fn percent_encode(p: &Path) -> String {
@@ -282,6 +331,45 @@ mod tests {
         std::fs::create_dir_all(&accented).unwrap();
         let accented_db = make_db(&accented, false);
         assert!(session_exists(&accented_db, "ses_known"));
+    }
+
+    #[test]
+    fn session_state_tells_present_absent_and_unknown_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = make_db(dir.path(), false);
+        assert_eq!(session_state(&db, "ses_known"), SessionState::Present);
+        assert_eq!(session_state(&db, "ses_other"), SessionState::Absent);
+        // A missing database holds no session.
+        assert_eq!(
+            session_state(&dir.path().join("absent.db"), "ses_known"),
+            SessionState::Absent
+        );
+        // A file that is not a database cannot be told, not "absent".
+        let plain = dir.path().join("plain.db");
+        std::fs::write(&plain, b"not a database").unwrap();
+        assert_eq!(session_state(&plain, "ses_known"), SessionState::Unknown);
+        // A malformed id is not looked up at all.
+        for id in [
+            "", "ses", "ses_", "other_1", "ses_1/2", "ses_1?x", "ses_1 ", "ses_ü",
+        ] {
+            assert_eq!(session_state(&db, id), SessionState::Unknown, "{id:?}");
+        }
+        assert!(well_formed_session_id("ses_1"));
+        assert!(well_formed_session_id(
+            "ses_0123456789abcdef0123456789abcdef"
+        ));
+    }
+
+    #[test]
+    fn a_locked_database_is_unknown_not_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = make_db(dir.path(), false);
+        let holder = rusqlite::Connection::open(&db).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        // The read waits out its busy timeout, then cannot tell.
+        assert_eq!(session_state(&db, "ses_known"), SessionState::Unknown);
+        drop(holder);
+        assert_eq!(session_state(&db, "ses_known"), SessionState::Present);
     }
 
     #[test]

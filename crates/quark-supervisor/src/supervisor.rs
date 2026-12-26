@@ -3892,10 +3892,13 @@ impl Supervisor {
     /// connected is an error, to try again, rather than a worker started
     /// without a conversation it has. A harness that resumes by an id
     /// Quark chose (`launch.session_id`) instead needs the previous
-    /// generation's id and proof that id still exists on this machine:
-    /// `--session` creates a missing session, so resuming a gone one
-    /// would silently start a new conversation under the old id. A
-    /// worker host has no such proof yet, so its workers start fresh.
+    /// generation's id and proof that id still exists: `--session`
+    /// creates a missing session, so resuming a gone one would silently
+    /// start a new conversation under the old id. On a worker host the
+    /// host's relay gives that proof from its own OpenCode database;
+    /// an older relay, a "cannot tell", or a check that did not run is
+    /// not proof, so the worker starts fresh (and is not parked, as
+    /// `check_park` only parks what this proves resumable).
     async fn resumable(&self, w: &Worker) -> Result<bool> {
         let Some(worktree) = &w.worktree else {
             return Ok(false);
@@ -3919,13 +3922,25 @@ impl Supervisor {
             else {
                 return Ok(false);
             };
-            if w.assignment.host.is_some() {
-                return Ok(false);
-            }
-            return Ok(self
-                .conversations
-                .as_ref()
-                .is_some_and(|c| c.session_exists(m, id)));
+            let Some(h) = &w.assignment.host else {
+                return Ok(self
+                    .conversations
+                    .as_ref()
+                    .is_some_and(|c| c.session_exists(m, id)));
+            };
+            let place = || self.hosts.as_ref().and_then(|hs| hs.connected(h));
+            let gone = || CoreError::Backend(format!("worker host {h} is not connected"));
+            let there = place().ok_or_else(gone)?;
+            return match there.opencode_session_exists(id).await {
+                Ok(Some(quark_harness::opencode::SessionState::Present)) => Ok(true),
+                // Absent, cannot tell, or a relay too old to know: fresh.
+                Ok(_) => Ok(false),
+                Err(_) if place().is_none() => Err(gone()),
+                Err(e) => {
+                    tracing::warn!(task = %w.task, host = %h, error = %e, "could not check the worker's OpenCode session on its host");
+                    Ok(false)
+                }
+            };
         }
         match &w.assignment.host {
             None => Ok(self

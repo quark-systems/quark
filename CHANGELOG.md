@@ -31,6 +31,10 @@ page lists every merged pull request.
 - OpenCode workers resume their own conversation after a crash, stop or parking, by the session id Quark gave it, on the
   model it was given, instead of starting over and losing their context. If the session is gone, they start a new
   conversation and the log says so.
+- OpenCode workers on worker hosts resume, park and wake the same way: the host's relay checks its own OpenCode
+  database, read-only and with a time limit, for the exact session id. If it cannot prove the id is still there —
+  gone, unreadable, an older relay, or a lost connection — the worker starts a new conversation and is not parked,
+  so it never resumes a wrong or empty conversation.
 
 ### Fixed
 
