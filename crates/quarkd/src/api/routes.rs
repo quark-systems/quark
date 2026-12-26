@@ -1339,9 +1339,14 @@ pub(crate) async fn answer(
             let id = id.clone();
             db(state, move |s| s.get_decision(&id)).await?
         };
+        // The hold id is `task:key`; the key is what names the question.
         let engine_answer = if target
             .engine_id
-            .starts_with(quark_supervisor::prompt::PERMISSION_KEY_PREFIX)
+            .split_once(':')
+            .map(|(_, key)| {
+                key.starts_with(quark_supervisor::prompt::PERMISSION_KEY_PREFIX)
+            })
+            .unwrap_or(false)
         {
             // A harness permission request: the worker accepts only the
             // choice itself, so send the picked option's number, never
