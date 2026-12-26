@@ -339,11 +339,14 @@ fn write_secret_env(socket: &Path, secret: &[(String, String)]) -> Result<PathBu
         let n = SECRET_ENV_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let file = dir.join(format!("env-{}-{n}", std::process::id()));
         #[cfg(unix)]
-        let mut opts = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&file)?;
+        let mut opts = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&file)?
+        };
         #[cfg(not(unix))]
         let mut opts = std::fs::OpenOptions::new()
             .write(true)
@@ -439,5 +442,117 @@ mod tests {
             Server::new("tmux", long),
             Err(ServerError::SocketPath(..))
         ));
+    }
+
+    #[test]
+    fn secret_variables_never_go_in_tmux_arguments() {
+        let env = vec![
+            ("QUARK_HOOK_URL".into(), "http://q/hooks".into()),
+            ("QUARK_WORKER_TOKEN".into(), "tok-123".into()),
+            ("QUARK_WORKER_AUTHORIZATION".into(), "Bearer tok-123".into()),
+            ("QUARK_SECRET_API_KEY".into(), "key-123".into()),
+            ("PLAIN".into(), "value".into()),
+        ];
+        let (plain, secret) = partition_env(&env);
+        assert_eq!(
+            plain,
+            vec![
+                ("QUARK_HOOK_URL".into(), "http://q/hooks".into()),
+                ("PLAIN".into(), "value".into()),
+            ]
+        );
+        assert_eq!(secret.len(), 3);
+        assert!(secret.iter().all(|(k, _)| is_secret_env(k)));
+        // The wrapped argv carries the file path, never a secret value.
+        let file = Path::new("/run/quark/env-1-2");
+        let wrapped = wrapped_argv(&["agent".into(), "--flag".into()], file);
+        assert_eq!(wrapped[0], "/bin/sh");
+        assert_eq!(wrapped[3], "sh");
+        assert_eq!(wrapped[4], file.display().to_string());
+        assert_eq!(wrapped[5..], ["agent", "--flag"]);
+        let joined = wrapped.join(" ");
+        assert!(!joined.contains("tok-123") && !joined.contains("key-123"));
+        assert!(wrapped[2].contains("rm -f"));
+        // Empty argv falls back to the user's shell, still sourced.
+        let wrapped = wrapped_argv(&[], file);
+        assert_eq!(wrapped.len(), 5);
+        assert!(wrapped[2].contains("SHELL"));
+    }
+
+    #[test]
+    fn secret_env_file_quotes_values_exactly() {
+        let content = env_file_content(&[
+            ("QUARK_WORKER_TOKEN".into(), "a'b c".into()),
+            ("PLAIN_TOKEN".into(), "x".into()),
+        ]);
+        assert_eq!(content, "QUARK_WORKER_TOKEN='a'\\''b c'\nPLAIN_TOKEN='x'\n");
+        // Sourcing it under sh gives the values back.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("env");
+        std::fs::write(&file, &content).unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(". \"$1\"; printf '%s|%s' \"$QUARK_WORKER_TOKEN\" \"$PLAIN_TOKEN\"")
+            .arg("sh")
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "a'b c|x");
+    }
+
+    #[tokio::test]
+    async fn a_window_gets_secret_env_without_it_on_the_command_line() {
+        if std::process::Command::new("tmux")
+            .arg("-V")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("tmux.sock");
+        let server = Server::new("tmux", &socket).unwrap();
+        let out_file = dir.path().join("got.txt");
+        let spec = WindowSpec {
+            name: "secrettest".into(),
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                format!(
+                    "printf '%s' \"$QUARK_WORKER_TOKEN\" > {}; printf '%s' \"$PLAIN\" >> {}; sleep 1",
+                    out_file.display(),
+                    out_file.display()
+                ),
+            ],
+            cwd: Some(dir.path().to_path_buf()),
+            env: vec![
+                ("QUARK_WORKER_TOKEN".into(), "tok-xyz".into()),
+                ("PLAIN".into(), "plain-1".into()),
+            ],
+        };
+        server.start_window(&spec).await.unwrap();
+        // The secret file is removed by the pane shell before the program
+        // runs; wait for the program to write its result.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let got = loop {
+            if let Ok(got) = std::fs::read_to_string(&out_file) {
+                if got.len() == "tok-xyzplain-1".len() {
+                    break got;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "pane never wrote");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(got, "tok-xyzplain-1");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("env-"))
+            .collect();
+        assert!(leftovers.is_empty(), "secret env file left behind: {leftovers:?}");
+        server.kill().await;
     }
 }
