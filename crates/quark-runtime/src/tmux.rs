@@ -133,9 +133,9 @@ fn pane_words(argv: &[String], env_file: Option<&str>, use_bash: bool) -> Vec<St
                 "-c".into(),
                 "set -a; . \"$1\"; rm -f -- \"$1\"; shift; exec \"$@\"".into(),
                 "bash".into(),
-                path.to_string(),
+                escape_trailing_semicolon(path),
             ];
-            words.extend(argv.iter().cloned());
+            words.extend(argv.iter().map(|a| escape_trailing_semicolon(a)));
             words
         }
         Some(path) => vec![format!(
@@ -144,6 +144,20 @@ fn pane_words(argv: &[String], env_file: Option<&str>, use_bash: bool) -> Vec<St
             quote::word(path),
             quote::line(argv)
         )],
+    }
+}
+
+/// tmux treats an argument ending in `;` as the end of its command and
+/// runs what follows as another tmux command, so a caller word ending
+/// in `;` gets a backslash before that last `;` (`fix this;` becomes
+/// `fix this\;`, which tmux delivers as `fix this;`). A word already
+/// ending in `\;` gets one more backslash the same way. Only
+/// caller-supplied words are escaped -- never Quark's own `;`
+/// separators between tmux subcommands.
+fn escape_trailing_semicolon(word: &str) -> String {
+    match word.strip_suffix(';') {
+        Some(prefix) => format!("{prefix}\\;"),
+        None => word.to_string(),
     }
 }
 
@@ -291,17 +305,17 @@ impl SessionBackend for TmuxSessions {
             "new-session".into(),
             "-d".into(),
             "-s".into(),
-            spec.name.clone(),
+            escape_trailing_semicolon(&spec.name),
             "-x".into(),
             cols,
             "-y".into(),
             rows,
             "-c".into(),
-            cwd,
+            escape_trailing_semicolon(&cwd),
         ];
         for (k, v) in &via_e {
             args.push("-e".into());
-            args.push(format!("{k}={v}"));
+            args.push(escape_trailing_semicolon(&format!("{k}={v}")));
         }
         args.extend(words);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -838,6 +852,67 @@ mod tests {
         };
         assert_eq!(got, "shim-gh-marker");
         tmux.kill(&SessionId("shimkeep".into())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn trailing_semicolons_in_arguments_arrive_unchanged() {
+        if std::process::Command::new("tmux")
+            .arg("-V")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let words = ["x;", ";", "x\\;", "a; b", "last"];
+        for with_env in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let rt = Arc::new(crate::LocalRuntime::new(HostId::from("local")));
+            let socket = format!("quark-test-{}-{}", std::process::id(), with_env);
+            let tmux = TmuxSessions::with_socket(rt, &socket);
+            let out_file = dir.path().join("got.txt");
+            let mut argv = vec![
+                "sh".into(),
+                "-c".into(),
+                format!(
+                    "printf '%s\\n' \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" > {}",
+                    out_file.display()
+                ),
+                "sh".into(),
+            ];
+            argv.extend(words.iter().map(|w| w.to_string()));
+            let spec = SessionSpec {
+                task: None,
+                name: "semicolons".into(),
+                cwd: dir.path().to_path_buf(),
+                argv,
+                env: if with_env {
+                    BTreeMap::from([("MARKER".to_string(), "present".to_string())])
+                } else {
+                    BTreeMap::new()
+                },
+                size: TermSize {
+                    cols: 100,
+                    rows: 30,
+                },
+                host: None,
+            };
+            tmux.create(&spec).await.unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let got = loop {
+                if let Ok(got) = std::fs::read_to_string(&out_file) {
+                    if got.lines().count() == words.len() {
+                        break got;
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline, "pane never wrote");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            };
+            let lines: Vec<&str> = got.lines().collect();
+            assert_eq!(lines, words, "with_env={with_env}");
+            tmux.kill(&SessionId("semicolons".into())).await.unwrap();
+        }
     }
 
     #[tokio::test]

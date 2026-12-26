@@ -235,10 +235,11 @@ impl Server {
             "-F",
             "#{session_name}:#{window_name}",
             "-n",
-            &spec.name,
+            &escape_trailing_semicolon(&spec.name),
         ]);
         if let Some(cwd) = &spec.cwd {
-            c.arg("-c").arg(cwd);
+            c.arg("-c")
+                .arg(escape_trailing_semicolon(&cwd.display().to_string()));
         }
         // Variables go in a private (0600) file beside the socket,
         // never in `-e` arguments: tmux has no way to set a variable
@@ -275,7 +276,10 @@ impl Server {
         // sourced and removed it and the guard is disarmed.
         let mut guard = None;
         let argv = if filed.is_empty() {
-            spec.argv.clone()
+            spec.argv
+                .iter()
+                .map(|a| escape_trailing_semicolon(a))
+                .collect()
         } else {
             let file = write_env_file(&self.socket, &filed)?;
             guard = Some(SecretEnvGuard(file.clone()));
@@ -346,6 +350,20 @@ fn env_file_content(env: &[(String, String)]) -> String {
         .collect()
 }
 
+/// tmux treats an argument ending in `;` as the end of its command and
+/// runs what follows as another tmux command, so a caller word ending
+/// in `;` gets a backslash before that last `;` (`fix this;` becomes
+/// `fix this\;`, which tmux delivers as `fix this;`). A word already
+/// ending in `\;` gets one more backslash the same way. Only
+/// caller-supplied words are escaped -- never Quark's own `;`
+/// separators between tmux subcommands.
+fn escape_trailing_semicolon(word: &str) -> String {
+    match word.strip_suffix(';') {
+        Some(prefix) => format!("{prefix}\\;"),
+        None => word.to_string(),
+    }
+}
+
 /// Whether bash exists on this machine, for the `BASH_FUNC_*` wrapper.
 fn bash_available() -> bool {
     Path::new("/bin/bash").is_file() || Path::new("/usr/bin/bash").is_file()
@@ -367,9 +385,9 @@ fn wrapped_argv(argv: &[String], file: &Path, use_bash: bool) -> Vec<String> {
         "-c".to_string(),
         script.to_string(),
         shell.to_string(),
-        file.display().to_string(),
+        escape_trailing_semicolon(&file.display().to_string()),
     ];
-    out.extend(argv.iter().cloned());
+    out.extend(argv.iter().map(|a| escape_trailing_semicolon(a)));
     out
 }
 
@@ -761,6 +779,62 @@ mod tests {
             !args.contains("tok-xyz"),
             "token in tmux arguments:\n{args}"
         );
+    }
+
+    #[tokio::test]
+    async fn trailing_semicolons_in_arguments_arrive_unchanged() {
+        if std::process::Command::new("tmux")
+            .arg("-V")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        // Each word ends in `;` (or is `;`) and is followed by one more
+        // argument: unescaped, tmux would cut the command at the `;`
+        // and run the next word as its own command.
+        let words = ["x;", ";", "x\\;", "a; b", "last"];
+        for with_env in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = Server::new("tmux", dir.path().join("tmux.sock")).unwrap();
+            let out_file = dir.path().join("got.txt");
+            let mut argv = vec![
+                "sh".into(),
+                "-c".into(),
+                format!(
+                    "printf '%s\\n' \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" > {}",
+                    out_file.display()
+                ),
+                "sh".into(),
+            ];
+            argv.extend(words.iter().map(|w| w.to_string()));
+            let spec = WindowSpec {
+                name: "semicolons".into(),
+                argv,
+                cwd: Some(dir.path().to_path_buf()),
+                env: if with_env {
+                    vec![("MARKER".into(), "present".into())]
+                } else {
+                    vec![]
+                },
+            };
+            server.start_window(&spec).await.unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let got = loop {
+                if let Ok(got) = std::fs::read_to_string(&out_file) {
+                    if got.lines().count() == words.len() {
+                        break got;
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline, "pane never wrote");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            };
+            let lines: Vec<&str> = got.lines().collect();
+            assert_eq!(lines, words, "with_env={with_env}");
+            server.kill().await;
+        }
     }
 
     #[tokio::test]
