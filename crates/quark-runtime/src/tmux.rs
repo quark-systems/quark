@@ -562,10 +562,10 @@ fn parse_session(line: &str) -> Option<SessionInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
     use quark_core::host::{Runtime, RuntimeKind};
     use quark_core::session::{SessionSpec, TermSize};
     use quark_core::HostId;
+    use std::collections::BTreeMap;
 
     #[test]
     fn dead_panes_are_exited_with_any_known_code() {
