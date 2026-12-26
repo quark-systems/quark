@@ -1017,10 +1017,17 @@ pub(crate) fn test_telemetry() -> quark_telemetry::Telemetry {
 }
 
 /// Set `home`, its `workers` and `logs` trees, and database files in it
-/// to 0700/0600. Existing installs are tightened on every start.
+/// to 0700, removing group and other access only. Files keep the owner's
+/// run bit (`mode & 0700`), so a runnable script stays runnable; a
+/// symlink is never followed or changed -- it may point outside the
+/// home, or back to an ancestor. Existing installs are tightened on
+/// every start.
 #[cfg(unix)]
 fn tighten_home(home: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
+    if std::fs::symlink_metadata(home).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
     let _ = std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700));
     for sub in ["workers", "logs"] {
         let root = home.join(sub);
@@ -1029,6 +1036,10 @@ fn tighten_home(home: &std::path::Path) {
         }
         let mut stack = vec![root];
         while let Some(dir) = stack.pop() {
+            // A link pushed by mistake must not be followed here either.
+            if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+                continue;
+            }
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for entry in entries.flatten() {
@@ -1041,8 +1052,7 @@ fn tighten_home(home: &std::path::Path) {
                     if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
                         stack.push(path);
                     } else {
-                        let _ =
-                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                        tighten_file(&path);
                     }
                 }
             }
@@ -1059,8 +1069,23 @@ fn tighten_home(home: &std::path::Path) {
                     .extension()
                     .is_some_and(|e| e == "db" || e == "db-wal" || e == "db-shm")
             {
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                tighten_file(&path);
             }
+        }
+    }
+}
+
+/// Remove group and other access from `path` (a regular file only),
+/// keeping the owner's bits -- including the run bit.
+#[cfg(unix)]
+fn tighten_file(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(m) = std::fs::symlink_metadata(path) {
+        if m.file_type().is_file() {
+            let _ = std::fs::set_permissions(
+                path,
+                std::fs::Permissions::from_mode(m.permissions().mode() & 0o700),
+            );
         }
     }
 }
@@ -1096,6 +1121,25 @@ mod tighten_home_tests {
         assert_eq!(
             std::fs::metadata(&brief).unwrap().permissions().mode() & 0o777,
             0o600
+        );
+    }
+
+    #[test]
+    fn tightening_keeps_the_owner_run_bit_and_ends_on_a_link_loop() {
+        let home = tempfile::tempdir().unwrap();
+        let workers = home.path().join("workers");
+        let gen = workers.join("gen");
+        std::fs::create_dir_all(&gen).unwrap();
+        let run = gen.join("run.sh");
+        std::fs::write(&run, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A loop back to an ancestor: following it would never end.
+        std::os::unix::fs::symlink(&workers, gen.join("loop")).unwrap();
+        tighten_home(home.path());
+        assert_eq!(
+            std::fs::metadata(&run).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "a runnable file keeps its run bit and loses group/other"
         );
     }
 }

@@ -4554,7 +4554,16 @@ fn write_file(path: &Path, text: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        // Remove group and other access only (`mode & 0700`): a file that
+        // was runnable before the rewrite stays runnable.
+        if let Ok(m) = std::fs::symlink_metadata(path) {
+            if m.file_type().is_file() {
+                let _ = std::fs::set_permissions(
+                    path,
+                    std::fs::Permissions::from_mode(m.permissions().mode() & 0o700),
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -4567,6 +4576,11 @@ fn harden_dirs(root: &Path, dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let mut cur = Some(dir);
     while let Some(d) = cur {
+        // Never change a link's target: it may live outside `root`. Keep
+        // walking up only through real directories, stopping at `root`.
+        if std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_symlink()) {
+            break;
+        }
         if d != root.parent().unwrap_or_else(|| Path::new("")) {
             let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
         }
@@ -4747,6 +4761,35 @@ mod tests {
             0o600
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_keeps_the_run_bit_and_harden_dirs_skips_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("quark-write-exec-{}", std::process::id()));
+        let path = dir.join("tool.sh");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_file(&path, "new").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // A link in place of a directory must not tighten its target.
+        let outside = std::env::temp_dir().join(format!("quark-outside-{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.join("linked");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        harden_dirs(&link, &link);
+        assert_eq!(
+            std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
     }
 
     #[test]
