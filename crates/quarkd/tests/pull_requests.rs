@@ -1785,12 +1785,11 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
             rusqlite::params![project.id, task_id, URL],
         )
         .unwrap();
-        conn
-            .execute(
-                "UPDATE pull_requests SET pre_feature_merged = 1 WHERE id = 'pr_1'",
-                [],
-            )
-            .unwrap();
+        conn.execute(
+            "UPDATE pull_requests SET pre_feature_merged = 1 WHERE id = 'pr_1'",
+            [],
+        )
+        .unwrap();
         // As a database from before migration 0084: merge_tells and
         // pre_feature_merged are present (0082 already ran), but no
         // host_unasked_tells, at version 83 (with 0083_task_warnings
@@ -1799,7 +1798,8 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
         conn.execute_batch(
             "DROP TABLE host_unasked_tells;
              PRAGMA user_version = 83;",
-        );
+        )
+        .unwrap();
         // The telling 0082 seeded for a merged pull request of a
         // running task (migration 0082 already ran, so it does not
         // seed again here).
