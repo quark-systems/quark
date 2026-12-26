@@ -204,6 +204,15 @@ impl Server {
         // windows are therefore resized to the default below. The first
         // window is created with `-x`/`-y` and needs no resize.
         let existing = self.has_session(SESSION_NAME).await;
+        if !existing {
+            // First use of this server: clear env files left by a launch
+            // whose daemon was killed before its pane shell could remove
+            // one. Only this naming, regular files, owned by this user,
+            // older than a few minutes -- a live session's file is fresh.
+            if let Some(dir) = self.socket.parent() {
+                sweep_stale_env_files(dir);
+            }
+        }
         if existing {
             c.args(["new-window", "-d", "-t"])
                 .arg(format!("{SESSION_NAME}:"));
@@ -362,6 +371,43 @@ impl Drop for SecretEnvGuard {
         }
     }
 }
+
+/// Delete stale env files beside the socket: `env-*` regular files,
+/// owned by this user, older than a few minutes. Links and other
+/// users' files are left alone.
+#[cfg(unix)]
+fn sweep_stale_env_files(dir: &Path) {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let me = rustix::process::geteuid().as_raw();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !name.starts_with("env-") {
+            continue;
+        }
+        let Ok(m) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !m.file_type().is_file() || m.uid() != me {
+            continue;
+        }
+        if let Ok(modified) = m.modified() {
+            if modified
+                .elapsed()
+                .is_ok_and(|age| age > std::time::Duration::from_secs(300))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn sweep_stale_env_files(_dir: &Path) {}
 
 /// Writes `env` to a fresh 0600 file beside `socket` and returns it.
 /// A name that already exists is retried with the next counter value;
@@ -577,6 +623,27 @@ mod tests {
             leftovers.is_empty(),
             "secret env file left behind: {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn sweep_removes_only_old_env_files_of_this_naming() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("env-111-1");
+        std::fs::write(&old, "secret").unwrap();
+        let fresh = dir.path().join("env-222-2");
+        std::fs::write(&fresh, "secret").unwrap();
+        let other = dir.path().join("notes.txt");
+        std::fs::write(&other, "secret").unwrap();
+        let link = dir.path().join("env-333-3");
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        // Age only `old` (and its target) by touching mtime back.
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        std::fs::set_times(&old, std::fs::FileTimes::new().set_modified(past)).unwrap();
+        sweep_stale_env_files(dir.path());
+        assert!(!old.exists(), "old env file should be swept");
+        assert!(fresh.exists(), "a fresh env file belongs to a live session");
+        assert!(other.exists(), "other files are not ours to delete");
+        assert!(link.is_symlink(), "links are never followed or removed");
     }
 
     #[tokio::test]
