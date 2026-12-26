@@ -501,6 +501,7 @@ mod tests {
             model: Some("opus".into()),
             effort: None,
             agent_session: None,
+            token_hash: None,
         };
         let e = NewEvent::typed(
             HostId::from("local"),

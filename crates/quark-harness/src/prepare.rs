@@ -396,7 +396,7 @@ const QUARK_HOOK_MARK: &str = "# QUARK WORKER HOOK";
 /// output and the hook payload are not used, and a failure never fails the hook.
 fn hook_command(event: &str) -> String {
     format!(
-        "[ -n \"$QUARK_HOOK_URL\" ] && curl -fsS -m 5 -X POST -d '' \"$QUARK_HOOK_URL/{event}\" >/dev/null 2>&1 </dev/null; exit 0 {QUARK_HOOK_MARK}"
+        "auth=\"\"; [ -n \"$QUARK_WORKER_TOKEN\" ] && auth=\"-H Authorization: Bearer $QUARK_WORKER_TOKEN\"; [ -n \"$QUARK_HOOK_URL\" ] && curl -fsS -m 5 $auth -X POST -d '' \"$QUARK_HOOK_URL/{event}\" >/dev/null 2>&1 </dev/null; exit 0 {QUARK_HOOK_MARK}"
     )
 }
 
@@ -463,6 +463,7 @@ fn install_bob_tools(folder: &Path) -> std::io::Result<()> {
     let mcp = json!({"mcpServers": {"quark": {
         "type": "streamable-http",
         "url": format!("${{env:{MCP_ENV}}}"),
+        "headers": {"Authorization": "Bearer ${env:QUARK_WORKER_TOKEN}"},
         "alwaysAllow": WORKER_TOOLS,
     }}});
     edit_json(&dir.join("plugin.json"), |v| *v = plugin)?;
@@ -506,7 +507,7 @@ fn install_kiro_agent(h: &quark_core::harness::Hooks, file: &Path) -> std::io::R
     if !agent["mcpServers"].is_object() {
         agent["mcpServers"] = json!({});
     }
-    agent["mcpServers"]["quark"] = json!({ "url": format!("${{{MCP_ENV}}}") });
+    agent["mcpServers"]["quark"] = json!({ "url": format!("${{{MCP_ENV}}}"), "headers": {"Authorization": "Bearer ${QUARK_WORKER_TOKEN}"} });
     if let Some(tools) = agent["tools"].as_array_mut() {
         if !tools.iter().any(|t| t == "*" || t == "@quark") {
             tools.push(json!("@quark"));
@@ -550,7 +551,7 @@ fn agy_hooks_file(home: &Path) -> PathBuf {
 /// is not used, and a failure never fails the hook.
 fn agy_hook_command(event: &str) -> String {
     format!(
-        "[ -n \"$QUARK_HOOK_URL\" ] && curl -fsS -m 5 -X POST -d '' \"$QUARK_HOOK_URL/{event}\" >/dev/null 2>&1 </dev/null; echo '{{}}' {QUARK_HOOK_MARK}"
+        "auth=\"\"; [ -n \"$QUARK_WORKER_TOKEN\" ] && auth=\"-H Authorization: Bearer $QUARK_WORKER_TOKEN\"; [ -n \"$QUARK_HOOK_URL\" ] && curl -fsS -m 5 $auth -X POST -d '' \"$QUARK_HOOK_URL/{event}\" >/dev/null 2>&1 </dev/null; echo '{{}}' {QUARK_HOOK_MARK}"
     )
 }
 

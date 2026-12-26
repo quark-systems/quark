@@ -592,7 +592,7 @@ mod tests {
         for resume in [false, true] {
             i.resume = resume;
             let p = plan(&i).unwrap();
-            let server = r#"mcp_servers.quark={ url = "http://q/mcp/t1/g1" }"#;
+            let server = r#"mcp_servers.quark={ url = "http://q/mcp/t1/g1", env_http_headers={ Authorization = "QUARK_WORKER_AUTHORIZATION" } }"#;
             assert!(p.argv.iter().any(|a| a == server), "{:?}", p.argv);
             let notify = p.argv.iter().find(|a| a.starts_with("notify=")).unwrap();
             let program: Vec<String> =

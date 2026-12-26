@@ -8,13 +8,15 @@ import { Type } from "typebox";
 
 const MCP_URL = process.env.QUARK_MCP_URL;
 const HOOK_URL = process.env.QUARK_HOOK_URL;
+const TOKEN = process.env.QUARK_WORKER_TOKEN;
+const authHeaders = TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {};
 
 let nextId = 1;
 
 async function rpc(method: string, params: unknown, signal?: AbortSignal): Promise<any> {
   const res = await fetch(MCP_URL!, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    headers: { "Content-Type": "application/json", Accept: "application/json", ...authHeaders },
     body: JSON.stringify({ jsonrpc: "2.0", id: nextId++, method, params }),
     signal,
   });
@@ -50,7 +52,7 @@ async function tools(): Promise<any[]> {
 async function signal(name: string): Promise<void> {
   if (!HOOK_URL) return;
   try {
-    await fetch(`${HOOK_URL}/${name}`, { method: "POST", signal: AbortSignal.timeout(5_000) });
+    await fetch(`${HOOK_URL}/${name}`, { method: "POST", headers: { ...authHeaders }, signal: AbortSignal.timeout(5_000) });
   } catch {
     // Not retried: quarkd also reads the worker's screen and session log.
   }
