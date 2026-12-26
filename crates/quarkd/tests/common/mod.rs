@@ -8,6 +8,7 @@ use std::time::Duration;
 /// The process name alone never matches: other tests and the user's own
 /// Quark run the same binary with configs elsewhere, and a prefix
 /// sibling (`/tmp/.tmpab` for home `/tmp/.tmpa`) does not match.
+#[allow(dead_code)]
 pub fn dolt_pids_under(ps_output: &str, home: &Path) -> Vec<u32> {
     let prefix = format!("{}/", home.display());
     ps_output
@@ -28,6 +29,7 @@ pub fn dolt_pids_under(ps_output: &str, home: &Path) -> Vec<u32> {
         .collect()
 }
 
+#[allow(dead_code)]
 fn live_dolt_pids(home: &Path) -> Vec<u32> {
     let Ok(out) = std::process::Command::new("ps")
         .args(["-eo", "pid=,args="])
@@ -38,6 +40,7 @@ fn live_dolt_pids(home: &Path) -> Vec<u32> {
     dolt_pids_under(&String::from_utf8_lossy(&out.stdout), home)
 }
 
+#[allow(dead_code)]
 fn signal(pids: &[u32], sig: &str) {
     for pid in pids {
         let _ = std::process::Command::new("kill")
@@ -52,6 +55,7 @@ fn signal(pids: &[u32], sig: &str) {
 /// silently and leave a daemonized server behind, any server still
 /// under `home` is stopped by its config path and waited on. Only
 /// processes under `home` are ever signalled.
+#[allow(dead_code)]
 pub fn stop_dolt_for_home(home: &Path, bd: &str) {
     if let Ok(dirs) = std::fs::read_dir(home.join("beads")) {
         for dir in dirs.flatten() {
@@ -82,25 +86,6 @@ pub fn stop_dolt_for_home(home: &Path, bd: &str) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_servers_under_the_home_match() {
-        let home = Path::new("/tmp/.tmpa");
-        let ps = "\
-  101 /home/u/.local/bin/dolt sql-server --config /tmp/.tmpa/beads/prj_a/.beads/dolt-server-config.yaml
-  102 /home/u/.local/bin/dolt sql-server --config /tmp/.tmpab/beads/prj_a/.beads/dolt-server-config.yaml
-  103 /home/u/.local/bin/dolt sql-server --config /home/u/.quark/beads/prj_own/.beads/dolt-server-config.yaml
-  104 /home/u/.local/bin/dolt version
-  105 /home/u/.local/bin/dolt sql-server --host 127.0.0.1
-  106 /home/u/.local/bin/dolt sql-server --config=/tmp/.tmpa/beads/prj_b/.beads/dolt-server-config.yaml
-  107 bash -c dolt sql-server --config /tmp/.tmpa/beads/prj_c/.beads/dolt-server-config.yaml";
-        assert_eq!(dolt_pids_under(ps, home), vec![101, 106]);
-    }
-}
-
 /// A host with Claude Code installed and signed in, under `dir`: a Project
 /// can only be created where at least one agent is set up.
 #[allow(dead_code)]
@@ -118,5 +103,24 @@ pub fn agent_host(dir: &Path) -> quarkd::harness::HostEnv {
         home: Some(home),
         vars: Default::default(),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_servers_under_the_home_match() {
+        let home = Path::new("/tmp/.tmpa");
+        let ps = "\
+  101 /home/u/.local/bin/dolt sql-server --config /tmp/.tmpa/beads/prj_a/.beads/dolt-server-config.yaml
+  102 /home/u/.local/bin/dolt sql-server --config /tmp/.tmpab/beads/prj_a/.beads/dolt-server-config.yaml
+  103 /home/u/.local/bin/dolt sql-server --config /home/u/.quark/beads/prj_own/.beads/dolt-server-config.yaml
+  104 /home/u/.local/bin/dolt version
+  105 /home/u/.local/bin/dolt sql-server --host 127.0.0.1
+  106 /home/u/.local/bin/dolt sql-server --config=/tmp/.tmpa/beads/prj_b/.beads/dolt-server-config.yaml
+  107 bash -c dolt sql-server --config /tmp/.tmpa/beads/prj_c/.beads/dolt-server-config.yaml";
+        assert_eq!(dolt_pids_under(ps, home), vec![101, 106]);
     }
 }
