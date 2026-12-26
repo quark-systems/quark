@@ -788,7 +788,7 @@ fn write_build(web: &std::path::Path, hash: &str) {
         web.join("index.html"),
         format!(
             "<!doctype html><html><head><title>Quark</title>\
-             <script type=\"module\" src=\"/assets/index-{hash}.js\"></script></head>\
+             <script type=\"module\" src=\"./assets/index-{hash}.js\"></script></head>\
              <body><div id=\"root\"></div></body></html>"
         ),
     )
@@ -851,7 +851,7 @@ async fn hosted_page_is_temporary_while_the_folder_is_missing_or_half_filled() {
     std::fs::write(
         web.path().join("index.html"),
         "<!doctype html><html><head>\
-         <script type=\"module\" src=\"/assets/index-CCCCCCCC.js\"></script></head></html>",
+         <script type=\"module\" src=\"./assets/index-CCCCCCCC.js\"></script></head></html>",
     )
     .unwrap();
     assert_eq!(get(&app, "/").await.0, StatusCode::SERVICE_UNAVAILABLE);

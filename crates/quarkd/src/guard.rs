@@ -281,8 +281,10 @@ fn percent_decode_segment(segment: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The local files a page names in `src="…"` / `href="…"`: absolute paths
-/// only, never protocol-relative, external, or `/v1` API URLs.
+/// The local files a page names in `src="…"` / `href="…"`, as `/`-rooted
+/// paths. The build sets `base: "./"`, so most are relative (`./assets/…`):
+/// those resolve against the web root. Never protocol-relative, external,
+/// `/v1` API URLs, or `../` escapes.
 fn local_references(html: &str) -> Vec<String> {
     let mut references = Vec::new();
     for marker in ["src=\"", "href=\"", "src='", "href='"] {
@@ -293,8 +295,27 @@ fn local_references(html: &str) -> Vec<String> {
                 break;
             };
             let url = &value[..end];
-            if url.starts_with('/') && !url.starts_with("//") && !url.starts_with("/v1") {
-                let stripped = url.split(['?', '#']).next().unwrap_or(url);
+            let rooted = if let Some(relative) = url.strip_prefix("./") {
+                format!("/{relative}")
+            } else if url.starts_with('/') && !url.starts_with("//") && !url.starts_with("/v1") {
+                url.to_string()
+            } else if !url.is_empty()
+                && !url.starts_with('/')
+                && !url.starts_with("../")
+                && !url.starts_with('.')
+                && !url.contains("://")
+                && !url.starts_with('#')
+            {
+                format!("/{url}")
+            } else {
+                String::new()
+            };
+            if !rooted.is_empty() {
+                let stripped = rooted
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or(&rooted)
+                    .to_string();
                 // Only files (a final segment with an extension): a link to a
                 // client-side route is not a file the page needs on disk.
                 if stripped.len() > 1
@@ -303,7 +324,7 @@ fn local_references(html: &str) -> Vec<String> {
                         .next()
                         .is_some_and(|file| file.contains('.'))
                 {
-                    references.push(stripped.to_string());
+                    references.push(stripped);
                 }
             }
             rest = &value[end + 1..];
@@ -316,10 +337,7 @@ fn local_references(html: &str) -> Vec<String> {
 /// carries a content hash may be cached for good, since a rebuild gives it a
 /// new name. Anything else is revalidated.
 fn with_cache_header(mut res: Response, path: &str) -> Response {
-    let hashed = path
-        .rsplit('/')
-        .next()
-        .is_some_and(has_content_hash);
+    let hashed = path.rsplit('/').next().is_some_and(has_content_hash);
     res.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(if hashed {
@@ -545,11 +563,12 @@ mod tests {
 
     #[test]
     fn local_references_only_local_files() {
-        let html = r##"<script type="module" src="/assets/index-AbCdEfGh.js"></script>
+        let html = r##"<script type="module" src="./assets/index-AbCdEfGh.js"></script>
 <link rel="stylesheet" href="/assets/app-IjKlMnOp.css">
 <script src="https://cdn.example/x.js"></script>
 <script src="//cdn.example/y.js"></script>
-<a href="/v1/health">x</a><a href="#top">x</a><a href="/some/route">x</a>"##;
+<a href="/v1/health">x</a><a href="#top">x</a><a href="/some/route">x</a>
+<script src="../escape.js"></script>"##;
         assert_eq!(
             local_references(html),
             vec![
