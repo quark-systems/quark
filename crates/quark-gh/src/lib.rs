@@ -157,12 +157,16 @@ fn throttle() -> &'static std::sync::Mutex<Throttle> {
     SHARED.get_or_init(|| std::sync::Mutex::new(Throttle::default()))
 }
 
-/// Whether `gh` answered with GitHub limiting requests.
+/// Whether `gh` answered with GitHub limiting requests. The whole output
+/// counts: `gh auth status --json` exits 0 even when an account's error
+/// in its JSON is a rate limit, so `ok` proves nothing there.
 fn is_rate_limited(a: &Answer) -> bool {
-    if a.ok {
-        return false;
-    }
-    let e = a.stderr.to_ascii_lowercase();
+    let e = format!(
+        "{}{}",
+        String::from_utf8_lossy(&a.stdout),
+        a.stderr.to_ascii_lowercase()
+    )
+    .to_ascii_lowercase();
     e.contains("rate limit")
         || e.contains("abuse detection")
         || e.contains("http 429")
@@ -208,7 +212,13 @@ fn rate_limit_wait(stderr: &str, fails: u32) -> Duration {
     Duration::from_secs((30u64 << fails.min(4)).min(300))
 }
 
-/// Wait out a shared rate-limit hold, if one is set.
+fn throttle_notify() -> &'static tokio::sync::Notify {
+    static SHARED: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    SHARED.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Wait out a shared rate-limit hold, if one is set. Woken at once when
+/// the hold is cleared or shortened, not only when its deadline passes.
 async fn wait_for_throttle() {
     loop {
         let wait = throttle()
@@ -216,22 +226,40 @@ async fn wait_for_throttle() {
             .unwrap()
             .until
             .filter(|u| *u > Instant::now());
-        match wait {
-            Some(u) => tokio::time::sleep(u.saturating_duration_since(Instant::now())).await,
-            None => return,
+        let Some(u) = wait else { return };
+        let notified = throttle_notify().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        tokio::select! {
+            _ = tokio::time::sleep(u.saturating_duration_since(Instant::now())) => {}
+            _ = &mut notified => {}
         }
     }
 }
 
-/// Record a call's answer in the shared hold.
-fn record_throttle(a: &Answer) {
-    let mut t = throttle().lock().unwrap();
-    if a.ok {
-        *t = Throttle::default();
-    } else if is_rate_limited(a) {
-        let wait = rate_limit_wait(&a.stderr, t.fails);
-        t.fails += 1;
-        t.until = Some(Instant::now() + wait);
+/// Record a call's answer in the shared hold. Only a call that actually
+/// talked to the API clears it: `gh auth status --json` exits 0 even
+/// when its JSON reports a rate limit, so it never clears the hold,
+/// but a rate limit in its output does set one.
+fn record_throttle(args: &[&str], a: &Answer) {
+    let mut changed = false;
+    {
+        let mut t = throttle().lock().unwrap();
+        if is_rate_limited(a) {
+            let text = format!("{}{}", String::from_utf8_lossy(&a.stdout), a.stderr);
+            let wait = rate_limit_wait(&text, t.fails);
+            t.fails += 1;
+            t.until = Some(Instant::now() + wait);
+            changed = true;
+        } else if a.ok && args.first() != Some(&"auth") {
+            if t.until.is_some() || t.fails > 0 {
+                *t = Throttle::default();
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        throttle_notify().notify_waiters();
     }
 }
 
@@ -361,7 +389,7 @@ impl Gh {
         if !answer.ok && lacks_login {
             answer.help = trouble.and_then(|t| self.help(&t));
         }
-        record_throttle(&answer);
+        record_throttle(args, &answer);
         Ok(answer)
     }
 
@@ -616,6 +644,24 @@ mod tests {
     }
 
     #[test]
+    fn auth_status_never_clears_the_hold() {
+        record_throttle(
+            &["api", "repos/o/r"],
+            &answer(false, "HTTP 429: rate limit"),
+        );
+        assert!(throttle().lock().unwrap().until.is_some());
+        // A JSON auth probe exiting 0 with a clean-looking answer must
+        // not erase the hold; only a real API call clears it.
+        record_throttle(
+            &["auth", "status", "--json", "hosts"],
+            &answer(true, r#"{"hosts":{"github.com":[{"state":"success"}]}}"#),
+        );
+        assert!(throttle().lock().unwrap().until.is_some());
+        record_throttle(&["api", "repos/o/r"], &answer(true, ""));
+        assert!(throttle().lock().unwrap().until.is_none());
+    }
+
+    #[test]
     fn rate_limit_wait_uses_githubs_own_wait() {
         assert_eq!(
             rate_limit_wait("gh: HTTP 429: Too Many Requests\nRetry-After: 90", 0),
@@ -653,6 +699,9 @@ mod tests {
             false,
             "HTTP 401: Bad credentials"
         )));
-        assert!(!is_rate_limited(&answer(true, "rate limit")));
+        // Exit 0 does not disprove it: auth status reports limits in JSON.
+        assert!(is_rate_limited(&answer(true, "rate limit")));
+        // An auth-status answer never clears the hold on its own (see
+        // record_throttle); that is covered by its `auth` guard.
     }
 }
