@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PullRequest } from "./api";
 import { applyEvent, initialState } from "./store";
-import { caseCounts, closedBelow, countByState, evidenceOutcome, filterPrs, formatBytes, formatMs, mergeBlocker, outOfDate, sortCases, sortChecks, stackedOn, stackOrder, traceViewerUrl } from "./prs";
+import { caseCounts, checkOutcome, closedBelow, countByState, evidenceOutcome, filterPrs, formatBytes, formatMs, mergeBlocker, outOfDate, sortCases, sortChecks, stackedOn, stackOrder, traceViewerUrl } from "./prs";
 import { anchorOf } from "./components/diff/model";
 
 const pr = (over: Partial<PullRequest> = {}): PullRequest => ({
@@ -56,6 +56,11 @@ describe("PR helpers", () => {
   it("names what blocks a merge", () => {
     expect(mergeBlocker(pr())).toBeNull();
     expect(mergeBlocker(pr({ checks_state: "failing" }))).toEqual({ reason: "Checks are failing.", hard: true });
+    const cancelled = mergeBlocker(pr({ checks_state: "cancelled" }));
+    expect(cancelled?.hard).toBe(true);
+    expect(cancelled?.reason).toMatch(/cancelled before it finished/);
+    expect(cancelled?.reason).not.toMatch(/failing/i);
+    expect(checkOutcome({ name: "ci", status: "cancelled", conclusion: "cancelled" })).toEqual({ label: "cancelled", cls: "", glyph: "⊘" });
     expect(mergeBlocker(pr({ mergeable: "conflicting" }))?.reason).toMatch(/conflicts/);
     expect(mergeBlocker(pr({ state: "draft" }))?.hard).toBe(true);
     expect(mergeBlocker(pr({ review_decision: "changes_requested" }))?.hard).toBe(false);

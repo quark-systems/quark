@@ -109,8 +109,11 @@ impl ForgePr {
 }
 
 /// One state for a set of checks: any failure fails, else anything
-/// unfinished is pending. The statuses Quark's own review loop posts are
-/// left out: the loop itself tells the worker and holds the merge.
+/// unfinished is pending, else a cancelled check is its own state (it
+/// stopped before it finished and says nothing about the change, so it
+/// is neither failing nor passing). The statuses Quark's own review
+/// loop posts are left out: the loop itself tells the worker and holds
+/// the merge.
 pub fn checks_state(checks: &[Check]) -> ChecksState {
     let checks: Vec<&Check> = checks
         .iter()
@@ -118,13 +121,12 @@ pub fn checks_state(checks: &[Check]) -> ChecksState {
         .collect();
     if checks.is_empty() {
         ChecksState::None
-    } else if checks
-        .iter()
-        .any(|c| matches!(c.status, CheckStatus::Failure | CheckStatus::Cancelled))
-    {
+    } else if checks.iter().any(|c| c.status == CheckStatus::Failure) {
         ChecksState::Failing
     } else if checks.iter().any(|c| c.status == CheckStatus::Pending) {
         ChecksState::Pending
+    } else if checks.iter().any(|c| c.status == CheckStatus::Cancelled) {
+        ChecksState::Cancelled
     } else {
         ChecksState::Passing
     }
@@ -1517,12 +1519,17 @@ pub fn parse_gh_view(bytes: &[u8]) -> Result<ForgePr, ForgeError> {
         Some("REVIEW_REQUIRED") => ReviewDecision::ReviewRequired,
         _ => ReviewDecision::None,
     };
-    // A re-run check reports once per run; the rollup lists the latest, but
-    // keep only the last entry per name so names stay unique.
+    // A re-run check reports once per run, so the same name can appear
+    // more than once. Keep only the newest run per name: a run a newer
+    // push or a newer run of the same check overtook is cancelled, and
+    // that cancellation must not hide the run that replaced it. The
+    // newest entry is the one with the latest completion (then start);
+    // with no usable time on either, the first entry wins.
     let mut checks: Vec<Check> = Vec::new();
     for c in v.status_check_rollup {
         let Some(check) = gh_check(c) else { continue };
         match checks.iter_mut().find(|x| x.name == check.name) {
+            Some(x) if !newer(&check, x) => {}
             Some(x) => *x = check,
             None => checks.push(check),
         }
@@ -1574,6 +1581,19 @@ pub fn parse_gh_view(bytes: &[u8]) -> Result<ForgePr, ForgeError> {
     })
 }
 
+/// Whether `new` is a newer run than `old`, by completion time, then
+/// start time. RFC 3339 strings sort chronologically; an absent or zero
+/// time sorts first, so a dated run replaces an undated one.
+fn newer(new: &Check, old: &Check) -> bool {
+    (
+        new.completed_at.as_deref().unwrap_or(""),
+        new.started_at.as_deref().unwrap_or(""),
+    ) > (
+        old.completed_at.as_deref().unwrap_or(""),
+        old.started_at.as_deref().unwrap_or(""),
+    )
+}
+
 fn gh_check(c: GhCheck) -> Option<Check> {
     if c.typename.as_deref() == Some("StatusContext") || c.context.is_some() {
         let state = c.state?;
@@ -1597,15 +1617,18 @@ fn gh_check(c: GhCheck) -> Option<Check> {
         None => name,
     };
     let conclusion = c.conclusion.filter(|s| !s.is_empty());
-    let status = if c.status.as_deref() != Some("COMPLETED") {
-        CheckStatus::Pending
-    } else {
-        match conclusion.as_deref() {
-            Some("SUCCESS") => CheckStatus::Success,
-            Some("NEUTRAL") | Some("SKIPPED") => CheckStatus::Neutral,
-            Some("CANCELLED") => CheckStatus::Cancelled,
-            _ => CheckStatus::Failure,
-        }
+    // The same conclusion reading as the guard's health check, so a
+    // `cancelled` run is cancelled here and there, not failed in one.
+    let status = match quark_verify::health::check_outcome(
+        c.status.as_deref().unwrap_or(""),
+        conclusion.as_deref(),
+    ) {
+        quark_verify::health::CheckOutcome::Running => CheckStatus::Pending,
+        quark_verify::health::CheckOutcome::Passed => CheckStatus::Success,
+        quark_verify::health::CheckOutcome::Neutral
+        | quark_verify::health::CheckOutcome::Skipped => CheckStatus::Neutral,
+        quark_verify::health::CheckOutcome::Cancelled => CheckStatus::Cancelled,
+        _ => CheckStatus::Failure,
     };
     Some(Check {
         name,
@@ -1997,8 +2020,63 @@ mod tests {
         );
         assert_eq!(
             checks_state(&[c(CheckStatus::Pending), c(CheckStatus::Cancelled)]),
+            ChecksState::Pending
+        );
+        // A cancelled check on the current head is its own state: not
+        // failing, not passing.
+        assert_eq!(
+            checks_state(&[c(CheckStatus::Success), c(CheckStatus::Cancelled)]),
+            ChecksState::Cancelled
+        );
+        assert_eq!(
+            checks_state(&[c(CheckStatus::Cancelled), c(CheckStatus::Failure)]),
             ChecksState::Failing
         );
+    }
+
+    #[test]
+    fn a_newer_run_overtaking_a_cancelled_one_decides() {
+        let rollup = |entries: &str| {
+            format!(
+                r#"{{"title":"t","state":"OPEN","isDraft":false,"statusCheckRollup":[{entries}]}}"#
+            )
+        };
+        let run = |conclusion: &str, completed: &str| {
+            format!(
+                r#"{{"__typename":"CheckRun","name":"rust","workflowName":"CI","status":"COMPLETED","conclusion":"{conclusion}","detailsUrl":"https://x","startedAt":"2026-10-02T00:00:00Z","completedAt":"{completed}"}}"#
+            )
+        };
+        // The cancelled run is the older one, whichever order the rollup
+        // lists them in: the newer success decides.
+        for entries in [
+            format!(
+                "{},{}",
+                run("CANCELLED", "2026-10-02T00:05:00Z"),
+                run("SUCCESS", "2026-10-02T00:10:00Z")
+            ),
+            format!(
+                "{},{}",
+                run("SUCCESS", "2026-10-02T00:10:00Z"),
+                run("CANCELLED", "2026-10-02T00:05:00Z")
+            ),
+        ] {
+            let pr = parse_gh_view(rollup(&entries).as_bytes()).unwrap();
+            assert_eq!(pr.checks.len(), 1);
+            assert_eq!(pr.checks[0].status, CheckStatus::Success);
+            assert_eq!(pr.checks_state(), ChecksState::Passing);
+        }
+        // A cancellation newer than the last success stands.
+        let pr = parse_gh_view(
+            rollup(&format!(
+                "{},{}",
+                run("SUCCESS", "2026-10-02T00:05:00Z"),
+                run("CANCELLED", "2026-10-02T00:10:00Z")
+            ))
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(pr.checks[0].status, CheckStatus::Cancelled);
+        assert_eq!(pr.checks_state(), ChecksState::Cancelled);
     }
 
     #[test]

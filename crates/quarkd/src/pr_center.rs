@@ -1484,6 +1484,9 @@ fn before_merge(m: &quark_systems::TaskMessage, pr: &PullRequest) -> bool {
 fn automatic_message(text: &str, url: &str) -> bool {
     text.starts_with(&format!("Your pull request {url} has merge conflicts"))
         || text.starts_with(&format!("Checks failed on your pull request {url}"))
+        || text.contains(&format!(
+            "cancelled on your pull request {url} before it finished"
+        ))
         || text.starts_with(&format!("Your pull request {url} targets"))
         || text.contains("of Quark's review loop failed on your pull request")
         || text.contains(&format!("requested changes on your pull request {url}"))
@@ -1607,15 +1610,37 @@ fn worker_problem(pr: &PullRequest) -> Option<(&'static str, String)> {
             ),
         ));
     }
-    (pr.checks_state == ChecksState::Failing).then(|| {
-        (
+    if pr.checks_state == ChecksState::Failing {
+        return Some((
             "checks",
             format!(
                 "Checks failed on your pull request {url}. Read the failures, fix them on the \
                  same branch and push."
             ),
-        )
-    })
+        ));
+    }
+    if pr.checks_state == ChecksState::Cancelled {
+        let names: Vec<&str> = pr
+            .checks
+            .iter()
+            .filter(|c| c.status == quark_systems::CheckStatus::Cancelled)
+            .map(|c| c.name.as_str())
+            .collect();
+        let what = if names.is_empty() {
+            "A check".to_string()
+        } else {
+            format!("{} was", names.join(", "))
+        };
+        return Some((
+            "cancelled",
+            format!(
+                "{what} cancelled on your pull request {url} before it finished. A cancelled \
+                 check says nothing about your change: do not change anything for it. \
+                 It can be run again, and the pull request can merge once it runs."
+            ),
+        ));
+    }
+    None
 }
 
 /// What a worker is told when its pull request's base branch already
@@ -1927,6 +1952,39 @@ mod tests {
         assert!(ends_on_its_own(&PrError::Forge(ForgeError::Command(
             "HTTP 403: API rate limit exceeded".into()
         ))));
+    }
+
+    #[test]
+    fn a_cancelled_check_tells_the_worker_without_asking_for_a_push() {
+        let mut pr = reviewed(vec![]);
+        pr.checks_state = ChecksState::Cancelled;
+        pr.checks = vec![quark_systems::Check {
+            name: "CI / desktop-app".into(),
+            status: quark_systems::CheckStatus::Cancelled,
+            conclusion: Some("cancelled".into()),
+            details_url: None,
+            started_at: None,
+            completed_at: None,
+        }];
+        let problems = worker_problems(&pr);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].1, "cancelled");
+        assert!(
+            problems[0].2.contains("cancelled on your pull request"),
+            "{}",
+            problems[0].2
+        );
+        assert!(
+            problems[0].2.contains("says nothing about your change"),
+            "{}",
+            problems[0].2
+        );
+        assert!(
+            !problems[0].2.contains("push"),
+            "a cancelled check must not ask for a push: {}",
+            problems[0].2
+        );
+        assert!(automatic_message(&problems[0].2, &pr.url));
     }
 
     #[test]

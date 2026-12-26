@@ -114,7 +114,10 @@ pub fn observe(
             e.checks = r.red.clone();
             (MainStatus::Red, Some(e), !had, false)
         }
-        // Pending.
+        // Pending, and cancelled: a cancelled check stopped before it
+        // finished, so it opens no episode and does not close one either.
+        // Heavy runs on main queue with only the newest waiting, so a
+        // cancelled run on main is normal.
         Some(_) => match prev {
             Some(e) => (MainStatus::Red, Some(e), false, false),
             None => (MainStatus::Clear, None, false, false),
@@ -265,8 +268,13 @@ pub struct MergeFacts {
     pub main: MainStatus,
     /// The open episode's failing checks.
     pub failing: Vec<String>,
-    /// Checks the change passed on its own head.
+    /// Checks the change passed on its own head: a success or neutral,
+    /// never a skipped run.
     pub green: BTreeSet<String>,
+    /// Checks whose newest run on the change's head was skipped: they
+    /// did not run here, so they prove nothing about a check failing
+    /// on main.
+    pub skipped: BTreeSet<String>,
     /// Every check name with a run on the change's head, whatever its state.
     /// A failing main check missing from this never runs on pull requests
     /// (a push-only workflow, a Dependabot job), so the change can't prove it.
@@ -340,13 +348,22 @@ pub fn merge_decision(f: &MergeFacts) -> Decision {
                     format!("{b} is red; only a change that turns it green may merge, and this one has no green run of: the failing checks"),
                 )
             } else if !missing.is_empty() {
-                Decision::deny(
-                    Reason::MainRed,
-                    format!(
-                        "{b} is red; only a change that turns it green may merge, and this one has no green run of: {}",
-                        missing.join(", ")
-                    ),
-                )
+                let skipped: Vec<&str> = missing
+                    .iter()
+                    .filter(|c| f.skipped.contains(**c))
+                    .copied()
+                    .collect();
+                let mut message = format!(
+                    "{b} is red; only a change that turns it green may merge, and this one has no green run of: {}",
+                    missing.join(", ")
+                );
+                if !skipped.is_empty() {
+                    message.push_str(&format!(
+                        " ({} was skipped on this pull request, so it did not run here and says nothing about the change)",
+                        skipped.join(", ")
+                    ));
+                }
+                Decision::deny(Reason::MainRed, message)
             } else if off_pulls.is_empty() {
                 Decision::allow(
                     Reason::FixesMain,
@@ -427,6 +444,7 @@ mod tests {
             tip: "tip".into(),
             state,
             red: red.iter().map(|s| s.to_string()).collect(),
+            cancelled: Vec::new(),
         }
     }
 
@@ -467,6 +485,20 @@ mod tests {
         );
         assert_eq!(o.status, MainStatus::Red);
         assert_eq!(o.episode.as_ref().unwrap().checks, vec!["ci"]);
+        // A cancelled check does not close an open episode, and does not
+        // open one when none is.
+        let o = observe(
+            Some(e.clone()),
+            Some(&read(HealthState::Cancelled, &[])),
+            "t3",
+            none,
+        );
+        assert_eq!(o.status, MainStatus::Red);
+        assert_eq!(o.episode.as_ref().unwrap().checks, vec!["ci"]);
+        assert_eq!(
+            observe(None, Some(&read(HealthState::Cancelled, &[])), "t3", none).status,
+            MainStatus::Clear
+        );
         let o = observe(Some(e.clone()), None, "t3", none);
         assert_eq!(o.status, MainStatus::Red);
         // An answered decision overrides.
@@ -494,6 +526,7 @@ mod tests {
             main: MainStatus::Clear,
             failing: vec![],
             green: BTreeSet::new(),
+            skipped: BTreeSet::new(),
             ran: BTreeSet::new(),
             settled: false,
             branch: "main".into(),
@@ -573,6 +606,35 @@ mod tests {
         // A failing check the change ran and failed still blocks.
         let d = merge_decision(&off(&["Dependabot", "ci"], &["ci"], false));
         assert!(d.message.ends_with("no green run of: Dependabot"));
+        // A failing check the change skipped does not fix main, and the
+        // refusal says it was skipped.
+        let f = MergeFacts {
+            main: MainStatus::Red,
+            failing: vec!["rust".into()],
+            skipped: ["rust".to_string()].into_iter().collect(),
+            ..facts()
+        };
+        let f = MergeFacts {
+            ran: ["rust".to_string()].into_iter().collect(),
+            ..f
+        };
+        let d = merge_decision(&f);
+        assert_eq!((d.allow, d.reason), (false, Reason::MainRed));
+        assert!(d.message.contains("no green run of: rust"), "{}", d.message);
+        assert!(
+            d.message.contains("rust was skipped on this pull request"),
+            "{}",
+            d.message
+        );
+        // Skipped still merges while main is clear.
+        assert_eq!(
+            merge_decision(&MergeFacts {
+                skipped: ["rust".to_string()].into_iter().collect(),
+                ..facts()
+            })
+            .reason,
+            Reason::MainClear
+        );
         // Mixed: one failing check fixed here, one push-only.
         let f = MergeFacts {
             failing: vec!["ci".into(), "Windows smoke".into()],

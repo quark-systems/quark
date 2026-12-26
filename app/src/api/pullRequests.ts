@@ -2,7 +2,7 @@ import { daemonUrl, enc, req } from "./client";
 
 // PR center (Phase 2 workstream 3, quark#16).
 export type PullRequestState = "open" | "draft" | "merged" | "closed";
-export type ChecksState = "passing" | "failing" | "pending" | "none";
+export type ChecksState = "passing" | "failing" | "pending" | "cancelled" | "none";
 export type ReviewDecision = "approved" | "changes_requested" | "review_required" | "none";
 export type Mergeability = "mergeable" | "conflicting" | "unknown";
 export type CheckStatus = "pending" | "success" | "failure" | "neutral" | "cancelled";

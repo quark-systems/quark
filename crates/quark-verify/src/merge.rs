@@ -468,6 +468,16 @@ impl GuardedMerge {
                     "its checks are still running",
                 ))
             }
+            HealthState::Cancelled => {
+                return Ok(Landing::waiting(
+                    Some(verdict),
+                    format!(
+                        "a check was cancelled before it finished ({}): it says nothing \
+                         about the change, so the merge waits for the check to run again",
+                        own.cancelled.join(", ")
+                    ),
+                ))
+            }
             HealthState::Green | HealthState::None => {}
         }
 
@@ -713,6 +723,17 @@ impl GuardedMerge {
                 return Ok(SameFilesOutcome::Done(Landing::waiting(
                     Some(trial_verdict),
                     "its checks are still running",
+                )));
+            }
+            HealthState::Cancelled => {
+                let own = classify(&change.head, &runs, &statuses);
+                return Ok(SameFilesOutcome::Done(Landing::waiting(
+                    Some(trial_verdict),
+                    format!(
+                        "a check was cancelled before it finished ({}): it says nothing \
+                         about the change, so the merge waits for the check to run again",
+                        own.cancelled.join(", ")
+                    ),
                 )));
             }
             HealthState::Green | HealthState::None => {}

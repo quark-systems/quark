@@ -13,7 +13,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::forge::Forge;
-use crate::health::{classify, green_checks, ran_checks};
+use crate::health::{classify, green_checks, ran_checks, skipped_checks};
 use crate::kinds;
 use crate::rules::{
     dispatch_decision, merge_decision, observe, Decision, DispatchFacts, Episode, Freshness,
@@ -418,11 +418,13 @@ impl NativeGuard {
         };
         let _turn = self.turn.lock().await;
         let mut green = BTreeSet::new();
+        let mut skipped = BTreeSet::new();
         let mut ran = BTreeSet::new();
         let mut settled = false;
         if o.status == MainStatus::Red {
             if let Ok((runs, statuses)) = self.forge.checks(&t.repo, &change.head).await {
                 green = green_checks(&runs, &statuses);
+                skipped = skipped_checks(&runs, &statuses);
                 (ran, settled) = ran_checks(&runs, &statuses);
             }
         }
@@ -443,6 +445,7 @@ impl NativeGuard {
             main: o.status,
             failing: o.episode.map(|e| e.checks).unwrap_or_default(),
             green,
+            skipped,
             ran,
             settled,
             branch: t.branch.clone(),
@@ -804,6 +807,84 @@ mod tests {
             .unwrap();
         assert_eq!(recorded.decision, d);
         assert_eq!(recorded.main, MainStatus::Clear);
+    }
+
+    #[tokio::test]
+    async fn a_skipped_check_never_fixes_a_red_main_but_merges_when_main_is_clear() {
+        let (forge, _log, guard, p) = setup();
+        forge.set_tip("acme/app", "main", RED);
+        forge.set_checks(
+            RED,
+            vec![CheckRun::new(1, "rust", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_behind(RED, HEAD, 0);
+        let c = change(&p, "t1");
+        // The change's rust job was skipped (docs-only): that is not a fix.
+        forge.set_checks(
+            HEAD,
+            vec![CheckRun::new(2, "rust", "completed", Some("skipped"))],
+            vec![],
+        );
+        let d = guard.decide(&c, &passed(HEAD)).await.unwrap();
+        assert_eq!((d.allow, d.reason), (false, Reason::MainRed), "{d:?}");
+        assert!(
+            d.message.contains("rust was skipped on this pull request"),
+            "{}",
+            d.message
+        );
+        // An actual pass of rust fixes it.
+        forge.set_checks(
+            HEAD,
+            vec![CheckRun::new(3, "rust", "completed", Some("success"))],
+            vec![],
+        );
+        assert!(guard.decide(&c, &passed(HEAD)).await.unwrap().allow);
+        // Main clear: a skipped check merges.
+        forge.set_checks(
+            RED,
+            vec![CheckRun::new(4, "rust", "completed", Some("success"))],
+            vec![],
+        );
+        forge.set_checks(
+            HEAD,
+            vec![CheckRun::new(5, "rust", "completed", Some("skipped"))],
+            vec![],
+        );
+        assert!(guard.decide(&c, &passed(HEAD)).await.unwrap().allow);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_check_on_main_opens_no_episode_and_does_not_close_one() {
+        let (forge, _log, guard, p) = setup();
+        forge.set_tip("acme/app", "main", RED);
+        forge.set_checks(
+            RED,
+            vec![CheckRun::new(1, "ci", "completed", Some("cancelled"))],
+            vec![],
+        );
+        assert_eq!(guard.main_health(&p).await.unwrap(), MainHealth::Green);
+        assert!(guard.episode(&p).is_none());
+        // A red read opens it; a cancelled read after does not close it.
+        forge.set_checks(
+            RED,
+            vec![CheckRun::new(2, "ci", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        forge.set_checks(
+            RED,
+            vec![CheckRun::new(3, "ci", "completed", Some("cancelled"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        assert!(guard.episode(&p).is_some());
     }
 
     #[tokio::test]

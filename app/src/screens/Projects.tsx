@@ -115,7 +115,7 @@ export function Projects() {
                       <a key={p.id} className="home-row" href={href({ name: "pr", id: p.id })} data-testid="home-pr">
                         <span className="home-num mono">#{p.number}</span>
                         <span className="home-title">{p.title ?? `${p.repo}#${p.number}`}</span>
-                        <span className={"home-checks " + p.checks_state}>{p.state === "draft" ? "draft" : p.checks_state === "failing" ? "checks failing" : p.checks_state === "passing" ? "green" : p.checks_state === "pending" ? "checks running" : "no checks"}</span>
+                        <span className={"home-checks " + p.checks_state}>{p.state === "draft" ? "draft" : p.checks_state === "failing" ? "checks failing" : p.checks_state === "passing" ? "green" : p.checks_state === "pending" ? "checks running" : p.checks_state === "cancelled" ? "check cancelled" : "no checks"}</span>
                         <span className="home-meta"><ProjectLabel project={p.project_id} size="sm" /></span>
                       </a>
                     ))}

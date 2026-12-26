@@ -638,6 +638,15 @@ impl Fold {
                             format!("Checks passed on #{number}"),
                             ActivityStatus::Ok,
                         ),
+                        "cancelled" => push(
+                            ActivityKind::ChecksCancelled,
+                            quark(),
+                            format!(
+                                "A check was cancelled on #{number} before it finished: \
+                                 it says nothing about the change, and it can be run again"
+                            ),
+                            ActivityStatus::Info,
+                        ),
                         _ => {}
                     }
                 }

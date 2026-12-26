@@ -626,8 +626,9 @@ test("PR center: list by state, checks, line comment, merge, standing approval",
   await page.getByTestId("nav-prs").click();
   await expect(page).toHaveURL(/#\/prs$/);
   const list = page.getByTestId("pr-list");
-  await expect(list.getByTestId("pr-row")).toHaveCount(2);
+  await expect(list.getByTestId("pr-row")).toHaveCount(3);
   await expect(list).toContainText("Checks failing");
+  await expect(list).toContainText("A check was cancelled");
   await page.getByTestId("prs-tab-draft").click();
   await expect(list.getByTestId("pr-row")).toHaveText(/Pricing page on the new grid/);
   await page.getByTestId("prs-tab-open").click();
