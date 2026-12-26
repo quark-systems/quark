@@ -77,9 +77,6 @@ pub struct PrCenter {
     retry_after: Duration,
     /// `(pull request id, head sha, problem)` its worker was told of.
     flagged: Mutex<HashSet<(String, String, &'static str)>>,
-    /// `(pull request id, task engine id, all of the task landed)` merges
-    /// the engine has been told of.
-    told: Mutex<HashSet<(String, String, bool)>>,
     /// Holds on automatic merges, by `(pull request id, head sha)`: when
     /// the hold first appeared and whether the coordinator was told.
     holds: Mutex<HashMap<(String, String), Hold>>,
@@ -150,7 +147,6 @@ impl PrCenter {
             attempted: Mutex::default(),
             retry_after: RETRY_AFTER,
             flagged: Mutex::default(),
-            told: Mutex::default(),
             holds: Mutex::default(),
             mentioned_uncommitted: Mutex::default(),
             told_unanswered: Mutex::default(),
@@ -231,19 +227,55 @@ impl PrCenter {
                 return;
             }
         };
-        for (owner, landed) in merged {
+        for (task_id, owner, landed) in merged {
             let pr = &owner.pull_request;
             let Ok((ws, task)) = owner_target(&owner) else {
                 continue;
             };
-            let key = (pr.id.clone(), task.clone(), landed);
-            if self.told.lock().unwrap().contains(&key) {
+            // The store remembers tellings across restarts, so a merge
+            // already told (or merged before this was recorded) is not
+            // told again. A store error means "not told" to nobody: log
+            // it and leave this pass, rather than reporting again.
+            let state = match tokio::task::spawn_blocking({
+                let store = self.store.clone();
+                let pr_id = pr.id.clone();
+                let task_id = task_id.clone();
+                move || store.merge_tell_state(&pr_id, &task_id, landed)
+            })
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    tracing::warn!(pr = %pr.url, error = %e, "merge telling not read");
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(pr = %pr.url, error = %e, "merge telling read panicked");
+                    continue;
+                }
+            };
+            if state.told || (state.has_open_sibling && state.other.is_some()) {
                 continue;
             }
             // The pull request landed anyway (a person merged it, or it
             // merged on the forge): name what the worker still has open,
             // so the coordinator hears of it instead of the work vanishing.
-            let left = self.merge_left(&owner).await;
+            // A task with another open pull request hears of this merge at
+            // once, with no leftovers named or recorded: its messages are
+            // about that work, and the engine does not finish the task
+            // while the other pull request is open. A merge from before
+            // the hold rules is told the same way.
+            let left = if state.has_open_sibling || state.pre_feature {
+                Vec::new()
+            } else {
+                self.merge_left(&owner).await
+            };
+            // Recording leftovers moves `landed` back, so a merge told
+            // as landed and still left with the same work is not told
+            // again; one whose leftovers have been made is told cleanly.
+            if state.other == Some(true) && !left.is_empty() {
+                continue;
+            }
             if !left.is_empty() {
                 let store = self.store.clone();
                 let id = pr.id.clone();
@@ -264,7 +296,22 @@ impl PrCenter {
                 .await
             {
                 Ok(()) => {
-                    self.told.lock().unwrap().insert(key);
+                    let store = self.store.clone();
+                    let pr_id = pr.id.clone();
+                    let task_id = task_id.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        store.mark_merge_told_for_task(&pr_id, &task_id, landed)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!(pr = %pr.url, error = %e, "merge telling not recorded")
+                        }
+                        Err(e) => {
+                            tracing::warn!(pr = %pr.url, error = %e, "merge telling not recorded")
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(pr = %pr.url, error = %e, "engine not told of a merge")
@@ -892,10 +939,18 @@ impl PrCenter {
                     // The merge was told with leftovers; tell it again
                     // cleanly now that they are made, so the engine
                     // completes the task instead of staying unfinished.
-                    self.told
-                        .lock()
-                        .unwrap()
-                        .retain(|(pr_id, _, _)| pr_id != &id);
+                    let store = self.store.clone();
+                    let pid = id.clone();
+                    match tokio::task::spawn_blocking(move || store.forget_merge_tells(&pid)).await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!(pr = %id, error = %e, "merge tellings not forgotten")
+                        }
+                        Err(e) => {
+                            tracing::warn!(pr = %id, error = %e, "merge tellings not forgotten")
+                        }
+                    }
                     tracing::info!(pr = %id, "leftovers cleared");
                 }
                 _ => tracing::warn!(pr = %id, "leftovers not cleared"),
@@ -920,7 +975,9 @@ impl PrCenter {
             Err(_) => return LeftoversState::Unknown,
         };
         if messages.iter().any(|m| {
-            m.status != TaskMessageStatus::Answered && !automatic_message(&m.text, &pr.url)
+            m.status != TaskMessageStatus::Answered
+                && !automatic_message(&m.text, &pr.url)
+                && before_merge(m, pr)
         }) {
             match self.engine.worker_can_answer(&ws, &task).await {
                 Ok(true) => return LeftoversState::Still,
@@ -1033,6 +1090,7 @@ impl PrCenter {
                     .filter(|m| {
                         m.status != TaskMessageStatus::Answered
                             && !automatic_message(&m.text, &pr.url)
+                            && before_merge(m, pr)
                     })
                     .map(|m| {
                         format!(
@@ -1141,6 +1199,23 @@ fn first_line(text: &str) -> String {
     match line.len() {
         n if n < text.lines().next().unwrap_or("").trim().len() => format!("{line}…"),
         _ => line,
+    }
+}
+
+/// Whether `m` was sent before `pr` merged. A message sent after the
+/// merge is about work after it, never left behind by it; a message with
+/// no recorded time cannot be shown to be later, so it still counts.
+fn before_merge(m: &quark_systems::TaskMessage, pr: &PullRequest) -> bool {
+    let (Some(merged), Some(sent)) = (&pr.merged_at, &m.sent_at) else {
+        return true;
+    };
+    use time::format_description::well_known::Rfc3339;
+    match (
+        time::OffsetDateTime::parse(merged, &Rfc3339),
+        time::OffsetDateTime::parse(sent, &Rfc3339),
+    ) {
+        (Ok(merged), Ok(sent)) => sent < merged,
+        _ => true,
     }
 }
 

@@ -274,8 +274,17 @@ pub fn judgment(e: &Event, away: &AwayState) -> Option<WakeItem> {
                 .to_string()
         };
         let (pr, reason) = (field("pull_request"), field("reason"));
+        // A merge that already landed is not held: it landed with work
+        // left, or its leftovers could no longer be told.
+        let need = if reason.starts_with(&format!("{pr} merged"))
+            || reason.starts_with(&format!("{pr} landed"))
+        {
+            Need::Merged
+        } else {
+            Need::MergeHeld
+        };
         return Some(item(
-            Need::MergeHeld,
+            need,
             format!("{task_prefix}{reason} ({pr})"),
             by_event(),
         ));
@@ -635,6 +644,21 @@ mod tests {
             "{}",
             m.summary
         );
+    }
+
+    #[test]
+    fn a_merge_that_landed_with_leftovers_is_not_a_held_merge() {
+        let m = judgment(
+            &ev(
+                13,
+                Some("t1"),
+                "verify.merge_held",
+                json!({"pull_request": "https://x/pr/3", "reason": "https://x/pr/3 merged with 1 still left: a message the worker has not answered: fix it"}),
+            ),
+            &AwayState::default(),
+        )
+        .unwrap();
+        assert_eq!(m.need, Need::Merged);
     }
 
     #[test]
