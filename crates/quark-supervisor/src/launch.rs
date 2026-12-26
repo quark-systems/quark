@@ -197,6 +197,15 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
         Some(mcp) => quark_harness::launch::worker_files(&argv, &worker_dir, mcp),
         None => Vec::new(),
     };
+    // A worker without the MCP `recall` tool still gets a way to read a
+    // memory: the script reads the token from its environment, so the
+    // brief names only this path, never the token.
+    if i.urls.is_some() {
+        files.push((
+            worker_dir.join("quark-memory"),
+            quark_worker::memory::MEMORY_SCRIPT.to_string(),
+        ));
+    }
     let mut warning = None;
     if i.urls.is_some() {
         match quark_harness::opencode::wire(m, &worker_dir, &env, i.inherited) {
@@ -245,6 +254,17 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
             out.push('\n');
             out.push_str(memory.trim_end());
             out.push('\n');
+        }
+        if i.urls.is_some() {
+            out.push_str(&format!(
+                "Memory without the `recall` tool: `sh {} <key>` (several words search, no argument lists them all).\n",
+                status
+                    .parent()
+                    .unwrap_or(status)
+                    .join(WORKER_DIR)
+                    .join("quark-memory")
+                    .display()
+            ));
         }
     }
     // A resumed worker is told too: each launch has a folder of its own.
@@ -487,8 +507,10 @@ mod tests {
         let p = plan(&inputs(&ids, pi, &[], &env, Some(&urls))).unwrap();
         let file = "/state/p/t1/g1/tools/quark-worker.ts";
         assert!(p.argv.windows(2).any(|w| w == ["-e", file]), "{:?}", p.argv);
-        assert_eq!(p.files.len(), 1);
+        assert_eq!(p.files.len(), 2);
         assert_eq!(p.files[0].0, Path::new(file));
+        assert_eq!(p.files[1].0, Path::new("/state/p/t1/g1/tools/quark-memory"));
+        assert_eq!(p.files[1].1, quark_worker::memory::MEMORY_SCRIPT);
         assert!(p.brief.contains("If you have Quark's own tools"));
 
         // agy lists MCP tools from its second turn, so its brief waits for
@@ -555,8 +577,11 @@ mod tests {
         assert!(!config.contains("http://q"), "{config}");
         assert_eq!(p.env[env::MCP_URL], "http://q/mcp/t1/g1");
         // Everything it writes is beside the brief, not in the worktree.
-        assert_eq!(p.files.len(), 1);
+        assert_eq!(p.files.len(), 2);
         assert!(p.files.iter().all(|(f, _)| f.starts_with("/state/p/t1/g1")));
+        assert!(p.files.iter().any(|(f, t)| {
+            f.ends_with("quark-memory") && t == quark_worker::memory::MEMORY_SCRIPT
+        }));
         assert!(p.brief.contains("If you have Quark's own tools"));
         assert_eq!(p.warning, None);
 
@@ -568,7 +593,9 @@ mod tests {
         let p = plan(&i).unwrap();
         assert!(p.warning.unwrap().contains("status file"));
         assert!(!p.env.contains_key("OPENCODE_CONFIG_CONTENT"));
-        assert!(p.files.is_empty());
+        // Only the memory script: no Quark configuration was wired.
+        assert_eq!(p.files.len(), 1);
+        assert!(p.files[0].0.ends_with("quark-memory"));
         assert!(p.brief.contains("/state/p/t1/g1/status"));
 
         // Without worker routes there is nothing to add.

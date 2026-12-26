@@ -141,8 +141,47 @@ whose MCP config takes a ready Authorization value) or through a
 private (0600) file in its generation directory; harness configs name
 the environment variable, never the value, so it is not on any command
 line, in the brief, or in a log line. Hooks send it as a header from
-the environment. The relay forwards worker bytes unchanged, so worker
+the environment: `printf 'Authorization: Bearer %s\n' "$QUARK_WORKER_TOKEN" |
+curl -H @- ...`, so the token is on curl's standard input, never in its
+arguments (an unquoted `-H Authorization: Bearer $token` would split
+into four words and put the token in `ps`). With no token -- a worker
+launched before the token existed -- the hook and the memory script
+ask without a header. The relay forwards worker bytes unchanged, so worker
 hosts get the same check, including hosts still running an older relay.
+
+How each harness gets it (every manifest in
+`crates/quark-harness/manifests`):
+
+| Harness | MCP / tools | Turn signals |
+|---|---|---|
+| Claude Code | `--mcp-config` header `${QUARK_WORKER_AUTHORIZATION}` | `--settings` hooks, `curl -H @-` |
+| Codex | `-c mcp_servers.quark.env_http_headers` naming `QUARK_WORKER_AUTHORIZATION` | `notify` hook, `curl -H @-` |
+| Kiro | agent file `headers: Bearer ${QUARK_WORKER_TOKEN}` (Kiro expands it) | agent-file hooks, `curl -H @-` |
+| IBM Bob | plugin `mcp.json` header `Bearer ${env:QUARK_WORKER_TOKEN}` | settings hooks, `curl -H @-` |
+| Antigravity | `.agents/mcp_config.json` header `Bearer ${env:QUARK_WORKER_TOKEN}` | `hooks.json` hook, `curl -H @-` |
+| OpenCode | config `headers: {env:QUARK_WORKER_AUTHORIZATION}`; plugin reads `QUARK_HOOK_URL` / token from `process.env` | plugin `server.ts` |
+| Pi, Pi-signed | extension reads `QUARK_WORKER_TOKEN` from `process.env` | extension |
+| Gemini, Grok, Kimi, Cursor, Copilot, OMP, Rovo | no Quark MCP server | no Quark hook wiring in `prepare_folder`; environment only, status file, and the `quark-memory` script |
+
+A worker without the MCP `recall` tool reads memory with the
+`quark-memory` script in its generation's `tools` folder (`sh
+<tools>/quark-memory <key>`): it reads `QUARK_MEMORY_URL` and
+`QUARK_WORKER_TOKEN` from the environment and sends the header with
+`curl -H @-`, so the brief names only the script's path, never the
+token.
+
+Tmux has no way to set a variable without an argument (`new-window -e
+NAME=value` shows the value in the client's `ps` line), so *every*
+variable goes in a private (0600) file beside the tmux socket instead
+-- a project secret's name is the user's choice (`DATABASE_PASSWORD`,
+`PGPASSWORD`, ...), so no name-based guess is safe; the pane shell
+sources it and deletes it before running the program, and a failed
+launch removes it too. The one exception is `BASH_FUNC_*`: Quark's
+`gh` shim is an exported bash function, which the pane shell cannot
+source, so it rides in `new-window -e` / `new-session -e` -- its
+value is a function definition naming the shim script, not a secret.
+The relay, the pty spawner, dispatch and the isolation wrappers
+pass environment through the process environment, not arguments.
 
 Generations launched before this change recorded no hash and are
 accepted by generation id alone, only while they are current; a new

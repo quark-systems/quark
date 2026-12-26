@@ -1276,4 +1276,243 @@ mod tests {
         .unwrap();
         assert!(!dir.path().join(".claude.json").exists());
     }
+
+    // --- Hook commands against a real local server -------------------------
+    // Every real hook command -- the ones in the Claude Code and Codex
+    // manifests and `hook_command` / `agy_hook_command` -- run under sh,
+    // dash and bash, with a stand-in `curl` that records its arguments and
+    // stdin and then forwards to the real curl. The server must get exactly
+    // one Authorization header, and no recorded argument may hold the
+    // token. The stand-in handles both stdin forms (`-H @-` and
+    // `--config -`): it saves stdin to a file and hands the real curl that
+    // file in place of the `-`/`@-`, since its own `cat` has read stdin
+    // to EOF.
+
+    const TEST_TOKEN: &str = "test-token-0123456789abcdef";
+
+    fn real_curl() -> PathBuf {
+        for p in ["/usr/bin/curl", "/bin/curl"] {
+            if Path::new(p).is_file() {
+                return PathBuf::from(p);
+            }
+        }
+        PathBuf::from("curl")
+    }
+
+    fn fake_curl(dir: &Path) {
+        let real = real_curl().display().to_string();
+        let script = format!(
+            "#!/bin/sh\n\
+             use_stdin=0; prev=\"\"\n\
+             for a in \"$@\"; do if {{ [ \"$prev\" = \"-H\" ] && [ \"$a\" = \"@-\" ]; }} || {{ [ \"$prev\" = \"--config\" ] && [ \"$a\" = \"-\" ]; }}; then use_stdin=1; fi; prev=\"$a\"; done\n\
+             : > \"$CURL_LOG.args\"\n\
+             for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$CURL_LOG.args\"; done\n\
+             if [ \"$use_stdin\" = 1 ]; then cat > \"$CURL_LOG.stdin\"; fi\n\
+             {{ printf 'ARGS\\n'; cat \"$CURL_LOG.args\"; if [ \"$use_stdin\" = 1 ]; then printf 'STDIN\\n'; cat \"$CURL_LOG.stdin\"; fi; }} >> \"$CURL_LOG\"\n\
+             if [ \"$use_stdin\" = 1 ]; then\n\
+               set --; prev=\"\"\n\
+               while IFS= read -r a; do\n\
+                 if [ \"$prev\" = \"-H\" ] && [ \"$a\" = \"@-\" ]; then a=\"@$CURL_LOG.stdin\"; fi\n\
+                 if [ \"$prev\" = \"--config\" ] && [ \"$a\" = \"-\" ]; then a=\"$CURL_LOG.stdin\"; fi\n\
+                 set -- \"$@\" \"$a\"; prev=\"$a\"\n\
+               done < \"$CURL_LOG.args\"\n\
+               exec {real} \"$@\"\n\
+             else\n\
+               exec {real} \"$@\" </dev/null\n\
+             fi\n"
+        );
+        let curl = dir.join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(&curl, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+    }
+
+    /// A one-shot HTTP server recording each request's headers.
+    fn header_server(want: usize) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            for _ in 0..want {
+                let Ok((mut s, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                seen2
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        (port, seen)
+    }
+
+    fn shells() -> Vec<&'static str> {
+        ["sh", "dash", "bash"]
+            .into_iter()
+            .filter(|s| {
+                std::process::Command::new(s)
+                    .arg("-c")
+                    .arg("true")
+                    .status()
+                    .is_ok()
+            })
+            .collect()
+    }
+
+    fn run_hook(shell: &str, command: &str, dir: &Path, port: u16, token: Option<&str>) -> String {
+        fake_curl(dir);
+        let log = dir.join(format!("curl-{shell}.log"));
+        std::fs::remove_file(&log).ok();
+        let mut c = std::process::Command::new(shell);
+        c.arg("-c")
+            .arg(command)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .env("CURL_LOG", &log)
+            .env(
+                "QUARK_HOOK_URL",
+                format!("http://127.0.0.1:{port}/hooks/t1/g1"),
+            )
+            .env_remove("QUARK_WORKER_TOKEN")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(t) = token {
+            c.env("QUARK_WORKER_TOKEN", t);
+        }
+        let mut child = c.spawn().unwrap();
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"session_id\":\"x\"}")
+            .ok();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{shell} {command}: {:?}", out);
+        let recorded = std::fs::read_to_string(&log).unwrap_or_default();
+        // Only the ARGS section is a process's command line; the STDIN
+        // section is where the token belongs.
+        let args_section = recorded.split("STDIN").next().unwrap_or("");
+        for line in args_section.lines() {
+            assert!(
+                !line.contains(TEST_TOKEN),
+                "{shell} leaked token in argv: {line}"
+            );
+        }
+        if token.is_some() {
+            let stdin = recorded.split_once("STDIN").map(|(_, s)| s).unwrap_or("");
+            assert!(
+                stdin
+                    .lines()
+                    .any(|l| l.trim() == format!("Authorization: Bearer {TEST_TOKEN}")),
+                "{shell}: stdin missing the header: {recorded}"
+            );
+        }
+        recorded
+    }
+
+    #[test]
+    fn hook_commands_send_the_token_only_on_curls_stdin() {
+        if shells().is_empty() || real_curl() == Path::new("curl") {
+            return; // no shell or curl on this host
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut commands: Vec<(String, bool)> = Vec::new(); // (command, agy?)
+        let reg = ManifestRegistry::builtin();
+        let claude = reg.get("claude-code").unwrap();
+        for group in &claude.launch.optional {
+            if let Some(i) = group.iter().position(|a| a == "--settings") {
+                let raw = &group[i + 1];
+                let raw = raw.split("{if:").next().unwrap();
+                let v: Value = serde_json::from_str(raw).unwrap();
+                for event in &["UserPromptSubmit", "Stop"] {
+                    for h in v["hooks"][event].as_array().unwrap() {
+                        commands.push((h["hooks"][0]["command"].as_str().unwrap().into(), false));
+                    }
+                }
+            }
+        }
+        assert_eq!(commands.len(), 2);
+        let codex = reg.get("codex").unwrap();
+        for group in &codex.launch.optional {
+            if let Some(i) = group.iter().position(|a| a == "-c") {
+                if group[i + 1].starts_with("notify=") {
+                    let raw = group[i + 1].split("{if:").next().unwrap().to_string();
+                    let v: toml::Value = toml::from_str(&raw).unwrap();
+                    let notify = v["notify"].as_array().unwrap();
+                    commands.push((notify[2].as_str().unwrap().into(), false));
+                }
+            }
+        }
+        assert_eq!(commands.len(), 3);
+        commands.push((hook_command("Stop"), false));
+        commands.push((agy_hook_command("Stop"), true));
+        for (command, agy) in &commands {
+            for shell in shells() {
+                let (port, seen) = header_server(1);
+                run_hook(shell, command, dir.path(), port, Some(TEST_TOKEN));
+                let seen = seen.lock().unwrap();
+                let auths: Vec<String> = seen[0]
+                    .lines()
+                    .filter(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .map(str::to_string)
+                    .collect();
+                assert_eq!(
+                    auths,
+                    vec![format!("Authorization: Bearer {TEST_TOKEN}")],
+                    "{shell} {command} seen: {}",
+                    seen[0]
+                );
+                assert!(seen[0].contains("/hooks/t1/g1/"), "{}", seen[0]);
+                drop(seen);
+                // No token (launched before the update): no header, still 0.
+                let (port, seen) = header_server(1);
+                run_hook(shell, command, dir.path(), port, None);
+                let seen = seen.lock().unwrap();
+                assert!(
+                    !seen[0]
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("authorization:")),
+                    "{shell} {command}: {seen:?}"
+                );
+                assert!(seen[0].contains("/hooks/t1/g1/"));
+            }
+            if *agy {
+                let (port, _seen) = header_server(1);
+                let mut c = std::process::Command::new("sh");
+                c.arg("-c")
+                    .arg(command)
+                    .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                    .env("CURL_LOG", dir.path().join("agy.log"))
+                    .env(
+                        "QUARK_HOOK_URL",
+                        format!("http://127.0.0.1:{port}/hooks/t1/g1"),
+                    )
+                    .env("QUARK_WORKER_TOKEN", TEST_TOKEN)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped());
+                let out = c.output().unwrap();
+                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+            }
+        }
+    }
 }
