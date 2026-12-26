@@ -2733,12 +2733,15 @@ impl Supervisor {
                 .await;
         }
         let host_lost = w.assignment.host.is_some() && lost(w, exit.code);
+        // Read again: recording this exit starts the count over after a long
+        // run, and `w` is from before that.
+        let host_losses = self.worker(project, task)?.host_losses;
         let spent = match host_lost {
-            true => (w.host_losses >= self.config.max_host_losses).then(|| {
+            true => (host_losses >= self.config.max_host_losses).then(|| {
                 format!(
                     "its worker host was lost {} times in a row while it worked; its work is in \
                      its last checkpoint, and relaunching the task carries on from there",
-                    w.host_losses + 1
+                    host_losses + 1
                 )
             }),
             false => (w.recoveries >= self.config.max_recoveries).then(|| {
