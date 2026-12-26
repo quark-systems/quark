@@ -139,8 +139,18 @@ pub enum SupervisorEvent {
     /// The session check for `generation` could not tell whether its
     /// conversation still exists, so waking or recovery waits and asks
     /// again on a later tick instead of starting fresh. Recorded again
-    /// for each re-ask; cleared by the next generation.
-    ResumeCheck { generation: String },
+    /// for each re-ask; `opened` says a person opened its terminal, so
+    /// ticks keep carrying it even with no message waiting. Cleared by
+    /// the next generation or by [`SupervisorEvent::ResumeCheckDropped`].
+    ResumeCheck {
+        generation: String,
+        #[serde(default)]
+        opened: bool,
+    },
+    /// The pending session check for `generation` is no longer needed:
+    /// its message was withdrawn, or its task finished. The next check
+    /// starts a fresh window.
+    ResumeCheckDropped { generation: String },
     /// After re-asking, the session check for `generation` still could
     /// not tell, so a new conversation was started. Recorded once, in
     /// plain words in the task's log, for that generation.
@@ -169,6 +179,7 @@ impl SupervisorEvent {
             SupervisorEvent::Stalled { .. } => "stalled",
             SupervisorEvent::Parked { .. } => "parked",
             SupervisorEvent::ResumeCheck { .. } => "resume_check",
+            SupervisorEvent::ResumeCheckDropped { .. } => "resume_check_dropped",
             SupervisorEvent::ResumeUnknown { .. } => "resume_unknown",
             SupervisorEvent::Handled { .. } => "handled",
             SupervisorEvent::Released { .. } => "released",

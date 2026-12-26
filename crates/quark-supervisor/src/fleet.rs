@@ -154,6 +154,10 @@ pub struct PendingResume {
     /// Whether the log already says a new conversation was started
     /// because it still could not be told.
     pub noted: bool,
+    /// A person opened its terminal while the check was waiting, so
+    /// ticks keep carrying it even with no message waiting.
+    #[serde(default)]
+    pub opened: bool,
 }
 
 /// The worker generation currently on a task.
@@ -436,7 +440,7 @@ impl Worker {
                     });
                 }
             }
-            SupervisorEvent::ResumeCheck { generation } => {
+            SupervisorEvent::ResumeCheck { generation, opened } => {
                 if self.current.as_ref().is_some_and(|g| g.id == generation) {
                     match self
                         .resume_pending
@@ -446,6 +450,7 @@ impl Worker {
                         Some(p) => {
                             p.last_at = at;
                             p.checks += 1;
+                            p.opened |= opened;
                         }
                         None => {
                             self.resume_pending = Some(PendingResume {
@@ -454,9 +459,19 @@ impl Worker {
                                 last_at: at,
                                 checks: 1,
                                 noted: false,
+                                opened,
                             });
                         }
                     }
+                }
+            }
+            SupervisorEvent::ResumeCheckDropped { generation } => {
+                if self
+                    .resume_pending
+                    .as_ref()
+                    .is_some_and(|p| p.generation == generation)
+                {
+                    self.resume_pending = None;
                 }
             }
             SupervisorEvent::ResumeUnknown { generation } => {

@@ -257,6 +257,9 @@ impl ResumeState {
 struct ResumeDecision {
     resume: bool,
     unknown: bool,
+    /// A person opened its terminal (now, or while it waited), so the
+    /// note tells the worker to wait for their message.
+    opened: bool,
 }
 
 /// Tunables. [`Config::new`] has the defaults.
@@ -375,6 +378,10 @@ impl Config {
 
 /// How long a waiting worker idles before it is parked, by default.
 pub const PARK_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// Most session checks a "cannot tell" must be asked, spread over the
+/// window with no long break, before a new conversation is started.
+const MIN_SESSION_CHECKS: u32 = 3;
 
 /// The per-Project limit on workers running at once, read by
 /// [`Supervisor::check_restartable`] so a message or relaunch that would
@@ -3452,6 +3459,9 @@ impl Supervisor {
         let (project, task) = key;
         let w = self.worker(project, task)?;
         let state = self.state(project, task);
+        if state.is_finished() {
+            self.drop_resume_check(project, task, &w).await?;
+        }
         let active = matches!(
             state,
             TaskState::Running | TaskState::NeedsDecision | TaskState::Blocked | TaskState::Paused
@@ -3707,7 +3717,7 @@ impl Supervisor {
             on_host = self.retake_host_worktree(project, task, w).await?;
             self.bring_back_conversation(w).await;
         }
-        let Some(decision) = self.resume_decision(project, task, w).await? else {
+        let Some(decision) = self.resume_decision(project, task, w, false).await? else {
             return Ok(());
         };
         if waiting {
@@ -3898,14 +3908,35 @@ impl Supervisor {
         }
         let state = self.state(project, task);
         let waiting = w.undelivered().next().is_some();
+        // A pending check a person opened keeps its worker needed on
+        // ticks, with no message waiting and the task in review.
+        let opened_pending = w.resume_pending().is_some_and(|p| p.opened);
         let needed = opened
+            || opened_pending
             || waiting
             || matches!(
                 state,
                 TaskState::Running | TaskState::Blocked | TaskState::Paused
             );
         if state.is_finished() || !needed {
+            // No longer needed (message withdrawn, task finished): drop
+            // the pending check so the next one starts a fresh window.
+            self.drop_resume_check(project, task, &w).await?;
             return Ok(false);
+        }
+        // Remember an opening in the pending check itself, so ticks
+        // after a restart still carry it.
+        if opened && w.resume_pending().is_some_and(|p| !p.opened) {
+            let generation = w.current.as_ref().unwrap().id.clone();
+            self.record(
+                project,
+                task,
+                SupervisorEvent::ResumeCheck {
+                    generation,
+                    opened: true,
+                },
+            )
+            .await?;
         }
         // A host asleep is woken first, so its conversation can be found,
         // and the task's worktree taken again: a replaced host has lost it.
@@ -3917,7 +3948,7 @@ impl Supervisor {
             on_host = self.retake_host_worktree(project, task, &w).await?;
             self.bring_back_conversation(&w).await;
         }
-        let Some(decision) = self.resume_decision(project, task, &w).await? else {
+        let Some(decision) = self.resume_decision(project, task, &w, opened).await? else {
             return Ok(false);
         };
         if retrying {
@@ -3943,14 +3974,14 @@ impl Supervisor {
                  newest changes may be missing: check `git status` and the log. "
             }
         });
-        note.push_str(match (opened, waiting) {
+        note.push_str(match (decision.opened, waiting) {
             (true, false) => {
                 "A person opened your terminal: wait for their message and do nothing until it \
                  comes."
             }
             _ => "Read what follows and carry on.",
         });
-        tracing::info!(%project, %task, resume, opened, "waking a parked worker");
+        tracing::info!(%project, %task, resume, opened = decision.opened, "waking a parked worker");
         match self
             .launch(project, task, Cause::Wake, Some(&note), None, resume)
             .await
@@ -4099,6 +4130,27 @@ impl Supervisor {
         Ok(matches!(self.resume_state(w).await?, ResumeState::Resume))
     }
 
+    /// Drop a pending check that is no longer needed, so the next
+    /// check starts a fresh window instead of inheriting a stale one.
+    async fn drop_resume_check(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        w: &Worker,
+    ) -> Result<()> {
+        if let Some(p) = w.resume_pending() {
+            self.record(
+                project,
+                task,
+                SupervisorEvent::ResumeCheckDropped {
+                    generation: p.generation.clone(),
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// The decision to launch with, or `None` to wait for a later tick:
     /// a "cannot tell" is recorded and asked again over
     /// [`Config::session_check_window`], on [`Config::session_check_interval`]
@@ -4106,35 +4158,49 @@ impl Supervisor {
     /// an old relay decide fresh at once; present decides resume at
     /// once. The wait is a recorded [`SupervisorEvent::ResumeCheck`], so
     /// a restart of quarkd in the middle keeps the same pending check
-    /// and starts no second worker.
+    /// and starts no second worker. A fresh start needs several asks
+    /// spread over the window with no long break: if the last ask is
+    /// longer ago than the window (quarkd was down, or the need went
+    /// away and came back), the window starts again from this ask, so
+    /// one old "cannot tell" never decides fresh at once.
     async fn resume_decision(
         &self,
         project: &ProjectId,
         task: &TaskId,
         w: &Worker,
+        opened: bool,
     ) -> Result<Option<ResumeDecision>> {
+        let was_opened = w.resume_pending().is_some_and(|p| p.opened);
+        let opened = opened || was_opened;
+        let decide = |resume: bool, unknown: bool| ResumeDecision {
+            resume,
+            unknown,
+            opened,
+        };
         match self.resume_state(w).await? {
-            ResumeState::Resume => Ok(Some(ResumeDecision {
-                resume: true,
-                unknown: false,
-            })),
-            ResumeState::Fresh => Ok(Some(ResumeDecision {
-                resume: false,
-                unknown: false,
-            })),
+            ResumeState::Resume => Ok(Some(decide(true, false))),
+            ResumeState::Fresh => Ok(Some(decide(false, false))),
             ResumeState::Unknown => {
                 let Some(generation) = w.current.as_ref().map(|g| g.id.clone()) else {
-                    return Ok(Some(ResumeDecision {
-                        resume: false,
-                        unknown: false,
-                    }));
+                    return Ok(Some(decide(false, false)));
                 };
                 let now = SystemTime::now();
+                let since = |t: SystemTime| now.duration_since(t).unwrap_or_default();
                 match w.resume_pending() {
+                    Some(p) if since(p.last_at) > self.config.session_check_window => {
+                        // A long break: start the window again, fresh.
+                        self.drop_resume_check(project, task, w).await?;
+                        self.record(
+                            project,
+                            task,
+                            SupervisorEvent::ResumeCheck { generation, opened },
+                        )
+                        .await?;
+                        Ok(None)
+                    }
                     Some(p)
-                        if now
-                            .duration_since(p.first_at)
-                            .is_ok_and(|d| d >= self.config.session_check_window) =>
+                        if p.checks >= MIN_SESSION_CHECKS
+                            && since(p.first_at) >= self.config.session_check_window =>
                     {
                         if !p.noted {
                             self.record(
@@ -4144,21 +4210,16 @@ impl Supervisor {
                             )
                             .await?;
                         }
-                        Ok(Some(ResumeDecision {
-                            resume: false,
-                            unknown: true,
-                        }))
+                        Ok(Some(decide(false, true)))
                     }
-                    Some(p)
-                        if now
-                            .duration_since(p.last_at)
-                            .is_ok_and(|d| d < self.config.session_check_interval) =>
-                    {
-                        Ok(None)
-                    }
+                    Some(p) if since(p.last_at) < self.config.session_check_interval => Ok(None),
                     _ => {
-                        self.record(project, task, SupervisorEvent::ResumeCheck { generation })
-                            .await?;
+                        self.record(
+                            project,
+                            task,
+                            SupervisorEvent::ResumeCheck { generation, opened },
+                        )
+                        .await?;
                         Ok(None)
                     }
                 }

@@ -480,7 +480,13 @@ async fn a_cannot_tell_session_check_for_good_starts_fresh_and_says_so() {
     pty.kill(&first.session).await.unwrap();
     assert_eq!(sup.tick().await.unwrap().recovered, 0);
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    assert_eq!(sup.tick().await.unwrap().recovered, 1);
+    // Several asks, spread over the window, before fresh.
+    for _ in 0..10 {
+        if sup.tick().await.unwrap().recovered == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
     let new = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_ne!(new.agent_session.as_deref(), Some(id.as_str()));
     eventually("the fresh worker", async || {
@@ -3246,7 +3252,12 @@ async fn a_parked_worker_whose_check_cannot_tell_for_good_wakes_fresh() {
     sup.steer(&p, &t, "fix the failing check").await.unwrap();
     assert_eq!(sup.tick().await.unwrap().woken, 0);
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    assert_eq!(sup.tick().await.unwrap().woken, 1);
+    for _ in 0..10 {
+        if sup.tick().await.unwrap().woken == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
     let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_eq!(woken.cause, Cause::Wake);
     assert_ne!(woken.agent_session.as_deref(), Some(id.as_str()));
@@ -3258,6 +3269,219 @@ async fn a_parked_worker_whose_check_cannot_tell_for_good_wakes_fresh() {
     })
     .await;
     assert_eq!(resume_unknown_count(&env).await, 1);
+}
+
+/// Opening a paused worker's terminal while its session check cannot
+/// tell records the opening in the pending check, so ticks carry it
+/// through with no further click: readable again resumes the same id,
+/// with the "wait for their message" note.
+#[tokio::test]
+async fn opening_a_paused_worker_while_locked_resumes_when_readable() {
+    let env = Env::new();
+    let mut config = retry_config(&env, 60_000);
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let id = first.agent_session.clone().unwrap();
+    known.keep(&id);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    known.cannot_tell(true);
+    assert!(!sup.wake_now(&p, &t).await.unwrap());
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
+    assert!(sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .resume_pending()
+        .is_some_and(|p| p.opened));
+    // No message waiting and the task in review: the tick still carries it.
+    known.cannot_tell(false);
+    assert_eq!(sup.tick().await.unwrap().woken, 1);
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
+    eventually("the opened worker", async || {
+        received(&env, "t1", &woken.id).iter().any(|l| {
+            l.contains("You were stopped while you waited")
+                && l.contains("A person opened your terminal: wait for their message")
+        })
+    })
+    .await;
+    assert_eq!(resume_unknown_count(&env).await, 0);
+}
+
+/// Opening a paused worker while locked for good starts fresh once,
+/// after the limit, still with the "wait for their message" note.
+#[tokio::test]
+async fn opening_a_paused_worker_while_locked_for_good_wakes_fresh_once() {
+    let env = Env::new();
+    let mut config = retry_config(&env, 300);
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let id = first.agent_session.clone().unwrap();
+    known.keep(&id);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    known.cannot_tell(true);
+    assert!(!sup.wake_now(&p, &t).await.unwrap());
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    for _ in 0..10 {
+        if sup.tick().await.unwrap().woken == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    assert_ne!(woken.agent_session.as_deref(), Some(id.as_str()));
+    eventually("the fresh opened worker", async || {
+        received(&env, "t1", &woken.id)
+            .iter()
+            .any(|l| l.contains("A person opened your terminal: wait for their message"))
+    })
+    .await;
+    assert_eq!(resume_unknown_count(&env).await, 1);
+}
+
+/// A pending check whose last ask is longer ago than the window
+/// (quarkd down, scaled here) starts the window again: several asks
+/// before fresh, never one stale "cannot tell".
+#[tokio::test]
+async fn a_stale_pending_check_starts_its_window_again() {
+    let env = Env::new();
+    let mut config = retry_config(&env, 300);
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let id = first.agent_session.clone().unwrap();
+    known.keep(&id);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    known.cannot_tell(true);
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().woken, 0);
+    // Steer itself asks once, then the tick again.
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.resume_pending().unwrap().checks,
+        2
+    );
+    // Longer than the window since the last ask: the next tick restarts
+    // the window instead of starting fresh.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(sup.tick().await.unwrap().woken, 0);
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.resume_pending().unwrap().checks,
+        1
+    );
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
+    // Several asks over a fresh window, then fresh.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    for _ in 0..10 {
+        if sup.tick().await.unwrap().woken == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_ne!(woken.agent_session.as_deref(), Some(id.as_str()));
+    assert_eq!(resume_unknown_count(&env).await, 1);
+}
+
+/// A pending check whose message is withdrawn is dropped; a new
+/// message later starts a full window again.
+#[tokio::test]
+async fn a_withdrawn_message_drops_the_pending_check() {
+    let env = Env::new();
+    let mut config = retry_config(&env, 300);
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let id = first.agent_session.clone().unwrap();
+    known.keep(&id);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    known.cannot_tell(true);
+    let steer_id = sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().woken, 0);
+    assert!(sup.task(&p, &t).unwrap().1.resume_pending().is_some());
+    sup.withdraw(&p, &t, &steer_id).await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().woken, 0);
+    assert!(sup.task(&p, &t).unwrap().1.resume_pending().is_none());
+    // A new message much later gets a full window again, not the stale one.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    sup.steer(&p, &t, "try again").await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().woken, 0);
+    // Steer itself asks once, then the tick again: a fresh window, still
+    // parked, not fresh.
+    assert!(sup.task(&p, &t).unwrap().1.resume_pending().is_some());
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
+    known.cannot_tell(false);
+    assert_eq!(sup.tick().await.unwrap().woken, 1);
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
+    assert_eq!(resume_unknown_count(&env).await, 0);
 }
 
 #[tokio::test]
@@ -3486,7 +3710,12 @@ async fn a_session_id_worker_on_a_worker_host_starts_fresh_after_a_cannot_tell_w
         pty.kill(&first.session).await.unwrap();
         assert_eq!(sup.tick().await.unwrap().recovered, 0, "{marker}");
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        assert_eq!(sup.tick().await.unwrap().recovered, 1, "{marker}");
+        for _ in 0..10 {
+            if sup.tick().await.unwrap().recovered == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        }
         let new = sup.task(&p, &t).unwrap().1.current.unwrap();
         assert_ne!(new.agent_session.as_deref(), Some(id.as_str()), "{marker}");
         eventually("the fresh worker", async || {
