@@ -690,6 +690,26 @@ def stage_quark_source(dest: Path) -> None:
     (dest / ".quark-build").write_text(quark_build() + "\n")
 
 
+# For a small, short-lived machine such as a GitHub runner (.github/workflows/kind.yml). QUARK_K8S_BUILDER names a
+# buildx builder that pushes straight to the local registry, so Docker keeps no second copy of a 10 GB image.
+# QUARK_K8S_CACHE_FROM is the registry cache the images workflow writes, <prefix>:<image>-<arch>.
+BUILDER = os.environ.get("QUARK_K8S_BUILDER")
+BUILD_CACHE = os.environ.get("QUARK_K8S_CACHE_FROM")
+
+
+def build_output(image: str, arch: str) -> list[str]:
+    """buildx options for where a build goes and what it may reuse."""
+    where = ["--builder", BUILDER, "--provenance=false", "--push"] if BUILDER else ["--load"]
+    return where + (
+        ["--cache-from", f"type=registry,ref={BUILD_CACHE}:{image}-{arch}"] if BUILD_CACHE else []
+    )
+
+
+def os_patches() -> str:
+    """The images workflow's OS_PATCHES, the ISO week: the cached apt layer is only reused under the same value."""
+    return time.strftime("%G-W%V", time.gmtime())
+
+
 def workspace_image(env: dict, name: str, version: str) -> str:
     """Return a digest-pinned image in the kind registry for the selected workspace target."""
     repo = f"workspace/{name}"
@@ -721,13 +741,14 @@ def workspace_image(env: dict, name: str, version: str) -> str:
                     f"linux/{arch}",
                     "--target",
                     name,
-                    "--load",
+                    *build_output("workspace", arch),
                     "--build-context",
                     f"quark-src={staged}",
                     "--build-arg",
                     f"QUARK_COMMIT={commit}",
                     "--build-arg",
                     "QUARK_REF=checkout",
+                    *(["--build-arg", f"OS_PATCHES={os_patches()}"] if BUILD_CACHE else []),
                     "-f",
                     str(CONTAINERFILE),
                     "-t",
@@ -736,7 +757,8 @@ def workspace_image(env: dict, name: str, version: str) -> str:
                 ],
                 env=env,
             )
-        run(["docker", "push", "-q", destination], env=env)
+        if not BUILDER:
+            run(["docker", "push", "-q", destination], env=env)
 
     digest = registry_digest(repo, tag) or sys.exit(f"{destination} missing from the local registry")
     return f"{REGISTRY}/{repo}@{digest}"
@@ -1337,11 +1359,12 @@ def push_quark_control(env: dict) -> str:
     with tempfile.TemporaryDirectory(prefix="quark-src-") as staged:
         stage_quark_source(Path(staged))
         run(
-            ["docker", "buildx", "build", "--platform", f"linux/{arch}", "--load",
+            ["docker", "buildx", "build", "--platform", f"linux/{arch}", *build_output("quark-control", arch),
              "-f", str(Path(staged) / "deploy/aws/control/Dockerfile"), "-t", image, staged],
             env=env,
         )  # fmt: skip
-    run(["docker", "push", "-q", image], env=env)
+    if not BUILDER:
+        run(["docker", "push", "-q", image], env=env)
     return image
 
 
