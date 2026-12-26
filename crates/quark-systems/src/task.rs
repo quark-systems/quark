@@ -140,27 +140,27 @@ pub struct Task {
     /// Absent while it is not parked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_at: Option<String>,
-    /// A non-fatal launch warning for the current worker, such as a
+    /// Non-fatal launch warnings for the current worker, such as a
     /// harness that may stop to ask before work outside its worktree,
-    /// or a prepare being retried. Absent while the launch had none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warning: Option<String>,
-    /// What the warning is: a launch that started but may pause, or a
-    /// prepare being retried before any worker started. Absent with
-    /// `warning`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warning_kind: Option<WarningKind>,
+    /// a prepare being retried, or OpenCode without Quark's tools. A
+    /// launch can carry more than one. Empty while the launch had none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<TaskWarning>,
     pub created_at: String,
     pub updated_at: String,
 }
 
 /// What a task's launch warning is about: the worker started but may
-/// pause, or a prepare is being retried before any worker started.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+/// pause, a prepare is being retried before any worker started, or
+/// OpenCode started without Quark's tools.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WarningKind {
+    #[default]
     Launch,
     Retry,
+    #[serde(rename = "opencode_config")]
+    OpenCodeConfig,
 }
 
 impl WarningKind {
@@ -168,6 +168,7 @@ impl WarningKind {
         match self {
             WarningKind::Launch => "launch",
             WarningKind::Retry => "retry",
+            WarningKind::OpenCodeConfig => "opencode_config",
         }
     }
 
@@ -175,9 +176,18 @@ impl WarningKind {
         match s {
             "launch" => Some(WarningKind::Launch),
             "retry" => Some(WarningKind::Retry),
+            "opencode_config" => Some(WarningKind::OpenCodeConfig),
             _ => None,
         }
     }
+}
+
+/// One non-fatal launch warning for the current worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TaskWarning {
+    pub reason: String,
+    #[serde(default)]
+    pub kind: WarningKind,
 }
 
 /// A steering message for a task's worker.

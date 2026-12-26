@@ -23,7 +23,7 @@ use quark_worker::{Recorder, StatusFile, WorkerIdentity};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::events::{Assignment, Cause, SupervisorEvent};
-use crate::fleet::{is_worker_message, Fleet, Generation, Worker};
+use crate::fleet::{is_worker_message, Fleet, Generation, WarningKind, Worker};
 use crate::launch::{self, WorkerUrls};
 use crate::prompt::{self, Prompt};
 use crate::pull_requests::{self, Claimed, PullRequestLookup, TaskWork};
@@ -1295,9 +1295,14 @@ impl Supervisor {
         // brief's Enter means "No, exit". A brief is confirmed by the busy
         // hook only when that hook can reach quarkd; otherwise waiting for
         // it always times out.
-        // Non-fatal launch warnings (local launches only), recorded on the
-        // task once the worker has started.
-        let mut warnings: Vec<String> = Vec::new();
+        // Non-fatal launch warnings, recorded on the task once the worker
+        // has started. A plan warning (OpenCode without Quark's tools) is
+        // recorded for local and worker-host launches alike; local
+        // launch_warnings follow it.
+        let mut warnings: Vec<(String, WarningKind)> = Vec::new();
+        if let Some(reason) = plan.warning.clone() {
+            warnings.push((reason, plan.warning_kind));
+        }
         let reach = match &place {
             Some(p) => match p.prepare(&manifest, &worktree.path, &plan.env).await {
                 Ok(reach) => reach,
@@ -1364,6 +1369,7 @@ impl Supervisor {
                                         "Trying again: {cause} (try {attempt} of {MAX_PREPARE_RETRIES})"
                                     ),
                                     attempt: Some(attempt),
+                                    kind: WarningKind::Retry,
                                 },
                             )
                             .await?;
@@ -1372,11 +1378,16 @@ impl Supervisor {
                     }
                     return Err(LaunchError::PrepareFailed(cause));
                 }
-                warnings =
+                let launch_warnings =
                     quark_harness::launch_warnings(&manifest, self.config.agent_home.as_deref());
-                for warning in &warnings {
+                for warning in &launch_warnings {
                     tracing::warn!(%project, %task, harness = %manifest.id, "{warning}");
                 }
+                warnings.extend(
+                    launch_warnings
+                        .into_iter()
+                        .map(|w| (w, WarningKind::Launch)),
+                );
                 quark_harness::hooks_reach_quark(
                     &manifest,
                     &plan.env,
@@ -1480,7 +1491,7 @@ impl Supervisor {
             },
         )
         .await?;
-        for reason in warnings {
+        for (reason, kind) in warnings {
             self.record(
                 project,
                 task,
@@ -1488,6 +1499,7 @@ impl Supervisor {
                     generation: generation.clone(),
                     reason,
                     attempt: None,
+                    kind,
                 },
             )
             .await?;

@@ -36,7 +36,7 @@ import { BeadText } from "../ui/BeadText";
 import { Discuss } from "../components/sidechat/ChatsPanel";
 import { WaitingForQuark } from "../ui/QuarkLoader";
 import { onCluster } from "../cloud";
-import { taskWarning } from "../taskWarning";
+import { taskWarnings } from "../taskWarning";
 
 /** How the worker sits in the project panel: `expanded` gives it the full width; `onExpand` toggles that. */
 type Fit = { expanded: boolean; onExpand: (expanded: boolean) => void };
@@ -71,13 +71,15 @@ function ExpandButton({ fit }: { fit: Fit }) {
   );
 }
 
-/** A launch warning under the task's state: the worker started, but may pause. */
+/** Launch warnings under the task's state: the worker started, but may pause. */
 function TaskWarning({ task }: { task: Task }) {
-  const warning = taskWarning(task);
-  if (!warning) return null;
+  const warnings = taskWarnings(task);
+  if (!warnings.length) return null;
   return (
     <div className="px-3 pb-2">
-      <Banner tone="warn" testid="worker-warning" title={warning.title}>{warning.body}</Banner>
+      {warnings.map((warning) => (
+        <Banner key={warning.title + warning.body} tone="warn" testid="worker-warning" title={warning.title}>{warning.body}</Banner>
+      ))}
     </div>
   );
 }

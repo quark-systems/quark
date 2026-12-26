@@ -1637,6 +1637,78 @@ async fn an_opencode_worker_on_a_worker_host_keeps_the_hosts_configuration() {
     }
 }
 
+#[tokio::test]
+async fn an_opencode_worker_host_warning_is_recorded_and_clears_on_a_good_launch() {
+    for markers in [
+        vec!["opencode-config-content", "opencode-config-file"],
+        vec!["opencode-config-unknown"],
+        vec!["opencode-config-lost"],
+    ] {
+        let mut env = Env::new();
+        let config = opencode_agent(&mut env);
+        let there = env.dir.path().join("there");
+        std::fs::create_dir_all(&there).unwrap();
+        for m in &markers {
+            std::fs::write(there.join(m), "").unwrap();
+        }
+        let sup = env
+            .supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await
+            .with_hosts(Arc::new(HereAsThere {
+                root: there.clone(),
+                reads: Arc::default(),
+            }));
+        let mut req = env.request("t1");
+        req.assignment.harness = "opencode".into();
+        req.assignment.effort = None;
+        req.assignment.host = Some(quark_core::HostId::from("m1"));
+        let g = sup.spawn(req).await.unwrap().current.unwrap();
+        let (p, t) = ids("t1");
+        let worker = sup.task(&p, &t).unwrap().1;
+        let warnings = worker
+            .warnings()
+            .into_iter()
+            .map(|w| (w.kind, w.reason.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(warnings.len(), 1, "{markers:?}");
+        assert_eq!(
+            warnings[0].0,
+            quark_supervisor::WarningKind::OpenCodeConfig,
+            "{markers:?}"
+        );
+        assert!(
+            warnings[0].1.contains("OPENCODE_CONFIG_CONTENT"),
+            "{:?}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].1.contains("OPENCODE_CONFIG"),
+            "{:?}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].1.contains("may not notice"),
+            "{:?}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].1.contains("no Quark tools"),
+            "{:?}",
+            warnings[0]
+        );
+        // A later launch that gets Quark's tools clears it.
+        for m in &markers {
+            std::fs::remove_file(there.join(m)).unwrap();
+        }
+        sup.relaunch(&p, &t, quark_supervisor::Relaunch::default())
+            .await
+            .unwrap();
+        let next = sup.task(&p, &t).unwrap().1;
+        assert_ne!(next.current.as_ref().unwrap().id, g.id);
+        assert!(next.warnings().is_empty(), "{markers:?}");
+    }
+}
+
 /// The plugin's signals drive an OpenCode worker's state, and a message sent
 /// while it works and one sent while it is idle each arrive once.
 #[tokio::test]

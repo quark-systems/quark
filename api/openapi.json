@@ -27251,23 +27251,12 @@
           "updated_at": {
             "type": "string"
           },
-          "warning": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "A non-fatal launch warning for the current worker, such as a\nharness that may stop to ask before work outside its worktree,\nor a prepare being retried. Absent while the launch had none."
-          },
-          "warning_kind": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/WarningKind",
-                "description": "What the warning is: a launch that started but may pause, or a\nprepare being retried before any worker started. Absent with\n`warning`."
-              },
-              {
-                "type": "null"
-              }
-            ]
+          "warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaskWarning"
+            },
+            "description": "Non-fatal launch warnings for the current worker, such as a\nharness that may stop to ask before work outside its worktree,\na prepare being retried, or OpenCode without Quark's tools. A\nlaunch can carry more than one. Empty while the launch had none."
           }
         }
       },
@@ -27653,6 +27642,21 @@
           "cancelled",
           "unknown"
         ]
+      },
+      "TaskWarning": {
+        "type": "object",
+        "description": "One non-fatal launch warning for the current worker.",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/WarningKind"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
       },
       "TeamWork": {
         "type": "object",
@@ -29296,10 +29300,11 @@
       },
       "WarningKind": {
         "type": "string",
-        "description": "What a task's launch warning is about: the worker started but may\npause, or a prepare is being retried before any worker started.",
+        "description": "What a task's launch warning is about: the worker started but may\npause, a prepare is being retried before any worker started, or\nOpenCode started without Quark's tools.",
         "enum": [
           "launch",
-          "retry"
+          "retry",
+          "opencode_config"
         ]
       },
       "WorkerSummary": {

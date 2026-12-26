@@ -169,6 +169,11 @@ pub enum SupervisorEvent {
         reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attempt: Option<u32>,
+        /// What the warning is about, for the app's title; older events
+        /// without it read as a launch warning (a retry still carries
+        /// `attempt`).
+        #[serde(default)]
+        kind: crate::fleet::WarningKind,
     },
     /// The task's worktree was given back (or kept, with unlanded work).
     Released { outcome: ReturnOutcome },

@@ -128,6 +128,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0080_pull_request_leftovers", additive),
     migration!("0081_task_warning", additive),
     migration!("0082_merge_tells", additive),
+    migration!("0083_task_warnings", additive),
 ];
 
 /// The schema version a fully migrated database has.
@@ -264,6 +265,66 @@ mod tests {
             recorded_min_reader(&conn).unwrap(),
             Some(SCHEMA_VERSION + 1)
         );
+    }
+
+    #[test]
+    fn task_warnings_migration_carries_the_old_warning_and_keeps_its_columns() {
+        // The schema before this branch's migration: 0082, the last one
+        // before `warnings` (0083).
+        const BEFORE: usize = 82;
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, m) in MIGRATIONS.iter().take(BEFORE).enumerate() {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(m.sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        conn.execute(
+            "INSERT INTO projects (id, name, created_at, updated_at) VALUES ('p', 'P', 't', 't')",
+            [],
+        )
+        .unwrap();
+        let insert = |id: &str, warning: &str, kind: Option<&str>| {
+            conn.execute(
+                "INSERT INTO tasks (id, project_id, engine_id, title, state, created_at, updated_at, warning, warning_kind)
+                 VALUES (?1, 'p', ?1, 'T', 'running', 't', 't', ?2, ?3)",
+                rusqlite::params![id, warning, kind],
+            )
+            .unwrap()
+        };
+        insert("retry", "Trying again: busy (try 2 of 5)", Some("retry"));
+        insert("unkind", "may pause", None);
+        migrate(&mut conn).unwrap();
+        assert_eq!(usable_version(&conn).unwrap(), SCHEMA_VERSION);
+
+        let warnings = |id: &str| -> serde_json::Value {
+            let raw: String = conn
+                .query_row("SELECT warnings FROM tasks WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        assert_eq!(
+            warnings("retry"),
+            serde_json::json!([{"reason": "Trying again: busy (try 2 of 5)", "kind": "retry"}])
+        );
+        // A warning stored without a kind reads as a launch warning.
+        assert_eq!(
+            warnings("unkind"),
+            serde_json::json!([{"reason": "may pause", "kind": "launch"}])
+        );
+        // The old columns still exist and can be selected, now empty: an
+        // older quarkd on this database shows no stale warning.
+        let (warning, kind): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT warning, warning_kind FROM tasks WHERE id = 'retry'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((warning, kind), (None, None));
     }
 
     #[test]
