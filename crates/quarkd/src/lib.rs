@@ -25,6 +25,7 @@ pub mod compaction;
 pub mod compat;
 pub mod config;
 pub mod connections_cli;
+pub mod conversations;
 pub mod coordinator_agy;
 pub mod coordinator_commands;
 pub mod coordinator_hands;

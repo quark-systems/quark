@@ -1726,6 +1726,24 @@ impl Store {
         })
     }
 
+    /// When `source`'s log was last read further.
+    pub fn transcript_read_at(
+        &self,
+        source: &TranscriptSource,
+    ) -> Result<Option<time::OffsetDateTime>> {
+        let at: Option<String> = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT updated_at FROM transcript_index WHERE source = ?1",
+                [source.key()],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })?;
+        Ok(at.and_then(|t| {
+            time::OffsetDateTime::parse(&t, &time::format_description::well_known::Rfc3339).ok()
+        }))
+    }
+
     /// Transcript entries already projected for `source`, oldest first, at
     /// most `limit`: those with event `seq > after`, or with no `after` the
     /// newest `limit` (what a chat shows when it opens).

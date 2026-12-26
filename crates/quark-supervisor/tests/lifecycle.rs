@@ -1667,14 +1667,24 @@ impl quark_supervisor::HostPlace for HereAsThere {
         Ok(())
     }
 
-    /// Every worker there has logged its conversation.
+    /// Every worker there has logged its conversation, until the host loses
+    /// them (`conversations-lost`).
     async fn has_conversation(
         &self,
         _: &quark_core::HarnessManifest,
         _: &std::path::Path,
         _: Option<std::time::SystemTime>,
     ) -> quark_core::Result<bool> {
-        Ok(true)
+        Ok(!self.root.join("conversations-lost").exists())
+    }
+
+    async fn restore_conversation(
+        &self,
+        _: &quark_core::HarnessManifest,
+        _: &std::path::Path,
+        _: Option<std::time::SystemTime>,
+    ) -> quark_core::Result<bool> {
+        Ok(std::fs::remove_file(self.root.join("conversations-lost")).is_ok())
     }
 
     async fn prepare(
@@ -1960,6 +1970,7 @@ async fn a_parked_worker_whose_host_lost_its_worktree_wakes_in_it_restored() {
     .await;
     // The host is replaced while the worker is parked: its clone is gone.
     std::fs::remove_dir_all(&wt).unwrap();
+    std::fs::write(there.join("conversations-lost"), "").unwrap();
     sup.steer(&p, &t, "fix the conflict").await.unwrap();
     assert!(
         wt.is_dir(),
@@ -1970,6 +1981,7 @@ async fn a_parked_worker_whose_host_lost_its_worktree_wakes_in_it_restored() {
     eventually("woken in its worktree", async || {
         let got = std::fs::read_to_string(woken.dir.join("received")).unwrap_or_default();
         got.lines().any(|l| l == "- fix the conflict")
+            && got.lines().any(|l| l == "args: --continue")
     })
     .await;
     for _ in 0..3 {
@@ -1984,6 +1996,7 @@ async fn a_parked_worker_whose_host_lost_its_worktree_wakes_in_it_restored() {
 async fn losing_its_host_again_and_again_does_not_fail_a_worker() {
     let env = Env::new();
     let pty = Arc::new(PtySupervisor::new());
+    let lost = env.dir.path().join("there/conversations-lost");
     let sup = env
         .supervisor(pty.clone())
         .await
@@ -2000,6 +2013,7 @@ async fn losing_its_host_again_and_again_does_not_fail_a_worker() {
         let g = sup.task(&p, &t).unwrap().1.current.unwrap();
         pty.kill(&g.session).await.unwrap();
         std::fs::remove_dir_all(&wt).unwrap();
+        std::fs::write(&lost, "").unwrap();
         eventually("relaunched", async || {
             sup.tick().await.unwrap();
             sup.task(&p, &t).unwrap().1.current.unwrap().id != g.id
@@ -2009,6 +2023,7 @@ async fn losing_its_host_again_and_again_does_not_fail_a_worker() {
         assert_eq!(record.state, TaskState::Running);
         assert_eq!((w.host_losses, w.recoveries), (n, 0));
         assert!(wt.is_dir(), "its worktree is taken again");
+        assert!(!lost.exists(), "its conversation is put back");
     }
 }
 

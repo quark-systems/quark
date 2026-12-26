@@ -65,6 +65,18 @@ pub trait HostPlace: Send + Sync {
     /// Remove `path` on the host; absent is fine.
     async fn remove(&self, path: &Path) -> Result<()>;
 
+    /// Put back the conversation of the stopped worker in `cwd`, from its
+    /// copy off the host, if the host lost it since `since` (it was
+    /// replaced, or came back as it was earlier). Returns whether it did.
+    async fn restore_conversation(
+        &self,
+        _manifest: &HarnessManifest,
+        _cwd: &Path,
+        _since: Option<std::time::SystemTime>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Whether the harness has logged a conversation in `cwd` on the host
     /// at or after `since`, as [`crate::Conversations`] reads this machine,
     /// so a worker there can resume it. A host that cannot tell says no.

@@ -78,6 +78,10 @@ pub struct HostWorktree {
     pub path: PathBuf,
     /// When its worker's last turn ended, while it is not in one.
     pub rested_at: Option<SystemTime>,
+    /// The harness its worker runs, or last ran.
+    pub harness: String,
+    /// When the task took the worktree.
+    pub taken_at: Option<SystemTime>,
 }
 
 /// How a generation ended, for [`Supervisor::recover_worker`]: its exit
@@ -639,6 +643,12 @@ impl Supervisor {
                         .as_ref()
                         .filter(|g| !g.in_turn)
                         .and_then(|g| g.last_turn_at),
+                    harness: w
+                        .current
+                        .as_ref()
+                        .map_or(&w.assignment.harness, |g| &g.harness)
+                        .to_string(),
+                    taken_at: w.worktree_at,
                 })
             })
             .collect()
@@ -2762,6 +2772,7 @@ impl Supervisor {
                 return Ok(());
             }
         }
+        self.bring_back_conversation(w).await;
         let resume = self.resumable(w).await;
         let what = if resume {
             "the same conversation, resumed"
@@ -2935,6 +2946,7 @@ impl Supervisor {
         // A host asleep is woken first, so its conversation can be found,
         // and the task's worktree taken again: a replaced host has lost it.
         let on_host = self.retake_host_worktree(project, task, &w).await?;
+        self.bring_back_conversation(&w).await;
         let resume = self.resumable(&w).await;
         let mut note = String::from("You were stopped while you waited, to free resources. ");
         note.push_str(match (resume, on_host) {
@@ -2960,6 +2972,39 @@ impl Supervisor {
         self.launch(project, task, Cause::Wake, Some(&note), None, resume)
             .await?;
         Ok(true)
+    }
+
+    /// Put a stopped worker's conversation back on its worker host, if the
+    /// host lost it. Without it the worker starts a new session.
+    async fn bring_back_conversation(&self, w: &Worker) {
+        let (Some(h), Some(worktree)) = (&w.assignment.host, &w.worktree) else {
+            return;
+        };
+        let harness = w
+            .current
+            .as_ref()
+            .map_or(&w.assignment.harness, |g| &g.harness);
+        let (Some(m), Some(place)) = (
+            self.manifests.resolve(harness),
+            self.hosts.as_ref().and_then(|hs| hs.connected(h)),
+        ) else {
+            return;
+        };
+        if !m.launch.can_resume() {
+            return;
+        }
+        match place
+            .restore_conversation(m, &worktree.path, w.worktree_at)
+            .await
+        {
+            Ok(true) => {
+                tracing::info!(task = %w.task, host = %h, "put the worker's conversation back on its host")
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(task = %w.task, host = %h, error = %e, "could not put the worker's conversation back on its host")
+            }
+        }
     }
 
     /// Whether the worker's next generation can continue its conversation:
