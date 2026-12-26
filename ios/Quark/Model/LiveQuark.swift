@@ -61,7 +61,7 @@ final class LiveQuark {
         self.cloud = cloud
         self.files = files
         cache = files.read(Cache.self, Files.name("cache", home)) ?? Cache()
-        let route = Route(control: home.control, runtime: home.runtime, cloud: cloud)
+        let route = Route(home: home, cloud: cloud)
         outbox = Outbox(file: files.dir.appending(path: Files.name("outbox", home))) { out in
             guard let client = await route.client else { throw URLError(.cannotFindHost) }
             try await client.deliver(out)
@@ -70,23 +70,22 @@ final class LiveQuark {
         outbox.onDelivered = { [weak self] out in self?.delivered(out) }
     }
 
-    /// How to reach the runtime; shared with the outbox, which outlives a change of it.
+    /// How to reach this Quark; shared with the outbox, which outlives a change of it.
     actor Route {
-        let control: String
-        private var runtime: CloudRuntime?
+        private var home: Home
         let cloud: QuarkCloud
 
-        init(control: String, runtime: CloudRuntime?, cloud: QuarkCloud) {
-            self.control = control
-            self.runtime = runtime
+        init(home: Home, cloud: QuarkCloud) {
+            self.home = home
             self.cloud = cloud
         }
 
-        func set(_ r: CloudRuntime?) { runtime = r }
+        func set(_ home: Home) { self.home = home }
 
         var client: QuarkClient? {
-            guard let runtime, let address = runtime.address, let base = URL(string: address), base.scheme != nil else { return nil }
-            let control = self.control, cloud = self.cloud, id = runtime.id
+            if home.isDirect { return URL(string: home.control).map { QuarkClient(base: $0) } }
+            guard let runtime = home.runtime, let address = runtime.address, let base = URL(string: address), base.scheme != nil else { return nil }
+            let control = home.control, cloud = self.cloud, id = runtime.id
             return QuarkClient(base: base, bearer: { try await cloud.clusterToken(control, cluster: id).token })
         }
     }
@@ -155,7 +154,7 @@ final class LiveQuark {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         if case let .decision(id) = target, let old = answer(to: id) { outbox.discard(old.id) }
-        let out = Outgoing(target, text: text, by: home.user.name)
+        let out = Outgoing(target, text: text, by: home.user?.name)
         outbox.send(out)
         lastTouch = Date()
         return out.id
@@ -233,7 +232,7 @@ final class LiveQuark {
 
     /// Keeps this Quark awake only for someone who is looking at it.
     private func sayInUse() async {
-        guard phase == .live, Date().timeIntervalSince(lastTouch) < 600 else { return }
+        guard !home.isDirect, phase == .live, Date().timeIntervalSince(lastTouch) < 600 else { return }
         try? await client.inUse()
     }
 
@@ -272,6 +271,11 @@ final class LiveQuark {
             }
             self.follower = nil
             if Task.isCancelled { return }
+            if end == .signedOut, home.isDirect {
+                phase = .offline("This address asks for a sign-in the app can't give")
+                await pause(30)
+                continue
+            }
             if end == .signedOut {
                 // Its own token was refused; Quark Cloud has the last word on the sign-in.
                 do {
@@ -296,7 +300,7 @@ final class LiveQuark {
         while !Task.isCancelled {
             await pause(60)
             // Cut short: it was woken, or the network or the app came back.
-            if nap?.isCancelled == true { return }
+            if nap?.isCancelled == true || home.isDirect { return }
             await readCloud()
             if phase == .signedOut || cache.states.contains(where: { $0.activity == "working" }) { return }
         }
@@ -355,17 +359,18 @@ final class LiveQuark {
 
     /// The Projects' states, which Quark Cloud knows while this Quark sleeps.
     private func readCloud() async {
+        guard let org = home.org, let user = home.user else { return }
         do {
             if home.runtime?.address == nil || home.runtime?.status != "active" {
-                let runtime = try await cloud.runtime(home.control, org: home.org.id, of: home.user.id)
+                let runtime = try await cloud.runtime(home.control, org: org.id, of: user.id)
                 if runtime != home.runtime {
                     home.runtime = runtime
                     onHomeChanged?(home)
-                    await route.set(runtime)
+                    await route.set(home)
                 }
             }
             guard let runtime = home.runtime else { return }
-            cache.states = try await cloud.projects(home.control, org: home.org.id, runtime: runtime.id)
+            cache.states = try await cloud.projects(home.control, org: org.id, runtime: runtime.id)
         } catch CloudError.signedOut, CloudError.notSignedIn {
             phase = .signedOut
         } catch {

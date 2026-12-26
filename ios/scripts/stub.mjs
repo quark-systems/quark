@@ -1,6 +1,7 @@
 // A Quark Cloud and one runtime behind it, made up, for the UI tests: enough of
 // crates/quark-control and quarkd's /v1 to sign in, read Projects, answer, chat and sleep.
 //   node ios/scripts/stub.mjs [port]
+// The same Quark answers without a sign-in under /direct, as one at its own address does.
 // Every request must carry its token in a header; one in a URL is refused.
 import { createHash } from "node:crypto";
 import http from "node:http";
@@ -151,8 +152,8 @@ async function cloud(req, res, path) {
   refuse(res, 404, "not_found", "no such path");
 }
 
-async function runtime(req, res, path, query) {
-  if (req.headers.authorization !== "Bearer stub-runtime") return refuse(res, 401, "unauthorized", "a token is required");
+async function runtime(req, res, path, query, direct) {
+  if (!direct && req.headers.authorization !== "Bearer stub-runtime") return refuse(res, 401, "unauthorized", "a token is required");
   if (path === "/_gateway/active") return send(res, 204);
   if (!awake) {
     if (req.headers["x-quark-wake"] !== "1") return refuse(res, 503, "asleep", "Quark is asleep.", { "x-quark-workspace-asleep": "1" });
@@ -242,11 +243,11 @@ const server = http.createServer((req, res) => {
     for (const s of sockets) s.destroy();
     return send(res, 204);
   }
-  const m = /^\/dp\/dp_1(\/.*)$/.exec(u.pathname);
-  (m ? runtime(req, res, m[1], u.searchParams) : cloud(req, res, u.pathname)).catch((e) => refuse(res, 500, "stub", String(e)));
+  const m = /^\/(dp\/dp_1|direct)(\/.*)$/.exec(u.pathname);
+  (m ? runtime(req, res, m[2], u.searchParams, m[1] === "direct") : cloud(req, res, u.pathname)).catch((e) => refuse(res, 500, "stub", String(e)));
 });
 server.on("upgrade", (req, socket) => {
-  if (!awake || req.headers.authorization !== "Bearer stub-runtime") return socket.destroy();
+  if (!awake || (!req.url.startsWith("/direct/") && req.headers.authorization !== "Bearer stub-runtime")) return socket.destroy();
   const accept = createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   sockets.add(socket);
