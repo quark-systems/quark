@@ -254,8 +254,10 @@ pub fn wire(
         (FILE_ENV, file.to_string_lossy().into_owned())
     } else {
         return Some(Err(format!(
-            "{CONTENT_ENV} and {FILE_ENV} are both set, so OpenCode starts without Quark's tools \
-             and turn signals; the worker reports through its status file"
+            "{CONTENT_ENV} and {FILE_ENV} are both set, so OpenCode started without Quark's \
+             tools. The worker can still do its work, but it cannot use Quark's tools, and \
+             Quark may not notice when it is busy or done. Unset one of these variables, then \
+             start the worker again."
         )));
     };
     Some(Ok(Wiring {
@@ -355,7 +357,8 @@ mod tests {
         assert_eq!(w.env.keys().collect::<Vec<_>>(), [CONTENT_ENV]);
 
         let err = wired(&theirs, &[FILE_ENV]).unwrap_err();
-        assert!(err.contains("status file"), "{err}");
+        assert!(err.contains("both set"), "{err}");
+        assert!(err.contains("may not notice"), "{err}");
         assert!(!err.contains("a/b"), "{err}");
     }
 

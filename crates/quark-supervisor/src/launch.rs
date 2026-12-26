@@ -88,9 +88,10 @@ pub struct Plan {
     /// Files the command line or the environment names, to write before the
     /// agent starts.
     pub files: Vec<(PathBuf, String)>,
-    /// Why the worker starts without Quark's tools, when it has to; for the
-    /// log.
+    /// Why the worker starts without Quark's tools, when it has to.
     pub warning: Option<String>,
+    /// What `warning` is about.
+    pub warning_kind: crate::fleet::WarningKind,
 }
 
 /// What a generation is launched with.
@@ -211,11 +212,17 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
         ));
     }
     let mut warning = None;
+    let mut warning_kind = crate::fleet::WarningKind::Launch;
     if i.urls.is_some() && i.config_unknown && quark_harness::opencode::is_opencode(m) {
+        warning_kind = crate::fleet::WarningKind::OpenCodeConfig;
         warning = Some(format!(
-            "could not tell whether {} or {} is set on this worker host, so OpenCode \
-             starts without Quark's tools and turn signals; the worker reports through its status file",
-            quark_harness::opencode::CONTENT_ENV, quark_harness::opencode::FILE_ENV
+            "Quark could not tell whether {} or {} is set on this worker host, so OpenCode \
+             started without Quark's tools. The worker can still do its work, but it cannot \
+             use Quark's tools, and Quark may not notice when it is busy or done. Check \
+             whether both variables are set on the worker host; if they are, unset one, then \
+             start the worker again.",
+            quark_harness::opencode::CONTENT_ENV,
+            quark_harness::opencode::FILE_ENV
         ));
     } else if i.urls.is_some() {
         match quark_harness::opencode::wire(m, &worker_dir, &env, i.inherited) {
@@ -223,7 +230,10 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
                 env.extend(w.env);
                 files.extend(w.files);
             }
-            Some(Err(why)) => warning = Some(why),
+            Some(Err(why)) => {
+                warning_kind = crate::fleet::WarningKind::OpenCodeConfig;
+                warning = Some(why);
+            }
             None => {}
         }
     }
@@ -242,6 +252,7 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
         type_brief,
         files,
         warning,
+        warning_kind,
     })
 }
 
@@ -602,7 +613,17 @@ mod tests {
         let inherited = BTreeSet::from(inherited);
         i.inherited = &inherited;
         let p = plan(&i).unwrap();
-        assert!(p.warning.unwrap().contains("status file"));
+        let warning = p.warning.clone().unwrap();
+        assert!(warning.contains("both set"), "{warning}");
+        assert!(warning.contains("OPENCODE_CONFIG_CONTENT"), "{warning}");
+        assert!(warning.contains("OPENCODE_CONFIG"), "{warning}");
+        assert!(warning.contains("may not notice"), "{warning}");
+        assert!(warning.contains("Unset one"), "{warning}");
+        assert!(
+            !warning.contains("a/b") && !warning.contains("secret"),
+            "{warning}"
+        );
+        assert_eq!(p.warning_kind, crate::fleet::WarningKind::OpenCodeConfig);
         assert!(!p.env.contains_key("OPENCODE_CONFIG_CONTENT"));
         // Only the memory script: no Quark configuration was wired.
         assert_eq!(p.files.len(), 1);
@@ -613,7 +634,11 @@ mod tests {
         // and says so, rather than risk taking over a person's variable.
         i.config_unknown = true;
         let p = plan(&i).unwrap();
-        assert!(p.warning.as_deref().unwrap().contains("could not tell"));
+        let warning = p.warning.as_deref().unwrap();
+        assert!(warning.contains("could not tell"), "{warning}");
+        assert!(warning.contains("OPENCODE_CONFIG_CONTENT"), "{warning}");
+        assert!(warning.contains("may not notice"), "{warning}");
+        assert_eq!(p.warning_kind, crate::fleet::WarningKind::OpenCodeConfig);
         assert!(!p.env.contains_key("OPENCODE_CONFIG_CONTENT"));
         // Only the memory script: no Quark configuration was wired.
         assert_eq!(p.files.len(), 1);

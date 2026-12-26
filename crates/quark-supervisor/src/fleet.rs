@@ -241,9 +241,10 @@ pub struct Worker {
     /// whether its conversation still exists and is being asked again.
     #[serde(default)]
     pub resume_pending: Option<PendingResume>,
-    /// The latest launch warning for the current generation, if any.
+    /// Launch warnings for the current generation, in the order they
+    /// were recorded; a launch can carry more than one.
     #[serde(default)]
-    pub warning: Option<WorkerWarning>,
+    pub warnings: Vec<WorkerWarning>,
     /// Transient prepare failures since the last successful launch. The
     /// launch gives up after a bound, so a passing error that never
     /// passes fails the task instead of retrying for ever.
@@ -254,13 +255,15 @@ pub struct Worker {
 }
 
 /// What a launch warning is about: the worker started but may pause,
-/// or a prepare is being retried before any worker started.
+/// a prepare is being retried before any worker started, or OpenCode
+/// started without Quark's tools.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WarningKind {
     #[default]
     Launch,
     Retry,
+    OpenCodeConfig,
 }
 
 /// A launch warning shown on the task: what may pause the worker, or
@@ -323,10 +326,15 @@ impl Worker {
             .filter(|u| u.generation == current.id)
     }
 
-    /// The warning for the current generation, while it has one.
-    pub fn warning(&self) -> Option<&WorkerWarning> {
-        let current = self.current.as_ref()?;
-        self.warning.as_ref().filter(|w| w.generation == current.id)
+    /// The warnings for the current generation, while it has any.
+    pub fn warnings(&self) -> Vec<&WorkerWarning> {
+        let Some(current) = self.current.as_ref() else {
+            return Vec::new();
+        };
+        self.warnings
+            .iter()
+            .filter(|w| w.generation == current.id)
+            .collect()
     }
 
     fn apply(&mut self, event: SupervisorEvent, at: SystemTime, seq: Seq) {
@@ -351,8 +359,8 @@ impl Worker {
                 self.unhealthy = None;
                 self.parked = None;
                 self.resume_pending = None;
-                // A new launch starts clean: no warning, no retry count.
-                self.warning = None;
+                // A new launch starts clean: no warnings, no retry count.
+                self.warnings.clear();
                 self.prepare_retries = 0;
                 match cause {
                     Cause::Recover => {
@@ -528,16 +536,25 @@ impl Worker {
                 generation,
                 reason,
                 attempt,
+                kind,
             } => {
+                // A retry replaces the last retry warning (same prepare,
+                // next try); other kinds accumulate, so a launch with
+                // two warnings keeps both. A new warning for a kind that
+                // only ever occurs once replaces its earlier one.
                 let kind = if attempt.is_some() {
                     if let Some(n) = attempt {
                         self.prepare_retries = n;
                     }
                     WarningKind::Retry
                 } else {
-                    WarningKind::Launch
+                    kind
                 };
-                self.warning = Some(WorkerWarning {
+                if kind != WarningKind::Launch {
+                    self.warnings
+                        .retain(|w| !(w.generation == generation && w.kind == kind));
+                }
+                self.warnings.push(WorkerWarning {
                     generation,
                     reason,
                     kind,
@@ -719,7 +736,7 @@ impl ReadModel for Fleet {
                         unhealthy: None,
                         parked: None,
                         resume_pending: None,
-                        warning: None,
+                        warnings: Vec::new(),
                         prepare_retries: 0,
                         released: None,
                     },
@@ -865,6 +882,68 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    #[tokio::test]
+    async fn warnings_keep_both_from_one_launch_and_clear_on_the_next() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let warn = |seq: u64, reason: &str, kind: WarningKind, attempt: Option<u32>| {
+            supervisor_event(
+                seq,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Warning {
+                    generation: "g1".into(),
+                    reason: reason.into(),
+                    attempt,
+                    kind,
+                },
+            )
+        };
+        let current = |fleet: &Fleet| {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+                .warnings()
+                .into_iter()
+                .map(|w| (w.kind, w.reason.clone()))
+                .collect::<Vec<_>>()
+        };
+        fleet
+            .apply(&warn(3, "both set", WarningKind::OpenCodeConfig, None))
+            .await
+            .unwrap();
+        fleet
+            .apply(&warn(4, "may pause", WarningKind::Launch, None))
+            .await
+            .unwrap();
+        let w = current(&fleet);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert_eq!(w[0].0, WarningKind::OpenCodeConfig);
+        assert_eq!(w[1].0, WarningKind::Launch);
+        // A retry replaces the previous retry, not the launch warnings.
+        fleet
+            .apply(&warn(5, "trying again", WarningKind::Retry, Some(1)))
+            .await
+            .unwrap();
+        fleet
+            .apply(&warn(6, "trying again", WarningKind::Retry, Some(2)))
+            .await
+            .unwrap();
+        let w = current(&fleet);
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert_eq!(w.last().unwrap().1, "trying again");
+        // The next launch starts clean.
+        for ev in assign_and_launch("t1", "g2", 7, sys_ts(120))
+            .into_iter()
+            .skip(1)
+        {
+            fleet.apply(&ev).await.unwrap();
+        }
+        assert!(current(&fleet).is_empty());
     }
 
     #[tokio::test]

@@ -222,7 +222,7 @@ function addTask(projectId, t, { silent = false } = {}) {
     account_id: t.account_id ?? (ACCOUNT_ENV[t.harness ?? "claude-code"] ? `default-${t.harness ?? "claude-code"}` : null),
     failovers: t.failovers ?? [], model: t.model ?? null, branch: t.branch ?? null,
     ...(t.parked_at ? { parked_at: t.parked_at } : {}),
-    ...(t.warning ? { warning: t.warning } : {}),
+    ...(t.warnings ? { warnings: t.warnings } : t.warning ? { warnings: [{ reason: t.warning, kind: "launch" }] } : {}),
   };
   tasks.set(task.id, task);
   transcripts.set(task.id, []);
@@ -1246,6 +1246,7 @@ function seed() {
   const T = (p, title, state, extra = {}) => addTask(p.id, { title, state, ...extra }, { silent: true });
   const a = T(quark, "Event stream: resync slow clients from the store", "running", { diff: DIFFS[0], harness: "claude-code", model: "claude-sonnet-5-5", branch: "claude/event-stream-resync", warning: "IBM Bob will stop to ask before touching files outside the worktree: add an approval.permissionOptions entry {\"groupId\": <group>, \"enableOutsideWorkspace\": true} for read, write, edit in ~/.bob/settings/settings.json", updated_at: minutesAgo(1) });
   const b = T(quark, "Terminal sessions over tmux control mode", "running", { diff: DIFFS[1], harness: "codex", model: "gpt-5-codex", branch: "codex/tmux-control-mode", updated_at: minutesAgo(4) });
+  T(quark, "OpenCode worker without Quark's tools", "running", { harness: "opencode", model: "genesis/glimmer", updated_at: minutesAgo(2), warnings: [{ kind: "opencode_config", reason: "OPENCODE_CONFIG_CONTENT and OPENCODE_CONFIG are both set, so OpenCode started without Quark's tools. The worker can still do its work, but it cannot use Quark's tools, and Quark may not notice when it is busy or done. Unset one of these variables, then start the worker again." }] });
   T(quark, "Decision records carry who answered", "needs_decision", { diff: DIFFS[2], harness: "cursor", state_note: "Asked: keep answer history per decision?", updated_at: minutesAgo(12) });
   T(quark, "Harness registry trait", "queued", { state_note: "host mac is full (4 of 4 workers)", updated_at: minutesAgo(20) });
   T(quark, "OpenAPI check in CI", "in_review", { harness: "gemini", pull_request_url: "https://github.com/quark-systems/quark/pull/2", updated_at: minutesAgo(40) });
