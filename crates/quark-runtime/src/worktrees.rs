@@ -314,8 +314,10 @@ if [ "$fresh" = 1 ] && git fetch --quiet origin "+refs/quark/wip/$task:$wip" 2>/
   git reset --quiet
   fresh=0
   echo restored
-elif git rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then
-  git checkout --quiet "$branch"
+elif [ "$fresh" = 0 ] && { git rev-parse --verify --quiet "refs/heads/$branch" >/dev/null || [ -n "$(git status --porcelain | head -c 1)" ]; }; then
+  # The worker's own clone: left as it is, with whatever branch the worker has out and its uncommitted
+  # work. Switching branches would refuse over that work, or move the worker off what it was doing.
+  :
 else
   if [ -z "$base" ]; then start=origin/HEAD
   elif git rev-parse --verify --quiet "origin/$base" >/dev/null; then start="origin/$base"
@@ -835,6 +837,33 @@ mod tests {
         assert!(!git(&origin, &["for-each-ref", "refs/quark/wip/t1"])
             .trim()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn taking_a_clone_again_leaves_the_branch_and_work_its_worker_has_out() {
+        let w = world();
+        let p = provider(&w);
+        let wt = p.get(&request(&w, None)).await.unwrap();
+        // The worker moved to a branch of its own and has a change there
+        // that the task branch's version of the file conflicts with.
+        git(&wt.path, &["checkout", "--quiet", "-b", "mine"]);
+        std::fs::write(wt.path.join("a.txt"), "committed on mine").unwrap();
+        git(&wt.path, &["commit", "--quiet", "-am", "mine"]);
+        std::fs::write(wt.path.join("a.txt"), "not committed").unwrap();
+        let status = git(&wt.path, &["status", "--porcelain"]);
+
+        p.get(&request(&w, None)).await.unwrap();
+        assert_eq!(git(&wt.path, &["branch", "--show-current"]).trim(), "mine");
+        assert_eq!(git(&wt.path, &["status", "--porcelain"]), status);
+
+        // The same when the worker renamed the task's branch away.
+        git(&wt.path, &["branch", "--quiet", "-D", "quark/t1"]);
+        p.get(&request(&w, None)).await.unwrap();
+        assert_eq!(git(&wt.path, &["branch", "--show-current"]).trim(), "mine");
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("a.txt")).unwrap(),
+            "not committed"
+        );
     }
 
     struct Tokens(Option<String>);

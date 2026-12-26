@@ -17,6 +17,9 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Starting a coordinator just after the last tmux window closed no longer fails with "server exited unexpectedly".
+- A worker that had moved to a branch of its own, with changes it hadn't committed, can start again on its worker host.
+  Quark leaves its files and branch as they were; until now it tried to switch branches and failed over the changes.
 - A worker on a worker host whose harness could not be set up there no longer starts anyway and lands on trust and onboarding screens. The launch fails with the cause instead, and a relaunch works once the host is healthy.
 - A tab left open across a Quark update no longer shows a blank terminal stuck on "connecting…". It says Quark was
   updated and offers a reload, which keeps the text in message boxes. A terminal that fails to open for any other reason

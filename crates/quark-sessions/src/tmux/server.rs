@@ -143,12 +143,25 @@ impl Server {
         if !self.socket.exists() {
             return Ok(Vec::new());
         }
-        let mut c = self.command();
-        c.args(["list-panes", "-a", "-F", PANE_FORMAT]);
-        let out = match self.output(c, "list-panes").await {
-            Ok(out) => out,
-            Err(ServerError::Failed { stderr, .. }) if no_server(&stderr) => return Ok(Vec::new()),
-            Err(e) => return Err(e),
+        let mut tries = 0;
+        let out = loop {
+            let mut c = self.command();
+            c.args(["list-panes", "-a", "-F", PANE_FORMAT]);
+            match self.output(c, "list-panes").await {
+                Ok(out) => break out,
+                Err(ServerError::Failed { stderr, .. }) if no_server(&stderr) => {
+                    return Ok(Vec::new())
+                }
+                // Waited out, so that a caller that starts a window next
+                // starts a new server and not one on its way out.
+                Err(ServerError::Failed { stderr, .. })
+                    if stopping(&stderr) && tries < STOPPING_TRIES =>
+                {
+                    tries += 1;
+                    tokio::time::sleep(STOPPING_RETRY).await;
+                }
+                Err(e) => return Err(e),
+            }
         };
         out.lines()
             .filter(|l| !l.is_empty())
@@ -233,6 +246,17 @@ impl Server {
         c.arg("kill-server");
         let _ = c.output().await;
     }
+}
+
+/// How often, and how far apart, a server that is stopping is asked again.
+const STOPPING_TRIES: u32 = 50;
+const STOPPING_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// What a server answers while it stops, after its last window closed.
+fn stopping(stderr: &str) -> bool {
+    stderr.contains("server exited")
+        || stderr.contains("lost server")
+        || stderr.contains("no current target")
 }
 
 fn no_server(stderr: &str) -> bool {
