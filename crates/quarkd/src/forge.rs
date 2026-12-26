@@ -147,8 +147,15 @@ pub enum ForgeError {
 
 #[async_trait]
 pub trait Forge: Send + Sync {
-    /// The pull request at `url` as it is now.
+    /// The pull request at `url` as it is now. Background reads wait
+    /// out a shared GitHub rate-limit hold.
     async fn pull_request(&self, url: &str) -> Result<ForgePr, ForgeError>;
+
+    /// As [`Forge::pull_request`], but for what a person is waiting on
+    /// (a merge click): it goes first instead of waiting out a hold.
+    async fn pull_request_now(&self, url: &str) -> Result<ForgePr, ForgeError> {
+        self.pull_request(url).await
+    }
 
     /// Where the pull request at `url` comes from. Cheaper than
     /// [`Forge::pull_request`] where the forge can answer it alone.
@@ -508,6 +515,23 @@ impl GhForge {
         self.run_with(args, None, max).await
     }
 
+    /// As [`GhForge::run`], but going first instead of waiting out a
+    /// shared rate-limit hold: what a person is waiting on.
+    async fn run_now(&self, args: &[&str]) -> Result<(Vec<u8>, bool), ForgeError> {
+        let answer = self
+            .gh
+            .run_now(args, GH_TIMEOUT)
+            .await
+            .map_err(|e| match e {
+                quark_gh::Error::Missing => ForgeError::Missing,
+                e => ForgeError::Command(e.to_string()),
+            })?;
+        if !answer.ok {
+            return Err(ForgeError::Command(answer.error()));
+        }
+        Ok((answer.stdout, answer.cut))
+    }
+
     /// As [`GhForge::run`], with `input` on gh's stdin.
     async fn run_with(
         &self,
@@ -535,17 +559,21 @@ impl GhForge {
     /// comments and its inline review comments, through the REST API. The
     /// reviews are read too, to name each inline comment's review by the id
     /// `gh pr view` gives it.
-    async fn comments(&self, url: &str) -> Result<Vec<PrComment>, ForgeError> {
+    async fn comments(&self, url: &str, priority: bool) -> Result<Vec<PrComment>, ForgeError> {
         let r = PrRef::parse(url).ok_or_else(|| ForgeError::Parse(url.into()))?;
         let page = |path: String| {
             let host = r.host.clone();
             async move {
-                let (out, cut) = self
-                    .run(
+                let (out, cut) = if priority {
+                    self.run_now(&["api", "--hostname", &host, "--paginate", &path])
+                        .await?
+                } else {
+                    self.run(
                         &["api", "--hostname", &host, "--paginate", &path],
                         16 * 1024 * 1024,
                     )
-                    .await?;
+                    .await?
+                };
                 if cut {
                     return Err(ForgeError::Parse("answer too large".into()));
                 }
@@ -712,6 +740,63 @@ pub fn parse_gh_comments(
     Ok(out)
 }
 
+impl GhForge {
+    async fn pull_request_priority(
+        &self,
+        url: &str,
+        priority: bool,
+    ) -> Result<ForgePr, ForgeError> {
+        Self::github(url)?;
+        let args = ["pr", "view", url, "--json", GH_FIELDS];
+        let (out, cut) = if priority {
+            self.run_now(&args).await
+        } else {
+            self.run(&args, 16 * 1024 * 1024).await
+        }
+        .map_err(|e| no_such_pull_request(url, e))?;
+        if cut {
+            return Err(ForgeError::Parse("answer too large".into()));
+        }
+        let mut pr = parse_gh_view(&out)?;
+        // Closed pull requests never change: drop their cached comments.
+        if pr.state.is_final() {
+            self.comments.lock().unwrap().remove(url);
+            return Ok(pr);
+        }
+        // Comments are a second read: a failure keeps the ones recorded.
+        // `pr view` still runs every time (checks and reviews stay fresh);
+        // only the three comment lists are skipped while a known
+        // `updatedAt` is unchanged, since GitHub moves it on any new
+        // comment or push. A missing `updatedAt` never counts as unchanged.
+        let cached =
+            self.comments
+                .lock()
+                .unwrap()
+                .get(url)
+                .and_then(|(at, c)| match (at, &pr.updated_at) {
+                    (Some(at), Some(now)) if at == now => Some(c.clone()),
+                    _ => None,
+                });
+        if let Some(c) = cached {
+            pr.comments = Some(c);
+            return Ok(pr);
+        }
+        match self.comments(url, priority).await {
+            Ok(c) => {
+                if pr.updated_at.is_some() {
+                    self.comments
+                        .lock()
+                        .unwrap()
+                        .insert(url.to_string(), (pr.updated_at.clone(), c.clone()));
+                }
+                pr.comments = Some(c);
+            }
+            Err(e) => tracing::debug!(pr = url, error = %e, "pull request comments not read"),
+        }
+        Ok(pr)
+    }
+}
+
 #[async_trait]
 impl Forge for GhForge {
     async fn close(&self, url: &str) -> Result<(), ForgeError> {
@@ -826,41 +911,11 @@ impl Forge for GhForge {
     }
 
     async fn pull_request(&self, url: &str) -> Result<ForgePr, ForgeError> {
-        Self::github(url)?;
-        let (out, cut) = self
-            .run(&["pr", "view", url, "--json", GH_FIELDS], 16 * 1024 * 1024)
-            .await
-            .map_err(|e| no_such_pull_request(url, e))?;
-        if cut {
-            return Err(ForgeError::Parse("answer too large".into()));
-        }
-        let mut pr = parse_gh_view(&out)?;
-        // Comments are a second read: a failure keeps the ones recorded.
-        // `pr view` still runs every time (checks and reviews stay fresh);
-        // only the three comment lists are skipped while `updatedAt` is
-        // unchanged, since GitHub moves it on any new comment or push.
-        let cached = self
-            .comments
-            .lock()
-            .unwrap()
-            .get(url)
-            .filter(|(at, _)| *at == pr.updated_at)
-            .map(|(_, c)| c.clone());
-        if let Some(c) = cached {
-            pr.comments = Some(c);
-            return Ok(pr);
-        }
-        match self.comments(url).await {
-            Ok(c) => {
-                self.comments
-                    .lock()
-                    .unwrap()
-                    .insert(url.to_string(), (pr.updated_at.clone(), c.clone()));
-                pr.comments = Some(c);
-            }
-            Err(e) => tracing::debug!(pr = url, error = %e, "pull request comments not read"),
-        }
-        Ok(pr)
+        self.pull_request_priority(url, false).await
+    }
+
+    async fn pull_request_now(&self, url: &str) -> Result<ForgePr, ForgeError> {
+        self.pull_request_priority(url, true).await
     }
 
     async fn pull_request_head(&self, url: &str) -> Result<PrHead, ForgeError> {
@@ -1643,15 +1698,18 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let gh = GhForge::new(script.display().to_string());
-        let url = "https://github.com/a/b/pull/1";
-        let first = gh.pull_request(url).await.unwrap();
-        let second = gh.pull_request(url).await.unwrap();
-        assert_eq!(first.comments, Some(vec![]));
-        assert_eq!(second.comments, Some(vec![]));
+        // Three open pull requests, read twice each: before, 24 gh calls
+        // (6 pr views + 18 api reads); after, 15 (6 pr views + 9 api).
+        for n in 1..=3 {
+            let url = format!("https://github.com/a/b/pull/{n}");
+            let first = gh.pull_request(&url).await.unwrap();
+            let second = gh.pull_request(&url).await.unwrap();
+            assert_eq!(first.comments, Some(vec![]));
+            assert_eq!(second.comments, Some(vec![]));
+        }
         let lines = sent(dir.path());
-        // Before: 2 pr views + 6 api reads. After: 2 pr views + 3 api reads.
-        assert_eq!(lines.iter().filter(|l| l.starts_with("pr ")).count(), 2);
-        assert_eq!(lines.iter().filter(|l| l.starts_with("api ")).count(), 3);
+        assert_eq!(lines.iter().filter(|l| l.starts_with("pr ")).count(), 6);
+        assert_eq!(lines.iter().filter(|l| l.starts_with("api ")).count(), 9);
     }
 
     #[test]

@@ -1473,15 +1473,24 @@ pub async fn merge(
             &default_branch,
         )));
     }
-    // Do not merge on a state that cannot be read: a fresh read must
-    // succeed and still show the pull request mergeable, or the merge
-    // waits (a forge error ends on its own, so standing approval tries
-    // again). The stored record may be stale after a rate limit; an
-    // already-final state is left for the engine to refuse as before.
-    let fresh = forge.pull_request(&pr.url).await?;
-    if !matches!(fresh.mergeable, Mergeability::Mergeable) {
+    // Do not merge on a state that cannot be read: a fresh read, going
+    // first instead of waiting out a rate-limit hold, must succeed, and
+    // a still-open pull request must read mergeable; or the merge waits
+    // (a forge error ends on its own, so standing approval tries again).
+    // The stored record may be stale after a rate limit. An already-final
+    // state is left for the engine to refuse as before.
+    let fresh = match forge.pull_request_now(&pr.url).await {
+        Ok(f) => f,
+        Err(e) if e.to_string().to_ascii_lowercase().contains("rate limit") => {
+            return Err(PrError::Forge(ForgeError::Command(
+                "GitHub is rate limiting requests right now: try again shortly".into(),
+            )));
+        }
+        Err(e) => return Err(PrError::Forge(e)),
+    };
+    if !fresh.state.is_final() && !matches!(fresh.mergeable, Mergeability::Mergeable) {
         return Err(PrError::Forge(ForgeError::Command(format!(
-            "pull request state could not be confirmed as mergeable (state {:?}, mergeable {:?})",
+            "pull request state could not be confirmed as mergeable (state {:?}, mergeable {:?}): try again shortly",
             fresh.state, fresh.mergeable
         ))));
     }
