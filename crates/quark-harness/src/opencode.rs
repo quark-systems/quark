@@ -89,7 +89,7 @@ fn percent_encode(p: &Path) -> String {
     abs.to_string_lossy()
         .bytes()
         .map(|b| match b {
-            b'?' | b'#' | b'%' => format!("%{b:02X}"),
+            b'?' | b'#' | b'%' | 0x80.. => format!("%{b:02X}"),
             _ => (b as char).to_string(),
         })
         .collect()
@@ -275,6 +275,12 @@ mod tests {
         // Without the WAL file, an immutable read still finds the row.
         let _ = std::fs::remove_file(dir.path().join("opencode.db-wal"));
         assert!(session_exists(&db, "ses_known"));
+        // A non-ASCII home (e.g. `josé`) must open too: its bytes are
+        // percent-encoded, not turned into mojibake.
+        let accented = dir.path().join("josé");
+        std::fs::create_dir_all(&accented).unwrap();
+        let accented_db = make_db(&accented, false);
+        assert!(session_exists(&accented_db, "ses_known"));
     }
 
     #[test]

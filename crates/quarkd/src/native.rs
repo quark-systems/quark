@@ -197,24 +197,14 @@ pub struct Transcripts {
 impl Transcripts {
     /// The databases and roots under `$HOME` (and `$XDG_DATA_HOME`).
     pub fn from_env() -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
         Self {
-            bob_db: home
-                .clone()
-                .map(|h| h.join(".bob").join("db").join("bob.db"))
+            bob_db: std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".bob").join("db").join("bob.db"))
                 .unwrap_or_default(),
-            opencode_db: std::env::var_os("XDG_DATA_HOME")
-                .filter(|v| !v.is_empty())
-                .map(|d| PathBuf::from(d).join("opencode").join("opencode.db"))
-                .or_else(|| {
-                    home.map(|h| {
-                        h.join(".local")
-                            .join("share")
-                            .join("opencode")
-                            .join("opencode.db")
-                    })
-                })
-                .unwrap_or_default(),
+            // The same database the Transcript view reads, so a resume
+            // check and a transcript read never disagree about where
+            // OpenCode's sessions live (including `OPENCODE_DB`).
+            opencode_db: quark_transcript::opencode::db_from_env().unwrap_or_default(),
             roots: SessionRoots::from_env(),
         }
     }
