@@ -35,6 +35,8 @@ struct Harness {
     engine: Arc<StubEngine>,
     projector: Projector,
     forge: Arc<quarkd::forge::StubForge>,
+    store: Arc<Store>,
+    events: quark_eventlog::SqliteEventLog,
 }
 
 async fn harness() -> Harness {
@@ -56,6 +58,7 @@ async fn harness_on(agent: bool) -> Harness {
             HostEnv::default()
         },
     ));
+    let events = quark_eventlog::SqliteEventLog::open(":memory:").unwrap();
     let app = api::router(AppState {
         store: store.clone(),
         engine: engine.clone(),
@@ -70,7 +73,7 @@ async fn harness_on(agent: bool) -> Harness {
         layout: Layout::new(home.path()),
         chat,
         forge: forge.clone(),
-        events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+        events: events.clone(),
         triggers: None,
         compaction: Default::default(),
         beads: Default::default(),
@@ -85,9 +88,12 @@ async fn harness_on(agent: bool) -> Harness {
         _home: home,
         app,
         addr,
-        projector: Projector::new(store, engine.clone()).with_session_roots(Default::default()),
+        projector: Projector::new(store.clone(), engine.clone())
+            .with_session_roots(Default::default()),
         engine,
         forge,
+        store,
+        events,
     }
 }
 
@@ -2076,4 +2082,331 @@ async fn attachments_are_saved_where_agents_can_read_them() {
     assert_eq!(status, StatusCode::CREATED);
     let (status, _) = upload(&h.app, &uri, vec![0; 26 * 1024 * 1024]).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+/// A permission hold `<task>:opencode-perm-<request_id>` projected as a
+/// decision, rewritten by the coordinator with `rewrite_options` (Reject
+/// first) when given. Returns the harness, project id and decision id.
+async fn permission_decision(
+    request_id: &str,
+    rewrite_options: Option<&[&str]>,
+) -> (Harness, String, String) {
+    let h = harness().await;
+    project_with_task(&h, Some("/tmp/quark-ws")).await;
+    let (_, projects) = call(&h.app, "GET", "/v1/projects", None).await;
+    let pid = projects[0]["id"].as_str().unwrap().to_string();
+    let prompt = quark_supervisor::prompt::permission(request_id, true);
+    let hold_id = format!("fix-login:opencode-perm-{request_id}");
+    // Framed holds wait with the coordinator; an unrewritten one opens
+    // directly, as a hold without a coordinator brief does.
+    let brief = rewrite_options.map_or_else(Default::default, |_| {
+        quarkd::engine::worker_brief("fix-login")
+    });
+    h.engine.set_holds(vec![Hold {
+        id: hold_id.clone(),
+        task_id: Some("fix-login".into()),
+        question: prompt.question("read", &["*.env".to_string()]),
+        answer: None,
+        answered_by: None,
+        brief,
+    }]);
+    h.projector.refresh_all().await.unwrap();
+    let did = match rewrite_options {
+        None => {
+            h.store
+                .list_decisions(None)
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap()
+                .id
+        }
+        Some(labels) => {
+            let brief = quark_systems::DecisionBrief {
+                options: labels
+                    .iter()
+                    .map(|l| quark_systems::DecisionOption {
+                        label: (*l).into(),
+                        consequence: None,
+                    })
+                    .collect(),
+                asked_by: Some("coordinator".into()),
+                ..Default::default()
+            };
+            h.store
+                .ask_from_coordinator(&pid, "perm", "Read .env?", brief, Some(&hold_id))
+                .unwrap()
+                .id
+        }
+    };
+    (h, pid, did)
+}
+
+fn engine_answers(h: &Harness) -> Vec<(String, String, String)> {
+    h.engine
+        .writes()
+        .into_iter()
+        .filter_map(|w| match w {
+            StubWrite::Answer {
+                hold_id,
+                answer,
+                answered_by,
+            } => Some((hold_id, answer, answered_by)),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn answer_permission(h: &Harness, did: &str, body: Value) -> (StatusCode, Value) {
+    call(
+        &h.app,
+        "POST",
+        &format!("/v1/decisions/{did}:answer"),
+        Some(body),
+    )
+    .await
+}
+
+async fn still_open(h: &Harness, did: &str) {
+    let (_, d) = call(&h.app, "GET", &format!("/v1/decisions/{did}"), None).await;
+    assert_eq!(d["state"], "open", "decision must stay open: {d}");
+    assert!(h.engine.writes().is_empty(), "nothing reached the engine");
+}
+
+#[tokio::test]
+async fn a_rewritten_permission_question_sends_reject_not_a_position() {
+    let (h, _pid, did) = permission_decision("per_reject", Some(&["Reject", "Allow once"])).await;
+    let (status, d) = answer_permission(
+        &h,
+        &did,
+        json!({"answer": "1", "answered_by": "matt", "why": "reads a secret file"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{d}");
+    assert_eq!(
+        engine_answers(&h),
+        vec![(
+            "fix-login:opencode-perm-per_reject".to_string(),
+            "reject".to_string(),
+            "matt".to_string()
+        )]
+    );
+    assert_eq!(d["answer"], "1");
+    assert_eq!(d["answer_why"], "reads a secret file");
+    let told = quark_core::EventLog::read(&h.events, quark_core::Seq::ZERO, 100)
+        .await
+        .unwrap();
+    let told: Vec<_> = told
+        .into_iter()
+        .filter(|e| e.kind.0 == "coordinator.decided")
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].payload["decision"], did.as_str());
+    assert!(told[0].payload["answer"].as_str().unwrap().contains("1"));
+    assert!(told[0].payload["answer"]
+        .as_str()
+        .unwrap()
+        .contains("reads a secret file"));
+}
+
+#[tokio::test]
+async fn a_rewritten_permission_question_sends_allow_once() {
+    let (h, _pid, did) = permission_decision("per_once", Some(&["Reject", "Allow once"])).await;
+    let (status, _) =
+        answer_permission(&h, &did, json!({"answer": "2", "answered_by": "matt"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(engine_answers(&h)[0].1, "once");
+}
+
+#[tokio::test]
+async fn a_rewritten_permission_question_sends_always_for_the_user() {
+    let (h, _pid, did) = permission_decision(
+        "per_always",
+        Some(&["Reject", "Allow always", "Allow once"]),
+    )
+    .await;
+    let (status, _) = answer_permission(
+        &h,
+        &did,
+        json!({"answer": "Allow always", "answered_by": "matt"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(engine_answers(&h)[0].1, "always");
+}
+
+#[tokio::test]
+async fn a_rewritten_permission_question_refuses_always_with_a_rule() {
+    let (h, _pid, did) =
+        permission_decision("per_rule", Some(&["Reject", "Allow always", "Allow once"])).await;
+    let (status, _) = answer_permission(
+        &h,
+        &did,
+        json!({
+            "answer": "Allow always",
+            "answered_by": "matt",
+            "make_rule": "always allow reading .env"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    still_open(&h, &did).await;
+}
+
+#[tokio::test]
+async fn a_rewritten_permission_question_refuses_always_from_the_coordinator() {
+    let (h, _pid, did) =
+        permission_decision("per_coord", Some(&["Reject", "Allow always", "Allow once"])).await;
+    let (status, _) = answer_permission(
+        &h,
+        &did,
+        json!({"answer": "always", "answered_by": "coordinator"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    still_open(&h, &did).await;
+}
+
+#[tokio::test]
+async fn a_rewritten_permission_question_refuses_a_sentence() {
+    let (h, _pid, did) = permission_decision("per_sentence", Some(&["Reject", "Allow once"])).await;
+    let (status, _) = answer_permission(
+        &h,
+        &did,
+        json!({"answer": "They answered: Reject, because it looks risky", "answered_by": "matt"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    still_open(&h, &did).await;
+}
+
+#[tokio::test]
+async fn an_unrewritten_permission_question_still_sends_the_decision_name() {
+    let (h, _pid, did) = permission_decision("per_plain", None).await;
+    let (status, _) = answer_permission(
+        &h,
+        &did,
+        json!({"answer": "Allow always", "answered_by": "matt"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(engine_answers(&h)[0].1, "always");
+
+    let (h, _pid, did) = permission_decision("per_plain_once", None).await;
+    let (status, _) =
+        answer_permission(&h, &did, json!({"answer": "1", "answered_by": "matt"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(engine_answers(&h)[0].1, "once");
+}
+
+#[tokio::test]
+async fn an_unrewritten_permission_question_accepts_every_shown_form() {
+    // The full `always` label, as the question shows it.
+    let always_label =
+        "Allow always — saves an approval for this project, so OpenCode does not ask again for these";
+    for (i, (answer, want)) in [
+        ("Allow once", "once"),
+        (always_label, "always"),
+        ("Reject", "reject"),
+        ("1. Allow once", "once"),
+        (&format!("2. {always_label}")[..], "always"),
+        ("3. Reject", "reject"),
+        ("Allow always", "always"),
+        ("2", "always"),
+        ("always", "always"),
+        ("once", "once"),
+        ("reject", "reject"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (h, _pid, did) = permission_decision(&format!("per_form_{i}"), None).await;
+        let (status, _) =
+            answer_permission(&h, &did, json!({"answer": answer, "answered_by": "matt"})).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(engine_answers(&h)[0].1, want, "{answer}");
+    }
+    // `always` from the coordinator and with a rule stay refused, as do
+    // sentences and prefixes, even unrewritten.
+    let (h, _pid, did) = permission_decision("per_form_coord", None).await;
+    let (status, _) = answer_permission(
+        &h,
+        &did,
+        json!({"answer": "always", "answered_by": "coordinator"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    still_open(&h, &did).await;
+    let (h, _pid, did) = permission_decision("per_form_rule", None).await;
+    let (status, _) = answer_permission(
+        &h,
+        &did,
+        json!({"answer": "always", "answered_by": "matt", "make_rule": "always allow"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    still_open(&h, &did).await;
+}
+
+#[tokio::test]
+async fn an_ordinary_question_of_a_task_named_opencode_perm_fix_reaches_the_user() {
+    // The task id starts with the permission prefix, but the key
+    // (`database`) is ordinary: the question must be framed and answered
+    // as any other, not validated as a permission request.
+    let h = harness().await;
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({"name": "Quark", "workspace_path": "/tmp/quark-ws"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, projects) = call(&h.app, "GET", "/v1/projects", None).await;
+    let pid = projects[0]["id"].as_str().unwrap().to_string();
+    let mut named = task(TaskState::Running);
+    named.id = "opencode-perm-fix".into();
+    h.engine.set_snapshot(FleetSnapshot { tasks: vec![named] });
+    h.projector.refresh_all().await.unwrap();
+    let hold_id = "opencode-perm-fix:database".to_string();
+    h.engine.set_holds(vec![Hold {
+        id: hold_id.clone(),
+        task_id: Some("opencode-perm-fix".into()),
+        question: "Which database?".into(),
+        answer: None,
+        answered_by: None,
+        brief: quarkd::engine::worker_brief("opencode-perm-fix"),
+    }]);
+    h.projector.refresh_all().await.unwrap();
+    let brief = quark_systems::DecisionBrief {
+        options: ["SQLite", "Postgres"]
+            .into_iter()
+            .map(|l| quark_systems::DecisionOption {
+                label: l.to_string(),
+                consequence: None,
+            })
+            .collect(),
+        asked_by: Some("coordinator".into()),
+        ..Default::default()
+    };
+    let d = h
+        .store
+        .ask_from_coordinator(&pid, "database", "Which database?", brief, Some(&hold_id))
+        .unwrap();
+    let (status, answered) = answer_permission(
+        &h,
+        &d.id,
+        json!({"answer": "SQLite", "answered_by": "matt"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    // Framed as an ordinary worker question, not as a permission choice.
+    assert_eq!(
+        engine_answers(&h),
+        vec![(
+            hold_id,
+            "The user was asked: Which database?\nThey answered: SQLite".to_string(),
+            "matt".to_string()
+        )]
+    );
 }
