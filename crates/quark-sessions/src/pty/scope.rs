@@ -47,6 +47,9 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 pub fn available() -> bool {
     let (ok, _reason) = AVAILABLE.get_or_init(|| {
         let decision = decide();
+        if decision.is_ok() {
+            tracing::info!("systemd user scopes available: sessions and quark-ptyd run in their own scopes");
+        }
         match decision {
             Ok(()) => (true, None),
             Err(reason) => {
@@ -112,7 +115,8 @@ fn probe() -> bool {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     );
-    let args = scope_args(&unit);
+    let mut args = scope_args(&unit);
+    args.push("/bin/true".into());
     run_with_timeout("systemd-run", &args, PROBE_TIMEOUT)
         .map(|status| status.success())
         .unwrap_or(false)
@@ -169,6 +173,53 @@ pub fn kill_scope_args(unit: &str, signal: &str) -> Vec<String> {
 /// time-limited: the caller falls back to its own kill on failure.
 pub fn kill_scope(unit: &str, signal: &str) {
     let _ = run_with_timeout("systemctl", &kill_scope_args(unit, signal), KILL_TIMEOUT);
+}
+
+/// The pids of `parent`'s children, from `/proc` (Linux only).
+/// `systemd-run --scope` forks and waits for the program, so the
+/// program is a child of the wrapper `PtySupervisor` holds.
+#[cfg(target_os = "linux")]
+pub fn child_pids(parent: rustix::process::Pid) -> Vec<rustix::process::Pid> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{}/task", parent.as_raw_nonzero().get())) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        if let Ok(children) = std::fs::read_to_string(entry.path().join("children")) {
+            for pid in children.split_whitespace() {
+                if let Ok(pid) = pid.parse::<i32>() {
+                    if let Some(pid) = rustix::process::Pid::from_raw(pid) {
+                        out.push(pid);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn child_pids(_parent: rustix::process::Pid) -> Vec<rustix::process::Pid> {
+    Vec::new()
+}
+
+/// Signals the program `systemd-run` started for a scoped session, by
+/// its process group: the program leads its own session, so its group
+/// holds everything it started. `systemctl kill` on a scope does not
+/// reliably reach the program in systemd 249 (the scope reports no
+/// MainPID), so this is the primary path; `kill_scope` is the backup.
+pub fn kill_scoped_program(
+    wrapper: rustix::process::Pid,
+    signal: rustix::process::Signal,
+) -> bool {
+    let children = child_pids(wrapper);
+    if children.is_empty() {
+        return false;
+    }
+    for child in children {
+        let _ = rustix::process::kill_process_group(child, signal);
+    }
+    true
 }
 
 /// Spawns `program` with `args`, waiting at most `timeout`. Returns the

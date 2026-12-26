@@ -333,15 +333,20 @@ impl SessionBackend for PtySupervisor {
         }
         match &s.scope {
             Some(unit) => {
-                // Signal every process in the scope, not just the
-                // program: builds it started die with it. `--collect`
-                // removes the scope unit once the program exits.
+                // Signal the program's process group, so everything it
+                // started dies with it; `systemctl kill` on the scope
+                // is the backup. `--collect` removes the scope unit
+                // once the program exits.
                 let unit = unit.clone();
-                scope::kill_scope(&unit, "HUP");
+                if !scope::kill_scoped_program(s.pid, Signal::HUP) {
+                    scope::kill_scope(&unit, "HUP");
+                }
                 std::thread::spawn(move || {
                     std::thread::sleep(KILL_GRACE);
                     if s.info.lock().unwrap().alive {
-                        scope::kill_scope(&unit, "KILL");
+                        if !scope::kill_scoped_program(s.pid, Signal::KILL) {
+                            scope::kill_scope(&unit, "KILL");
+                        }
                     }
                 });
             }
