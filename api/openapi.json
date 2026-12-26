@@ -14868,6 +14868,7 @@
           "pr_closed",
           "checks_failed",
           "checks_passed",
+          "checks_cancelled",
           "memory_proposed",
           "memory_decided",
           "issue_created",
@@ -16371,6 +16372,7 @@
           "passing",
           "failing",
           "pending",
+          "cancelled",
           "none"
         ]
       },

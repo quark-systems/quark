@@ -976,6 +976,7 @@ impl Store {
                             (SELECT 1 FROM review_rounds rr WHERE rr.pull_request_id = pr.id)))
                    AND task_id IS NOT NULL AND sync_error IS NULL
                    AND (mergeable = 'conflicting' OR checks_state = 'failing'
+                        OR checks_state = 'cancelled'
                         OR EXISTS (SELECT 1 FROM reviews r
                             WHERE r.pull_request_id = pr.id
                               AND r.state IN ('changes_requested', 'commented')

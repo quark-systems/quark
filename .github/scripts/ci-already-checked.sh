@@ -8,7 +8,11 @@
 #     (`<sha>^{tree}`), so the head was brought up to date before merging,
 #   - no cache-key file changed (see below), and
 #   - the CI run on that head finished successfully, with its rust and
-#     desktop-app jobs each successful or skipped by the changes rules.
+#     desktop-app jobs each successful or skipped by the changes rules, and
+#   - the newest finished ci.yml run on the pushed commit's first parent
+#     did not end in failure: a skipped job on the pushed commit can mean
+#     only that the pull request skipped it too, not that main's check
+#     works, so a parent that failed must be confirmed on main itself.
 # Anything missing, unclear, or a failed API call prints "run": a direct
 # push, or a merge that was not up to date, always runs.
 #
@@ -95,5 +99,20 @@ jobs_ok="$(gh api "repos/$REPO/actions/runs/$run_id/jobs?per_page=100" --jq '
               and (.conclusion == "success" or .conclusion == "skipped")))
   then "ok" else empty end' 2>/dev/null)" || run
 [ "$jobs_ok" = "ok" ] || run
+
+# Main before this push: if its newest finished ci.yml run (other than
+# a cancelled one: a cancellation after a failure must not hide it)
+# failed, the pushed commit's skip of that check may only repeat the
+# pull request's skip, not prove the check works, so run it on main
+# itself. A parent with no run, or only cancelled or unfinished runs,
+# is no reason to run; a failed API call is unsure and runs. Resolve
+# the parent first: GitHub knows commit ids, not "$SHA^1".
+parent="$(git rev-parse --verify --quiet "$SHA^1")" || run
+parent_outcome="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$parent&per_page=20" --jq '
+  (first(.workflow_runs[] | select(.status == "completed" and .conclusion != "cancelled")) // null)
+  | if . == null then "none"
+    elif (.conclusion == "failure" or .conclusion == "timed_out"
+          or .conclusion == "startup_failure") then "failure" else "other" end' 2>/dev/null)" || run
+[ "$parent_outcome" != "failure" ] || run
 
 echo "skip"

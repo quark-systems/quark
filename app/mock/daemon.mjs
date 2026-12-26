@@ -1446,6 +1446,11 @@ function seed() {
     mergeable: "conflicting",
   });
   pullConflicts.set("pr-3", ["src/lib/plans.ts"]);
+  PR("pr-5", quark, null, {
+    number: 18, title: "Retry a cancelled check", head_ref: "quark/cancelled-check", base_ref: "main", diff: DIFFS[1],
+    checks: [ok("CI / rust"), { name: "CI / desktop-app", status: "cancelled", conclusion: "cancelled", details_url: null }], checks_state: "cancelled",
+    review_decision: "none", updated_at: minutesAgo(50),
+  });
   PR("pr-4", quark, null, {
     number: 1, title: "Daemon skeleton", head_ref: "quark/daemon", base_ref: "main", diff: DIFFS[2], state: "merged",
     checks: [ok("CI / rust")], review_decision: "approved", merged_at: minutesAgo(300), closed_at: minutesAgo(300), updated_at: minutesAgo(300),

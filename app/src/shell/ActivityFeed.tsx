@@ -21,7 +21,7 @@ const KIND_WORD: Record<ActivityKind, string> = {
   message: "message", reply: "reply", thinking: "reasoning", orchestration: "action",
   task_started: "start", task_report: "report", task_done: "done", task_failed: "result", task_blocked: "blocked", task_cancelled: "stopped",
   decision_opened: "decision", decision_answered: "answer",
-  pr_opened: "PR", pr_updated: "PR", pr_merged: "PR", pr_closed: "PR", checks_failed: "checks", checks_passed: "checks",
+  pr_opened: "PR", pr_updated: "PR", pr_merged: "PR", pr_closed: "PR", checks_failed: "checks", checks_passed: "checks", checks_cancelled: "checks",
   memory_proposed: "memory", memory_decided: "memory", issue_created: "issue", issue_closed: "issue",
   artifact_published: "artifact", artifact_updated: "artifact", notice: "update",
 };

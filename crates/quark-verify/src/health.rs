@@ -5,16 +5,23 @@
 //! so shadow mode compares like with like:
 //!
 //! - Only the newest run of each check name counts, so a green re-run
-//!   supersedes a failure.
+//!   supersedes a failure, and a run a newer push or a newer run of the
+//!   same check overtook (its conclusion is `cancelled`) counts for
+//!   nothing: the newest run decides, however it ended.
 //! - A completed run concluding `failure`, `timed_out`, `startup_failure` or
 //!   `action_required`, or a status in `failure` or `error`, makes the commit
-//!   red. `cancelled`, `neutral`, `skipped` and `stale` are not evidence that
-//!   anything is broken.
+//!   red. `cancelled` is its own state, not red and not green: the check
+//!   stopped before it finished, so it says nothing about the commit.
+//!   `neutral` and `skipped` are not evidence that anything is broken,
+//!   but a skipped check is not a pass either: it never counts as
+//!   fixing a check that fails on main (see [`green_checks`]).
 //! - Dependabot's own jobs don't count: a failed update is not a broken
 //!   main, and no pull request could turn it green.
 //! - Quark's own `quark/review` and `quark/verify` statuses don't count.
-//! - Otherwise anything still running makes it pending, any checks at all make
-//!   it green, and a commit with no checks is `none`, which counts as green.
+//! - Otherwise anything still running makes it pending, a cancelled check
+//!   with nothing still running makes it `cancelled`, any checks at all
+//!   make it green, and a commit with no checks is `none`, which counts as
+//!   green.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -94,6 +101,10 @@ pub enum HealthState {
     Green,
     Red,
     Pending,
+    /// The newest run of at least one check was cancelled before it
+    /// finished, and nothing is failing or still running. Says nothing
+    /// about the commit: not red, not green, and it does not merge.
+    Cancelled,
     /// No checks at all; counts as green.
     None,
 }
@@ -104,6 +115,7 @@ impl HealthState {
             HealthState::Green => "green",
             HealthState::Red => "red",
             HealthState::Pending => "pending",
+            HealthState::Cancelled => "cancelled",
             HealthState::None => "none",
         }
     }
@@ -115,6 +127,7 @@ impl HealthState {
             "green" => Some(HealthState::Green),
             "red" => Some(HealthState::Red),
             "pending" => Some(HealthState::Pending),
+            "cancelled" => Some(HealthState::Cancelled),
             "none" => Some(HealthState::None),
             _ => None,
         }
@@ -133,6 +146,10 @@ pub struct HealthRead {
     pub state: HealthState,
     /// The failing checks, sorted and unique; empty unless `state` is red.
     pub red: Vec<String>,
+    /// The cancelled checks, sorted and unique; empty unless `state` is
+    /// cancelled.
+    #[serde(default)]
+    pub cancelled: Vec<String>,
 }
 
 /// The status Quark's review loop sets on a pull request's head for its review.
@@ -147,8 +164,100 @@ pub fn is_own_status(name: &str) -> bool {
     matches!(name, REVIEW_STATUS | VERIFY_STATUS)
 }
 
-const RED_CONCLUSIONS: [&str; 4] = ["failure", "timed_out", "startup_failure", "action_required"];
-const GREEN_CONCLUSIONS: [&str; 3] = ["success", "neutral", "skipped"];
+/// What one check's newest run or status says, read the same way
+/// everywhere a check conclusion is judged: [`classify`],
+/// [`green_checks`], [`ran_checks`] and the daemon's rollup of a pull
+/// request's checks all go through this, so a conclusion cannot mean
+/// "failed" in one place and "fine" in another.
+///
+/// A run a newer push or a newer run of the same check overtook arrives
+/// here only if it is the newest run of its name; older runs are dropped
+/// before classification (see [`newest_runs`]), so an overtaken run
+/// never reaches this at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckOutcome {
+    /// Not finished yet (`queued`, `in_progress`, a `pending` status).
+    Running,
+    /// Finished as `success`.
+    Passed,
+    /// Finished as `neutral`: ran, and deliberately neither passed
+    /// nor failed.
+    Neutral,
+    /// Finished as `skipped`: did not run. Not a pass, and never proof
+    /// that a check failing on main is fixed.
+    Skipped,
+    /// Finished as `cancelled`: stopped before it finished, for any
+    /// reason. Says nothing about the change.
+    Cancelled,
+    /// Finished as `failure`, `timed_out`, `startup_failure` or
+    /// `action_required`, or a status in `failure` or `error`.
+    Failed,
+    /// Finished with a conclusion this does not know: not a pass, not
+    /// a failure.
+    Other,
+}
+
+impl CheckOutcome {
+    /// A pass that proves a check works: `success` or `neutral`.
+    /// Skipped is not one.
+    pub fn is_fixing_pass(self) -> bool {
+        matches!(self, CheckOutcome::Passed | CheckOutcome::Neutral)
+    }
+
+    /// Finished, and not failed or cancelled: the check is done with
+    /// this commit, whatever it concluded.
+    pub fn is_finished(self) -> bool {
+        !matches!(self, CheckOutcome::Running)
+    }
+
+    /// Done with this commit for the RedOffPulls question: it passed,
+    /// was neutral, or was skipped. A skipped check did not run here
+    /// (CI skips a job for changes that cannot affect it), so its own
+    /// checks are settled even though it proves nothing about a check
+    /// failing on main; cancelled, running and failed are not settled.
+    pub fn is_settled(self) -> bool {
+        matches!(
+            self,
+            CheckOutcome::Passed | CheckOutcome::Neutral | CheckOutcome::Skipped
+        )
+    }
+}
+
+/// Classify a check run by its forge `status` (`completed`, `in_progress`,
+/// `queued`, any case) and `conclusion` (`success`, `failure`, `skipped`,
+/// `cancelled`, any case). An unfinished run is [`CheckOutcome::Running`]
+/// whatever its conclusion field holds.
+pub fn check_outcome(status: &str, conclusion: Option<&str>) -> CheckOutcome {
+    if !status.eq_ignore_ascii_case("completed") {
+        return CheckOutcome::Running;
+    }
+    match conclusion.map(str::to_ascii_lowercase).as_deref() {
+        Some("success") => CheckOutcome::Passed,
+        Some("neutral") => CheckOutcome::Neutral,
+        Some("skipped") => CheckOutcome::Skipped,
+        // Stale: GitHub sets it on a check that never finished.
+        Some("cancelled") | Some("canceled") | Some("stale") => CheckOutcome::Cancelled,
+        Some("failure") | Some("timed_out") | Some("startup_failure") | Some("action_required") => {
+            CheckOutcome::Failed
+        }
+        _ => CheckOutcome::Other,
+    }
+}
+
+/// Classify a commit status by its `state` (`success`, `failure`,
+/// `error`, `pending`).
+pub fn status_outcome(state: &str) -> CheckOutcome {
+    match state.to_ascii_lowercase().as_str() {
+        "success" => CheckOutcome::Passed,
+        "failure" | "error" => CheckOutcome::Failed,
+        "pending" => CheckOutcome::Running,
+        "neutral" => CheckOutcome::Neutral,
+        "skipped" => CheckOutcome::Skipped,
+        // Stale: the check never finished.
+        "cancelled" | "canceled" | "stale" => CheckOutcome::Cancelled,
+        _ => CheckOutcome::Other,
+    }
+}
 
 /// The newest run of each check name.
 fn newest_runs(runs: &[CheckRun]) -> Vec<&CheckRun> {
@@ -168,6 +277,7 @@ fn newest_runs(runs: &[CheckRun]) -> Vec<&CheckRun> {
 /// Classify the checks on `tip`.
 pub fn classify(tip: &str, runs: &[CheckRun], statuses: &[CommitStatus]) -> HealthRead {
     let mut red = BTreeSet::new();
+    let mut cancelled = BTreeSet::new();
     let mut pending = false;
     let mut any = false;
     for run in newest_runs(runs) {
@@ -175,13 +285,19 @@ pub fn classify(tip: &str, runs: &[CheckRun], statuses: &[CommitStatus]) -> Heal
             continue;
         }
         any = true;
-        let completed = run.status.as_deref() == Some("completed");
-        let conclusion = run.conclusion.as_deref().unwrap_or("");
-        if completed && RED_CONCLUSIONS.contains(&conclusion) {
-            red.insert(clean(run.name.as_deref().unwrap_or("(unnamed check)")));
-        }
-        if !completed {
-            pending = true;
+        let name = clean(run.name.as_deref().unwrap_or("(unnamed check)"));
+        match check_outcome(
+            run.status.as_deref().unwrap_or(""),
+            run.conclusion.as_deref(),
+        ) {
+            CheckOutcome::Failed => {
+                red.insert(name);
+            }
+            CheckOutcome::Cancelled => {
+                cancelled.insert(name);
+            }
+            CheckOutcome::Running => pending = true,
+            _ => {}
         }
     }
     for status in statuses {
@@ -189,20 +305,24 @@ pub fn classify(tip: &str, runs: &[CheckRun], statuses: &[CommitStatus]) -> Heal
             continue;
         }
         any = true;
-        let state = status.state.as_deref().unwrap_or("");
-        if matches!(state, "failure" | "error") {
-            red.insert(clean(
-                status.context.as_deref().unwrap_or("(unnamed status)"),
-            ));
-        }
-        if state == "pending" {
-            pending = true;
+        let name = clean(status.context.as_deref().unwrap_or("(unnamed status)"));
+        match status_outcome(status.state.as_deref().unwrap_or("")) {
+            CheckOutcome::Failed => {
+                red.insert(name);
+            }
+            CheckOutcome::Cancelled => {
+                cancelled.insert(name);
+            }
+            CheckOutcome::Running => pending = true,
+            _ => {}
         }
     }
     let state = if !red.is_empty() {
         HealthState::Red
     } else if pending {
         HealthState::Pending
+    } else if !cancelled.is_empty() {
+        HealthState::Cancelled
     } else if any {
         HealthState::Green
     } else {
@@ -212,26 +332,31 @@ pub fn classify(tip: &str, runs: &[CheckRun], statuses: &[CommitStatus]) -> Heal
         tip: tip.to_string(),
         state,
         red: red.into_iter().collect(),
+        cancelled: cancelled.into_iter().collect(),
     }
 }
 
-/// The check names that passed on a commit: the newest run of each name
-/// completed as success, neutral or skipped, and every successful status.
-/// A pull request turns a red main green only when this covers every check
-/// failing on main.
+/// The check names a commit actually passed: the newest run of each name
+/// completed as success or neutral, and every successful status. A
+/// skipped check is not in here: it did not run, so it proves nothing
+/// about the check. A pull request turns a red main green only when this
+/// covers every check failing on main.
 pub fn green_checks(runs: &[CheckRun], statuses: &[CommitStatus]) -> BTreeSet<String> {
     let mut green = BTreeSet::new();
     for run in newest_runs(runs) {
-        let completed = run.status.as_deref() == Some("completed");
-        let conclusion = run.conclusion.as_deref().unwrap_or("");
-        if completed && GREEN_CONCLUSIONS.contains(&conclusion) {
+        if check_outcome(
+            run.status.as_deref().unwrap_or(""),
+            run.conclusion.as_deref(),
+        )
+        .is_fixing_pass()
+        {
             if let Some(name) = &run.name {
                 green.insert(name.clone());
             }
         }
     }
     for status in statuses {
-        if status.state.as_deref() == Some("success") {
+        if status_outcome(status.state.as_deref().unwrap_or("")).is_fixing_pass() {
             if let Some(context) = &status.context {
                 green.insert(context.clone());
             }
@@ -240,8 +365,35 @@ pub fn green_checks(runs: &[CheckRun], statuses: &[CommitStatus]) -> BTreeSet<St
     green
 }
 
+/// The check names whose newest run on a commit was skipped, so the
+/// caller can say a failing check was skipped here rather than failed.
+pub fn skipped_checks(runs: &[CheckRun], statuses: &[CommitStatus]) -> BTreeSet<String> {
+    let mut skipped = BTreeSet::new();
+    for run in newest_runs(runs) {
+        if check_outcome(
+            run.status.as_deref().unwrap_or(""),
+            run.conclusion.as_deref(),
+        ) == CheckOutcome::Skipped
+        {
+            if let Some(name) = &run.name {
+                skipped.insert(name.clone());
+            }
+        }
+    }
+    for status in statuses {
+        if status_outcome(status.state.as_deref().unwrap_or("")) == CheckOutcome::Skipped {
+            if let Some(context) = &status.context {
+                skipped.insert(context.clone());
+            }
+        }
+    }
+    skipped
+}
+
 /// Every check name with a run on a commit, and whether the commit has checks
-/// and all of them finished green (newest run of each name; statuses too).
+/// and all of them are settled (newest run of each name; statuses too): a
+/// check that passed, was neutral or was skipped. A cancelled or
+/// still-running check is not settled, and neither is a failed one.
 pub fn ran_checks(runs: &[CheckRun], statuses: &[CommitStatus]) -> (BTreeSet<String>, bool) {
     let mut ran = BTreeSet::new();
     let mut settled = true;
@@ -249,9 +401,12 @@ pub fn ran_checks(runs: &[CheckRun], statuses: &[CommitStatus]) -> (BTreeSet<Str
         if let Some(name) = &run.name {
             ran.insert(name.clone());
         }
-        let completed = run.status.as_deref() == Some("completed");
-        let conclusion = run.conclusion.as_deref().unwrap_or("");
-        if !completed || !GREEN_CONCLUSIONS.contains(&conclusion) {
+        if !check_outcome(
+            run.status.as_deref().unwrap_or(""),
+            run.conclusion.as_deref(),
+        )
+        .is_settled()
+        {
             settled = false;
         }
     }
@@ -262,7 +417,7 @@ pub fn ran_checks(runs: &[CheckRun], statuses: &[CommitStatus]) -> (BTreeSet<Str
         if let Some(context) = &status.context {
             ran.insert(context.clone());
         }
-        if status.state.as_deref() != Some("success") {
+        if !status_outcome(status.state.as_deref().unwrap_or("")).is_settled() {
             settled = false;
         }
     }
@@ -330,11 +485,17 @@ mod tests {
             &[CommitStatus::new("ext", "success")],
         );
         assert_eq!(ran.len(), 3);
+        // A skipped check counts as settled: CI skipped it for this
+        // change, so it is done with this head.
         assert!(settled);
         let (_, settled) = ran_checks(&[run(1, "ci", "in_progress", None)], &[]);
         assert!(!settled);
         let (_, settled) = ran_checks(&[run(1, "ci", "completed", Some("failure"))], &[]);
         assert!(!settled);
+        let (_, settled) = ran_checks(&[run(1, "ci", "completed", Some("cancelled"))], &[]);
+        assert!(!settled);
+        let (_, settled) = ran_checks(&[run(1, "ci", "completed", Some("success"))], &[]);
+        assert!(settled);
     }
 
     #[test]
@@ -369,6 +530,56 @@ mod tests {
         );
         assert_eq!(r.state, HealthState::Red);
         assert_eq!(r.red, vec!["ci", "lint"]);
+        // A cancelled check alone is its own state, not red and not green.
+        let r = classify(
+            "t",
+            &[
+                run(1, "ci", "completed", Some("success")),
+                run(2, "deploy", "completed", Some("cancelled")),
+            ],
+            &[],
+        );
+        assert_eq!(r.state, HealthState::Cancelled);
+        assert_eq!(r.cancelled, vec!["deploy"]);
+        // A newer run of the same check decides: a cancelled run overtaken
+        // by a newer success (or failure) counts for nothing.
+        let r = classify(
+            "t",
+            &[
+                run(1, "ci", "completed", Some("cancelled")),
+                run(2, "ci", "completed", Some("success")),
+            ],
+            &[],
+        );
+        assert_eq!(r.state, HealthState::Green);
+        let r = classify(
+            "t",
+            &[
+                run(2, "ci", "completed", Some("success")),
+                run(1, "ci", "completed", Some("cancelled")),
+            ],
+            &[],
+        );
+        assert_eq!(r.state, HealthState::Green);
+        let r = classify(
+            "t",
+            &[
+                run(1, "ci", "completed", Some("success")),
+                run(2, "ci", "completed", Some("cancelled")),
+            ],
+            &[],
+        );
+        assert_eq!(r.state, HealthState::Cancelled);
+        // Pending outranks cancelled: something is still deciding.
+        let r = classify(
+            "t",
+            &[
+                run(1, "ci", "in_progress", None),
+                run(2, "deploy", "completed", Some("cancelled")),
+            ],
+            &[],
+        );
+        assert_eq!(r.state, HealthState::Pending);
         // The newest run of a name decides it.
         let r = classify(
             "t",
@@ -384,6 +595,44 @@ mod tests {
         assert_eq!(r.red, vec!["ext/ci"]);
         let r = classify("t", &[], &[CommitStatus::new("ext/ci", "pending")]);
         assert_eq!(r.state, HealthState::Pending);
+    }
+
+    #[test]
+    fn stale_is_cancelled_not_a_pass() {
+        assert_eq!(
+            check_outcome("completed", Some("stale")),
+            CheckOutcome::Cancelled
+        );
+        assert_eq!(status_outcome("stale"), CheckOutcome::Cancelled);
+        assert_eq!(
+            classify("t", &[run(1, "ci", "completed", Some("stale"))], &[]).state,
+            HealthState::Cancelled
+        );
+        assert!(green_checks(&[run(1, "ci", "completed", Some("stale"))], &[]).is_empty());
+    }
+
+    #[test]
+    fn skipped_is_not_a_fixing_pass() {
+        let g = green_checks(
+            &[
+                run(1, "ci", "completed", Some("skipped")),
+                run(2, "lint", "completed", Some("neutral")),
+                run(3, "build", "completed", Some("success")),
+            ],
+            &[CommitStatus::new("ext", "success")],
+        );
+        assert_eq!(
+            g.into_iter().collect::<Vec<_>>(),
+            vec!["build".to_string(), "ext".to_string(), "lint".to_string()]
+        );
+        assert_eq!(
+            skipped_checks(&[run(1, "ci", "completed", Some("skipped"))], &[]),
+            ["ci".to_string()].into_iter().collect()
+        );
+        assert_eq!(
+            skipped_checks(&[run(1, "ci", "completed", Some("success"))], &[]),
+            BTreeSet::new()
+        );
     }
 
     #[test]

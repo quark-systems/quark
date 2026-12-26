@@ -71,6 +71,8 @@ pub enum ActivityKind {
     PrClosed,
     ChecksFailed,
     ChecksPassed,
+    /// A check was cancelled before it finished: not a failure.
+    ChecksCancelled,
     /// A memory was proposed; the entry's `memory` ref names it.
     MemoryProposed,
     /// A memory proposal was kept, discarded or filed as an issue.

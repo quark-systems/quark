@@ -61,6 +61,10 @@ pub enum ChecksState {
     Failing,
     /// None failed and at least one has not finished.
     Pending,
+    /// None failed or still running, but at least one check was
+    /// cancelled before it finished: it says nothing about the change,
+    /// and the pull request does not merge until it runs again.
+    Cancelled,
     /// No check has reported on the head.
     None,
 }

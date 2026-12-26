@@ -7,7 +7,7 @@ export type ActivityKind =
   | "message" | "reply" | "thinking" | "orchestration"
   | "task_started" | "task_report" | "task_done" | "task_failed" | "task_blocked" | "task_cancelled"
   | "decision_opened" | "decision_answered"
-  | "pr_opened" | "pr_updated" | "pr_merged" | "pr_closed" | "checks_failed" | "checks_passed"
+  | "pr_opened" | "pr_updated" | "pr_merged" | "pr_closed" | "checks_failed" | "checks_passed" | "checks_cancelled"
   | "memory_proposed" | "memory_decided" | "issue_created" | "issue_closed"
   | "artifact_published" | "artifact_updated" | "notice";
 export type ActorKind = "person" | "coordinator" | "worker" | "quark";

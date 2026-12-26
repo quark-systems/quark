@@ -1484,6 +1484,9 @@ fn before_merge(m: &quark_systems::TaskMessage, pr: &PullRequest) -> bool {
 fn automatic_message(text: &str, url: &str) -> bool {
     text.starts_with(&format!("Your pull request {url} has merge conflicts"))
         || text.starts_with(&format!("Checks failed on your pull request {url}"))
+        || text.contains(&format!(
+            "cancelled on your pull request {url} before it finished"
+        ))
         || text.starts_with(&format!("Your pull request {url} targets"))
         || text.contains("of Quark's review loop failed on your pull request")
         || text.contains(&format!("requested changes on your pull request {url}"))
@@ -1607,15 +1610,54 @@ fn worker_problem(pr: &PullRequest) -> Option<(&'static str, String)> {
             ),
         ));
     }
-    (pr.checks_state == ChecksState::Failing).then(|| {
-        (
+    if pr.checks_state == ChecksState::Failing {
+        return Some((
             "checks",
             format!(
                 "Checks failed on your pull request {url}. Read the failures, fix them on the \
                  same branch and push."
             ),
-        )
-    })
+        ));
+    }
+    if pr.checks_state == ChecksState::Cancelled {
+        let cancelled: Vec<&quark_systems::Check> = pr
+            .checks
+            .iter()
+            .filter(|c| c.status == quark_systems::CheckStatus::Cancelled)
+            .collect();
+        let (subject, verb) = match cancelled.len() {
+            0 => ("A check".to_string(), "was"),
+            1 => (cancelled[0].name.clone(), "was"),
+            _ => {
+                let names: Vec<&str> = cancelled.iter().map(|c| c.name.as_str()).collect();
+                let list = format!(
+                    "{} and {}",
+                    names[..names.len() - 1].join(", "),
+                    names[names.len() - 1]
+                );
+                (list, "were")
+            }
+        };
+        let rerun = match cancelled.first().and_then(|c| c.details_url.as_deref()) {
+            Some(link) => format!(
+                "Rerun just that job once: from its link ({link}) take the run id, then \
+                 `gh run view <run-id> --json jobs --jq '.jobs[] | {{name, databaseId}}'` \
+                 to find the job's databaseId, and `gh run rerun <run-id> --job <databaseId>`. \
+                 The number in the job's link is not the databaseId."
+            ),
+            None => "Rerun just that job once from its link on the pull request.".to_string(),
+        };
+        return Some((
+            "cancelled",
+            format!(
+                "{subject} {verb} cancelled on your pull request {url} before it finished. \
+                 A cancelled check says nothing about your change: do not change anything \
+                 for it, and make no new commit for it. {rerun} If it is cancelled again, \
+                 leave it and say so in your report."
+            ),
+        ));
+    }
+    None
 }
 
 /// What a worker is told when its pull request's base branch already
@@ -1927,6 +1969,87 @@ mod tests {
         assert!(ends_on_its_own(&PrError::Forge(ForgeError::Command(
             "HTTP 403: API rate limit exceeded".into()
         ))));
+    }
+
+    #[test]
+    fn a_cancelled_check_tells_the_worker_without_asking_for_a_push() {
+        let mut pr = reviewed(vec![]);
+        pr.checks_state = ChecksState::Cancelled;
+        pr.checks = vec![quark_systems::Check {
+            name: "CI / desktop-app".into(),
+            status: quark_systems::CheckStatus::Cancelled,
+            conclusion: Some("cancelled".into()),
+            details_url: None,
+            started_at: None,
+            completed_at: None,
+        }];
+        let problems = worker_problems(&pr);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].1, "cancelled");
+        assert!(
+            problems[0].2.contains("cancelled on your pull request"),
+            "{}",
+            problems[0].2
+        );
+        assert!(
+            problems[0].2.contains("says nothing about your change"),
+            "{}",
+            problems[0].2
+        );
+        assert!(
+            problems[0].2.contains("CI / desktop-app was cancelled"),
+            "{}",
+            problems[0].2
+        );
+        assert!(
+            problems[0].2.contains("make no new commit"),
+            "{}",
+            problems[0].2
+        );
+        assert!(
+            problems[0].2.contains("cancelled again, leave it"),
+            "{}",
+            problems[0].2
+        );
+        assert!(automatic_message(&problems[0].2, &pr.url));
+    }
+
+    #[test]
+    fn several_cancelled_checks_use_the_plural_and_give_the_rerun_form() {
+        let mut pr = reviewed(vec![]);
+        pr.checks_state = ChecksState::Cancelled;
+        let check = |name: &str, url: Option<&str>| quark_systems::Check {
+            name: name.into(),
+            status: quark_systems::CheckStatus::Cancelled,
+            conclusion: Some("cancelled".into()),
+            details_url: url.map(str::to_string),
+            started_at: None,
+            completed_at: None,
+        };
+        pr.checks = vec![
+            check(
+                "CI / rust",
+                Some("https://github.com/o/r/actions/runs/42/jobs/99"),
+            ),
+            check("CI / desktop-app", None),
+        ];
+        let problems = worker_problems(&pr);
+        assert_eq!(problems.len(), 1);
+        assert!(
+            problems[0]
+                .2
+                .contains("CI / rust and CI / desktop-app were cancelled"),
+            "{}",
+            problems[0].2
+        );
+        assert!(
+            problems[0]
+                .2
+                .contains("gh run rerun <run-id> --job <databaseId>"),
+            "{}",
+            problems[0].2
+        );
+        assert!(automatic_message(&problems[0].2, &pr.url));
     }
 
     #[test]
