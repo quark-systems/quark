@@ -14,7 +14,7 @@
 #
 # Main is built once a night (plus releases and on request), not on every push: the four images for two
 # architectures cost about 37 machine minutes a run. The nightly run first checks whether main's newest
-# commit already has sha-<commit> images for all four (scripts/images-needed.sh); if it does, or the check
+# commit already has sha-<commit> images for all four (scripts/images-needed.sh); if it does not, or the check
 # is unclear, it builds. Runs started by a v* tag, a hotfix/** branch or a person always build. There is
 # deliberately no input to build an older commit by hand: cosign's identity and the SLSA provenance are
 # bound to the run's ref and sha (github.workflow_ref / the OIDC token's sha), so a hand run checking out
