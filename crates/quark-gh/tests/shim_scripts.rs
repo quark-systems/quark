@@ -209,7 +209,9 @@ fn run_shell(
         .collect::<Vec<_>>()
         .join(":");
     let mut cmd = Command::new("/usr/bin/timeout");
-    cmd.arg("5").arg(shell).arg(shims.join(program))
+    cmd.arg("5")
+        .arg(shell)
+        .arg(shims.join(program))
         .args(args)
         .env_clear()
         .env("PATH", path)
@@ -237,13 +239,11 @@ fn echoing_fake(dir: &Path, name: &str) -> PathBuf {
     let p = dir.join("bin").join(name);
     write_exe(
         &p,
-        &format!(
-            "#!/bin/sh\nprintf 'stdout-line\\n'\nprintf 'stderr-line\\n' >&2\n\
-             printf 'bus=%s\\n' \"${{DBUS_SESSION_BUS_ADDRESS-}}\"\n\
+        "#!/bin/sh\nprintf 'stdout-line\\n'\nprintf 'stderr-line\\n' >&2\n\
+             printf 'bus=%s\\n' \"${DBUS_SESSION_BUS_ADDRESS-}\"\n\
              IFS= read -r _in\nprintf 'stdin=%s\\n' \"$_in\"\n\
              if [ -e \"/proc/$$/fd/3\" ]; then printf 'fd3=open\\n'; else printf 'fd3=closed\\n'; fi\n\
              for a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done\nexit 7\n"
-        ),
     );
     p
 }
@@ -280,10 +280,22 @@ fn fallback_passes_stdin_stdout_stderr_and_exit_code() {
             assert_eq!(out.status.code(), Some(7), "{shell:?} {program}: {:?}", out);
             let stdout = String::from_utf8(out.stdout).unwrap();
             let stderr = String::from_utf8(out.stderr).unwrap();
-            assert!(stdout.contains("stdout-line"), "{shell:?} {program}: {stdout}");
-            assert!(stderr.contains("stderr-line"), "{shell:?} {program}: {stderr}");
-            assert!(stdout.contains("stdin=hello-stdin"), "{shell:?} {program}: {stdout}");
-            assert!(stdout.contains("fd3=closed"), "{shell:?} {program}: {stdout}");
+            assert!(
+                stdout.contains("stdout-line"),
+                "{shell:?} {program}: {stdout}"
+            );
+            assert!(
+                stderr.contains("stderr-line"),
+                "{shell:?} {program}: {stderr}"
+            );
+            assert!(
+                stdout.contains("stdin=hello-stdin"),
+                "{shell:?} {program}: {stdout}"
+            );
+            assert!(
+                stdout.contains("fd3=closed"),
+                "{shell:?} {program}: {stdout}"
+            );
             assert!(
                 stdout.contains(if program == "gh" {
                     "bus=disabled:"
