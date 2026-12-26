@@ -222,6 +222,7 @@ fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>)
             .map(|w| w.path.clone()),
         worktree_at: worker.worktree_at,
         agent_session: current.and_then(|g| g.agent_session.clone()),
+        session_ended: current.is_some_and(|g| g.exited.is_some()),
         host: worker.assignment.host.as_ref().map(|h| h.to_string()),
         unhealthy: worker.health().map(|u| u.reason.clone()),
         unanswered_since: worker.unanswered().and_then(|s| s.delivered_at),

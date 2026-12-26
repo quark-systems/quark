@@ -89,6 +89,11 @@ pub struct EngineTask {
     /// in the same folder.
     #[serde(skip)]
     pub agent_session: Option<String>,
+    /// Whether the current generation has exited, so nothing more can be
+    /// written to its conversation. Its transcript is read with that, to
+    /// drain what it left half-written.
+    #[serde(skip)]
+    pub session_ended: bool,
     /// The worker host the task runs on; `None` for this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,

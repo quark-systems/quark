@@ -110,6 +110,7 @@ async fn harness() -> Harness {
                     unhealthy: None,
                     unanswered_since: None,
                     parked_at: None,
+                    session_ended: false,
                 }],
             },
         )
@@ -1222,6 +1223,7 @@ async fn a_merge_is_handed_to_every_task_that_reported_the_pull_request() {
         unhealthy: None,
         unanswered_since: None,
         parked_at: None,
+        session_ended: false,
     };
     h.forge
         .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
@@ -1460,6 +1462,7 @@ async fn stacked() -> Harness {
         unhealthy: None,
         unanswered_since: None,
         parked_at: None,
+        session_ended: false,
     };
     h.store
         .apply_snapshot(
@@ -1810,6 +1813,7 @@ async fn with_stray() -> (Harness, FleetSnapshot) {
             unhealthy: None,
             unanswered_since: None,
             parked_at: None,
+            session_ended: false,
         }],
     };
     h.store.apply_snapshot(&h.project_id, &snap).unwrap();
