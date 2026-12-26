@@ -28,9 +28,25 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use quark_systems::{
     AgentConfig, DeliveryPolicy, DispatchCandidate, DispatchChoice, DispatchRule, DispatchStatus,
-    Evidence, GateState, MergeMethod, TaskKind, TaskState,
+    Evidence, GateState, MergeMethod, TaskKind, TaskMessage, TaskState,
 };
 use serde::{Deserialize, Serialize};
+
+/// What a worker's worktree holds past a pull request's head.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalWork {
+    /// Subjects of local commits whose content is not on the head,
+    /// oldest first. A rebase that only rewrote commit ids counts as
+    /// nothing: comparison is by patch, not by id.
+    pub commits: Vec<String>,
+    /// Uncommitted or untracked changes in the worktree. Mentioned to
+    /// the coordinator, never a reason to hold a merge.
+    pub uncommitted: bool,
+    /// Whether the commits or the tree could not be told: the head was
+    /// not fetched and could not be, or git failed. A hold must wait
+    /// and say so rather than assume nothing is there.
+    pub unknown: bool,
+}
 
 /// Addresses one engine workspace (a Project's home). Location-neutral so a
 /// cloud runtime can become another kind of location later.
@@ -440,6 +456,18 @@ pub trait EngineAdapter: Send + Sync {
         self.send_message(ws, task_id, text).await
     }
 
+    /// Whether `task_id`'s worker can still answer a steering message:
+    /// running, in review with a live session, or parked and wakeable.
+    /// A finished, failed or replaced worker cannot answer, however
+    /// many steers the engine still lists for it.
+    async fn worker_can_answer(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+    ) -> Result<bool, EngineError> {
+        Ok(true)
+    }
+
     /// The steering messages sent to a task's worker, oldest first, with
     /// whether the worker acknowledged each. Empty when the engine does not
     /// track them.
@@ -573,6 +601,46 @@ pub trait EngineAdapter: Send + Sync {
         _ws: &WorkspaceRef,
         _task_id: &str,
         _url: &str,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    /// As [`EngineAdapter::pull_request_merged`], but `left` names what the
+    /// merge left behind: messages the worker had not answered and commits
+    /// not in the merged head. The engine keeps the task's worker and branch
+    /// so the leftovers can still be made, and tells the coordinator what
+    /// was left. Empty `left` behaves as [`EngineAdapter::pull_request_merged`].
+    async fn pull_request_merged_with_left(
+        &self,
+        ws: &WorkspaceRef,
+        task_id: &str,
+        url: &str,
+        _left: &[String],
+    ) -> Result<(), EngineError> {
+        self.pull_request_merged(ws, task_id, url).await
+    }
+
+    /// What `task`'s worktree holds past the pull request's `head_sha`:
+    /// commits whose content is not on the head, whether the tree is
+    /// dirty, and whether either could not be told.
+    async fn local_work(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _head_sha: &str,
+    ) -> Result<LocalWork, EngineError> {
+        Ok(LocalWork::default())
+    }
+
+    /// Standing approval held an automatic merge of `url`: tell the
+    /// coordinator `reason` once. A person's own Merge click never calls
+    /// this. Called once per hold, by the PR center.
+    async fn merge_held(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _url: &str,
+        _reason: &str,
     ) -> Result<(), EngineError> {
         Ok(())
     }
@@ -1078,6 +1146,15 @@ pub enum StubWrite {
     PullRequestMerged {
         task_id: String,
         url: String,
+        /// What was still unanswered or unpushed when it landed; empty
+        /// when nothing was left.
+        left: Vec<String>,
+    },
+    /// An automatic merge was held: the coordinator was told why, once.
+    MergeHeld {
+        task_id: String,
+        url: String,
+        reason: String,
     },
     CoordinatorPullRequestMerged {
         project_id: String,
@@ -1188,6 +1265,14 @@ pub struct StubEngine {
     unhealthy: Mutex<HashMap<String, String>>,
     /// What each task's worker's screen shows, by engine task id.
     screens: Mutex<HashMap<String, String>>,
+    /// Steering messages per engine task id, for `messages`.
+    steers: Mutex<HashMap<String, Vec<TaskMessage>>>,
+    /// Engine task ids whose worker cannot answer a steering message.
+    cannot_answer: Mutex<HashSet<String>>,
+    /// Local work past the head, per engine task id.
+    local_work: Mutex<HashMap<String, LocalWork>>,
+    /// Local work by `(engine task id, head sha)`, for follow-ups.
+    local_work_by_head: Mutex<HashMap<(String, String), LocalWork>>,
 }
 
 impl StubEngine {
@@ -1201,6 +1286,45 @@ impl StubEngine {
 
     pub fn set_holds(&self, holds: Vec<Hold>) {
         *self.holds.lock().unwrap() = holds;
+    }
+
+    /// Whether `task_id`'s worker can still answer a steering message.
+    pub fn set_worker_can_answer(&self, task_id: &str, can: bool) {
+        let mut cannot = self.cannot_answer.lock().unwrap();
+        if can {
+            cannot.remove(task_id);
+        } else {
+            cannot.insert(task_id.into());
+        }
+    }
+
+    /// Steering messages `messages` reports for `task_id`.
+    pub fn set_messages(&self, task_id: &str, messages: Vec<TaskMessage>) {
+        self.steers.lock().unwrap().insert(task_id.into(), messages);
+    }
+
+    /// Local work past the pull request's head, for `task_id`.
+    pub fn set_local_work(&self, task_id: &str, work: LocalWork) {
+        self.local_work.lock().unwrap().insert(task_id.into(), work);
+    }
+
+    /// Local work past `head_sha`, for `task_id`.
+    pub fn set_local_work_for_head(&self, task_id: &str, head_sha: &str, work: LocalWork) {
+        self.local_work_by_head
+            .lock()
+            .unwrap()
+            .insert((task_id.into(), head_sha.into()), work);
+    }
+
+    /// Local commits past the pull request's head, for `task_id`.
+    pub fn set_local_commits(&self, task_id: &str, commits: Vec<String>) {
+        self.set_local_work(
+            task_id,
+            LocalWork {
+                commits,
+                ..Default::default()
+            },
+        );
     }
 
     /// What `task_id`'s worker's screen shows.
@@ -1629,10 +1753,81 @@ impl EngineAdapter for StubEngine {
         task_id: &str,
         url: &str,
     ) -> Result<(), EngineError> {
+        self.pull_request_merged_with_left(_ws, task_id, url, &[])
+            .await
+    }
+
+    async fn pull_request_merged_with_left(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        url: &str,
+        left: &[String],
+    ) -> Result<(), EngineError> {
         self.accept(StubWrite::PullRequestMerged {
             task_id: task_id.into(),
             url: url.into(),
+            left: left.to_vec(),
         })
+    }
+
+    async fn local_work(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        head_sha: &str,
+    ) -> Result<LocalWork, EngineError> {
+        if let Some(work) = self
+            .local_work_by_head
+            .lock()
+            .unwrap()
+            .get(&(task_id.into(), head_sha.into()))
+        {
+            return Ok(work.clone());
+        }
+        Ok(self
+            .local_work
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn merge_held(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        url: &str,
+        reason: &str,
+    ) -> Result<(), EngineError> {
+        self.accept(StubWrite::MergeHeld {
+            task_id: task_id.into(),
+            url: url.into(),
+            reason: reason.into(),
+        })
+    }
+
+    async fn worker_can_answer(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+    ) -> Result<bool, EngineError> {
+        Ok(!self.cannot_answer.lock().unwrap().contains(task_id))
+    }
+
+    async fn messages(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+    ) -> Result<Vec<TaskMessage>, EngineError> {
+        Ok(self
+            .steers
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn coordinator_pull_request_merged(

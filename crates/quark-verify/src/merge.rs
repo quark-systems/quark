@@ -125,6 +125,14 @@ pub struct Stranded {
     pub default_branch: String,
 }
 
+/// Payload of a [`kinds::MERGE_HELD`] event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeHeld {
+    pub pull_request: String,
+    /// Why the automatic merge waited, or what the merge left behind.
+    pub reason: String,
+}
+
 /// Payload of a [`kinds::BASE_CLOSED`] event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaseClosed {
@@ -505,6 +513,29 @@ impl GuardedMerge {
             task.cloned(),
             kinds::STRANDED,
             stranded,
+        )?;
+        self.log.append(event).await?;
+        Ok(())
+    }
+
+    /// Record that an automatic merge of `pull_request` was held, or landed
+    /// with leftovers, which wakes the coordinator with `reason`.
+    pub async fn record_merge_held(
+        &self,
+        project: &ProjectId,
+        task: Option<&TaskId>,
+        pull_request: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let event = NewEvent::typed(
+            self.host.clone(),
+            project.clone(),
+            task.cloned(),
+            kinds::MERGE_HELD,
+            &MergeHeld {
+                pull_request: pull_request.to_string(),
+                reason: reason.to_string(),
+            },
         )?;
         self.log.append(event).await?;
         Ok(())

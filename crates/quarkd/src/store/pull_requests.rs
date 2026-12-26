@@ -12,7 +12,7 @@ use quark_systems::{
     Check, CheckStatus, CheckUpdated, ChecksState, CommentUpdated, DiffSide, EventType, Evidence,
     Mergeability, PrComment, PrCommentKind, PrConversation, PrConversationEntry, PrEntryKind,
     PrThread, PullRequest, PullRequestRemoved, PullRequestState, Review, ReviewDecision,
-    ReviewState, ReviewUpdated, Task, TranscriptEntry, TranscriptRole,
+    ReviewState, ReviewUpdated, Task, TaskState, TranscriptEntry, TranscriptRole,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::de::DeserializeOwned;
@@ -154,7 +154,10 @@ pub(super) const LANDED: &str = landed_sql!();
 /// a pull request it named mid-task can merge before the rest of its work
 /// is done; its `done` puts it in review, and it lands from there.
 pub(super) const TASK_LANDED: &str = concat!(
-    "(tasks.state NOT IN ('running', 'needs_decision') AND EXISTS (SELECT 1 FROM task_pull_requests tp JOIN pull_requests pr
+    "(tasks.state NOT IN ('running', 'needs_decision') AND NOT EXISTS (SELECT 1 FROM task_pull_requests tp JOIN pull_requests pr
+        ON pr.project_id = tasks.project_id AND pr.url = tp.url
+        WHERE tp.task_id = tasks.id AND pr.leftovers IS NOT NULL AND pr.leftovers <> '')
+      AND EXISTS (SELECT 1 FROM task_pull_requests tp JOIN pull_requests pr
         ON pr.project_id = tasks.project_id AND pr.url = tp.url
         WHERE tp.task_id = tasks.id AND ",
     landed_sql!(),
@@ -469,7 +472,11 @@ impl Store {
                             task_from_row,
                         )
                         .optional()?;
-                    if let Some(task) = task {
+                    // An InReview task waits for `finish_landed`: the PR
+                    // center marks leftovers (unanswered messages, unpushed
+                    // commits) between the sync and that call, and a task
+                    // with leftovers must not be finished here.
+                    if let Some(task) = task.filter(|t| t.state != TaskState::InReview) {
                         finish_task(tx, events, &task)?;
                     }
                 }
@@ -1131,6 +1138,66 @@ impl Store {
     }
 
     /// Records that the coordinator was told the pull request merged.
+    /// Every pull request recorded for the task, by URL, for checking
+    /// whether leftover commits landed through a follow-up pull request.
+    pub fn task_pull_requests(&self, task_id: &str) -> Result<Vec<PullRequest>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT pr.id FROM task_pull_requests tp JOIN pull_requests pr
+                   ON pr.url = tp.url
+                 WHERE tp.task_id = ?1 ORDER BY pr.created_at, pr.id",
+            )?;
+            let rows = stmt.query_map([task_id], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(get_pr(c, &row?)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Pull request ids carrying leftovers, for the PR center to clear
+    /// once the leftovers have been made.
+    pub fn leftovers_ids(&self) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id FROM pull_requests WHERE leftovers IS NOT NULL AND leftovers <> '' ORDER BY created_at, id",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            Ok(ids)
+        })
+    }
+
+    /// Clears a pull request's leftovers: the messages were answered and
+    /// the commits landed or were pushed, or the task was cancelled, so
+    /// its task may finish.
+    pub fn clear_merge_left(&self, id: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "UPDATE pull_requests SET leftovers = NULL WHERE id = ?1",
+                params![id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Records what a pull request that landed anyway left behind, so
+    /// [`TASK_LANDED`] does not finish its task. Cleared by
+    /// [`Store::clear_merge_left`] once the leftovers have been made.
+    pub fn mark_merge_left(&self, id: &str, left: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "UPDATE pull_requests SET leftovers = ?2 WHERE id = ?1",
+                params![id, left],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn mark_merge_told(&self, id: &str) -> Result<()> {
         self.write(|tx, _| {
             tx.execute(
@@ -2010,6 +2077,8 @@ mod tests {
         let id = store.ensure_pull_requests().unwrap()[0].id.clone();
         let before = store.last_seq().unwrap();
         store.apply_forge_pr(&id, &merged_pr()).unwrap();
+        // InReview tasks finish through finish_landed, as in a refresh.
+        store.finish_landed().unwrap();
         let task = pr_task(&store, &project_id);
         assert_eq!(task.state, TaskState::Done);
         let events = state_events(&store, before);
@@ -2180,6 +2249,7 @@ mod tests {
         store
             .apply_forge_pr(&top, &merged("feat-b", "main"))
             .unwrap();
+        store.finish_landed().unwrap();
         assert_eq!(pr_task(&store, &project_id).state, TaskState::Done);
     }
 
@@ -2261,6 +2331,7 @@ mod tests {
                 },
             )
             .unwrap();
+        store.finish_landed().unwrap();
         assert_eq!(pr_task(&store, &project_id).state, TaskState::Done);
         assert!(store.stranded_untold().unwrap().is_empty());
     }
@@ -2337,6 +2408,7 @@ mod tests {
         store
             .apply_forge_pr(&top, &merged("feat-b", "integration/x"))
             .unwrap();
+        store.finish_landed().unwrap();
         assert_eq!(pr_task(&store, &project_id).state, TaskState::Done);
     }
 
