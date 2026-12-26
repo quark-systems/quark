@@ -429,6 +429,14 @@ impl Quarkd {
             l.local_addr().unwrap()
         };
         let (local, hosted) = (port(), port());
+        // A project needs an agent that is installed and signed in.
+        let bin_dir = dir.join(".local/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(dir.join(".claude/.credentials.json"), "{}").unwrap();
+        let claude = bin_dir.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\necho '2.1.200 (Claude Code)'\n").unwrap();
+        chmod(&claude, 0o755);
         let log = dir.join("quarkd.log");
         let out = std::fs::File::options()
             .create(true)
@@ -502,7 +510,10 @@ async fn a_hosted_linux_quark_keeps_project_secrets_across_restarts() {
             Some(json!({"name": "demo", "goal": "g"})),
         )
         .await;
-    let pid = p["id"].as_str().unwrap().to_string();
+    let pid = p["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{p}"))
+        .to_string();
     let path = format!("/v1/projects/{pid}/secrets");
     let hf = |value: &str| {
         Some(json!({"name": "HF", "env": "HF_TOKEN", "mode": "value", "value": value}))
