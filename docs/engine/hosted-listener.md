@@ -12,6 +12,18 @@ hosted quarkd states how callers are checked. Pick one:
 | `--hosted-oidc-email <a,b>` | Also requires the token's `email` (case ignored; a token saying `email_verified: false` is refused) to be one of these: the workspace's owner. |
 | `--hosted-trust-gateway` | No check in quarkd. The operator states that the gateway in front checks every caller and that nothing else can reach the listener. |
 
+## The web app
+
+`--web-dir` is read on every request, not once at start: rebuilding the app
+under a running quarkd is picked up by the next load, with no restart. The
+page is served only when it and every file it names are on disk — a build
+deletes the folder before it fills it, so during that gap the listener
+answers `503` with `Retry-After` and recovers by itself, rather than serving
+a page that names files that are gone. The hosted marker is added to the
+page as it is read. The page itself is never cached (`no-store`); a file
+whose name carries a content hash may be cached for a year, and anything
+else is revalidated.
+
 The flags also read `QUARKD_HOSTED_OIDC_ISSUER`, `QUARKD_HOSTED_OIDC_AUDIENCE`,
 `QUARKD_HOSTED_OIDC_HEADER`, `QUARKD_HOSTED_OIDC_EMAIL` and
 `QUARKD_HOSTED_TRUST_GATEWAY`. An issuer together with the trust flag, or OIDC

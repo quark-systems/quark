@@ -754,6 +754,144 @@ async fn hosted_listener_requires_a_valid_id_token_when_an_issuer_is_set() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+/// A minimal hosted router over `web`, so a test can rebuild the folder
+/// under it and ask for the page again.
+fn web_router(web: &std::path::Path) -> axum::Router {
+    quarkd::guard::hosted_router(
+        axum::Router::new().route("/v1/health", axum::routing::get(|| async { "ok" })),
+        Some(web.to_path_buf()),
+    )
+}
+
+async fn get(app: &axum::Router, uri: &str) -> (StatusCode, axum::http::HeaderMap, String) {
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("host", "ws.quark.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    (status, headers, body)
+}
+
+fn write_build(web: &std::path::Path, hash: &str) {
+    std::fs::create_dir_all(web.join("assets")).unwrap();
+    std::fs::write(
+        web.join("index.html"),
+        format!(
+            "<!doctype html><html><head><title>Quark</title>\
+             <script type=\"module\" src=\"./assets/index-{hash}.js\"></script></head>\
+             <body><div id=\"root\"></div></body></html>"
+        ),
+    )
+    .unwrap();
+    std::fs::write(web.join(format!("assets/index-{hash}.js")), "// app").unwrap();
+}
+
+#[tokio::test]
+async fn hosted_page_follows_a_rebuild_without_a_restart() {
+    let web = tempfile::tempdir().unwrap();
+    write_build(web.path(), "AAAAAAAA");
+    let app = web_router(web.path());
+
+    let (status, headers, body) = get(&app, "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("/assets/index-AAAAAAAA.js"), "{body}");
+    assert!(body.contains(r#"<meta name="quark-hosted" content="1" />"#));
+    assert_eq!(headers["cache-control"], "no-store");
+
+    // Rebuild in place: new page, new hashed file, old file gone.
+    std::fs::remove_file(web.path().join("assets/index-AAAAAAAA.js")).unwrap();
+    write_build(web.path(), "BBBBBBBB");
+
+    let (status, _, body) = get(&app, "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("/assets/index-BBBBBBBB.js"), "{body}");
+    assert!(!body.contains("AAAAAAAA"), "{body}");
+
+    let (status, headers, _) = get(&app, "/assets/index-BBBBBBBB.js").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+
+    // The page's own reload path: a SPA route serves the same fresh page.
+    let (status, _, body) = get(&app, "/some/route").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("BBBBBBBB"), "{body}");
+}
+
+#[tokio::test]
+async fn hosted_page_is_temporary_while_the_folder_is_missing_or_half_filled() {
+    let web = tempfile::tempdir().unwrap();
+    write_build(web.path(), "AAAAAAAA");
+    let app = web_router(web.path());
+    assert_eq!(get(&app, "/").await.0, StatusCode::OK);
+
+    // A build deletes the folder before it fills it.
+    std::fs::remove_dir_all(web.path().join("assets")).unwrap();
+    std::fs::remove_file(web.path().join("index.html")).unwrap();
+    let (status, headers, body) = get(&app, "/").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["retry-after"], "1");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(body.contains("web_app_unavailable"), "{body}");
+    assert!(!body.contains(web.path().to_str().unwrap()), "{body}");
+
+    // Half filled: the new page is there, its file is not yet.
+    std::fs::write(
+        web.path().join("index.html"),
+        "<!doctype html><html><head>\
+         <script type=\"module\" src=\"./assets/index-CCCCCCCC.js\"></script></head></html>",
+    )
+    .unwrap();
+    assert_eq!(get(&app, "/").await.0, StatusCode::SERVICE_UNAVAILABLE);
+
+    // The build lands: the same router serves the new page, no restart.
+    std::fs::create_dir_all(web.path().join("assets")).unwrap();
+    std::fs::write(web.path().join("assets/index-CCCCCCCC.js"), "// app").unwrap();
+    let (status, _, body) = get(&app, "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("CCCCCCCC"), "{body}");
+}
+
+#[tokio::test]
+async fn hosted_files_keep_their_safeguards() {
+    let web = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    write_build(web.path(), "AAAAAAAA");
+    std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.txt"),
+        web.path().join("leak.txt"),
+    )
+    .unwrap();
+    std::fs::write(web.path().join("plain.txt"), "plain").unwrap();
+    let app = web_router(web.path());
+
+    // Traversal and a symlink out of the folder are 404, naming no folders.
+    for uri in ["/../secret.txt", "/%2e%2e/secret.txt", "/leak.txt"] {
+        let (status, _, body) = get(&app, uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        assert!(!body.contains("secret"), "{uri}: {body}");
+        assert!(!body.contains(outside.path().to_str().unwrap()), "{uri}");
+    }
+
+    // A plain (unhashed) file is revalidated, never cached for good.
+    let (status, headers, _) = get(&app, "/plain.txt").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "no-cache");
+}
+
 #[tokio::test]
 async fn a_trusted_gateway_or_no_setting_lets_requests_through() {
     use quarkd::hosted_auth::HostedAuth;
