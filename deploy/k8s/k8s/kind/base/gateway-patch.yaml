@@ -44,6 +44,8 @@ spec:
               value: quark8s-kind-realtime
             - name: GITHUB_TOKEN_KMS_KEY
               value: alias/quark8s-kind
+            - name: STATE_BUCKET # copies of running cores' state (statecopy.go), in moto's memory
+              value: quark8s-kind-state
             - name: WORKSPACE_CAP # = workerpool.yaml: one worker, three 3 GiB workspaces
               value: "3"
             - name: PERSONA_GROUPS # kind.py replaces it with .env's QUARK8S_PERSONAS

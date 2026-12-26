@@ -239,6 +239,19 @@ func TestClusterMachineLinkJoinsWorkerAndCore(t *testing.T) {
 	}
 }
 
+// The core's own snapshot cuts its connections, a wake it waits for among them.
+func TestClusterMachineWakeOutlivesItsRequest(t *testing.T) {
+	f, _, _ := newWorkerFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := httptest.NewRequest("PUT", "/_clusters/dp_abc/machines/w1", nil).WithContext(ctx)
+	r.Header.Set("Authorization", "Bearer svc-token")
+	f.c.ServeHTTP(httptest.NewRecorder(), r)
+	if len(f.prov.provCtx) != 1 || f.prov.provCtx[0] != nil {
+		t.Fatalf("the wake went with its request: %v", f.prov.provCtx)
+	}
+}
+
 func TestClusterMachineLinkRefusedClosesBoth(t *testing.T) {
 	f, _, p := newWorkerFixture(t)
 	f.do("POST", "/_clusters/dp_abc/machines/w1/link", "svc-token", `{"knock":"{}"}`)

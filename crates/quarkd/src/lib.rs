@@ -103,6 +103,7 @@ pub mod side_chats;
 pub mod spend;
 mod split_brief;
 pub mod split_plan;
+pub mod state_copy;
 pub mod status;
 pub mod store;
 pub mod switch;

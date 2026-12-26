@@ -12,6 +12,10 @@ page lists every merged pull request.
 
 - Groundwork for the iPhone and iPad app: a message or an answer sent again after a lost connection arrives once, and one
   sent to a sleeping Quark Cloud runtime can wait for it to wake.
+- Quark Cloud on Kubernetes keeps a running copy of each runtime's state in object storage. A runtime that crashes comes
+  back as it was up to about a minute before, instead of as its last snapshot, which could be hours old. On EKS it needs
+  a `terraform apply`, a deploy and an upgrade of the runtimes.
+  [What is copied, and what a crash can still cost](docs/engine/remote-core.md#durability-d-b).
 - An iPhone and iPad app, to build from source for now (`ios/`): sign in to Quark Cloud, see your projects, answer what
   needs you, talk to coordinators and follow workers. Looking never wakes a sleeping Quark; answering does.
 - OpenCode workers get Quark's tools, so they report, ask questions and finish as other workers do, and Quark knows when
@@ -54,6 +58,13 @@ page lists every merged pull request.
   earlier, and Quark took it for the same host: old agents ran on with old files, and the next checkpoint replaced the
   newer one on GitHub. Now Quark notices, ends those agents, and starts each worker again from its last checkpoint. A
   checkpoint never overwrites one it doesn't know: that one is kept under `refs/quark/wip-kept/`.
+- A worker host that runs but lost its connection is no longer put back to an old snapshot. Quark keeps asking for the
+  connection, then puts the host to sleep and wakes it, which keeps its work. Pausing a Quark Cloud runtime for a
+  snapshot no longer cancels a worker host that is waking up.
+- A worker host that can't be repaired is no longer replaced while it may have work that isn't on GitHub. System health
+  names the tasks.
+- A worker restarted after its worker host was lost resumes its conversation. If the host was not connected yet, Quark
+  found no conversation there and started a new one.
 - Workers' work is saved at the end of each turn, not only every 5 minutes, soon after a host reconnects, and a minute
   after a save failed. System health says when a worker's work hasn't been saved for 10 minutes.
 - A worker whose host crashed is no longer failed after two restarts, as if it had crashed itself. Workers lost together

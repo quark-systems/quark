@@ -1,6 +1,8 @@
 """Unit tests for workspace-pairing SSH key validation and atomic authorized_keys writes."""
 
 import base64
+import contextlib
+import http.client
 import http.server
 import json
 import os
@@ -8,8 +10,11 @@ import socket
 import sqlite3
 import stat
 import struct
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -32,6 +37,8 @@ def _load_workspace_pairing():
 
 
 wp = _load_workspace_pairing()
+LISTDIR = os.listdir
+STOP_ALL_BUT = wp.stop_all_but  # what it is before a test replaces it
 
 
 def _make_openssh_key(key_type: str, payload_len: int = 32, comment: str = "") -> str:
@@ -603,6 +610,172 @@ class QuarkdActivityEndpointTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, 404)
 
 
+QUARKD_STATE_COPY = r"""#!/bin/bash
+echo "$@" >>"$FAKE/calls"
+case "$2" in
+pack)
+  case "$(cat "$FAKE/pack")" in
+  nothing) exit 3 ;;
+  behind) exit 4 ;;
+  whole) printf '1.2\npart' ;;
+  cut) printf '1.2\npart' && exit 1 ;;
+  esac ;;
+restore)
+  [ -e "$FAKE/core/restoring" ] && echo stopped >>"$FAKE/calls"
+  cat >"$FAKE/restored-parts"
+  exit "$(cat "$FAKE/restore")" ;;
+esac
+"""
+
+
+class StateCopyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        quarkd = self.dir / "quarkd"
+        quarkd.write_text(QUARKD_STATE_COPY)
+        quarkd.chmod(0o755)
+        keep = self.dir / "keep"
+        keep.write_text("41\n42\n")
+        self.stopped: list[set[int]] = []
+        for patch in (
+            mock.patch.dict(os.environ, {"QUARK_ROLE": "core", "FAKE": str(self.dir)}),
+            mock.patch.object(wp, "STATE_COPY", (str(quarkd), "state-copy")),
+            mock.patch.object(wp, "CORE_DIR", str(self.dir / "core")),
+            mock.patch.object(wp, "KEEP_FILE", str(keep)),
+            mock.patch.object(wp, "STATE_COPY_WAIT", 1),
+            mock.patch.object(wp, "stop_all_but", self.stopped.append),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        server = wp.PairingServer(("127.0.0.1", 0), wp.Handler)
+        self.port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+    def ask(self, method: str, query: str, body: bytes | None = None) -> tuple[int, str | None, bytes]:
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(c.close)
+        c.request(method, f"/state-copy?{query}", body)
+        r = c.getresponse()
+        return r.status, r.getheader("X-Quark-State-Part"), r.read()
+
+    def test_packs_what_changed(self) -> None:
+        (self.dir / "pack").write_text("whole")
+        self.assertEqual(self.ask("GET", "had=1.1"), (200, "1.2", b"part"))
+        self.assertEqual(self.ask("GET", "had=1.1&fresh=1")[0], 200)
+        self.assertEqual(
+            (self.dir / "calls").read_text(),
+            "state-copy pack --had 1.1\nstate-copy pack --had 1.1 --fresh\n",
+        )
+        self.ask("GET", "had=1.1&fresh=even-behind")
+        self.assertIn("pack --had 1.1 --fresh --even-behind\n", (self.dir / "calls").read_text())
+        self.ask("GET", "had=1.1&check=1")
+        self.assertIn("pack --had 1.1 --check\n", (self.dir / "calls").read_text())
+        for says, code in (("nothing", 204), ("behind", 409), ("broken", 500)):
+            (self.dir / "pack").write_text(says)
+            self.assertEqual(self.ask("GET", "")[0], code)
+
+    def test_a_part_that_was_cut_off_never_looks_whole(self) -> None:
+        (self.dir / "pack").write_text("cut")
+        with self.assertRaises(http.client.IncompleteRead):
+            self.ask("GET", "")
+
+    def test_restores_with_everything_stopped_and_starts_quark_again(self) -> None:
+        for code, status in (("0", 204), ("1", 500)):
+            (self.dir / "restore").write_text(code)
+            self.assertEqual(self.ask("POST", "to=1.2", b"parts" * 100_000)[0], status)
+            self.assertEqual((self.dir / "restored-parts").read_bytes(), b"parts" * 100_000)
+            self.assertEqual(sorted(p.name for p in (self.dir / "core").iterdir()), ["restored"])
+        self.assertEqual(self.stopped, [{1, 41, 42, os.getpid()}] * 2)
+        self.assertEqual((self.dir / "calls").read_text().count("stopped"), 2)
+
+    def test_refuses_what_it_should(self) -> None:
+        self.assertEqual(self.ask("GET", "had=--fresh")[0], 400)
+        self.assertEqual(self.ask("POST", "to=1", b"x")[0], 400)
+        self.assertEqual(self.ask("POST", "", b"x")[0], 400)
+        with wp.state_copying:
+            self.assertEqual(self.ask("GET", "")[0], 503)
+        # Still booting: nobody has said yet which processes stay.
+        (self.dir / "keep").unlink()
+        self.assertEqual(self.ask("POST", "to=1.2", b"x")[0], 503)
+        self.assertEqual(self.stopped, [])
+        with mock.patch.dict(os.environ, {"QUARK_ROLE": "worker"}):
+            self.assertEqual(self.ask("GET", "")[0], 404)
+            self.assertEqual(self.ask("POST", "to=1.2", b"x")[0], 404)
+
+    def test_stops_every_process_but_the_kept_ones(self) -> None:
+        kept, other = (subprocess.Popen(["sleep", "60"]) for _ in range(2))
+        self.addCleanup(lambda: [(p.kill(), p.wait()) for p in (kept, other)])
+        with tempfile.TemporaryDirectory() as proc:  # only these two: the test's own machine has others
+            for p in (kept, other):
+                os.symlink(f"/proc/{p.pid}", f"{proc}/{p.pid}")
+            STOP_ALL_BUT({kept.pid}, proc)
+        self.assertIsNone(kept.poll())
+        self.assertEqual(other.wait(5), -9)
+
+
+@unittest.skipUnless(sys.platform == "linux", "bash 4 and /proc")
+class EntrypointTests(unittest.TestCase):
+    """What PID1 does around a restore, from the part of workspace-entrypoint that runs a core."""
+
+    def test_quark_starts_again_after_a_restore_and_only_then(self) -> None:
+        text = (PAIRING_PATH.parent / "workspace-entrypoint").read_text()
+        core = text[text.index("  core_dir=") : text.index('elif [ "${QUARK_ROLE:-}" = worker ]')]
+        loop = text[text.index("quark=$!\nset +e") :]
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "quarkd").write_text('#!/bin/bash\necho $$ >>"$QUARK_CORE_DIR/starts"\nexec sleep 60\n')
+            (d / "quarkd").chmod(0o755)
+            (d / "core.env").write_text("A='b'\n")
+            env = os.environ | {
+                "PATH": f"{d}:{os.environ['PATH']}",
+                "QUARK_ROLE": "core",
+                "QUARK_CORE_DIR": tmp,
+            }
+            p = subprocess.Popen(
+                ["bash", "-c", "set -euo pipefail\n" + core + loop], env=env, start_new_session=True
+            )
+            self.addCleanup(lambda: (p.kill(), p.wait()))
+
+            def starts(n: int) -> list[int]:
+                for _ in range(100):
+                    pids = (d / "starts").read_text().split() if (d / "starts").exists() else []
+                    if len(pids) >= n:
+                        return [int(x) for x in pids]
+                    time.sleep(0.05)
+                self.fail(f"quarkd did not start {n} times")
+
+            first = starts(1)[0]
+            (d / "restoring").touch()
+            os.kill(first, 9)
+            time.sleep(0.5)
+            self.assertEqual(len(starts(1)), 1, "not while the state is being restored")
+            (d / "restoring").rename(d / "restored")
+            again = starts(2)[1]
+            # As a restore does it: PID1 waits meanwhile, which must not count as something still running.
+            (d / "restoring").touch()
+
+            def in_session(_: str) -> list[str]:  # only what this PID1 started
+                pids = []
+                for name in LISTDIR("/proc"):
+                    with contextlib.suppress(ValueError, OSError):
+                        if os.getsid(int(name)) == p.pid:
+                            pids.append(name)
+                return pids
+
+            os.kill(again, 9)
+            time.sleep(0.3)
+            with mock.patch.object(wp.os, "listdir", in_session):
+                STOP_ALL_BUT({p.pid}, within=3)
+            (d / "restoring").rename(d / "restored")
+            again = starts(3)[2]
+            os.kill(again, 9)
+            self.assertEqual(p.wait(10), 137, "a crash still ends the actor")
+
+
 class TcpBridgeEndpointTests(unittest.TestCase):
     def setUp(self) -> None:
         self.server = wp.PairingServer(("127.0.0.1", 0), wp.Handler)
@@ -789,7 +962,9 @@ class CoreConfigTest(unittest.TestCase):
             self.assertEqual(Path(d, "registration-code").read_text(), "reg_" + "a" * 40)
             env = Path(d, "core.env").read_text()
             self.assertIn("QUARKD_DATA_PLANE='dp_abc123'\n", env)
-            self.assertIn("QUARKD_CONTROL_PLANE_INTERNAL='http://quark-control.quark-cloud.svc.cluster.local:8080'", env)
+            self.assertIn(
+                "QUARKD_CONTROL_PLANE_INTERNAL='http://quark-control.quark-cloud.svc.cluster.local:8080'", env
+            )
             self.assertEqual(stat.S_IMODE(os.stat(d).st_mode) & 0o077, 0)
             # A later push without a code keeps the first one.
             wp.write_core_config(self.good(registration_code=None), d)
@@ -809,7 +984,9 @@ class CoreConfigTest(unittest.TestCase):
             {"data_plane": "dp_X; rm -rf /"},
             {"data_plane": "../etc"},
             {"control_plane": "http://evil.example"},
-            {"control_plane": "http://quark-control.quark-cloud.svc:8080"},  # cluster names only for the internal URL
+            {
+                "control_plane": "http://quark-control.quark-cloud.svc:8080"
+            },  # cluster names only for the internal URL
             {"control_plane_internal": "http://evil.example"},
             {"address": "https://x.example/'$(id)'"},
             {"secrets_key": base64.b64encode(b"short").decode()},

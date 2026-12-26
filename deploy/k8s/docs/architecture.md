@@ -280,7 +280,7 @@ second CA, and sidecars can't run inside gVisor actors anyway.
 | DynamoDB users             | `EMAIL#`, `USER#` (workspace, persona, GitHub/Bob/SSH ciphertexts, idle state), `WS#`, `NAME#`, `META#` | workspace-gateway, credential provider   |
 | DynamoDB ledger / realtime | Bedrock spend per turn, daily quota and in-flight activity                                              | bedrock-finops-proxy (gateway reads)     |
 | DynamoDB requests          | Gateway request log (create, pair, suspend, wake)                                                       | workspace-gateway                        |
-| S3                         | Actor snapshots; Bedrock prompt logs                                                                    | Substrate; FinOps proxy                  |
+| S3                         | Actor snapshots; copies of cores' state; Bedrock prompt logs                                            | Substrate; gateway; FinOps proxy         |
 | RDS Postgres               | Substrate control plane                                                                                 | Substrate                                |
 | KMS, Secrets Manager, SSM  | Token encryption, OIDC client, GitHub App                                                               | Terraform (`infra/terraform/envs/eks-quark8s-1`) |
 

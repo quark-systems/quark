@@ -2,6 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 use quarkd::config::{self, Config, EngineKind};
 
@@ -13,6 +14,34 @@ struct Cli {
     command: Option<Command>,
     #[command(flatten)]
     serve: ServeArgs,
+}
+
+#[derive(Subcommand, Debug)]
+enum StateCopyCommand {
+    /// Write the next part to stdout, after a line saying which it is. Exits
+    /// with 3 when nothing changed, and with 4 when this home is older than
+    /// the copy.
+    Pack {
+        /// The copy's last part, `<generation>.<part>`; none without a copy.
+        #[arg(long)]
+        had: Option<quarkd::state_copy::At>,
+        /// Start a new generation.
+        #[arg(long)]
+        fresh: bool,
+        /// Also from a home that is older than the copy, which was given up.
+        #[arg(long, requires = "fresh")]
+        even_behind: bool,
+        /// Write nothing: only exit with 4 or 3.
+        #[arg(long, requires = "had")]
+        check: bool,
+    },
+    /// Make the home directory what the parts on stdin say. Nothing in it
+    /// may be running.
+    Restore {
+        /// The last part on stdin.
+        #[arg(long)]
+        to: quarkd::state_copy::At,
+    },
 }
 
 #[derive(Subcommand)]
@@ -43,6 +72,17 @@ enum Command {
         /// Name for the backup, such as the version about to be installed.
         #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
         label: String,
+    },
+    /// Copy what changed in the home directory, or put a copy back
+    /// (docs/engine/remote-core.md "Durability"). A Quark Cluster's
+    /// workspace-pairing runs it.
+    #[command(hide = true)]
+    StateCopy {
+        /// Quark home directory [default: $QUARK_HOME or ~/.quark]
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[command(subcommand)]
+        what: StateCopyCommand,
     },
     /// Install the update or rollback `/v1/update` prepared in
     /// `<home>/updates/intent.json` (run as quark-updater, a copy of quarkd).
@@ -714,6 +754,39 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
             let home = home.unwrap_or_else(config::default_home);
             println!("{}", quarkd::backup::snapshot(&home, &label)?.display());
             Ok(())
+        }
+        Command::StateCopy { home, what } => {
+            use quarkd::state_copy::{restore, Next, Packed, StateCopy};
+            let home = home.unwrap_or_else(config::default_home);
+            let root = PathBuf::from(std::env::var_os("HOME").context("$HOME is not set")?);
+            match what {
+                StateCopyCommand::Pack {
+                    had,
+                    fresh,
+                    even_behind,
+                    check,
+                } => {
+                    let copy = StateCopy::new(root, home);
+                    let next = match (fresh, even_behind) {
+                        (false, _) => Next::Changes,
+                        (true, false) => Next::Whole,
+                        (true, true) => Next::WholeEvenBehind,
+                    };
+                    let packed = match had {
+                        Some(had) if check && copy.behind(had) => Packed::Behind,
+                        _ if check => Packed::Nothing,
+                        _ => copy.pack(had, next, std::io::stdout().lock())?,
+                    };
+                    match packed {
+                        Packed::Part(_) => Ok(()),
+                        Packed::Nothing => std::process::exit(3),
+                        Packed::Behind => std::process::exit(4),
+                    }
+                }
+                StateCopyCommand::Restore { to } => {
+                    restore(&root, &home, std::io::stdin().lock(), to)
+                }
+            }
         }
         Command::UpdateInstall { home } => {
             let home = home.unwrap_or_else(config::default_home);

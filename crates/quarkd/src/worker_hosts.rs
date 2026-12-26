@@ -49,6 +49,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::checkpoints::SavedAt;
 use anyhow::{bail, Context};
 use quark_backends::boxd::{self, Boxd, KeySource};
 use quark_backends::ec2::{self, Ec2};
@@ -85,6 +86,9 @@ pub const IDLE_MINUTES: u32 = 15;
 /// How long a placement waits for a host to wake and connect.
 const READY_WAIT: Duration = Duration::from_secs(300);
 
+/// How often a machine that has not dialled in is asked for again.
+const LINK_AGAIN: Duration = Duration::from_secs(45);
+
 /// The tmux server workers run in on a worker host.
 pub const TMUX_SOCKET: &str = "quark";
 /// Waits between connection attempts, doubling to the last.
@@ -97,23 +101,30 @@ const REPAIR_AFTER: Duration = Duration::from_secs(5 * 60);
 const SLEEP_MAX: Duration = Duration::from_secs(15 * 60);
 
 /// A step of repairing a worker host whose machine won't come up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Repair {
+    /// Asleep and awake again: its files and processes are kept. Only for a
+    /// machine that runs, whose newest work the next steps would lose.
+    #[default]
+    Nap,
     /// Back to its last saved state (a crashed run or a stuck sleep thrown away).
     Revert,
-    /// A fresh machine; worktrees come back from their checkpoints.
+    /// A fresh machine; worktrees come back from their checkpoints. Not while
+    /// the host may have work that is nowhere else.
     Replace,
     /// Nothing left to try: say so.
     GiveUp,
+    /// Said so.
+    Done,
 }
 
 /// When a worker host that keeps failing to come up is due its next repair
-/// step: one every [`REPAIR_AFTER`] of failing, in [`Repair`]'s order.
+/// step: one after each [`REPAIR_AFTER`] of failing, in [`Repair`]'s order.
 #[derive(Debug, Default)]
 struct Doctor {
-    down_since: Option<Instant>,
-    /// Steps taken so far.
-    step: usize,
+    /// Since when it is down, or its last step.
+    since: Option<Instant>,
+    next: Repair,
 }
 
 /// How a Quark Cluster says that every machine under it is full (its gateway's
@@ -134,23 +145,52 @@ impl Doctor {
     /// The host is stuck going to sleep: straight to a fresh one, unless
     /// that was tried already.
     fn stuck_asleep(&mut self, now: Instant) -> Option<Repair> {
-        self.down_since.get_or_insert(now);
-        if self.step > 1 {
-            return self.due(now);
+        if self.next > Repair::Replace {
+            return self.due(now, false);
         }
-        self.step = 2;
+        if self.next == Repair::Replace {
+            // Held back when it was last due.
+            if let Some(false) = self.since.map(|s| now.duration_since(s) >= REPAIR_AFTER) {
+                return None;
+            }
+        }
+        self.since = Some(now);
+        self.next = Repair::GiveUp;
         Some(Repair::Replace)
     }
 
-    fn due(&mut self, now: Instant) -> Option<Repair> {
-        const STEPS: [Repair; 3] = [Repair::Revert, Repair::Replace, Repair::GiveUp];
-        let since = *self.down_since.get_or_insert(now);
-        let next = *STEPS.get(self.step)?;
-        if now.duration_since(since) < REPAIR_AFTER * (self.step as u32 + 1) {
+    /// The host may not be replaced: look again after another
+    /// [`REPAIR_AFTER`].
+    fn hold(&mut self) {
+        self.next = Repair::Replace;
+    }
+
+    /// The host is going to sleep: its next step is counted from the last
+    /// time this was seen.
+    fn asleep(&mut self, now: Instant) {
+        self.since = Some(now);
+    }
+
+    /// The step due now, if any. `running`: the host's machine runs, only
+    /// Quark can't reach it.
+    fn due(&mut self, now: Instant, running: bool) -> Option<Repair> {
+        let since = *self.since.get_or_insert(now);
+        if now.duration_since(since) < REPAIR_AFTER {
             return None;
         }
-        self.step += 1;
-        Some(next)
+        let step = match self.next {
+            Repair::Nap if !running => Repair::Revert,
+            Repair::Done => return None,
+            step => step,
+        };
+        self.next = match step {
+            Repair::Nap => Repair::Revert,
+            Repair::Revert => Repair::Replace,
+            Repair::Replace => Repair::GiveUp,
+            Repair::GiveUp | Repair::Done => Repair::Done,
+        };
+        self.since = Some(now);
+        Some(step)
     }
 }
 
@@ -1315,6 +1355,8 @@ impl Connection {
         let mut wake = self.wake.clone();
         let mut failures = 0usize;
         let mut doctor = Doctor::default();
+        // Why the host is not replaced, though that is what is left to try.
+        let mut held: Option<String> = None;
         // Since when the host has been going to sleep: when this quarkd put it
         // to sleep, or first saw it going (after a restart, an upgrade's sleep).
         let mut sleeping_since: Option<Instant> = None;
@@ -1330,10 +1372,11 @@ impl Connection {
                 Ok((link, rt, home)) => {
                     failures = 0;
                     sleeping_since = None;
-                    if doctor.step > 0 {
-                        tracing::info!(host = %id, steps = doctor.step, "worker host repaired");
+                    if doctor.next > Repair::Nap {
+                        tracing::info!(host = %id, "worker host repaired");
                     }
                     doctor = Doctor::default();
+                    held = None;
                     tracing::info!(host = %id, relay = link.version(), port = link.listen_port(), home = %home.display(), "worker host connected");
                     forget_host_wide_github_token(rt.as_ref()).await;
                     // Before anything reads its sessions: they may be as old as its files.
@@ -1381,7 +1424,8 @@ impl Connection {
                     // origin meanwhile. Apart from the samples: a slow push must not hold up
                     // what admission control goes by.
                     let checkpoints = crate::checkpoints::Checkpoints::default()
-                        .with_conversations(conversations, self.relay.clone());
+                        .with_conversations(conversations, self.relay.clone())
+                        .with_saved_at(SavedAt::open(&self.quark_home, &id));
                     let idle = tokio::select! {
                         _ = link.closed() => false,
                         _ = self.watch(rt.as_ref(), &mut wake, &checkpoints) => true,
@@ -1436,20 +1480,32 @@ impl Connection {
                             let since = *sleeping_since.get_or_insert(now);
                             match since.elapsed() >= SLEEP_MAX {
                                 true => doctor.stuck_asleep(now),
-                                false => None,
+                                false => {
+                                    doctor.asleep(now);
+                                    None
+                                }
                             }
                         }
                         false => {
                             sleeping_since = None;
-                            doctor.due(now)
+                            doctor.due(now, self.machine_runs().await)
                         }
                     };
-                    match step {
+                    if step == Some(Repair::Replace) {
+                        held = self.held();
+                        if held.is_some() {
+                            doctor.hold();
+                        }
+                    }
+                    match step.filter(|_| held.is_none()) {
                         Some(step) => {
                             let reason = self.repair(step).await.unwrap_or(reason);
                             self.health(Health::Unreachable { reason }).await;
                         }
-                        None => self.health(Health::Unreachable { reason }).await,
+                        None => {
+                            let reason = held.clone().unwrap_or(reason);
+                            self.health(Health::Unreachable { reason }).await
+                        }
                     }
                     tokio::time::sleep(BACKOFF[failures.min(BACKOFF.len() - 1)]).await;
                     failures += 1;
@@ -1511,6 +1567,10 @@ impl Connection {
                                 &self.wiring.places.unsaved,
                             )
                             .await;
+                        checkpoints.write_saved_at(
+                            &self.host.id,
+                            &(self.wiring.worktrees_on)(&self.host.id),
+                        );
                         return;
                     }
                 }
@@ -1565,6 +1625,33 @@ impl Connection {
                 false
             }
         }
+    }
+
+    /// Why the host can't be replaced: work that may be nowhere else.
+    fn held(&self) -> Option<String> {
+        let on = (self.wiring.worktrees_on)(&self.host.id);
+        let missing = SavedAt::open(&self.quark_home, &self.host.id).missing(&on);
+        if missing.is_empty() {
+            return None;
+        }
+        let tasks = missing
+            .iter()
+            .map(|t| t.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::error!(host = %self.host.id, tasks = %tasks, "worker host is still stuck; not replacing it, because it may have work that isn't on GitHub");
+        Some(format!(
+            "Quark could not repair this worker host, and keeps it because it may have work that \
+             isn't on GitHub yet, of: {tasks}. It is replaced once those tasks are cleared"
+        ))
+    }
+
+    /// Whether the host's backend says that its machine runs.
+    async fn machine_runs(&self) -> bool {
+        let (Reach::Machine { machine, .. }, Some(b)) = (&self.reach, &self.backend) else {
+            return false;
+        };
+        matches!(b.get(machine).await, Ok(Some(m)) if m.state == MachineState::Running)
     }
 
     /// Put the idle host's machine to sleep. It counts as asleep even when
@@ -1645,6 +1732,19 @@ impl Connection {
         };
         let id = &self.host.id;
         match step {
+            Repair::Nap => {
+                tracing::warn!(host = %id, machine = %machine, "worker host runs but can't be reached; putting it to sleep and waking it, which keeps its work");
+                if let Some(w) = &self.dial_ins {
+                    w.clear(machine);
+                }
+                match b.hibernate(machine).await {
+                    Ok(()) => Some("repairing it: putting it to sleep and waking it".into()),
+                    Err(e) => {
+                        tracing::warn!(host = %id, machine = %machine, error = %e, "could not put the worker host to sleep");
+                        None
+                    }
+                }
+            }
             Repair::Revert => {
                 tracing::warn!(host = %id, machine = %machine, "worker host is stuck; reverting it to its last saved state");
                 match b.revert(machine).await {
@@ -1670,6 +1770,7 @@ impl Connection {
                     }
                 }
             }
+            Repair::Done => None,
             Repair::GiveUp => {
                 tracing::error!(host = %id, machine = %machine, "worker host could not be repaired");
                 Some("Quark could not repair this worker host; its workers wait for it".into())
@@ -1688,13 +1789,7 @@ impl Connection {
                     .context("this backend's machines dial in, but no node listener runs")?;
                 // A Quark Cluster's worker host can't dial: its gateway joins
                 // it to us when asked, which is now.
-                b.link(machine)
-                    .await
-                    .with_context(|| format!("linking machine {machine}"))?;
-                let link = waiting
-                    .wait(machine, READY_WAIT)
-                    .await
-                    .with_context(|| format!("machine {machine} did not dial in"))?;
+                let link = dialled_in(b.as_ref(), waiting, machine, READY_WAIT, LINK_AGAIN).await?;
                 if link.listen_port() != self.host.relay_port {
                     // Workers' URLs carry the port; one that moves strands
                     // the workers already running.
@@ -1831,6 +1926,35 @@ impl Connection {
                 other => bail!("machine {name} is {other:?}"),
             },
         }
+    }
+}
+
+/// Ask for `machine`'s link until it is up, for `wait`. The gateway gives up on
+/// one it can't join, for a machine that takes long to come up, say, and
+/// doesn't tell: ask again `every` so often.
+async fn dialled_in(
+    b: &dyn Backend,
+    waiting: &crate::remote_nodes::DialIns,
+    machine: &str,
+    wait: Duration,
+    every: Duration,
+) -> anyhow::Result<Arc<Link>> {
+    let deadline = Instant::now() + wait;
+    loop {
+        b.link(machine)
+            .await
+            .with_context(|| format!("linking machine {machine}"))?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Some(link) = waiting.wait(machine, every.min(left)).await {
+            return Ok(link);
+        }
+        if left <= every {
+            bail!("machine {machine} did not dial in");
+        }
+        tracing::info!(
+            machine,
+            "worker host has not dialled in yet; asking for its link again"
+        );
     }
 }
 
@@ -2153,16 +2277,97 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_host_that_runs_but_cannot_be_reached_sleeps_and_wakes_before_it_loses_anything() {
+        let t0 = Instant::now();
+        let mut d = Doctor::default();
+        assert_eq!(d.due(t0, true), None);
+        assert_eq!(d.due(t0 + REPAIR_AFTER, true), Some(Repair::Nap));
+        // Its sleep takes a while, and doesn't count.
+        let awake = t0 + REPAIR_AFTER * 3;
+        d.asleep(awake);
+        assert_eq!(d.due(awake + REPAIR_AFTER / 2, true), None);
+        assert_eq!(d.due(awake + REPAIR_AFTER, true), Some(Repair::Revert));
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_did_not_dial_in_is_asked_again() {
+        #[derive(Default)]
+        struct Asked(std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl Backend for Asked {
+            fn name(&self) -> &'static str {
+                "asked"
+            }
+            fn capabilities(&self) -> quark_backends::Capabilities {
+                unreachable!()
+            }
+            async fn link(&self, _: &str) -> quark_core::Result<()> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            async fn create(&self, _: &MachineSpec) -> quark_core::Result<quark_backends::Machine> {
+                unreachable!()
+            }
+            async fn get(&self, _: &str) -> quark_core::Result<Option<quark_backends::Machine>> {
+                unreachable!()
+            }
+            async fn list(&self) -> quark_core::Result<Vec<quark_backends::Machine>> {
+                unreachable!()
+            }
+            async fn wake(&self, _: &str) -> quark_core::Result<()> {
+                unreachable!()
+            }
+            async fn hibernate(&self, _: &str) -> quark_core::Result<()> {
+                unreachable!()
+            }
+            async fn destroy(&self, _: &str) -> quark_core::Result<()> {
+                unreachable!()
+            }
+            async fn carrier(
+                &self,
+                _: &str,
+                _: &[String],
+            ) -> quark_core::Result<quark_runtime::Cmd> {
+                unreachable!()
+            }
+        }
+        let b = Asked::default();
+        let ms = Duration::from_millis;
+        let got = dialled_in(
+            &b,
+            &crate::remote_nodes::DialIns::default(),
+            "w1",
+            ms(50),
+            ms(10),
+        )
+        .await;
+        assert!(format!("{:#}", got.err().unwrap()).contains("did not dial in"));
+        assert!(b.0.load(std::sync::atomic::Ordering::Relaxed) >= 3);
+    }
+
+    #[test]
     fn a_host_that_stays_down_is_reverted_then_replaced_then_reported() {
         let t0 = Instant::now();
         let mut d = Doctor::default();
-        assert_eq!(d.due(t0), None);
-        assert_eq!(d.due(t0 + REPAIR_AFTER / 2), None);
-        assert_eq!(d.due(t0 + REPAIR_AFTER), Some(Repair::Revert));
-        assert_eq!(d.due(t0 + REPAIR_AFTER + Duration::from_secs(60)), None);
-        assert_eq!(d.due(t0 + REPAIR_AFTER * 2), Some(Repair::Replace));
-        assert_eq!(d.due(t0 + REPAIR_AFTER * 3), Some(Repair::GiveUp));
-        assert_eq!(d.due(t0 + REPAIR_AFTER * 10), None);
+        assert_eq!(d.due(t0, false), None);
+        assert_eq!(d.due(t0 + REPAIR_AFTER / 2, false), None);
+        assert_eq!(d.due(t0 + REPAIR_AFTER, false), Some(Repair::Revert));
+        assert_eq!(
+            d.due(t0 + REPAIR_AFTER + Duration::from_secs(60), false),
+            None
+        );
+        assert_eq!(d.due(t0 + REPAIR_AFTER * 2, false), Some(Repair::Replace));
+        assert_eq!(d.due(t0 + REPAIR_AFTER * 3, false), Some(Repair::GiveUp));
+        assert_eq!(d.due(t0 + REPAIR_AFTER * 10, false), None);
+
+        // Kept for its work: asked again every so often, never skipped.
+        let mut d = Doctor::default();
+        assert_eq!(d.stuck_asleep(t0), Some(Repair::Replace));
+        d.hold();
+        assert_eq!(d.stuck_asleep(t0 + REPAIR_AFTER / 2), None);
+        assert_eq!(d.stuck_asleep(t0 + REPAIR_AFTER), Some(Repair::Replace));
+        d.hold();
+        assert_eq!(d.due(t0 + REPAIR_AFTER * 2, false), Some(Repair::Replace));
 
         // Stuck going to sleep: a fresh host at once, then the rest as before.
         let mut d = Doctor::default();

@@ -1704,7 +1704,8 @@ async fn a_worker_stalled_on_a_connection_error_is_asked_to_carry_on_then_escala
     .await;
 }
 
-/// A worker host that is this machine under another directory.
+/// A worker host that is this machine under another directory. While it has a
+/// file `asleep` it is not connected, until someone waits for it.
 struct HereAsThere {
     root: std::path::PathBuf,
     /// Status file reads made through the host.
@@ -1716,7 +1717,7 @@ impl quark_supervisor::WorkerHosts for HereAsThere {
     fn wake(&self, _: &quark_core::HostId) {}
 
     fn connected(&self, host: &quark_core::HostId) -> Option<Arc<dyn quark_supervisor::HostPlace>> {
-        (host.as_str() == "m1").then(|| {
+        (host.as_str() == "m1" && !self.root.join("asleep").exists()).then(|| {
             Arc::new(HereAsThere {
                 root: self.root.clone(),
                 reads: self.reads.clone(),
@@ -1728,6 +1729,7 @@ impl quark_supervisor::WorkerHosts for HereAsThere {
         &self,
         host: &quark_core::HostId,
     ) -> quark_core::Result<Arc<dyn quark_supervisor::HostPlace>> {
+        let _ = std::fs::remove_file(self.root.join("asleep"));
         match host.as_str() {
             "m1" => Ok(Arc::new(HereAsThere {
                 root: self.root.clone(),
@@ -2438,6 +2440,7 @@ async fn losing_its_host_again_and_again_does_not_fail_a_worker() {
         pty.kill(&g.session).await.unwrap();
         std::fs::remove_dir_all(&wt).unwrap();
         std::fs::write(&lost, "").unwrap();
+        std::fs::write(lost.with_file_name("asleep"), "").unwrap();
         eventually("relaunched", async || {
             sup.tick().await.unwrap();
             sup.task(&p, &t).unwrap().1.current.unwrap().id != g.id
@@ -2448,6 +2451,14 @@ async fn losing_its_host_again_and_again_does_not_fail_a_worker() {
         assert_eq!((w.host_losses, w.recoveries), (n, 0));
         assert!(wt.is_dir(), "its worktree is taken again");
         assert!(!lost.exists(), "its conversation is put back");
+        let g = w.current.unwrap();
+        eventually("resumed", async || {
+            std::fs::read_to_string(g.dir.join("received"))
+                .unwrap_or_default()
+                .lines()
+                .any(|l| l == "args: --continue")
+        })
+        .await;
     }
 }
 

@@ -30,7 +30,7 @@ up      1. macOS: starts the Colima profile if it isn't running.
            * workspace-gateway (and github-credential-provider), built from this checkout for Docker's architecture
              and pushed to the local registry. Its cluster listener serves Quark Cloud's API and each Cluster at
              /dp/<id>/ (clusters.go);
-           * moto for DynamoDB, KMS and Secrets Manager, seeded with the gateway's tables and key: Clusters' keys and
+           * moto for DynamoDB, KMS, S3 and Secrets Manager, seeded with the gateway's tables and key: Clusters' keys and
              org agents live there;
            * the WorkerPool, and the Cluster core and worker host templates on a workspace image built from this
              checkout, or copied from QUARK8S_IMAGES when configured.
@@ -81,6 +81,7 @@ from pathlib import Path
 
 import boto3
 import yaml
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from rich.console import Console
 
@@ -151,6 +152,7 @@ TABLES = {
     "quark8s-kind-realtime": None,
 }
 KMS_ALIAS = "alias/quark8s-kind"
+STATE_BUCKET = "quark8s-kind-state"  # copies of cores' state (services/workspace-gateway/statecopy.go)
 SERVICES = {  # image name -> (source dir, placeholder in the rendered manifests)
     "platform/workspace-gateway": ("services/workspace-gateway", "WORKSPACE_GATEWAY_IMAGE"),
     "platform/github-credential-provider": ("services/github-credential-provider", "GITHUB_PROVIDER_IMAGE"),
@@ -1083,7 +1085,7 @@ def moto() -> Iterator[dict]:
 
 
 def seed_moto(github_app: dict | None) -> None:
-    """Tables, KMS key and the GitHub App secret. Idempotent: moto keeps them until its pod restarts."""
+    """Tables, KMS key, the state copies' bucket and the GitHub App secret. Idempotent: moto keeps them until its pod restarts."""
     with moto() as kw:
         ddb = boto3.client("dynamodb", **kw)
         existing = set(ddb.list_tables()["TableNames"])
@@ -1100,6 +1102,9 @@ def seed_moto(github_app: dict | None) -> None:
         kms = boto3.client("kms", **kw)
         if KMS_ALIAS not in {a["AliasName"] for a in kms.list_aliases()["Aliases"]}:
             kms.create_alias(AliasName=KMS_ALIAS, TargetKeyId=kms.create_key()["KeyMetadata"]["KeyId"])
+        s3 = boto3.client("s3", config=Config(s3={"addressing_style": "path"}), **kw)
+        if STATE_BUCKET not in {b["Name"] for b in s3.list_buckets()["Buckets"]}:
+            s3.create_bucket(Bucket=STATE_BUCKET)
         if github_app:
             sm = boto3.client("secretsmanager", **kw)
             body = json.dumps({k: github_app[k] for k in ("client_id", "client_secret", "slug")})

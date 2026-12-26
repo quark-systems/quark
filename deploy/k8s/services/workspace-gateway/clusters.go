@@ -130,6 +130,7 @@ type clusters struct {
 	activeAt map[string]time.Time
 	memory   coreMemoryStore // cores with memory of their own (core_memory.go); nil: all have the template's
 	maxGiB   int64           // the most an admin may give one
+	state    *stateCopies    // copies of cores' state in object storage (statecopy.go); nil: none are kept
 	pauses   clusterPauses   // Clusters being paused for a snapshot (keeper.go); nil: none are
 }
 
@@ -413,6 +414,11 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 		if err := c.keys.DeleteKey(r.Context(), dp); err != nil {
 			slog.Warn("cluster key delete", "dp", dp, "err", err)
 		}
+		if c.state != nil {
+			if err := c.state.Forget(r.Context(), dp); err != nil {
+				slog.Error("state copy delete", "dp", dp, "err", err)
+			}
+		}
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		clusterError(w, http.StatusMethodNotAllowed, "method", "PUT, GET or DELETE")
@@ -646,6 +652,11 @@ func (c *clusters) pushSettings(ctx context.Context, dp, code string) error {
 	}
 	if key == nil {
 		return errors.New("no secrets key for this Cluster")
+	}
+	if c.state != nil {
+		if err := c.state.BringBack(ctx, dp, clusterRef(dp)); err != nil {
+			return err
+		}
 	}
 	body := map[string]any{
 		"data_plane":             dp,

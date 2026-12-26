@@ -43,6 +43,8 @@ spec:
               value: "EKS_CLUSTER_WORKER_HOSTS"
             - name: CLUSTER_SNAPSHOT_EVERY # eks.py: Terraform cluster_snapshot_every (0 turns scheduled snapshots off)
               value: "EKS_CLUSTER_SNAPSHOT_EVERY"
+            - name: STATE_BUCKET # copies of running cores' state (statecopy.go); empty: none
+              value: "EKS_STATE_BUCKET"
             - name: PERSONA_GROUPS
               value: ""
             - name: CLUSTER_API_TOKEN

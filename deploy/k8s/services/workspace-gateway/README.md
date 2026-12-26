@@ -142,6 +142,13 @@ browser ─▶ Envoy Gateway `edge` ─▶ oauth2-proxy (SSO) ─▶ workspace-g
   input, or, once the snapshot is `CLUSTER_SNAPSHOT_FORCE_AFTER` (4h; 0: never) overdue, pauses it at work. Nobody's
   request fails for it: every replica holds new ones first (up to 20 s, then a 503 with `X-Quark-Saving: 1`, which the
   app sends again), and the pause waits for the core to answer the changes it already has, or is put off.
+* **Copies of cores' state** (`statecopy.go`, on with `STATE_BUCKET`). One replica (lease `META#state-copy-leader`) asks
+  each running core about every 20 s what changed in its home, and stores the answer as
+  `state/<dp>/<generation>/<part>`. A core that crashed, and so went back to an older snapshot, says that it is behind;
+  it then gets the last generation back: its Quark and agents are stopped, the home is made what the copy says, and
+  Quark starts again. This is asked before a core gets its settings, and on each look. A core that refuses its copy three
+  times goes on from its snapshot; the refused generation is marked (`refused`) and kept. Deleting the Cluster deletes its copy. Worker hosts are not copied: their work is in
+  checkpoints (`docs/engine/remote-core.md`).
 * **Idle suspend** (`idle.go`, on unless `IDLE_TIMEOUT=0`). Substrate never suspends an actor by itself, so one replica
   at a time (lease `META#idle-leader` in the users table, renewed each tick) checks every `ready` workspace each
   `IDLE_CHECK_EVERY` (1m) and suspends a RUNNING actor (`DURABILITY_MODE_SYNCHRONOUS`) once its agents have been quiet
