@@ -18,7 +18,8 @@ permissions:
 
 jobs:
   quarkbar:
-    runs-on: macos-15
+    # Intel: GitHub has too few Apple silicon runners, and cancels a job that gets none in 15 minutes.
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Test the shared package
