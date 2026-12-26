@@ -40,10 +40,17 @@ catalog_format = "lines"
 # as the worker's question, and the person's answer goes back through the
 # plugin. If the plugin did not load, the prompt stays in the worker's
 # terminal, as before.
+# Resume is the same command with the id the worker already has: `--session`
+# continues that conversation (it creates one that does not exist, so Quark
+# checks the id is in OpenCode's database first, and starts fresh when it is
+# not). Never `--continue`: the last session could be the user's own.
+# `resume_argv` is filled with the same `optional`, so a resumed worker runs
+# on the model it was given and carries its id to the next generation.
 [launch]
 argv = ["opencode", "mini", "--standalone", "--prompt={prompt}"]
 # `--model {model}` only when no effort sets a variant; `--model {model}#{effort}`
 # when both are set. The two groups never fire together.
+resume_argv = ["opencode", "mini", "--standalone", "--prompt={prompt}"]
 optional = [["--model", "{model}{ifnot:effort}"], ["--model", "{model}#{effort}"], ["--session", "{agent_session}"]]
 prompt_via = "argv"
 session_id = "ses_{uuid}"

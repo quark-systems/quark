@@ -243,6 +243,174 @@ async fn lost_sessions_resume_their_conversation() {
     assert!(!received(&env, "t1", &new.id).contains(&"Fix the parser.".to_string()));
 }
 
+/// The ids a harness's database still holds, shared so a test can drop one
+/// (a deleted session) between recoveries.
+struct ById {
+    known: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl ById {
+    fn new() -> Self {
+        Self {
+            known: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+    fn keep(&self, id: &str) {
+        self.known.lock().unwrap().push(id.to_string());
+    }
+}
+
+impl Conversations for ById {
+    fn exists(
+        &self,
+        _: &quark_core::harness::HarnessManifest,
+        _: &std::path::Path,
+        _: &std::collections::BTreeMap<String, String>,
+        _: Option<std::time::SystemTime>,
+    ) -> bool {
+        false
+    }
+    fn session_exists(&self, _: &quark_core::harness::HarnessManifest, session: &str) -> bool {
+        self.known.lock().unwrap().iter().any(|x| x == session)
+    }
+}
+
+fn ses_request(env: &Env, task: &str) -> quark_supervisor::SpawnRequest {
+    let mut req = env.request(task);
+    req.assignment.harness = "ses".into();
+    req.assignment.model = Some("genesis/glimmer".into());
+    req.assignment.effort = None;
+    req
+}
+
+/// A worker that resumes by an id Quark chose keeps that id, and its model,
+/// generation after generation; the note is sent once, as a new message.
+#[tokio::test]
+async fn resume_by_session_id_carries_the_id_twice() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let first = {
+        let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+        sup.spawn(ses_request(&env, "t1"))
+            .await
+            .unwrap()
+            .current
+            .unwrap()
+    };
+    let id = first.agent_session.clone().expect("a session id");
+    assert!(id.starts_with("ses_"));
+    assert_eq!(first.model.as_deref(), Some("genesis/glimmer"));
+
+    let known = ById::new();
+    known.keep(&id);
+    for _ in 0..2 {
+        let sup = env
+            .supervisor(Arc::new(PtySupervisor::new()))
+            .await
+            .with_conversations(Arc::new(ById {
+                known: known.known.clone(),
+            }));
+        sup.recover().await.unwrap();
+        assert_eq!(sup.tick().await.unwrap().recovered, 1);
+        let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+        assert_eq!(new.cause, Cause::Recover);
+        assert_eq!(new.agent_session.as_deref(), Some(id.as_str()));
+        assert_eq!(new.model.as_deref(), Some("genesis/glimmer"));
+        eventually("the resumed worker", async || {
+            received(&env, "t1", &new.id).iter().any(|l| {
+                l.starts_with(&format!(
+                    "args: --model genesis/glimmer --session {id} --prompt=Your previous session ended. This is the same conversation, resumed"
+                ))
+            })
+        })
+        .await;
+        let got = received(&env, "t1", &new.id);
+        assert!(!got.contains(&"Fix the parser.".to_string()), "{got:?}");
+        assert!(
+            !got.iter().any(|l| l.contains("--continue")),
+            "never --continue: {got:?}"
+        );
+        assert_eq!(
+            got.iter()
+                .filter(|l| l.contains("same conversation, resumed"))
+                .count(),
+            1,
+            "the note arrives once: {got:?}"
+        );
+    }
+}
+
+/// A session that is gone starts a new conversation, under a new id.
+#[tokio::test]
+async fn a_gone_session_starts_fresh_instead_of_creating_it() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let first = {
+        let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+        sup.spawn(ses_request(&env, "t1"))
+            .await
+            .unwrap()
+            .current
+            .unwrap()
+    };
+    let id = first.agent_session.clone().unwrap();
+    let known = ById::new();
+    // The id is not in the database: the session was deleted.
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_conversations(Arc::new(known));
+    sup.recover().await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().recovered, 1);
+    let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_ne!(new.agent_session.as_deref(), Some(id.as_str()));
+    assert!(new.agent_session.is_some());
+    eventually("the fresh worker", async || {
+        let got = received(&env, "t1", &new.id);
+        got.iter().any(|l| l.contains("This is a new session"))
+            && got
+                .iter()
+                .any(|l| l.contains(&format!("--session {}", new.agent_session.clone().unwrap())))
+            && got.iter().any(|l| l.contains("Fix the parser."))
+    })
+    .await;
+}
+
+/// An explicit relaunch on another model keeps its current behaviour: a
+/// new conversation, not a resume on the old model.
+#[tokio::test]
+async fn relaunch_on_another_model_starts_a_new_conversation() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let new = sup
+        .relaunch(
+            &p,
+            &t,
+            Relaunch {
+                model: Some("other/model".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(new.cause, Cause::Relaunch);
+    assert_eq!(new.model.as_deref(), Some("other/model"));
+    assert_ne!(new.agent_session, first.agent_session);
+    eventually("the relaunched worker", async || {
+        let got = received(&env, "t1", &new.id);
+        got.iter()
+            .any(|l| l.starts_with("args: --model other/model --session "))
+    })
+    .await;
+}
+
 /// A reused worktree slot: the only conversation in it was logged by the
 /// task that held the slot before, at `at`.
 struct Earlier {
@@ -2609,6 +2777,60 @@ async fn a_worker_waiting_in_review_is_parked_then_woken_by_a_message() {
     })
     .await;
     assert!(!received(&env, "t1", &woken.id).contains(&"Fix the parser.".to_string()));
+}
+
+/// A worker that resumes by session id is parked too: the id is still
+/// in the database, so waking it continues the same conversation.
+#[tokio::test]
+async fn a_session_id_worker_is_parked_then_woken_on_the_same_id() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(ById {
+            known: known.known.clone(),
+        }));
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let id = first.agent_session.clone().unwrap();
+    known.keep(&id);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    assert!(sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .unwrap()
+        .exited
+        .is_some());
+
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
+    assert_eq!(woken.model.as_deref(), Some("genesis/glimmer"));
+    eventually("the woken worker", async || {
+        received(&env, "t1", &woken.id).iter().any(|l| {
+            l.starts_with(&format!(
+                "args: --model genesis/glimmer --session {id} --prompt=You were stopped while you waited"
+            ))
+        })
+    })
+    .await;
 }
 
 #[tokio::test]

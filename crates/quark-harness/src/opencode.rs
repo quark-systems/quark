@@ -39,6 +39,73 @@ const FILE_ENV: &str = "OPENCODE_CONFIG";
 /// OpenCode has no Quark tools.
 pub const PROBLEM_FILE: &str = "problem";
 
+/// Whether OpenCode's database at `db` holds a session with exactly `id`
+/// (OpenCode 2.6.7: the `session_v2` table, keyed by id). Read-only, never
+/// writing beside the database: `mode=ro`, or `immutable=1` when the WAL
+/// file is gone (every committed page is then in the main file). A missing
+/// database, a different schema, or any error is "not there", so a worker
+/// starts a new conversation instead of being pointed at an id `--session`
+/// would silently create. The check is by id alone: Quark chose the id, so
+/// no other worker's or the user's session can carry it.
+pub fn session_exists(db: &Path, id: &str) -> bool {
+    use rusqlite::{params, Connection, OpenFlags};
+    let run = |immutable: bool| -> Result<bool, rusqlite::Error> {
+        let uri = format!(
+            "file:{}?{}",
+            percent_encode(db),
+            if immutable { "immutable=1" } else { "mode=ro" }
+        );
+        let con = Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        con.busy_timeout(std::time::Duration::from_secs(2))?;
+        let mut stmt = con.prepare("SELECT 1 FROM session_v2 WHERE id = ?1 LIMIT 1")?;
+        let found = stmt.exists(params![id])?;
+        drop(stmt);
+        Ok(found)
+    };
+    match run(false) {
+        Ok(found) => found,
+        Err(_) => {
+            let wal = db.with_file_name(format!(
+                "{}-wal",
+                db.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            // As in `quark_transcript::bob_db::read_only`: without the WAL
+            // file a read-only open would have to create `-shm`, and the
+            // main file already holds every committed page.
+            if !wal.exists() && is_wal(db) {
+                run(true).unwrap_or(false)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn percent_encode(p: &Path) -> String {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    abs.to_string_lossy()
+        .bytes()
+        .map(|b| match b {
+            b'?' | b'#' | b'%' | 0x80.. => format!("%{b:02X}"),
+            _ => (b as char).to_string(),
+        })
+        .collect()
+}
+
+fn is_wal(db: &Path) -> bool {
+    use std::io::Read;
+    let mut header = [0u8; 20];
+    std::fs::File::open(db)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .is_ok()
+        && &header[..16] == b"SQLite format 3\0"
+        && header[18] == 2
+        && header[19] == 2
+}
+
 /// What a launch adds: variables, and files to write before it starts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Wiring {
@@ -174,6 +241,46 @@ mod tests {
         let err = wired(&theirs, &[FILE_ENV]).unwrap_err();
         assert!(err.contains("status file"), "{err}");
         assert!(!err.contains("a/b"), "{err}");
+    }
+
+    fn make_db(dir: &Path, wal: bool) -> PathBuf {
+        let db = dir.join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        if wal {
+            con.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        }
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL); \
+             INSERT INTO session_v2 VALUES ('ses_known', '/w/t1');",
+        )
+        .unwrap();
+        drop(con);
+        db
+    }
+
+    #[test]
+    fn session_exists_reads_the_database_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = make_db(dir.path(), true);
+        assert!(session_exists(&db, "ses_known"));
+        assert!(!session_exists(&db, "ses_other"));
+        assert!(!session_exists(&db, "ses_known ")); // exact id only
+                                                     // Reading did not change the file's contents or leave a lock behind.
+        assert!(session_exists(&db, "ses_known"));
+        // A missing database and an unrelated file are "not there".
+        assert!(!session_exists(&dir.path().join("absent.db"), "ses_known"));
+        let plain = dir.path().join("plain.db");
+        std::fs::write(&plain, b"not a database").unwrap();
+        assert!(!session_exists(&plain, "ses_known"));
+        // Without the WAL file, an immutable read still finds the row.
+        let _ = std::fs::remove_file(dir.path().join("opencode.db-wal"));
+        assert!(session_exists(&db, "ses_known"));
+        // A non-ASCII home (e.g. `josé`) must open too: its bytes are
+        // percent-encoded, not turned into mojibake.
+        let accented = dir.path().join("josé");
+        std::fs::create_dir_all(&accented).unwrap();
+        let accented_db = make_db(&accented, false);
+        assert!(session_exists(&accented_db, "ses_known"));
     }
 
     #[test]

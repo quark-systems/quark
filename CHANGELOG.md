@@ -28,6 +28,9 @@ page lists every merged pull request.
   `effort` (`low`, `medium`, `high` or `xhigh`) is named after `#` in the model Quark starts, and a rule naming another
   effort is refused when it is saved and again before a launch. A rule with no effort starts the plain model, as before.
   Checked with OpenCode 2.6.7.
+- OpenCode workers resume their own conversation after a crash, stop or parking, by the session id Quark gave it, on the
+  model it was given, instead of starting over and losing their context. If the session is gone, they start a new
+  conversation and the log says so.
 
 ### Fixed
 
