@@ -1026,31 +1026,42 @@ async fn probe_opencode_config(
         host: None,
     };
     let info = sessions.create(&spec).await?;
-    // Poll the screen until the pane's two lines show and the pane
-    // has ended; the pane stays under its name (remain-on-exit), so
-    // a screen read that races its exit still sees them.
-    let mut presence = None;
+    let presence = read_probe(&sessions, &info.id).await;
+    let _ = sessions.kill(&info.id).await;
+    Ok(presence)
+}
+
+/// The probe pane's answer, polling its screen until the two lines
+/// show. The script ends within milliseconds, so a screen read can
+/// race the pane's exit: it may see nothing while the next `list`
+/// already says ended, with both lines on the kept screen
+/// (remain-on-exit). Once the pane has ended, read the screen one
+/// last time before giving up, however the loop ended.
+async fn read_probe(
+    sessions: &TmuxSessions,
+    id: &quark_core::session::SessionId,
+) -> Option<quark_harness::opencode::ConfigPresence> {
+    use quark_core::session::SessionBackend;
+    let read = || async {
+        sessions.snapshot(id).await.ok().and_then(|snap| {
+            quark_harness::opencode::parse_config_probe(&String::from_utf8_lossy(&snap.bytes))
+        })
+    };
     for _ in 0..40 {
-        if let Ok(snap) = sessions.snapshot(&info.id).await {
-            if let Some(got) =
-                quark_harness::opencode::parse_config_probe(&String::from_utf8_lossy(&snap.bytes))
-            {
-                presence = Some(got);
-                break;
-            }
+        if let Some(got) = read().await {
+            return Some(got);
         }
         let ended = sessions
             .list()
             .await
             .ok()
-            .is_some_and(|all| all.iter().any(|i| i.id == info.id && !i.alive));
+            .is_some_and(|all| all.iter().any(|i| i.id == *id && !i.alive));
         if ended {
-            break;
+            return read().await;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let _ = sessions.kill(&info.id).await;
-    Ok(presence)
+    read().await
 }
 
 /// Run `quark-relay prepare` on the host and read its answer. An
@@ -2759,6 +2770,65 @@ exit = "/exit"
             }
             LocalRuntime::new("here".into()).run(&cmd).await
         }
+    }
+
+    /// A tmux whose first screen read is empty, whose list then says
+    /// the pane has ended, and whose next screen read has both probe
+    /// lines: the script printed and exited between the two reads.
+    struct RacyTmux(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl quark_core::Runtime for RacyTmux {
+        fn host(&self) -> &HostId {
+            unreachable!()
+        }
+        fn kind(&self) -> RuntimeKind {
+            RuntimeKind::Ssh
+        }
+        async fn health(&self) -> quark_core::Result<Health> {
+            Ok(Health::Healthy)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Exec for RacyTmux {
+        async fn run(&self, cmd: &Cmd) -> quark_core::Result<quark_runtime::Output> {
+            let out = if cmd.argv.iter().any(|a| a == "capture-pane") {
+                let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let screen = if n == 0 {
+                    String::new()
+                } else {
+                    "content=1\nfile=0\n".into()
+                };
+                format!("0 0 0\n{screen}")
+            } else if cmd.argv.iter().any(|a| a == "list-sessions") {
+                "quark-probe-test|1|0\n".into()
+            } else {
+                String::new()
+            };
+            Ok(quark_runtime::Output {
+                code: Some(0),
+                stdout: out.into_bytes(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn read_probe_reads_the_screen_once_more_after_the_pane_ends() {
+        use quark_core::session::{SessionBackend, SessionId};
+        let sessions = TmuxSessions::with_socket(
+            Arc::new(RacyTmux(std::sync::atomic::AtomicUsize::new(0))) as Arc<dyn Exec>,
+            "quark-probe-test",
+        );
+        let got = read_probe(&sessions, &SessionId("quark-probe-test".into())).await;
+        assert_eq!(
+            got,
+            Some(quark_harness::opencode::ConfigPresence {
+                content: true,
+                file: false
+            })
+        );
     }
 
     #[tokio::test]
