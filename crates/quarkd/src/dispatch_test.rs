@@ -442,7 +442,10 @@ fn checks(p: &Profile, engine: Option<&DispatchCandidate>, host: &Host) -> Vec<D
             // No provider quota to check, but a named pool still needs a
             // ready account with headroom, as it does when the resolution
             // ran: the budget mark does not make an exhausted pool usable.
-            (own_quota.0, format!("budget: no quota to check; {}", own_quota.1))
+            (
+                own_quota.0,
+                format!("budget: no quota to check; {}", own_quota.1),
+            )
         }
         None => own_quota,
         Some(e) => {
