@@ -1138,6 +1138,24 @@ impl Store {
     }
 
     /// Records that the coordinator was told the pull request merged.
+    /// Every pull request recorded for the task, by URL, for checking
+    /// whether leftover commits landed through a follow-up pull request.
+    pub fn task_pull_requests(&self, task_id: &str) -> Result<Vec<PullRequest>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT pr.id FROM task_pull_requests tp JOIN pull_requests pr
+                   ON pr.url = tp.url
+                 WHERE tp.task_id = ?1 ORDER BY pr.created_at, pr.id",
+            )?;
+            let rows = stmt.query_map([task_id], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(get_pr(c, &row?)?);
+            }
+            Ok(out)
+        })
+    }
+
     /// Pull request ids carrying leftovers, for the PR center to clear
     /// once the leftovers have been made.
     pub fn leftovers_ids(&self) -> Result<Vec<String>> {

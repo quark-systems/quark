@@ -219,7 +219,7 @@ impl PrCenter {
             // The pull request landed anyway (a person merged it, or it
             // merged on the forge): name what the worker still has open,
             // so the coordinator hears of it instead of the work vanishing.
-            let left = self.merge_holds(&owner).await.left();
+            let left = self.merge_left(&owner).await;
             if !left.is_empty() {
                 let store = self.store.clone();
                 let id = pr.id.clone();
@@ -745,19 +745,121 @@ impl PrCenter {
                     .is_some_and(|task| task.state == quark_systems::TaskState::Cancelled),
                 None => false,
             };
-            if !cancelled {
-                let found = self.merge_holds(&owner).await;
-                if !found.blocking.is_empty() || found.unknown || found.uncommitted {
-                    continue;
-                }
+            if !cancelled && !self.leftovers_made(&owner).await {
+                continue;
             }
             let store = self.store.clone();
             let pid = id.clone();
             match tokio::task::spawn_blocking(move || store.clear_merge_left(&pid)).await {
-                Ok(Ok(())) => tracing::info!(pr = %id, "leftovers cleared"),
+                Ok(Ok(())) => {
+                    // The merge was told with leftovers; tell it again
+                    // cleanly now that they are made, so the engine
+                    // completes the task instead of staying unfinished.
+                    self.told
+                        .lock()
+                        .unwrap()
+                        .retain(|(pr_id, _, _)| pr_id != &id);
+                    tracing::info!(pr = %id, "leftovers cleared");
+                }
                 _ => tracing::warn!(pr = %id, "leftovers not cleared"),
             }
         }
+    }
+
+    /// Whether the leftovers of a merged pull request have been made:
+    /// every message answered, and the commits landed or pushed to a
+    /// follow-up pull request of the same task (its head counts, not
+    /// only the merged pull request's immutable head). Uncommitted
+    /// changes still count as not made.
+    async fn leftovers_made(&self, owner: &PrOwner) -> bool {
+        let pr = &owner.pull_request;
+        let Ok((ws, task)) = owner_target(owner) else {
+            return false;
+        };
+        // Messages: any error other than "no worker" is not made.
+        let messages = match self.engine.messages(&ws, &task).await {
+            Ok(messages) => messages,
+            Err(crate::engine::EngineError::TaskNotFound(_)) => Vec::new(),
+            Err(_) => return false,
+        };
+        if messages.iter().any(|m| {
+            m.status != TaskMessageStatus::Answered && !automatic_message(&m.text, &pr.url)
+        }) {
+            return false;
+        }
+        // Commits: clean against the merged head or any sibling head.
+        let mut heads: Vec<String> = pr.head_sha.iter().cloned().collect();
+        if let Some(t) = owner.task.as_ref() {
+            if let Ok(Some(task_id)) = self.store.task_id_for_engine(&t.project_id, &t.engine_id) {
+                if let Ok(siblings) = self.store.task_pull_requests(&task_id) {
+                    for sibling in siblings {
+                        if let Some(head) = sibling.head_sha {
+                            if !heads.contains(&head) {
+                                heads.push(head);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if heads.is_empty() {
+            return true;
+        }
+        for head in &heads {
+            match self.engine.local_work(&ws, &task, head).await {
+                Ok(work) if work.commits.is_empty() && !work.unknown && !work.uncommitted => {
+                    return true;
+                }
+                Err(crate::engine::EngineError::TaskNotFound(_)) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// What a merge that landed anyway left: as [`Self::merge_holds`],
+    /// except commits clean against a sibling pull request of the same
+    /// task count as made, since a follow-up push carries them.
+    async fn merge_left(&self, owner: &PrOwner) -> Vec<String> {
+        let mut found = self.merge_holds(owner).await;
+        if found
+            .blocking
+            .iter()
+            .any(|b| b.starts_with("a local commit not on the pull request's head"))
+        {
+            let Ok((ws, task)) = owner_target(owner) else {
+                return found.left();
+            };
+            if let Some(t) = owner.task.as_ref() {
+                if let Ok(Some(task_id)) =
+                    self.store.task_id_for_engine(&t.project_id, &t.engine_id)
+                {
+                    if let Ok(siblings) = self.store.task_pull_requests(&task_id) {
+                        for sibling in siblings {
+                            let Some(head) = sibling.head_sha else {
+                                continue;
+                            };
+                            if Some(head.as_str()) == owner.pull_request.head_sha.as_deref() {
+                                continue;
+                            }
+                            if matches!(
+                                self.engine.local_work(&ws, &task, &head).await,
+                                Ok(work)
+                                    if work.commits.is_empty()
+                                        && !work.unknown
+                                        && !work.uncommitted
+                            ) {
+                                found.blocking.retain(|b| {
+                                    !b.starts_with("a local commit not on the pull request's head")
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        found.left()
     }
 
     /// What would be lost by merging `owner`'s pull request now: messages

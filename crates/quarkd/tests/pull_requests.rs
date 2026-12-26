@@ -1202,6 +1202,86 @@ async fn leftovers_clear_once_the_message_is_answered_and_commits_pushed() {
     h.engine.set_local_commits("ship-pr-center", Vec::new());
     h.center.refresh().await;
     assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    // The merge is told again, cleanly: the first telling had leftovers.
+    let merges: Vec<_> = h
+        .engine
+        .writes()
+        .into_iter()
+        .filter_map(|w| match w {
+            StubWrite::PullRequestMerged { left, .. } => Some(left),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(merges.len(), 2, "{merges:?}");
+    assert!(!merges[0].is_empty() && merges[1].is_empty(), "{merges:?}");
+}
+
+#[tokio::test]
+async fn leftovers_clear_when_commits_land_through_a_follow_up_pull_request() {
+    const FOLLOW_UP: &str = "https://github.com/quark-systems/quark/pull/17";
+    let h = harness().await;
+    // The task reports a second pull request, whose head carries the fix.
+    h.store
+        .apply_snapshot(
+            &h.project_id,
+            &FleetSnapshot {
+                tasks: vec![EngineTask {
+                    id: "ship-pr-center".into(),
+                    title: "PR center".into(),
+                    kind: Some(TaskKind::Ship),
+                    state: TaskState::InReview,
+                    state_note: None,
+                    state_source: None,
+                    harness: Some("claude".into()),
+                    pull_request_url: Some(URL.into()),
+                    pull_request_urls: vec![URL.into(), FOLLOW_UP.into()],
+                    terminal: None,
+                    worktree: None,
+                    worktree_at: None,
+                    agent_session: None,
+                    host: None,
+                    unhealthy: None,
+                    unanswered_since: None,
+                    parked_at: None,
+                    session_ended: false,
+                }],
+            },
+        )
+        .unwrap();
+    let mut follow_up = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    follow_up.head_sha = Some("def456".into());
+    let follow_up_open = follow_up.clone();
+    h.forge.set(FOLLOW_UP, follow_up);
+    // Still past the merged head, clean against the follow-up's head.
+    h.engine
+        .set_local_commits("ship-pr-center", vec!["Fix the empty cart".into()]);
+    h.engine
+        .set_local_work_for_head("ship-pr-center", "def456", LocalWork::default());
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["url"].as_str() == Some(URL))
+        .unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    // The follow-up carries the commit, so no leftovers were recorded
+    // for the merged pull request; once the follow-up itself lands,
+    // the task finishes.
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+    let mut landed_follow_up = follow_up_open;
+    landed_follow_up.state = PullRequestState::Merged;
+    landed_follow_up.merged_at = Some("2026-10-02T18:00:00Z".into());
+    h.forge.set(FOLLOW_UP, landed_follow_up);
+    h.center.refresh().await;
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
 }
 
 #[tokio::test]

@@ -1257,6 +1257,8 @@ pub struct StubEngine {
     steers: Mutex<HashMap<String, Vec<TaskMessage>>>,
     /// Local work past the head, per engine task id.
     local_work: Mutex<HashMap<String, LocalWork>>,
+    /// Local work by `(engine task id, head sha)`, for follow-ups.
+    local_work_by_head: Mutex<HashMap<(String, String), LocalWork>>,
 }
 
 impl StubEngine {
@@ -1280,6 +1282,14 @@ impl StubEngine {
     /// Local work past the pull request's head, for `task_id`.
     pub fn set_local_work(&self, task_id: &str, work: LocalWork) {
         self.local_work.lock().unwrap().insert(task_id.into(), work);
+    }
+
+    /// Local work past `head_sha`, for `task_id`.
+    pub fn set_local_work_for_head(&self, task_id: &str, head_sha: &str, work: LocalWork) {
+        self.local_work_by_head
+            .lock()
+            .unwrap()
+            .insert((task_id.into(), head_sha.into()), work);
     }
 
     /// Local commits past the pull request's head, for `task_id`.
@@ -1741,8 +1751,16 @@ impl EngineAdapter for StubEngine {
         &self,
         _ws: &WorkspaceRef,
         task_id: &str,
-        _head_sha: &str,
+        head_sha: &str,
     ) -> Result<LocalWork, EngineError> {
+        if let Some(work) = self
+            .local_work_by_head
+            .lock()
+            .unwrap()
+            .get(&(task_id.into(), head_sha.into()))
+        {
+            return Ok(work.clone());
+        }
         Ok(self
             .local_work
             .lock()
