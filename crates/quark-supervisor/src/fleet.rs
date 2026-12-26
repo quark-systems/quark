@@ -41,6 +41,15 @@ pub struct Steer {
     /// acknowledge it.
     #[serde(default)]
     pub delivered_seq: Option<Seq>,
+    /// The status file as it stood when this message was typed, when it
+    /// could be read. A status-file line at or below it in the same file
+    /// was already there before the message and never answers it; a line
+    /// past it answers as before. When a line at or below it is the only
+    /// report, the message stays unanswered until a later line past the
+    /// mark (or a report through another transport) arrives: that later
+    /// report is what ends the wait, never a clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_mark: Option<quark_core::worker::StatusMark>,
     /// When the worker that got it started a turn (its harness's `busy`
     /// hook) after delivery.
     #[serde(default)]
@@ -85,6 +94,7 @@ impl Steer {
             sent_at: None,
             delivered_at: None,
             delivered_seq: None,
+            delivered_mark: None,
             read_at: None,
             answered_at: None,
         }
@@ -104,12 +114,31 @@ impl Steer {
 
     /// A worker message from `generation` at `seq`: a turn starting reads
     /// the message, anything else answers it.
-    fn acknowledge(&mut self, generation: &str, seq: Seq, at: SystemTime, message: &WorkerMessage) {
+    fn acknowledge(
+        &mut self,
+        generation: &str,
+        seq: Seq,
+        at: SystemTime,
+        message: &WorkerMessage,
+        file: Option<&quark_core::worker::StatusMark>,
+    ) {
         if self.delivered_to.as_deref() != Some(generation)
             || self.delivered_seq.is_some_and(|d| seq <= d)
             || self.answered_at.is_some()
         {
             return;
+        }
+        // A status-file line at or below the file as it stood when this
+        // message was typed was already there before the message was
+        // typed, however late it is polled: it never answers it. A line
+        // in a different file (replaced or cut and re-created) is not
+        // below the mark and answers as before. With no mark (older
+        // delivery, or the file could not be read) the sequence guard
+        // above is all there is.
+        if let (Some(mark), Some(file)) = (&self.delivered_mark, file) {
+            if mark.identity == file.identity && file.len <= mark.len {
+                return;
+            }
         }
         match message {
             // The agent starting says nothing about a message.
@@ -415,7 +444,11 @@ impl Worker {
                 self.steers
                     .retain(|s| s.id != id || s.delivered_to.is_some());
             }
-            SupervisorEvent::Delivered { id, generation } => {
+            SupervisorEvent::Delivered {
+                id,
+                generation,
+                mark,
+            } => {
                 if let Some(s) = self.steers.iter_mut().find(|s| s.id == id) {
                     if s.delivered_to.is_none() {
                         // A message typed into the running agent starts a turn.
@@ -430,6 +463,7 @@ impl Worker {
                         s.delivered_to = Some(generation);
                         s.delivered_at = Some(at);
                         s.delivered_seq = Some(seq);
+                        s.delivered_mark = mark.clone();
                     }
                 }
             }
@@ -658,7 +692,13 @@ impl ReadModel for Fleet {
                 let key = (event.project.clone(), env.task.clone());
                 if let Some(w) = inner.workers.get_mut(&key) {
                     for s in &mut w.steers {
-                        s.acknowledge(&env.generation, event.seq, at, &env.message);
+                        s.acknowledge(
+                            &env.generation,
+                            event.seq,
+                            at,
+                            &env.message,
+                            env.file.as_ref(),
+                        );
                     }
                     if let Some(g) = w
                         .current
@@ -822,6 +862,7 @@ mod tests {
             generation: generation.into(),
             via: Transport::Hook,
             message,
+            file: None,
         };
         let mut e = NewEvent::typed(
             HostId::from("h"),
@@ -1192,6 +1233,7 @@ mod tests {
                 SupervisorEvent::Delivered {
                     id: "s1".into(),
                     generation: "g1".into(),
+                    mark: None,
                 },
             ),
         ] {

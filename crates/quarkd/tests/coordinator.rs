@@ -178,6 +178,7 @@ impl Rig {
                 key: key.into(),
                 question: question.into(),
             },
+            file: None,
         };
         self.log
             .append(

@@ -1368,6 +1368,7 @@ async fn a_warm_up_turn_ends_before_the_brief_is_typed() {
         message: quark_core::WorkerMessage::Signal {
             signal: "turn_end".into(),
         },
+        file: None,
     };
     sup.recorder().receive(turn_end).await.unwrap();
     eventually("the brief", async || {
@@ -1732,6 +1733,7 @@ async fn an_opencode_workers_turn_signals_show_it_busy_and_idle() {
             generation: g.id.clone(),
             via: quark_core::worker::Transport::Hook,
             message,
+            file: None,
         };
         sup.recorder().receive(envelope).await.unwrap();
         sup.tick().await.unwrap();
@@ -1827,6 +1829,7 @@ async fn a_status_line_written_before_a_steer_does_not_answer_it() {
             message: quark_core::WorkerMessage::Signal {
                 signal: name.into(),
             },
+            file: None,
         };
         sup.recorder().receive(envelope).await.unwrap();
         sup.tick().await.unwrap();
@@ -1841,6 +1844,231 @@ async fn a_status_line_written_before_a_steer_does_not_answer_it() {
         quark_supervisor::SteerStatus::Answered
     );
     assert!(!w.current.unwrap().in_turn);
+}
+
+fn append_status(path: &std::path::Path, line: &str) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(f, "{line}").unwrap();
+}
+
+/// A line written into the gap between typing a steer and recording its
+/// delivery was there before the message was typed: it never answers it.
+/// A line past the delivery's mark does.
+#[tokio::test]
+async fn a_status_line_written_between_typing_and_the_record_does_not_answer() {
+    let env = Env::new();
+    let once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_before_delivered_hook({
+            let once = once.clone();
+            std::sync::Arc::new(move |path: &std::path::Path| {
+                if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    append_status(path, "working: written in the gap");
+                }
+            })
+        });
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Delivered,
+        "the gap line predates the message"
+    );
+    append_status(&g.dir.join("status"), "working: after the message");
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Answered,
+        "a line past the mark answers"
+    );
+}
+
+/// The mark survives a quarkd restart: a gap line still unpolled when the
+/// supervisor is rebuilt from the log does not answer the message.
+#[tokio::test]
+async fn a_gap_line_does_not_answer_after_a_restart() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_before_delivered_hook(std::sync::Arc::new(|path: &std::path::Path| {
+            append_status(path, "working: written in the gap");
+        }));
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    drop(sup);
+    let sup = env.supervisor(pty.clone()).await;
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Delivered
+    );
+    append_status(&g.dir.join("status"), "working: after the restart");
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Answered
+    );
+}
+
+/// Several messages in a row: a gap line at the first delivery answers
+/// neither, and one line past both marks answers both.
+#[tokio::test]
+async fn a_gap_line_answers_neither_of_several_messages_in_a_row() {
+    let env = Env::new();
+    let once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_before_delivered_hook({
+            let once = once.clone();
+            std::sync::Arc::new(move |path: &std::path::Path| {
+                if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    append_status(path, "working: written in the gap");
+                }
+            })
+        });
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "first").await.unwrap();
+    sup.steer(&p, &t, "second").await.unwrap();
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_eq!(w.steers.len(), 2);
+    assert!(w
+        .steers
+        .iter()
+        .all(|s| s.status() == quark_supervisor::SteerStatus::Delivered));
+    append_status(&g.dir.join("status"), "working: after both");
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    assert!(w
+        .steers
+        .iter()
+        .all(|s| s.status() == quark_supervisor::SteerStatus::Answered));
+}
+
+/// The status file replaced between typing and the record: the delivery's
+/// mark names the new file, so its line at or below the mark does not
+/// answer, and a line past it does.
+#[tokio::test]
+async fn a_replaced_status_file_in_the_gap_does_not_answer() {
+    let env = Env::new();
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_before_delivered_hook(std::sync::Arc::new(|path: &std::path::Path| {
+            let tmp = path.with_extension("new");
+            std::fs::write(&tmp, "working: in the replaced file\n").unwrap();
+            std::fs::rename(&tmp, path).unwrap();
+        }));
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    // A long line first, so the pre-delivery poll leaves a cursor past
+    // the new file's length and the next poll re-reads it from the start.
+    append_status(
+        &g.dir.join("status"),
+        "working: a long line that the poll before delivery consumes",
+    );
+    sup.tick().await.unwrap();
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Delivered
+    );
+    append_status(
+        &g.dir.join("status"),
+        "working: past the mark in the new file",
+    );
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Answered
+    );
+}
+
+/// The status file cut in place between typing and the record: the same
+/// file, shorter than the delivery's mark, so its line does not answer;
+/// the message answers once the file grows past the mark again.
+#[tokio::test]
+async fn a_cut_status_file_in_the_gap_does_not_answer_until_past_the_mark() {
+    let env = Env::new();
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_before_delivered_hook(std::sync::Arc::new(|path: &std::path::Path| {
+            std::fs::write(path, "working: in the cut file\n").unwrap();
+        }));
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    append_status(
+        &g.dir.join("status"),
+        "working: a long line that the poll before delivery consumes",
+    );
+    sup.tick().await.unwrap();
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Delivered
+    );
+    append_status(&g.dir.join("status"), "working: past the mark again");
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Answered
+    );
+}
+
+/// On a worker host, a gap line does not answer either: the delivery's
+/// mark is read through the host, as are the lines.
+#[tokio::test]
+async fn a_gap_line_on_a_worker_host_does_not_answer() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    std::fs::create_dir_all(&there).unwrap();
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }))
+        .with_before_delivered_hook(std::sync::Arc::new(|path: &std::path::Path| {
+            append_status(path, "working: written in the gap");
+        }));
+    let (p, t) = ids("t1");
+    let g = sup
+        .spawn(host_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Delivered
+    );
+    append_status(&g.dir.join("status"), "working: after the message");
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Answered
+    );
 }
 
 /// Shows a still loading screen for longer than `ready_quiet`, throwing
@@ -2026,6 +2254,7 @@ async fn a_steer_the_worker_ignores_stays_delivered() {
         generation: g.id.clone(),
         via: quark_core::worker::Transport::Hook,
         message: quark_core::WorkerMessage::Signal { signal: s.into() },
+        file: None,
     };
     let protocol = sup.recorder();
     protocol.receive(signal("busy")).await.unwrap();
@@ -2626,6 +2855,32 @@ impl quark_supervisor::HostPlace for HereAsThere {
             offset
         };
         Ok((start, bytes[start as usize..].to_vec()))
+    }
+
+    async fn read_from_marked(
+        &self,
+        path: &std::path::Path,
+        offset: u64,
+    ) -> quark_core::Result<(u64, Vec<u8>, Option<String>)> {
+        use std::os::unix::fs::MetadataExt;
+        let (start, bytes) = self.read_from(path, offset).await?;
+        let identity = std::fs::metadata(path)
+            .ok()
+            .map(|md| format!("{}:{}", md.dev(), md.ino()));
+        Ok((start, bytes, identity))
+    }
+
+    async fn file_mark(
+        &self,
+        path: &std::path::Path,
+    ) -> quark_core::Result<Option<quark_core::worker::StatusMark>> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(std::fs::metadata(path)
+            .ok()
+            .map(|md| quark_core::worker::StatusMark {
+                identity: format!("{}:{}", md.dev(), md.ino()),
+                len: md.len(),
+            }))
     }
 
     async fn remove(&self, path: &std::path::Path) -> quark_core::Result<()> {

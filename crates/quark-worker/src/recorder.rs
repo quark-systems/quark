@@ -71,6 +71,7 @@ impl WorkerIdentity {
             generation: self.generation.clone(),
             via,
             message,
+            file: None,
         }
     }
 }

@@ -99,7 +99,16 @@ pub enum SupervisorEvent {
     /// A steering message for the task's worker, kept until delivered.
     Steer { id: String, text: String },
     /// A steering message reached the worker of `generation`.
-    Delivered { id: String, generation: String },
+    Delivered {
+        id: String,
+        generation: String,
+        /// The status file as it stood when the message was typed (its
+        /// identity and length), when it could be read: status-file lines
+        /// at or below it in the same file never answer this message.
+        /// Older events leave it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mark: Option<quark_core::worker::StatusMark>,
+    },
     /// A steering message was taken back before any worker received it.
     Withdrawn { id: String },
     /// The session of `generation` ended.
