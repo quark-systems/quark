@@ -100,7 +100,7 @@ The tests in `crates/quark-supervisor/tests/lifecycle.rs` drive each of these ag
 ## Memory pressure: one worker's cgroup
 
 On Linux with a systemd user manager, `quark-ptyd` runs in a transient scope
-of its own (`quark-ptyd-<hash>.scope`, `systemd-run --user --scope
+of its own (`quark-ptyd-*.scope`, `systemd-run --user --scope
 --collect`), and every PTY session gets one too (`quark-session-<pid>-<n>.scope`).
 quarkd, ptyd and every worker used to share `quarkd.service`'s cgroup, so
 systemd-oomd killing that cgroup took quarkd, ptyd and every worker at once.

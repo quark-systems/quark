@@ -158,16 +158,23 @@ pub fn session_unit_name(counter: u64) -> String {
     format!("quark-session-{}-{counter}", std::process::id())
 }
 
-/// Deterministic unit name for the `quark-ptyd` on `socket`, so a
-/// restart of quarkd finds the same scope name and a stale one is the
-/// same unit, not a leak.
+/// Unit name for a `quark-ptyd` on `socket`. Unique per start, like a
+/// session's: a fresh supervisor takes over the socket while the old
+/// one still runs (moved aside, keeping its sessions), and a fixed
+/// name would make `systemd-run` refuse the second with the unit
+/// still active. `--collect` removes each scope when its ptyd exits,
+/// so nothing is left behind.
 pub fn ptyd_unit_name(socket: &std::path::Path) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in socket.to_string_lossy().bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    format!("quark-ptyd-{hash:x}")
+    format!(
+        "quark-ptyd-{hash:x}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 /// Waits until `unit`'s scope is active, or `child` exits, or `timeout`
@@ -328,7 +335,9 @@ mod tests {
         let a = ptyd_unit_name(std::path::Path::new("/home/u/.quark/run/ptyd.sock"));
         let b = ptyd_unit_name(std::path::Path::new("/home/u/.quark/run/ptyd.sock"));
         let c = ptyd_unit_name(std::path::Path::new("/home/u/.quark/run/other.sock"));
-        assert_eq!(a, b);
+        // Unique per start: two ptyd on one socket (old and fresh
+        // builds) must not fight over one unit name.
+        assert_ne!(a, b);
         assert_ne!(a, c);
         assert!(a.starts_with("quark-ptyd-"));
     }
