@@ -54,20 +54,15 @@ pub const CLASSIFIER_NAMESPACE: &str = "quark/classifier";
 /// only the classifier namespace may be named. The input is never echoed:
 /// it may be a key pasted inline.
 pub fn classifier_credential_error(credential: &str, on_macos: bool) -> Option<String> {
-    let service = credential.strip_prefix("keychain:").unwrap_or("");
-    let shaped = !service.is_empty()
-        && service.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && service
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._/@-".contains(c))
-        && service
-            .split('/')
-            .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
-    if !shaped {
+    if classifier_credential_shape_error(credential).is_some() {
+        return classifier_credential_shape_error(credential);
+    }
+    let service = credential.strip_prefix("keychain:").unwrap();
+    // `binding` is reserved: a saved key's binding lives at
+    // `<service>/binding`, so no credential may name one of those.
+    if service.rsplit('/').next() == Some("binding") {
         return Some(
-            "credential must be a keychain reference such as keychain:quark/classifier, \
-             never an inline key"
-                .into(),
+            "classifier credential may not name a binding entry (a name ending in /binding)".into(),
         );
     }
     if service == CLASSIFIER_NAMESPACE
@@ -93,6 +88,32 @@ pub fn classifier_credential_error(credential: &str, on_macos: bool) -> Option<S
          it, because it is read from Quark's own secret store"
             .into(),
     )
+}
+
+/// Why a credential is not even a well-formed `keychain:<service>`
+/// reference (no prefix, bad characters, empty/`.`/`..` segments), or
+/// `None` when it is. Save-time and runtime checks both want this; the
+/// namespace rule below is save-time only, so a refused credential in
+/// an already-written config still loads and fails at the read instead.
+pub fn classifier_credential_shape_error(credential: &str) -> Option<String> {
+    let service = credential.strip_prefix("keychain:").unwrap_or("");
+    let shaped = !service.is_empty()
+        && service.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && service
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._/@-".contains(c))
+        && service
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
+    if shaped {
+        None
+    } else {
+        Some(
+            "credential must be a keychain reference such as keychain:quark/classifier, \
+             never an inline key"
+                .into(),
+        )
+    }
 }
 
 /// The service a saved classifier key's binding is kept under, beside the
@@ -232,10 +253,36 @@ pub struct DispatchConfig {
 }
 
 impl DispatchConfig {
+    /// Load a written config at runtime. A credential naming a forbidden
+    /// service still loads: [`SystemOne`] refuses it at the read, so the
+    /// classification fails and `on_failure` decides while the other
+    /// rules stay usable. Saving goes through [`Self::parse_for_save`].
     pub fn parse(json: &str) -> Result<Self, String> {
         let c: Self = serde_json::from_str(json).map_err(|e| e.to_string())?;
         c.check()?;
         Ok(c)
+    }
+
+    /// Parse a config being written, refusing a credential outside the
+    /// classifier namespace.
+    pub fn parse_for_save(json: &str) -> Result<Self, String> {
+        let c = Self::parse(json)?;
+        c.check_for_save()?;
+        Ok(c)
+    }
+
+    /// [`Self::check`] plus the credential namespace rule.
+    pub fn check_for_save(&self) -> Result<(), String> {
+        if let Some(cred) = self
+            .classifier
+            .as_ref()
+            .and_then(|c| c.credential.as_deref())
+        {
+            if let Some(e) = classifier_credential_error(cred, cfg!(target_os = "macos")) {
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// What firstmate refuses from the file alone.
@@ -270,7 +317,7 @@ impl DispatchConfig {
                 }
             }
             if let Some(cred) = &c.credential {
-                if let Some(e) = classifier_credential_error(cred, cfg!(target_os = "macos")) {
+                if let Some(e) = classifier_credential_shape_error(cred) {
                     return Err(e);
                 }
             }
@@ -487,6 +534,8 @@ mod tests {
             "keychain:quark",
             "keychain:quark/classifier-x",
             "keychain:quark/classifier/../accounts/x",
+            "keychain:quark/classifier/binding",
+            "keychain:quark/classifier/work/binding",
             "keychain:quark/classifier/",
             "keychain:quark//classifier",
             "keychain:Quark/classifier",
@@ -519,14 +568,14 @@ mod tests {
         assert!(DispatchConfig::parse(r#"{"rules":[{"when":"x","use":[]}]}"#).is_err());
         assert!(DispatchConfig::parse(r#"{"classifier":{"api_key":"k"}}"#).is_err());
         assert!(DispatchConfig::parse(r#"{"classifier":{"credential":"sk-1"}}"#).is_err());
-        assert!(DispatchConfig::parse(
-            r#"{"classifier":{"provider":"system1","model":"m","credential":"keychain:quark/accounts/x"}}"#
-        )
-        .is_err());
-        assert!(DispatchConfig::parse(
-            r#"{"classifier":{"provider":"system1","model":"m","credential":"keychain:quark/classifier"}}"#
-        )
-        .is_ok());
+        // A forbidden namespace loads at runtime (the read refuses it and
+        // on_failure decides) but is refused when being written.
+        let forbidden = r#"{"classifier":{"provider":"system1","model":"m","credential":"keychain:quark/accounts/x"}}"#;
+        assert!(DispatchConfig::parse(forbidden).is_ok());
+        assert!(DispatchConfig::parse_for_save(forbidden).is_err());
+        let ok = r#"{"classifier":{"provider":"system1","model":"m","credential":"keychain:quark/classifier"}}"#;
+        assert!(DispatchConfig::parse(ok).is_ok());
+        assert!(DispatchConfig::parse_for_save(ok).is_ok());
         assert!(DispatchConfig::parse(r#"{"classifier":{"confidence_floor":2}}"#).is_err());
     }
 

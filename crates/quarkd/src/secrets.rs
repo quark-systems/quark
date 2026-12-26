@@ -95,6 +95,44 @@ async fn spawn_retrying_busy(
 }
 
 impl Keychain {
+    /// Like [`Self::run`], but keeps the exit code: `security` reports a
+    /// missing item with code 44, which a lookup needs to tell apart
+    /// from a failure.
+    async fn run_status(
+        &self,
+        args: &[&str],
+        stdin: Option<String>,
+    ) -> Result<(bool, i32, String, String), String> {
+        let mut cmd = tokio::process::Command::new(&self.bin);
+        cmd.args(args)
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = spawn_retrying_busy(&mut cmd)
+            .await
+            .map_err(|e| format!("the Keychain is not available here ({}: {e})", self.bin))?;
+        if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
+            pipe.write_all(text.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let out = tokio::time::timeout(TIMEOUT, child.wait_with_output())
+            .await
+            .map_err(|_| "the Keychain did not answer".to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok((
+            out.status.success(),
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ))
+    }
+
     async fn run(&self, args: &[&str], stdin: Option<String>) -> Result<String, String> {
         let mut cmd = tokio::process::Command::new(&self.bin);
         cmd.args(args)
@@ -152,6 +190,47 @@ impl quark_supervisor::Secrets for Keychain {
             return Err(format!("no Keychain item for {service}"));
         }
         Ok(secret)
+    }
+
+    async fn lookup(&self, service: &str) -> quark_supervisor::Lookup {
+        use quark_supervisor::Lookup;
+        let (ok, code, stdout, stderr) = match self
+            .run_status(
+                &[
+                    "find-generic-password",
+                    "-a",
+                    KEYCHAIN_ACCOUNT,
+                    "-s",
+                    service,
+                    "-w",
+                ],
+                None,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return Lookup::Failed(e),
+        };
+        if !ok {
+            return if code == 44 {
+                Lookup::Absent
+            } else {
+                Lookup::Failed(
+                    stderr
+                        .lines()
+                        .next()
+                        .unwrap_or("Keychain call failed")
+                        .trim()
+                        .to_string(),
+                )
+            };
+        }
+        let secret = stdout.trim_end_matches(['\r', '\n']).to_string();
+        if secret.is_empty() {
+            Lookup::Absent
+        } else {
+            Lookup::Found(secret)
+        }
     }
 }
 
@@ -242,6 +321,21 @@ impl quark_supervisor::Secrets for DefaultStore {
             quark_redact::remember(secret);
         }
         got
+    }
+
+    async fn lookup(&self, service: &str) -> quark_supervisor::Lookup {
+        use quark_supervisor::Lookup;
+        let found = match self {
+            DefaultStore::Keychain(k) => k.lookup(service).await,
+            DefaultStore::Aws(a) => a.lookup(service).await,
+            DefaultStore::File(f) => f.lookup(service).await,
+            DefaultStore::Local(l) => l.lookup(service).await,
+            DefaultStore::Disabled(why) => Lookup::Failed(why.to_string()),
+        };
+        if let Lookup::Found(secret) = &found {
+            quark_redact::remember(secret);
+        }
+        found
     }
 }
 
@@ -393,34 +487,50 @@ impl SecretsManager {
 #[async_trait]
 impl quark_supervisor::Secrets for SecretsManager {
     async fn get(&self, service: &str) -> Result<String, String> {
+        use quark_supervisor::Lookup;
+        match self.lookup(service).await {
+            Lookup::Found(v) => Ok(v),
+            Lookup::Absent => Err(format!("no secret for {service}")),
+            Lookup::Failed(e) => Err(e),
+        }
+    }
+
+    async fn lookup(&self, service: &str) -> quark_supervisor::Lookup {
+        use quark_supervisor::Lookup;
         if let Some((at, v)) = self.cache.lock().unwrap().get(service) {
             if at.elapsed() < CACHE_FOR {
-                return Ok(v.clone());
+                return Lookup::Found(v.clone());
             }
         }
-        let id = self.secret_id(service)?;
-        let out = self
+        let id = match self.secret_id(service) {
+            Ok(id) => id,
+            Err(e) => return Lookup::Failed(e),
+        };
+        let out = match self
             .run(&["get-secret-value", "--secret-id", &id], None)
             .await
-            .map_err(|e| {
-                if Self::not_found(&e) {
-                    format!("no secret for {service}")
+        {
+            Ok(out) => out,
+            Err(e) => {
+                return if Self::not_found(&e) {
+                    Lookup::Absent
                 } else {
-                    e
-                }
-            })?;
-        let v: serde_json::Value =
-            serde_json::from_str(&out).map_err(|_| "unreadable Secrets Manager answer")?;
-        let secret = v["SecretString"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("no secret for {service}"))?
-            .to_string();
+                    Lookup::Failed(e)
+                };
+            }
+        };
+        let secret = serde_json::from_str::<serde_json::Value>(&out)
+            .ok()
+            .and_then(|v| v["SecretString"].as_str().map(str::to_string))
+            .filter(|s| !s.is_empty());
+        let Some(secret) = secret else {
+            return Lookup::Failed("unreadable Secrets Manager answer".into());
+        };
         self.cache
             .lock()
             .unwrap()
             .insert(service.into(), (Instant::now(), secret.clone()));
-        Ok(secret)
+        Lookup::Found(secret)
     }
 }
 
@@ -608,6 +718,22 @@ impl quark_supervisor::Secrets for FileSecrets {
             .ok_or_else(|| format!("no secret for {service}"))?;
         self.sealer.open(service, sealed)
     }
+
+    async fn lookup(&self, service: &str) -> quark_supervisor::Lookup {
+        use quark_supervisor::Lookup;
+        let _held = self.lock.lock().unwrap();
+        let items = match self.load() {
+            Ok(i) => i,
+            Err(e) => return Lookup::Failed(e),
+        };
+        let Some(sealed) = items.get(service) else {
+            return Lookup::Absent;
+        };
+        match self.sealer.open(service, sealed) {
+            Ok(v) => Lookup::Found(v),
+            Err(e) => Lookup::Failed(e),
+        }
+    }
 }
 
 #[async_trait]
@@ -657,6 +783,14 @@ impl quark_supervisor::Secrets for MemorySecrets {
             .get(service)
             .cloned()
             .ok_or_else(|| format!("no Keychain item for {service}"))
+    }
+
+    async fn lookup(&self, service: &str) -> quark_supervisor::Lookup {
+        use quark_supervisor::Lookup;
+        match self.items.lock().unwrap().get(service) {
+            Some(v) => Lookup::Found(v.clone()),
+            None => Lookup::Absent,
+        }
     }
 }
 

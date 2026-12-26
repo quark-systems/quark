@@ -42,7 +42,7 @@ pub use hosts::{HostPlace, WorkerHosts};
 pub use launch::WorkerUrls;
 pub use pull_requests::{Claimed, PullRequestLookup, TaskWork};
 pub use ready::dialog_key;
-pub use secrets::Secrets;
+pub use secrets::{Lookup, Secrets};
 pub use stall::WAKE_GAP;
 pub use supervisor::{
     assert_isolated, Config, Conversations, HostWorktree, Launched, Nudge, Quiet, Relaunch,

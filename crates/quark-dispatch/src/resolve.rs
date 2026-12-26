@@ -1051,6 +1051,35 @@ mod tests {
     }
 
     #[test]
+    fn a_forbidden_credential_loads_and_on_failure_default_picks_the_default() {
+        // Already written (hand-edited) config naming another of
+        // Quark's secrets: it loads, the classifier fails at the read,
+        // and on_failure: default still picks the default profile.
+        let bad = r#"{"classifier":{"provider":"system1","model":"jev-1",
+            "credential":"keychain:quark/accounts/default-kiro","on_failure":"default"},
+            "rules":[{"when":"trivial","use":[{"harness":"claude","model":"claude-sonnet-5"}]}],
+            "default":[{"harness":"claude","effort":"medium"}]}"#;
+        let c = DispatchConfig::parse(bad).unwrap();
+        assert!(DispatchConfig::parse_for_save(bad).is_err());
+        let mut s = ClassifierSettings::from_config(&c, false);
+        assert!(s.on);
+        s.on_failure = OnFailure::Default;
+        let q = two(0.2, 0.7);
+        let r = resolve(
+            &c,
+            &s,
+            Some(&Classification::Failed {
+                reason: "classifier credential may name only quark/classifier".into(),
+            }),
+            Ok(&q),
+            &ProviderFamilies::builtin(),
+        );
+        assert_eq!(r.status, Status::Clear);
+        assert_eq!(r.profile().unwrap().harness, "claude");
+        assert_eq!(r.profile().unwrap().effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
     fn below_confidence_is_ambiguous_or_falls_back() {
         let r = run(&answered("rule_1", 0.3), &two(0.2, 0.7));
         assert_eq!(r.status, Status::Ambiguous);

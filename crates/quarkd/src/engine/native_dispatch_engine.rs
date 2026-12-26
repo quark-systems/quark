@@ -648,7 +648,7 @@ impl NativeDispatch {
         if !ws.root.is_dir() {
             return Err(EngineError::WorkspaceNotFound(ws.root.clone()));
         }
-        DispatchConfig::parse(config)
+        DispatchConfig::parse_for_save(config)
             .map_err(|e| EngineError::Invalid(format!("crew dispatch config refused: {e}")))?;
         let path = ws.root.join(CONFIG_FILE);
         let text = config.to_string();
