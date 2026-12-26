@@ -2173,6 +2173,7 @@ mod tests {
         for text in [
             format!("Your pull request {URL} has merge conflicts with main. Fix them.{note}"),
             format!("Checks failed on your pull request {URL}. Read the failures.{note}"),
+            format!("CI / desktop-app was cancelled on your pull request {URL} before it finished. A cancelled check says nothing about your change.{note}"),
             format!(
                 "Your pull request {URL} targets main, whose own pull request has merged.{note}"
             ),

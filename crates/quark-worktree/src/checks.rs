@@ -1548,7 +1548,7 @@ mod tests {
         // HEAD is one past the head: the real commit is still found,
         // despite the lost id in the chain.
         let work = local_work_with(&path, &head, &q).await;
-        assert_eq!(work.commits, vec!["add a".to_string()], "{work:?}");
+        assert_eq!(work.commits, vec!["add b".to_string()], "{work:?}");
         assert!(!work.unknown);
     }
 
@@ -1556,7 +1556,36 @@ mod tests {
     async fn a_commit_with_no_subject_is_kept() {
         let (_dir, path) = repo_with_feat();
         let head = head_of(&path).await;
-        sh(&path, "git commit -q --allow-empty -m ''");
+        // A commit with a real change and an empty message, made
+        // through plumbing (git commit refuses an empty message).
+        std::fs::write(path.join("a.txt"), "changed\n").unwrap();
+        let blob = git::try_read(&path, ["hash-object", "-w", "a.txt"])
+            .await
+            .unwrap()
+            .unwrap();
+        let index = path.join(".git").join("test-index");
+        let tree_file = path.join("tree.txt");
+        sh(
+            &path,
+            &format!(
+                "GIT_INDEX_FILE={} git read-tree HEAD && GIT_INDEX_FILE={} git update-index --cacheinfo 100644,{blob},a.txt && GIT_INDEX_FILE={} git write-tree > {}",
+                index.display(),
+                index.display(),
+                index.display(),
+                tree_file.display()
+            ),
+        );
+        let tree = std::fs::read_to_string(&tree_file)
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::remove_file(&tree_file).unwrap();
+        std::fs::remove_file(&index).ok();
+        let empty = git::try_read(&path, ["commit-tree", &tree, "-p", &head, "-m", ""])
+            .await
+            .unwrap()
+            .unwrap();
+        sh(&path, &format!("git reset -q --hard {empty}"));
         let work = local_work_in(&path, &head).await;
         assert!(
             work.commits.contains(&"(no message)".to_string()),
