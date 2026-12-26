@@ -1,6 +1,5 @@
 // PR center helpers: labels, colors and ordering for pull requests, checks and reviews.
 import type { Check, ChecksState, PullRequest, PullRequestState, Review, ReviewDecision, ReviewRound } from "./api";
-import { ago } from "./util";
 
 export const PR_STATES: { id: PullRequestState; label: string }[] = [
   { id: "open", label: "Open" },
@@ -106,7 +105,19 @@ export function mergeBlocker(pr: PullRequest, below?: PullRequest | null, closed
 export function mergeWaitText(pr: PullRequest): string | null {
   const w = pr.merge_wait;
   if (!w || pr.state !== "open") return null;
-  return w.since ? `${w.text} Waiting since ${ago(w.since)}.` : w.text;
+  return w.text;
+}
+
+/** When the wait began, in the reader's own time: a duration for a recent wait, a clock time otherwise. */
+export function mergeWaitSinceLabel(pr: PullRequest): string | null {
+  const since = pr.merge_wait?.since;
+  if (!since) return null;
+  const t = Date.parse(since);
+  if (!Number.isFinite(t)) return null;
+  const mins = Math.max(0, Math.round((Date.now() - t) / 60000));
+  if (mins < 60) return `Waiting for ${mins} min`;
+  const d = new Date(t);
+  return `Since ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
 function roundReason(r: ReviewRound, pr: PullRequest): string {

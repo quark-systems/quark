@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PullRequest } from "./api";
 import { applyEvent, initialState } from "./store";
-import { caseCounts, checkOutcome, closedBelow, countByState, evidenceOutcome, filterPrs, formatBytes, formatMs, mergeBlocker, mergeWaitText, outOfDate, sortCases, sortChecks, stackedOn, stackOrder, traceViewerUrl } from "./prs";
+import { caseCounts, checkOutcome, closedBelow, countByState, evidenceOutcome, filterPrs, formatBytes, formatMs, mergeBlocker, mergeWaitSinceLabel, mergeWaitText, outOfDate, sortCases, sortChecks, stackedOn, stackOrder, traceViewerUrl } from "./prs";
 import { anchorOf } from "./components/diff/model";
 
 const pr = (over: Partial<PullRequest> = {}): PullRequest => ({
@@ -13,10 +13,12 @@ const pr = (over: Partial<PullRequest> = {}): PullRequest => ({
 const ev = (seq: number, type: string, payload: unknown) => ({ seq, type, payload, project_id: "p1", ts: "" });
 
 describe("mergeWaitText", () => {
-  it("shows the wait and when it started", () => {
-    const text = mergeWaitText(pr({ merge_wait: { kind: "unpushed_commits", text: "Automatic merging is waiting: unpushed commits.", since: new Date(Date.now() - 12 * 60000).toISOString() } }));
-    expect(text).toContain("unpushed commits");
-    expect(text).toContain("Waiting since");
+  it("returns the reason text", () => {
+    expect(mergeWaitText(pr({ merge_wait: { kind: "unpushed_commits", text: "the worker has commits that are not pushed yet.", since: new Date(Date.now() - 12 * 60000).toISOString() } }))).toBe("the worker has commits that are not pushed yet.");
+  });
+  it("labels a recent wait as a duration and an older one as a clock time", () => {
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "refused", text: "x", since: new Date(Date.now() - 12 * 60000).toISOString() } }))).toBe("Waiting for 12 min");
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "refused", text: "x", since: new Date(Date.now() - 3 * 3600000).toISOString() } }))).toMatch(/^Since \d\d:\d\d$/);
   });
   it("shows the text for an unknown kind", () => {
     expect(mergeWaitText(pr({ merge_wait: { kind: "some_new_kind", text: "Automatic merging is waiting: something new." } }))).toBe("Automatic merging is waiting: something new.");

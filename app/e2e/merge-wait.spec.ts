@@ -10,13 +10,13 @@ test("a waiting automatic merge is shown in the row and on the page", async ({ p
   await expect(row).toBeVisible();
   const wait = row.getByTestId("pr-merge-wait");
   await expect(wait).toBeVisible();
-  await expect(wait).toContainText("has not answered");
-  await expect(wait).toContainText("Waiting since");
+  await expect(wait).toContainText("still unanswered");
+  await expect(wait).toContainText("Waiting for");
   await row.click();
   await expect(page).toHaveURL(/#\/pr\/pr-1$/);
   const note = page.getByTestId("pr-merge-wait-note");
   await expect(note).toBeVisible();
-  await expect(note).toContainText("has not answered");
+  await expect(note).toContainText("still unanswered");
   // The note does not disable merging by hand.
   await expect(page.getByTestId("merge")).toBeEnabled();
 });

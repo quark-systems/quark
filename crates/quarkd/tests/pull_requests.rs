@@ -1876,6 +1876,7 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
              DROP TABLE paired_devices;
              DROP TABLE devices;
              DROP TABLE host_unasked_tells;
+             DROP TABLE pr_merge_waits;
              DROP TABLE pr_rebases;
              PRAGMA user_version = 83;",
         )
@@ -3214,4 +3215,219 @@ async fn a_stray_pull_request_is_removed_from_its_task_and_stays_out() {
     let task = &h.store.list_tasks(&h.project_id).unwrap()[0];
     assert_eq!(task.state, TaskState::Done);
     assert_eq!(told_merged(&h), 2);
+}
+
+async fn merge_wait_of(h: &Harness) -> Option<Value> {
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    list[0].get("merge_wait").cloned().filter(|v| !v.is_null())
+}
+
+#[tokio::test]
+async fn a_refusal_stays_shown_over_three_passes_with_the_same_since() {
+    let h = approved().await;
+    h.engine.refuse_merges_with_cause(Some((
+        "refused for good",
+        false,
+        quarkd::engine::MergeRefusedCause::Refused,
+    )));
+    h.center.refresh().await;
+    let first = merge_wait_of(&h).await.unwrap();
+    assert_eq!(first["kind"], "refused");
+    let since = first["since"].as_str().unwrap().to_string();
+    let seq = h.store.last_seq().unwrap();
+    h.center.refresh().await;
+    h.center.refresh().await;
+    let again = merge_wait_of(&h).await.unwrap();
+    assert_eq!(again["kind"], "refused");
+    assert_eq!(again["since"], since);
+    // An unchanged wait sends no further event.
+    assert_eq!(h.store.last_seq().unwrap(), seq);
+}
+
+#[tokio::test]
+async fn each_hold_kind_appears_and_clears() {
+    // Unanswered message.
+    let h = approved().await;
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Please look again at this.",
+            TaskMessageStatus::Delivered,
+        )],
+    );
+    h.center.refresh().await;
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "unanswered_message"
+    );
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Please look again at this.",
+            TaskMessageStatus::Answered,
+        )],
+    );
+    h.center.refresh().await;
+    assert!(merge_wait_of(&h).await.is_none());
+
+    // Unpushed commits.
+    let h = approved().await;
+    h.engine
+        .set_local_commits("ship-pr-center", vec!["Fix the empty cart".into()]);
+    h.center.refresh().await;
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "unpushed_commits");
+    h.engine.set_local_commits("ship-pr-center", Vec::new());
+    h.center.refresh().await;
+    assert!(merge_wait_of(&h).await.is_none());
+
+    // A check that could not be made.
+    let h = approved().await;
+    h.engine.set_local_work(
+        "ship-pr-center",
+        quarkd::engine::LocalWork {
+            commits: vec![],
+            uncommitted: false,
+            unknown: true,
+        },
+    );
+    h.center.refresh().await;
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "check_unknown");
+    h.engine.set_local_work(
+        "ship-pr-center",
+        quarkd::engine::LocalWork {
+            commits: vec![],
+            uncommitted: false,
+            unknown: false,
+        },
+    );
+    h.center.refresh().await;
+    assert!(merge_wait_of(&h).await.is_none());
+}
+
+#[tokio::test]
+async fn a_conflict_clears_the_wait() {
+    let h = approved().await;
+    h.engine.refuse_merges_with_cause(Some((
+        "refused for good",
+        false,
+        quarkd::engine::MergeRefusedCause::Refused,
+    )));
+    h.center.refresh().await;
+    assert!(merge_wait_of(&h).await.is_some());
+    let mut conflicting = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    conflicting.mergeable = Mergeability::Conflicting;
+    h.forge.set(URL, conflicting);
+    h.center.refresh().await;
+    assert!(merge_wait_of(&h).await.is_none());
+}
+
+#[tokio::test]
+async fn turning_merge_when_green_off_clears_the_wait_with_an_event() {
+    let h = approved().await;
+    h.engine.refuse_merges_with_cause(Some((
+        "refused for good",
+        false,
+        quarkd::engine::MergeRefusedCause::Refused,
+    )));
+    h.center.refresh().await;
+    assert!(merge_wait_of(&h).await.is_some());
+    let seq = h.store.last_seq().unwrap();
+    let (status, _) = call(
+        &h.app,
+        "PATCH",
+        &format!("/v1/projects/{}", h.project_id),
+        Some(json!({"standing_approval": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(merge_wait_of(&h).await.is_none());
+    assert!(h.store.last_seq().unwrap() > seq);
+}
+
+#[tokio::test]
+async fn a_rebase_wait_survives_the_new_head_and_its_running_checks() {
+    let h = approved().await;
+    h.engine.refuse_merges_with_cause(Some((
+        "rebased and pushed",
+        true,
+        quarkd::engine::MergeRefusedCause::RebasedWaiting("newhead".into()),
+    )));
+    h.center.refresh().await;
+    let wait = merge_wait_of(&h).await.unwrap();
+    assert_eq!(wait["kind"], "brought_up_to_date");
+    assert_eq!(wait["head_sha"], "newhead");
+    // The new head is read, checks still running: the wait stays.
+    let mut moved = forge_pr(PullRequestState::Open, CheckStatus::Pending);
+    moved.head_sha = Some("newhead".into());
+    h.forge.set(URL, moved);
+    h.center.refresh().await;
+    let wait = merge_wait_of(&h).await.unwrap();
+    assert_eq!(wait["kind"], "brought_up_to_date");
+    assert_eq!(wait["head_sha"], "newhead");
+}
+
+#[tokio::test]
+async fn a_restart_with_a_reported_hold_does_not_report_a_second_message() {
+    let h = approved().await;
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer("m1", "First message.", TaskMessageStatus::Delivered)],
+    );
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    // A fresh PR center over the same store: no second report.
+    let center = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    // A second message on the same head: still no second report.
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![
+            steer("m1", "First message.", TaskMessageStatus::Delivered),
+            steer("m2", "Second message.", TaskMessageStatus::Delivered),
+        ],
+    );
+    center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn nothing_is_recorded_without_merge_when_green() {
+    let h = harness().await;
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.engine.refuse_merges_with_cause(Some((
+        "refused for good",
+        false,
+        quarkd::engine::MergeRefusedCause::Refused,
+    )));
+    h.center.refresh().await;
+    assert!(merge_wait_of(&h).await.is_none());
+}
+
+#[tokio::test]
+async fn a_host_unasked_wait_appears_and_clears() {
+    let h = approved().await;
+    // A long report limit, so the wait is shown instead of letting go.
+    let center = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::from_secs(60 * 60));
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    center.refresh().await;
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "host_unasked");
+    assert!(h
+        .engine
+        .writes()
+        .iter()
+        .all(|w| !matches!(w, StubWrite::MergePullRequest { .. })));
+    // A new head the host can be asked about: the wait clears.
+    let mut moved = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    moved.head_sha = Some("def456".into());
+    h.forge.set(URL, moved);
+    center.refresh().await;
+    assert!(merge_wait_of(&h).await.is_none());
 }

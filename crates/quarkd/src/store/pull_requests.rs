@@ -477,12 +477,41 @@ impl Store {
             }
 
             // A wait belongs to one open head: it goes when the pull
-            // request merges or closes, or when its head moves.
-            if pr.state.is_final() || pr.head_sha != old.head_sha {
+            // request merges or closes, or when its head moves. A
+            // brought-up-to-date wait is tied to the new head the
+            // rebase pushed, so it survives that sync (and the running
+            // checks) and goes when the checks end or the head moves
+            // again.
+            if pr.state.is_final() {
                 tx.execute(
                     "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1",
                     [id],
                 )?;
+            } else {
+                let wait_kind: Option<String> = tx
+                    .query_row(
+                        "SELECT kind FROM pr_merge_waits WHERE pull_request_id = ?1",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let pending = matches!(pr.checks_state(), ChecksState::Pending);
+                if wait_kind.as_deref() == Some("brought_up_to_date")
+                    && pr.head_sha != old.head_sha
+                    && pending
+                {
+                    tx.execute(
+                        "UPDATE pr_merge_waits SET head_sha = ?2 WHERE pull_request_id = ?1",
+                        params![id, pr.head_sha],
+                    )?;
+                } else if pr.head_sha != old.head_sha
+                    || (wait_kind.as_deref() == Some("brought_up_to_date") && !pending)
+                {
+                    tx.execute(
+                        "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1",
+                        [id],
+                    )?;
+                }
             }
             let new = get_pr(tx, id)?;
             // A merge finishes the task that opened the pull request once
@@ -697,10 +726,13 @@ impl Store {
     }
 
     /// Records why automatic merging waits on `id`. Emits `pr.updated`
-    /// only when the wait appears or changes; an unchanged wait keeps
-    /// its original `since`, and a new head or kind starts a new wait.
-    /// Returns the stored wait and whether the coordinator was already
-    /// told of it, so callers can tell how long it has lasted.
+    /// only when the wait appears or changes. A wait on the same head
+    /// keeps its `since` and its `reported` flag while it stays in
+    /// the same epoch (the same kind, hold kinds among themselves, or
+    /// a rate limit in between a hold), so the coordinator is told
+    /// once per pull request and head and the report time counts
+    /// from when the hold began. Returns the stored wait and whether
+    /// the coordinator was already told of it.
     pub fn set_merge_wait(
         &self,
         id: &str,
@@ -719,8 +751,14 @@ impl Store {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, i64>(5)? != 0)),
                 )
                 .optional()?;
-            let unchanged = matches!(&existing, Some((h, k, t, u, _, _))
-                if h.as_deref() == head_sha && k == &kind_name && t == text && u.as_deref() == until);
+            let same_until = match (&existing, until) {
+                (Some((_, _, _, old_until, _, _)), Some(new_until)) => {
+                    old_until.as_deref() == Some(new_until) || until_close(old_until.as_deref(), new_until)
+                }
+                _ => existing.as_ref().is_some_and(|(_, _, _, u, _, _)| u.as_deref() == until),
+            };
+            let unchanged = matches!(&existing, Some((h, k, t, _, _, _))
+                if h.as_deref() == head_sha && k == &kind_name && t == text) && same_until;
             if unchanged {
                 let (_, _, _, _, since, reported) = existing.unwrap();
                 return Ok((
@@ -734,19 +772,30 @@ impl Store {
                     reported,
                 ));
             }
-            let keep = matches!(&existing, Some((h, k, _, _, _, _)) if h.as_deref() == head_sha && k == &kind_name);
-            let since = if keep {
+            let (keep_since, keep_reported) = match &existing {
+                Some((h, old_kind, _, _, _, old_reported)) if h.as_deref() == head_sha => {
+                    let same = old_kind == &kind_name
+                        || (is_hold_kind(old_kind) && is_hold_kind(&kind_name))
+                        || (old_kind == "rate_limited" && is_hold_kind(&kind_name))
+                        || (is_hold_kind(old_kind) && kind_name == "rate_limited")
+                        || (old_kind == "brought_up_to_date" && kind_name == "brought_up_to_date");
+                    (same, *old_reported)
+                }
+                _ => (false, false),
+            };
+            let since = if keep_since {
                 existing.as_ref().unwrap().4.clone()
             } else {
                 now_rfc3339()
             };
+            let reported = if keep_reported { 1 } else { 0 };
             tx.execute(
                 "INSERT INTO pr_merge_waits (pull_request_id, head_sha, kind, text, since, until, reported)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT (pull_request_id) DO UPDATE SET head_sha = excluded.head_sha,
                      kind = excluded.kind, text = excluded.text, since = excluded.since,
                      until = excluded.until, reported = excluded.reported",
-                params![id, head_sha, kind_name, text, since, until],
+                params![id, head_sha, kind_name, text, since, until, reported],
             )?;
             emit_pr(tx, events, id)?;
             Ok((
@@ -757,7 +806,7 @@ impl Store {
                     until: until.map(str::to_string),
                     head_sha: head_sha.map(str::to_string),
                 },
-                false,
+                keep_reported,
             ))
         })
     }
@@ -777,16 +826,80 @@ impl Store {
         })
     }
 
-    /// Clears every automatic-merge wait in a Project, e.g. when its
-    /// standing approval is turned off.
-    pub fn clear_merge_waits_for_project(&self, project_id: &str) -> Result<()> {
-        self.write(|tx, _| {
-            tx.execute(
-                "DELETE FROM pr_merge_waits WHERE pull_request_id IN
-                    (SELECT id FROM pull_requests WHERE project_id = ?1)",
-                [project_id],
+    /// Clears a wait only when it is a hold (unanswered message,
+    /// unpushed commits, a check that could not be made, or a host
+    /// that could not be asked). A last-try wait stays until a merge,
+    /// a new head, or a later try that ends differently.
+    pub fn clear_hold_merge_wait(&self, id: &str) -> Result<bool> {
+        self.write(|tx, events| {
+            let changed = tx.execute(
+                "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1 AND kind IN
+                    ('unanswered_message', 'unpushed_commits', 'check_unknown', 'host_unasked')",
+                [id],
             )?;
-            Ok(())
+            if changed > 0 {
+                emit_pr(tx, events, id)?;
+            }
+            Ok(changed > 0)
+        })
+    }
+
+    /// Clears the waits of pull requests that are no longer in the
+    /// ready list, emitting `pr.updated` for each. A brought-up-to-
+    /// date wait survives while its checks run; it goes when the
+    /// checks end or the head moves.
+    pub fn clear_stale_merge_waits(&self, ready_ids: &[String]) -> Result<Vec<String>> {
+        self.write(|tx, events| {
+            let mut stmt = tx.prepare(
+                "SELECT w.pull_request_id, w.kind, pr.checks_state FROM pr_merge_waits w
+                 JOIN pull_requests pr ON pr.id = w.pull_request_id
+                 WHERE pr.state IN ('open', 'draft')",
+            )?;
+            let rows: Vec<(String, String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            drop(stmt);
+            let mut cleared = Vec::new();
+            for (id, kind, checks) in rows {
+                if ready_ids.iter().any(|r| r == &id) {
+                    continue;
+                }
+                if kind == "brought_up_to_date" && checks == "pending" {
+                    continue;
+                }
+                let changed = tx.execute(
+                    "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1",
+                    [&id],
+                )?;
+                if changed > 0 {
+                    emit_pr(tx, events, &id)?;
+                    cleared.push(id);
+                }
+            }
+            Ok(cleared)
+        })
+    }
+
+    /// Clears every automatic-merge wait in a Project, e.g. when its
+    /// standing approval is turned off. Emits `pr.updated` for each.
+    pub fn clear_merge_waits_for_project(&self, project_id: &str) -> Result<Vec<String>> {
+        self.write(|tx, events| {
+            let mut stmt = tx.prepare(
+                "SELECT w.pull_request_id FROM pr_merge_waits w
+                 JOIN pull_requests pr ON pr.id = w.pull_request_id WHERE pr.project_id = ?1",
+            )?;
+            let ids: Vec<String> = stmt
+                .query_map([project_id], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            drop(stmt);
+            for id in &ids {
+                tx.execute(
+                    "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1",
+                    [id],
+                )?;
+                emit_pr(tx, events, id)?;
+            }
+            Ok(ids)
         })
     }
 
@@ -2043,6 +2156,30 @@ fn enum_str<T: Serialize>(v: &T) -> Result<String> {
     }
 }
 
+/// Hold kinds: waits before any merge try, as opposed to last-try waits.
+fn is_hold_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "unanswered_message" | "unpushed_commits" | "check_unknown" | "host_unasked"
+    )
+}
+
+/// Two `until` times a few seconds apart are the same limit: the
+/// computed time moves by a second from pass to pass and must not
+/// send an event each pass.
+fn until_close(old: Option<&str>, new: &str) -> bool {
+    use time::format_description::well_known::Rfc3339;
+    match (old, time::OffsetDateTime::parse(new, &Rfc3339).ok()) {
+        (Some(o), Some(n)) => {
+            let Some(o) = time::OffsetDateTime::parse(o, &Rfc3339).ok() else {
+                return false;
+            };
+            (n - o).whole_seconds().abs() <= 5
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn parse_enum<T: DeserializeOwned>(s: &str) -> Option<T> {
     serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
 }
@@ -2179,6 +2316,52 @@ mod tests {
         assert!(store.clear_merge_wait(&id).unwrap());
         assert!(store.get_pull_request(&id).unwrap().merge_wait.is_none());
         assert!(!store.clear_merge_wait(&id).unwrap());
+    }
+
+    #[test]
+    fn a_rate_limit_between_hold_reports_keeps_the_start_and_report() {
+        let (store, project_id) = store_with_pr();
+        store
+            .update_project(
+                &project_id,
+                quark_systems::UpdateProject {
+                    standing_approval: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let pr_id = store.ensure_pull_requests().unwrap()[0].id.clone();
+        let (wait, reported) = store
+            .set_merge_wait(
+                &pr_id,
+                Some("h1"),
+                MergeWaitKind::UnansweredMessage,
+                "a message is unanswered",
+                None,
+            )
+            .unwrap();
+        assert!(!reported);
+        let since = wait.since.clone().unwrap();
+        store.mark_merge_wait_reported(&pr_id).unwrap();
+        // A rate limit overwrites the kind, then the hold returns.
+        let _ = store.set_merge_wait(
+            &pr_id,
+            Some("h1"),
+            MergeWaitKind::RateLimited,
+            "GitHub is limiting requests",
+            Some("2027-01-01T00:00:00Z"),
+        );
+        let (wait, reported) = store
+            .set_merge_wait(
+                &pr_id,
+                Some("h1"),
+                MergeWaitKind::UnansweredMessage,
+                "a second message is unanswered",
+                None,
+            )
+            .unwrap();
+        assert!(reported, "the coordinator was already told of this head");
+        assert_eq!(wait.since, Some(since));
     }
 
     fn inline(id: &str, review: &str, reply_to: Option<&str>, at: &str) -> PrComment {

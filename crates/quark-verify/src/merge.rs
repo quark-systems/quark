@@ -118,6 +118,30 @@ impl Default for LandRequest {
 /// The task name a [`LandRequest`] with no task is verified under.
 pub const COORDINATOR_CHANGE: &str = "coordinator";
 
+/// Why a merge attempt ended without merging, in typed form, so
+/// callers do not guess from the reason's words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefusalCause {
+    /// Refused for good, for the reason given.
+    Refused,
+    /// The head was rebased and pushed; the new head (in the payload)
+    /// waits for its checks.
+    RebasedWaiting(String),
+    /// The head was rebased and pushed, but the gates did not pass on
+    /// the new head: a refusal, not a wait.
+    RebasedGatesFailed,
+    /// The pull request's own checks are still running.
+    ChecksRunning,
+    /// A check was cancelled before it finished.
+    CheckCancelled,
+    /// The base branch is failing.
+    MainFailing,
+    /// GitHub did not answer.
+    ForgeUnavailable,
+    /// The base branch moved while the gates ran.
+    MainMoved,
+}
+
 /// How an attempt ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -135,6 +159,7 @@ pub enum Outcome {
         /// a forge read failed. Whoever merges unasked tries again; anything
         /// else stays refused until its worker or a person acts.
         retry: bool,
+        cause: RefusalCause,
     },
 }
 
@@ -146,23 +171,25 @@ pub struct Landing {
 }
 
 impl Landing {
-    fn refused(verdict: Option<Verdict>, reason: impl Into<String>) -> Self {
+    fn refused(verdict: Option<Verdict>, reason: impl Into<String>, cause: RefusalCause) -> Self {
         Self {
             verdict,
             outcome: Outcome::Refused {
                 reason: reason.into(),
                 retry: false,
+                cause,
             },
         }
     }
 
     /// Refused for now: `retry` of [`Outcome::Refused`].
-    fn waiting(verdict: Option<Verdict>, reason: impl Into<String>) -> Self {
+    fn waiting(verdict: Option<Verdict>, reason: impl Into<String>, cause: RefusalCause) -> Self {
         Self {
             verdict,
             outcome: Outcome::Refused {
                 reason: reason.into(),
                 retry: true,
+                cause,
             },
         }
     }
@@ -349,7 +376,11 @@ impl GuardedMerge {
                 })
             }
             PullState::Closed => {
-                return Ok(Landing::refused(None, "it was closed without merging"))
+                return Ok(Landing::refused(
+                    None,
+                    "it was closed without merging",
+                    RefusalCause::Refused,
+                ))
             }
         }
         // Pick the method before rebasing, so a merge the repository would
@@ -358,7 +389,7 @@ impl GuardedMerge {
         let method = match self.forge.merge_methods(&repo).await {
             Ok(allowed) => match MergeMethod::pick(req.method, &allowed) {
                 Ok(m) => m,
-                Err(reason) => return Ok(Landing::refused(None, reason)),
+                Err(reason) => return Ok(Landing::refused(None, reason, RefusalCause::Refused)),
             },
             Err(e) => {
                 tracing::warn!(error = %e, repo, "could not read allowed merge methods");
@@ -422,7 +453,11 @@ impl GuardedMerge {
         let verdict = pipeline.rebase_and_reverify(&change).await?;
         if let Some(c) = &verdict.conflict {
             let reason = format!("it does not rebase cleanly onto {}: {c}", pull.base);
-            return Ok(Landing::refused(Some(verdict), with_note(reason)));
+            return Ok(Landing::refused(
+                Some(verdict),
+                with_note(reason),
+                RefusalCause::Refused,
+            ));
         }
         if verdict.head != change.head {
             // With no checks on the old head there are none to wait for on
@@ -448,10 +483,15 @@ impl GuardedMerge {
                     "the gates did not pass on it"
                 }
             ));
+            let new_head = verdict.head.clone();
             return Ok(if passed {
-                Landing::waiting(Some(verdict), reason)
+                Landing::waiting(
+                    Some(verdict),
+                    reason,
+                    RefusalCause::RebasedWaiting(new_head),
+                )
             } else {
-                Landing::refused(Some(verdict), reason)
+                Landing::refused(Some(verdict), reason, RefusalCause::RebasedGatesFailed)
             });
         }
         if !verdict.passed() {
@@ -466,7 +506,11 @@ impl GuardedMerge {
                 short(&verdict.head),
                 failed.join("; ")
             );
-            return Ok(Landing::refused(Some(verdict), reason));
+            return Ok(Landing::refused(
+                Some(verdict),
+                reason,
+                RefusalCause::Refused,
+            ));
         }
 
         // Rule 3: the pull request's own checks.
@@ -475,12 +519,17 @@ impl GuardedMerge {
         match own.state {
             HealthState::Red => {
                 let reason = format!("its checks failed: {}", own.red.join(", "));
-                return Ok(Landing::refused(Some(verdict), reason));
+                return Ok(Landing::refused(
+                    Some(verdict),
+                    reason,
+                    RefusalCause::Refused,
+                ));
             }
             HealthState::Pending => {
                 return Ok(Landing::waiting(
                     Some(verdict),
                     "its checks are still running",
+                    RefusalCause::ChecksRunning,
                 ))
             }
             HealthState::Cancelled => {
@@ -491,6 +540,7 @@ impl GuardedMerge {
                          about the change, so the merge waits for the check to run again",
                         own.cancelled.join(", ")
                     ),
+                    RefusalCause::CheckCancelled,
                 ))
             }
             HealthState::Green | HealthState::None => {}
@@ -519,12 +569,18 @@ impl GuardedMerge {
                 }
             }
             return Ok(match decision.reason {
-                // Main moved under the gates, or the forge did not answer:
-                // neither says anything about the change.
-                Reason::StaleHead | Reason::HeadUnreadable | Reason::MainUnknown => {
-                    Landing::waiting(Some(verdict), decision.message)
+                Reason::StaleHead => {
+                    Landing::waiting(Some(verdict), decision.message, RefusalCause::MainMoved)
                 }
-                _ => Landing::refused(Some(verdict), decision.message),
+                Reason::HeadUnreadable | Reason::MainUnknown => Landing::waiting(
+                    Some(verdict),
+                    decision.message,
+                    RefusalCause::ForgeUnavailable,
+                ),
+                Reason::MainRed => {
+                    Landing::refused(Some(verdict), decision.message, RefusalCause::MainFailing)
+                }
+                _ => Landing::refused(Some(verdict), decision.message, RefusalCause::Refused),
             });
         }
         self.merge_and_record(
@@ -722,6 +778,7 @@ impl GuardedMerge {
                     failed.join("; "),
                     short(&merged_head)
                 ),
+                RefusalCause::RebasedGatesFailed,
             )));
         }
         // Rule 3, on the head that merges: a check that ran green on an
@@ -733,12 +790,14 @@ impl GuardedMerge {
                 return Ok(SameFilesOutcome::Done(Landing::refused(
                     Some(trial_verdict),
                     format!("its checks failed: {}", own.red.join(", ")),
+                    RefusalCause::Refused,
                 )));
             }
             HealthState::Pending => {
                 return Ok(SameFilesOutcome::Done(Landing::waiting(
                     Some(trial_verdict),
                     "its checks are still running",
+                    RefusalCause::ChecksRunning,
                 )));
             }
             HealthState::Cancelled => {
@@ -750,6 +809,7 @@ impl GuardedMerge {
                          about the change, so the merge waits for the check to run again",
                         own.cancelled.join(", ")
                     ),
+                    RefusalCause::CheckCancelled,
                 )));
             }
             HealthState::Green | HealthState::None => {}
@@ -799,9 +859,16 @@ impl GuardedMerge {
             return Ok(match decision.reason {
                 // Main moved under the gates, or the forge did not answer:
                 // neither says anything about the change.
-                Reason::StaleHead | Reason::HeadUnreadable => {
-                    SameFilesOutcome::Done(Landing::waiting(Some(trial_verdict), decision.message))
-                }
+                Reason::StaleHead => SameFilesOutcome::Done(Landing::waiting(
+                    Some(trial_verdict),
+                    decision.message,
+                    RefusalCause::MainMoved,
+                )),
+                Reason::HeadUnreadable => SameFilesOutcome::Done(Landing::waiting(
+                    Some(trial_verdict),
+                    decision.message,
+                    RefusalCause::ForgeUnavailable,
+                )),
                 // Main is red or unreadable: a behind head's passing checks
                 // prove nothing, so `always` decides instead.
                 Reason::MainRed | Reason::MainUnknown => SameFilesOutcome::Fallback(Some(
@@ -809,9 +876,11 @@ impl GuardedMerge {
                      checked again"
                         .to_string(),
                 )),
-                _ => {
-                    SameFilesOutcome::Done(Landing::refused(Some(trial_verdict), decision.message))
-                }
+                _ => SameFilesOutcome::Done(Landing::refused(
+                    Some(trial_verdict),
+                    decision.message,
+                    RefusalCause::Refused,
+                )),
             });
         }
         Ok(SameFilesOutcome::Done(
