@@ -46,16 +46,9 @@ struct Harness {
 }
 
 impl Drop for Harness {
+    /// Server mode leaves a Dolt sql-server running for the database.
     fn drop(&mut self) {
-        let Ok(dirs) = std::fs::read_dir(self.home.path().join("beads")) else {
-            return;
-        };
-        for dir in dirs.flatten() {
-            let _ = std::process::Command::new(bd())
-                .args(["dolt", "stop"])
-                .current_dir(dir.path())
-                .output();
-        }
+        common::stop_dolt_for_home(self.home.path(), &bd());
     }
 }
 
