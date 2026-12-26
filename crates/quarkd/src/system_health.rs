@@ -46,6 +46,8 @@ pub const RECENT: Duration = Duration::minutes(15);
 pub const QUEUED_LONG: Duration = Duration::minutes(5);
 /// How often the setup checks (which run programs) are read again.
 pub const SETUP_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// A worker's work not checkpointed for this long is worth telling.
+pub const UNSAVED_LONG: Duration = Duration::minutes(10);
 /// Remaining quota at or under which an account counts as out.
 const QUOTA_OUT: f64 = 5.0;
 /// Most failure reasons one check quotes.
@@ -196,6 +198,8 @@ pub struct Inputs {
     pub memory: Option<Memory>,
     /// Where secrets are kept, and what is wrong with it.
     pub secrets: quark_systems::SecretStorage,
+    /// Tasks whose work could not be checkpointed: since when, and why.
+    pub unsaved: Vec<(String, OffsetDateTime, String)>,
 }
 
 fn parse(ts: &str) -> Option<OffsetDateTime> {
@@ -220,6 +224,7 @@ pub fn fold(i: Inputs) -> SystemHealth {
     let mut checks = Vec::new();
     hosts(&i, &mut checks);
     workers(&i, now, &mut checks);
+    unsaved(&i, now, &mut checks);
     starts(&i, &mut checks);
     accounts(&i, &mut checks);
     secrets(&i, &mut checks);
@@ -463,6 +468,51 @@ fn workers(i: &Inputs, now: OffsetDateTime, out: &mut Vec<HealthCheck>) {
     }
 }
 
+/// Work that is only on its worker host: lost if the host is.
+fn unsaved(i: &Inputs, now: OffsetDateTime, out: &mut Vec<HealthCheck>) {
+    let long: Vec<(&Task, &String, OffsetDateTime, &str)> = i
+        .unsaved
+        .iter()
+        .filter(|(_, since, _)| now - *since >= UNSAVED_LONG)
+        .filter_map(|(id, since, error)| {
+            let (t, p) = i
+                .tasks
+                .iter()
+                .find(|(t, _)| t.id == *id && t.cleared_at.is_none())?;
+            Some((t, p, *since, error.as_str()))
+        })
+        .collect();
+    if long.is_empty() {
+        return;
+    }
+    let mut projects: Vec<String> = long.iter().map(|(t, ..)| t.project_id.clone()).collect();
+    projects.sort();
+    projects.dedup();
+    out.push(HealthCheck {
+        id: "workers.unsaved".into(),
+        area: "workers".into(),
+        state: HealthState::Watching,
+        blocks_work: false,
+        title: format!(
+            "Work of {} isn't being backed up.",
+            plural(long.len(), "worker", "workers")
+        ),
+        summary: "Quark saves each worker's changes to GitHub every few minutes, and that is \
+                  failing. It keeps trying; until it works, a crash would lose the changes since."
+            .into(),
+        detail: Some(
+            long.iter()
+                .take(REASONS)
+                .map(|(t, p, _, e)| format!("{p} › {}: {e}", t.title))
+                .collect::<Vec<_>>()
+                .join("; "),
+        ),
+        since: long.iter().map(|(_, _, s, _)| *s).min().map(fmt),
+        projects,
+        action: None,
+    });
+}
+
 fn starts(i: &Inputs, out: &mut Vec<HealthCheck>) {
     if i.spawn_failures.is_empty() {
         return;
@@ -691,6 +741,7 @@ pub struct Probe {
     pub hosted: bool,
     pub memory: Option<MemoryGuard>,
     pub github_connect_url: Option<String>,
+    pub places: Option<crate::worker_hosts::Places>,
 }
 
 type SetupCache = Mutex<HashMap<PathBuf, (Instant, SetupReport)>>;
@@ -785,6 +836,12 @@ impl Probe {
             hosted: self.hosted,
             memory: self.memory.as_ref().and_then(|m| m.read()),
             secrets,
+            unsaved: self.places.as_ref().map_or_else(Vec::new, |p| {
+                p.unsaved()
+                    .into_iter()
+                    .map(|(t, u)| (t.to_string(), u.since, u.error))
+                    .collect()
+            }),
         })
     }
 }
@@ -950,6 +1007,25 @@ mod tests {
         assert_eq!(h.checks[1].title, "Waiting for room to start 1 worker.");
         assert_eq!(h.checks[0].action.as_ref().unwrap().target, "project:prj_a");
         assert!(h.headline.contains("(1 other problem)"));
+    }
+
+    #[test]
+    fn work_not_backed_up_for_long_is_reported() {
+        let (t, p) = task("t1", "p1", TaskState::Running, "2026-10-01T10:00:00Z");
+        let fold_at = |ago| {
+            fold(Inputs {
+                now: Some(now()),
+                tasks: vec![(t.clone(), p.clone())],
+                unsaved: vec![("t1".into(), now() - ago, "GitHub is out of reach".into())],
+                ..Default::default()
+            })
+        };
+        let find = |h: SystemHealth| h.checks.into_iter().find(|c| c.id == "workers.unsaved");
+        assert!(find(fold_at(Duration::minutes(2))).is_none());
+        let c = find(fold_at(Duration::minutes(12))).unwrap();
+        assert_eq!(c.state, HealthState::Watching);
+        assert_eq!(c.projects, ["p1"]);
+        assert!(c.detail.unwrap().contains("GitHub is out of reach"));
     }
 
     #[test]

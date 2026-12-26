@@ -398,8 +398,8 @@ impl KeySource for KeychainKey {
 /// The workers on a host, as `(project, task)`.
 pub type WorkersOn =
     Arc<dyn Fn(&HostId) -> Vec<(quark_core::ProjectId, quark_core::TaskId)> + Send + Sync>;
-/// The worktrees of the workers on a host, as `(task, path)`: what is checkpointed.
-pub type WorktreesOn = Arc<dyn Fn(&HostId) -> Vec<(quark_core::TaskId, PathBuf)> + Send + Sync>;
+/// The worktrees of the workers on a host: what is checkpointed.
+pub type WorktreesOn = Arc<dyn Fn(&HostId) -> Vec<quark_supervisor::HostWorktree> + Send + Sync>;
 
 /// What connected hosts plug into.
 #[derive(Clone)]
@@ -454,6 +454,10 @@ pub struct Places {
     /// Every worker host with its health and last sample, connected or not:
     /// what the heartbeat tells Quark Cloud (`fleet_report.rs`).
     seen: Arc<RwLock<BTreeMap<HostId, HostSeen>>>,
+    /// Workers whose work could not be checkpointed when last tried.
+    unsaved: Arc<std::sync::Mutex<BTreeMap<quark_core::TaskId, crate::checkpoints::Unsaved>>>,
+    /// Lost workers started again on a host since its sample of that time.
+    restarts: Arc<std::sync::Mutex<BTreeMap<HostId, (time::OffsetDateTime, u32)>>>,
     /// How long a placement waits for a host to connect.
     wait: Duration,
 }
@@ -464,6 +468,8 @@ impl Default for Places {
             connected: Arc::default(),
             demand: Arc::default(),
             seen: Arc::default(),
+            unsaved: Arc::default(),
+            restarts: Arc::default(),
             wait: READY_WAIT,
         }
     }
@@ -495,6 +501,11 @@ struct Demand {
 impl Places {
     fn get(&self, host: &HostId) -> Option<Arc<Place>> {
         self.connected.read().unwrap().get(host).cloned()
+    }
+
+    /// The workers whose work could not be checkpointed when last tried.
+    pub fn unsaved(&self) -> BTreeMap<quark_core::TaskId, crate::checkpoints::Unsaved> {
+        self.unsaved.lock().unwrap().clone()
     }
 
     /// Every worker host, with its health and last sample.
@@ -650,6 +661,28 @@ impl quark_supervisor::WorkerHosts for Places {
         if self.get(host).is_none() {
             d.wake.send_modify(|n| *n += 1);
         }
+    }
+
+    fn may_restart(&self, host: &HostId) -> bool {
+        let Some(sample) = self
+            .seen
+            .read()
+            .unwrap()
+            .get(host)
+            .and_then(|h| h.sample.clone())
+        else {
+            return true;
+        };
+        if sample.memory_pressure > RESTART_MEMORY {
+            return false;
+        }
+        let mut restarts = self.restarts.lock().unwrap();
+        let since = restarts.entry(host.clone()).or_insert((sample.ts, 0));
+        if since.0 != sample.ts {
+            *since = (sample.ts, 0);
+        }
+        since.1 += 1;
+        since.1 <= RESTARTS_PER_SAMPLE
     }
 
     fn connected(&self, host: &HostId) -> Option<Arc<dyn quark_supervisor::HostPlace>> {
@@ -1255,6 +1288,16 @@ impl Connection {
                     doctor = Doctor::default();
                     tracing::info!(host = %id, relay = link.version(), port = link.listen_port(), home = %home.display(), "worker host connected");
                     forget_host_wide_github_token(rt.as_ref()).await;
+                    // Before anything reads its sessions: they may be as old as its files.
+                    match crossed(rt.as_ref(), &self.quark_home, &id).await {
+                        Ok(true) => {
+                            tracing::warn!(host = %id, "worker host came back as it was earlier (it crashed); its sessions were ended, and each worker starts again from its last checkpoint")
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(host = %id, error = %format!("{e:#}"), "could not tell whether the worker host came back as it was earlier")
+                        }
+                    }
                     let tmux = Arc::new(TmuxSessions::with_socket(rt.clone(), TMUX_SOCKET));
                     self.wiring.sessions.set_host(id.clone(), tmux.clone());
                     self.wiring.worktrees.set_host(
@@ -1282,9 +1325,20 @@ impl Connection {
                     );
                     // Telemetry and health while the link is up, until the
                     // link ends or the host has been idle long enough.
+                    // A worker host's files can be lost with it (a Quark Cluster's sandbox
+                    // keeps them in memory until it sleeps), so each worker's work goes to its
+                    // origin meanwhile. Apart from the samples: a slow push must not hold up
+                    // what admission control goes by.
+                    let checkpoints = crate::checkpoints::Checkpoints::default();
                     let idle = tokio::select! {
                         _ = link.closed() => false,
-                        _ = self.watch(rt.as_ref(), &mut wake) => true,
+                        _ = self.watch(rt.as_ref(), &mut wake, &checkpoints) => true,
+                        _ = checkpoints.keep(
+                            rt.as_ref(),
+                            &id,
+                            || (self.wiring.worktrees_on)(&id),
+                            &self.wiring.places.unsaved,
+                        ) => false,
                     };
                     // A link that went silent is over but its carrier may
                     // still run; end it.
@@ -1376,22 +1430,15 @@ impl Connection {
     /// no clone or worker). Returns once the host has run no worker for
     /// `idle_after` (never without it), with placements already turned
     /// away from it and the wake requests made so far marked seen.
-    async fn watch(&self, rt: &dyn Exec, wake: &mut tokio::sync::watch::Receiver<u64>) {
+    async fn watch(
+        &self,
+        rt: &dyn Exec,
+        wake: &mut tokio::sync::watch::Receiver<u64>,
+        checkpoints: &crate::checkpoints::Checkpoints,
+    ) {
         let mut degraded = false;
         let mut idle_since: Option<Instant> = None;
-        let mut last_checkpoint = Instant::now();
         loop {
-            // A worker host's files can be lost with it (a Quark Cluster's sandbox keeps them in
-            // memory until it sleeps), so each worker's work goes to its origin every few minutes.
-            if last_checkpoint.elapsed() >= crate::checkpoints::EVERY {
-                last_checkpoint = Instant::now();
-                crate::checkpoints::all(
-                    rt,
-                    &self.host.id,
-                    (self.wiring.worktrees_on)(&self.host.id),
-                )
-                .await;
-            }
             if let Some(after) = self.idle_after {
                 if (self.wiring.busy)(&self.host.id) {
                     idle_since = None;
@@ -1404,12 +1451,14 @@ impl Connection {
                         tracing::info!(host = %self.host.id, idle_secs = after.as_secs(), "worker host is idle");
                         // Its work goes to origin before it sleeps: a sleep that fails can
                         // end in a repair that starts the host afresh.
-                        crate::checkpoints::all(
-                            rt,
-                            &self.host.id,
-                            (self.wiring.worktrees_on)(&self.host.id),
-                        )
-                        .await;
+                        checkpoints
+                            .save(
+                                rt,
+                                &self.host.id,
+                                (self.wiring.worktrees_on)(&self.host.id),
+                                &self.wiring.places.unsaved,
+                            )
+                            .await;
                         return;
                     }
                 }
@@ -1420,17 +1469,9 @@ impl Connection {
                     self.wiring.places.saw_sample(s.clone());
                     // Close to its memory limit: save everyone's work now, in case it is killed.
                     // Admission already sends it no more workers (quark-dispatch admission.rs).
-                    if s.memory_pressure >= HIGH_MEMORY
-                        && last_checkpoint.elapsed() >= Duration::from_secs(60)
-                    {
+                    if s.memory_pressure >= HIGH_MEMORY {
                         tracing::warn!(host = %self.host.id, used = s.memory_used_bytes, total = s.memory_total_bytes, "worker host is short of memory; checkpointing its workers");
-                        last_checkpoint = Instant::now();
-                        crate::checkpoints::all(
-                            rt,
-                            &self.host.id,
-                            (self.wiring.worktrees_on)(&self.host.id),
-                        )
-                        .await;
+                        checkpoints.hurry();
                     }
                     match quark_hosts::recorder::sample_event(&s) {
                         Ok(e) => {
@@ -1759,6 +1800,69 @@ rm -f "$HOME/.quark/github-token""#;
     }
 }
 
+/// `$1` how often this quarkd has connected to the host, as far as it
+/// knows; `$2` [`TMUX_SOCKET`]; `$3` [`quark_runtime::WENT_BACK`]. The host
+/// counts too, in a file that goes back with everything else on it, so a
+/// count behind quarkd's means the host is as it was earlier. Then its
+/// sessions, which may be older still than their files, are ended, and its
+/// clones marked for their checkpoint. Prints the new count and `back` or
+/// `same`.
+const CROSS: &str = r#"set -e
+f="$HOME/.quark/.connections"
+mkdir -p "$HOME/.quark"
+have=$(cat "$f" 2>/dev/null || echo 0)
+case "$have" in ''|*[!0-9]*) have=0 ;; esac
+said=same
+if [ "$have" -lt "$1" ]; then
+  said=back
+  tmux -L "$2" kill-server 2>/dev/null || true
+  for g in "$HOME"/.quark/work/*/*/.git; do
+    if [ -d "$g" ]; then : > "$g/$3"; fi
+  done
+  have=$1
+fi
+have=$((have + 1))
+echo "$have" > "$f.new"
+mv -f "$f.new" "$f"
+echo "$have $said""#;
+
+/// Whether worker host `id`, just connected, is back as it was at some
+/// earlier time (a crashed Quark Cluster host returns as its last snapshot,
+/// agents and all, however old). See [`CROSS`].
+async fn crossed(rt: &dyn Exec, quark_home: &Path, id: &HostId) -> anyhow::Result<bool> {
+    let dir = quark_home.join("worker-hosts");
+    let file = dir.join(format!(
+        "{}.connections",
+        id.as_str().replace(['/', '\\'], "_")
+    ));
+    let known: u64 = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
+        .unwrap_or(0);
+    let out = rt
+        .run(
+            &Cmd::sh(
+                CROSS,
+                [
+                    known.to_string(),
+                    TMUX_SOCKET.to_string(),
+                    quark_runtime::WENT_BACK.to_string(),
+                ],
+            )
+            .timeout(Duration::from_secs(60)),
+        )
+        .await?
+        .check("counting the connection")?;
+    let text = out.stdout_str();
+    let (count, said) = text
+        .trim()
+        .split_once(' ')
+        .with_context(|| format!("counting the connection: {text:?}"))?;
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(&file, count)?;
+    Ok(said == "back")
+}
+
 /// The relay this quarkd was built with.
 pub const RELAY_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Where release builds of the relay are published.
@@ -1808,6 +1912,13 @@ async fn relay_binary(home: &Path, target: &str, local: &dyn Exec) -> anyhow::Re
 
 /// Share of its memory in use past which a worker host's workers are checkpointed at once.
 const HIGH_MEMORY: f64 = 0.8;
+
+/// Share of its memory in use past which workers lost with a host wait to be
+/// started there again, as admission control's own limit for new ones.
+const RESTART_MEMORY: f64 = 0.75;
+/// How many of them start between two samples of the host, so each sample
+/// shows what the ones before it use.
+const RESTARTS_PER_SAMPLE: u32 = 2;
 
 /// How often a connected worker host is sampled.
 pub const SAMPLE_EVERY: Duration = Duration::from_secs(60);
@@ -2005,6 +2116,96 @@ mod tests {
         assert_eq!(d.stuck_asleep(t0), Some(Repair::Replace));
         assert_eq!(d.stuck_asleep(t0 + Duration::from_secs(60)), None);
         assert_eq!(d.stuck_asleep(t0 + REPAIR_AFTER * 3), Some(Repair::GiveUp));
+    }
+
+    #[tokio::test]
+    async fn a_host_back_as_it_was_earlier_is_noticed_and_its_clones_marked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, there) = (tmp.path().join("core"), tmp.path().join("there"));
+        let git = there.join(".quark/work/p/t/.git");
+        std::fs::create_dir_all(&git).unwrap();
+        let rt = At(there.clone());
+        let id = HostId::from("m1");
+        let count = there.join(".quark/.connections");
+        assert!(!crossed(&rt, &core, &id).await.unwrap(), "first seen");
+        let snapshot = std::fs::read(&count).unwrap();
+        assert!(!crossed(&rt, &core, &id).await.unwrap(), "a lost link");
+        assert!(!git.join(quark_runtime::WENT_BACK).exists());
+
+        std::fs::write(&count, snapshot).unwrap();
+        assert!(crossed(&rt, &core, &id).await.unwrap(), "its snapshot");
+        assert!(git.join(quark_runtime::WENT_BACK).exists());
+        assert!(!crossed(&rt, &core, &id).await.unwrap(), "only once");
+
+        // A fresh machine under the same name.
+        std::fs::remove_file(&count).unwrap();
+        assert!(crossed(&rt, &core, &id).await.unwrap());
+        // The core itself went back: the host is fine.
+        std::fs::write(core.join("worker-hosts/m1.connections"), "1").unwrap();
+        assert!(!crossed(&rt, &core, &id).await.unwrap());
+    }
+
+    #[test]
+    fn workers_lost_with_their_host_start_again_a_few_at_a_time() {
+        use quark_supervisor::WorkerHosts as _;
+        let places = Places::default();
+        let id = HostId::from("m1");
+        assert!(places.may_restart(&id), "nothing known of it");
+        places.saw_host(id.clone(), "w1".into(), Health::Healthy);
+        let t0 = time::OffsetDateTime::now_utc();
+        let saw = |after: i64, memory_pressure| {
+            places.saw_sample(quark_core::telemetry::HostSample {
+                host: id.clone(),
+                ts: t0 + time::Duration::seconds(after),
+                cpu: 0.1,
+                memory_used_bytes: 1,
+                memory_total_bytes: 2,
+                memory_pressure,
+                disk_free_bytes: 1,
+                quark_disk: Default::default(),
+                usage: Vec::new(),
+            })
+        };
+        saw(0, 0.2);
+        let started = |n| (0..n).filter(|_| places.may_restart(&id)).count();
+        assert_eq!(started(8), RESTARTS_PER_SAMPLE as usize);
+        saw(60, 0.5);
+        assert_eq!(started(8), RESTARTS_PER_SAMPLE as usize);
+        saw(120, 0.8);
+        assert_eq!(started(8), 0);
+    }
+
+    /// This machine with another home.
+    struct At(PathBuf);
+
+    #[async_trait::async_trait]
+    impl quark_core::Runtime for At {
+        fn host(&self) -> &HostId {
+            unreachable!()
+        }
+
+        fn kind(&self) -> RuntimeKind {
+            RuntimeKind::Ssh
+        }
+
+        async fn health(&self) -> quark_core::Result<Health> {
+            Ok(Health::Healthy)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Exec for At {
+        async fn run(&self, cmd: &Cmd) -> quark_core::Result<quark_runtime::Output> {
+            let mut cmd = cmd.clone();
+            cmd.argv.splice(
+                0..0,
+                ["env".to_string(), format!("HOME={}", self.0.display())],
+            );
+            // Never this machine's own `quark` tmux server.
+            cmd.argv
+                .insert(2, format!("TMUX_TMPDIR={}", self.0.display()));
+            LocalRuntime::new("here".into()).run(&cmd).await
+        }
     }
 
     #[test]

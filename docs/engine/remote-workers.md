@@ -225,9 +225,30 @@ hibernated or destroyed, the landed-work check runs over `Exec`.
   work. Its workers are not relaunched elsewhere.
 - **Session gone, host up:** the existing recovery relaunches the worker in
   the same clone, resuming its conversation when the harness can.
-- **Host gone** (a destroyed boxd machine): out of scope for the PoC; the
-  task is blocked for the coordinator. 6.3 adds checkpoint refs and
-  takeover.
+- **Host gone, or back as it was earlier:** see the next section.
+
+## Surviving the loss of a worker host
+
+A Quark Cluster's worker host keeps its files in memory. It is saved only when it sleeps, so when it crashes (runs out of
+memory, loses its machine) Substrate brings it back as its last snapshot, agents and all, which may be hours old.
+
+- **Checkpoints** (`quarkd/src/checkpoints.rs`). Each worker's worktree, committed or not, is pushed to its origin as
+  `refs/quark/wip/<task>`: at the end of each turn, at least every 5 minutes, 30 seconds after its host connects, at once
+  when the host is short of memory, and before the host sleeps. A failed one is tried again after a minute; after 10
+  minutes system health says so (`workers.unsaved`).
+- **Never backwards.** A checkpoint is pushed only over the one its worktree knows (`--force-with-lease`). Any other one
+  on origin is first kept as `refs/quark/wip-kept/<task>/<commit>`.
+- **Noticing.** quarkd and the host both count its connections. The host's count goes back with its files, so a count
+  behind quarkd's means the host is back as it was earlier (`crossed` in `quarkd/src/worker_hosts.rs`). quarkd then ends
+  the host's agent sessions and marks its clones (`.git/quark-went-back`).
+- **Restoring.** Each worker is started again in its worktree, taken again first (`CloneWorktrees::get`): a missing clone
+  is made from the checkpoint; a marked one is brought up to it when origin's is another than the clone knows, after what
+  the clone held is kept on origin too. Two workers start between two memory samples, and none while the host is over
+  75% of its memory. Ten losses in a row, with no run of 30 minutes between them, fail the task.
+- **A worker in review** is parked instead, and woken by the next message.
+
+What is lost: edits since the last checkpoint, files `.gitignore` excludes, and the agent's conversation since the host
+last slept. Without a conversation the worker starts a new session with its brief and a note.
 
 ## Build order
 

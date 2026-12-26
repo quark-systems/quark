@@ -33,6 +33,15 @@ page lists every merged pull request.
   host to check for unsaved work first. A message now wakes the host too. Until now all three failed with "worker host is
   not connected", and the worker could never be cleared.
 - A worker whose files were lost with its worker host can be cleared.
+- A worker's work survives its worker host crashing. A crashed host comes back as it was when it last slept, hours
+  earlier, and Quark took it for the same host: old agents ran on with old files, and the next checkpoint replaced the
+  newer one on GitHub. Now Quark notices, ends those agents, and starts each worker again from its last checkpoint. A
+  checkpoint never overwrites one it doesn't know: that one is kept under `refs/quark/wip-kept/`.
+- Workers' work is saved at the end of each turn, not only every 5 minutes, soon after a host reconnects, and a minute
+  after a save failed. System health says when a worker's work hasn't been saved for 10 minutes.
+- A worker whose host crashed is no longer failed after two restarts, as if it had crashed itself. Workers lost together
+  start again a few at a time, so they don't fill the host's memory again at once.
+- A worker in review that was lost in a crash or restart starts again when it gets a message. Until now it never did.
 - OpenCode workers start, with the model they were given. Quark's command was not valid for OpenCode 2.6.7, so every
   worker with a model exited at once. Interrupting one works too.
 

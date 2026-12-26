@@ -171,6 +171,10 @@ impl Generation {
     }
 }
 
+/// A generation that ran this long before its host was lost got real work
+/// done: the losses before it no longer count.
+const STEADY_AFTER: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 /// One supervised task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Worker {
@@ -186,6 +190,11 @@ pub struct Worker {
     /// Generations started by the supervisor itself since the last spawn
     /// or relaunch a caller asked for.
     pub recoveries: u32,
+    /// How many of its generations in a row were lost with their worker
+    /// host. Not among [`Worker::recoveries`]; one that ran
+    /// [`STEADY_AFTER`] starts the count over.
+    #[serde(default)]
+    pub host_losses: u32,
     /// The visible screen the previous generation showed when it ended,
     /// when it could be captured. Kept across a recovery launch, so the
     /// next exit can be compared with it; cleared by a launch a person
@@ -270,10 +279,24 @@ impl Worker {
                         // next exit is compared with it. Clearing it here
                         // would make the same-screen check always see no
                         // previous screen.
-                        self.recoveries += 1;
+                        let last = self.current.as_ref();
+                        let code = last.and_then(|g| g.exited).flatten();
+                        let host_lost = self.assignment.host.is_some()
+                            && code.is_none_or(|c| c == crate::hosts::NO_WORKTREE);
+                        if last
+                            .and_then(|g| at.duration_since(g.started_at?).ok())
+                            .is_some_and(|ran| ran >= STEADY_AFTER)
+                        {
+                            self.host_losses = 0;
+                        }
+                        match host_lost {
+                            true => self.host_losses += 1,
+                            false => self.recoveries += 1,
+                        }
                     }
                     Cause::Spawn | Cause::Relaunch | Cause::Wake => {
                         self.recoveries = 0;
+                        self.host_losses = 0;
                         self.last_exit_screen = None;
                     }
                 }
@@ -547,6 +570,7 @@ impl ReadModel for Fleet {
                         worktree_at: None,
                         current: None,
                         recoveries: 0,
+                        host_losses: 0,
                         last_exit_screen: None,
                         steers: Vec::new(),
                         unhealthy: None,
