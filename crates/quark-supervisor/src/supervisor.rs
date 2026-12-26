@@ -2596,18 +2596,16 @@ impl Supervisor {
         let map_key = (project.clone(), env.task.clone(), request_id.clone());
         let first = {
             let mut perms = self.permissions.lock().unwrap();
-            if perms.contains_key(&map_key) {
-                false
-            } else {
-                perms.insert(
-                    map_key,
-                    PermissionState {
+            match perms.entry(map_key) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(PermissionState {
                         request_id: request_id.clone(),
                         generation: env.generation.clone(),
                         prompt: p.clone(),
-                    },
-                );
-                true
+                    });
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(_) => false,
             }
         };
         if !first || record.open_decisions.contains(&p.key) {
@@ -2789,10 +2787,10 @@ impl Supervisor {
         // open, as an interrupt does.
         match &env.message {
             WorkerMessage::PermissionAsked { .. } => {
-                return self.permission_asked(project, &env).await;
+                return self.permission_asked(project, env).await;
             }
             WorkerMessage::PermissionReplied { .. } => {
-                return self.permission_replied(project, &env).await;
+                return self.permission_replied(project, env).await;
             }
             _ if is_signal(&env.message, "turn_end") => {
                 return self.close_permissions(project, &env.task).await;

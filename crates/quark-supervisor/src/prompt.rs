@@ -102,7 +102,7 @@ pub fn choose_in(options: &[String], answer: &str) -> Result<usize, String> {
         return (1..=options.len())
             .contains(&n)
             .then(|| n - 1)
-            .ok_or_else(|| refusal());
+            .ok_or_else(refusal);
     }
     let lower = a.to_lowercase();
     if let Some(i) = options.iter().position(|o| o.to_lowercase() == lower) {
