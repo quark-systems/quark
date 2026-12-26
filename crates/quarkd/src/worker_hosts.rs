@@ -943,6 +943,17 @@ impl quark_supervisor::HostPlace for Place {
         ask_opencode_session(self.exec.as_ref(), &self.relay, session).await
     }
 
+    /// Whether each OpenCode configuration variable is set in a session
+    /// made exactly as a worker's: a throwaway tmux session on this
+    /// host's socket, no `-e` of its own. The relay's environment is
+    /// not asked — a tmux server keeps its own, from the client that
+    /// started it, so the relay and a session can differ.
+    async fn opencode_config_set(
+        &self,
+    ) -> quark_core::Result<Option<quark_harness::opencode::ConfigPresence>> {
+        probe_opencode_config(self.exec.clone(), &self.home, TMUX_SOCKET).await
+    }
+
     async fn prepare(
         &self,
         manifest: &quark_core::HarnessManifest,
@@ -983,6 +994,58 @@ async fn ask_opencode_session(
     let answer: quark_relay::opencode_session::Answer = serde_json::from_slice(&out.stdout)
         .map_err(|e| CoreError::Backend(format!("quark-relay opencode-session: {e}")))?;
     Ok(Some(answer.state))
+}
+
+/// Whether each OpenCode configuration variable is set in a session
+/// made exactly as a worker's, by running
+/// [`quark_harness::opencode::config_probe_script`] in a throwaway
+/// tmux session on the host's socket and reading only its yes/no
+/// lines. `Ok(None)` when the session gave no clear answer (it never
+/// exited, or said only part); `Err` when the session did not run
+/// (the link ended). Either way the caller wires nothing, so a
+/// variable the person set is never taken over.
+async fn probe_opencode_config(
+    exec: Arc<dyn Exec>,
+    home: &Path,
+    socket: &str,
+) -> quark_core::Result<Option<quark_harness::opencode::ConfigPresence>> {
+    use quark_core::session::{Output, SessionBackend, SessionSpec, TermSize};
+    let sessions = TmuxSessions::with_socket(exec, socket);
+    let name = format!("quark-probe-{}", uuid::Uuid::new_v4().simple());
+    let spec = SessionSpec {
+        task: None,
+        name: name.clone(),
+        cwd: home.to_path_buf(),
+        argv: vec![
+            "sh".into(),
+            "-c".into(),
+            quark_harness::opencode::config_probe_script().into(),
+        ],
+        env: BTreeMap::new(),
+        size: TermSize::default(),
+        host: None,
+    };
+    let info = sessions.create(&spec).await?;
+    let mut stream = sessions.attach(&info.id).await?;
+    let read = async {
+        let mut out = String::new();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Output::Bytes { data } => out.push_str(&String::from_utf8_lossy(&data)),
+                Output::Exited { .. } => break,
+            }
+        }
+        out
+    };
+    let out = match tokio::time::timeout(Duration::from_secs(10), read).await {
+        Ok(out) => out,
+        Err(_) => {
+            let _ = sessions.kill(&info.id).await;
+            return Ok(None);
+        }
+    };
+    let _ = sessions.kill(&info.id).await;
+    Ok(quark_harness::opencode::parse_config_probe(&out))
 }
 
 /// Run `quark-relay prepare` on the host and read its answer. An
@@ -2658,6 +2721,145 @@ exit = "/exit"
             "the relay link ended before the command finished".into(),
         )));
         assert!(ask_opencode_session(&lost, "/relay", "ses_1")
+            .await
+            .is_err());
+    }
+
+    /// This machine, in `home`, with `vars` in every command's
+    /// environment: what a carrier's environment is on a worker host.
+    struct HostEnv(pub PathBuf, pub Vec<(&'static str, &'static str)>);
+
+    #[async_trait::async_trait]
+    impl quark_core::Runtime for HostEnv {
+        fn host(&self) -> &HostId {
+            unreachable!()
+        }
+        fn kind(&self) -> RuntimeKind {
+            RuntimeKind::Ssh
+        }
+        async fn health(&self) -> quark_core::Result<Health> {
+            Ok(Health::Healthy)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Exec for HostEnv {
+        async fn run(&self, cmd: &Cmd) -> quark_core::Result<quark_runtime::Output> {
+            let mut cmd = cmd.clone();
+            cmd.env.insert("HOME".into(), self.0.display().to_string());
+            cmd.env
+                .insert("TMUX_TMPDIR".into(), self.0.display().to_string());
+            for (k, v) in &self.1 {
+                cmd.env.insert(k.to_string(), v.to_string());
+            }
+            LocalRuntime::new("here".into()).run(&cmd).await
+        }
+    }
+
+    #[tokio::test]
+    async fn opencode_config_probe_reports_what_a_session_inherits() {
+        use quark_harness::opencode::ConfigPresence;
+        for (vars, want) in [
+            (
+                vec![],
+                ConfigPresence {
+                    content: false,
+                    file: false,
+                },
+            ),
+            (
+                vec![("OPENCODE_CONFIG_CONTENT", "SECRET")],
+                ConfigPresence {
+                    content: true,
+                    file: false,
+                },
+            ),
+            (
+                vec![("OPENCODE_CONFIG", "/home/u/oc.json")],
+                ConfigPresence {
+                    content: false,
+                    file: true,
+                },
+            ),
+            (
+                vec![
+                    ("OPENCODE_CONFIG_CONTENT", "SECRET"),
+                    ("OPENCODE_CONFIG", "/home/u/oc.json"),
+                ],
+                ConfigPresence {
+                    content: true,
+                    file: true,
+                },
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = format!("quark-probe-test-{}", uuid::Uuid::new_v4().simple());
+            let exec: Arc<dyn Exec> = Arc::new(HostEnv(dir.path().to_path_buf(), vars));
+            let got = probe_opencode_config(exec, dir.path(), &socket)
+                .await
+                .unwrap();
+            assert_eq!(got, Some(want));
+            // The probe session is gone, and the secret value appears
+            // in no answer: presence only.
+            let sessions = std::process::Command::new("tmux")
+                .args([
+                    "-L",
+                    &socket,
+                    "-f",
+                    "/dev/null",
+                    "list-sessions",
+                    "-F",
+                    "#{session_name}",
+                ])
+                .env("TMUX_TMPDIR", dir.path())
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            assert!(!sessions.contains("quark-probe-"), "{sessions}");
+            let _ = std::process::Command::new("tmux")
+                .args(["-L", &socket, "kill-server"])
+                .env("TMUX_TMPDIR", dir.path())
+                .output();
+        }
+        // A tmux server keeps the environment of the client that
+        // started it, so a later probe reports that, not the relay's
+        // newer environment — which is what a worker pane would get
+        // too. That is why the probe runs in a session, not here.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = format!("quark-probe-test-{}", uuid::Uuid::new_v4().simple());
+        let first: Arc<dyn Exec> = Arc::new(HostEnv(
+            dir.path().to_path_buf(),
+            vec![("OPENCODE_CONFIG_CONTENT", "SECRET")],
+        ));
+        assert_eq!(
+            probe_opencode_config(first, dir.path(), &socket)
+                .await
+                .unwrap(),
+            Some(ConfigPresence {
+                content: true,
+                file: false
+            })
+        );
+        let second: Arc<dyn Exec> = Arc::new(HostEnv(dir.path().to_path_buf(), vec![]));
+        assert_eq!(
+            probe_opencode_config(second, dir.path(), &socket)
+                .await
+                .unwrap(),
+            Some(ConfigPresence {
+                content: true,
+                file: false
+            })
+        );
+        let _ = std::process::Command::new("tmux")
+            .args(["-L", &socket, "kill-server"])
+            .env("TMUX_TMPDIR", dir.path())
+            .output();
+        // A session that never runs (the link ended) is an error, not
+        // a "neither set".
+        let lost: Arc<dyn Exec> = Arc::new(ScriptedExec(Err(CoreError::Backend(
+            "the relay link ended".into(),
+        ))));
+        assert!(probe_opencode_config(lost, Path::new("/"), "quark")
             .await
             .is_err());
     }

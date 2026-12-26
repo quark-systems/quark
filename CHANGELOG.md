@@ -8,6 +8,10 @@ page lists every merged pull request.
 
 ## Unreleased
 
+### Fixed
+
+- OpenCode workers on a worker host no longer lose the host's own `OPENCODE_CONFIG_CONTENT` or `OPENCODE_CONFIG`: Quark first checks, in a session made as the worker's, whether each is set there, and uses the other variable (or neither, when it cannot tell) just as on its own machine.
+
 ### Added
 
 - Groundwork for the iPhone and iPad app: a message or an answer sent again after a lost connection arrives once, and one
