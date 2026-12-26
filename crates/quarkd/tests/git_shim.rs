@@ -156,29 +156,17 @@ async fn dash_c_uses_the_target_repositorys_helpers() {
         .contains("username=repo-override"));
     // Relative, from the parent.
     assert!(m
-        .fill(
-            m.dir.path(),
-            &["-C", "repo"],
-            None
-        )
+        .fill(m.dir.path(), &["-C", "repo"], None)
         .await
         .contains("username=repo-override"));
     // Repeated: the last one wins in git, and in the helper lookup.
     // A relative `-C` is taken from the previous `-C`, as in git itself.
     assert!(m
-        .fill(
-            m.dir.path(),
-            &["-C", "elsewhere", "-C", "../repo"],
-            None
-        )
+        .fill(m.dir.path(), &["-C", "elsewhere", "-C", "../repo"], None)
         .await
         .contains("username=repo-override"));
     assert!(m
-        .fill(
-            m.dir.path(),
-            &["-C", "repo", "-C", "../elsewhere"],
-            None
-        )
+        .fill(m.dir.path(), &["-C", "repo", "-C", "../elsewhere"], None)
         .await
         .contains("username=gh-helper"));
 }
@@ -198,5 +186,8 @@ async fn git_dir_and_the_git_dir_variable_use_the_target_repository() {
         .await
         .contains("username=repo-override"));
     // And without either, the global helper is still the one in use.
-    assert!(m.fill(&elsewhere, &[], None).await.contains("username=gh-helper"));
+    assert!(m
+        .fill(&elsewhere, &[], None)
+        .await
+        .contains("username=gh-helper"));
 }
