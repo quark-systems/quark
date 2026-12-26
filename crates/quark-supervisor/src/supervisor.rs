@@ -71,6 +71,57 @@ fn lost(w: &Worker, code: Option<i32>) -> bool {
     code.is_none() || lost_worktree(w, code)
 }
 
+/// How a [`Supervisor::launch`] failed. A failed `prepare` on a worker
+/// host is its own case: the host is connected and the harness is not
+/// ready to start there, so callers that would otherwise retry on the
+/// next tick fail the task instead, while other errors (a host still
+/// waking, a write that may land) keep their existing treatment.
+enum LaunchError {
+    Failed(CoreError),
+    /// The worker's harness could not be set up on its worker host, with
+    /// the cause, scrubbed of the launch's environment values.
+    PrepareFailed(String),
+}
+
+impl From<CoreError> for LaunchError {
+    fn from(e: CoreError) -> Self {
+        LaunchError::Failed(e)
+    }
+}
+
+impl LaunchError {
+    fn into_core(self) -> CoreError {
+        match self {
+            LaunchError::Failed(e) => e,
+            LaunchError::PrepareFailed(reason) => CoreError::Backend(reason),
+        }
+    }
+
+    fn prepare_failed(&self) -> Option<&str> {
+        match self {
+            LaunchError::PrepareFailed(reason) => Some(reason),
+            LaunchError::Failed(_) => None,
+        }
+    }
+}
+
+/// `text` with every value of `env` (longest first, so a value inside
+/// another goes first) replaced by `[redacted]`: an error from a worker
+/// host may echo the launch's environment, which can hold secrets.
+fn scrub_secrets(text: &str, env: &BTreeMap<String, String>) -> String {
+    let mut values: Vec<&str> = env
+        .values()
+        .map(String::as_str)
+        .filter(|v| v.len() >= 4)
+        .collect();
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    let mut out = text.to_string();
+    for v in values {
+        out = out.replace(v, "[redacted]");
+    }
+    out
+}
+
 /// A worker's worktree on a worker host ([`Supervisor::worktrees_on`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostWorktree {
@@ -784,6 +835,7 @@ impl Supervisor {
             }
             self.launch(project, task, Cause::Spawn, None, None, false)
                 .await
+                .map_err(LaunchError::into_core)
         }
         .await;
         if let Err(e) = &result {
@@ -809,7 +861,7 @@ impl Supervisor {
         note: Option<&str>,
         over: Option<&Relaunch>,
         resume: bool,
-    ) -> Result<Generation> {
+    ) -> std::result::Result<Generation, LaunchError> {
         let w = self.worker(project, task)?;
         let a = &w.assignment;
         let (harness, model, effort) = next_agent(&w, over);
@@ -845,11 +897,11 @@ impl Supervisor {
             {
                 quark_harness::catalog::Listing::Listed => {}
                 quark_harness::catalog::Listing::Unlisted(ids) => {
-                    return Err(CoreError::Invalid(format!(
+                    return Err(LaunchError::Failed(CoreError::Invalid(format!(
                         "{} does not list model {model} (it lists {}); it would start its default model instead",
                         manifest.name,
                         ids.join(", ")
-                    )));
+                    ))));
                 }
                 quark_harness::catalog::Listing::Unreadable(why) => {
                     tracing::warn!(%task, harness = %manifest.id, %model, %why, "model catalog unreadable; launching with the model unchecked");
@@ -915,9 +967,17 @@ impl Supervisor {
         let reach = match &place {
             Some(p) => match p.prepare(&manifest, &worktree.path, &plan.env).await {
                 Ok(reach) => reach,
+                // An unprepared harness starts on its trust and onboarding
+                // screens, not on the brief. Start nothing: the caller
+                // fails the launch (or, from recovery or a wake, the task)
+                // with the cause, and a relaunch works once the host is
+                // healthy. `Ok(Some(false))` above still launches: the
+                // prepare succeeded, only its hooks may not reach quarkd.
                 Err(e) => {
-                    tracing::warn!(%project, %task, error = %e, "could not prepare the worker's harness on its host");
-                    Some(false)
+                    return Err(LaunchError::PrepareFailed(format!(
+                        "could not prepare the worker's harness on its worker host: {}",
+                        scrub_secrets(&e.to_string(), &plan.env)
+                    )));
                 }
             },
             None => {
@@ -1004,9 +1064,9 @@ impl Supervisor {
                 if let Err(r) = p.remove(&file).await {
                     tracing::warn!(%project, %task, error = %r, "could not remove the worker's environment file on its host");
                 }
-                return Err(e);
+                return Err(LaunchError::Failed(e));
             }
-            (Err(e), None) => return Err(e),
+            (Err(e), None) => return Err(LaunchError::Failed(e)),
         };
         self.record(
             project,
@@ -1077,9 +1137,10 @@ impl Supervisor {
             .unwrap()
             .remove(&(project.clone(), task.clone()));
         tracing::info!(%project, %task, %generation, harness = %manifest.id, ?cause, resume, "worker launched");
-        self.worker(project, task)?
+        Ok(self
+            .worker(project, task)?
             .current
-            .ok_or_else(|| CoreError::Backend("launched generation not recorded".into()))
+            .ok_or_else(|| CoreError::Backend("launched generation not recorded".into()))?)
     }
 
     /// Type the brief into a `paste`/`stdin` harness once it is ready. A
@@ -1718,6 +1779,7 @@ impl Supervisor {
         let note = Some(relaunch.note.as_str()).filter(|n| !n.trim().is_empty());
         self.launch(project, task, Cause::Relaunch, note, Some(&relaunch), false)
             .await
+            .map_err(LaunchError::into_core)
     }
 
     /// Mark the task's work landed (its pull request merged, its branch
@@ -2791,10 +2853,26 @@ impl Supervisor {
                  what you pushed, check `git status` and the log, then carry on."
             );
         }
-        self.launch(project, task, Cause::Recover, Some(&note), None, resume)
-            .await?;
-        t.recovered += 1;
-        Ok(())
+        match self
+            .launch(project, task, Cause::Recover, Some(&note), None, resume)
+            .await
+        {
+            Ok(_) => {
+                t.recovered += 1;
+                Ok(())
+            }
+            // The host is connected but its harness will not prepare: a
+            // retry on the next tick would meet the same prepare, so the
+            // task fails with the cause. A later relaunch, once the host
+            // is healthy, starts it again; the worktree is kept.
+            Err(e) => {
+                let Some(reason) = e.prepare_failed().map(str::to_string) else {
+                    return Err(e.into_core());
+                };
+                self.transition(project, task, TaskEvent::Failed { reason })
+                    .await
+            }
+        }
     }
 
     /// A worker host can lose its clones with it (a crash, or a host
@@ -2969,9 +3047,24 @@ impl Supervisor {
             _ => "Read what follows and carry on.",
         });
         tracing::info!(%project, %task, resume, opened, "waking a parked worker");
-        self.launch(project, task, Cause::Wake, Some(&note), None, resume)
-            .await?;
-        Ok(true)
+        match self
+            .launch(project, task, Cause::Wake, Some(&note), None, resume)
+            .await
+        {
+            Ok(_) => Ok(true),
+            // As in recovery: a prepare that fails now will fail on the
+            // next tick too, so fail the task with the cause instead of
+            // leaving it parked to be retried. A later relaunch works
+            // once the host is healthy.
+            Err(e) => {
+                let Some(reason) = e.prepare_failed().map(str::to_string) else {
+                    return Err(e.into_core());
+                };
+                self.transition(project, task, TaskEvent::Failed { reason })
+                    .await?;
+                Ok(false)
+            }
+        }
     }
 
     /// Put a stopped worker's conversation back on its worker host, if the

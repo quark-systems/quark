@@ -1693,7 +1693,18 @@ impl quark_supervisor::HostPlace for HereAsThere {
         _: &std::path::Path,
         _: &std::collections::BTreeMap<String, String>,
     ) -> quark_core::Result<Option<bool>> {
-        Ok(None)
+        // Marker files under the host's root, as `conversations-lost` is:
+        // `prepare-error` (its text is the error) fails the prepare, and
+        // `prepare-hooks-off` makes it succeed with hooks not reaching
+        // quarkd.
+        if let Ok(text) = std::fs::read_to_string(self.root.join("prepare-error")) {
+            return Err(quark_core::CoreError::Backend(text));
+        }
+        Ok(self
+            .root
+            .join("prepare-hooks-off")
+            .exists()
+            .then_some(false))
     }
 }
 
@@ -1746,6 +1757,141 @@ async fn a_worker_on_a_worker_host_keeps_its_files_and_environment_there() {
     let mut req = env.request("t2");
     req.assignment.host = Some(quark_core::HostId::from("gone"));
     assert!(sup.spawn(req).await.is_err());
+}
+
+#[tokio::test]
+async fn a_failed_prepare_fails_the_spawn_without_starting_a_session() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    std::fs::create_dir_all(&there).unwrap();
+    // The error echoes a secret from the assignment's environment: it
+    // must not reach the failure reason.
+    std::fs::write(
+        there.join("prepare-error"),
+        "harness config unreadable: s3cret-token-xyz",
+    )
+    .unwrap();
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    req.assignment
+        .env
+        .insert("SECRET".into(), "s3cret-token-xyz".into());
+    let err = sup.spawn(req).await.unwrap_err().to_string();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Failed);
+    let reason = &err;
+    assert!(
+        reason.contains("could not prepare the worker's harness on its worker host"),
+        "{reason}"
+    );
+    assert!(reason.contains("harness config unreadable"), "{reason}");
+    assert!(!reason.contains("s3cret-token-xyz"), "{reason}");
+    // Nothing was started, and the worktree is kept for a relaunch.
+    assert!(worker.current.is_none());
+    assert!(worker.worktree.is_some());
+    assert!(pty.list().await.unwrap().is_empty());
+    // A later tick does not retry it.
+    sup.tick().await.unwrap();
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Failed);
+    assert!(pty.list().await.unwrap().is_empty());
+    // Once the host prepares again, a relaunch starts the worker.
+    std::fs::remove_file(there.join("prepare-error")).unwrap();
+    sup.relaunch(&p, &t, Relaunch::default()).await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    let g = worker.current.unwrap();
+    assert_eq!(g.cause, Cause::Relaunch);
+    eventually("the brief after the relaunch", async || {
+        std::fs::read_to_string(g.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_prepare_on_recovery_fails_the_task_once() {
+    let env = Env::new();
+    let mut config = env.config();
+    // About the prepare, not the fast-exit guard.
+    config.fast_exit_after = std::time::Duration::from_millis(1);
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor_with(pty.clone(), config)
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    pty.kill(&g.session).await.unwrap();
+    std::fs::write(there.join("prepare-error"), "the host's harness is broken").unwrap();
+    sup.tick().await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Failed);
+    assert_eq!(worker.current.unwrap().id, g.id, "no new generation");
+    // A relaunch while the host is still broken reports the same cause,
+    // and leaves the task failed rather than starting anything.
+    let err = sup
+        .relaunch(&p, &t, Relaunch::default())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("could not prepare the worker's harness on its worker host"),
+        "{err}"
+    );
+    assert!(err.contains("the host's harness is broken"), "{err}");
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Failed);
+    // Further ticks do not retry the prepare.
+    for _ in 0..3 {
+        assert_eq!(sup.tick().await.unwrap().recovered, 0);
+    }
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Failed);
+    // Once the host is healthy, a relaunch starts the worker normally.
+    std::fs::remove_file(there.join("prepare-error")).unwrap();
+    sup.relaunch(&p, &t, Relaunch::default()).await.unwrap();
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
+}
+
+#[tokio::test]
+async fn a_prepare_with_hooks_not_reaching_quarkd_still_launches() {
+    let env = Env::new();
+    let there = env.dir.path().join("there");
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("prepare-hooks-off"), "").unwrap();
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    assert_eq!(g.cause, Cause::Spawn);
+    eventually("the brief", async || {
+        std::fs::read_to_string(g.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
 }
 
 /// Keeps the files `artifact` lines name.
