@@ -3,9 +3,11 @@
 //! Forges say only whether a pull request merges cleanly, not which files
 //! stop it, so the answer is worked out in the Project's local clone of the
 //! repo: fetch the base branch and the pull request's head from origin, then
-//! a trial merge with `git merge-tree --write-tree` (git 2.38 or later),
-//! which touches no branch, index or working tree. The fetch updates
-//! `origin/<base>` as any fetch does; the head is fetched without a ref.
+//! a trial merge ([`quark_worktree::checks::trial_merge`]), which touches
+//! no branch, index or working tree. On git 2.38 or later that is
+//! `git merge-tree --write-tree`; on older git the same merge is staged in
+//! a throwaway index instead. The fetch updates `origin/<base>` as any
+//! fetch does; the head is fetched without a ref.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -63,39 +65,21 @@ pub async fn conflicting_files(
         &[0],
     )
     .await?;
-    let (code, out) = git(
+    let Some(merged) = quark_worktree::checks::trial_merge(
         clone,
-        &[
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "--no-messages",
-            "-z",
-            &format!("refs/remotes/origin/{base}"),
-            head_sha,
-        ],
-        &[0, 1],
+        &format!("refs/remotes/origin/{base}"),
+        head_sha,
     )
-    .await?;
-    Ok(if code == 0 {
-        Vec::new()
-    } else {
-        parse_merge_tree(&out)
-    })
-}
-
-/// `git merge-tree --write-tree --name-only --no-messages -z` output: the
-/// tree id, then each conflicted path once, NUL-separated.
-pub fn parse_merge_tree(out: &[u8]) -> Vec<String> {
-    let mut files: Vec<String> = out
-        .split(|b| *b == 0)
-        .skip(1)
-        .filter(|p| !p.is_empty())
-        .map(|p| String::from_utf8_lossy(p).into_owned())
-        .collect();
-    files.dedup();
+    .await
+    .map_err(|e| e.to_string())?
+    else {
+        return Err(format!(
+            "could not work out whether {head_sha} conflicts with {base}: git could not do the trial merge"
+        ));
+    };
+    let mut files = merged.conflicts;
     files.truncate(MAX_FILES);
-    files
+    Ok(files)
 }
 
 async fn git(dir: &Path, args: &[&str], ok: &[i32]) -> Result<(i32, Vec<u8>), String> {
@@ -128,15 +112,6 @@ async fn git(dir: &Path, args: &[&str], ok: &[i32]) -> Result<(i32, Vec<u8>), St
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_tree_then_paths() {
-        assert_eq!(
-            parse_merge_tree(b"49b1b46\0sp ace.txt\0x.txt\0"),
-            vec!["sp ace.txt".to_string(), "x.txt".into()]
-        );
-        assert!(parse_merge_tree(b"49b1b46\0").is_empty());
-    }
 
     fn sh(dir: &Path, cmd: &str) {
         let ok = std::process::Command::new("sh")

@@ -267,7 +267,8 @@ pub async fn landed_work(path: &Path) -> Result<LandedWork> {
 }
 
 /// Merging `HEAD` into `default_ref` changes nothing: every change on the
-/// branch is already there. Inconclusive (a conflict, an old git) is `false`.
+/// branch is already there. Inconclusive (a conflict, a git too old to
+/// answer) is `false`, so work is never called landed on a guess.
 async fn content_in(path: &Path, default_ref: &str) -> Result<bool> {
     let tree = format!("{default_ref}^{{tree}}");
     let Some(default_tree) =
@@ -275,10 +276,227 @@ async fn content_in(path: &Path, default_ref: &str) -> Result<bool> {
     else {
         return Ok(false);
     };
-    let Some(merged) =
-        git::try_read(path, ["merge-tree", "--write-tree", default_ref, "HEAD"]).await?
-    else {
+    let Some(merged) = trial_merge(path, default_ref, "HEAD").await? else {
         return Ok(false);
     };
-    Ok(merged.lines().next() == Some(default_tree.as_str()))
+    Ok(merged.conflicts.is_empty() && merged.merged_tree.as_deref() == Some(default_tree.as_str()))
+}
+
+/// A trial merge of `theirs` into `ours`, touching no branch, index or
+/// working tree: the conflicted paths, and, when there are none, the tree
+/// the merge would produce.
+///
+/// `git merge-tree --write-tree` (git 2.38 or later) answers this directly.
+/// On an older git that form is a usage error, so fall back to the same
+/// three-way merge staged in a throwaway index: paths left with more than
+/// one stage are the conflicted ones, and `write-tree` on the clean index
+/// is the merged tree. The fallback over-reports rather than under-reports
+/// (it does not follow renames), which is the safe direction for both
+/// callers: a file is listed as conflicted, or work is kept as unlanded.
+/// `None` means git could not say (bad refs, a failed merge step): callers
+/// must treat that as "not landed" / an error, never as clean.
+pub async fn trial_merge(dir: &Path, ours: &str, theirs: &str) -> Result<Option<TrialMerge>> {
+    let out = git::run(
+        dir,
+        [
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+            ours,
+            theirs,
+        ],
+    )
+    .await?;
+    match out.code {
+        Some(0) | Some(1) => Ok(Some(parse_write_tree(&out.stdout))),
+        // Any other exit (129 usage error on git before 2.38, 128 on bad
+        // refs, ...) falls through to the throwaway-index merge.
+        _ => trial_merge_legacy(dir, ours, theirs).await,
+    }
+}
+
+/// The throwaway-index trial merge used on git before 2.38 (see
+/// [`trial_merge`]). Public so tests can exercise it on any git, not only
+/// where the `--write-tree` form is missing.
+pub async fn trial_merge_legacy(dir: &Path, ours: &str, theirs: &str) -> Result<Option<TrialMerge>> {
+    let Some(base) = git::try_read(dir, ["merge-base", ours, theirs]).await? else {
+        return Ok(None);
+    };
+    // A unique index file in the system temp dir, outside any checkout, so
+    // the merge never reads or writes the repo's real index.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let index = std::env::temp_dir().join(format!(
+        "quark-merge-tree-{}-{n}",
+        std::process::id()
+    ));
+    let _ = tokio::fs::remove_file(&index).await;
+    let env = [("GIT_INDEX_FILE", index.to_string_lossy().into_owned())];
+    let result = async {
+        if !git::run_env(dir, ["read-tree", "-m", &base, ours, theirs], &env)
+            .await?
+            .ok
+        {
+            return Ok(None);
+        }
+        let unmerged = git::run_env(dir, ["ls-files", "-u", "-z"], &env).await?;
+        if !unmerged.ok {
+            return Ok(None);
+        }
+        let mut conflicts: Vec<String> = unmerged
+            .stdout
+            .split('\0')
+            .filter_map(|entry| {
+                // `<mode> <object> <stage>\t<path>`
+                entry.rsplit_once('\t').map(|(_, p)| p.to_string())
+            })
+            .filter(|p| !p.is_empty())
+            .collect();
+        conflicts.sort();
+        conflicts.dedup();
+        if !conflicts.is_empty() {
+            return Ok(Some(TrialMerge {
+                conflicts,
+                merged_tree: None,
+            }));
+        }
+        let tree = git::run_env(dir, ["write-tree"], &env).await?;
+        Ok(tree.ok.then(|| TrialMerge {
+            conflicts: Vec::new(),
+            merged_tree: Some(tree.stdout.trim().to_string()),
+        }))
+    }
+    .await;
+    let _ = tokio::fs::remove_file(&index).await;
+    result
+}
+
+/// The outcome of a trial merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrialMerge {
+    /// Paths the merge would leave conflicted, in sorted order.
+    pub conflicts: Vec<String>,
+    /// The tree the merge would produce, or `None` when it conflicts.
+    pub merged_tree: Option<String>,
+}
+
+/// `git merge-tree --write-tree --name-only --no-messages -z` output: the
+/// tree id, then each conflicted path once, NUL-separated (empty after the
+/// tree id on a clean merge).
+fn parse_write_tree(out: &str) -> TrialMerge {
+    let mut parts = out.split('\0');
+    let merged_tree = parts.next().filter(|t| !t.is_empty()).map(str::to_string);
+    let mut conflicts: Vec<String> = parts
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect();
+    conflicts.sort();
+    conflicts.dedup();
+    TrialMerge {
+        conflicts,
+        merged_tree,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_write_tree_output() {
+        assert_eq!(
+            parse_write_tree("49b1b46\0x.txt\0sp ace.txt\0"),
+            TrialMerge {
+                conflicts: vec!["sp ace.txt".into(), "x.txt".into()],
+                merged_tree: Some("49b1b46".into()),
+            }
+        );
+        assert_eq!(
+            parse_write_tree("49b1b46\0"),
+            TrialMerge {
+                conflicts: Vec::new(),
+                merged_tree: Some("49b1b46".into()),
+            }
+        );
+    }
+
+    fn sh(dir: &Path, cmd: &str) {
+        let ok = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "{cmd}");
+    }
+
+    /// A repo where `main` and `feat` both changed x.txt (conflict) and
+    /// only `feat` changed y.txt, plus a clean branch `only` that adds z.
+    fn fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        sh(
+            dir.path(),
+            "git init -q -b main && printf 'a\\n' > x.txt && printf 'k\\n' > y.txt && git add . && git commit -qm base \
+             && git checkout -qb feat && printf 'b\\n' > x.txt && printf 'n\\n' > y.txt && git commit -qam feat \
+             && git checkout -q main && printf 'c\\n' > x.txt && git commit -qam main \
+             && git checkout -qb only HEAD^ && printf 'z\\n' > z.txt && git add . && git commit -qm only",
+        );
+        dir
+    }
+
+    #[tokio::test]
+    async fn legacy_trial_merge_reports_conflicts_and_clean_tree() {
+        let dir = fixture();
+        let repo = dir.path();
+        // The throwaway index leaves the checkout as it was.
+        let before = git::read(repo, ["status", "--porcelain=v1"]).await.unwrap();
+        let merged = trial_merge_legacy(repo, "main", "feat").await.unwrap();
+        assert_eq!(
+            merged,
+            Some(TrialMerge {
+                conflicts: vec!["x.txt".into()],
+                merged_tree: None,
+            })
+        );
+        let clean = trial_merge_legacy(repo, "main", "only").await.unwrap().unwrap();
+        assert!(clean.conflicts.is_empty());
+        // main's x.txt plus only's z.txt: neither side's tree alone.
+        assert_ne!(
+            clean.merged_tree.as_deref(),
+            git::try_read(repo, ["rev-parse", "--verify", "main^{tree}"])
+                .await
+                .unwrap()
+                .as_deref()
+        );
+        assert_ne!(
+            clean.merged_tree.as_deref(),
+            git::try_read(repo, ["rev-parse", "--verify", "only^{tree}"])
+                .await
+                .unwrap()
+                .as_deref()
+        );
+        assert_eq!(before, git::read(repo, ["status", "--porcelain=v1"]).await.unwrap());
+        // Bad refs are inconclusive, never a clean merge.
+        assert_eq!(trial_merge_legacy(repo, "main", "nope").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn trial_merge_dispatch_matches_the_legacy_way() {
+        let dir = fixture();
+        let repo = dir.path();
+        assert_eq!(
+            trial_merge(repo, "main", "feat").await.unwrap(),
+            trial_merge_legacy(repo, "main", "feat").await.unwrap()
+        );
+        let dispatched = trial_merge(repo, "main", "only").await.unwrap().unwrap();
+        assert!(dispatched.conflicts.is_empty());
+        assert!(dispatched.merged_tree.is_some());
+    }
 }
