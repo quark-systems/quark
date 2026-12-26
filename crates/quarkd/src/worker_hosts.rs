@@ -1026,24 +1026,38 @@ async fn probe_opencode_config(
         host: None,
     };
     let info = sessions.create(&spec).await?;
-    let mut stream = sessions.attach(&info.id).await?;
-    let read = async {
-        let mut out = String::new();
-        while let Some(chunk) = stream.next().await {
-            match chunk {
-                Output::Bytes { data } => out.push_str(&String::from_utf8_lossy(&data)),
-                Output::Exited { .. } => break,
+    // A polled screen can end without the pane's exit (a transient
+    // tmux error), so attach again until the exit is seen or the
+    // attempts run out; the pane stays under its name meanwhile.
+    let mut out = String::new();
+    for _ in 0..3 {
+        let mut stream = match sessions.attach(&info.id).await {
+            Ok(stream) => stream,
+            Err(_) => continue,
+        };
+        let read = async {
+            let mut seen = String::new();
+            let mut exited = false;
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Output::Bytes { data } => seen.push_str(&String::from_utf8_lossy(&data)),
+                    Output::Exited { .. } => {
+                        exited = true;
+                        break;
+                    }
+                }
             }
+            (seen, exited)
+        };
+        match tokio::time::timeout(Duration::from_secs(10), read).await {
+            Ok((seen, true)) => {
+                out.push_str(&seen);
+                break;
+            }
+            Ok((seen, false)) => out.push_str(&seen),
+            Err(_) => break,
         }
-        out
-    };
-    let out = match tokio::time::timeout(Duration::from_secs(10), read).await {
-        Ok(out) => out,
-        Err(_) => {
-            let _ = sessions.kill(&info.id).await;
-            return Ok(None);
-        }
-    };
+    }
     let _ = sessions.kill(&info.id).await;
     Ok(quark_harness::opencode::parse_config_probe(&out))
 }
