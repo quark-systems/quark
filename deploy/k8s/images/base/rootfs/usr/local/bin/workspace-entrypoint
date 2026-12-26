@@ -167,7 +167,9 @@ else
   # running: T3 is the second UI, not what keeps the actor alive.
   t3 serve --host 127.0.0.1 --port 8083 --no-browser "$HOME" &
   # Quark's worker API stays on loopback :7380. {path} is the project folder.
-  quarkd serve --hosted-listen 127.0.0.1:8082 --web-dir /opt/quark/web \
+  # The workspace gateway authenticates before forwarding here (see above),
+  # so the hosted listener trusts it; loopback alone is not a caller check.
+  quarkd serve --hosted-listen 127.0.0.1:8082 --hosted-trust-gateway --web-dir /opt/quark/web \
     --github-connect-url '/quark8s/settings#github' \
     --editor-url '/code/?folder={path}' "$@" &
 fi

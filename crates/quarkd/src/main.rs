@@ -437,6 +437,17 @@ struct ServeArgs {
     /// nothing else can reach the listener (docs/engine/hosted-listener.md).
     #[arg(long, env = "QUARKD_HOSTED_TRUST_GATEWAY", default_value_t = false)]
     hosted_trust_gateway: bool,
+    /// UNSAFE: start `--hosted-listen` with no caller check anyway, warning
+    /// at every start. Anyone who can reach it can use the web app and the
+    /// browser `/v1` API, terminals included; secrets stay refused. Prefer
+    /// `--hosted-oidc-issuer/--hosted-oidc-audience` or
+    /// `--hosted-trust-gateway` (docs/engine/hosted-listener.md).
+    #[arg(
+        long,
+        env = "QUARKD_HOSTED_ALLOW_ANYONE_UNSAFE",
+        default_value_t = false
+    )]
+    hosted_allow_anyone_unsafe: bool,
     /// OIDC issuer whose ID tokens the hosted listener requires.
     #[arg(long, env = "QUARKD_HOSTED_OIDC_ISSUER")]
     hosted_oidc_issuer: Option<String>,
@@ -585,6 +596,25 @@ fn main() -> anyhow::Result<()> {
     leave_root_dir();
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Command::Serve(Box::new(cli.serve)));
+    // Before anything is opened, changed or recovered — the gh wrapper
+    // writes <home>/shims, and run() logs to <home>/logs and serves: a
+    // hosted listener with no caller check refuses here, leaving the home
+    // (and any running workers, which live outside quarkd) untouched.
+    // serve() checks again, for callers that build a Config directly.
+    if let Command::Serve(args) = &command {
+        let auth = quarkd::hosted_auth::HostedAuth::from_args(
+            args.hosted_trust_gateway,
+            args.hosted_oidc_issuer.clone(),
+            args.hosted_oidc_audience.clone(),
+            args.hosted_oidc_header.clone(),
+            args.hosted_oidc_email.clone(),
+        )?;
+        auth.startup_check(
+            args.hosted_listen,
+            args.role == Role::Core,
+            args.hosted_allow_anyone_unsafe,
+        )?;
+    }
     let guarded = match &command {
         Command::Serve(args) => guard_gh(&args.home.clone().unwrap_or_else(config::default_home)),
         _ => Ok(()),
@@ -889,6 +919,7 @@ async fn run(
                 web_dir: args.web_dir,
                 hosted: args.hosted,
                 hosted_auth,
+                hosted_allow_anyone_unsafe: args.hosted_allow_anyone_unsafe,
                 disable_keychain: args.disable_keychain,
                 disable_sandbox: args.disable_sandbox,
                 disable_updates: args.disable_updates,

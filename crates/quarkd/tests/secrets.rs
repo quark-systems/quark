@@ -601,7 +601,13 @@ async fn storage_that_is_off_says_why() {
             "disabled",
             "--disable-keychain",
         ),
-        (&[][..], "hosted_unchecked", "checks no caller"),
+        // No caller check: only the explicit unsafe override starts it,
+        // and secrets still stay off.
+        (
+            &["--hosted-allow-anyone-unsafe"][..],
+            "hosted_unchecked",
+            "checks no caller",
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let q = Quarkd::start(dir.path(), &bus(dir.path()), args).await;

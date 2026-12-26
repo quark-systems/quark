@@ -17,7 +17,15 @@
 //!   the listener (for example quark8s, whose gateway verifies the ID token
 //!   and strips it, and whose network policy only lets the router in).
 //!
-//! With neither, quarkd still starts but warns: a later release refuses to.
+//! With neither, quarkd refuses to start: the hosted listener would serve
+//! the web app and the browser `/v1` API — terminals included — to anyone
+//! who can reach it. `--hosted-allow-anyone-unsafe` is the explicit
+//! override that starts as before, with a warning at every start. A
+//! loopback bind is no exception: loopback is per-machine, not per-user,
+//! so other users of the machine, and any reverse proxy, port-forward or
+//! tunnel that reaches `127.0.0.1`, can call it just as well. A hosted
+//! core (`--role core`) is exempt: its hosted listener is behind the
+//! control plane's token gate, not this one.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -43,7 +51,8 @@ const LEEWAY_SECS: u64 = 60;
 /// How the hosted listener checks its callers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum HostedAuth {
-    /// Nothing configured: allowed for now, with a warning.
+    /// Nothing configured: refused at start unless the explicit unsafe
+    /// override is set, in which case `apply` warns on every start.
     #[default]
     Unset,
     /// A gateway in front checks every caller (`--hosted-trust-gateway`).
@@ -128,15 +137,58 @@ impl HostedAuth {
         }
     }
 
+    /// Refuses a hosted listener with no caller check. Pure, so it can run
+    /// before anything is opened, changed or recovered — the binary calls
+    /// it before the gh wrapper, logging and `serve`, and `serve` calls it
+    /// again first — and before any listener, database, migration or
+    /// worker is touched. A refusal therefore leaves running workers (which
+    /// live outside quarkd) and the home exactly as they were.
+    ///
+    /// `is_core` is `--role core`: a hosted core's listener is wrapped by
+    /// the control plane's token gate (`remote_core::hosted_core_router`),
+    /// so it has its own caller check. `allow_anyone_unsafe` is the
+    /// explicit `--hosted-allow-anyone-unsafe` override; it does not
+    /// switch on anything else, and a caller check set alongside it still
+    /// stays in force (this function only refuses `Unset`).
+    pub fn startup_check(
+        &self,
+        hosted_listen: Option<std::net::SocketAddr>,
+        is_core: bool,
+        allow_anyone_unsafe: bool,
+    ) -> Result<()> {
+        if hosted_listen.is_none() || is_core || allow_anyone_unsafe {
+            return Ok(());
+        }
+        if matches!(self, Self::Unset) {
+            bail!(
+                "refusing to start: --hosted-listen {} checks no caller, so anyone who \
+                 can reach it could use the web app and the browser /v1 API, terminals \
+                 included (secrets stay refused). A loopback address does not help: \
+                 other users of the machine and any reverse proxy or tunnel reaching \
+                 127.0.0.1 can call it too. Start quarkd with \
+                 --hosted-oidc-issuer/--hosted-oidc-audience to check an OIDC ID token, \
+                 or with --hosted-trust-gateway only behind a gateway that checks \
+                 every caller and that nothing else can reach, or with \
+                 --hosted-allow-anyone-unsafe (QUARKD_HOSTED_ALLOW_ANYONE_UNSAFE) to \
+                 start open anyway",
+                hosted_listen.unwrap()
+            );
+        }
+        Ok(())
+    }
+
     /// Wraps the hosted router with the check, logging what it is.
     pub fn apply(&self, router: Router) -> Router {
         match self {
             Self::Unset => {
+                // Only reachable with --hosted-allow-anyone-unsafe (startup_check
+                // refuses Unset otherwise): warn at every start.
                 tracing::warn!(
-                    "the hosted listener checks no caller: start quarkd with \
-                     --hosted-oidc-issuer/--hosted-oidc-audience, or with \
-                     --hosted-trust-gateway when a gateway in front already does; \
-                     a later release will refuse to start without one"
+                    "the hosted listener checks no caller (--hosted-allow-anyone-unsafe): \
+                     anyone who can reach it can use the web app and the browser /v1 API, \
+                     terminals included; secrets stay refused. Add \
+                     --hosted-oidc-issuer/--hosted-oidc-audience or \
+                     --hosted-trust-gateway to check callers"
                 );
                 router
             }
@@ -351,6 +403,45 @@ impl OidcVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    #[test]
+    fn startup_check_refuses_unchecked_hosted_listen_any_address() {
+        let unset = HostedAuth::Unset;
+        // Non-loopback and loopback alike: loopback is per-machine, not
+        // per-user, so it is not a caller check.
+        for addr in [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 8080),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8082),
+        ] {
+            let err = unset.startup_check(Some(addr), false, false).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("refusing to start"), "{msg}");
+            assert!(msg.contains("--hosted-oidc-issuer"), "{msg}");
+            assert!(msg.contains("--hosted-trust-gateway"), "{msg}");
+            assert!(msg.contains("--hosted-allow-anyone-unsafe"), "{msg}");
+            assert!(msg.contains("terminals"), "{msg}");
+            assert!(msg.contains("secrets stay refused"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn startup_check_allows_checks_override_cores_and_no_listener() {
+        let addr = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8082));
+        // The unsafe override starts as before.
+        assert!(HostedAuth::Unset.startup_check(addr, false, true).is_ok());
+        // A caller check alongside the override still starts (and stays in force).
+        assert!(HostedAuth::TrustGateway
+            .startup_check(addr, false, true)
+            .is_ok());
+        assert!(HostedAuth::TrustGateway
+            .startup_check(addr, false, false)
+            .is_ok());
+        // A hosted core's own token gate is its caller check.
+        assert!(HostedAuth::Unset.startup_check(addr, true, false).is_ok());
+        // No hosted listener, no gate.
+        assert!(HostedAuth::Unset.startup_check(None, false, false).is_ok());
+    }
 
     #[test]
     fn settings_refuse_contradictions() {
