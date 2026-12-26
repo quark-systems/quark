@@ -1,3 +1,6 @@
+#![allow(clippy::duplicate_mod)]
+//! Each included file declares its own `mod common` / `mod fake`, so the
+//! same file is loaded once per module; that is intended.
 //! Grouped quarkd integration tests: firstmate_import, gh, git_shim, hosted, hosted_startup, ptyd, secrets.rs
 //!
 //! Each file is included as its own module, unchanged, so helpers and

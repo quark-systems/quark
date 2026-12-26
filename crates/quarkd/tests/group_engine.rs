@@ -1,3 +1,6 @@
+#![allow(clippy::duplicate_mod)]
+//! Each included file declares its own `mod common` / `mod fake`, so the
+//! same file is loaded once per module; that is intended.
 //! Grouped quarkd integration tests: chat, coordinator, dispatch, failover, home_upgrade, native_engine, remote_core, review_loop, sessions.rs
 //!
 //! Each file is included as its own module, unchanged, so helpers and
