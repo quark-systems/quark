@@ -21,7 +21,8 @@ page lists every merged pull request.
   start open anyway, with a warning at every start. Secrets stay refused
   under the override. A hosted core (`--role core`) is unaffected: its
   listener is behind the control plane's token gate. See
-  [Hosted listener](docs/engine/hosted-listener.md).
+  [Hosted listener](docs/engine/hosted-listener.md). Quark in a Kubernetes
+  workspace can now save secrets, since its gateway checks every caller.
 
 ### Added
 
