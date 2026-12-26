@@ -2816,7 +2816,7 @@ exit = "/exit"
 
     #[tokio::test]
     async fn read_probe_reads_the_screen_once_more_after_the_pane_ends() {
-        use quark_core::session::{SessionBackend, SessionId};
+        use quark_core::session::SessionId;
         let sessions = TmuxSessions::with_socket(
             Arc::new(RacyTmux(std::sync::atomic::AtomicUsize::new(0))) as Arc<dyn Exec>,
             "quark-probe-test",
