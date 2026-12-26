@@ -173,6 +173,25 @@ pub struct TranscriptItem {
     pub message_id: Option<String>,
 }
 
+/// Whether a worker's transcript can be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptAvailability {
+    /// What the worker says is read as it comes.
+    Available,
+    /// Quark cannot read what this harness's agents say.
+    Unsupported,
+    /// Quark reads this harness, but could not read this worker's
+    /// conversation when it last tried. What it read before is kept.
+    Unreadable,
+}
+
+/// Why a worker's transcript may be empty or stand still.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TranscriptStatus {
+    pub availability: TranscriptAvailability,
+}
+
 /// A message for a coordinator, typed into its session as if at the keyboard.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CoordinatorMessage {

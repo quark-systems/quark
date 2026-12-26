@@ -578,6 +578,19 @@ impl Places {
         }
     }
 
+    /// What OpenCode's database on `host` holds for `req`. `None` when the
+    /// host is not connected, or its relay is too old to say.
+    pub async fn read_opencode(
+        &self,
+        host: &HostId,
+        req: &quark_relay::opencode::Request,
+    ) -> quark_core::Result<Option<quark_relay::opencode::Answer>> {
+        match self.get(host) {
+            Some(place) => place.ask_relay("opencode", req).await,
+            None => Ok(None),
+        }
+    }
+
     /// Up to `limit` bytes of `path` on `host` from byte `offset` (from the
     /// start when the file is now shorter), with the offset read from.
     /// `None` when the host is not connected.
@@ -741,18 +754,28 @@ impl Place {
         &self,
         req: &quark_relay::bob::Request,
     ) -> quark_core::Result<Option<quark_relay::bob::Answer>> {
+        self.ask_relay("bob", req).await
+    }
+
+    /// The answer of `quark-relay <command>` there to `req`. `None` when
+    /// that relay is too old to know the command.
+    async fn ask_relay<Q: serde::Serialize, A: serde::de::DeserializeOwned>(
+        &self,
+        command: &str,
+        req: &Q,
+    ) -> quark_core::Result<Option<A>> {
         let body = serde_json::to_vec(req).map_err(|e| CoreError::Invalid(e.to_string()))?;
         let out = self
             .exec
-            .run(&Cmd::new([self.relay.as_str(), "bob"]).stdin(body))
+            .run(&Cmd::new([self.relay.as_str(), command]).stdin(body))
             .await?;
         if !out.success() && out.stderr_str().starts_with("usage: quark-relay") {
             return Ok(None);
         }
-        let out = out.check("quark-relay bob")?;
+        let out = out.check(&format!("quark-relay {command}"))?;
         serde_json::from_slice(&out.stdout)
             .map(Some)
-            .map_err(|e| CoreError::Backend(format!("quark-relay bob: {e}")))
+            .map_err(|e| CoreError::Backend(format!("quark-relay {command}: {e}")))
     }
 }
 

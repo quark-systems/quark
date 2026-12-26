@@ -13004,6 +13004,46 @@
         }
       }
     },
+    "/v1/tasks/{id}/transcript/status": {
+      "get": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Whether a worker's transcript can be read, for one that is empty or\nstands still.",
+        "operationId": "task_transcript_status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Task id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TranscriptStatus"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/tasks/{id}:cancel": {
       "post": {
         "tags": [
@@ -19278,7 +19318,7 @@
           },
           "transcript": {
             "type": "boolean",
-            "description": "True when chat output can be read from the harness session log."
+            "description": "True when Quark can read what the harness's agents say, from its\nsession log or its database."
           }
         }
       },
@@ -27860,6 +27900,15 @@
           }
         }
       },
+      "TranscriptAvailability": {
+        "type": "string",
+        "description": "Whether a worker's transcript can be read.",
+        "enum": [
+          "available",
+          "unsupported",
+          "unreadable"
+        ]
+      },
       "TranscriptEntry": {
         "type": "object",
         "description": "One entry of a coordinator or worker transcript, parsed from the harness's\nown session log. Payload of `coordinator.message` and `worker.transcript`.",
@@ -27974,6 +28023,18 @@
           "compaction",
           "compaction_summary"
         ]
+      },
+      "TranscriptStatus": {
+        "type": "object",
+        "description": "Why a worker's transcript may be empty or stand still.",
+        "required": [
+          "availability"
+        ],
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/TranscriptAvailability"
+          }
+        }
       },
       "TransferPreview": {
         "allOf": [

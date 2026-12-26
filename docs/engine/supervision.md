@@ -122,9 +122,11 @@ A person who uses `OPENCODE_CONFIG_CONTENT` themselves keeps it: Quark's configu
 
 When the tools or the plugin do not load, the worker carries on with its status file. No `ready` within `ready_timeout` (30 s) is logged as a warning, with the plugin's reason when it could give one; otherwise OpenCode's log (`~/.local/share/opencode/log`) has it.
 
-Quark picks the id of the worker's OpenCode session (`launch.session_id`, passed with `--session`, which creates a session that does not exist) and records it in `supervisor.launched` as `agent_session` (`Generation::agent_session`). A person who starts another session in the worker's terminal leaves that one behind.
+Quark picks the id of the worker's OpenCode session (`launch.session_id`, passed with `--session`, which creates a session that does not exist) and records it in `supervisor.launched` as `agent_session` (`Generation::agent_session`). A person who starts another session in the worker's terminal leaves that one behind, and the app does not show the new one.
 
-Not yet for OpenCode: its conversation in the app, resuming it after a restart, and noticing its permission prompts, which a person answers in the worker's terminal.
+The Transcript view shows that session, read from OpenCode's database ([Worker transcripts](native-engine.md#worker-transcripts)).
+
+Not yet for OpenCode: resuming its conversation after a restart, and noticing its permission prompts, which a person answers in the worker's terminal.
 
 ## In quarkd
 

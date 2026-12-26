@@ -78,6 +78,7 @@ async fn activity_lists_a_project_run_newest_first() {
                     terminal: None,
                     worktree: None,
                     worktree_at: None,
+                    agent_session: None,
                     host: None,
                     unhealthy: None,
                     unanswered_since: None,

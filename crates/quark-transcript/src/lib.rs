@@ -23,6 +23,7 @@
 //!
 //! IBM Bob keeps no log file: its conversation is rows of its database,
 //! read through [`bob_db`] and parsed one row at a time ([`parse_bob_message`]).
+//! OpenCode keeps a database too, read a session at a time ([`opencode`]).
 
 pub mod antigravity;
 mod bob;
@@ -31,9 +32,11 @@ mod claude;
 mod codex;
 mod kiro;
 mod locate;
+pub mod opencode;
 mod pi;
 mod rate_limit;
 mod reader;
+pub mod sqlite;
 mod tool;
 mod usage;
 

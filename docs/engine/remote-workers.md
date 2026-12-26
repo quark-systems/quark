@@ -85,7 +85,7 @@ behind the contracts it already uses, by routing on the placement, so its
 | Worker protocol | HTTP on quarkd's loopback port, file fallback | Same HTTP routes reached through the relay's `listen` channel. The status file lives on the host; the file fallback is off for remote workers in the PoC. |
 | Generation state dir | `~/.quark/workers/<project>/<task>/<gen>` on the Mac | The same path under the host's home (`HostPlace::state_dir`), the brief and env file written private (umask 077) over `Exec`. |
 | Harness config | `quark_harness::prepare_folder` (trust, hooks) | `quark-relay prepare` runs the same code on the host, under its home, and says whether the hooks reach quarkd. |
-| Transcripts (`Conversations`) | harness session files on the Mac | `quark-relay conversation` finds the log on the host and quarkd reads it by offset over `Exec`; `quark-relay bob` reads IBM Bob's database there. |
+| Transcripts (`Conversations`) | harness session files on the Mac | `quark-relay conversation` finds the log on the host and quarkd reads it by offset over `Exec`; `quark-relay bob` reads IBM Bob's database there, and `quark-relay opencode` one session of OpenCode's. |
 
 `SessionSpec` and `WorktreeRequest` gain an optional `host: Option<HostId>`.
 `None` is the local machine, so every existing caller is unchanged.

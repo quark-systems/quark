@@ -62,6 +62,10 @@ page lists every merged pull request.
 - A worker in review that was lost in a crash or restart starts again when it gets a message. Until now it never did.
 - OpenCode workers start, with the model they were given. Quark's command was not valid for OpenCode 2.6.7, so every
   worker with a model exited at once. Interrupting one works too.
+- The Transcript view shows what OpenCode workers say and do, while they run and after they end. It stayed empty before.
+  Workers started before this update show none.
+- When Quark cannot read a harness's conversations, or one worker's, the Transcript view says so and leads to the
+  terminal, instead of "No transcript yet."
 
 ## 0.5.0-beta.3
 

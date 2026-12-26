@@ -46,6 +46,13 @@ auth_files = ["auth.json"]
 provider = "none"
 logins = true
 
+# One SQLite database holds every session, the user's own too, so Quark reads the
+# one it named above and no other.
+[transcript]
+format = "opencode-db"
+dir = "."
+key = "session-id"
+
 # OpenCode takes no MCP server or plugin on its command line. It gets both from a
 # configuration for this one launch in OPENCODE_CONFIG_CONTENT, which it reads on
 # top of the user's own (crates/quark-harness/src/opencode.rs): quarkd's MCP

@@ -162,6 +162,7 @@ async fn session_logs_become_coordinator_and_worker_events() {
             pull_request_urls: Vec::new(),
             worktree: Some(worktree.clone()),
             worktree_at: None,
+            agent_session: None,
             host: None,
             unhealthy: None,
             unanswered_since: None,
@@ -299,6 +300,7 @@ async fn a_reused_worktree_slot_never_shows_the_previous_tasks_log() {
             pull_request_urls: Vec::new(),
             worktree: Some(worktree.clone()),
             worktree_at: Some(took),
+            agent_session: None,
             host: None,
             unhealthy: None,
             unanswered_since: None,
@@ -704,6 +706,7 @@ async fn a_bob_workers_conversation_comes_from_bobs_database() {
             pull_request_urls: Vec::new(),
             worktree: Some(worktree.clone()),
             worktree_at: None,
+            agent_session: None,
             host: None,
             unhealthy: None,
             unanswered_since: None,
@@ -846,6 +849,7 @@ async fn a_refused_sign_in_marks_the_worker_unhealthy_until_it_works_again() {
             pull_request_urls: Vec::new(),
             worktree: Some(worktree.clone()),
             worktree_at: None,
+            agent_session: None,
             host: None,
             unhealthy: None,
             unanswered_since: None,
@@ -897,4 +901,290 @@ async fn a_refused_sign_in_marks_the_worker_unhealthy_until_it_works_again() {
     append(&log, &[claude_reply("Back at it.")]);
     projector.refresh_all().await.unwrap();
     assert_eq!(health(&h), vec![Some(reason), None]);
+}
+
+/// OpenCode's database with the tables Quark reads, as 2.6.7 creates them.
+struct OpenCode {
+    db: std::path::PathBuf,
+    con: rusqlite::Connection,
+}
+
+impl OpenCode {
+    fn new(db: std::path::PathBuf) -> Self {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE session_v2 (id text PRIMARY KEY, directory text NOT NULL);
+             CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL,
+                type text NOT NULL, seq integer NOT NULL, time_created integer NOT NULL,
+                data text NOT NULL);
+             CREATE TABLE session_part (message_id text NOT NULL, session_id text NOT NULL,
+                ordinal integer NOT NULL, time_created integer NOT NULL, data text NOT NULL,
+                PRIMARY KEY (message_id, ordinal));",
+        )
+        .unwrap();
+        Self { db, con }
+    }
+
+    fn message(&self, session: &str, seq: i64, kind: &str, data: Value) {
+        let id = format!("{session}-{seq}");
+        self.con
+            .execute(
+                "INSERT OR REPLACE INTO session_message VALUES (?1, ?2, ?3, ?4, 1798260464231, ?5)",
+                rusqlite::params![id, session, kind, seq, data.to_string()],
+            )
+            .unwrap();
+    }
+
+    fn part(&self, session: &str, seq: i64, ordinal: i64, data: Value) {
+        let id = format!("{session}-{seq}");
+        self.con
+            .execute(
+                "INSERT OR REPLACE INTO session_part VALUES (?1, ?2, ?3, 1798260464265, ?4)",
+                rusqlite::params![id, session, ordinal, data.to_string()],
+            )
+            .unwrap();
+    }
+
+    /// A prompt and a whole reply to it.
+    fn turn(&self, session: &str, seq: i64, prompt: &str, reply: &str) {
+        self.message(session, seq, "user", json!({ "text": prompt }));
+        let done = json!({"time": {"completed": 1}});
+        self.message(session, seq + 1, "assistant", done);
+        self.part(session, seq + 1, 0, json!({"type": "text", "text": reply}));
+    }
+}
+
+impl Harness {
+    /// A Project whose engine reports `tasks`: id, harness and the
+    /// session its worker was launched with, all in one worktree.
+    fn workers(&self, tasks: &[(&str, &str, Option<&str>)]) {
+        self.workers_in(TaskState::Running, tasks);
+    }
+
+    fn workers_in(&self, state: TaskState, tasks: &[(&str, &str, Option<&str>)]) {
+        let worktree = self.dir.path().join("worktrees/slot-1");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let task = |&(id, harness, session): &(&str, &str, Option<&str>)| EngineTask {
+            id: id.into(),
+            title: id.into(),
+            kind: Some(TaskKind::Ship),
+            state,
+            state_note: None,
+            state_source: None,
+            harness: Some(harness.into()),
+            pull_request_url: None,
+            pull_request_urls: Vec::new(),
+            worktree: Some(worktree.clone()),
+            worktree_at: None,
+            agent_session: session.map(Into::into),
+            host: None,
+            unhealthy: None,
+            unanswered_since: None,
+            parked_at: None,
+            terminal: None,
+        };
+        self.engine.set_snapshot(FleetSnapshot {
+            tasks: tasks.iter().map(task).collect(),
+        });
+    }
+
+    async fn project(&self) -> String {
+        let workspace = self.dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let body = json!({"name": "Quark", "workspace_path": workspace});
+        let (_, project) = call(&self.app, "POST", "/v1/projects", Some(body)).await;
+        project["id"].as_str().unwrap().to_string()
+    }
+
+    /// What the API lists of a worker's transcript, and whether it says the
+    /// transcript can be read.
+    async fn shown(&self, project: &str, engine_id: &str) -> (Vec<String>, String) {
+        let id = self.store.task_id_for_engine(project, engine_id);
+        let uri = format!("/v1/tasks/{}/transcript", id.unwrap().unwrap());
+        let (_, items) = call(&self.app, "GET", &uri, None).await;
+        let (code, status) = call(&self.app, "GET", &format!("{uri}/status"), None).await;
+        assert_eq!(code, StatusCode::OK);
+        let line = |e: &Value| {
+            let text = e["tool"]["title"].as_str().or(e["text"].as_str());
+            format!("{}: {}", e["role"].as_str().unwrap(), text.unwrap())
+        };
+        (
+            items.as_array().unwrap().iter().map(line).collect(),
+            status["availability"].as_str().unwrap().to_string(),
+        )
+    }
+}
+
+fn said(lines: &[&str], availability: &str) -> (Vec<String>, String) {
+    (
+        lines.iter().map(|l| l.to_string()).collect(),
+        availability.to_string(),
+    )
+}
+
+#[tokio::test]
+async fn an_opencode_workers_conversation_is_the_one_it_was_launched_with() {
+    let h = harness();
+    let project = h.project().await;
+    let o = OpenCode::new(h.dir.path().join("opencode.db"));
+    // The person's own session and two workers', in the same folder.
+    o.turn("ses_mine", 1, "my own question", "a private answer");
+    o.turn("ses_b1", 1, "Task B", "B it is.");
+    o.message("ses_a1", 1, "user", json!({"text": "Task A"}));
+    let written = json!({"time": {"streamed": 1}});
+    o.message("ses_a1", 2, "assistant", written);
+    let text = |text: &str| json!({"type": "text", "text": text});
+    o.part("ses_a1", 2, 0, text("Looking."));
+    let shell = |state: Value| json!({"type": "tool", "id": "c1", "name": "shell", "state": state});
+    let input = json!({"command": "cargo test"});
+    let running = shell(json!({"status": "running", "input": input}));
+    o.part("ses_a1", 2, 1, running);
+    h.workers(&[
+        ("a", "opencode", Some("ses_a1")),
+        ("b", "opencode", Some("ses_b1")),
+    ]);
+    // A projector for each read, as across daemon restarts.
+    let refresh = async || {
+        let p = h.projector().with_opencode_db(o.db.clone());
+        p.refresh_all().await.unwrap();
+    };
+    refresh().await;
+    let first = [
+        "user: Task A",
+        "assistant: Looking.",
+        "tool_call: Run cargo test",
+    ];
+    assert_eq!(h.shown(&project, "a").await, said(&first, "available"));
+    let b = said(&["user: Task B", "assistant: B it is."], "available");
+    assert_eq!(h.shown(&project, "b").await, b);
+
+    // The tool ends in place, and nothing shows twice.
+    let last = h.events(0).last().unwrap().seq;
+    refresh().await;
+    assert!(h.events(last).is_empty(), "{:?}", h.events(last));
+    let content = json!([{"type": "text", "text": "2 passed"}]);
+    let ended = shell(json!({"status": "completed", "input": input, "content": content}));
+    o.part("ses_a1", 2, 1, ended);
+    refresh().await;
+    let new = h.events(last);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert_eq!(new[0].event_type, EventType::WorkerTranscript);
+    assert_eq!(new[0].payload["entry"]["role"], "tool_result");
+
+    // A relaunch has a session of its own; what the first one said last is
+    // read before it.
+    o.part("ses_a1", 2, 2, text("Stopped he"));
+    o.turn("ses_a2", 1, "Task A again", "Back on it.");
+    h.workers(&[
+        ("a", "opencode", Some("ses_a2")),
+        ("b", "opencode", Some("ses_b1")),
+    ]);
+    for _ in 0..3 {
+        refresh().await;
+    }
+    let (shown, _) = h.shown(&project, "a").await;
+    assert_eq!(
+        shown[3..],
+        [
+            "tool_result: 2 passed",
+            "assistant: Stopped he",
+            "user: Task A again",
+            "assistant: Back on it."
+        ]
+    );
+    assert_eq!(h.shown(&project, "b").await, b);
+
+    // Its next launch gave no id: no session is read, not even on in the one
+    // before, and the notice stays.
+    o.turn("ses_a2", 3, "Typed there later", "Not shown.");
+    h.workers(&[("a", "opencode", None), ("b", "opencode", Some("ses_b1"))]);
+    for _ in 0..3 {
+        refresh().await;
+        assert_eq!(
+            h.shown(&project, "a").await,
+            (shown.clone(), "unreadable".to_string())
+        );
+    }
+
+    // With an id again, reading goes on.
+    o.turn("ses_a3", 1, "Task A once more", "On it.");
+    h.workers(&[
+        ("a", "opencode", Some("ses_a3")),
+        ("b", "opencode", Some("ses_b1")),
+    ]);
+    for _ in 0..3 {
+        refresh().await;
+    }
+    let (now, availability) = h.shown(&project, "a").await;
+    assert_eq!(now[..shown.len()], shown);
+    assert_eq!(now.last().unwrap(), "assistant: On it.");
+    assert_eq!(availability, "available");
+}
+
+#[tokio::test]
+async fn a_transcript_quark_cannot_read_says_so() {
+    let h = harness();
+    let project = h.project().await;
+    let db = h.dir.path().join("opencode.db");
+    // Not launched yet, so there is no conversation to miss.
+    h.workers_in(TaskState::Queued, &[("before", "opencode", None)]);
+    let p = h.projector().with_opencode_db(db.clone());
+    p.refresh_all().await.unwrap();
+    assert_eq!(h.shown(&project, "before").await, said(&[], "available"));
+
+    h.workers(&[
+        ("oc", "opencode", Some("ses_1")),
+        ("before", "opencode", None),
+        ("gem", "gemini", None),
+        ("cc", "claude-code", None),
+    ]);
+    let refresh = async || {
+        let p = h.projector().with_opencode_db(db.clone());
+        p.refresh_all().await.unwrap();
+    };
+    let shown = async |id: &str| h.shown(&project, id).await;
+
+    // No database yet.
+    refresh().await;
+    assert_eq!(shown("oc").await, said(&[], "unreadable"));
+    assert_eq!(shown("gem").await, said(&[], "unsupported"));
+    assert_eq!(shown("cc").await, said(&[], "available"));
+
+    let o = OpenCode::new(db.clone());
+    refresh().await;
+    // Its session is not there yet, which is no problem.
+    assert_eq!(shown("oc").await, said(&[], "available"));
+    // Launched by a Quark that did not name the conversation.
+    assert_eq!(shown("before").await, said(&[], "unreadable"));
+
+    o.turn("ses_1", 1, "Fix it", "Fixed.");
+    refresh().await;
+    let read = ["user: Fix it", "assistant: Fixed."];
+    assert_eq!(shown("oc").await, said(&read, "available"));
+
+    // Locked, then in a form Quark does not know: what was read is kept, and
+    // reading goes on where it stopped.
+    o.con
+        .execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE")
+        .unwrap();
+    refresh().await;
+    assert_eq!(shown("oc").await, said(&read, "unreadable"));
+    o.con
+        .execute_batch("COMMIT; ALTER TABLE session_part RENAME TO session_piece")
+        .unwrap();
+    refresh().await;
+    assert_eq!(shown("oc").await, said(&read, "unreadable"));
+    o.con
+        .execute_batch("ALTER TABLE session_piece RENAME TO session_part")
+        .unwrap();
+    o.turn("ses_1", 3, "Thanks", "Any time.");
+    refresh().await;
+    let all = [
+        "user: Fix it",
+        "assistant: Fixed.",
+        "user: Thanks",
+        "assistant: Any time.",
+    ];
+    assert_eq!(shown("oc").await, said(&all, "available"));
 }

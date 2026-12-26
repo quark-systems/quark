@@ -13,7 +13,7 @@ A `404` with an `ErrorBody` is a real "not found".
 | Steering and control | `POST /v1/tasks/{id}/messages` with optional `interrupt`, `GET /v1/tasks/{id}/messages`, `DELETE /v1/tasks/{id}/messages/{message}`, `:cancel`, `:relaunch` | quark#5 |
 | Clearing finished workers | `POST /v1/tasks/{id}:clear` with optional `discard` (409 `conflict` while working, 409 `unlanded_work` keeps it unless `discard`), `POST /v1/projects/{id}/tasks:clear` with `states` and `discard` (`ClearedTasks`), `Task.cleared_at`, `GET /v1/projects/{id}/tasks?include_cleared=true`; a `task.state_changed` carrying `cleared_at` takes the worker out of every list | clear workers |
 | Harnesses | `GET /v1/harnesses`, `GET /v1/harnesses/{id}/models`, `POST /v1/harnesses:validate` | quark#6 |
-| Transcripts and coordinator chat | `GET /v1/tasks/{id}/transcript`, `GET/POST /v1/coordinators/{id}/messages` | quark#7 |
+| Transcripts and coordinator chat | `GET /v1/tasks/{id}/transcript`, `GET /v1/tasks/{id}/transcript/status`, `GET/POST /v1/coordinators/{id}/messages` | quark#7 |
 | Catch up, Status report, Wrap up | `POST /v1/coordinators/{id}:run` with `{"command": "catch_up" \| "status_report" \| "wrap_up"}`; `MessageAccepted.command` | quark#158 |
 | Changes and diff | `GET /v1/tasks/{id}/changes`, `GET /v1/tasks/{id}/diff[?path=]`, `task.event` events | quark#8 |
 | Terminals | `GET /v1/terminals/{id}`, `POST /v1/terminals/{id}/snapshot`, `/input`, `/resize` | quark#9 |
