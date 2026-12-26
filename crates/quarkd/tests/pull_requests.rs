@@ -1113,6 +1113,11 @@ async fn a_merge_that_lands_anyway_names_the_message_and_commits_left() {
         left.iter().any(|l| l.contains("Fix the empty cart")),
         "{left:?}"
     );
+
+    // The store projection keeps the task open too, not just the engine.
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    assert_ne!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
 }
 
 #[tokio::test]

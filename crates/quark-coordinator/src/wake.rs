@@ -56,6 +56,9 @@ pub enum Need {
     /// A stacked pull request's base pull request was closed without
     /// merging: rebase, retarget or close the one above is a judgment call.
     BaseClosed,
+    /// An automatic merge waited on an unanswered message or unpushed
+    /// commits, or landed with some left.
+    MergeHeld,
     /// An occasion a Project's away policy routes to the coordinator
     /// although the default does not (progress, paused, stale, a rule that
     /// fired).
@@ -94,6 +97,7 @@ impl Need {
             Need::Merged => "merged",
             Need::Stranded => "not landed",
             Need::BaseClosed => "base closed",
+            Need::MergeHeld => "merge held",
             Need::Policy => "policy",
         }
     }
@@ -255,6 +259,24 @@ pub fn judgment(e: &Event, away: &AwayState) -> Option<WakeItem> {
                  --onto) and change its base to {default}, keep them by retargeting it to \
                  {default} as it is, or close it."
             ),
+            by_event(),
+        ));
+    }
+    // `quark_verify::kinds::MERGE_HELD`: standing approval held an
+    // automatic merge, or one landed with work left. The reason names
+    // the unanswered messages and unpushed commits.
+    if kind == "verify.merge_held" {
+        let field = |name: &str| {
+            e.payload
+                .get(name)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let (pr, reason) = (field("pull_request"), field("reason"));
+        return Some(item(
+            Need::MergeHeld,
+            format!("{task_prefix}{reason} ({pr})"),
             by_event(),
         ));
     }
@@ -593,6 +615,26 @@ mod tests {
             m.summary
         );
         assert!(m.summary.contains("or close it"), "{}", m.summary);
+    }
+
+    #[test]
+    fn a_held_automatic_merge_wakes_with_what_holds_it() {
+        let m = judgment(
+            &ev(
+                12,
+                Some("t1"),
+                "verify.merge_held",
+                json!({"pull_request": "https://x/pr/3", "reason": "automatic merge of https://x/pr/3 is held: a message the worker has not answered: fix it"}),
+            ),
+            &AwayState::default(),
+        )
+        .unwrap();
+        assert_eq!(m.need, Need::MergeHeld);
+        assert!(
+            m.summary.contains("a message the worker has not answered"),
+            "{}",
+            m.summary
+        );
     }
 
     #[test]

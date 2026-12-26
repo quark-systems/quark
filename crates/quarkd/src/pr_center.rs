@@ -146,8 +146,10 @@ impl PrCenter {
                 tracing::debug!(pr = %t.url, error = %e, "gate evidence not refreshed");
             }
         }
-        self.finish_landed().await;
+        // merged_outside first: a merge that lands with leftovers marks
+        // them, so finish_landed does not finish its task.
         self.merged_outside().await;
+        self.finish_landed().await;
         self.coordinator_merges().await;
         self.stranded().await;
         self.abandoned().await;
@@ -189,6 +191,20 @@ impl PrCenter {
             // merged on the forge): name what the worker still has open,
             // so the coordinator hears of it instead of the work vanishing.
             let left = self.merge_holds(&owner).await;
+            if !left.is_empty() {
+                let store = self.store.clone();
+                let id = pr.id.clone();
+                let text = left.join("\n");
+                match tokio::task::spawn_blocking(move || store.mark_merge_left(&id, &text)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!(pr = %pr.url, error = %e, "leftovers not marked")
+                    }
+                    Err(e) => {
+                        tracing::warn!(pr = %pr.url, error = %e, "leftovers marking panicked")
+                    }
+                }
+            }
             match self
                 .engine
                 .pull_request_merged_with_left(&ws, &task, &pr.url, &left)
