@@ -2587,6 +2587,192 @@ async fn a_failed_prepare_on_recovery_fails_the_task_once() {
 }
 
 #[tokio::test]
+async fn a_failed_local_prepare_fails_the_spawn_without_starting_a_session() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let home = env.dir.path().join("agent-home");
+    std::fs::create_dir_all(&home).unwrap();
+    // Claude Code's state file is not JSON: `prepare_folder` cannot
+    // record the folder as trusted, so the agent would land on its
+    // trust prompt. The launch must fail, not start anyway.
+    std::fs::write(home.join(".claude.json"), "not json").unwrap();
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "claudeish".into();
+    let err = sup.spawn(req).await.unwrap_err().to_string();
+    assert!(
+        err.contains("could not prepare the worker's harness"),
+        "{err}"
+    );
+    assert!(!err.contains("on its worker host"), "{err}");
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Failed);
+    assert!(worker.current.is_none());
+    assert!(worker.worktree.is_some());
+    assert!(pty.list().await.unwrap().is_empty());
+    // A later tick does not retry it.
+    sup.tick().await.unwrap();
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Failed);
+    // Once the state file is readable again, a relaunch starts normally.
+    std::fs::write(home.join(".claude.json"), "{}").unwrap();
+    sup.relaunch(&p, &t, Relaunch::default()).await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    assert_eq!(worker.current.unwrap().cause, Cause::Relaunch);
+    eventually("the brief after the relaunch", async || {
+        let g = sup.task(&p, &t).unwrap().1.current.unwrap();
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_local_prepare_recovery_with_a_busy_path_is_retried_not_failed() {
+    let env = Env::new();
+    let mut config = env.config();
+    // About the prepare, not the fast-exit guard.
+    config.fast_exit_after = std::time::Duration::from_millis(1);
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor_with(pty.clone(), config).await;
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "claudeish".into();
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    pty.kill(&g.session).await.unwrap();
+    // A directory where Claude Code's state file belongs: the prepare
+    // cannot write it right now, but that may pass. Recovery must not
+    // lose the worker over it.
+    let home = env.dir.path().join("agent-home");
+    std::fs::remove_file(home.join(".claude.json")).unwrap();
+    std::fs::create_dir(home.join(".claude.json")).unwrap();
+    sup.tick().await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    let current = worker.current.as_ref().unwrap();
+    assert_eq!(current.id, g.id, "no new generation");
+    assert!(current.exited.is_some());
+    // Once the path is clear, the next tick recovers it.
+    std::fs::remove_dir(home.join(".claude.json")).unwrap();
+    eventually("recovered once the path is clear", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.current.unwrap().id != g.id
+    })
+    .await;
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.unwrap().cause,
+        Cause::Recover
+    );
+}
+
+#[tokio::test]
+async fn a_prepare_that_never_passes_fails_the_task_after_its_tries() {
+    let env = Env::new();
+    let mut config = env.config();
+    // About the prepare, not the fast-exit guard.
+    config.fast_exit_after = std::time::Duration::from_millis(1);
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor_with(pty.clone(), config).await;
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "claudeish".into();
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    pty.kill(&g.session).await.unwrap();
+    // A directory where Claude Code's state file belongs, and it stays:
+    // the task says it is trying again, then fails with the cause.
+    let home = env.dir.path().join("agent-home");
+    std::fs::remove_file(home.join(".claude.json")).unwrap();
+    std::fs::create_dir(home.join(".claude.json")).unwrap();
+    for _ in 0..5 {
+        sup.tick().await.unwrap();
+        assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
+        assert_eq!(sup.task(&p, &t).unwrap().1.current.unwrap().id, g.id);
+    }
+    let events = env.log().read(Seq::ZERO, 1000).await.unwrap();
+    let retrying = events
+        .iter()
+        .filter_map(|ev| ev.decode::<SupervisorEvent>().ok())
+        .find_map(|e| match e {
+            SupervisorEvent::Warning {
+                reason, attempt, ..
+            } if attempt.is_some() => Some((reason, attempt)),
+            _ => None,
+        })
+        .expect("a retrying warning");
+    assert!(retrying.0.contains("Trying again"), "{:?}", retrying);
+    assert!(
+        retrying
+            .0
+            .contains("could not prepare the worker's harness"),
+        "{:?}",
+        retrying
+    );
+    assert_eq!(retrying.1, Some(1));
+    sup.tick().await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Failed);
+    assert_eq!(worker.current.unwrap().id, g.id, "no new generation");
+    let failed = env
+        .log()
+        .read(Seq::ZERO, 1000)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|ev| ev.decode::<TaskEvent>().ok())
+        .find_map(|e| match e {
+            TaskEvent::Failed { reason } => Some(reason),
+            _ => None,
+        })
+        .expect("a recorded failure");
+    assert!(
+        failed.contains("could not prepare the worker's harness"),
+        "{failed}"
+    );
+    assert!(failed.contains("after 5 tries"), "{failed}");
+}
+
+#[tokio::test]
+async fn a_bob_launch_warning_is_recorded_on_the_task() {
+    let env = Env::new();
+    let home = env.dir.path().join("agent-home");
+    let settings = home.join(".bob/settings/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    // No outside-workspace opt-in: Bob will stop to ask before writing
+    // its status file. That only loses convenience, so the worker
+    // starts — and the warning is on the task, not only in the log.
+    std::fs::write(&settings, r#"{"approval":{}}"#).unwrap();
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let mut req = env.request("t1");
+    req.assignment.harness = "bobish".into();
+    let w = sup.spawn(req).await.unwrap();
+    let g = w.current.clone().unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    let events = env.log().read(Seq::ZERO, 1000).await.unwrap();
+    let warning = events
+        .iter()
+        .filter_map(|ev| ev.decode::<SupervisorEvent>().ok())
+        .find_map(|e| match e {
+            SupervisorEvent::Warning {
+                generation, reason, ..
+            } if generation == g.id => Some(reason),
+            _ => None,
+        })
+        .expect("a recorded launch warning");
+    assert!(warning.contains("outside the worktree"), "{warning}");
+    assert!(
+        warning.contains("add an approval.permissionOptions entry"),
+        "{warning}"
+    );
+}
+
+#[tokio::test]
 async fn a_prepare_with_hooks_not_reaching_quarkd_still_launches() {
     let env = Env::new();
     let there = env.dir.path().join("there");

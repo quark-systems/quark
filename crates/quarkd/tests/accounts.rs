@@ -417,6 +417,8 @@ fn engine_task(id: &str, harness: &str, state: TaskState) -> EngineTask {
         unhealthy: None,
         unanswered_since: None,
         parked_at: None,
+        warning: None,
+        warning_kind: None,
         session_ended: false,
     }
 }

@@ -186,6 +186,33 @@ impl LaunchError {
     }
 }
 
+/// Tries at a passing local prepare error before the task fails with
+/// the cause: a file busy for a moment passes, one that stays a
+/// directory or a disk that stays full does not.
+const MAX_PREPARE_RETRIES: u32 = 5;
+
+/// Whether a local `prepare_folder` failure may pass on its own (a file
+/// briefly busy or locked, a signal interrupting a write, a full disk
+/// since freed, a path blocked by a directory another process made), so
+/// a recovery or a wake should retry it instead of failing the task.
+/// Every other failure is a fact about the harness's config on this
+/// machine — a corrupt settings file, a bad login, a permission the
+/// person must grant — and starting anyway would land the agent on a
+/// prompt or without supervision.
+fn prepare_is_transient(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e.kind(),
+        ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+            | ErrorKind::TimedOut
+            | ErrorKind::ResourceBusy
+            | ErrorKind::StorageFull
+            | ErrorKind::IsADirectory
+            | ErrorKind::NotADirectory
+    )
+}
+
 /// `text` with the values of `env`'s secret references (`QUARK_SECRET_*`
 /// and `QUARK_HOST_SECRET_*`) replaced by `[redacted]`. At prepare time
 /// `env` is still unresolved: those values are `keychain:` references,
@@ -1174,6 +1201,9 @@ impl Supervisor {
         // brief's Enter means "No, exit". A brief is confirmed by the busy
         // hook only when that hook can reach quarkd; otherwise waiting for
         // it always times out.
+        // Non-fatal launch warnings (local launches only), recorded on the
+        // task once the worker has started.
+        let mut warnings: Vec<String> = Vec::new();
         let reach = match &place {
             Some(p) => match p.prepare(&manifest, &worktree.path, &plan.env).await {
                 Ok(reach) => reach,
@@ -1197,17 +1227,60 @@ impl Supervisor {
                 }
             },
             None => {
+                // Every `prepare_folder` step guards something the worker
+                // cannot do without: Claude Code's trust, onboarding and
+                // API-key answers, a Codex or Kiro placeholder login, or a
+                // harness's hooks and reporting tools (Bob, Kiro, agy). A
+                // failed prepare on this machine, as on a worker host, so
+                // starts on a prompt nobody sees, or without supervision —
+                // start nothing, and fail the launch with the cause. A
+                // passing error (a busy or locked file) is different: it
+                // is an ordinary launch error, retried on a later tick
+                // from recovery or a wake like any other, never a failure
+                // of the task.
                 if let Err(e) = quark_harness::prepare_folder(
                     &manifest,
                     &worktree.path,
                     &plan.env,
                     self.config.agent_home.as_deref(),
                 ) {
-                    tracing::warn!(%project, %task, error = %e, "could not pre-trust the worker's worktree");
+                    let cause = format!(
+                        "could not prepare the worker's harness: {}",
+                        scrub_secrets(&e.to_string(), &plan.env)
+                    );
+                    if prepare_is_transient(&e) {
+                        // A passing error retries on a later tick, but not
+                        // for ever: after MAX_PREPARE_RETRIES tries the
+                        // task fails with the cause. Until then the task
+                        // says it is trying again, and why.
+                        let tries = w.prepare_retries;
+                        if tries >= MAX_PREPARE_RETRIES {
+                            return Err(LaunchError::PrepareFailed(format!(
+                                "{cause} (after {MAX_PREPARE_RETRIES} tries)"
+                            )));
+                        }
+                        let attempt = tries + 1;
+                        if let Some(generation) = w.current.as_ref().map(|g| g.id.clone()) {
+                            self.record(
+                                project,
+                                task,
+                                SupervisorEvent::Warning {
+                                    generation,
+                                    reason: format!(
+                                        "Trying again: {cause} (try {attempt} of {MAX_PREPARE_RETRIES})"
+                                    ),
+                                    attempt: Some(attempt),
+                                },
+                            )
+                            .await?;
+                        }
+                        return Err(LaunchError::Failed(CoreError::Backend(cause)));
+                    }
+                    return Err(LaunchError::PrepareFailed(cause));
                 }
-                for warning in
-                    quark_harness::launch_warnings(&manifest, self.config.agent_home.as_deref())
-                {
+                warnings =
+                    quark_harness::launch_warnings(&manifest, self.config.agent_home.as_deref());
+                for warning in &warnings {
                     tracing::warn!(%project, %task, harness = %manifest.id, "{warning}");
                 }
                 quark_harness::hooks_reach_quark(
@@ -1313,6 +1386,18 @@ impl Supervisor {
             },
         )
         .await?;
+        for reason in warnings {
+            self.record(
+                project,
+                task,
+                SupervisorEvent::Warning {
+                    generation: generation.clone(),
+                    reason,
+                    attempt: None,
+                },
+            )
+            .await?;
+        }
         // A relaunch from an open decision keeps the task waiting on it:
         // the reference machine has no `Started` out of `NeedsDecision`, and
         // the new worker reads the answer when it is steered in. A parked
@@ -4733,6 +4818,37 @@ mod tests {
         assert!(out.contains("/srv/work/wt-1"), "{out}");
         assert!(out.contains("http://127.0.0.1:1/v1/worker"), "{out}");
         assert!(out.contains("true"), "{out}");
+    }
+
+    #[test]
+    fn a_busy_prepare_is_transient_but_a_bad_config_is_not() {
+        use std::io::ErrorKind;
+        for kind in [
+            ErrorKind::WouldBlock,
+            ErrorKind::Interrupted,
+            ErrorKind::TimedOut,
+            ErrorKind::ResourceBusy,
+            ErrorKind::StorageFull,
+            ErrorKind::IsADirectory,
+            ErrorKind::NotADirectory,
+        ] {
+            assert!(
+                prepare_is_transient(&std::io::Error::from(kind)),
+                "{kind:?}"
+            );
+        }
+        // A corrupt settings file or a bad login will not fix itself.
+        for kind in [
+            ErrorKind::InvalidData,
+            ErrorKind::PermissionDenied,
+            ErrorKind::NotFound,
+            ErrorKind::Other,
+        ] {
+            assert!(
+                !prepare_is_transient(&std::io::Error::from(kind)),
+                "{kind:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

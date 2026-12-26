@@ -48,6 +48,7 @@ const TROUBLE_KINDS: &[(&str, Severity)] = &[
     // A quiet worker is the fleet check's to act on (it nudges, then wakes
     // the coordinator); one that stays quiet for hours is the task finding.
     ("supervisor.stale", Severity::Info),
+    ("supervisor.warning", Severity::Info),
     ("supervisor.exited", Severity::Warn),
     // A stalled worker is nudged to carry on; it escalates by itself.
     ("supervisor.stalled", Severity::Info),

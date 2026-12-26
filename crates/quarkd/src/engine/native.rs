@@ -226,6 +226,19 @@ fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>)
         session_ended: current.is_some_and(|g| g.exited.is_some()),
         host: worker.assignment.host.as_ref().map(|h| h.to_string()),
         unhealthy: worker.health().map(|u| u.reason.clone()),
+        // A finished task has no worker to warn about: the last warning
+        // belongs to a generation that is over.
+        warning: (!record.state.is_finished())
+            .then(|| worker.warning().map(|w| w.reason.clone()))
+            .flatten(),
+        warning_kind: (!record.state.is_finished())
+            .then(|| {
+                worker.warning().map(|w| match w.kind {
+                    quark_supervisor::WarningKind::Launch => quark_systems::WarningKind::Launch,
+                    quark_supervisor::WarningKind::Retry => quark_systems::WarningKind::Retry,
+                })
+            })
+            .flatten(),
         unanswered_since: worker.unanswered().and_then(|s| s.delivered_at),
         parked_at: worker.parked_since(),
     }
