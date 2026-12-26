@@ -200,7 +200,7 @@ pub async fn check_with(
     };
     let mut checks = Vec::new();
 
-    checks.push(tool(
+    let mut git_check = tool(
         "git",
         "git",
         true,
@@ -208,7 +208,20 @@ pub async fn check_with(
         git.as_ref(),
         None,
         brew_fix("git"),
-    ));
+    );
+    // Quark is checked against git 2.34 or later; older versions are not
+    // checked. The trial merges behind conflict lists and landed work use
+    // a throwaway-index fallback there, so an old git warns rather than
+    // blocks, and anything it cannot answer counts as unlanded.
+    if let Some((_, version)) = &git {
+        if git_is_old(version) {
+            git_check.status = CheckStatus::Warn;
+            git_check
+                .detail
+                .push_str("; older than git 2.34, the version Quark is checked against");
+        }
+    }
+    checks.push(git_check);
     checks.push(tool(
         "git-lfs",
         "Git LFS",
@@ -912,6 +925,12 @@ fn coordinator_check(infos: &[quark_systems::HarnessInfo], npm: bool) -> Check {
     )
 }
 
+/// A git version line older than 2.34, the version Quark is checked
+/// against. Unparseable lines are not old: the probe itself succeeded.
+fn git_is_old(version: &str) -> bool {
+    parse_version(version).is_some_and(|v| v < (2, 34, 0))
+}
+
 /// A tool check from its probe: `found` is the binary and its version line.
 fn tool(
     id: &str,
@@ -1485,6 +1504,10 @@ mod tests {
             parse_version("git version 2.50.1 (Apple Git-155)"),
             Some((2, 50, 1))
         );
+        assert!(git_is_old("git version 2.33.9"));
+        assert!(!git_is_old("git version 2.34.1"));
+        assert!(!git_is_old("git version 2.50.1 (Apple Git-155)"));
+        assert!(!git_is_old("version unknown"));
         assert_eq!(parse_version("v1x 2"), None);
     }
 
