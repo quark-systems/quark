@@ -116,7 +116,7 @@ Checked with OpenCode 2.6.7 only. It takes neither an MCP server nor a plugin on
 
 - **Quark's tools:** quarkd's MCP server as `quark`, with `codemode: false` so the model calls `quark_report`, `quark_ask` and the rest directly. The configuration names the variable `QUARK_MCP_URL`, not the address, which holds the worker's token. A person's own server called `quark` gives way to it in a worker.
 - **One `allow` rule for each of those tools**, by its whole name. Every other permission stays as the person set it, and Quark never passes `--auto`. OpenCode applies the rules of an agent definition last, so one there that asks before every tool also asks before Quark's.
-- **A plugin** (`opencode_worker.ts`, written beside the brief) that posts `busy` when OpenCode starts working on the worker's session (`session.execution.started`) or reads a message in the middle of a turn (`session.inbox.delivered`), `turn_end` when the work succeeds, fails or is interrupted, and `ready` once OpenCode is connected to Quark's tools. Subagents' sessions are left out. It takes the configuration out of the environment, so an `opencode` the worker runs itself is not taken for the worker.
+- **A plugin** (`opencode_worker.ts`, written beside the brief) that posts `busy` when OpenCode starts working on the worker's session (`session.execution.started`) or reads a message in the middle of a turn (`session.inbox.delivered`), `turn_end` when the work succeeds, fails or is interrupted, and `ready` once OpenCode is connected to Quark's tools. Subagents' sessions are left out. It takes the configuration out of the environment, so an `opencode` the worker runs itself is not taken for the worker. It also forwards a permission request (`permission.asked`) to quarkd as the worker's question, keyed `opencode-perm-<request id>`, with the action and resources truncated and never acted on. The person's answer is stashed by quarkd, the plugin picks it up and replies to OpenCode with it (`ctx.permission.reply`); the question closes when OpenCode's own `permission.replied` comes back, or on a turn end, an interrupt, or the worker ending. Steering waits while a request is open. The `always` choice is shown only when OpenCode would save an approval for it, and says so: it saves an approval for the project, beyond this session. Quark never answers one itself, adds no allow rule, and never passes `--auto`. If the plugin did not load, no request is forwarded and the prompt stays in the worker's terminal, as before.
 
 A person who uses `OPENCODE_CONFIG_CONTENT` themselves keeps it: Quark's configuration then goes in a file named by `OPENCODE_CONFIG`, which a project's own OpenCode configuration can override. With both in use on quarkd's machine the worker starts without Quark's, and the log says so. On a worker host, Quark cannot see variables set there, and its own replaces them.
 
@@ -126,7 +126,7 @@ Quark picks the id of the worker's OpenCode session (`launch.session_id`, passed
 
 The Transcript view shows that session, read from OpenCode's database ([Worker transcripts](native-engine.md#worker-transcripts)).
 
-Not yet for OpenCode: resuming its conversation after a restart, and noticing its permission prompts, which a person answers in the worker's terminal.
+Not yet for OpenCode: resuming its conversation after a restart.
 
 ## In quarkd
 

@@ -27,8 +27,10 @@ catalog_format = "lines"
 # The user's OpenCode permission rules stay in force, on purpose: Quark adds one
 # rule for each of its own tools and nothing else, and never `--auto`. A rule in
 # the user's agent definition comes later and still wins. By default OpenCode
-# asks before reading a `.env` file; Quark does not notice that prompt yet, so a
-# person has to answer it in the worker's terminal.
+# asks before reading a `.env` file; the plugin forwards that request to Quark
+# as the worker's question, and the person's answer goes back through the
+# plugin. If the plugin did not load, the prompt stays in the worker's
+# terminal, as before.
 [launch]
 argv = ["opencode", "mini", "--standalone", "--prompt={prompt}"]
 optional = [["--model", "{model}"], ["--session", "{agent_session}"]]

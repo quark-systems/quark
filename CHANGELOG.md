@@ -21,6 +21,9 @@ page lists every merged pull request.
 - OpenCode workers get Quark's tools, so they report, ask questions and finish as other workers do, and Quark knows when
   they are working and when they are idle. Quark adds the tools for each launch and leaves your OpenCode config and
   permission rules as they are. Checked with OpenCode 2.6.7.
+- OpenCode workers that ask for permission — before reading a `.env` file, by default — are asked in the app, with the
+  same choices OpenCode offers, and the answer goes back through Quark's plugin. Steering waits while one is open, and
+  an answer given in the worker's terminal closes it too. If the plugin did not load, the prompt stays in the terminal.
 
 ### Fixed
 
