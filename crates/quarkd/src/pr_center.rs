@@ -1473,6 +1473,17 @@ pub async fn merge(
             &default_branch,
         )));
     }
+    // Do not merge on a state that cannot be read: a fresh read must
+    // succeed and still show an open, mergeable pull request, or the
+    // merge waits (a forge error ends on its own, so standing approval
+    // tries again). The stored record may be stale after a rate limit.
+    let fresh = forge.pull_request(&pr.url).await?;
+    if fresh.state.is_final() || !matches!(fresh.mergeable, Mergeability::Mergeable) {
+        return Err(PrError::Forge(ForgeError::Command(format!(
+            "pull request state could not be confirmed as open and mergeable (state {:?}, mergeable {:?})",
+            fresh.state, fresh.mergeable
+        ))));
+    }
     crate::review_loop::ready_to_merge(forge, pr).await?;
     match target {
         Target::Task(ws, task) => {
@@ -1541,6 +1552,16 @@ mod tests {
             submitted_at: None,
             commit: Some(commit.into()),
         }
+    }
+
+    #[test]
+    fn an_unreadable_forge_state_ends_on_its_own_so_merge_retries() {
+        // merge() reads the forge fresh and refuses on any read failure,
+        // so a rate limit does not merge on stale state; the error is
+        // retried, not refused for good.
+        assert!(ends_on_its_own(&PrError::Forge(ForgeError::Command(
+            "HTTP 403: API rate limit exceeded".into()
+        ))));
     }
 
     #[test]
