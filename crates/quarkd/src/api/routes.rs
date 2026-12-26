@@ -1494,13 +1494,25 @@ fn permission_engine_answer(d: &quark_systems::Decision, answer: &str) -> Result
             .collect()
     };
     let original = quark_supervisor::prompt::permission_original_decisions(&d.question)
-        .unwrap_or_else(|| {
-            // Already rewritten: the original choices are what the shown
-            // labels map to, checked strictly below; fall back to all
-            // three so a shown `always` is still caught by the
-            // supervisor, which knows what the harness offered.
-            vec!["once", "always", "reject"]
-        });
+        .or_else(|| {
+            // Already rewritten: the original choices are retained on
+            // the brief; fall back to all three so a shown `always` is
+            // still caught by the supervisor, which knows what the
+            // harness offered.
+            d.brief.permission_choices.as_ref().and_then(|choices| {
+                let parsed: Vec<&'static str> = choices
+                    .iter()
+                    .filter_map(|c| match c.as_str() {
+                        "once" => Some("once"),
+                        "always" => Some("always"),
+                        "reject" => Some("reject"),
+                        _ => None,
+                    })
+                    .collect();
+                (parsed.contains(&"reject") && !parsed.is_empty()).then_some(parsed)
+            })
+        })
+        .unwrap_or_else(|| vec!["once", "always", "reject"]);
     let mapped =
         quark_supervisor::prompt::map_permission_options(&shown, &original).map_err(|why| {
             ApiError::invalid(format!(

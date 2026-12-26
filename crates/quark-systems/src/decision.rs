@@ -112,6 +112,12 @@ pub struct DecisionBrief {
     /// (quark#614); the answer goes back to that team too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<String>,
+    /// The decisions a harness permission request originally offered
+    /// (`once`, `always`, `reject`), kept across rewrites of the
+    /// question so a later rewrite can still be checked against the
+    /// original choices. `None` for other questions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_choices: Option<Vec<String>>,
 }
 
 impl DecisionBrief {

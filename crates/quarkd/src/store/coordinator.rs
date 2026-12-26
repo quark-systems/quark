@@ -78,7 +78,7 @@ impl Store {
         let engine_id = coordinator_decision_id(key);
         let question = &*quark_redact::redact_prose(question);
         self.write(|tx, events| {
-            let brief = without_secrets(&api_task_ids(tx, project_id, brief.normalized())?)?;
+            let mut brief = without_secrets(&api_task_ids(tx, project_id, brief.normalized())?)?;
             let pending = |sql_where: &str, a: &str| -> Result<Option<Decision>> {
                 Ok(tx
                     .query_row(
@@ -122,22 +122,27 @@ impl Store {
                     .as_deref()
                     .is_some_and(quark_supervisor::prompt::is_permission_hold_id)
                 {
+                    // The original choices are read from the question
+                    // the first time; a rewrite replaces that question,
+                    // so later rewrites use the choices retained on the
+                    // brief, never the previous rewrite's options (which
+                    // may have dropped a choice the original offered).
                     let original =
                         quark_supervisor::prompt::permission_original_decisions(&old.question)
                             .or_else(|| {
-                                // Already rewritten once: the decisions its
-                                // options map to are the original choices.
-                                if old.brief.options.is_empty() {
-                                    None
-                                } else {
-                                    let labels: Vec<String> =
-                                        old.brief.options.iter().map(|o| o.label.clone()).collect();
-                                    quark_supervisor::prompt::map_permission_options(
-                                        &labels,
-                                        &["once", "always", "reject"],
-                                    )
-                                    .ok()
-                                }
+                                old.brief.permission_choices.as_ref().and_then(|choices| {
+                                    let parsed: Vec<&'static str> = choices
+                                        .iter()
+                                        .filter_map(|c| match c.as_str() {
+                                            "once" => Some("once"),
+                                            "always" => Some("always"),
+                                            "reject" => Some("reject"),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    (parsed.contains(&"reject") && !parsed.is_empty())
+                                        .then_some(parsed)
+                                })
                             });
                     let Some(original) = original else {
                         return Err(StoreError::Conflict(format!(
@@ -151,6 +156,8 @@ impl Store {
                         brief.options.iter().map(|o| o.label.clone()).collect();
                     quark_supervisor::prompt::map_permission_options(&labels, &original)
                         .map_err(StoreError::Conflict)?;
+                    brief.permission_choices =
+                        Some(original.iter().map(|d| d.to_string()).collect());
                 }
                 let mut d = Decision {
                     question: question.to_string(),
@@ -592,6 +599,27 @@ mod tests {
             )
             .unwrap();
         assert_eq!(d.state, DecisionState::Open);
+        // The original choices are retained on the brief, so a second
+        // rewrite restoring the dropped `always` is still checked
+        // against the original, not the reduced first rewrite.
+        assert_eq!(
+            d.brief.permission_choices,
+            Some(vec!["once".into(), "always".into(), "reject".into()])
+        );
+        let restored = store
+            .ask_from_coordinator(
+                &p,
+                "perm",
+                "Read .env?",
+                brief(&["Allow once", "Allow always", "Reject"]),
+                Some("a:opencode-perm-per_1"),
+            )
+            .unwrap();
+        assert_eq!(restored.id, d.id);
+        assert_eq!(
+            restored.brief.permission_choices,
+            Some(vec!["once".into(), "always".into(), "reject".into()])
+        );
     }
 
     #[test]

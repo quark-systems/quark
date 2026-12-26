@@ -17269,6 +17269,16 @@
               "$ref": "#/components/schemas/DecisionOption"
             }
           },
+          "permission_choices": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The decisions a harness permission request originally offered\n(`once`, `always`, `reject`), kept across rewrites of the\nquestion so a later rewrite can still be checked against the\noriginal choices. `None` for other questions."
+          },
           "recommended": {
             "type": [
               "string",

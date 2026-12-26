@@ -568,6 +568,7 @@ mod tests {
                     url: Some("https://x.test".into()),
                 }],
                 team: None,
+                permission_choices: None,
             },
             ..Default::default()
         };

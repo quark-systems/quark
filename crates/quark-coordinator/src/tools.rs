@@ -523,6 +523,7 @@ impl ToolCall {
                 blocks: blocks.clone(),
                 evidence: evidence.clone(),
                 team: None,
+                permission_choices: None,
             }
             .normalized(),
         )
