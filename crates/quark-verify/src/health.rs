@@ -12,8 +12,8 @@
 //!   `action_required`, or a status in `failure` or `error`, makes the commit
 //!   red. `cancelled` is its own state, not red and not green: the check
 //!   stopped before it finished, so it says nothing about the commit.
-//!   `neutral`, `skipped` and `stale` are not evidence that anything is
-//!   broken, but a skipped check is not a pass either: it never counts as
+//!   `neutral` and `skipped` are not evidence that anything is broken,
+//!   but a skipped check is not a pass either: it never counts as
 //!   fixing a check that fails on main (see [`green_checks`]).
 //! - Dependabot's own jobs don't count: a failed update is not a broken
 //!   main, and no pull request could turn it green.
@@ -180,8 +180,8 @@ pub enum CheckOutcome {
     Running,
     /// Finished as `success`.
     Passed,
-    /// Finished as `neutral` (or a `stale` status context): ran, and
-    /// deliberately neither passed nor failed.
+    /// Finished as `neutral`: ran, and deliberately neither passed
+    /// nor failed.
     Neutral,
     /// Finished as `skipped`: did not run. Not a pass, and never proof
     /// that a check failing on main is fixed.
@@ -209,6 +209,18 @@ impl CheckOutcome {
     pub fn is_finished(self) -> bool {
         !matches!(self, CheckOutcome::Running)
     }
+
+    /// Done with this commit for the RedOffPulls question: it passed,
+    /// was neutral, or was skipped. A skipped check did not run here
+    /// (CI skips a job for changes that cannot affect it), so its own
+    /// checks are settled even though it proves nothing about a check
+    /// failing on main; cancelled, running and failed are not settled.
+    pub fn is_settled(self) -> bool {
+        matches!(
+            self,
+            CheckOutcome::Passed | CheckOutcome::Neutral | CheckOutcome::Skipped
+        )
+    }
 }
 
 /// Classify a check run by its forge `status` (`completed`, `in_progress`,
@@ -221,9 +233,10 @@ pub fn check_outcome(status: &str, conclusion: Option<&str>) -> CheckOutcome {
     }
     match conclusion.map(str::to_ascii_lowercase).as_deref() {
         Some("success") => CheckOutcome::Passed,
-        Some("neutral") | Some("stale") => CheckOutcome::Neutral,
+        Some("neutral") => CheckOutcome::Neutral,
         Some("skipped") => CheckOutcome::Skipped,
-        Some("cancelled") | Some("canceled") => CheckOutcome::Cancelled,
+        // Stale: GitHub sets it on a check that never finished.
+        Some("cancelled") | Some("canceled") | Some("stale") => CheckOutcome::Cancelled,
         Some("failure") | Some("timed_out") | Some("startup_failure") | Some("action_required") => {
             CheckOutcome::Failed
         }
@@ -238,9 +251,10 @@ pub fn status_outcome(state: &str) -> CheckOutcome {
         "success" => CheckOutcome::Passed,
         "failure" | "error" => CheckOutcome::Failed,
         "pending" => CheckOutcome::Running,
-        "neutral" | "stale" => CheckOutcome::Neutral,
+        "neutral" => CheckOutcome::Neutral,
         "skipped" => CheckOutcome::Skipped,
-        "cancelled" | "canceled" => CheckOutcome::Cancelled,
+        // Stale: the check never finished.
+        "cancelled" | "canceled" | "stale" => CheckOutcome::Cancelled,
         _ => CheckOutcome::Other,
     }
 }
@@ -377,9 +391,9 @@ pub fn skipped_checks(runs: &[CheckRun], statuses: &[CommitStatus]) -> BTreeSet<
 }
 
 /// Every check name with a run on a commit, and whether the commit has checks
-/// and all of them passed (newest run of each name; statuses too). A
-/// skipped, cancelled or still-running check is not settled: a check that
-/// did not run, or did not finish, has not passed.
+/// and all of them are settled (newest run of each name; statuses too): a
+/// check that passed, was neutral or was skipped. A cancelled or
+/// still-running check is not settled, and neither is a failed one.
 pub fn ran_checks(runs: &[CheckRun], statuses: &[CommitStatus]) -> (BTreeSet<String>, bool) {
     let mut ran = BTreeSet::new();
     let mut settled = true;
@@ -391,7 +405,7 @@ pub fn ran_checks(runs: &[CheckRun], statuses: &[CommitStatus]) -> (BTreeSet<Str
             run.status.as_deref().unwrap_or(""),
             run.conclusion.as_deref(),
         )
-        .is_fixing_pass()
+        .is_settled()
         {
             settled = false;
         }
@@ -403,7 +417,7 @@ pub fn ran_checks(runs: &[CheckRun], statuses: &[CommitStatus]) -> (BTreeSet<Str
         if let Some(context) = &status.context {
             ran.insert(context.clone());
         }
-        if !status_outcome(status.state.as_deref().unwrap_or("")).is_fixing_pass() {
+        if !status_outcome(status.state.as_deref().unwrap_or("")).is_settled() {
             settled = false;
         }
     }
@@ -471,8 +485,9 @@ mod tests {
             &[CommitStatus::new("ext", "success")],
         );
         assert_eq!(ran.len(), 3);
-        // A skipped check did not run, so it is not settled.
-        assert!(!settled);
+        // A skipped check counts as settled: CI skipped it for this
+        // change, so it is done with this head.
+        assert!(settled);
         let (_, settled) = ran_checks(&[run(1, "ci", "in_progress", None)], &[]);
         assert!(!settled);
         let (_, settled) = ran_checks(&[run(1, "ci", "completed", Some("failure"))], &[]);
@@ -580,6 +595,20 @@ mod tests {
         assert_eq!(r.red, vec!["ext/ci"]);
         let r = classify("t", &[], &[CommitStatus::new("ext/ci", "pending")]);
         assert_eq!(r.state, HealthState::Pending);
+    }
+
+    #[test]
+    fn stale_is_cancelled_not_a_pass() {
+        assert_eq!(
+            check_outcome("completed", Some("stale")),
+            CheckOutcome::Cancelled
+        );
+        assert_eq!(status_outcome("stale"), CheckOutcome::Cancelled);
+        assert_eq!(
+            classify("t", &[run(1, "ci", "completed", Some("stale"))], &[]).state,
+            HealthState::Cancelled
+        );
+        assert!(green_checks(&[run(1, "ci", "completed", Some("stale"))], &[]).is_empty());
     }
 
     #[test]

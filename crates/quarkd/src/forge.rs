@@ -1581,17 +1581,32 @@ pub fn parse_gh_view(bytes: &[u8]) -> Result<ForgePr, ForgeError> {
     })
 }
 
-/// Whether `new` is a newer run than `old`, by completion time, then
-/// start time. RFC 3339 strings sort chronologically; an absent or zero
-/// time sorts first, so a dated run replaces an undated one.
+/// Whether `new` is a newer run than `old`.
+///
+/// An unfinished run always wins over a finished one: a re-run in
+/// progress is newer than the run it replaced, whatever that run
+/// concluded, and the unfinished run has no completion time yet (or
+/// GitHub's zero time), so completion time must not be compared first.
+/// Between two finished runs, `started_at` then `completed_at` decide.
+/// A full tie keeps the later entry in the list, as before. RFC 3339
+/// strings sort chronologically; an absent or zero (`0001-…`) time
+/// sorts first.
 fn newer(new: &Check, old: &Check) -> bool {
-    (
-        new.completed_at.as_deref().unwrap_or(""),
-        new.started_at.as_deref().unwrap_or(""),
-    ) > (
-        old.completed_at.as_deref().unwrap_or(""),
-        old.started_at.as_deref().unwrap_or(""),
-    )
+    let finished = |c: &Check| c.status != CheckStatus::Pending;
+    match (finished(new), finished(old)) {
+        (true, false) => false,
+        (false, true) => true,
+        _ => {
+            fn stamp<'a>(t: &'a Option<String>) -> &'a str {
+                match t.as_deref() {
+                    Some(s) if !s.starts_with("0001-") => s,
+                    _ => "",
+                }
+            }
+            (stamp(&new.started_at), stamp(&new.completed_at))
+                >= (stamp(&old.started_at), stamp(&old.completed_at))
+        }
+    }
 }
 
 fn gh_check(c: GhCheck) -> Option<Check> {
@@ -2077,6 +2092,38 @@ mod tests {
         .unwrap();
         assert_eq!(pr.checks[0].status, CheckStatus::Cancelled);
         assert_eq!(pr.checks_state(), ChecksState::Cancelled);
+    }
+
+    #[test]
+    fn a_rerun_in_progress_wins_over_the_finished_run_it_replaced() {
+        let rollup = |entries: &str| {
+            format!(
+                r#"{{"title":"t","state":"OPEN","isDraft":false,"statusCheckRollup":[{entries}]}}"#
+            )
+        };
+        let finished = |conclusion: &str, completed: &str| {
+            format!(
+                r#"{{"__typename":"CheckRun","name":"rust","workflowName":"CI","status":"COMPLETED","conclusion":"{conclusion}","detailsUrl":"https://x","startedAt":"2026-10-02T00:00:00Z","completedAt":"{completed}"}}"#
+            )
+        };
+        let rerun = r#"{"__typename":"CheckRun","name":"rust","workflowName":"CI","status":"IN_PROGRESS","conclusion":"","detailsUrl":"https://x","startedAt":"2026-10-02T01:00:00Z","completedAt":"0001-01-01T00:00:00Z"}"#;
+        // After a success, a cancelled run and a failure alike: the
+        // unfinished re-run decides, in either list order.
+        for prior in ["SUCCESS", "CANCELLED", "FAILURE"] {
+            for entries in [
+                format!("{},{}", finished(prior, "2026-10-02T00:05:00Z"), rerun),
+                format!("{},{}", rerun, finished(prior, "2026-10-02T00:05:00Z")),
+            ] {
+                let pr = parse_gh_view(rollup(&entries).as_bytes()).unwrap();
+                assert_eq!(pr.checks.len(), 1, "{prior}");
+                assert_eq!(
+                    pr.checks[0].status,
+                    CheckStatus::Pending,
+                    "{prior} in {entries}"
+                );
+                assert_eq!(pr.checks_state(), ChecksState::Pending, "{prior}");
+            }
+        }
     }
 
     #[test]

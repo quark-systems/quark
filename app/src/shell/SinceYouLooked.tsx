@@ -43,7 +43,7 @@ export function OpenPrsPanel({ project: pid }: { project: string }) {
         <SectionLabel right={<a href={href({ name: "pulls", project: pid })}>All</a>}>Open PRs</SectionLabel>
         {open.length ? open.map((p) => (
           <a key={p.id} className="since-item" href={href({ name: "pulls", project: pid, id: p.id })}>
-            <StatusDot tone={p.checks_state === "failing" ? "failed" : p.checks_state === "passing" ? "ready" : "busy"} />
+            <StatusDot tone={p.checks_state === "failing" ? "failed" : p.checks_state === "passing" ? "ready" : p.checks_state === "cancelled" ? "idle" : "busy"} />
             <span className="since-title">{p.title ?? `${p.repo}#${p.number}`}</span><span className="since-kind">#{p.number}</span>
           </a>
         )) : <p className="since-none">No open PRs.</p>}

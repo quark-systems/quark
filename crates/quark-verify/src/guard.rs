@@ -855,6 +855,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_main_only_check_failing_lets_a_skipped_rust_change_merge() {
+        let (forge, _log, guard, p) = setup();
+        forge.set_tip("acme/app", "main", RED);
+        // The Browser suite runs on main only and fails there.
+        forge.set_checks(
+            RED,
+            vec![CheckRun::new(1, "Browser", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_behind(RED, HEAD, 0);
+        let c = change(&p, "t1");
+        // An app-only change: CI skips rust for it, the rest passes.
+        forge.set_checks(
+            HEAD,
+            vec![
+                CheckRun::new(2, "rust", "completed", Some("skipped")),
+                CheckRun::new(3, "desktop-app", "completed", Some("success")),
+            ],
+            vec![],
+        );
+        let d = guard.decide(&c, &passed(HEAD)).await.unwrap();
+        assert_eq!(d.reason, Reason::RedOffPulls, "{d:?}");
+        assert!(d.allow, "{d:?}");
+    }
+
+    #[tokio::test]
     async fn a_cancelled_check_on_main_opens_no_episode_and_does_not_close_one() {
         let (forge, _log, guard, p) = setup();
         forge.set_tip("acme/app", "main", RED);

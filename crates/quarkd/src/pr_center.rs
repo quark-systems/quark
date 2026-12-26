@@ -1620,23 +1620,40 @@ fn worker_problem(pr: &PullRequest) -> Option<(&'static str, String)> {
         ));
     }
     if pr.checks_state == ChecksState::Cancelled {
-        let names: Vec<&str> = pr
+        let cancelled: Vec<&quark_systems::Check> = pr
             .checks
             .iter()
             .filter(|c| c.status == quark_systems::CheckStatus::Cancelled)
-            .map(|c| c.name.as_str())
             .collect();
-        let what = if names.is_empty() {
-            "A check".to_string()
-        } else {
-            format!("{} was", names.join(", "))
+        let (subject, verb) = match cancelled.len() {
+            0 => ("A check".to_string(), "was"),
+            1 => (cancelled[0].name.clone(), "was"),
+            _ => {
+                let names: Vec<&str> = cancelled.iter().map(|c| c.name.as_str()).collect();
+                let list = format!(
+                    "{} and {}",
+                    names[..names.len() - 1].join(", "),
+                    names[names.len() - 1]
+                );
+                (list, "were")
+            }
+        };
+        let rerun = match cancelled.first().and_then(|c| c.details_url.as_deref()) {
+            Some(link) => format!(
+                "Rerun just that job once: from its link ({link}) take the run id, then \
+                 `gh run view <run-id> --json jobs --jq '.jobs[] | {{name, databaseId}}'` \
+                 to find the job's databaseId, and `gh run rerun <run-id> --job <databaseId>`. \
+                 The number in the job's link is not the databaseId."
+            ),
+            None => "Rerun just that job once from its link on the pull request.".to_string(),
         };
         return Some((
             "cancelled",
             format!(
-                "{what} cancelled on your pull request {url} before it finished. A cancelled \
-                 check says nothing about your change: do not change anything for it. \
-                 It can be run again, and the pull request can merge once it runs."
+                "{subject} {verb} cancelled on your pull request {url} before it finished. \
+                 A cancelled check says nothing about your change: do not change anything \
+                 for it, and make no new commit for it. {rerun} If it is cancelled again, \
+                 leave it and say so in your report."
             ),
         ));
     }
@@ -1980,8 +1997,56 @@ mod tests {
             problems[0].2
         );
         assert!(
-            !problems[0].2.contains("push"),
-            "a cancelled check must not ask for a push: {}",
+            problems[0].2.contains("CI / desktop-app was cancelled"),
+            "{}",
+            problems[0].2
+        );
+        assert!(
+            problems[0].2.contains("make no new commit"),
+            "{}",
+            problems[0].2
+        );
+        assert!(
+            problems[0].2.contains("cancelled again, leave it"),
+            "{}",
+            problems[0].2
+        );
+        assert!(automatic_message(&problems[0].2, &pr.url));
+    }
+
+    #[test]
+    fn several_cancelled_checks_use_the_plural_and_give_the_rerun_form() {
+        let mut pr = reviewed(vec![]);
+        pr.checks_state = ChecksState::Cancelled;
+        let check = |name: &str, url: Option<&str>| quark_systems::Check {
+            name: name.into(),
+            status: quark_systems::CheckStatus::Cancelled,
+            conclusion: Some("cancelled".into()),
+            details_url: url.map(str::to_string),
+            started_at: None,
+            completed_at: None,
+        };
+        pr.checks = vec![
+            check(
+                "CI / rust",
+                Some("https://github.com/o/r/actions/runs/42/jobs/99"),
+            ),
+            check("CI / desktop-app", None),
+        ];
+        let problems = worker_problems(&pr);
+        assert_eq!(problems.len(), 1);
+        assert!(
+            problems[0]
+                .2
+                .contains("CI / rust and CI / desktop-app were cancelled"),
+            "{}",
+            problems[0].2
+        );
+        assert!(
+            problems[0]
+                .2
+                .contains("gh run rerun <run-id> --job <databaseId>"),
+            "{}",
             problems[0].2
         );
         assert!(automatic_message(&problems[0].2, &pr.url));
