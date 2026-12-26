@@ -155,6 +155,10 @@ pub struct Generation {
     /// Quark chose it at launch. `session` is the terminal it runs in.
     #[serde(default)]
     pub agent_session: Option<String>,
+    /// SHA-256 hex of the generation's access token; `None` for a
+    /// generation launched before tokens existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_hash: Option<String>,
     /// Set once its session ended, with the exit code if one is known.
     pub exited: Option<Option<i32>>,
     /// When it was launched.
@@ -275,6 +279,7 @@ impl Worker {
                 model,
                 effort,
                 agent_session,
+                token_hash,
             } => {
                 self.unhealthy = None;
                 self.parked = None;
@@ -309,6 +314,7 @@ impl Worker {
                     model,
                     effort,
                     agent_session,
+                    token_hash,
                     exited: None,
                     started_at: Some(at),
                     // Every launch types a brief or the message that woke it, so the
@@ -613,6 +619,7 @@ impl TaskDirectory for Fleet {
         Ok(Some(Binding {
             project: w.project,
             generation: g.id,
+            token_hash: g.token_hash,
             hook_events,
         }))
     }
@@ -718,6 +725,7 @@ mod tests {
                     model: None,
                     effort: None,
                     agent_session: None,
+                    token_hash: None,
                 },
             ),
         ]
@@ -856,6 +864,7 @@ mod tests {
                     model: None,
                     effort: None,
                     agent_session: None,
+                    token_hash: None,
                 },
             )
         };

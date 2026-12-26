@@ -13,9 +13,12 @@
 //! | Status file | [`file`] | harnesses with neither; the worker appends lines |
 //!
 //! A worker is addressed by its task and generation, both in the URL or the
-//! file path quarkd hands it. quarkd mints a fresh, unguessable generation
-//! per launch, so the pair also identifies the caller: a message naming an
-//! old generation is still recorded, then refused so the old worker stops.
+//! file path quarkd hands it. The generation is a plain identifier: it
+//! appears in folder names and logs. What identifies the caller is the
+//! generation's access token, which travels only in the worker's
+//! environment and is checked in constant time against the hash quarkd
+//! keeps. A message naming an old generation is still recorded, then
+//! refused so the old worker stops.
 //!
 //! Workers read the Project's memory through [`memory`]: an index in the
 //! brief and the MCP `recall` tool, never the repo's own Beads database.
@@ -41,4 +44,6 @@ pub use hook::hook_message;
 pub use http::router;
 pub use mcp::McpServer;
 pub use memory::ProjectMemory;
-pub use recorder::{Binding, MemoryTasks, Recorder, TaskDirectory, WorkerIdentity};
+pub use recorder::{
+    hash_token, token_matches, Binding, MemoryTasks, Recorder, TaskDirectory, WorkerIdentity,
+};

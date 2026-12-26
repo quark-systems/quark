@@ -35,6 +35,13 @@ pub mod env {
     /// The Project's memory over plain HTTP: `GET <url>`, `?key=` or
     /// `?query=`, for workers whose harness has no MCP server for Quark.
     pub const MEMORY_URL: &str = "QUARK_MEMORY_URL";
+    /// The generation's access token, for the worker routes. Environment
+    /// only: never in argv, the brief, files outside the generation
+    /// directory, or logs.
+    pub const TOKEN: &str = "QUARK_WORKER_TOKEN";
+    /// `Bearer <token>`, for harnesses whose MCP config takes a ready
+    /// Authorization value from the environment.
+    pub const AUTHORIZATION: &str = "QUARK_WORKER_AUTHORIZATION";
 }
 
 /// Where a worker reaches the worker protocol over HTTP: the base URL the
@@ -111,6 +118,8 @@ pub struct Inputs<'a> {
     /// (`Launch::new_session_id`).
     pub agent_session: Option<&'a str>,
     pub urls: Option<&'a WorkerUrls>,
+    /// The generation's access token, when `urls` is set.
+    pub token: Option<&'a str>,
     /// Continue the agent's latest conversation in the worktree (the
     /// manifest's `launch.resume` or `launch.resume_argv`), which already
     /// holds the brief.
@@ -158,6 +167,10 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
         env.insert(env::MCP_URL.into(), urls.mcp(i.task, i.generation));
         env.insert(env::HOOK_URL.into(), urls.hooks(i.task, i.generation));
         env.insert(env::MEMORY_URL.into(), urls.memory(i.task, i.generation));
+        if let Some(token) = i.token {
+            env.insert(env::TOKEN.into(), token.to_string());
+            env.insert(env::AUTHORIZATION.into(), format!("Bearer {token}"));
+        }
     }
     let worker_dir = i.dir.join(WORKER_DIR);
     // Only a worker with Quark's tools has something to warm up for.
@@ -376,6 +389,7 @@ mod tests {
             inherited: &NOTHING,
             agent_session: None,
             urls,
+            token: Some("tok-g1"),
             resume: false,
         }
     }
@@ -441,6 +455,10 @@ mod tests {
             p.env[env::MCP_URL],
             "http://127.0.0.1:7777/v1/worker/mcp/t1/g1"
         );
+        assert_eq!(p.env[env::TOKEN], "tok-g1");
+        assert_eq!(p.env[env::AUTHORIZATION], "Bearer tok-g1");
+        assert!(!p.argv.iter().any(|a| a.contains("tok-g1")), "{:?}", p.argv);
+        assert!(!p.brief.contains("tok-g1"));
         assert_eq!(p.env["CLAUDE_CONFIG_DIR"], "/a");
         // Claude Code gets the worker tools as the `quark` MCP server.
         let at = p.argv.iter().position(|a| a == "--mcp-config").unwrap();
@@ -574,7 +592,7 @@ mod tests {
         for resume in [false, true] {
             i.resume = resume;
             let p = plan(&i).unwrap();
-            let server = r#"mcp_servers.quark={ url = "http://q/mcp/t1/g1" }"#;
+            let server = r#"mcp_servers.quark={ url = "http://q/mcp/t1/g1", env_http_headers={ Authorization = "QUARK_WORKER_AUTHORIZATION" } }"#;
             assert!(p.argv.iter().any(|a| a == server), "{:?}", p.argv);
             let notify = p.argv.iter().find(|a| a.starts_with("notify=")).unwrap();
             let program: Vec<String> =

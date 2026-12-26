@@ -10,6 +10,8 @@ import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const HOOK_URL = process.env.QUARK_HOOK_URL;
+const TOKEN = process.env.QUARK_WORKER_TOKEN;
+const authHeaders = TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {};
 // quarkd puts this file's text in its log when `ready` does not come.
 const PROBLEM_FILE = fileURLToPath(new URL("./problem", import.meta.url));
 // Less than quarkd waits for `ready` (30 s), so the reason is there by then.
@@ -36,6 +38,7 @@ async function post(name: string, body?: unknown): Promise<void> {
       const res = await fetch(`${HOOK_URL}/${name}`, {
         method: "POST",
         headers: {
+          ...authHeaders,
           "Idempotency-Key": id,
           ...(body === undefined ? {} : { "content-type": "application/json" }),
         },
@@ -120,6 +123,7 @@ export default {
       while (!stop && openPermissions.has(requestID)) {
         try {
           const res = await fetch(`${HOOK_URL}/permission-answer/${requestID}`, {
+            headers: { ...authHeaders },
             signal: AbortSignal.timeout(2_000),
           });
           if (res.ok) {

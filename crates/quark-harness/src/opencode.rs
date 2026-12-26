@@ -159,6 +159,7 @@ fn config(dir: &Path, variable: &str) -> String {
         "mcp": {"servers": {"quark": {
             "type": "remote",
             "url": "{env:QUARK_MCP_URL}",
+            "headers": {"Authorization": "{env:QUARK_WORKER_AUTHORIZATION}"},
             "oauth": false,
             // Tools of their own for the model, not functions for a script.
             "codemode": false,

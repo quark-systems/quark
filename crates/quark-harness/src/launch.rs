@@ -29,7 +29,7 @@ pub fn worker_files(argv: &[String], dir: &Path, mcp: &str) -> Vec<(PathBuf, Str
             .iter()
             .map(|t| (t.to_string(), json!({ "eager": true })))
             .collect();
-        let config = json!({"mcpServers": {"quark": {"url": mcp, "tools": tools}}});
+        let config = json!({"mcpServers": {"quark": {"url": mcp, "headers": {"Authorization": "Bearer ${env:QUARK_WORKER_TOKEN}"}, "tools": tools}}});
         files.push((
             dir.join(".agents").join("mcp_config.json"),
             format!("{config:#}\n"),
@@ -126,7 +126,10 @@ impl LaunchVars {
             let name_len = after
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
                 .unwrap_or(after.len());
-            if name_len == 0 || !after[name_len..].starts_with('}') {
+            if name_len == 0 || rest[..start].ends_with('$') || !after[name_len..].starts_with('}')
+            {
+                // `${VAR}` is left for the harness to expand from the
+                // environment, so a secret never reaches the command line.
                 out.push('{');
                 rest = after;
                 continue;

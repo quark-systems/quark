@@ -12,11 +12,38 @@ use quark_core::{CoreError, EventId, EventLog, HostId, NewEvent, ProjectId, Resu
 use crate::artifacts::{ArtifactRequest, ArtifactSink};
 use crate::memory::ProjectMemory;
 
+/// SHA-256 hex of a worker access token. Only the hash is ever stored;
+/// the token itself travels only in the worker's environment.
+pub fn hash_token(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex(&Sha256::digest(token.as_bytes()))
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Constant-time equality for hash strings.
+pub fn token_matches(token: &str, expected_hash: &str) -> bool {
+    let got = hash_token(token);
+    // No early exit on a mismatch; the length difference is folded in.
+    let mut diff = (got.len() ^ expected_hash.len()) as u8;
+    for (a, b) in got.bytes().zip(expected_hash.bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 /// Who is talking: a task and the generation of the worker on it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkerIdentity {
     pub task: TaskId,
     pub generation: String,
+    /// The access token, for HTTP transports. `None` for the status-file
+    /// transport (`file`) and for pre-token generations.
+    pub token: Option<String>,
+    /// True for the status-file transport, read by quarkd itself from a
+    /// private directory: no token needed there.
+    pub file: bool,
 }
 
 impl WorkerIdentity {
@@ -24,7 +51,17 @@ impl WorkerIdentity {
         Self {
             task: task.into(),
             generation: generation.into(),
+            token: None,
+            file: false,
         }
+    }
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
+    }
+    pub fn via_file(mut self) -> Self {
+        self.file = true;
+        self
     }
 
     /// The envelope for `message` arriving on `via`.
@@ -44,6 +81,10 @@ pub struct Binding {
     pub project: ProjectId,
     /// The current worker's generation; messages from any other are refused.
     pub generation: String,
+    /// SHA-256 hex of the generation's access token, or `None` for a
+    /// generation launched before tokens existed. Such a legacy generation
+    /// is accepted by generation id alone, only while it is current.
+    pub token_hash: Option<String>,
     /// The harness manifest's `hooks.events`: harness hook name to neutral
     /// signal (`busy`, `turn_end`, `report`).
     pub hook_events: BTreeMap<String, String>,
@@ -302,6 +343,26 @@ impl Recorder {
         }
     }
 
+    /// Check `who`'s token against the current binding, when the current
+    /// generation has one. A generation that is not current is left to the
+    /// caller's replaced-generation handling (record, then refuse), so its
+    /// token is not checked here. The status-file transport is trusted:
+    /// quarkd reads it from a private directory.
+    pub async fn authorize(&self, who: &WorkerIdentity) -> Result<Binding> {
+        let binding = self.binding_of(&who.task, &who.generation).await?;
+        if who.file || binding.generation != who.generation || binding.token_hash.is_none() {
+            return Ok(binding);
+        }
+        match &who.token {
+            Some(token) if token_matches(token, binding.token_hash.as_deref().unwrap_or("")) => {
+                Ok(binding)
+            }
+            _ => Err(CoreError::Refused(
+                "unauthorized: worker access token missing or wrong".into(),
+            )),
+        }
+    }
+
     /// The task's binding, or `NotFound`.
     pub async fn binding(&self, task: &TaskId) -> Result<Binding> {
         self.tasks
@@ -418,6 +479,7 @@ pub(crate) mod tests {
             Binding {
                 project: ProjectId::from("p"),
                 generation: "g2".into(),
+                token_hash: Some(hash_token("tok-g2")),
                 hook_events: BTreeMap::from([
                     ("Stop".to_string(), "turn_end".to_string()),
                     ("UserPromptSubmit".to_string(), "busy".to_string()),
@@ -434,7 +496,7 @@ pub(crate) mod tests {
     }
 
     fn learned(generation: &str) -> WorkerEnvelope {
-        WorkerIdentity::new("t1", generation).envelope(
+        WorkerIdentity::new("t1", generation).via_file().envelope(
             Transport::Mcp,
             WorkerMessage::Learned {
                 fact: "tests need tmux".into(),
@@ -483,12 +545,54 @@ pub(crate) mod tests {
                 Binding {
                     project: ProjectId::from("p"),
                     generation: "g3".into(),
+                    token_hash: Some(hash_token("tok-g3")),
                     hook_events: BTreeMap::new(),
                 },
             );
         });
         rec.receive(learned("g3")).await.unwrap();
         assert_eq!(log.events().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn legacy_generation_accepts_no_token_only_while_current() {
+        let (rec, log, tasks) = setup();
+        // A generation launched before tokens: no hash on the binding.
+        tasks.bind(
+            "t1",
+            Binding {
+                project: ProjectId::from("p"),
+                generation: "g9".into(),
+                token_hash: None,
+                hook_events: BTreeMap::new(),
+            },
+        );
+        let who = WorkerIdentity::new("t1", "g9");
+        assert!(rec.authorize(&who).await.is_ok());
+        // A token-protected generation refuses no token and a wrong one.
+        tasks.bind(
+            "t1",
+            Binding {
+                project: ProjectId::from("p"),
+                generation: "g2".into(),
+                token_hash: Some(hash_token("tok-g2")),
+                hook_events: BTreeMap::new(),
+            },
+        );
+        assert!(matches!(
+            rec.authorize(&WorkerIdentity::new("t1", "g2")).await,
+            Err(CoreError::Refused(_))
+        ));
+        assert!(matches!(
+            rec.authorize(&WorkerIdentity::new("t1", "g2").with_token("wrong"))
+                .await,
+            Err(CoreError::Refused(_))
+        ));
+        assert!(rec
+            .authorize(&WorkerIdentity::new("t1", "g2").with_token("tok-g2"))
+            .await
+            .is_ok());
+        assert!(log.events().is_empty());
     }
 
     #[tokio::test]
