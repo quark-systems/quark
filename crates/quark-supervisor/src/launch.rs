@@ -507,8 +507,10 @@ mod tests {
         let p = plan(&inputs(&ids, pi, &[], &env, Some(&urls))).unwrap();
         let file = "/state/p/t1/g1/tools/quark-worker.ts";
         assert!(p.argv.windows(2).any(|w| w == ["-e", file]), "{:?}", p.argv);
-        assert_eq!(p.files.len(), 1);
+        assert_eq!(p.files.len(), 2);
         assert_eq!(p.files[0].0, Path::new(file));
+        assert_eq!(p.files[1].0, Path::new("/state/p/t1/g1/tools/quark-memory"));
+        assert_eq!(p.files[1].1, quark_worker::memory::MEMORY_SCRIPT);
         assert!(p.brief.contains("If you have Quark's own tools"));
 
         // agy lists MCP tools from its second turn, so its brief waits for
@@ -575,8 +577,11 @@ mod tests {
         assert!(!config.contains("http://q"), "{config}");
         assert_eq!(p.env[env::MCP_URL], "http://q/mcp/t1/g1");
         // Everything it writes is beside the brief, not in the worktree.
-        assert_eq!(p.files.len(), 1);
+        assert_eq!(p.files.len(), 2);
         assert!(p.files.iter().all(|(f, _)| f.starts_with("/state/p/t1/g1")));
+        assert!(p.files.iter().any(|(f, t)| {
+            f.ends_with("quark-memory") && t == quark_worker::memory::MEMORY_SCRIPT
+        }));
         assert!(p.brief.contains("If you have Quark's own tools"));
         assert_eq!(p.warning, None);
 
@@ -588,7 +593,9 @@ mod tests {
         let p = plan(&i).unwrap();
         assert!(p.warning.unwrap().contains("status file"));
         assert!(!p.env.contains_key("OPENCODE_CONFIG_CONTENT"));
-        assert!(p.files.is_empty());
+        // Only the memory script: no Quark configuration was wired.
+        assert_eq!(p.files.len(), 1);
+        assert!(p.files[0].0.ends_with("quark-memory"));
         assert!(p.brief.contains("/state/p/t1/g1/status"));
 
         // Without worker routes there is nothing to add.
