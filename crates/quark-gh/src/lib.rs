@@ -251,11 +251,9 @@ fn record_throttle(args: &[&str], a: &Answer) {
             t.fails += 1;
             t.until = Some(Instant::now() + wait);
             changed = true;
-        } else if a.ok && args.first() != Some(&"auth") {
-            if t.until.is_some() || t.fails > 0 {
-                *t = Throttle::default();
-                changed = true;
-            }
+        } else if a.ok && args.first() != Some(&"auth") && (t.until.is_some() || t.fails > 0) {
+            *t = Throttle::default();
+            changed = true;
         }
     }
     if changed {
