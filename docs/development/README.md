@@ -65,15 +65,17 @@ CI does not run the same checks everywhere: the heavy runs go on `main` only, wh
 | Check | Pull request | `main` |
 | --- | --- | --- |
 | DCO sign-off (`sign-off`) | Every pull request | — |
-| Rust job: fmt, clippy, tests, upgrade test (`rust`) | When a changed file can affect the workspace (skipped for `app/` outside `app/src-tauri`, `ios/`, `mac/`, `apple/` and `docs/` only) | Every commit |
-| Desktop app: build, unit tests, packaging and plugin scripts, API check (`desktop-app`) | Every pull request | Every commit |
+| Rust job: fmt, clippy, tests, upgrade test (`rust`) | When a changed file can affect the workspace (skipped for `app/` outside `app/src-tauri`, `ios/`, `mac/`, `apple/` and `docs/` only) | Only when not already checked on its pull request's head (below) |
+| Desktop app: build, unit tests, packaging and plugin scripts, API check (`desktop-app`) | Every pull request | Only when not already checked on its pull request's head (below) |
 | Desktop app: browser suite (`npm run e2e`, `browser.yml`) | Run the touched specs locally before opening the pull request (see `AGENTS.md`) | When `app/` or the workflow changes |
-| Desktop app: `app/src-tauri` fmt, clippy, tests | When `app/src-tauri/` or `crates/quark-client/` changed | Every commit |
+| Desktop app: `app/src-tauri` fmt, clippy, tests | When `app/src-tauri/` or `crates/quark-client/` changed | Only when not already checked on its pull request's head (below) |
 | Terraform (`terraform`) | When its paths change | When its paths change |
 | iOS, Mac, release dry run | — | When their paths change (release: the `packaging/`, `mac/scripts/` or workflow paths) |
 | Images (`images.yml`) | — | Nightly on `main` (only when main's newest commit has no images yet), `v*` tags, `hotfix/**` branches, and by hand |
 
-To run a heavy one by hand on a branch, open the workflow in the Actions tab, choose **Run workflow**, pick the branch and run it: Browser, iOS, Mac, Images and Release all take a manual run (Release's `sign` input defaults to off, so it stays an unsigned dry run).
+"Not already checked" on `main` means the `changes` job could not prove the pushed commit's tree is the tree of its pull request's head with that head's CI run green (its `rust` and `desktop-app` jobs successful or skipped): a tree that differs from its pull request's head, a direct push with no pull request, a failed API call, or a pull request whose CI was not green all run. A changed cache-key file — `Cargo.lock`, `app/src-tauri/Cargo.lock`, `app/package-lock.json`, any `Cargo.toml`, a `rust-toolchain` file, `.cargo/config.toml` or `ci.yml` — also runs in full, so `main` saves a fresh rust/npm cache under its own scope. The weekly scheduled run and a hand run always run everything.
+
+To run a heavy one by hand on a branch, open the workflow in the Actions tab, choose **Run workflow**, pick the branch and run it: CI, Browser, iOS, Mac, Images and Release all take a manual run (Release's `sign` input defaults to off, so it stays an unsigned dry run).
 
 ## Build sizes
 

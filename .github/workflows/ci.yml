@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  # A hand run always runs everything, so main can be checked on demand.
+  workflow_dispatch:
+  # Weekly, so main's rust/npm caches stay warm (GitHub evicts caches
+  # unused for seven days) even on a quiet week. Runs everything.
+  schedule:
+    - cron: "17 4 * * 1"
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,26 +26,57 @@ permissions:
 
 jobs:
   # What a pull request can affect, from its changed files alone (plain git,
-  # no third-party action). Anything unsure runs: on a push, and for any
-  # file outside the lists below. On a push, everything runs.
+  # no third-party action). Anything unsure runs, for any file outside the
+  # lists below. On a push to main, everything runs unless the same tree
+  # was already checked green on its pull request's head
+  # (.github/scripts/ci-already-checked.sh); a hand or scheduled run
+  # always runs everything.
   # A skipped job reports `skipped`, which
   # Quark reads as green (crates/quark-verify/src/health.rs), so skipping
   # here only saves runner minutes.
   changes:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Finding the pull request a pushed commit came from.
+      pull-requests: read
+      # Reading the CI run and its jobs on that pull request's head.
+      actions: read
     outputs:
       run-rust: ${{ steps.gate.outputs.run-rust }}
       run-tauri: ${{ steps.gate.outputs.run-tauri }}
+      run-desktop: ${{ steps.gate.outputs.run-desktop }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The merge commit's first parent (HEAD^1), for the diff below.
           fetch-depth: 2
       - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            # Skip only when the script proves this tree was already
+            # checked on its pull request's head; anything else runs.
+            case "$(.github/scripts/ci-already-checked.sh 2>/dev/null)" in
+              skip)
+                echo "run-rust=false" >> "$GITHUB_OUTPUT"
+                echo "run-tauri=false" >> "$GITHUB_OUTPUT"
+                echo "run-desktop=false" >> "$GITHUB_OUTPUT"
+                ;;
+              *)
+                echo "run-rust=true" >> "$GITHUB_OUTPUT"
+                echo "run-tauri=true" >> "$GITHUB_OUTPUT"
+                echo "run-desktop=true" >> "$GITHUB_OUTPUT"
+                ;;
+            esac
+            exit 0
+          fi
           if [ "${{ github.event_name }}" != "pull_request" ]; then
+            # workflow_dispatch and the weekly schedule: run everything.
             echo "run-rust=true" >> "$GITHUB_OUTPUT"
             echo "run-tauri=true" >> "$GITHUB_OUTPUT"
+            echo "run-desktop=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # Diff the merge commit against its first parent, not the
@@ -49,6 +86,7 @@ jobs:
           if ! files="$(git diff --name-only HEAD^1 HEAD)"; then
             echo "run-rust=true" >> "$GITHUB_OUTPUT"
             echo "run-tauri=true" >> "$GITHUB_OUTPUT"
+            echo "run-desktop=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           run_rust=false
@@ -81,6 +119,7 @@ jobs:
           if [ "$run_tauri" = "true" ]; then run_rust=true; fi
           echo "run-rust=$run_rust" >> "$GITHUB_OUTPUT"
           echo "run-tauri=$run_tauri" >> "$GITHUB_OUTPUT"
+          echo "run-desktop=true" >> "$GITHUB_OUTPUT"
 
   rust:
     needs: changes
@@ -127,6 +166,7 @@ jobs:
 
   desktop-app:
     needs: changes
+    if: needs.changes.outputs.run-desktop == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
