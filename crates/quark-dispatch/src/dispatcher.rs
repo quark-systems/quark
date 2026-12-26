@@ -539,6 +539,19 @@ impl Dispatcher {
         })
     }
 
+    /// The `max_workers` limit for `project` (or the engine-wide one set
+    /// for every Project), when one is set. Read by the supervisor so a
+    /// message or relaunch that restarts a finished task's worker
+    /// respects the same limit dispatch enforces on new tasks.
+    pub async fn max_workers(&self, project: &ProjectId) -> Option<u32> {
+        let mut s = self.state.lock().await;
+        self.refresh(&mut s).await.ok()?;
+        s.controls
+            .get(project)
+            .or_else(|| s.controls.get(&ProjectId::engine()))
+            .and_then(|c| c.max_workers)
+    }
+
     /// Set what holds dispatch back for `project`, or for every Project
     /// when it is [`ProjectId::engine`]. Takes effect at the next
     /// [`Dispatcher::tick`]; workers already running carry on.

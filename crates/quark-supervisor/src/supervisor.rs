@@ -332,6 +332,15 @@ impl Config {
 /// How long a waiting worker idles before it is parked, by default.
 pub const PARK_AFTER: Duration = Duration::from_secs(10 * 60);
 
+/// The per-Project limit on workers running at once, read by
+/// [`Supervisor::check_restartable`] so a message or relaunch that would
+/// start a finished task's worker again respects the same limit dispatch
+/// enforces on new tasks. `None` means no limit is set for the Project.
+#[async_trait::async_trait]
+pub trait WorkerLimit: Send + Sync {
+    async fn max_workers(&self, project: &ProjectId) -> Option<usize>;
+}
+
 /// Whether a harness has a conversation to continue in a directory, read
 /// from the harness's own session logs. With one, a worker the supervisor
 /// recovers continues its conversation (the manifest's `launch.resume`)
@@ -534,6 +543,7 @@ pub struct Supervisor {
     memory: Option<Arc<dyn quark_worker::ProjectMemory>>,
     artifacts: Option<Arc<dyn quark_worker::ArtifactSink>>,
     hosts: Option<Arc<dyn crate::hosts::WorkerHosts>>,
+    worker_limit: Mutex<Option<Arc<dyn WorkerLimit>>>,
     lookup: Option<Arc<dyn PullRequestLookup>>,
     locks: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
     /// Harness permission requests asked as decisions, by task and
@@ -595,6 +605,7 @@ impl Supervisor {
             memory: None,
             artifacts: None,
             hosts: None,
+            worker_limit: Mutex::default(),
             lookup: None,
             locks: Mutex::default(),
             permissions: Mutex::default(),
@@ -621,6 +632,13 @@ impl Supervisor {
     pub fn with_hosts(mut self, hosts: Arc<dyn crate::hosts::WorkerHosts>) -> Self {
         self.hosts = Some(hosts);
         self
+    }
+
+    /// The per-Project worker limit, set once dispatch exists. It can be
+    /// set after [`Supervisor::open`] because dispatch is built over the
+    /// supervisor, not the other way round.
+    pub fn with_worker_limit(&self, limit: Arc<dyn WorkerLimit>) {
+        *self.worker_limit.lock().unwrap() = Some(limit);
     }
 
     /// Where pull requests workers give by number are looked up. Without it
@@ -1609,7 +1627,12 @@ impl Supervisor {
                 _ => {}
             }
         }
-        if let Some(max) = self.config.max_workers {
+        let limit = self.worker_limit.lock().unwrap().clone();
+        let max = match limit {
+            Some(limit) => limit.max_workers(project).await,
+            None => self.config.max_workers,
+        };
+        if let Some(max) = max {
             let running = self
                 .fleet
                 .all()
@@ -1638,9 +1661,27 @@ impl Supervisor {
         if let Some(h) = &w.assignment.host {
             self.host_ready(h).await?;
         }
+        // A relaunch can arrive after `done` was recorded but before
+        // supervision stopped the session: never launch beside a live
+        // generation.
+        if let Some(g) = w.current.clone().filter(|g| g.exited.is_none()) {
+            self.stop(project, task, &g).await?;
+        }
         let on_host = self.retake_host_worktree(project, task, w).await?;
         self.bring_back_conversation(w).await;
-        let resume = self.resumable(w).await?;
+        // Resuming continues the previous generation's conversation, so
+        // it only fits the same harness and model: a replacement agent
+        // starts fresh, as a relaunch onto another agent always has.
+        let same_agent = over.is_none_or(|r| {
+            let current = w.current.as_ref();
+            r.harness
+                .as_ref()
+                .is_none_or(|h| current.is_some_and(|g| &g.harness == h))
+                && r.model
+                    .as_ref()
+                    .is_none_or(|m| current.is_some_and(|g| g.model.as_deref() == Some(m)))
+        });
+        let resume = same_agent && self.resumable(w).await?;
         let note = match (resume, on_host) {
             (true, _) => "This resumes your conversation in the same worktree. ".to_string(),
             (false, false) => {

@@ -3520,3 +3520,31 @@ async fn a_message_to_a_merged_task_is_refused() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn relaunch_of_a_done_task_onto_another_harness_starts_fresh() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    finish_and_end(&env, &sup, &pty, "t1", "none meant").await;
+    let new = sup
+        .relaunch(
+            &p,
+            &t,
+            quark_supervisor::Relaunch {
+                harness: Some("plain".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(new.harness, "plain");
+    eventually("the fresh worker", async || {
+        let got = received(&env, "t1", &new.id);
+        got.iter().any(|l| l == "Fix the parser.") && !got.iter().any(|l| l.contains("--continue"))
+    })
+    .await;
+}

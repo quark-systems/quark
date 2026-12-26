@@ -325,6 +325,9 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 engine::native_dispatch_engine::NativeDispatch::open(parts, n.supervisor.clone())
                     .await
                     .context("starting native dispatch")?;
+            // Restarts of finished tasks respect the same per-Project
+            // worker limit dispatch enforces on new tasks.
+            n.supervisor.with_worker_limit(d.clone());
             Some(d)
         }
         None => None,
