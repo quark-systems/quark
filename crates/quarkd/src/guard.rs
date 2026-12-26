@@ -319,7 +319,7 @@ fn with_cache_header(mut res: Response, path: &str) -> Response {
     let hashed = path
         .rsplit('/')
         .next()
-        .is_some_and(|file| has_content_hash(file));
+        .is_some_and(has_content_hash);
     res.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(if hashed {
