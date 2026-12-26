@@ -207,7 +207,12 @@ impl Transcripts {
                 .filter(|v| !v.is_empty())
                 .map(|d| PathBuf::from(d).join("opencode").join("opencode.db"))
                 .or_else(|| {
-                    home.map(|h| h.join(".local").join("share").join("opencode").join("opencode.db"))
+                    home.map(|h| {
+                        h.join(".local")
+                            .join("share")
+                            .join("opencode")
+                            .join("opencode.db")
+                    })
                 })
                 .unwrap_or_default(),
             roots: SessionRoots::from_env(),

@@ -55,7 +55,10 @@ pub fn session_exists(db: &Path, id: &str) -> bool {
             percent_encode(db),
             if immutable { "immutable=1" } else { "mode=ro" }
         );
-        let con = Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)?;
+        let con = Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?;
         con.busy_timeout(std::time::Duration::from_secs(2))?;
         let mut stmt = con.prepare("SELECT 1 FROM session_v2 WHERE id = ?1 LIMIT 1")?;
         let found = stmt.exists(params![id])?;
@@ -262,7 +265,7 @@ mod tests {
         assert!(session_exists(&db, "ses_known"));
         assert!(!session_exists(&db, "ses_other"));
         assert!(!session_exists(&db, "ses_known ")); // exact id only
-        // Reading did not change the file's contents or leave a lock behind.
+                                                     // Reading did not change the file's contents or leave a lock behind.
         assert!(session_exists(&db, "ses_known"));
         // A missing database and an unrelated file are "not there".
         assert!(!session_exists(&dir.path().join("absent.db"), "ses_known"));

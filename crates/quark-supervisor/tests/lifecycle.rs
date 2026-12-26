@@ -367,9 +367,9 @@ async fn a_gone_session_starts_fresh_instead_of_creating_it() {
     assert!(new.agent_session.is_some());
     eventually("the fresh worker", async || {
         let got = received(&env, "t1", &new.id);
-        got.iter()
-            .any(|l| l.contains("This is a new session"))
-            && got.iter()
+        got.iter().any(|l| l.contains("This is a new session"))
+            && got
+                .iter()
                 .any(|l| l.contains(&format!("--session {}", new.agent_session.clone().unwrap())))
             && got.iter().any(|l| l.contains("Fix the parser."))
     })
@@ -405,7 +405,8 @@ async fn relaunch_on_another_model_starts_a_new_conversation() {
     assert_ne!(new.agent_session, first.agent_session);
     eventually("the relaunched worker", async || {
         let got = received(&env, "t1", &new.id);
-        got.iter().any(|l| l.starts_with("args: --model other/model --session "))
+        got.iter()
+            .any(|l| l.starts_with("args: --model other/model --session "))
     })
     .await;
 }
@@ -2808,7 +2809,14 @@ async fn a_session_id_worker_is_parked_then_woken_on_the_same_id() {
         record.state == TaskState::InReview && w.parked_since().is_some()
     })
     .await;
-    assert!(sup.task(&p, &t).unwrap().1.current.unwrap().exited.is_some());
+    assert!(sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .unwrap()
+        .exited
+        .is_some());
 
     sup.steer(&p, &t, "fix the failing check").await.unwrap();
     let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
