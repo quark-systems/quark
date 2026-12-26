@@ -249,13 +249,14 @@ impl TranscriptTap {
         project_id: &str,
         source: TranscriptSource,
         session: Option<&str>,
+        ended: bool,
     ) -> anyhow::Result<Polled> {
         let _polling = self.polling.lock().unwrap_or_else(|e| e.into_inner());
         let Some(session) = session else {
             return self.unnamed_opencode(project_id, &source);
         };
         let before = self.store.transcript_cursor(&source)?;
-        for req in opencode_requests(before.as_ref(), session) {
+        for req in opencode_requests(before.as_ref(), session, ended) {
             let answer = quark_relay::opencode::run(&req, self.opencode_db.as_deref());
             if let Some(polled) = self.apply_opencode(project_id, &source, &req, answer)? {
                 return Ok(polled);
@@ -274,12 +275,13 @@ impl TranscriptTap {
         places: &crate::worker_hosts::Places,
         host: &quark_core::HostId,
         session: Option<&str>,
+        ended: bool,
     ) -> anyhow::Result<Polled> {
         let Some(session) = session else {
             return self.unnamed_opencode(project_id, &source);
         };
         let before = self.store.transcript_cursor(&source)?;
-        for req in opencode_requests(before.as_ref(), session) {
+        for req in opencode_requests(before.as_ref(), session, ended) {
             let Some(answer) = places.read_opencode(host, &req).await? else {
                 return Ok(Polled::default());
             };
@@ -669,6 +671,7 @@ pub fn parse_bob_cursor(db: &Path, path: &str, offset: u64) -> Option<BobCursor>
 fn opencode_requests(
     cursor: Option<&(String, u64)>,
     current: &str,
+    ended: bool,
 ) -> Vec<quark_relay::opencode::Request> {
     let read = cursor.and_then(|(path, position)| parse_opencode_cursor(path, *position));
     let (before, on_from) = match read {
@@ -683,7 +686,7 @@ fn opencode_requests(
     let current = quark_relay::opencode::Request {
         session: current.to_string(),
         cursor: on_from,
-        ended: false,
+        ended,
     };
     rest.into_iter().chain([current]).collect()
 }
@@ -779,5 +782,29 @@ mod tests {
         tap.leave_out_known(&source, 1000, &mut batch);
         assert_eq!(batch.entries.len(), 2);
         assert!(tap.reread.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_exited_workers_current_session_is_drained() {
+        let cursor = Some((
+            opencode_cursor_path("ses_1", &opencode::Cursor::default()),
+            0u64,
+        ));
+        let live = opencode_requests(cursor.as_ref(), "ses_1", false);
+        assert_eq!(live.len(), 1);
+        assert!(!live[0].ended);
+        let drained = opencode_requests(cursor.as_ref(), "ses_1", true);
+        assert_eq!(drained.len(), 1);
+        assert!(drained[0].ended);
+        // A relaunch still drains the earlier session first, then the new
+        // one, ended only when its worker is.
+        let relaunched = opencode_requests(cursor.as_ref(), "ses_2", false);
+        assert_eq!(
+            relaunched
+                .iter()
+                .map(|r| (r.session.as_str(), r.ended))
+                .collect::<Vec<_>>(),
+            [("ses_1", true), ("ses_2", false)]
+        );
     }
 }

@@ -520,6 +520,7 @@ mod tests {
                         unhealthy: None,
                         unanswered_since: None,
                         parked_at: None,
+                        session_ended: false,
                     }],
                 },
             )

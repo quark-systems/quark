@@ -608,11 +608,19 @@ impl Projector {
             }
             let mut on_hosts = Vec::new();
             for t in tasks {
-                let Some(worktree) = t.worktree.as_deref() else {
-                    continue;
-                };
                 let Some(reader) = t.harness.as_deref().and_then(Reader::for_harness) else {
                     continue;
+                };
+                // OpenCode's conversation is in its database, keyed by the
+                // session id, so a released worker's can still be drained
+                // after its worktree goes back. Every other reader keys on
+                // the worktree.
+                let worktree = match reader {
+                    Reader::OpenCode => t.worktree.as_deref(),
+                    _ => match t.worktree.as_deref() {
+                        Some(worktree) => Some(worktree),
+                        None => continue,
+                    },
                 };
                 // Its session is known once its first launch is recorded.
                 let starting =
@@ -634,10 +642,11 @@ impl Projector {
                         task_id,
                         engine_id: t.id.clone(),
                         host: quark_core::HostId::from(host.as_str()),
-                        worktree: worktree.to_path_buf(),
+                        worktree: worktree.map(Path::to_path_buf).unwrap_or_default(),
                         reader,
                         since: t.worktree_at,
                         agent_session: t.agent_session,
+                        session_ended: t.session_ended,
                     });
                     continue;
                 }
@@ -645,12 +654,19 @@ impl Projector {
                     task_id: task_id.clone(),
                 };
                 let polled = match reader {
+                    Reader::OpenCode => tap.poll_opencode(
+                        project_id,
+                        source,
+                        t.agent_session.as_deref(),
+                        t.session_ended,
+                    ),
                     Reader::Log(format) => {
+                        let Some(worktree) = worktree else { continue };
                         tap.poll(project_id, source, worktree, &[format], t.worktree_at)
                     }
-                    Reader::Bob => tap.poll_bob(project_id, source, worktree, t.worktree_at),
-                    Reader::OpenCode => {
-                        tap.poll_opencode(project_id, source, t.agent_session.as_deref())
+                    Reader::Bob => {
+                        let Some(worktree) = worktree else { continue };
+                        tap.poll_bob(project_id, source, worktree, t.worktree_at)
                     }
                 };
                 Self::polled_worker(
@@ -692,8 +708,15 @@ impl Projector {
                     }
                     Reader::OpenCode => {
                         let session = l.agent_session.as_deref();
-                        tap.poll_opencode_host(pid, source, places, &l.host, session)
-                            .await
+                        tap.poll_opencode_host(
+                            pid,
+                            source,
+                            places,
+                            &l.host,
+                            session,
+                            l.session_ended,
+                        )
+                        .await
                     }
                 };
                 Self::polled_worker(
@@ -1179,4 +1202,5 @@ struct HostLog {
     reader: Reader,
     since: Option<std::time::SystemTime>,
     agent_session: Option<String>,
+    session_ended: bool,
 }

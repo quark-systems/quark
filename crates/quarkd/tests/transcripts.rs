@@ -3,7 +3,7 @@
 mod common;
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -167,6 +167,7 @@ async fn session_logs_become_coordinator_and_worker_events() {
             unhealthy: None,
             unanswered_since: None,
             parked_at: None,
+            session_ended: false,
             terminal: None,
         }],
     });
@@ -305,6 +306,7 @@ async fn a_reused_worktree_slot_never_shows_the_previous_tasks_log() {
             unhealthy: None,
             unanswered_since: None,
             parked_at: None,
+            session_ended: false,
             terminal: None,
         }],
     });
@@ -711,6 +713,7 @@ async fn a_bob_workers_conversation_comes_from_bobs_database() {
             unhealthy: None,
             unanswered_since: None,
             parked_at: None,
+            session_ended: false,
             terminal: None,
         }],
     });
@@ -854,6 +857,7 @@ async fn a_refused_sign_in_marks_the_worker_unhealthy_until_it_works_again() {
             unhealthy: None,
             unanswered_since: None,
             parked_at: None,
+            session_ended: false,
             terminal: None,
         }],
     });
@@ -965,6 +969,22 @@ impl Harness {
     fn workers_in(&self, state: TaskState, tasks: &[(&str, &str, Option<&str>)]) {
         let worktree = self.dir.path().join("worktrees/slot-1");
         std::fs::create_dir_all(&worktree).unwrap();
+        self.workers_in_slot(state, tasks, Some(worktree), false);
+    }
+
+    /// Workers whose generation has exited and whose worktree has gone
+    /// back, as a completed task's does.
+    fn workers_released(&self, tasks: &[(&str, &str, Option<&str>)]) {
+        self.workers_in_slot(TaskState::Running, tasks, None, true);
+    }
+
+    fn workers_in_slot(
+        &self,
+        state: TaskState,
+        tasks: &[(&str, &str, Option<&str>)],
+        worktree: Option<PathBuf>,
+        ended: bool,
+    ) {
         let task = |&(id, harness, session): &(&str, &str, Option<&str>)| EngineTask {
             id: id.into(),
             title: id.into(),
@@ -975,13 +995,14 @@ impl Harness {
             harness: Some(harness.into()),
             pull_request_url: None,
             pull_request_urls: Vec::new(),
-            worktree: Some(worktree.clone()),
+            worktree: worktree.clone(),
             worktree_at: None,
             agent_session: session.map(Into::into),
             host: None,
             unhealthy: None,
             unanswered_since: None,
             parked_at: None,
+            session_ended: ended,
             terminal: None,
         };
         self.engine.set_snapshot(FleetSnapshot {
@@ -1120,6 +1141,39 @@ async fn an_opencode_workers_conversation_is_the_one_it_was_launched_with() {
     assert_eq!(now[..shown.len()], shown);
     assert_eq!(now.last().unwrap(), "assistant: On it.");
     assert_eq!(availability, "available");
+}
+
+#[tokio::test]
+async fn an_exited_workers_half_written_reply_is_drained_without_its_worktree() {
+    let h = harness();
+    let project = h.project().await;
+    let o = OpenCode::new(h.dir.path().join("opencode.db"));
+    o.message("ses_1", 1, "user", json!({"text": "Fix it"}));
+    // It crashed mid-reply: no time.streamed or time.completed ever came.
+    o.message("ses_1", 2, "assistant", json!({"time": {"created": 1}}));
+    o.part(
+        "ses_1",
+        2,
+        0,
+        json!({"type": "text", "text": "Half a reply."}),
+    );
+    h.workers(&[("a", "opencode", Some("ses_1"))]);
+    let p = h.projector().with_opencode_db(o.db.clone());
+    p.refresh_all().await.unwrap();
+    // While it might still be writing, the half reply is held back.
+    assert_eq!(
+        h.shown(&project, "a").await,
+        said(&["user: Fix it"], "available")
+    );
+    // Its generation has exited and its worktree has gone back: the rest
+    // of the named session is drained anyway.
+    h.workers_released(&[("a", "opencode", Some("ses_1"))]);
+    let p = h.projector().with_opencode_db(o.db.clone());
+    p.refresh_all().await.unwrap();
+    assert_eq!(
+        h.shown(&project, "a").await,
+        said(&["user: Fix it", "assistant: Half a reply."], "available")
+    );
 }
 
 #[tokio::test]

@@ -1680,6 +1680,7 @@ mod tests {
                 unhealthy: None,
                 unanswered_since: None,
                 parked_at: None,
+                session_ended: false,
             }],
         }
     }
@@ -1989,6 +1990,7 @@ mod tests {
             unhealthy: None,
             unanswered_since: None,
             parked_at: None,
+            session_ended: false,
         };
         FleetSnapshot { tasks: vec![et] }
     }
