@@ -126,6 +126,17 @@ pub fn is_permission_key(key: &str) -> bool {
     key.starts_with(PERMISSION_KEY_PREFIX)
 }
 
+/// Whether a hold id (`<task>:<key>`, as a worker question's engine id)
+/// names a harness permission request. The key is the last segment: a
+/// task id may itself contain `:`, a key never does. A bare key (no
+/// `:`) counts too.
+pub fn is_permission_hold_id(hold_id: &str) -> bool {
+    is_permission_key(hold_id)
+        || hold_id
+            .rsplit_once(':')
+            .is_some_and(|(_, key)| is_permission_key(key))
+}
+
 /// The decision key for a harness permission request.
 pub fn permission_key(request_id: &str) -> String {
     format!("{PERMISSION_KEY_PREFIX}{request_id}")
@@ -1095,6 +1106,11 @@ Antigravity CLI requires permission to read, edit, and execute files here.
         let p = permission("per_1", true);
         assert_eq!(p.key, "opencode-perm-per_1");
         assert!(is_permission_key(&p.key));
+        assert!(is_permission_hold_id(&p.key));
+        assert!(is_permission_hold_id("fix-login:opencode-perm-per_1"));
+        assert!(is_permission_hold_id("a:b:opencode-perm-per_1"));
+        assert!(!is_permission_hold_id("fix-login:flag"));
+        assert!(!is_permission_hold_id("opencode-perm")); // no trailing `-<id>`
         assert_eq!(p.decisions, ["once", "always", "reject"]);
         assert!(p.options[1].starts_with("Allow always"));
         assert!(p.options[1].contains("saves an approval for this project"));
