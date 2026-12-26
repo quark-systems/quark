@@ -28,7 +28,7 @@ release plan; what is not here yet is listed at the end.
    which only the beta channel offers. To withdraw a bad release, add it to `pulled` in
    `packaging/update-policy.json` (see Updates).
 
-Pull requests that change the workflow or `packaging/` run the same builds as a dry run.
+Pushes to `main` that change the workflow, `packaging/` or `mac/scripts/`, and manual runs, build the same assets as a dry run (artifacts only). A main push never signs, publishes or touches the update feed: signing needs a `v*` tag or a manual run with `sign` on, and publishing and the feed only follow a tag.
 
 ## Windows
 

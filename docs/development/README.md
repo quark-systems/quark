@@ -56,7 +56,19 @@ npm run e2e             # Playwright against the demo daemon
 The worktree parity tests compare with treehouse 3.1.2 (`selfhost/treehouse.sh`, or `TREEHOUSE_BIN`) and pass vacuously without it; CI installs it.
 
 The Beads-driving tests (`beads`, `project_export`, `firstmate_import`) make their homes with `common::test_home()`, under the `quarkd-test-home-` prefix in the system temp folder. `bd init --server` detaches a `dolt sql-server` that outlives its test, so each harness stops the servers under its home on drop, and the first harness in a test process sweeps servers left by a killed run: only a `dolt sql-server` of the same user whose `--config` is under a prefixed home and is older than five minutes is stopped. Each home records its owning test process (pid and start time) before any server starts; when that owner is gone the sweep also removes the home, and when the home itself is already gone it stops the server alone. Tests still run where `bd` or `dolt` is not installed.
-CI (`.github/workflows/ci.yml`) runs the same checks on every pull request.
+CI does not run the same checks everywhere: the heavy runs go on `main` only, where they queue behind each other (one running, the newest waiting) instead of piling up. Pull requests run the cheap checks that can catch a regression before merge; the rest run when the change lands, and a new push to a pull request cancels the previous commit's checks.
+
+| Check | Pull request | `main` |
+| --- | --- | --- |
+| DCO sign-off (`sign-off`) | Every pull request | — |
+| Rust job: fmt, clippy, tests, upgrade test (`rust`) | When a changed file can affect the workspace (skipped for `app/` outside `app/src-tauri`, `ios/`, `mac/`, `apple/` and `docs/` only) | Every commit |
+| Desktop app: build, unit tests, packaging and plugin scripts, API check (`desktop-app`) | Every pull request | Every commit |
+| Desktop app: browser suite (`npm run e2e`) | Run the touched specs locally before opening the pull request (see `AGENTS.md`) | Every commit, after the other `desktop-app` steps |
+| Desktop app: `app/src-tauri` fmt, clippy, tests | When `app/src-tauri/` or `crates/quark-client/` changed | Every commit |
+| Terraform (`terraform`) | When its paths change | When its paths change |
+| iOS, Mac, images, release dry run | — | When their paths change (release: the `packaging/`, `mac/scripts/` or workflow paths) |
+
+To run a heavy one by hand on a branch, open the workflow in the Actions tab, choose **Run workflow**, pick the branch and run it: iOS, Mac, Images and Release all take a manual run (Release's `sign` input defaults to off, so it stays an unsigned dry run). The browser suite has no manual run: run it locally with `cd app && npm run e2e`.
 
 ## Build sizes
 

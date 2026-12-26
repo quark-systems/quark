@@ -8,11 +8,68 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+concurrency:
+  # One group per pull request, so a new push cancels the old commit's
+  # checks; a push to main gets a group of its own run, so main's runs
+  # never cancel, wait behind or replace each other.
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
+  # What a pull request can affect, from its changed files alone (plain git,
+  # no third-party action). Anything unsure runs: on a push, and for any
+  # file outside the lists below. A skipped job reports `skipped`, which
+  # Quark reads as green (crates/quark-verify/src/health.rs), so skipping
+  # here only saves runner minutes.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run-rust: ${{ steps.gate.outputs.run-rust }}
+      run-tauri: ${{ steps.gate.outputs.run-tauri }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: gate
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run-rust=true" >> "$GITHUB_OUTPUT"
+            echo "run-tauri=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A diff that will not read means unsure: run everything.
+          if ! files="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")"; then
+            echo "run-rust=true" >> "$GITHUB_OUTPUT"
+            echo "run-tauri=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          run_rust=false
+          run_tauri=false
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            case "$file" in
+              app/src-tauri/*|crates/quark-client/*) run_tauri=true ;;
+            esac
+            # The rust job stays out only when every change is one the
+            # workspace tests cannot read: app/ outside src-tauri, ios/,
+            # mac/, apple/ or docs/. src-tauri itself is covered above.
+            case "$file" in
+              app/*|ios/*|mac/*|apple/*|docs/*) ;;
+              *) run_rust=true ;;
+            esac
+          done <<< "$files"
+          # src-tauri is under app/, so a src-tauri-only change must not
+          # skip the rust job just because every file matched app/*.
+          if [ "$run_tauri" = "true" ]; then run_rust=true; fi
+          echo "run-rust=$run_rust" >> "$GITHUB_OUTPUT"
+          echo "run-tauri=$run_tauri" >> "$GITHUB_OUTPUT"
+
   rust:
+    needs: changes
+    if: needs.changes.outputs.run-rust == 'true'
     runs-on: ubuntu-latest
     # The control plane's API tests run against a real Postgres
     # (crates/quark-control/tests/api.rs).
@@ -52,6 +109,7 @@ jobs:
           packaging/upgrade-test.sh target/debug/quarkd
 
   desktop-app:
+    needs: changes
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -73,21 +131,36 @@ jobs:
         run: node --test ../crates/quark-harness/tests/*.test.mjs
       - name: /v1 API compatible with the last release
         run: ../packaging/api-compat.sh
+      # The browser suite costs most of this job, and pull requests do not
+      # pay for it: it runs on main, where the job still runs for every
+      # commit. Run the touched specs locally before opening a pull request
+      # (see AGENTS.md).
       - run: npx playwright install --with-deps chromium
+        if: github.event_name != 'pull_request'
       - run: npm run e2e
+        if: github.event_name != 'pull_request'
       - name: Tauri system dependencies
+        if: needs.changes.outputs.run-tauri == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev
+      # Only what app/src-tauri (and the crate it builds, quark-client)
+      # can affect; the changes job decides.
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: needs.changes.outputs.run-tauri == 'true'
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: needs.changes.outputs.run-tauri == 'true'
         with:
           workspaces: app/src-tauri
       # quark-client is a path dependency from outside this workspace, so the cache keeps
       # its build like a registry crate's and cargo can miss a change to it.
       - run: cargo clean --manifest-path src-tauri/Cargo.toml -p quark-client
+        if: needs.changes.outputs.run-tauri == 'true'
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+        if: needs.changes.outputs.run-tauri == 'true'
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        if: needs.changes.outputs.run-tauri == 'true'
       - run: cargo test --manifest-path src-tauri/Cargo.toml
+        if: needs.changes.outputs.run-tauri == 'true'

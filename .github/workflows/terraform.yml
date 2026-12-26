@@ -9,6 +9,13 @@ on:
   pull_request:
     paths: ["deploy/k8s/infra/terraform/envs/eks-quark/**", .github/workflows/terraform.yml]
 
+concurrency:
+  # One group per pull request, so a new push cancels the old commit's
+  # checks; a push to main gets a group of its own run, so main's runs
+  # never cancel, wait behind or replace each other.
+  group: terraform-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
