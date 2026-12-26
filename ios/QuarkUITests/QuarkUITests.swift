@@ -90,9 +90,16 @@ final class QuarkUITests: XCTestCase {
         shot("10 Activity")
 
         // Asleep: what was read stays, and an answer wakes it.
+        // The first request of a test's own process can take long on a runner: wait past its
+        // timeout, so that a failure says why.
         let slept = expectation(description: "asleep")
-        URLSession.shared.dataTask(with: URL(string: "\(cloud)/stub/sleep")!) { _, _, _ in slept.fulfill() }.resume()
-        wait(for: [slept], timeout: 10)
+        var request = URLRequest(url: URL(string: "\(cloud)/stub/sleep")!)
+        request.timeoutInterval = 45
+        URLSession.shared.dataTask(with: request) { _, response, error in
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 204, "\(String(describing: error))")
+            slept.fulfill()
+        }.resume()
+        wait(for: [slept], timeout: 60)
         tab("Needs you")
         see("Quark is asleep")
         see("Keep the old import format")
