@@ -1,0 +1,75 @@
+name: iOS TestFlight
+
+# Builds the iPhone and iPad app from main, signs it for the App Store and, with `upload`,
+# sends it to TestFlight. Uses the `release` environment's App Store Connect key, which must
+# have the Admin role: Apple keeps the distribution certificate and signs with it only for
+# those. docs/development/releasing.md has the one-time setup.
+on:
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload to TestFlight (otherwise only signs, to try the setup)
+        type: boolean
+        default: false
+
+concurrency:
+  group: ios-testflight
+
+permissions:
+  contents: read
+
+jobs:
+  testflight:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 45
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Archive
+        # Unsigned: a signed archive would need a registered device. The export signs it.
+        run: |
+          set -o pipefail
+          version="$(sed -n 's/^version = "\([0-9.]*\).*"/\1/p' Cargo.toml | head -1)"
+          echo "Quark $version ($GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT)" | tee -a "$GITHUB_STEP_SUMMARY"
+          xcodebuild archive -project ios/Quark.xcodeproj -scheme Quark -configuration Release \
+            -destination "generic/platform=iOS" -archivePath "$RUNNER_TEMP/Quark.xcarchive" \
+            MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | grep -E "(error|warning):|ARCHIVE"
+      - name: Sign
+        env:
+          KEY: ${{ secrets.APPLE_API_KEY }}
+          KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          # Where altool looks for it, too.
+          mkdir -p ~/.appstoreconnect/private_keys
+          key=~/.appstoreconnect/private_keys/"AuthKey_$KEY_ID.p8"
+          (umask 077; printf '%s\n' "$KEY" > "$key")
+          options="$RUNNER_TEMP/export.plist"
+          plutil -create xml1 "$options"
+          plutil -insert method -string app-store-connect "$options"
+          plutil -insert destination -string export "$options"
+          plutil -insert signingStyle -string automatic "$options"
+          plutil -insert teamID -string "$TEAM" "$options"
+          plutil -insert manageAppVersionAndBuildNumber -bool NO "$options"
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Quark.xcarchive" -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$options" -allowProvisioningUpdates \
+            -authenticationKeyPath "$key" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER"
+      - name: Check the signature
+        run: |
+          unzip -q "$RUNNER_TEMP/export/Quark.ipa" -d "$RUNNER_TEMP/ipa"
+          app="$RUNNER_TEMP/ipa/Payload/Quark.app"
+          codesign --verify --strict "$app"
+          # Without its own identifier the app could not use the Keychain.
+          codesign -d --entitlements - --xml "$app" 2>/dev/null | plutil -convert json -o - - \
+            | jq -e '."application-identifier" | endswith(".systems.quark.ios")'
+      - name: Upload
+        if: inputs.upload
+        env:
+          KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: xcrun altool --upload-app -f "$RUNNER_TEMP/export/Quark.ipa" -t ios --apiKey "$KEY_ID" --apiIssuer "$ISSUER"
+      - if: always()
+        run: rm -rf ~/.appstoreconnect/private_keys

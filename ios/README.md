@@ -18,6 +18,8 @@ xcodebuild test -project ios/Quark.xcodeproj -scheme Quark -destination 'platfor
 ```
 
 CI (`.github/workflows/ios.yml`) runs them on an iPhone and an iPad and keeps the screenshots.
+`.github/workflows/ios-testflight.yml` sends a build to TestFlight
+([releasing](../docs/development/releasing.md)).
 
 ## How it works
 
