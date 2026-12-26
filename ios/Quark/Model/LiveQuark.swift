@@ -1,6 +1,8 @@
 import Foundation
 import Observation
 import QuarkKit
+import QuarkUI
+import WidgetKit
 
 /// One connection as the app shows it: what it last read, kept current while the app is on
 /// screen, and what is on its way out.
@@ -176,9 +178,28 @@ final class LiveQuark {
         files.read(Cache.self, Files.name("cache", home))?.projects.contains { $0.id == project } ?? false
     }
 
+    /// Leaves what the widgets show for them.
+    func share() {
+        // Never read: the widgets must not say that nothing waits.
+        guard cache.readAt != nil || !cache.states.isEmpty else {
+            Glance.forget()
+            return WidgetCenter.shared.reloadAllTimelines()
+        }
+        let waiting = attention
+        let rows = projects.map { p in
+            let tone = tone(p.id), known = phase == .live ? summary(p.id)?.row.line : nil
+            return Glance.Row(id: p.id, name: p.name, tone: tone, line: known ?? (tone == .idle || tone == .unknown ? nil : tone.label),
+                              lastActive: lastActive(p.id), attention: waiting.count { $0.projectId == p.id })
+        }
+        if Glance(readAt: cache.readAt ?? Date(), items: waiting, projects: rows).save() { WidgetCenter.shared.reloadAllTimelines() }
+    }
+
     private func delivered(_ out: Outgoing) {
         arrived.insert(out.id)
-        if case let .decision(id) = out.target { answered.insert(id) }
+        if case let .decision(id) = out.target {
+            answered.insert(id)
+            share()
+        }
         switch out.target {
         case let .coordinator(p): bump("chat:\(p)")
         case let .worker(w): bump("worker:\(w)")
@@ -278,6 +299,7 @@ final class LiveQuark {
                     if let why = health.tooOldOrNew { phase = .offline(why); continue }
                     await readAll()
                     if phase != .signedOut { phase = .live }
+                    share()
                     outbox.resume()
                     connects += 1
                 case let .event(event): heard(event)
@@ -372,6 +394,7 @@ final class LiveQuark {
         if Task.isCancelled { return }
         cache = next
         files.write(cache, Files.name("cache", home))
+        share()
     }
 
     /// The Projects' states, which Quark Cloud knows while this Quark sleeps.
@@ -388,6 +411,7 @@ final class LiveQuark {
             }
             guard let runtime = home.runtime else { return }
             cache.states = try await cloud.projects(home.control, org: org.id, runtime: runtime.id)
+            share()
         } catch CloudError.signedOut, CloudError.notSignedIn {
             phase = .signedOut
         } catch {

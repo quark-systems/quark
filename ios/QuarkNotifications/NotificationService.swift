@@ -1,5 +1,6 @@
 import QuarkKit
 import UserNotifications
+import WidgetKit
 
 /// Opens a sealed notification before it is shown. What can't be opened stays as Apple got it:
 /// "Quark needs you", and nothing more.
@@ -11,6 +12,10 @@ final class NotificationService: UNNotificationServiceExtension {
               let sealed = content.userInfo[PushNote.sealedKey] as? String,
               let key = PushKey.saved(), let note = try? PushNote.open(sealed, with: key) else { return show(request.content) }
         note.fill(content)
+        if var glance = Glance.saved() {
+            glance.add(note, at: Date())
+            if glance.save() { WidgetCenter.shared.reloadAllTimelines() }
+        }
         finish = { show(content) }
         guard let category = note.category else { return done() }
         // Its options are its own, so its buttons are set as it comes.

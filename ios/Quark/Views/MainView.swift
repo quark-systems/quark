@@ -17,6 +17,7 @@ enum Place: Hashable {
         case ("t", 2): self = .worker(id: parts[1], title: title, project: project)
         case ("pr", 2): self = .pullRequest(id: parts[1], title: title, project: project)
         case ("inbox", 2): self = .decision(parts[1])
+        case ("p", 2): self = .project(parts[1])
         case ("p", 4) where parts[2] == "decisions": self = .decision(parts[3])
         case ("p", 4) where parts[2] == "prs": self = .pullRequest(id: parts[3], title: title, project: parts[1])
         case ("p", 4) where parts[2] == "a" || parts[2] == "library": self = .artifact(slug: parts[3], title: title, project: parts[1])

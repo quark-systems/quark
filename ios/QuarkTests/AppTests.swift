@@ -76,3 +76,16 @@ final class NotificationTests: XCTestCase {
         XCTAssertEqual(Place(try note(#"{"about":"digest","project":"prj_1"}"#)), .project("prj_1"))
     }
 }
+
+final class WidgetLinkTests: XCTestCase {
+    func testAWidgetOpensWhatItShows() throws {
+        let row = Glance.Row(id: "prj_1", name: "Orchard", tone: .idle, line: nil, lastActive: nil, attention: 0)
+        let link = try XCTUnwrap(URLComponents(url: Glance.link(row), resolvingAgainstBaseURL: false))
+        XCTAssertEqual(Place(link: link.percentEncodedPath, title: "", project: "prj_1"), .project("prj_1"))
+        let item = try JSONDecoder.quark.decode(AttentionItem.self, from: Data(#"""
+        {"key":"worker:t_1","kind":"worker","target_id":"t_1","title":"Draw it","project_id":"prj_1","project_name":"Orchard","since":""}
+        """#.utf8))
+        let there = try XCTUnwrap(URLComponents(url: Glance.link(item), resolvingAgainstBaseURL: false))
+        XCTAssertEqual(Place(link: there.percentEncodedPath, title: "Draw it", project: "prj_1"), .worker(id: "t_1", title: "Draw it", project: "prj_1"))
+    }
+}

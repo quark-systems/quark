@@ -56,58 +56,21 @@ extension PushNote {
 public enum PushKey {
     static let service = "Quark notifications"
     static let account = "device key"
-    /// The Keychain group both share, after the team's prefix (their .entitlements).
-    static let group = "systems.quark.ios.shared"
 
     /// The key, made on first use.
     public static func own() throws -> Curve25519.KeyAgreement.PrivateKey {
         if let key = saved() { return key }
         let key = Curve25519.KeyAgreement.PrivateKey()
-        var add = item
-        add[kSecValueData as String] = key.rawRepresentation
-        // A notification comes while the device is locked. Never in a backup.
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        var status = errSecMissingEntitlement
-        if let shared = sharedGroup() {
-            var there = add
-            there[kSecAttrAccessGroup as String] = shared
-            status = SecItemAdd(there as CFDictionary, nil)
-        }
-        // A build no team signed has no group: its extension can't open anything, the app can.
-        if status != errSecSuccess { status = SecItemAdd(add as CFDictionary, nil) }
-        guard status == errSecSuccess else { throw ConnectionStoreError.io("Keychain write failed (\(status))") }
+        try SharedKeychain.save(key.rawRepresentation, service: service, account: account)
         return key
     }
 
     public static func saved() -> Curve25519.KeyAgreement.PrivateKey? {
-        var q = item
-        q[kSecReturnData as String] = true
-        var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
-        return try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: data)
+        SharedKeychain.read(service: service, account: account).flatMap { try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0) }
     }
 
     /// Forgets it: what was sealed to it can't be opened any more.
-    public static func forget() { SecItemDelete(item as CFDictionary) }
-
-    private static var item: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
-    }
-
-    /// The group with this team's prefix, which only an item already saved can tell.
-    private static func sharedGroup() -> String? {
-        let probe: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                    kSecAttrAccount as String: "probe"]
-        var add = probe
-        add[kSecReturnAttributes as String] = true
-        var out: CFTypeRef?
-        SecItemDelete(probe as CFDictionary)
-        defer { SecItemDelete(probe as CFDictionary) }
-        guard SecItemAdd(add as CFDictionary, &out) == errSecSuccess,
-              let own = (out as? [String: Any])?[kSecAttrAccessGroup as String] as? String,
-              let prefix = own.split(separator: ".").first, prefix.count == 10 else { return nil }
-        return "\(prefix).\(group)"
-    }
+    public static func forget() { SharedKeychain.remove(service: service, account: account) }
 }
 
 extension Data {

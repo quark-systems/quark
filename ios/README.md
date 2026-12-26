@@ -47,6 +47,10 @@ CI (`.github/workflows/ios.yml`) runs them on an iPhone and an iPad and keeps th
   through a Keychain group, so only a build your team signed shows more than "Quark needs you". An answer that could not
   be sent in the time iOS gives waits in the app, and a notification says so. See
   [Notifications on iPhone and iPad](../docs/engine/push.md).
+- **Widgets.** `QuarkWidgets`: Needs you (Home Screen and Lock Screen) and Projects. Only the app renews its sign-in, so
+  a widget reads nothing itself: the app leaves it a `Glance` (QuarkKit) in the shared Keychain group each time it reads,
+  and `QuarkNotifications` adds what arrives while the app is closed. Once that is an hour old the widget says so. The
+  views are QuarkBar's own (QuarkUI).
 - What was last read is kept on the device, unreadable while it is locked.
 
 ## Layout
@@ -54,4 +58,5 @@ CI (`.github/workflows/ios.yml`) runs them on an iPhone and an iPad and keeps th
 - `Quark/Model`: the connections (`AppModel`) and one connection as shown (`LiveQuark`).
 - `Quark/Views`: the screens.
 - `QuarkNotifications`: the notification extension.
+- `QuarkWidgets`: the widgets.
 - `QuarkTests`, `QuarkUITests`, `scripts/stub.mjs`: the tests and the made-up Quark Cloud.

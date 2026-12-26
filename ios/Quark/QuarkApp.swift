@@ -12,6 +12,7 @@ struct QuarkApp: App {
         WindowGroup {
             RootView()
                 .environment(model)
+                .onOpenURL { url in Task { await model.follow(url) } }
                 .background(TouchSensor { model.touched() })
                 #if DEBUG
                 .task { await model.signInForTests() }
