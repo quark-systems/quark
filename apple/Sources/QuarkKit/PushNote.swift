@@ -37,7 +37,9 @@ public struct PushNote: Codable, Equatable, Sendable {
                                            encapsulatedKey: Data(all.prefix(32)))
         return try JSONDecoder().decode(PushNote.self, from: recipient.open(Data(all.dropFirst(32))))
     }
+}
 
+extension PushNote {
     /// Itself on a notification's `userInfo`, and back.
     public var userInfo: [String: Any] {
         [Self.openedKey: (try? JSONEncoder().encode(self)).map { String(decoding: $0, as: UTF8.self) } ?? ""]
