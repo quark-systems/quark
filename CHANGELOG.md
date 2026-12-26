@@ -45,7 +45,11 @@ page lists every merged pull request.
 
 ### Fixed
 
+<<<<<<< HEAD
 - A message to a worker no longer shows as answered while the worker's turn is still going: a report the worker wrote before the message arrived, but Quark only read afterwards, no longer counts as a reaction to it.
+=======
+- A brief starting with a dash (`- fix this`, `--help`, `--`) is no longer read as an option by Codex, Cursor Agent, Gemini CLI, Grok Build, Muse Code, Oh My Pi, Pi or Pi (signed): Quark puts `--` before it, so the brief reaches the agent as one argument. Briefs embedded in a flag, such as OpenCode's `--prompt=…`, were already safe.
+>>>>>>> 1d56c24c (Put -- before a dash-leading brief for bare-prompt agents)
 - A dispatch classifier's `keychain:<service>` credential now works on Linux: it is read from Quark's own secret store (the system keyring when usable, else the sealed file), with a time limit and no prompt, so a locked keyring fails the classification and `on_failure` decides instead of holding up a task. On macOS it still reads the login Keychain with `security`, as before. On Linux, where Quark has no screen yet to save a classifier key, a credential that is not already in the store fails with a message pointing at `TYPESAFE_API_KEY` instead.
 - A short GitHub rate limit no longer reads as "not signed in": Setup and system health say "couldn't check GitHub just now" (with the reason), offer no Sign in button and keep new workers starting, and look again within 30 seconds. Only a real sign-out (401 or no account) asks for sign-in.
 - A classifier credential may now name only `quark/classifier` or a name under it (on macOS, also any service the user made themselves, but nothing under Quark's own `quark/` names), checked when settings are saved and again when the key is read, so a classifier can no longer be pointed at an account, Project or host secret and sent to a server of choice. A refused credential fails the classification and `on_failure` decides.

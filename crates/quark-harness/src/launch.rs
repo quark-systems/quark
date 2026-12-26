@@ -195,11 +195,36 @@ fn fill_argv(m: &HarnessManifest, template: &[String], vars: &LaunchVars) -> Vec
             .map(|a| vars.fill(a))
             .collect::<Option<Vec<_>>>()
     });
-    head.iter()
+    let mut out: Vec<String> = head
+        .iter()
         .filter_map(|a| vars.fill(a))
         .chain(optional.flatten())
         .chain(tail.iter().filter_map(|a| vars.fill(a)))
-        .collect()
+        .collect();
+    // A brief that is a bare positional argument (`{prompt}` on its own) and
+    // starts with a dash would be read as an option by the agent's parser
+    // (`- fix this`, `--help`, `--` itself). Put `--` in front of it: the
+    // end-of-options marker the clap, yargs and commander parsers these
+    // agents use all honour, so the brief reaches the program as one
+    // positional argument, unchanged. Only a standalone `{prompt}` gets one:
+    // a brief embedded in a flag (`--prompt={prompt}`) is already one
+    // argument, and one that is the value of a preceding long flag must stay
+    // that flag's value. A plain brief gets no `--`, so its command line is
+    // exactly what the manifest says. This covers first launches, resumes
+    // and relaunches, which all go through here.
+    if let Some(prompt) = vars.prompt.as_deref().filter(|p| p.starts_with('-')) {
+        if let Some(at) = template.iter().position(|a| a == "{prompt}") {
+            if at == 0 || !template[at - 1].starts_with("--") {
+                // The last match: the brief itself may be `--`.
+                if let Some(i) = out.iter().rposition(|a| a == prompt) {
+                    if i == 0 || out[i - 1] != "--" {
+                        out.insert(i, "--".into());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -349,6 +374,91 @@ mod tests {
             argv(m, &v),
             ["opencode", "mini", "--standalone", prompt.as_str()]
         );
+    }
+
+    /// A brief starting with a dash reaches every agent that takes one as
+    /// an argument as one argument, in the right place: after `--` for a
+    /// bare positional `{prompt}`, or inside its `--flag={prompt}`. A
+    /// brief not starting with a dash gets no `--`.
+    #[test]
+    fn a_dash_leading_brief_is_one_argument_for_every_manifest() {
+        let prompts = [
+            "- fix this",
+            "--help",
+            "--",
+            "- fix this\n--then do that",
+            "--help\nsecond line",
+        ];
+        let mut checked = 0;
+        for m in crate::builtin() {
+            for template in [&m.launch.argv, &m.launch.resume_argv] {
+                let Some(at) = template.iter().position(|a| holds_prompt(a)) else {
+                    continue;
+                };
+                checked += 1;
+                for brief in prompts {
+                    let mut v = vars(Some("p/model"), Some("high"));
+                    v.prompt = Some(brief.into());
+                    v.prompt_file = Some("PROMPT_FILE".into());
+                    v.worker_dir = Some("/w/tools".into());
+                    v.agent_session = Some("ses_1".into());
+                    for a in m.launch.optional.iter().flatten() {
+                        for rest in a.split("env:").skip(1) {
+                            v.env
+                                .insert(rest.split('}').next().unwrap().into(), "set".into());
+                        }
+                    }
+                    let got = fill_argv(m, template, &v);
+                    if template[at] == "{prompt}"
+                        && (at == 0 || !template[at - 1].starts_with("--"))
+                    {
+                        // The separator sits immediately before the brief,
+                        // and the brief is one argument, not split or
+                        // rewritten.
+                        let i = got
+                            .iter()
+                            .rposition(|a| a == brief)
+                            .unwrap_or_else(|| panic!("{}: {brief:?} not in {got:?}", m.id));
+                        assert_eq!(got[i - 1], "--", "{}: {brief:?} in {got:?}", m.id);
+                        // For the brief `--` itself the separator and the
+                        // brief are two identical arguments, in that order.
+                        let expected = if brief == "--" { 2 } else { 1 };
+                        assert_eq!(got.iter().filter(|a| *a == brief).count(), expected);
+                    } else {
+                        // Embedded in a flag (`--prompt={prompt}`) or the
+                        // value of a flag: still exactly one argument
+                        // carrying the brief verbatim.
+                        let filled = v.fill(&template[at]).unwrap();
+                        assert!(filled.contains(brief), "{}: {filled:?}", m.id);
+                        assert_eq!(
+                            got.iter().filter(|a| **a == filled).count(),
+                            1,
+                            "{}: {brief:?} in {got:?}",
+                            m.id
+                        );
+                    }
+                }
+                // A plain brief is unchanged: no `--` is added.
+                let mut v = vars(Some("p/model"), Some("high"));
+                v.prompt = Some("do it".into());
+                v.prompt_file = Some("PROMPT_FILE".into());
+                v.worker_dir = Some("/w/tools".into());
+                v.agent_session = Some("ses_1".into());
+                for a in m.launch.optional.iter().flatten() {
+                    for rest in a.split("env:").skip(1) {
+                        v.env
+                            .insert(rest.split('}').next().unwrap().into(), "set".into());
+                    }
+                }
+                let got = fill_argv(m, template, &v);
+                assert!(
+                    !got.iter().any(|a| a == "--"),
+                    "{}: plain brief got a separator: {got:?}",
+                    m.id
+                );
+            }
+        }
+        assert!(checked >= 10, "only {checked} commands take the prompt");
     }
 
     /// An effort is the model's variant, named after `#` in `--model`

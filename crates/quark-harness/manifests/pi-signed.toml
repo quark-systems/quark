@@ -15,6 +15,7 @@ discovery = "pi-signed --list-models"
 catalog = ["pi-signed", "--list-models"]
 catalog_format = "table"
 
+# A brief starting with a dash goes out after `--` (quark_harness::launch::fill_argv), so it is not read as an option.
 [launch]
 argv = ["pi-signed", "{prompt}"]
 # A worker loads Quark's extension: Pi has no MCP client, so it registers

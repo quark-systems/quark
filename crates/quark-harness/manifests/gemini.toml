@@ -12,6 +12,7 @@ install_hint = "npm install -g @google/gemini-cli"
 selection = "free_form"
 discovery = "the /model dialog in Gemini CLI"
 
+# A brief starting with a dash goes out after `--` (quark_harness::launch::fill_argv), so it is not read as an option.
 [launch]
 argv = ["gemini", "-y", "{prompt}"]
 optional = [["--model", "{model}"]]

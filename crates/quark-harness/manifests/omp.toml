@@ -15,6 +15,7 @@ discovery = "omp models"
 catalog = ["omp", "models", "--json"]
 catalog_format = "json"
 
+# A brief starting with a dash goes out after `--` (quark_harness::launch::fill_argv), so it is not read as an option.
 [launch]
 argv = ["omp", "--auto-approve", "--cwd", "{cwd}", "{prompt}"]
 optional = [["--model", "{model}"], ["--thinking", "{effort}"]]

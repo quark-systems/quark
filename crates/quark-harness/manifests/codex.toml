@@ -20,6 +20,7 @@ catalog_format = "json"
 # bypassed, and the brief on the command line does not answer it. The
 # worktree is Quark's own, so it is trusted for this run only: an override,
 # so the person's `config.toml` is left alone.
+# A brief starting with a dash goes out after `--` (quark_harness::launch::fill_argv), so it is not read as an option.
 [launch]
 argv = ["codex", "--dangerously-bypass-approvals-and-sandbox", "-c", "projects={ {cwd_toml} = { trust_level = \"trusted\" } }", "{prompt}"]
 # A key account (an OpenAI API key, e.g. a person's own on Quark Cloud): Codex

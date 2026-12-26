@@ -13,6 +13,7 @@ install_hint = "Install Grok Build and put `grok` on PATH"
 selection = "free_form"
 discovery = "grok models"
 
+# A brief starting with a dash goes out after `--` (quark_harness::launch::fill_argv), so it is not read as an option.
 [launch]
 argv = ["grok", "--always-approve", "{prompt}"]
 optional = [["--model", "{model}"], ["--reasoning-effort", "{effort}"]]
