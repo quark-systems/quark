@@ -1,9 +1,9 @@
 name: iOS TestFlight
 
 # Builds the iPhone and iPad app from main, signs it for the App Store and, with `upload`,
-# sends it to TestFlight. Uses the `release` environment's App Store Connect key, which must
-# have the Admin role: Apple keeps the distribution certificate and signs with it only for
-# those. docs/development/releasing.md has the one-time setup.
+# sends it to TestFlight. Uses the `release` environment's APP_STORE_API_KEY (+ _ID), an App
+# Store Connect key with the Admin role: Apple keeps the distribution certificate and signs
+# with it only for those. docs/development/releasing.md has the one-time setup.
 on:
   workflow_dispatch:
     inputs:
@@ -38,12 +38,13 @@ jobs:
             CODE_SIGNING_ALLOWED=NO 2>&1 | grep -E "(error|warning):|ARCHIVE"
       - name: Sign
         env:
-          KEY: ${{ secrets.APPLE_API_KEY }}
-          KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          KEY: ${{ secrets.APP_STORE_API_KEY }}
+          KEY_ID: ${{ secrets.APP_STORE_API_KEY_ID }}
           ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           TEAM: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           # Where altool looks for it, too.
+          [ -n "$KEY" ] && [ -n "$KEY_ID" ] || { echo "::error::the release environment has no APP_STORE_API_KEY and APP_STORE_API_KEY_ID"; exit 1; }
           mkdir -p ~/.appstoreconnect/private_keys
           key=~/.appstoreconnect/private_keys/"AuthKey_$KEY_ID.p8"
           (umask 077; printf '%s\n' "$KEY" > "$key")
@@ -68,7 +69,7 @@ jobs:
       - name: Upload
         if: inputs.upload
         env:
-          KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          KEY_ID: ${{ secrets.APP_STORE_API_KEY_ID }}
           ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: xcrun altool --upload-app -f "$RUNNER_TEMP/export/Quark.ipa" -t ios --apiKey "$KEY_ID" --apiIssuer "$ISSUER"
       - if: always()
