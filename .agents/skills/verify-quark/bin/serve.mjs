@@ -60,7 +60,7 @@ const blocked=u=>{const e=new Error("quark-verify: blocked a request to "+u+" (n
 try{const q=new URLSearchParams(location.search);const d=q.get("daemon");
 if(!d||!ALLOWED.has(new URL(d).origin)){q.set("daemon",location.origin);history.replaceState(null,"",location.pathname+"?"+q+location.hash);}}catch{}
 const origFetch=window.fetch.bind(window);
-window.fetch=(u,o)=>{const url=typeof u==="string"?u:u&&u.url;if(url&&!ok(url))return Promise.reject(blocked(url));return origFetch(u,o);};
+window.fetch=(u,o)=>{const url=typeof u==="string"?u:(u&&u.url)||String(u);if(url&&!ok(url))return Promise.reject(blocked(url));return origFetch(u,o);};
 const origOpen=XMLHttpRequest.prototype.open;
 XMLHttpRequest.prototype.open=function(m,u){if(u&&!ok(u))throw blocked(u);return origOpen.apply(this,arguments);};
 const OrigWS=window.WebSocket;

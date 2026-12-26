@@ -112,6 +112,14 @@ try {
         try { await fetch(u + "/v1/health"); return "reached"; } catch (e) { return String(e.name || e.message); }
       }, otherUrl);
       check("page fetch to another quarkd is refused", fetchOther !== "reached", fetchOther);
+      const fetchOtherUrlObj = await page.evaluate(async (u) => {
+        try { await fetch(new URL(u + "/v1/health")); return "reached"; } catch (e) { return String(e.name || e.message); }
+      }, otherUrl);
+      check("page fetch(new URL(...)) to another quarkd is refused", fetchOtherUrlObj !== "reached", fetchOtherUrlObj);
+      const fetchOwnUrlObj = await page.evaluate(async (u) => {
+        const r = await fetch(new URL(u + "/v1/health")); return r.ok ? (await r.json()).from : "not-ok";
+      }, appUrl);
+      check("page fetch(new URL(...)) to its own app server works", fetchOwnUrlObj === "run", String(fetchOwnUrlObj));
       const fetchOwn = await page.evaluate(async (u) => {
         const r = await fetch(u + "/v1/health"); return r.ok ? (await r.json()).from : "not-ok";
       }, appUrl);

@@ -158,12 +158,22 @@ EOF
     {
       echo '#!/usr/bin/env bash'
       # Isolation from the launching shell: the daemon (and the harnesses
-      # it starts) must not pick up the person's own home, connection
-      # config or credentials. --env lines below still win, so an
-      # explicit setting is the only way back in.
+      # it starts) must not pick up the person's own connection config or
+      # credentials. --env lines below still win, so an explicit setting
+      # is the only way back in.
       printf 'unset GH_TOKEN GITHUB_TOKEN QUARK_GITHUB_API QUARK_LINEAR_API BOXD_API_KEY QUARK_AWS_CREDENTIALS_PORT QUARK_CONNECTIONS_DIR\n'
       printf 'unset ANTHROPIC_API_KEY OPENAI_API_KEY AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN\n'
-      printf 'export HOME=%q\n' "$home"
+      # QUARK_HOME is always the run's own, so Quark's own state (its
+      # --home, user config.yaml/dispatch.yaml, placeholder logins) never
+      # reads the person's ~/.quark. HOME is the run's own too, except for
+      # a native engine with real harnesses: a real harness (OpenCode,
+      # Claude Code, ...) finds its sign-in and configuration under the
+      # caller's HOME, and without it the run cannot work at all.
+      if [ "$engine" = native ] && [ "$harness" = real ]; then
+        printf '# native + real harnesses: keep the caller'"'"'s HOME for sign-in/config\n'
+      else
+        printf 'export HOME=%q\n' "$home"
+      fi
       printf 'export QUARK_HOME=%q\n' "$home"
       if [ "$harness" = fake ]; then
         mkdir -p "$inst/fakebin"
