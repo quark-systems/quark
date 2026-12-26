@@ -13,9 +13,13 @@
 // carries output one way and keys and sizes the other.
 import { api, ApiError, b64ToBytes, NotAvailable, ShellFrame, shellStreamPath, socketTo, Terminal, TerminalOutput, utf8ToB64 } from "./api";
 import { getState, onOutput } from "./store";
+import { loadPart } from "./parts";
 import { keepScrollback } from "./term/repaint";
 import { AdapterOptions, TermAdapter, TERM_FONT } from "./term/types";
 import { cssVar } from "./theme";
+// Here and not beside the emulator, which loads on demand: a style sheet that failed to load then
+// is not asked for again.
+import "@xterm/xterm/css/xterm.css";
 
 /** xterm.js DOM renderer on Linux until WebGL is measured on a GPU (ADR-3); WebGL elsewhere. */
 export function defaultRenderer(): string {
@@ -51,6 +55,9 @@ export type TermSource = "events" | "shell";
 const SHELL_TRIES = 5;
 const SHELL_RETRY_MS = 1000;
 
+/** How long one step of opening a terminal may take before it says so. */
+const STEP_MS = 30_000;
+
 const terms = new Map<string, TermHandle>();
 
 export function getTerm(id: string, source: TermSource = "events"): TermHandle {
@@ -60,13 +67,45 @@ export function getTerm(id: string, source: TermSource = "events"): TermHandle {
   host.className = "term-host";
   h = { id, host, adapter: null, status: "connecting", info: null, error: null, onStatus: new Set(), unsub: null, typing: source === "shell" };
   terms.set(id, h);
-  void (source === "shell" ? openShell(h) : open(h));
+  void (source === "shell" ? openShell(h) : open(h)).catch((e) => openFailed(h, e));
   return h;
+}
+
+/** Whatever kept a terminal from opening shows on it, with Retry, instead of "connecting…" for ever. */
+function openFailed(h: TermHandle, e: unknown) {
+  if (terms.get(h.id) !== h) return; // dropped while opening
+  console.warn("terminal failed to open", e);
+  h.unsub?.();
+  if (e instanceof ApiError && e.status === 404) setStatus(h, "none", "This terminal has ended.");
+  else setStatus(h, "error", String((e as Error)?.message ?? e));
+}
+
+/** `step`, or an error when it takes too long: a request nothing answers never ends by itself. */
+function inTime<T>(step: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const late = new Promise<never>((_, reject) => {
+    const wait = () => {
+      timer = setTimeout(() => {
+        // While a snapshot is being saved, requests wait for it and then go through.
+        if (getState().saving) wait();
+        else reject(new Error("Quark took too long to answer."));
+      }, STEP_MS);
+    };
+    wait();
+  });
+  return Promise.race([step, late]).finally(() => clearTimeout(timer));
+}
+
+const loadXterm = () => inTime(loadPart(() => import("./term/xterm"), "createXterm"));
+
+/** Frees an emulator, its renderer and its listeners. */
+function dispose(a: TermAdapter | null) {
+  (a?.raw() as { dispose?: () => void } | undefined)?.dispose?.();
 }
 
 /** A shell: xterm fed by the shell's own stream; keys and sizes go back on it. */
 async function openShell(h: TermHandle) {
-  const { createXterm } = await import("./term/xterm");
+  const createXterm = await loadXterm();
   // Keys typed while the stream is away (it comes back by itself, below) go out when it is back.
   let unsent: string[] = [];
   let live = false;
@@ -88,20 +127,25 @@ async function openShell(h: TermHandle) {
   });
   await whenAttached(h.host);
   await adapter.open(h.host);
-  if (!terms.has(h.id)) return; // dropped while opening
+  if (terms.get(h.id) !== h) return dispose(adapter); // dropped while opening
   let ended = false;
   let opened = false;
   let tries = 0;
   // A snapshot of the Cluster cuts the stream for some seconds; the shell itself goes on.
   const again = (why: string) => {
-    if (!getState().saving && (!opened || ++tries > SHELL_TRIES)) { unsent = []; setStatus(h, "error", why); return; }
+    if (!getState().saving && (!opened || ++tries > SHELL_TRIES)) {
+      unsent = [];
+      if (!opened) dispose(adapter);
+      setStatus(h, "error", why);
+      return;
+    }
     setStatus(h, "connecting");
     setTimeout(() => { if (terms.get(h.id) === h) void connect(); }, SHELL_RETRY_MS);
   };
   const connect = async () => {
     let socket: WebSocket;
     try {
-      const to = await socketTo(shellStreamPath(h.id));
+      const to = await inTime(socketTo(shellStreamPath(h.id)));
       if (terms.get(h.id) !== h) return; // dropped meanwhile
       socket = new WebSocket(to.url, to.protocols);
     } catch (e) {
@@ -109,9 +153,16 @@ async function openShell(h: TermHandle) {
       return;
     }
     h.socket = socket;
+    const late = setTimeout(() => {
+      if (h.socket !== socket) return;
+      h.socket = null;
+      socket.close();
+      again("Quark took too long to answer.");
+    }, STEP_MS);
     socket.onmessage = (m) => {
       let f: ShellFrame;
       try { f = JSON.parse(String(m.data)); } catch { return; }
+      clearTimeout(late);
       if (f.type === "snapshot") {
         applyChunk(adapter, { terminal_id: h.id, role: "shell", kind: "snapshot", data_b64: f.data_b64, cols: f.cols, rows: f.rows });
         h.adapter = adapter;
@@ -131,6 +182,7 @@ async function openShell(h: TermHandle) {
       }
     };
     socket.onclose = () => {
+      clearTimeout(late);
       if (h.socket !== socket || ended || !terms.has(h.id)) return;
       live = false;
       again("The connection to this shell closed.");
@@ -173,8 +225,9 @@ async function open(h: TermHandle) {
 
   let info: Terminal;
   try {
-    info = await api.terminal(h.id);
+    info = await inTime(api.terminal(h.id));
   } catch (e) {
+    if (terms.get(h.id) !== h) return; // dropped meanwhile
     h.unsub?.();
     if (e instanceof NotAvailable) setStatus(h, "unavailable", "Live terminals are not available from this daemon yet");
     else if (e instanceof ApiError && e.code === "unavailable") setStatus(h, "unavailable", "The daemon cannot reach tmux, so live terminals are off");
@@ -184,7 +237,7 @@ async function open(h: TermHandle) {
   }
   h.info = info;
 
-  const { createXterm } = await import("./term/xterm");
+  const createXterm = await loadXterm();
   const opts: AdapterOptions = {
     cols: info.cols || 120, rows: info.rows || 36, fontFamily: cssVar("--font-terminal") || TERM_FONT, fontSize: 13, lineHeight: 1.15,
     renderer: defaultRenderer(),
@@ -199,17 +252,17 @@ async function open(h: TermHandle) {
   });
   // xterm measures fonts on open, so wait for the host to be in the document.
   await whenAttached(h.host);
-  await adapter.open(h.host);
-
   try {
-    const snap = await api.terminalSnapshot(h.id);
+    await adapter.open(h.host);
+    // Without the snapshot the terminal would stay blank until the agent next draws.
+    const snap = await inTime(api.terminalSnapshot(h.id));
     applyChunk(adapter, snap.payload);
     minSeq = snap.seq;
   } catch (e) {
-    // No snapshot: show whatever streams from here on.
-    console.warn("terminal snapshot failed", e);
-    minSeq = 0;
+    dispose(adapter);
+    throw e;
   }
+  if (terms.get(h.id) !== h) return dispose(adapter); // dropped while opening
   for (const c of pending.splice(0)) if (c.seq > minSeq) { applyChunk(adapter, c.chunk); minSeq = c.seq; }
   h.adapter = adapter;
   adapter.setInput(h.typing);
@@ -242,7 +295,7 @@ export function resetTerm(id: string) {
   h.socket = null;
   socket?.close();
   h.host.remove();
-  (h.adapter?.raw() as { dispose?: () => void } | undefined)?.dispose?.();
+  dispose(h.adapter);
 }
 
 /** A live terminal's text, or null before it is open; for the end-to-end tests. */

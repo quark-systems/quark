@@ -18,6 +18,11 @@ page lists every merged pull request.
 ### Fixed
 
 - A worker on a worker host whose harness could not be set up there no longer starts anyway and lands on trust and onboarding screens. The launch fails with the cause instead, and a relaunch works once the host is healthy.
+- A tab left open across a Quark update no longer shows a blank terminal stuck on "connecting…". It says Quark was
+  updated and offers a reload, which keeps the text in message boxes. A terminal that fails to open for any other reason
+  shows why, with a Retry that works, in the terminal drawer too. A diagram whose code didn't load says so instead of
+  "does not parse".
+- The unsent message in a side chat is kept when you leave it or reload.
 - QuarkBar notices when its live connection has gone quiet, and reconnects.
 - Project secrets, account API keys and project tokens can be saved when Quark runs on Linux, also hosted. They go to
   the system keyring when it is unlocked, otherwise to a sealed file in Quark's home, and the app shows where each one

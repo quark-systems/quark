@@ -21,6 +21,7 @@ import { CostPanel } from "../components/CostPanel";
 import { SteerTrail } from "../components/SteerTrail";
 import { screenPrompt, ScreenPrompt } from "../screenPrompt";
 import { ScreenPromptCard } from "../components/ScreenPromptCard";
+import { TerminalFailed } from "../components/TerminalFailed";
 import { Transcript } from "../components/transcript";
 import { WhyThisAgent } from "../components/WhyThisAgent";
 import { WorkerBrief } from "../components/WorkerBrief";
@@ -369,11 +370,12 @@ function TerminalPanel({ taskId, taskState, parkedAt }: { taskId: string; taskSt
   const h = useMemo(() => getTerm(taskId), [taskId, gen]);
   const status = useTermStatus(h);
   const body = useRef<HTMLDivElement>(null);
+  const retry = () => { resetTerm(taskId); setGen((g) => g + 1); };
 
   // A task with no terminal gets one when its worker starts: look again
   // whenever its state changes, or it is parked or woken.
   useEffect(() => {
-    if (h.status === "none") { resetTerm(taskId); setGen((g) => g + 1); }
+    if (h.status === "none") retry();
   }, [taskState, parkedAt]);
 
   // A parked worker was stopped while it waited: opening its terminal wakes
@@ -412,10 +414,10 @@ function TerminalPanel({ taskId, taskState, parkedAt }: { taskId: string; taskSt
           </button>
         ))}
         {status === "connecting" && <span className="faint">connecting…</span>}
-        {status === "error" && (
+        {status === "error" && h.adapter && (
           <>
             <span className="bad ellipsis" title={h.error ?? ""}>{h.error}</span>
-            <button className="btn small" onClick={() => { resetTerm(taskId); setGen((g) => g + 1); }}>Retry</button>
+            <button className="btn small" onClick={retry}>Retry</button>
           </>
         )}
       </div>
@@ -424,6 +426,8 @@ function TerminalPanel({ taskId, taskState, parkedAt }: { taskId: string; taskSt
         <div className="unavailable" data-testid="no-terminal"><div className="u-title">{h.error}</div></div>
       ) : status === "unavailable" ? (
         <div className="unavailable"><div className="u-title">{h.error}</div></div>
+      ) : status === "error" && !h.adapter ? (
+        <TerminalFailed h={h} onRetry={retry} />
       ) : (
         <div className="pane-body" ref={body} />
       )}

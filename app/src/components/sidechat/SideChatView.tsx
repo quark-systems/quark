@@ -8,6 +8,7 @@ import {
 } from "../../api";
 import { go, href } from "../../nav";
 import { putSideChat, setIssueSeed, useStore } from "../../store";
+import { useDraft } from "../../drafts";
 import { ago } from "../../util";
 import { useLabels } from "../../persona";
 import {
@@ -64,7 +65,7 @@ export function SideChatView({ pid, id }: { pid: string; id: string }) {
   const { detail, missing, reload } = useSideChat(id);
   const live = useLiveAnswer(id, detail?.chat.state === "busy");
   const l = useLabels(pid);
-  const [text, setText] = useState("");
+  const [text, setText] = useDraft(`side-chat:${id}`);
   const [err, setErr] = useState<string | null>(null);
   const [drafting, setDrafting] = useState(false);
   const end = useRef<HTMLDivElement>(null);
