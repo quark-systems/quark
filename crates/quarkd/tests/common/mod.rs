@@ -30,7 +30,7 @@ pub fn test_home() -> tempfile::TempDir {
         .prefix(TEST_HOME_PREFIX)
         .tempdir()
         .unwrap();
-    if let Some(start) = process_start_token(std::process::id()) {
+    if let OwnerState::Running(start) = process_start_token(std::process::id()) {
         // Best effort: without a record the sweep leaves the home
         // alone, which is the safe fallback.
         let _ = write_owner_record_for(dir.path(), std::process::id(), &start);
@@ -72,46 +72,78 @@ fn write_owner_record_for(home: &Path, pid: u32, start: &str) -> std::io::Result
     std::fs::rename(&tmp, home.join(OWNER_FILE))
 }
 
-/// Start-time token for `pid`, or `None` when it cannot be determined.
-/// Linux reads `/proc/<pid>/stat` field 22 (starttime); other Unix
-/// systems use `ps -o lstart=`, which has no `/proc`. A process that
-/// has exited yields `None` in both cases.
-fn process_start_token(pid: u32) -> Option<String> {
-    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        // Fields after the parenthesised comm (field 2) are fields
-        // 3..; starttime is field 22, i.e. index 19 after comm.
-        let after_comm = stat.rsplit_once(')').map(|(_, rest)| rest)?;
-        return after_comm
-            .split_whitespace()
-            .nth(19)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+/// What is known about a process, for the owner check. `Unknown`
+/// (could not find out: `ps` failed to start, `/proc` unreadable) is
+/// deliberately not `Absent`: "could not tell" must never count as
+/// "gone", or a live test run could lose its home.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerState {
+    Running(String),
+    Absent,
+    Unknown,
+}
+
+/// The start-time token for `pid`. Linux reads `/proc/<pid>/stat`
+/// field 22 (starttime); other Unix systems use `ps -o lstart=`,
+/// which has no `/proc`. `ps` runs with `LC_ALL=C TZ=UTC` both when
+/// writing and when reading a record, so the token does not change
+/// with the locale or time zone of whoever asks.
+fn process_start_token(pid: u32) -> OwnerState {
+    if cfg!(target_os = "linux") {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => {
+                // Fields after the parenthesised comm (field 2) are
+                // fields 3..; starttime is field 22, i.e. index 19.
+                return match stat.rsplit_once(')') {
+                    Some((_, rest)) => rest
+                        .split_whitespace()
+                        .nth(19)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| OwnerState::Running(s.to_owned()))
+                        .unwrap_or(OwnerState::Unknown),
+                    None => OwnerState::Unknown,
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return OwnerState::Absent,
+            Err(_) => return OwnerState::Unknown,
+        }
     }
     if cfg!(unix) {
         let out = std::process::Command::new("ps")
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
             .args(["-o", "lstart=", "-p", &pid.to_string()])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let token = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        return (!token.is_empty()).then_some(token);
+            .output();
+        return match out {
+            Ok(out) if out.status.success() => {
+                let token = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if token.is_empty() {
+                    OwnerState::Unknown
+                } else {
+                    OwnerState::Running(token)
+                }
+            }
+            // `ps` exits non-zero for a pid with no process.
+            Ok(_) => OwnerState::Absent,
+            Err(_) => OwnerState::Unknown,
+        };
     }
-    None
+    OwnerState::Unknown
 }
 
 /// Whether a record says its owner is gone: the pid has no process, or
 /// the process now holding the pid started at a different time (pid
-/// reuse). A missing, unreadable or half-written record is *not* gone:
-/// the caller must leave the home alone.
-fn owner_is_gone(content: Option<&str>, start_of: &dyn Fn(u32) -> Option<String>) -> bool {
+/// reuse). A missing, unreadable or half-written record, and
+/// `Unknown` (could not tell), are *not* gone: the caller must leave
+/// the home alone.
+fn owner_is_gone(content: Option<&str>, start_of: &dyn Fn(u32) -> OwnerState) -> bool {
     let Some((pid, start)) = content.and_then(parse_owner_record) else {
         return false;
     };
     match start_of(pid) {
-        None => true,
-        Some(current) => current != start,
+        OwnerState::Absent => true,
+        OwnerState::Running(current) => current != start,
+        OwnerState::Unknown => false,
     }
 }
 
@@ -123,7 +155,7 @@ fn removal_allowed(
     home: &Path,
     temp: &Path,
     read_record: &dyn Fn(&Path) -> Option<String>,
-    start_of: &dyn Fn(u32) -> Option<String>,
+    start_of: &dyn Fn(u32) -> OwnerState,
     is_symlink: &dyn Fn(&Path) -> bool,
     exists: &dyn Fn(&Path) -> bool,
 ) -> bool {
@@ -153,7 +185,7 @@ pub fn dead_owner_dolt_pids(
     current_uid: u32,
     min_age_secs: u64,
     read_record: &dyn Fn(&Path) -> Option<String>,
-    start_of: &dyn Fn(u32) -> Option<String>,
+    start_of: &dyn Fn(u32) -> OwnerState,
     is_symlink: &dyn Fn(&Path) -> bool,
     exists: &dyn Fn(&Path) -> bool,
 ) -> Vec<(u32, PathBuf)> {
@@ -437,6 +469,9 @@ fn sweep_dead_test_homes_once() {
     // Homes whose owner is gone but which a SIGKILL left behind: stop
     // their servers, then remove the home itself.
     sweep_dead_owner_homes(&temp, uid);
+    // Homes whose owner is gone and which have no server left: the ps
+    // sweep above never sees them, so scan the temp folder directly.
+    sweep_serverless_dead_owner_homes(&temp, uid);
 }
 
 fn sweep_dead_owner_homes(temp: &Path, uid: u32) {
@@ -499,6 +534,114 @@ fn sweep_dead_owner_homes(temp: &Path, uid: u32) {
                 &process_start_token,
                 &is_symlink,
                 &Path::exists,
+            )
+        {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+/// Whether a server-less home may be removed: ours (same uid), at
+/// least `min_age_secs` old, and [`removal_allowed`] — prefixed,
+/// directly in `temp`, not a symlink, complete record naming a gone
+/// owner. `Unknown` owner state counts as alive here too.
+#[allow(clippy::too_many_arguments)]
+fn is_stale_serverless_home(
+    home: &Path,
+    temp: &Path,
+    uid: u32,
+    now: std::time::SystemTime,
+    min_age_secs: u64,
+    read_record: &dyn Fn(&Path) -> Option<String>,
+    start_of: &dyn Fn(u32) -> OwnerState,
+    is_symlink: &dyn Fn(&Path) -> bool,
+    exists: &dyn Fn(&Path) -> bool,
+    modified: &dyn Fn(&Path) -> Option<std::time::SystemTime>,
+    uid_of: &dyn Fn(&Path) -> Option<u32>,
+) -> bool {
+    uid_of(home) == Some(uid)
+        && modified(home)
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age.as_secs() >= min_age_secs)
+        && removal_allowed(home, temp, read_record, start_of, is_symlink, exists)
+}
+
+/// Direct entries of `temp` that are stale server-less dead-owner
+/// homes, in the order given. Only direct entries are ever passed in,
+/// so nothing nested or outside `temp` can be selected.
+#[allow(clippy::too_many_arguments)]
+fn serverless_dead_owner_homes(
+    entries: &[PathBuf],
+    temp: &Path,
+    uid: u32,
+    now: std::time::SystemTime,
+    min_age_secs: u64,
+    read_record: &dyn Fn(&Path) -> Option<String>,
+    start_of: &dyn Fn(u32) -> OwnerState,
+    is_symlink: &dyn Fn(&Path) -> bool,
+    exists: &dyn Fn(&Path) -> bool,
+    modified: &dyn Fn(&Path) -> Option<std::time::SystemTime>,
+    uid_of: &dyn Fn(&Path) -> Option<u32>,
+) -> Vec<PathBuf> {
+    entries
+        .iter()
+        .filter(|home| {
+            is_stale_serverless_home(
+                home,
+                temp,
+                uid,
+                now,
+                min_age_secs,
+                read_record,
+                start_of,
+                is_symlink,
+                exists,
+                modified,
+                uid_of,
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+fn sweep_serverless_dead_owner_homes(temp: &Path, uid: u32) {
+    use std::os::unix::fs::MetadataExt;
+    let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let uid_of = |path: &Path| std::fs::metadata(path).ok().map(|m| m.uid());
+    let Ok(read) = std::fs::read_dir(temp) else {
+        return;
+    };
+    let entries: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
+    let now = std::time::SystemTime::now();
+    for home in serverless_dead_owner_homes(
+        &entries,
+        temp,
+        uid,
+        now,
+        SWEEP_MIN_AGE_SECS,
+        &read_owner_record,
+        &process_start_token,
+        &is_symlink,
+        &Path::exists,
+        &modified,
+        &uid_of,
+    ) {
+        // Re-check just before deleting, and make sure no server has
+        // appeared under the home since the scan.
+        if !live_dolt_pids(&home).is_empty()
+            || !is_stale_serverless_home(
+                &home,
+                temp,
+                uid,
+                std::time::SystemTime::now(),
+                SWEEP_MIN_AGE_SECS,
+                &read_owner_record,
+                &process_start_token,
+                &is_symlink,
+                &Path::exists,
+                &modified,
+                &uid_of,
             )
         {
             continue;
@@ -606,13 +749,17 @@ mod tests {
     }
 
     // Fake process table: pid -> start token, for the dead-owner tests.
-    fn fake_start_of<'a>(table: &'a [(u32, &'a str)]) -> impl Fn(u32) -> Option<String> + 'a {
-        move |pid| {
-            table
-                .iter()
-                .find(|(p, _)| *p == pid)
-                .map(|(_, s)| (*s).to_owned())
+    /// Fake process table: pid -> start token. Pids not in the table
+    /// are `Absent`; use `fake_start_of_unknown` for `Unknown`.
+    fn fake_start_of<'a>(table: &'a [(u32, &'a str)]) -> impl Fn(u32) -> OwnerState + 'a {
+        move |pid| match table.iter().find(|(p, _)| *p == pid) {
+            Some((_, s)) => OwnerState::Running((*s).to_owned()),
+            None => OwnerState::Absent,
         }
+    }
+
+    fn fake_start_of_unknown(_pid: u32) -> OwnerState {
+        OwnerState::Unknown
     }
 
     fn fake_read<'a>(records: &'a [(PathBuf, String)]) -> impl Fn(&Path) -> Option<String> + 'a {
@@ -764,6 +911,129 @@ mod tests {
             Some((4242, "777".to_owned()))
         );
         assert!(!dir.path().join(".quarkd-test-owner.tmp-4242").exists());
+    }
+
+    #[test]
+    fn owner_is_gone_needs_a_definitive_answer() {
+        let record = Some("999\n111\n".to_owned());
+        // Running with the recorded start: alive.
+        assert!(!owner_is_gone(
+            record.as_deref(),
+            &fake_start_of(&[(999, "111")])
+        ));
+        // Running with another start: pid reused, owner gone.
+        assert!(owner_is_gone(
+            record.as_deref(),
+            &fake_start_of(&[(999, "222")])
+        ));
+        // No such process: gone.
+        assert!(owner_is_gone(
+            record.as_deref(),
+            &fake_start_of(&[(1, "111")])
+        ));
+        // Could not tell: alive, never gone.
+        assert!(!owner_is_gone(record.as_deref(), &fake_start_of_unknown));
+        // No record: alive.
+        assert!(!owner_is_gone(None, &fake_start_of(&[])));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_start_token_distinguishes_running_from_absent() {
+        assert!(matches!(
+            process_start_token(std::process::id()),
+            OwnerState::Running(_)
+        ));
+        assert_eq!(process_start_token(u32::MAX), OwnerState::Absent);
+    }
+
+    #[test]
+    fn serverless_sweep_picks_only_old_dead_owner_homes() {
+        let temp = Path::new("/tmp");
+        let now = std::time::SystemTime::now();
+        let old = now - Duration::from_secs(600);
+        let young = now - Duration::from_secs(60);
+        let home = |name: &str| PathBuf::from(format!("/tmp/{name}"));
+        let entries = vec![
+            home("quarkd-test-home-old-dead"),
+            home("quarkd-test-home-young-dead"),
+            home("quarkd-test-home-old-alive"),
+            home("quarkd-test-home-old-norecord"),
+            home("quarkd-test-home-old-link"),
+            home("quarkd-test-home-old-otheruid"),
+            PathBuf::from("/home/u/quarkd-test-home-outside"),
+            home("plain"),
+        ];
+        let records = vec![
+            (
+                home("quarkd-test-home-old-dead").join(OWNER_FILE),
+                owner_record_content(999, "111"),
+            ),
+            (
+                home("quarkd-test-home-young-dead").join(OWNER_FILE),
+                owner_record_content(998, "111"),
+            ),
+            (
+                home("quarkd-test-home-old-alive").join(OWNER_FILE),
+                owner_record_content(997, "111"),
+            ),
+            (
+                home("quarkd-test-home-old-link").join(OWNER_FILE),
+                owner_record_content(996, "111"),
+            ),
+            (
+                home("quarkd-test-home-old-otheruid").join(OWNER_FILE),
+                owner_record_content(995, "111"),
+            ),
+        ];
+        // 997 alive with matching start; the rest absent.
+        let starts = [(997, "111")];
+        let modified = |path: &Path| {
+            if path == home("quarkd-test-home-young-dead") {
+                Some(young)
+            } else {
+                Some(old)
+            }
+        };
+        let uid_of = |path: &Path| {
+            if path == home("quarkd-test-home-old-otheruid") {
+                Some(2000)
+            } else {
+                Some(1000)
+            }
+        };
+        let is_link = |path: &Path| path == home("quarkd-test-home-old-link");
+        assert_eq!(
+            serverless_dead_owner_homes(
+                &entries,
+                temp,
+                1000,
+                now,
+                300,
+                &fake_read(&records),
+                &fake_start_of(&starts),
+                &is_link,
+                &|_| true,
+                &modified,
+                &uid_of,
+            ),
+            vec![home("quarkd-test-home-old-dead")]
+        );
+        // With an unknown owner state, even the dead-owner home stays.
+        assert!(serverless_dead_owner_homes(
+            &entries,
+            temp,
+            1000,
+            now,
+            300,
+            &fake_read(&records),
+            &fake_start_of_unknown,
+            &is_link,
+            &|_| true,
+            &modified,
+            &uid_of,
+        )
+        .is_empty());
     }
 
     #[test]
