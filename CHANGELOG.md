@@ -26,6 +26,7 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Waking or recovering an OpenCode worker no longer starts a new conversation when the session check merely cannot tell — a locked or unreadable database, or a lost link. Quark asks again on later ticks for about a minute, resuming the same conversation if it becomes readable, and only then starts fresh, saying so in the task's log. Opening a paused worker's terminal is remembered, so ticks carry it through the wait. A session that is gone, or a relay too old to answer, still starts fresh at once.
 - OpenCode workers on a worker host no longer lose the host's own `OPENCODE_CONFIG_CONTENT` or `OPENCODE_CONFIG`: Quark first checks, in a session made as the worker's, whether each is set there, and uses the other variable (or neither, when it cannot tell) just as on its own machine.
 
 ### Added

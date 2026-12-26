@@ -234,6 +234,34 @@ struct ExitInfo {
     previous_screen: Option<String>,
 }
 
+/// What the session check says about the previous conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumeState {
+    Resume,
+    Fresh,
+    Unknown,
+}
+
+impl ResumeState {
+    fn of(found: bool) -> Self {
+        if found {
+            Self::Resume
+        } else {
+            Self::Fresh
+        }
+    }
+}
+
+/// A decided launch: resume, or fresh — and whether fresh is because
+/// the session check could not tell after being asked again.
+struct ResumeDecision {
+    resume: bool,
+    unknown: bool,
+    /// A person opened its terminal (now, or while it waited), so the
+    /// note tells the worker to wait for their message.
+    opened: bool,
+}
+
 /// Tunables. [`Config::new`] has the defaults.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -305,6 +333,12 @@ pub struct Config {
     /// parked: stopped, its worktree kept, and woken with its conversation
     /// resumed when it is next sent a message. `None` never parks.
     pub park_after: Option<Duration>,
+    /// How long waking or recovering a worker waits, asking again on
+    /// later ticks, when the session check cannot tell whether its
+    /// conversation still exists, before starting a new conversation.
+    pub session_check_window: Duration,
+    /// How long between two asks while a session check cannot tell.
+    pub session_check_interval: Duration,
     /// Most workers running at once in one Project. A message or relaunch
     /// that would start a finished task's worker again is refused while
     /// this many already run. `None` leaves the count to dispatch.
@@ -335,6 +369,8 @@ impl Config {
             harness_defaults: None,
             consents: None,
             park_after: Some(PARK_AFTER),
+            session_check_window: Duration::from_secs(60),
+            session_check_interval: Duration::from_secs(10),
             max_workers: None,
         }
     }
@@ -342,6 +378,10 @@ impl Config {
 
 /// How long a waiting worker idles before it is parked, by default.
 pub const PARK_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// Most session checks a "cannot tell" must be asked, spread over the
+/// window with no long break, before a new conversation is started.
+const MIN_SESSION_CHECKS: u32 = 3;
 
 /// The per-Project limit on workers running at once, read by
 /// [`Supervisor::check_restartable`] so a message or relaunch that would
@@ -376,6 +416,22 @@ pub trait Conversations: Send + Sync {
     /// says no: `--session` would create a fresh one under that id.
     fn session_exists(&self, _manifest: &HarnessManifest, _session: &str) -> bool {
         false
+    }
+
+    /// [`Self::session_exists`] with "cannot tell" kept apart from
+    /// "absent": waking and recovery ask again when it cannot be told,
+    /// and start fresh at once only on [`quark_harness::opencode::SessionState::Absent`].
+    fn session_state(
+        &self,
+        manifest: &HarnessManifest,
+        session: &str,
+    ) -> quark_harness::opencode::SessionState {
+        use quark_harness::opencode::SessionState;
+        if self.session_exists(manifest, session) {
+            SessionState::Present
+        } else {
+            SessionState::Absent
+        }
     }
 }
 
@@ -3403,6 +3459,9 @@ impl Supervisor {
         let (project, task) = key;
         let w = self.worker(project, task)?;
         let state = self.state(project, task);
+        if state.is_finished() {
+            self.drop_resume_check(project, task, &w).await?;
+        }
         let active = matches!(
             state,
             TaskState::Running | TaskState::NeedsDecision | TaskState::Blocked | TaskState::Paused
@@ -3650,9 +3709,22 @@ impl Supervisor {
             }
         }
         // First, so the conversation is looked for on a host that is there.
-        let on_host = self.retake_host_worktree(project, task, w).await?;
-        self.bring_back_conversation(w).await;
-        let resume = self.resumable(w).await?;
+        // While a "cannot tell" is being asked again, the worktree is
+        // already taken again; only the check itself repeats.
+        let waiting = w.resume_pending().is_some();
+        let mut on_host = waiting;
+        if !waiting {
+            on_host = self.retake_host_worktree(project, task, w).await?;
+            self.bring_back_conversation(w).await;
+        }
+        let Some(decision) = self.resume_decision(project, task, w, false).await? else {
+            return Ok(());
+        };
+        if waiting {
+            on_host = self.retake_host_worktree(project, task, w).await?;
+            self.bring_back_conversation(w).await;
+        }
+        let resume = decision.resume;
         let what = if resume {
             "the same conversation, resumed"
         } else {
@@ -3668,6 +3740,12 @@ impl Supervisor {
                  your worktree was restored from Quark's last checkpoint of it, taken every few \
                  minutes, so the newest changes may be missing: run `git fetch`, compare with \
                  what you pushed, check `git status` and the log, then carry on."
+            );
+        }
+        if decision.unknown {
+            note = format!(
+                "{note} Quark could not tell whether your previous conversation still exists, \
+                 so this is a new session; your worktree still has all of your work."
             );
         }
         match self
@@ -3830,21 +3908,60 @@ impl Supervisor {
         }
         let state = self.state(project, task);
         let waiting = w.undelivered().next().is_some();
+        // A pending check a person opened keeps its worker needed on
+        // ticks, with no message waiting and the task in review.
+        let opened_pending = w.resume_pending().is_some_and(|p| p.opened);
         let needed = opened
+            || opened_pending
             || waiting
             || matches!(
                 state,
                 TaskState::Running | TaskState::Blocked | TaskState::Paused
             );
         if state.is_finished() || !needed {
+            // No longer needed (message withdrawn, task finished): drop
+            // the pending check so the next one starts a fresh window.
+            self.drop_resume_check(project, task, &w).await?;
             return Ok(false);
+        }
+        // Remember an opening in the pending check itself, so ticks
+        // after a restart still carry it.
+        if opened && w.resume_pending().is_some_and(|p| !p.opened) {
+            let generation = w.current.as_ref().unwrap().id.clone();
+            self.record(
+                project,
+                task,
+                SupervisorEvent::ResumeCheck {
+                    generation,
+                    opened: true,
+                },
+            )
+            .await?;
         }
         // A host asleep is woken first, so its conversation can be found,
         // and the task's worktree taken again: a replaced host has lost it.
-        let on_host = self.retake_host_worktree(project, task, &w).await?;
-        self.bring_back_conversation(&w).await;
-        let resume = self.resumable(&w).await?;
+        // While a "cannot tell" is being asked again, the worktree is
+        // already taken again; only the check itself repeats.
+        let retrying = w.resume_pending().is_some();
+        let mut on_host = retrying;
+        if !retrying {
+            on_host = self.retake_host_worktree(project, task, &w).await?;
+            self.bring_back_conversation(&w).await;
+        }
+        let Some(decision) = self.resume_decision(project, task, &w, opened).await? else {
+            return Ok(false);
+        };
+        if retrying {
+            on_host = self.retake_host_worktree(project, task, &w).await?;
+            self.bring_back_conversation(&w).await;
+        }
+        let resume = decision.resume;
         let mut note = String::from("You were stopped while you waited, to free resources. ");
+        if decision.unknown {
+            note.push_str(
+                "Quark could not tell whether your previous conversation still exists, so this is a new session. ",
+            );
+        }
         note.push_str(match (resume, on_host) {
             (true, _) => "This resumes your conversation in the same worktree. ",
             (false, false) => {
@@ -3857,14 +3974,14 @@ impl Supervisor {
                  newest changes may be missing: check `git status` and the log. "
             }
         });
-        note.push_str(match (opened, waiting) {
+        note.push_str(match (decision.opened, waiting) {
             (true, false) => {
                 "A person opened your terminal: wait for their message and do nothing until it \
                  comes."
             }
             _ => "Read what follows and carry on.",
         });
-        tracing::info!(%project, %task, resume, opened, "waking a parked worker");
+        tracing::info!(%project, %task, resume, opened = decision.opened, "waking a parked worker");
         match self
             .launch(project, task, Cause::Wake, Some(&note), None, resume)
             .await
@@ -3927,23 +4044,24 @@ impl Supervisor {
     /// generation's id and proof that id still exists: `--session`
     /// creates a missing session, so resuming a gone one would silently
     /// start a new conversation under the old id. On a worker host the
-    /// host's relay gives that proof from its own OpenCode database;
-    /// an older relay, a "cannot tell", or a check that did not run is
-    /// not proof, so the worker starts fresh (and is not parked, as
-    /// `check_park` only parks what this proves resumable).
-    async fn resumable(&self, w: &Worker) -> Result<bool> {
+    /// host's relay gives that proof from its own OpenCode database; an
+    /// older relay is not proof, so the worker starts fresh at once.
+    /// "Cannot tell" is kept apart: waking and recovery ask again over
+    /// about a minute before starting fresh, and `check_park` only
+    /// parks what this proves resumable.
+    async fn resume_state(&self, w: &Worker) -> Result<ResumeState> {
         let Some(worktree) = &w.worktree else {
-            return Ok(false);
+            return Ok(ResumeState::Fresh);
         };
         let harness = w
             .current
             .as_ref()
             .map_or(&w.assignment.harness, |g| &g.harness);
         let Some(m) = self.manifests.resolve(harness) else {
-            return Ok(false);
+            return Ok(ResumeState::Fresh);
         };
         if !m.launch.can_resume() {
-            return Ok(false);
+            return Ok(ResumeState::Fresh);
         }
         if m.launch.session_id.is_some() {
             let Some(id) = w
@@ -3952,33 +4070,42 @@ impl Supervisor {
                 .filter(|g| g.harness == *harness)
                 .and_then(|g| g.agent_session.as_deref())
             else {
-                return Ok(false);
+                return Ok(ResumeState::Fresh);
             };
             let Some(h) = &w.assignment.host else {
-                return Ok(self
-                    .conversations
-                    .as_ref()
-                    .is_some_and(|c| c.session_exists(m, id)));
+                return Ok(match self.conversations.as_ref() {
+                    Some(c) => match c.session_state(m, id) {
+                        quark_harness::opencode::SessionState::Present => ResumeState::Resume,
+                        quark_harness::opencode::SessionState::Absent => ResumeState::Fresh,
+                        quark_harness::opencode::SessionState::Unknown => ResumeState::Unknown,
+                    },
+                    None => ResumeState::Fresh,
+                });
             };
             let place = || self.hosts.as_ref().and_then(|hs| hs.connected(h));
             let gone = || CoreError::Backend(format!("worker host {h} is not connected"));
             let there = place().ok_or_else(gone)?;
             return match there.opencode_session_exists(id).await {
-                Ok(Some(quark_harness::opencode::SessionState::Present)) => Ok(true),
-                // Absent, cannot tell, or a relay too old to know: fresh.
-                Ok(_) => Ok(false),
+                Ok(Some(quark_harness::opencode::SessionState::Present)) => Ok(ResumeState::Resume),
+                Ok(Some(quark_harness::opencode::SessionState::Absent)) => Ok(ResumeState::Fresh),
+                Ok(Some(quark_harness::opencode::SessionState::Unknown)) => {
+                    Ok(ResumeState::Unknown)
+                }
+                // A relay too old to know the question: fresh at once.
+                Ok(None) => Ok(ResumeState::Fresh),
                 Err(_) if place().is_none() => Err(gone()),
                 Err(e) => {
                     tracing::warn!(task = %w.task, host = %h, error = %e, "could not check the worker's OpenCode session on its host");
-                    Ok(false)
+                    Ok(ResumeState::Unknown)
                 }
             };
         }
-        match &w.assignment.host {
-            None => Ok(self
-                .conversations
-                .as_ref()
-                .is_some_and(|c| c.exists(m, &worktree.path, &w.assignment.env, w.worktree_at))),
+        Ok(match &w.assignment.host {
+            None => ResumeState::of(
+                self.conversations
+                    .as_ref()
+                    .is_some_and(|c| c.exists(m, &worktree.path, &w.assignment.env, w.worktree_at)),
+            ),
             Some(h) => {
                 let place = || self.hosts.as_ref().and_then(|hs| hs.connected(h));
                 let gone = || CoreError::Backend(format!("worker host {h} is not connected"));
@@ -3987,11 +4114,113 @@ impl Supervisor {
                     .has_conversation(m, &worktree.path, w.worktree_at)
                     .await
                 {
-                    Ok(found) => Ok(found),
-                    Err(_) if place().is_none() => Err(gone()),
+                    Ok(found) => ResumeState::of(found),
+                    Err(_) if place().is_none() => return Err(gone()),
                     Err(e) => {
                         tracing::warn!(task = %w.task, host = %h, error = %e, "could not look for the worker's conversation on its host");
-                        Ok(false)
+                        ResumeState::Fresh
+                    }
+                }
+            }
+        })
+    }
+
+    /// [`Self::resume_state`] as a yes/no: only a proven resume parks.
+    async fn resumable(&self, w: &Worker) -> Result<bool> {
+        Ok(matches!(self.resume_state(w).await?, ResumeState::Resume))
+    }
+
+    /// Drop a pending check that is no longer needed, so the next
+    /// check starts a fresh window instead of inheriting a stale one.
+    async fn drop_resume_check(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        w: &Worker,
+    ) -> Result<()> {
+        if let Some(p) = w.resume_pending() {
+            self.record(
+                project,
+                task,
+                SupervisorEvent::ResumeCheckDropped {
+                    generation: p.generation.clone(),
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// The decision to launch with, or `None` to wait for a later tick:
+    /// a "cannot tell" is recorded and asked again over
+    /// [`Config::session_check_window`], on [`Config::session_check_interval`]
+    /// spacing, before a new conversation is started for it. Absent and
+    /// an old relay decide fresh at once; present decides resume at
+    /// once. The wait is a recorded [`SupervisorEvent::ResumeCheck`], so
+    /// a restart of quarkd in the middle keeps the same pending check
+    /// and starts no second worker. A fresh start needs several asks
+    /// spread over the window with no long break: if the last ask is
+    /// longer ago than the window (quarkd was down, or the need went
+    /// away and came back), the window starts again from this ask, so
+    /// one old "cannot tell" never decides fresh at once.
+    async fn resume_decision(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        w: &Worker,
+        opened: bool,
+    ) -> Result<Option<ResumeDecision>> {
+        let was_opened = w.resume_pending().is_some_and(|p| p.opened);
+        let opened = opened || was_opened;
+        let decide = |resume: bool, unknown: bool| ResumeDecision {
+            resume,
+            unknown,
+            opened,
+        };
+        match self.resume_state(w).await? {
+            ResumeState::Resume => Ok(Some(decide(true, false))),
+            ResumeState::Fresh => Ok(Some(decide(false, false))),
+            ResumeState::Unknown => {
+                let Some(generation) = w.current.as_ref().map(|g| g.id.clone()) else {
+                    return Ok(Some(decide(false, false)));
+                };
+                let now = SystemTime::now();
+                let since = |t: SystemTime| now.duration_since(t).unwrap_or_default();
+                match w.resume_pending() {
+                    Some(p) if since(p.last_at) > self.config.session_check_window => {
+                        // A long break: start the window again, fresh.
+                        self.drop_resume_check(project, task, w).await?;
+                        self.record(
+                            project,
+                            task,
+                            SupervisorEvent::ResumeCheck { generation, opened },
+                        )
+                        .await?;
+                        Ok(None)
+                    }
+                    Some(p)
+                        if p.checks >= MIN_SESSION_CHECKS
+                            && since(p.first_at) >= self.config.session_check_window =>
+                    {
+                        if !p.noted {
+                            self.record(
+                                project,
+                                task,
+                                SupervisorEvent::ResumeUnknown { generation },
+                            )
+                            .await?;
+                        }
+                        Ok(Some(decide(false, true)))
+                    }
+                    Some(p) if since(p.last_at) < self.config.session_check_interval => Ok(None),
+                    _ => {
+                        self.record(
+                            project,
+                            task,
+                            SupervisorEvent::ResumeCheck { generation, opened },
+                        )
+                        .await?;
+                        Ok(None)
                     }
                 }
             }

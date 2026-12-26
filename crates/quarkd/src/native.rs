@@ -251,10 +251,18 @@ impl Conversations for Transcripts {
     }
 
     fn session_exists(&self, m: &HarnessManifest, session: &str) -> bool {
+        self.session_state(m, session) == quark_harness::opencode::SessionState::Present
+    }
+
+    fn session_state(
+        &self,
+        m: &HarnessManifest,
+        session: &str,
+    ) -> quark_harness::opencode::SessionState {
         if quark_harness::engine_name(m) != "opencode" {
-            return false;
+            return quark_harness::opencode::SessionState::Absent;
         }
-        quark_harness::opencode::session_exists(&self.opencode_db, session)
+        quark_harness::opencode::session_state(&self.opencode_db, session)
     }
 }
 
