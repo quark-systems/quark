@@ -1859,6 +1859,9 @@ impl Supervisor {
         let Some(g) = w.current.clone().filter(|g| g.exited.is_none()) else {
             return Ok(0);
         };
+        if w.undelivered().next().is_none() {
+            return Ok(0);
+        }
         if self.prompt_on_screen(&(project.clone(), task.clone()), &g.id)
             || self.has_open_permission(project, task)
         {
@@ -1866,6 +1869,18 @@ impl Supervisor {
             // to be answered.
             return Ok(0);
         }
+        // Record anything this worker wrote before this delivery first: a
+        // status-file line is sequenced when it is polled, not when it is
+        // written, so one written before the message but polled after it
+        // would otherwise look like the worker reacting to it.
+        let repo = w.worktree.as_ref().map(|t| t.repo.clone());
+        self.poll_status_file(
+            &(project.clone(), task.clone()),
+            &g,
+            w.assignment.host.clone(),
+            repo,
+        )
+        .await;
         let mut n = 0;
         for s in w.undelivered() {
             // The message is already recorded; a session that just died
@@ -2716,44 +2731,56 @@ impl Supervisor {
             })
             .collect();
         for (key, g, host, repo) in workers {
-            let mut status = {
-                let mut watches = self.watches.lock().unwrap();
-                let watch = watches
-                    .entry(key.clone())
-                    .and_modify(|w| {
-                        if w.generation != g.id {
-                            *w = Watch::new(&key.1, &g, repo.as_deref());
-                        }
-                    })
-                    .or_insert_with(|| Watch::new(&key.1, &g, repo.as_deref()));
-                watch.status.clone()
-            };
-            let before = status.offset();
-            // A worker on a worker host writes its status file there.
-            let polled = match host {
-                None => status.poll(&self.recorder).await,
-                Some(h) => {
-                    let Some(place) = self.hosts.as_ref().and_then(|w| w.connected(&h)) else {
-                        continue;
-                    };
-                    match place.read_from(status.path(), before).await {
-                        Ok(read) => status.poll_read(read, &self.recorder).await,
-                        Err(e) => Err(e),
+            self.poll_status_file(&key, &g, host, repo).await;
+        }
+    }
+
+    /// Poll one worker's status file, recording every complete line past
+    /// its cursor and remembering the new offset.
+    async fn poll_status_file(
+        &self,
+        key: &Key,
+        g: &Generation,
+        host: Option<HostId>,
+        repo: Option<PathBuf>,
+    ) {
+        let mut status = {
+            let mut watches = self.watches.lock().unwrap();
+            let watch = watches
+                .entry(key.clone())
+                .and_modify(|w| {
+                    if w.generation != g.id {
+                        *w = Watch::new(&key.1, g, repo.as_deref());
                     }
+                })
+                .or_insert_with(|| Watch::new(&key.1, g, repo.as_deref()));
+            watch.status.clone()
+        };
+        let before = status.offset();
+        // A worker on a worker host writes its status file there.
+        let polled = match host {
+            None => status.poll(&self.recorder).await,
+            Some(h) => {
+                let Some(place) = self.hosts.as_ref().and_then(|w| w.connected(&h)) else {
+                    return;
+                };
+                match place.read_from(status.path(), before).await {
+                    Ok(read) => status.poll_read(read, &self.recorder).await,
+                    Err(e) => Err(e),
                 }
-            };
-            match polled {
-                Ok(_) => {}
-                Err(e) => tracing::warn!(task = %key.1, error = %e, "reading status file"),
             }
-            if let Some(w) = self.watches.lock().unwrap().get_mut(&key) {
-                if w.generation == g.id {
-                    if status.offset() != before {
-                        w.active_at = Instant::now();
-                        w.stale_reported = false;
-                    }
-                    w.status = status;
+        };
+        match polled {
+            Ok(_) => {}
+            Err(e) => tracing::warn!(task = %key.1, error = %e, "reading status file"),
+        }
+        if let Some(w) = self.watches.lock().unwrap().get_mut(key) {
+            if w.generation == g.id {
+                if status.offset() != before {
+                    w.active_at = Instant::now();
+                    w.stale_reported = false;
                 }
+                w.status = status;
             }
         }
     }
