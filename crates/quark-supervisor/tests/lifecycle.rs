@@ -3309,3 +3309,202 @@ async fn a_message_wakes_the_sleeping_host_of_its_worker() {
     })
     .await;
 }
+
+/// Finish `task` with `trigger` (a `finish*` or `none*` line), then end its
+/// session, leaving the task done with the generation exited.
+async fn finish_and_end(
+    env: &Env,
+    sup: &quark_supervisor::Supervisor,
+    pty: &PtySupervisor,
+    task: &str,
+    trigger: &str,
+) {
+    let (p, t) = ids(task);
+    sup.steer(&p, &t, trigger).await.unwrap();
+    eventually("done", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Done
+    })
+    .await;
+    let g = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
+    let _ = pty.kill(&g.session).await;
+    eventually("exited", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .unwrap()
+            .exited
+            .is_some()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_message_to_a_finished_worker_restarts_it_resumed() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    sup.steer(&p, &t, "none meant").await.unwrap();
+    // The first supervisor is dropped so the restart runs with a
+    // conversation probe that finds one.
+    drop(sup);
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_conversations(Arc::new(Logged));
+    finish_and_end(&env, &sup, &pty, "t1", "none meant again").await;
+    let before = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
+    sup.steer(&p, &t, "one more thing").await.unwrap();
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    let new = worker.current.clone().unwrap();
+    assert_ne!(new.id, before.id);
+    assert_eq!(new.cause, Cause::Relaunch);
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
+    eventually("the resumed worker", async || {
+        let got = received(&env, "t1", &new.id);
+        got.contains(&"args: --continue".to_string())
+            && got.iter().any(|l| l == "- one more thing")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_message_to_a_finished_worker_starts_fresh_without_a_conversation() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    finish_and_end(&env, &sup, &pty, "t1", "none meant").await;
+    let before = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
+    sup.steer(&p, &t, "start again").await.unwrap();
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    let new = worker.current.clone().unwrap();
+    assert_ne!(new.id, before.id);
+    eventually("the fresh worker", async || {
+        let got = received(&env, "t1", &new.id);
+        got.iter().any(|l| l.contains("same worktree"))
+            && got.iter().any(|l| l == "Fix the parser.")
+            && got.iter().any(|l| l == "- start again")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_message_to_a_finished_worker_whose_worktree_is_gone_is_refused() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    // No commit: the worktree lands and is given back on the next tick.
+    finish_and_end(&env, &sup, &pty, "t1", "finish it").await;
+    let before = sup.task(&p, &t).unwrap().1.steers.len();
+    let err = sup.steer(&p, &t, "one more thing").await.unwrap_err();
+    assert!(matches!(err, CoreError::Refused(ref m) if m.contains("worktree")), "{err}");
+    assert_eq!(sup.task(&p, &t).unwrap().1.steers.len(), before);
+}
+
+#[tokio::test]
+async fn a_message_to_a_finished_worker_at_the_worker_limit_is_refused() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let mut config = env.config();
+    config.max_workers = Some(1);
+    let sup = env.supervisor_with(pty.clone(), config).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    finish_and_end(&env, &sup, &pty, "t1", "none meant").await;
+    sup.spawn(env.request("t2")).await.unwrap();
+    let err = sup.steer(&p, &t, "one more thing").await.unwrap_err();
+    assert!(matches!(err, CoreError::Refused(ref m) if m.contains("no room")), "{err}");
+}
+
+#[tokio::test]
+async fn relaunch_restarts_a_finished_task() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    finish_and_end(&env, &sup, &pty, "t1", "none meant").await;
+    let before = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
+    let new = sup
+        .relaunch(&p, &t, quark_supervisor::Relaunch::default())
+        .await
+        .unwrap();
+    assert_ne!(new.id, before.id);
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
+}
+
+#[tokio::test]
+async fn done_with_unpushed_commits_is_asked_to_push_once_then_fails() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    sup.steer(&p, &t, "finish it").await.unwrap();
+    eventually("asked to push", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l.contains("on no remote"))
+    })
+    .await;
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
+    sup.steer(&p, &t, "finish it again").await.unwrap();
+    eventually("failed plainly", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Failed
+    })
+    .await;
+    let (record, _) = sup.task(&p, &t).unwrap();
+    assert_eq!(
+        record.state, TaskState::Failed,
+        "a task that stays unpushed is not marked done"
+    );
+}
+
+#[tokio::test]
+async fn done_with_no_pull_request_meant_finishes_normally() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    sup.steer(&p, &t, "none meant").await.unwrap();
+    eventually("done", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Done
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_message_to_a_merged_task_is_refused() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.complete(&p, &t).await.unwrap();
+    let err = sup.steer(&p, &t, "a late review comment").await.unwrap_err();
+    assert!(matches!(err, CoreError::Refused(ref m) if m.contains("landed")), "{err}");
+}

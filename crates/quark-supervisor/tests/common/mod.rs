@@ -44,6 +44,8 @@ while IFS= read -r line; do
     block*) echo "blocked: waiting on a token" >> "$QUARK_STATUS_FILE" ;;
     resume*) echo "working: back at it" >> "$QUARK_STATUS_FILE" ;;
     ship*) echo "done: PR https://github.com/o/r/pull/7 checks green" >> "$QUARK_STATUS_FILE" ;;
+    finish*) echo "done: finished" >> "$QUARK_STATUS_FILE" ;;
+    none*) echo "done: no pull request is meant; report only" >> "$QUARK_STATUS_FILE" ;;
     commit*) echo x > file.txt && git add file.txt && git commit -qm x ;;
   esac
 done

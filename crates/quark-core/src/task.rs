@@ -85,13 +85,18 @@ impl TaskMachine for ReferenceMachine {
         let next = match (state, event) {
             (S::Unknown, TaskEvent::Queued { .. }) => Some(S::Queued),
             (
+                // `Done` restarts too: a message or relaunch to a finished
+                // task whose worktree is still there starts its worker
+                // again. A merged task's worktree is gone or its work has
+                // landed, and the supervisor refuses those before this.
                 S::Queued
                 | S::Running
                 | S::Blocked
                 | S::Paused
                 | S::Failed
                 | S::Cancelled
-                | S::InReview,
+                | S::InReview
+                | S::Done,
                 TaskEvent::Started { .. },
             ) => Some(S::Running),
             (S::Running, TaskEvent::DecisionNeeded { .. }) => Some(S::NeedsDecision),
@@ -197,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn done_is_terminal() {
+    fn done_is_terminal_except_for_a_restart() {
         let err = run(&[
             TaskEvent::Queued { title: "t".into() },
             TaskEvent::Started {
@@ -207,6 +212,18 @@ mod tests {
             TaskEvent::Cancelled,
         ]);
         assert!(matches!(err, Err(CoreError::IllegalTransition(_))));
+        // A message or relaunch starts a finished task's worker again.
+        let s = run(&[
+            TaskEvent::Queued { title: "t".into() },
+            TaskEvent::Started {
+                generation: "1".into(),
+            },
+            TaskEvent::Completed,
+            TaskEvent::Started {
+                generation: "2".into(),
+            },
+        ]);
+        assert_eq!(s, Ok(TaskState::Running));
     }
 
     #[test]
