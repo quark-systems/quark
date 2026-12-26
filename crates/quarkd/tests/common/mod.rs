@@ -159,9 +159,7 @@ fn test_home_of(config: &str, temp: &Path) -> Option<PathBuf> {
     if parts.next()?.as_os_str() != "beads" {
         return None;
     }
-    if parts.next().is_none() {
-        return None;
-    }
+    let _ = parts.next()?;
     Some(head.join(home_name))
 }
 
@@ -240,7 +238,8 @@ fn sweep_dead_test_homes_once() {
     signal(&stopped, "-TERM");
     for _ in 0..25 {
         std::thread::sleep(Duration::from_millis(200));
-        let still = orphaned_dolt_pids(&ps_table(), &temp, &user, SWEEP_MIN_AGE_SECS, &Path::exists);
+        let still =
+            orphaned_dolt_pids(&ps_table(), &temp, &user, SWEEP_MIN_AGE_SECS, &Path::exists);
         // The home is gone, so `still` only shrinks as servers exit;
         // signal again only the ones that remain.
         let remaining: Vec<u32> = still
