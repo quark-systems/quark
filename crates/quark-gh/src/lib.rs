@@ -993,6 +993,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_rate_limit_is_never_reported_as_a_sign_in_problem() {
+        let _guard = THROTTLE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        reset_holds_for_tests();
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("gh");
