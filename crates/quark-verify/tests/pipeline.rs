@@ -104,6 +104,7 @@ fn target(f: &Fixture, gates: RepoGates) -> PipelineTarget {
         tip: None,
         gates,
         push_rebased: false,
+        on_rebased: None,
     }
 }
 

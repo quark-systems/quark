@@ -108,6 +108,15 @@ impl NativeEngine {
         self
     }
 
+    /// Records each rebase Quark pushes before the push, in the store.
+    pub fn with_rebased_recorder(
+        mut self,
+        recorder: Arc<dyn quark_verify::RebasedRecorder>,
+    ) -> Self {
+        self.verify = self.verify.with_rebased_recorder(recorder);
+        self
+    }
+
     fn dispatch(&self) -> Result<&NativeDispatch, EngineError> {
         self.dispatch
             .as_deref()
@@ -674,6 +683,7 @@ impl EngineAdapter for NativeEngine {
         ws: &WorkspaceRef,
         task: &str,
         head_sha: &str,
+        query: &quark_worktree::checks::LocalWorkQuery,
     ) -> Result<LocalWork, EngineError> {
         let project = project(ws);
         let wanted = task_id(task)?;
@@ -697,7 +707,11 @@ impl EngineAdapter for NativeEngine {
             // host that cannot be asked is a typed HostUnasked error,
             // so the merge hold bounds itself instead of reading
             // "nothing there".
-            return match self.supervisor.local_work_on_host(&worker, head_sha).await {
+            return match self
+                .supervisor
+                .local_work_on_host(&worker, head_sha, query)
+                .await
+            {
                 Ok(Some(work)) => Ok(work),
                 Ok(None) => Err(EngineError::HostUnasked(format!(
                     "worker host could not be asked about head {head_sha}"
@@ -705,7 +719,7 @@ impl EngineAdapter for NativeEngine {
                 Err(e) => Err(engine_error(e)),
             };
         }
-        Ok(quark_worktree::checks::local_work_in(&worktree.path, head_sha).await)
+        Ok(quark_worktree::checks::local_work_with(&worktree.path, head_sha, query).await)
     }
 
     async fn warm_host_local_work(
@@ -713,6 +727,7 @@ impl EngineAdapter for NativeEngine {
         ws: &WorkspaceRef,
         task: &str,
         head_sha: &str,
+        query: &quark_worktree::checks::LocalWorkQuery,
     ) -> Result<Option<LocalWork>, EngineError> {
         let project = project(ws);
         let wanted = task_id(task)?;
@@ -734,7 +749,7 @@ impl EngineAdapter for NativeEngine {
         // a trusted answer for this head.
         match self
             .supervisor
-            .warm_host_local_work(&worker, head_sha)
+            .warm_host_local_work(&worker, head_sha, query)
             .await
         {
             Ok(work) => Ok(work),

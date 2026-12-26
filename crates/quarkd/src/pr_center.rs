@@ -455,8 +455,35 @@ impl PrCenter {
         let Ok((ws, task)) = owner_target(&owner) else {
             return;
         };
-        if let Err(e) = self.engine.warm_host_local_work(&ws, &task, &head).await {
+        let query = self.local_work_query(&owner, &head).await;
+        if let Err(e) = self
+            .engine
+            .warm_host_local_work(&ws, &task, &head, &query)
+            .await
+        {
             tracing::debug!(pr = %target.url, error = %e, "worker host not asked yet");
+        }
+    }
+
+    /// What the local-work check already knows about `head` of
+    /// `owner`'s pull request: heads Quark rebased from, and its base
+    /// branch. A failed read falls back to no knowledge, which is the
+    /// conservative check, not an assumed-clean one.
+    async fn local_work_query(
+        &self,
+        owner: &PrOwner,
+        head: &str,
+    ) -> quark_worktree::checks::LocalWorkQuery {
+        let store = self.store.clone();
+        let (url, head) = (owner.pull_request.url.clone(), head.to_string());
+        let rebased_from = tokio::task::spawn_blocking(move || store.rebased_from(&url, &head))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        quark_worktree::checks::LocalWorkQuery {
+            rebased_from,
+            base: owner.pull_request.base_ref.clone(),
         }
     }
 
@@ -733,7 +760,35 @@ impl PrCenter {
         };
         for owner in stuck {
             let pr = &owner.pull_request;
+            // A head Quark rebased is new to the worker too: say so in
+            // the next message it is already owed, never as its own
+            // wake-up, and never over a head it already knows.
+            let rebase_note = match &pr.head_sha {
+                Some(head) => {
+                    let store = self.store.clone();
+                    let (url, head) = (pr.url.clone(), head.clone());
+                    tokio::task::spawn_blocking(move || store.latest_rebase(&url, &head))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten()
+                        .map(|(from, to)| {
+                            format!(
+                                "Quark rebased this branch from {} to {to} and pushed the \
+                                 rebased head. Your worktree may still be on the old head: \
+                                 fetch and reset it to {to} (git fetch origin {to} && git reset --hard {to}) \
+                                 before building on it, and do not push over {to}.\n\n",
+                                short_sha(&from)
+                            )
+                        })
+                }
+                None => None,
+            };
             for (on, problem, message) in worker_problems(pr) {
+                let message = match &rebase_note {
+                    Some(note) => format!("{note}{message}"),
+                    None => message,
+                };
                 let key = (pr.id.clone(), on, problem);
                 if self.flagged.lock().unwrap().contains(&key) {
                     continue;
@@ -1255,7 +1310,8 @@ impl PrCenter {
         let mut unknown = false;
         let mut host_unasked = false;
         for head in &heads {
-            match self.engine.local_work(&ws, &task, head).await {
+            let query = self.local_work_query(owner, head).await;
+            match self.engine.local_work(&ws, &task, head, &query).await {
                 Ok(work) if work.commits.is_empty() && !work.unknown => {
                     return LeftoversState::Made;
                 }
@@ -1302,8 +1358,9 @@ impl PrCenter {
                             if Some(head.as_str()) == owner.pull_request.head_sha.as_deref() {
                                 continue;
                             }
+                            let query = self.local_work_query(owner, &head).await;
                             if matches!(
-                                self.engine.local_work(&ws, &task, &head).await,
+                                self.engine.local_work(&ws, &task, &head, &query).await,
                                 Ok(work)
                                     if work.commits.is_empty()
                                         && !work.unknown
@@ -1373,7 +1430,8 @@ impl PrCenter {
             }
         }
         if let Some(head) = pr.head_sha.as_deref() {
-            match self.engine.local_work(&ws, &task, head).await {
+            let query = self.local_work_query(owner, head).await;
+            match self.engine.local_work(&ws, &task, head, &query).await {
                 Ok(work) => {
                     for c in work.commits {
                         found.blocking.push(format!(
@@ -1441,6 +1499,11 @@ fn retry_wait(after: Duration, tries: u32) -> Duration {
     after
         .saturating_mul(1 << tries.saturating_sub(1).min(16))
         .min(RETRY_MAX)
+}
+
+/// A commit id cut to a readable length for a message.
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(12).collect()
 }
 
 /// The first line of `text`, cut to a readable length for a hold reason.

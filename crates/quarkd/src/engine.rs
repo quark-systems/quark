@@ -663,6 +663,7 @@ pub trait EngineAdapter: Send + Sync {
         _ws: &WorkspaceRef,
         _task_id: &str,
         _head_sha: &str,
+        _query: &quark_worktree::checks::LocalWorkQuery,
     ) -> Result<LocalWork, EngineError> {
         Ok(LocalWork::default())
     }
@@ -676,6 +677,7 @@ pub trait EngineAdapter: Send + Sync {
         _ws: &WorkspaceRef,
         _task_id: &str,
         _head_sha: &str,
+        _query: &quark_worktree::checks::LocalWorkQuery,
     ) -> Result<Option<LocalWork>, EngineError> {
         Ok(None)
     }
@@ -1886,6 +1888,7 @@ impl EngineAdapter for StubEngine {
         _ws: &WorkspaceRef,
         task_id: &str,
         head_sha: &str,
+        _query: &quark_worktree::checks::LocalWorkQuery,
     ) -> Result<Option<LocalWork>, EngineError> {
         if self
             .local_work_unasked
@@ -1915,6 +1918,7 @@ impl EngineAdapter for StubEngine {
         _ws: &WorkspaceRef,
         task_id: &str,
         head_sha: &str,
+        _query: &quark_worktree::checks::LocalWorkQuery,
     ) -> Result<LocalWork, EngineError> {
         if self
             .local_work_unasked

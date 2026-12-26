@@ -253,6 +253,9 @@ pub struct GuardedMerge {
     turns: Mutex<HashMap<ProjectId, Arc<tokio::sync::Mutex<()>>>>,
     /// How long a pushed rebase may take to show as the pull request's head.
     settle: Duration,
+    /// Records each rebase before it is pushed (see
+    /// [`crate::pipeline::PipelineTarget::on_rebased`]).
+    rebased_recorder: Option<Arc<dyn crate::pipeline::RebasedRecorder>>,
 }
 
 /// GitHub shows a force-pushed head within a few seconds.
@@ -268,7 +271,18 @@ impl GuardedMerge {
             restored: tokio::sync::OnceCell::new(),
             turns: Mutex::default(),
             settle: SETTLE,
+            rebased_recorder: None,
         }
+    }
+
+    /// Records each pushed rebase before the push, so the fact survives
+    /// a restart and a worktree still on the old head is not held.
+    pub fn with_rebased_recorder(
+        mut self,
+        recorder: Arc<dyn crate::pipeline::RebasedRecorder>,
+    ) -> Self {
+        self.rebased_recorder = Some(recorder);
+        self
     }
 
     /// Wait at most `settle` for a pushed rebase to reach the forge.
@@ -402,6 +416,7 @@ impl GuardedMerge {
                 tip: Some(tip),
                 gates: req.gates.clone(),
                 push_rebased: true,
+                on_rebased: self.rebased_recorder.clone(),
             },
         );
         let verdict = pipeline.rebase_and_reverify(&change).await?;
@@ -607,6 +622,7 @@ impl GuardedMerge {
                 tip: Some(tip.clone()),
                 gates: req.gates.clone(),
                 push_rebased: false,
+                on_rebased: None,
             },
         );
         // The pipeline's fetch, with its time limit and no prompts: a

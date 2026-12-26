@@ -431,6 +431,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     let engine: Arc<dyn EngineAdapter> = match (&native, &dispatch) {
         (Some(n), Some(d)) => Arc::new(
             engine::native::NativeEngine::new(Arc::new(events.clone()), n.supervisor.clone())
+                .with_rebased_recorder(Arc::new(StoreRebasedRecorder(store.clone())))
                 .with_dispatch(d.clone())
                 .with_project_setup(Arc::new(
                     engine::native_project::ProjectSetup::new(
@@ -1223,5 +1224,29 @@ mod tighten_home_tests {
             0o700,
             "a runnable file keeps its run bit and loses group/other"
         );
+    }
+}
+
+/// Records a rebase Quark pushed, in the store, before the push.
+struct StoreRebasedRecorder(Arc<Store>);
+
+#[async_trait::async_trait]
+impl quark_verify::RebasedRecorder for StoreRebasedRecorder {
+    async fn record(
+        &self,
+        pull_request: &str,
+        from_sha: &str,
+        to_sha: &str,
+    ) -> quark_core::Result<()> {
+        let store = self.0.clone();
+        let (url, from, to) = (
+            pull_request.to_string(),
+            from_sha.to_string(),
+            to_sha.to_string(),
+        );
+        tokio::task::spawn_blocking(move || store.record_pr_rebase(&url, &from, &to))
+            .await
+            .map_err(|e| quark_core::CoreError::Backend(e.to_string()))?
+            .map_err(|e| quark_core::CoreError::Backend(e.to_string()))
     }
 }

@@ -52,6 +52,15 @@ impl NativeVerify {
         }
     }
 
+    /// Records each rebase Quark pushes before the push, in the store.
+    pub fn with_rebased_recorder(
+        mut self,
+        recorder: Arc<dyn quark_verify::RebasedRecorder>,
+    ) -> Self {
+        self.merge = self.merge.with_rebased_recorder(recorder);
+        self
+    }
+
     /// Merge `url`, the pull request `task` opened, through the guarded
     /// merge, and mark the task landed. A rule's refusal is an
     /// [`EngineError::MergeRefused`] naming it; a read or write that failed
@@ -301,6 +310,7 @@ impl NativeVerify {
                 tip: None,
                 gates: gates.clone(),
                 push_rebased: false,
+                on_rebased: None,
             },
         );
         let started_at = now();

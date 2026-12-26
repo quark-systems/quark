@@ -1799,6 +1799,7 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
         conn.execute_batch(
             "DROP TABLE devices;
              DROP TABLE host_unasked_tells;
+             DROP TABLE pr_rebases;
              PRAGMA user_version = 83;",
         )
         .unwrap();

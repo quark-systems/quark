@@ -959,7 +959,15 @@ impl quark_supervisor::HostPlace for Place {
         &self,
         worktree: &quark_core::worktree::Worktree,
     ) -> quark_core::Result<quark_supervisor::Unpushed> {
-        match ask_worktree(self.exec.as_ref(), &self.relay, worktree, None).await? {
+        match ask_worktree(
+            self.exec.as_ref(),
+            &self.relay,
+            worktree,
+            None,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
+        .await?
+        {
             None => Ok(quark_supervisor::Unpushed::NotAsked),
             Some(answer) if answer.error.is_some() => Err(CoreError::Backend(format!(
                 "quark-relay worktree: {}",
@@ -977,9 +985,16 @@ impl quark_supervisor::HostPlace for Place {
         &self,
         worktree: &quark_core::worktree::Worktree,
         head_sha: &str,
+        query: &quark_worktree::checks::LocalWorkQuery,
     ) -> quark_core::Result<Option<quark_worktree::checks::LocalWork>> {
-        let Some(answer) =
-            ask_worktree(self.exec.as_ref(), &self.relay, worktree, Some(head_sha)).await?
+        let Some(answer) = ask_worktree(
+            self.exec.as_ref(),
+            &self.relay,
+            worktree,
+            Some(head_sha),
+            query,
+        )
+        .await?
         else {
             return Ok(None);
         };
@@ -1113,10 +1128,12 @@ async fn ask_worktree(
     relay: &str,
     worktree: &quark_core::worktree::Worktree,
     head_sha: Option<&str>,
+    query: &quark_worktree::checks::LocalWorkQuery,
 ) -> quark_core::Result<Option<quark_relay::worktree::Answer>> {
     let req = quark_relay::worktree::Request {
         worktree: worktree.path.clone(),
         head_sha: head_sha.map(str::to_string),
+        query: query.clone(),
     };
     let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
     let out = exec
@@ -3029,6 +3046,7 @@ exit = "/exit"
             "/relay",
             &wt,
             Some(&"a".repeat(40)),
+            &quark_worktree::checks::LocalWorkQuery::default(),
         )
         .await
         .unwrap()
@@ -3041,18 +3059,43 @@ exit = "/exit"
             stdout: Vec::new(),
             stderr: b"usage: quark-relay serve | ...".to_vec(),
         }));
-        assert_eq!(ask_worktree(&old, "/relay", &wt, None).await.unwrap(), None);
+        assert_eq!(
+            ask_worktree(
+                &old,
+                "/relay",
+                &wt,
+                None,
+                &quark_worktree::checks::LocalWorkQuery::default()
+            )
+            .await
+            .unwrap(),
+            None
+        );
         // A link lost mid-check is an error, not a made-up zero.
         let lost = ScriptedExec(Err(CoreError::Backend(
             "the relay link ended before the command finished".into(),
         )));
-        assert!(ask_worktree(&lost, "/relay", &wt, None).await.is_err());
+        assert!(ask_worktree(
+            &lost,
+            "/relay",
+            &wt,
+            None,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .is_err());
         // The relay's own error answer is an error too.
         let bad = ScriptedExec(answer(r#"{"error":"not a linked worktree"}"#));
-        let got = ask_worktree(&bad, "/relay", &wt, None)
-            .await
-            .unwrap()
-            .unwrap();
+        let got = ask_worktree(
+            &bad,
+            "/relay",
+            &wt,
+            None,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(got.error.is_some() && got.unpushed_commits.is_none());
     }
 
