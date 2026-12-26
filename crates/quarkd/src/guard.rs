@@ -333,14 +333,18 @@ fn local_references(html: &str) -> Vec<String> {
     references
 }
 
-/// The page itself is never cached (it is read fresh); a file whose name
-/// carries a content hash may be cached for good, since a rebuild gives it a
-/// new name. Anything else is revalidated.
+/// The page itself is never cached (it is read fresh); a built file whose
+/// name carries a content hash may be cached for good, since a rebuild gives
+/// it a new name. Anything else — and any answer that is not a successful
+/// file answer — is revalidated.
 fn with_cache_header(mut res: Response, path: &str) -> Response {
-    let hashed = path.rsplit('/').next().is_some_and(has_content_hash);
+    let successful = matches!(
+        res.status(),
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED
+    );
     res.headers_mut().insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(if hashed {
+        HeaderValue::from_static(if successful && is_hashed_asset(path) {
             "public, max-age=31536000, immutable"
         } else {
             "no-cache"
@@ -349,16 +353,28 @@ fn with_cache_header(mut res: Response, path: &str) -> Response {
     res
 }
 
-/// `index-<hash>.js` / `app-<hash>.css`: a `-` followed by at least eight
-/// hash characters before the final extension.
-fn has_content_hash(file_name: &str) -> bool {
-    let Some((stem, _ext)) = file_name.rsplit_once('.') else {
+/// Only files under the build's `assets/` folder whose name ends in `-<hash>`
+/// before the final extension: Vite's hash is eight characters from
+/// `[A-Za-z0-9_-]`, so anchor on the last eight characters of the stem and
+/// require a `-` just before them. Splitting on a `-` anywhere else would
+/// mistake ordinary names for hashed ones (`apple-touch-icon.png`, whose
+/// first `-` is followed by `touch-icon`), and would break on a hash that
+/// itself contains `-`. When in doubt this says no, which is only slower.
+fn is_hashed_asset(path: &str) -> bool {
+    if !path.starts_with("/assets/") {
+        return false;
+    }
+    let Some(file_name) = path.rsplit('/').next() else {
         return false;
     };
-    let Some((_name, hash)) = stem.split_once('-') else {
+    let Some((stem, ext)) = file_name.rsplit_once('.') else {
         return false;
     };
-    hash.len() >= 8
+    if ext.is_empty() || stem.len() <= 9 {
+        return false;
+    }
+    let (before, hash) = stem.split_at(stem.len() - 8);
+    before.ends_with('-')
         && hash
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -552,13 +568,28 @@ mod tests {
     }
 
     #[test]
-    fn content_hash_detection() {
-        assert!(has_content_hash("index-C1k2m9qX.js"));
-        assert!(has_content_hash("app-8f3a_2b-9.css"));
-        assert!(!has_content_hash("app.js"));
-        assert!(!has_content_hash("favicon.svg"));
-        assert!(!has_content_hash("index-short.js"));
-        assert!(!has_content_hash("no-extension"));
+    fn hashed_asset_detection() {
+        // Vite's eight-character hash, under `assets/`.
+        assert!(is_hashed_asset("/assets/index-jI6zjTN8.css"));
+        assert!(is_hashed_asset("/assets/index-Cn_GoIJC.js"));
+        assert!(is_hashed_asset("/assets/index-C1k2m9qX.js"));
+        // The hash itself may contain `-` and `_`.
+        assert!(is_hashed_asset("/assets/index-Ab1-XY_2.js"));
+        assert!(is_hashed_asset("/assets/index-8f3a_2b-.js"));
+        // The name before the hash may have several dashes.
+        assert!(is_hashed_asset("/assets/my-chunk-name-8f3a2B9c.js"));
+        assert!(is_hashed_asset("/assets/ascii-B-4jdkht.js"));
+        // Ordinary names are not hashes, wherever they live.
+        assert!(!is_hashed_asset("/apple-touch-icon.png"));
+        assert!(!is_hashed_asset("/assets/apple-touch-icon.png"));
+        assert!(!is_hashed_asset("/favicon.svg"));
+        assert!(!is_hashed_asset("/assets/favicon.svg"));
+        assert!(!is_hashed_asset("/assets/app.js"));
+        assert!(!is_hashed_asset("/assets/index-short.js"));
+        assert!(!is_hashed_asset("/assets/no-extension"));
+        assert!(!is_hashed_asset("/assets/index-1234567.js"));
+        assert!(!is_hashed_asset("/assets/-AbCdEfGh.js"));
+        assert!(!is_hashed_asset("/index-AbCdEfGh.js"));
     }
 
     #[test]

@@ -893,6 +893,68 @@ async fn hosted_files_keep_their_safeguards() {
 }
 
 #[tokio::test]
+async fn only_hashed_assets_are_cached_for_a_year() {
+    let web = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(web.path().join("assets")).unwrap();
+    std::fs::write(
+        web.path().join("index.html"),
+        "<!doctype html><html><head><title>Quark</title></head><body></body></html>",
+    )
+    .unwrap();
+    for (name, body) in [
+        ("assets/index-jI6zjTN8.css", "css"),
+        ("assets/index-Cn_GoIJC.js", "js"),
+        ("assets/my-chunk-name-8f3a2B9c.js", "js"),
+        ("assets/index-Ab1-XY_2.js", "js"),
+        ("assets/apple-touch-icon.png", "png"),
+        ("apple-touch-icon.png", "png"),
+        ("favicon.svg", "svg"),
+        ("assets/favicon.svg", "svg"),
+    ] {
+        std::fs::write(web.path().join(name), body).unwrap();
+    }
+    let app = web_router(web.path());
+    let immutable = "public, max-age=31536000, immutable";
+    for uri in [
+        "/assets/index-jI6zjTN8.css",
+        "/assets/index-Cn_GoIJC.js",
+        "/assets/my-chunk-name-8f3a2B9c.js",
+        "/assets/index-Ab1-XY_2.js",
+    ] {
+        let (status, headers, _) = get(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(headers["cache-control"], immutable, "{uri}");
+    }
+    for uri in [
+        "/assets/apple-touch-icon.png",
+        "/apple-touch-icon.png",
+        "/favicon.svg",
+        "/assets/favicon.svg",
+    ] {
+        let (status, headers, _) = get(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(headers["cache-control"], "no-cache", "{uri}");
+    }
+
+    // An error answer for a hashed name is not cached for a year either:
+    // a range past the end of the file is 416.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/index-jI6zjTN8.css")
+                .header("host", "ws.quark.example")
+                .header("range", "bytes=999-")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(res.headers()["cache-control"], "no-cache");
+}
+
+#[tokio::test]
 async fn a_trusted_gateway_or_no_setting_lets_requests_through() {
     use quarkd::hosted_auth::HostedAuth;
     for auth in [HostedAuth::TrustGateway, HostedAuth::Unset] {

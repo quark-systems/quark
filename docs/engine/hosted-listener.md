@@ -20,9 +20,10 @@ page is served only when it and every file it names are on disk — a build
 deletes the folder before it fills it, so during that gap the listener
 answers `503` with `Retry-After` and recovers by itself, rather than serving
 a page that names files that are gone. The hosted marker is added to the
-page as it is read. The page itself is never cached (`no-store`); a file
-whose name carries a content hash may be cached for a year, and anything
-else is revalidated.
+page as it is read. The page itself is never cached (`no-store`); a
+successful answer for a file under `assets/` whose name ends in `-` plus
+the build's eight-character hash may be cached for a year, and anything
+else — including error answers — is revalidated.
 
 The flags also read `QUARKD_HOSTED_OIDC_ISSUER`, `QUARKD_HOSTED_OIDC_AUDIENCE`,
 `QUARKD_HOSTED_OIDC_HEADER`, `QUARKD_HOSTED_OIDC_EMAIL` and
