@@ -99,9 +99,16 @@ fn fallback_script(exe: &Path, dir: &Path, command: &str, extra: &str, program: 
     } else {
         ""
     };
+    // The extra argument (the shim directory for `git`) must be its own
+    // word: `'…'"$@"` would join it with the first argument.
+    let exec = if extra.is_empty() {
+        format!("exec {q} {command} \"$@\"")
+    } else {
+        format!("exec {q} {command} {extra} \"$@\"")
+    };
     format!(
         "#!/bin/sh\n{MARK}\n\
-         if [ -f {q} ] && [ -x {q} ]; then exec {q} {command} {extra}\"$@\"; fi\n\
+         if [ -f {q} ] && [ -x {q} ]; then {exec}; fi\n\
          _old=$IFS; IFS=:\n\
          for _d in $PATH; do\n\
          \tcase $_d in '' ) _d=. ;; esac\n\
