@@ -395,6 +395,9 @@ fn parse_write_tree(out: &str) -> TrialMerge {
         .collect();
     conflicts.sort();
     conflicts.dedup();
+    // A conflicted merge still prints a tree id; report none, as the
+    // throwaway-index merge does, so both ways honor the same contract.
+    let merged_tree = conflicts.is_empty().then_some(merged_tree).flatten();
     TrialMerge {
         conflicts,
         merged_tree,
@@ -411,7 +414,7 @@ mod tests {
             parse_write_tree("49b1b46\0x.txt\0sp ace.txt\0"),
             TrialMerge {
                 conflicts: vec!["sp ace.txt".into(), "x.txt".into()],
-                merged_tree: Some("49b1b46".into()),
+                merged_tree: None,
             }
         );
         assert_eq!(
@@ -419,6 +422,14 @@ mod tests {
             TrialMerge {
                 conflicts: Vec::new(),
                 merged_tree: Some("49b1b46".into()),
+            }
+        );
+        // A conflicted merge prints a tree id too; it is not a merged tree.
+        assert_eq!(
+            parse_write_tree("49b1b46\0x.txt\0"),
+            TrialMerge {
+                conflicts: vec!["x.txt".into()],
+                merged_tree: None,
             }
         );
     }
