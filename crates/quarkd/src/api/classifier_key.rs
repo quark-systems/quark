@@ -1,0 +1,283 @@
+//! The dispatch classifier's key: save, replace and remove the value
+//! behind a `keychain:<service>` credential, in the same secret store
+//! as project secrets. The value goes in and never comes out; answers
+//! say only whether one is saved, where it is kept, and the provider
+//! and server it was saved for (its binding).
+
+use std::sync::Arc;
+
+use axum::extract::{Extension, Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use quark_supervisor::Lookup;
+use quark_systems::{ErrorBody, SecretPlace, SecretStorage};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use super::{ensure_secrets, ApiError, AppState};
+use crate::runtime::DaemonRuntime;
+
+/// The provider and server a saved classifier key was saved for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ClassifierBinding {
+    pub provider: String,
+    pub url: String,
+}
+
+/// Whether a classifier key is saved, without its value.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ClassifierKeyStatus {
+    pub service: String,
+    pub saved: bool,
+    pub kept_in: Option<SecretPlace>,
+    pub storage: SecretStorage,
+    pub binding: Option<ClassifierBinding>,
+}
+
+/// A classifier key to save. `url` is the server as written in the
+/// classifier block; absent means the provider's own.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetClassifierKey {
+    pub service: String,
+    pub provider: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    pub value: String,
+}
+
+fn invalid(m: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", m)
+}
+
+fn store_failed(e: String) -> ApiError {
+    tracing::warn!(error = %e, "the secret store failed");
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "secret_store", e)
+}
+
+fn checked_service(service: &str) -> Result<String, ApiError> {
+    let service = service.trim().to_string();
+    if let Some(e) = quark_dispatch::rules::classifier_credential_error(
+        &format!("keychain:{service}"),
+        cfg!(target_os = "macos"),
+    ) {
+        return Err(invalid(e));
+    }
+    Ok(service)
+}
+
+fn default_url(provider: &str) -> &'static str {
+    if provider == quark_dispatch::rules::OLLAMA {
+        quark_dispatch::rules::OLLAMA_URL
+    } else {
+        quark_dispatch::rules::SYSTEM1_URL
+    }
+}
+
+/// The binding text for `provider` at `url` (the server as written).
+pub fn binding_text(provider: &str, url: Option<&str>) -> Result<ClassifierBinding, ApiError> {
+    if !matches!(provider, "system1" | "ollama") {
+        return Err(invalid("provider must be system1 or ollama"));
+    }
+    let url = url.unwrap_or_else(|| default_url(provider));
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(invalid("url must start with http:// or https://"));
+    }
+    Ok(ClassifierBinding {
+        provider: provider.into(),
+        url: quark_dispatch::rules::endpoint(url),
+    })
+}
+
+fn checked(input: SetClassifierKey) -> Result<(String, ClassifierBinding, String), ApiError> {
+    let service = checked_service(&input.service)?;
+    let binding = binding_text(&input.provider, input.url.as_deref())?;
+    let value = input.value.trim().to_string();
+    if value.is_empty() || value.len() > 8192 || value.contains(['\r', '\n', '\0']) {
+        return Err(ApiError::invalid(
+            "the value must be one line, at most 8 KiB",
+        ));
+    }
+    Ok((service, binding, value))
+}
+
+async fn status(state: &AppState, service: &str) -> Result<ClassifierKeyStatus, ApiError> {
+    let credentials = state.accounts.credentials();
+    let secrets = credentials.secrets();
+    let (saved, kept_in) = match secrets.lookup(service).await {
+        Lookup::Found(_) => (true, secrets.kept(service).map(|k| k.place)),
+        Lookup::Absent => (false, None),
+        Lookup::Failed(e) => return Err(store_failed(e)),
+    };
+    let binding = match secrets
+        .lookup(&quark_dispatch::rules::classifier_binding_service(service))
+        .await
+    {
+        Lookup::Found(text) => text
+            .split_once('|')
+            .map(|(provider, url)| ClassifierBinding {
+                provider: provider.into(),
+                url: url.into(),
+            }),
+        Lookup::Absent => None,
+        Lookup::Failed(e) => return Err(store_failed(e)),
+    };
+    Ok(ClassifierKeyStatus {
+        service: service.into(),
+        saved,
+        kept_in,
+        storage: secrets.storage().await,
+        binding,
+    })
+}
+
+/// The classifier key's status, without its value.
+#[utoipa::path(
+    get,
+    path = "/v1/classifier-key",
+    tag = "dispatch",
+    params(("service" = Option<String>, Query, description = "The credential's service; `quark/classifier` when absent")),
+    responses((status = 200, body = ClassifierKeyStatus), (status = 422, body = ErrorBody))
+)]
+pub async fn get_key(
+    State(state): State<AppState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<ClassifierKeyStatus>, ApiError> {
+    let service = checked_service(q.get("service").map_or("quark/classifier", String::as_str))?;
+    Ok(Json(status(&state, &service).await?))
+}
+
+/// Save, or replace, the classifier key for `service`, bound to the
+/// provider and server given. The value is never returned or logged.
+#[utoipa::path(
+    put,
+    path = "/v1/classifier-key",
+    tag = "dispatch",
+    request_body = SetClassifierKey,
+    responses(
+        (status = 200, body = ClassifierKeyStatus),
+        (status = 422, body = ErrorBody),
+        (status = 501, body = ErrorBody, description = "`keychain_disabled`: this daemon keeps no secrets")
+    )
+)]
+pub async fn put_key(
+    State(state): State<AppState>,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
+    Json(input): Json<SetClassifierKey>,
+) -> Result<Json<ClassifierKeyStatus>, ApiError> {
+    ensure_secrets(&rt)?;
+    let (service, binding, value) = checked(input)?;
+    let credentials = state.accounts.credentials();
+    credentials
+        .secrets()
+        .set(&service, &value)
+        .await
+        .map_err(store_failed)?;
+    let binding_service = quark_dispatch::rules::classifier_binding_service(&service);
+    if let Err(e) = credentials
+        .secrets()
+        .set(
+            &binding_service,
+            &format!("{}|{}", binding.provider, binding.url),
+        )
+        .await
+    {
+        // No key without its binding: the read would refuse it anyway.
+        let _ = credentials.secrets().delete(&service).await;
+        return Err(store_failed(e));
+    }
+    tracing::info!(%service, provider = %binding.provider, url = %binding.url, "saved a classifier key");
+    Ok(Json(status(&state, &service).await?))
+}
+
+/// Remove the classifier key and its binding for `service`. Always
+/// allowed, like removing a project secret.
+#[utoipa::path(
+    delete,
+    path = "/v1/classifier-key",
+    tag = "dispatch",
+    params(("service" = Option<String>, Query, description = "The credential's service; `quark/classifier` when absent")),
+    responses((status = 204), (status = 422, body = ErrorBody))
+)]
+pub async fn delete_key(
+    State(state): State<AppState>,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Result<StatusCode, ApiError> {
+    ensure_secrets(&rt)?;
+    let service = checked_service(q.get("service").map_or("quark/classifier", String::as_str))?;
+    let credentials = state.accounts.credentials();
+    credentials
+        .secrets()
+        .delete(&service)
+        .await
+        .map_err(store_failed)?;
+    credentials
+        .secrets()
+        .delete(&quark_dispatch::rules::classifier_binding_service(&service))
+        .await
+        .map_err(store_failed)?;
+    tracing::info!(%service, "removed a classifier key");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(utoipa::OpenApi)]
+#[openapi(
+    paths(get_key, put_key, delete_key),
+    components(schemas(ClassifierKeyStatus, ClassifierBinding, SetClassifierKey))
+)]
+pub(super) struct Api;
+
+pub(super) fn router() -> axum::Router<AppState> {
+    axum::Router::new().route(
+        "/v1/classifier-key",
+        axum::routing::get(get_key).put(put_key).delete(delete_key),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(service: &str, provider: &str, url: Option<&str>, value: &str) -> SetClassifierKey {
+        SetClassifierKey {
+            service: service.into(),
+            provider: provider.into(),
+            url: url.map(Into::into),
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn checked_namespaces_and_binding() {
+        let (service, binding, value) = checked(input(
+            " quark/classifier/work ",
+            "system1",
+            Some("https://api.typesafe.ai/"),
+            " sk-1 ",
+        ))
+        .unwrap();
+        assert_eq!(service, "quark/classifier/work");
+        assert_eq!(binding.url, "https://api.typesafe.ai/v1/systemone");
+        assert_eq!(value, "sk-1");
+        // No url means the provider's own.
+        assert_eq!(
+            checked(input("quark/classifier", "ollama", None, "k"))
+                .unwrap()
+                .1
+                .url,
+            "http://localhost:11434/v1/systemone"
+        );
+        for bad in [
+            input("quark/accounts/x", "system1", None, "k"),
+            input("quark/classifier/binding", "system1", None, "k"),
+            input("quark/classifier", "llama", None, "k"),
+            input("quark/classifier", "system1", Some("api.typesafe.ai"), "k"),
+            input("quark/classifier", "system1", None, ""),
+            input("quark/classifier", "system1", None, "a\nb"),
+        ] {
+            assert!(checked(bad).is_err());
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(checked(input("ai.typesafe_key", "system1", None, "k")).is_err());
+    }
+}

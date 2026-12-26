@@ -104,6 +104,13 @@ export interface DispatchQueue {
 }
 export interface QueueControls { paused: boolean; max_workers?: number | null }
 
+/** A classifier key's status, without its value. */
+export interface ClassifierKeyStatus {
+  service: string; saved: boolean;
+  kept_in?: string | null; storage?: { place?: string | null };
+  binding?: { provider: string; url: string } | null;
+}
+
 export const dispatchApi = {
   dispatchQueue: (pid?: string) => req<DispatchQueue>("GET", `/v1/dispatch/queue${pid ? `?project_id=${enc(pid)}` : ""}`),
   /** Pauses or resumes dispatch for one project, or for all of them without `pid`; running workers carry on. */
@@ -131,4 +138,11 @@ export const dispatchApi = {
   saveHarnessDefaults: (defaults: HarnessDefault[]) => req<HarnessDefaults>("PUT", "/v1/harness-defaults", { defaults }),
   /** Every dispatch of the task, oldest first: its first spawn, then each relaunch. */
   dispatch: (id: string) => req<DispatchRecord[]>("GET", `/v1/tasks/${enc(id)}/dispatch`),
+  /** Whether a classifier key is saved, and where it is kept; never its value. */
+  classifierKey: (service: string) => req<ClassifierKeyStatus>("GET", `/v1/classifier-key?service=${enc(service)}`),
+  /** Save or replace a classifier key, bound to the provider and server given. */
+  saveClassifierKey: (service: string, provider: string, url: string | undefined, value: string) =>
+    req<ClassifierKeyStatus>("PUT", "/v1/classifier-key", { service, provider, url, value }),
+  /** Remove a classifier key and its binding. */
+  removeClassifierKey: (service: string) => req<unknown>("DELETE", `/v1/classifier-key?service=${enc(service)}`),
 };

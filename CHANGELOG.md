@@ -36,6 +36,10 @@ page lists every merged pull request.
   gone, unreadable, an older relay, or a lost connection — the worker starts a new conversation and is not parked,
   so it never resumes a wrong or empty conversation.
 
+### Added
+
+- A classifier key can now be saved, replaced and removed from the rule editor, or through `PUT`/`DELETE /v1/classifier-key`, into Quark's own secret store on Linux (and the Keychain on macOS). The editor shows only that a key is saved, never its value, and the key is bound to the provider and server it was saved for, so changing either asks for it again.
+
 ### Fixed
 
 - A message to a worker no longer shows as answered while the worker's turn is still going: a report the worker wrote before the message arrived, but Quark only read afterwards, no longer counts as a reaction to it.
