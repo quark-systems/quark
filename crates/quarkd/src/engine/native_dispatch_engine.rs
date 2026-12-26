@@ -1027,7 +1027,8 @@ impl Spawner for RecordingSpawner {
             .env
             .extend(crate::cloud_credentials::env_for(request.project.as_str()));
         // Its custom secrets: a stand-in for one at the edge, a reference
-        // the supervisor resolves for one with the real value.
+        // the supervisor resolves for one with the real value. A started
+        // worker is stamped by the supervisor's Launched hook.
         request
             .assignment
             .env

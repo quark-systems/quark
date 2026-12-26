@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { api, ApiError } from "../api";
 import {
-  clashWith, envProblem, hostMatches, hostProblem, oldCopiesText, PLACE, PRESETS, secretsOffText, SENT_AS, sentAsOf, usedLine, workerSees,
+  clashWith, envProblem, hostMatches, hostProblem, oldCopiesText, PLACE, PRESETS, secretsOffText, SENT_AS, sentAsOf, usedAgo, usedLine, workerSees,
   type NewSecret, type ProjectSecret, type ProjectSecrets as Data, type SentAs,
 } from "../secrets";
 import { Banner, Button, Dialog, Field, Icon, IconButton, Menu, OptionCards, SecretField, Select, StatePill, TextInput, TokenInput, useToast } from "../ui";
@@ -16,15 +16,6 @@ function refusal(e: unknown): string {
   if (code === "value_mode_not_allowed") return "Your org doesn't allow giving workers the real value.";
   if (code === "host_not_allowed") return "Your org doesn't allow secrets for one of these hosts.";
   return e instanceof Error ? e.message : String(e);
-}
-
-function usedAgo(iso?: string | null): string {
-  if (!iso) return "not used yet";
-  const min = Math.round((Date.now() - Date.parse(iso)) / 60000);
-  if (min < 1) return "used just now";
-  if (min < 60) return `used ${min} min ago`;
-  if (min < 60 * 24) return `used ${Math.round(min / 60)} h ago`;
-  return `used ${new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" })}`;
 }
 
 const rowClass = "flex min-h-[56px] min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2";

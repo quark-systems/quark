@@ -33,7 +33,9 @@ pub struct ProjectSecret {
     pub hint: String,
     /// When the value was last set.
     pub since: String,
-    /// Not tracked yet: always null.
+    /// When a worker last received this value, or null when Quark has
+    /// no record (no launch since recording started, or the value was
+    /// replaced). Null does not prove the secret was never used.
     pub last_used: Option<String>,
     /// Which store has the value; none at the edge, or when the store has
     /// lost it.
@@ -65,7 +67,7 @@ impl ProjectSecret {
             mode: r.mode,
             hint: r.hint,
             since: r.set_at,
-            last_used: None,
+            last_used: r.last_used,
         }
     }
 }
@@ -337,6 +339,14 @@ async fn save(
         }
         None => old.as_ref().map(|o| o.hint.clone()).unwrap_or_default(),
     };
+    // A new value was never given to a worker: clear the old value's
+    // stamp, so the row doesn't claim the new value was already used.
+    // An edit without a value keeps it.
+    let (set_at, last_used) = match (&input.value, &old) {
+        (Some(_), _) => (crate::now_rfc3339(), None),
+        (None, Some(o)) => (o.set_at.clone(), o.last_used.clone()),
+        (None, None) => (crate::now_rfc3339(), None),
+    };
     let row = ProjectSecretRow {
         id: id.to_string(),
         project_id: project.to_string(),
@@ -347,14 +357,19 @@ async fn save(
         prefix: input.prefix,
         mode: input.mode,
         hint,
-        set_at: if input.value.is_some() {
-            crate::now_rfc3339()
-        } else {
-            old.map(|o| o.set_at).unwrap_or_else(crate::now_rfc3339)
-        },
+        set_at,
+        last_used,
     };
     let kept = row.clone();
-    db(state, move |s| s.put_project_secret(&kept)).await?;
+    let replacing = input.value.is_some();
+    if replacing {
+        // A new value: its stamp starts empty (see above).
+        db(state, move |s| s.put_project_secret(&kept)).await?;
+    } else {
+        // No new value: keep whatever stamp the database holds now, in
+        // case a worker received the secret while this edit ran.
+        db(state, move |s| s.put_project_secret_keep_last_used(&kept)).await?;
+    }
     if row.mode == "edge" {
         ps::ensure_host(project);
     }
@@ -525,6 +540,7 @@ mod tests {
             mode: mode.into(),
             hint: "abcd".into(),
             set_at: String::new(),
+            last_used: None,
         }
     }
 

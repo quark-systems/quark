@@ -32,6 +32,16 @@ test("secrets on Linux: each one says which store has it, and where a new one go
   await expect(page.getByRole("dialog")).not.toContainText("Keychain");
 });
 
+test("a secret with no recorded use does not claim it was never used, and a recorded one says when", async ({ page }) => {
+  const box = await show(page, [
+    secret("sec_1", "HF_TOKEN", { kept_in: "keyring", last_used: null }),
+    secret("sec_2", "NPM_TOKEN", { kept_in: "file", last_used: new Date(Date.now() - 12 * 60000).toISOString() }),
+  ], { place: "file" });
+  await expect(box).toContainText("No use recorded yet");
+  await expect(box).not.toContainText("not used yet");
+  await expect(box).toContainText("used 12 min ago");
+});
+
 test("secrets turned off: the project says why and offers no form", async ({ page }) => {
   const box = await show(page, [], { place: null, off: "hosted_unchecked" });
   await expect(box.getByTestId("secrets-off")).toContainText("This Quark doesn't store secrets. Nothing checks who opens it");

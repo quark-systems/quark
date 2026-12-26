@@ -135,6 +135,7 @@ impl NativeSupervision {
             )
             .await?
             .with_conversations(Arc::new(Transcripts::from_env()))
+            .with_launched(Arc::new(crate::project_secrets::LaunchedSecrets))
             .with_hosts(Arc::new(places.clone()))
             .with_secrets(Arc::new(crate::secrets::default_store()))
             .with_memory(Arc::new(

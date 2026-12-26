@@ -139,6 +139,18 @@ export function usedLine(s: Pick<ProjectSecret, "mode" | "header" | "prefix" | "
   return `${s.hosts.join(", ")} · ${s.header}${s.prefix ? `: ${s.prefix.trim()}` : ""}`;
 }
 
+/** When a secret was last given to a worker, in words. Null means Quark
+ * has no record — the secret may have been used before recording started —
+ * so it must not claim the secret was never used. */
+export function usedAgo(iso?: string | null): string {
+  if (!iso) return "No use recorded yet";
+  const min = Math.round((Date.now() - Date.parse(iso)) / 60000);
+  if (min < 1) return "used just now";
+  if (min < 60) return `used ${min} min ago`;
+  if (min < 60 * 24) return `used ${Math.round(min / 60)} h ago`;
+  return `used ${new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" })}`;
+}
+
 export function sentAsOf(header: string, prefix: string): SentAs {
   return SENT_AS.find((x) => x.id !== "other" && x.header.toLowerCase() === header.toLowerCase() && x.prefix === prefix)?.id ?? "other";
 }
