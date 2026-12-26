@@ -24,6 +24,10 @@ page lists every merged pull request.
 - OpenCode workers that ask for permission — before reading a `.env` file, by default — are asked in the app, with the
   same choices OpenCode offers, and the answer goes back through Quark's plugin. Steering waits while one is open, and
   an answer given in the worker's terminal closes it too. If the plugin did not load, the prompt stays in the terminal.
+- A dispatch rule can run an OpenCode worker at a model variant, such as `genesis/glimmer#xhigh` for complex work: its
+  `effort` (`low`, `medium`, `high` or `xhigh`) is named after `#` in the model Quark starts, and a rule naming another
+  effort is refused when it is saved and again before a launch. A rule with no effort starts the plain model, as before.
+  Checked with OpenCode 2.6.7.
 
 ### Fixed
 
