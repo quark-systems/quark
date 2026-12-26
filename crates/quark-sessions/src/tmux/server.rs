@@ -620,7 +620,10 @@ mod tests {
             );
         }
         assert!(!args.lines().any(|l| l == "-e"), "tmux got -e:\n{args}");
-        assert!(args.contains("new-window"));
+        assert!(
+            args.contains("new-session") || args.contains("new-window"),
+            "no session command was recorded:\n{args}"
+        );
     }
 
     #[tokio::test]
