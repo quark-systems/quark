@@ -18,50 +18,31 @@ permissions:
 
 jobs:
   test:
-    # One simulator per runner: they sometimes lose the second one they start.
-    strategy:
-      fail-fast: false
-      matrix:
-        device: [iPhone 17, iPad]
-    name: ${{ matrix.device }}
+    # Both devices on one runner, one after the other: GitHub has too few Apple silicon runners
+    # and cancels a job that gets none in 15 minutes. Not macos-26-intel: its simulators are too
+    # slow to drive.
+    name: iPhone and iPad
     # iOS 26's SDK needs Xcode 26.
-    # Not macos-26-intel: its simulators are too slow to drive.
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Pick a simulator
-        env:
-          DEVICE: ${{ matrix.device }}
-        run: |
-          xcodebuild -version
-          id="$(xcrun simctl list devices available -j | jq -r --arg n "$DEVICE" '[.devices | to_entries[] | select(.key | contains("iOS-26")) | .value[] | select(.name | startswith($n))] | last | .udid // empty')"
-          [ -n "$id" ] || { echo "::error::no $DEVICE simulator with iOS 26"; exit 1; }
-          echo "SIMULATOR=$id" >> "$GITHUB_ENV"
       - name: Build
         run: |
           set -o pipefail
-          xcodebuild build-for-testing -project ios/Quark.xcodeproj -scheme Quark -destination "id=$SIMULATOR" \
-            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- 2>&1 \
+          xcodebuild -version
+          xcodebuild build-for-testing -project ios/Quark.xcodeproj -scheme Quark -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath "$RUNNER_TEMP/dd" ARCHS=arm64 CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- 2>&1 \
             | tee "$RUNNER_TEMP/build.log" | grep -E "(error|warning):|BUILD|TEST" || { tail -40 "$RUNNER_TEMP/build.log"; exit 1; }
-      - name: Test
-        run: |
-          # A simulator's first start takes minutes on a runner: not on the tests' time.
-          xcrun simctl bootstatus "$SIMULATOR" -b > /dev/null
-          node ios/scripts/stub.mjs & stub=$!
-          log="$RUNNER_TEMP/test.log"
-          xcodebuild test-without-building -project ios/Quark.xcodeproj -scheme Quark -destination "id=$SIMULATOR" \
-            -derivedDataPath "$RUNNER_TEMP/dd" -resultBundlePath "$RUNNER_TEMP/test.xcresult" -parallel-testing-enabled NO \
-            > "$log" 2>&1 && ok=1 || ok=
-          kill $stub
-          grep -E "Test Case|\*\* TEST" "$log" || tail -60 "$log"
-          grep -A 150 "error:" "$log" | head -400 || true
-          xcrun xcresulttool export attachments --path "$RUNNER_TEMP/test.xcresult" --output-path "$RUNNER_TEMP/shots" || true
-          [ -n "$ok" ]
+      - name: Test on an iPhone
+        run: ios/scripts/test-on.sh "iPhone 17"
+      - name: Test on an iPad
+        if: ${{ !cancelled() }}
+        run: ios/scripts/test-on.sh "iPad"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: screenshots ${{ matrix.device }}
+          name: screenshots
           path: ${{ runner.temp }}/shots
           retention-days: 14
   device:
