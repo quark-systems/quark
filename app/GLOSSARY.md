@@ -27,6 +27,7 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
 - **Setup**: the page listing what Quark still needs before it can run a project (tools, sign-ins), with a button for each fix Quark can make itself. It opens on its own the first time something is missing; the app menu reaches it after that.
   _Avoid_: onboarding, wizard, doctor (in copy), naming the machine (this Mac): Quark may run anywhere.
 - **System health**: whether Quark can do work right now: the light in the status bar (Healthy, a count of problems, or Workers can't start), the list of problems it opens, and a banner over the screen while something stops new workers, waits on you, or is being repaired. Each problem says what it means for your workers first; host names are only in its detail. The coordinator reads the same list.
+- **Couldn't check GitHub just now**: GitHub could not be asked — a rate limit, a server error or no network — so the sign-in is unknown, not missing. No Sign in button, and new workers can still start; Quark looks again soon. Only a real sign-out ("not signed in") asks you to sign in.
   _Avoid_: status page, incidents, outage, doctor (in copy), disconnected (for a worker host being repaired).
 - **App menu**: the gear in the left list's head, for what belongs to the whole app rather than one project: Appearance, Group by collection, Show hidden projects, Connections, Updates and Setup.
   _Avoid_: preferences, app settings (Settings is a project's).

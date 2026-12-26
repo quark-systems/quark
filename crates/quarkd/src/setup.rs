@@ -393,6 +393,119 @@ enum GhAuth {
     LockedOut(String),
 }
 
+/// When GitHub could not be asked, in plain words. All of these mean
+/// "couldn't check GitHub just now", never "not signed in": a rate limit
+/// (primary or secondary), a server error, no network, or a request that
+/// timed out. Only a 401 or no account at all is really signed out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unavailable {
+    RateLimited,
+    ServerError,
+    NoNetwork,
+    Timeout,
+    Refused,
+}
+
+impl Unavailable {
+    fn reason(self) -> &'static str {
+        match self {
+            Unavailable::RateLimited => "GitHub is rate limiting requests right now",
+            Unavailable::ServerError => "GitHub had a server error",
+            Unavailable::NoNetwork => "there is no network connection",
+            Unavailable::Timeout => "GitHub timed out",
+            Unavailable::Refused => "GitHub refused the request",
+        }
+    }
+}
+
+/// Why `gh` could not answer, from what it printed. A 403 or 429 counts as
+/// a rate limit only with GitHub's rate-limit words (a plain 403 is just
+/// refused), and the words `gh auth status` adds about the token cannot be
+/// trusted alone: a rate limit also prints "The token ... is invalid".
+fn classify_unavailable(text: &str) -> Option<Unavailable> {
+    let t = text.to_ascii_lowercase();
+    let has_status = |code: &str| {
+        t.contains(&format!("http {code}"))
+            || t.contains(&format!("status {code}"))
+            || t.contains(&format!(": {code} "))
+            || t.contains(&format!(": {code}"))
+            || t.contains(&format!("({code})"))
+    };
+    let rate_words = t.contains("rate limit")
+        || t.contains("too many requests")
+        || t.contains("secondary rate limit");
+    if rate_words || has_status("429") {
+        return Some(Unavailable::RateLimited);
+    }
+    if has_status("403") {
+        return Some(Unavailable::Refused);
+    }
+    if (500..=599).any(|c| has_status(&c.to_string()))
+        || t.contains("bad gateway")
+        || t.contains("service unavailable")
+        || t.contains("server error")
+        || t.contains("internal server error")
+    {
+        return Some(Unavailable::ServerError);
+    }
+    if t.contains("could not resolve")
+        || t.contains("no such host")
+        || t.contains("network is unreachable")
+        || t.contains("connection refused")
+        || t.contains("connection reset")
+        || t.contains("could not connect")
+        || t.contains("network error")
+        || t.contains("dns")
+    {
+        return Some(Unavailable::NoNetwork);
+    }
+    if t.contains("timed out") || t.contains("timeout") {
+        return Some(Unavailable::Timeout);
+    }
+    None
+}
+
+/// Really signed out: a 401, or gh saying there is no account / no login.
+/// Anything else that fails to answer is `Unavailable`, not this.
+fn is_signed_out_text(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("401")
+        || t.contains("not logged in")
+        || t.contains("no accounts")
+        || t.contains("no active account")
+        || t.contains("authentication failed")
+}
+
+/// When the last probe confirmed signing in, so a warning can say the last
+/// good answer was recent instead of leaving the sign-in in doubt.
+static LAST_GOOD_GH_AUTH: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+fn remember_good_gh_auth() {
+    if let Ok(mut slot) = LAST_GOOD_GH_AUTH.lock() {
+        *slot = Some(std::time::Instant::now());
+    }
+}
+
+/// `; last good check was 2 min ago` when a good answer is recent, else "".
+fn last_good_note() -> String {
+    let Ok(slot) = LAST_GOOD_GH_AUTH.lock() else {
+        return String::new();
+    };
+    let Some(at) = *slot else {
+        return String::new();
+    };
+    let secs = at.elapsed().as_secs();
+    if secs >= 30 * 60 {
+        return String::new();
+    }
+    if secs < 60 {
+        format!("; last good check was {secs} s ago")
+    } else {
+        format!("; last good check was {} min ago", secs / 60)
+    }
+}
+
 /// Asks gh about each account. Plain `gh auth status` exits 1 when any
 /// account on any host has a problem (a GitHub Enterprise host that is down,
 /// a second, expired account), which said "not signed in" while the account
@@ -407,13 +520,24 @@ async fn gh_auth_probe(gh: &Gh) -> (GhAuth, bool) {
     // Someone may have unlocked the keyring just now.
     gh.look_again().await;
     let found = gh_auth_answer(gh).await;
+    // A rate limit, server error or lost connection is not signed out.
+    let unsure = |text: &str| classify_unavailable(text).is_some();
     let signed_out = match &found {
-        GhAuth::Accounts(a) => !a
-            .iter()
-            .any(|a| a.host == GITHUB_HOST && a.active && a.state != "error"),
-        GhAuth::Plain(r) => !r.ok,
+        GhAuth::Accounts(a) => !a.iter().any(|a| {
+            a.host == GITHUB_HOST
+                && a.active
+                && (a.state == "success"
+                    || a.error.as_deref().is_some_and(unsure)
+                    || a.state == "timeout")
+        }),
+        GhAuth::Plain(r) => !r.ok && !unsure(&r.output),
         _ => false,
     };
+    if matches!(&found, GhAuth::Plain(r) if r.ok)
+        || matches!(&found, GhAuth::Accounts(a) if a.iter().any(|a| a.host == GITHUB_HOST && a.active && a.state == "success"))
+    {
+        remember_good_gh_auth();
+    }
     let unusable = gh.keyring_unusable().await;
     match gh.locked_out().await {
         Some(help) if signed_out => (GhAuth::LockedOut(help), unusable),
@@ -579,7 +703,17 @@ fn gh_auth_check(
             )
         }
         Some(GhAuth::NoAnswer(why)) => {
-            return check(CheckStatus::Warn, format!("couldn't check: {why}"), None)
+            let reason = classify_unavailable(why)
+                .map(|u| u.reason().to_string())
+                .unwrap_or_else(|| why.clone());
+            return check(
+                CheckStatus::Warn,
+                format!(
+                    "couldn't check GitHub just now: {reason}{}",
+                    last_good_note()
+                ),
+                None,
+            );
         }
         Some(GhAuth::LockedOut(why)) => {
             let fix = connect_url.map_or_else(
@@ -602,6 +736,36 @@ fn gh_auth_check(
             let detail =
                 first_line_with(&r.output, "Logged in").unwrap_or_else(|| "signed in".into());
             return check(CheckStatus::Ok, detail, None);
+        }
+        Some(GhAuth::Plain(r)) if classify_unavailable(&r.output).is_some() => {
+            // The rate-limit words win over "the token is invalid": gh
+            // prints both for a limit, and the sign-in is fine.
+            let reason = classify_unavailable(&r.output).unwrap().reason();
+            return check(
+                CheckStatus::Warn,
+                format!(
+                    "couldn't check GitHub just now: {reason}{}",
+                    last_good_note()
+                ),
+                None,
+            );
+        }
+        Some(GhAuth::Plain(r)) if !is_signed_out_text(&r.output) => {
+            // A failure that is neither a classified outage nor a 401 is
+            // still not proof of sign-out: warn, do not offer Sign in.
+            return check(
+                CheckStatus::Warn,
+                format!(
+                    "couldn't check GitHub just now: {}{}",
+                    r.output
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty() && !l.starts_with(GITHUB_HOST))
+                        .unwrap_or("gh did not answer"),
+                    last_good_note()
+                ),
+                None,
+            );
         }
         Some(GhAuth::Plain(r)) => {
             let why = r
@@ -642,15 +806,23 @@ fn gh_auth_check(
             format!("{GITHUB_HOST} as {}{also}", a.login),
             None,
         ),
-        Some(a) if a.state == "timeout" => check(
-            CheckStatus::Warn,
-            format!(
-                "couldn't check {GITHUB_HOST} account {}: {}",
-                a.login,
-                why(a)
-            ),
-            None,
-        ),
+        Some(a) if a.state == "timeout" || classify_unavailable(&why(a)).is_some() => {
+            // Not signed in: GitHub could not be asked. A 401 falls
+            // through to the Missing arm below.
+            let reason = if a.state == "timeout" {
+                Unavailable::Timeout.reason().to_string()
+            } else {
+                classify_unavailable(&why(a)).unwrap().reason().to_string()
+            };
+            check(
+                CheckStatus::Warn,
+                format!(
+                    "couldn't check GitHub just now: {reason}{}",
+                    last_good_note()
+                ),
+                None,
+            )
+        }
         Some(a) => {
             let detail = format!(
                 "{GITHUB_HOST} account {} does not work: {}",
@@ -1371,6 +1543,106 @@ mod tests {
         assert_eq!(c.fix.unwrap().command, quark_gh::SIGN_IN);
         let hosted = gh_auth_check(Some(&locked), Some("/settings/github"), true);
         assert_eq!(hosted.fix.unwrap().label, "Connect GitHub");
+    }
+
+    fn acct_err(host: &str, login: &str, active: bool, error: &str) -> GhAccount {
+        GhAccount {
+            host: host.into(),
+            login: login.into(),
+            active,
+            state: "error".into(),
+            error: Some(error.into()),
+        }
+    }
+
+    #[test]
+    fn gh_auth_classifies_unavailable_not_signed_out() {
+        assert_eq!(
+            classify_unavailable("HTTP 403: API rate limit exceeded for user ID 123"),
+            Some(Unavailable::RateLimited)
+        );
+        assert_eq!(
+            classify_unavailable(
+                "You have triggered an abuse detection mechanism. secondary rate limit"
+            ),
+            Some(Unavailable::RateLimited)
+        );
+        assert_eq!(
+            classify_unavailable("HTTP 429"),
+            Some(Unavailable::RateLimited)
+        );
+        assert_eq!(
+            classify_unavailable("HTTP 503: Service Unavailable"),
+            Some(Unavailable::ServerError)
+        );
+        assert_eq!(
+            classify_unavailable("could not resolve host: api.github.com"),
+            Some(Unavailable::NoNetwork)
+        );
+        assert_eq!(classify_unavailable("HTTP 401: Bad credentials"), None);
+        assert!(is_signed_out_text("HTTP 401: Bad credentials"));
+        assert!(!is_signed_out_text("HTTP 403: API rate limit exceeded"));
+    }
+
+    #[test]
+    fn gh_auth_rate_limit_is_a_warning_not_sign_in() {
+        for error in [
+            "HTTP 403: API rate limit exceeded for user ID 123",
+            "secondary rate limit exceeded",
+            "HTTP 503: Service Unavailable",
+            "could not resolve host: api.github.com",
+        ] {
+            let c = gh_auth_check(
+                Some(&GhAuth::Accounts(vec![acct_err(
+                    "github.com",
+                    "matt",
+                    true,
+                    error,
+                )])),
+                None,
+                false,
+            );
+            assert_eq!(c.status, CheckStatus::Warn, "{error}");
+            assert!(
+                c.detail.starts_with("couldn't check GitHub just now: "),
+                "{}",
+                c.detail
+            );
+            assert!(c.fix.is_none(), "{error}");
+        }
+        // The plain fallback prints the same rate limit with a misleading
+        // token line: the rate limit wins.
+        let c = gh_auth_check(
+            Some(&GhAuth::Plain(ran(
+                "github.com\n  X The token in keyring is invalid.\n  HTTP 403: API rate limit exceeded for user ID 123",
+            ))),
+            None,
+            false,
+        );
+        assert_eq!(c.status, CheckStatus::Warn);
+        assert!(c.detail.contains("rate limiting"), "{}", c.detail);
+        assert!(c.fix.is_none());
+        // A 401 is really signed out.
+        let c = gh_auth_check(
+            Some(&GhAuth::Accounts(vec![acct_err(
+                "github.com",
+                "matt",
+                true,
+                "HTTP 401: Bad credentials",
+            )])),
+            None,
+            false,
+        );
+        assert_eq!(c.status, CheckStatus::Missing);
+        assert_eq!(c.fix.unwrap().command, "gh auth login");
+        let c = gh_auth_check(
+            Some(&GhAuth::Plain(ran(
+                "github.com\n  X You are not logged in to GitHub",
+            ))),
+            None,
+            false,
+        );
+        assert_eq!(c.status, CheckStatus::Missing);
     }
 
     #[test]

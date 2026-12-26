@@ -35,6 +35,8 @@ page lists every merged pull request.
 ### Fixed
 
 - A dispatch classifier's `keychain:<service>` credential now works on Linux: it is read from Quark's own secret store (the system keyring when usable, else the sealed file), with a time limit and no prompt, so a locked keyring fails the classification and `on_failure` decides instead of holding up a task. On macOS it still reads the login Keychain with `security`, as before. On Linux, where Quark has no screen yet to save a classifier key, a credential that is not already in the store fails with a message pointing at `TYPESAFE_API_KEY` instead.
+- A short GitHub rate limit no longer reads as "not signed in": Setup and system health say "couldn't check GitHub just now" (with the reason), offer no Sign in button and keep new workers starting, and look again within 30 seconds. Only a real sign-out (401 or no account) asks for sign-in.
+
 - When the `gh` and `git` scripts fall back to the real programs because quarkd or `quark-relay` cannot run, the real program's error messages, input, output and exit code now pass through unchanged, instead of its errors being hidden.
 - An image preview in a pull request's diff no longer shows a 300 × 150 placeholder and a wrong fit when its
   load event reaches the page before the image has decoded: it now waits for the decode and measures the real
