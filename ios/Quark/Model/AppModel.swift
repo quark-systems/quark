@@ -106,15 +106,20 @@ final class AppModel {
     }
 
     #if DEBUG
+    /// Why the sign-in below failed, shown so that a UI test can say so.
+    private(set) var testProblem: String?
+
     /// UI tests can't use the system sign-in sheet: they come with a one-time code instead.
     func signInForTests() async {
         let env = ProcessInfo.processInfo.environment
         guard let address = env["QUARK_TEST_CLOUD"] else { return }
         for h in homes { await signOut(h.control) }
-        try? await signIn(address: address) { start in
-            let state = URLComponents(url: start, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "state" }?.value ?? ""
-            return URL(string: "quark://signed-in?state=\(state)&code=test")!
-        }
+        do {
+            try await signIn(address: address) { start in
+                let state = URLComponents(url: start, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "state" }?.value ?? ""
+                return URL(string: "quark://signed-in?state=\(state)&code=test")!
+            }
+        } catch { testProblem = "Test sign-in failed: \(error)" }
     }
     #endif
 }

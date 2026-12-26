@@ -7,7 +7,8 @@ final class QuarkUITests: XCTestCase {
     let cloud = "http://localhost:7399"
     var app: XCUIApplication!
 
-    override func setUp() async throws {
+    override func setUp() {
+        super.setUp()
         continueAfterFailure = false
         app = XCUIApplication()
     }
@@ -26,7 +27,8 @@ final class QuarkUITests: XCTestCase {
     private func see(_ text: String, _ seconds: TimeInterval = 15, line: UInt = #line) {
         let shown = find(text).waitForExistence(timeout: seconds)
         if !shown { shot("not shown: \(text)") }
-        XCTAssertTrue(shown, "not shown: \(text)", line: line)
+        // The job's log has no pictures: say what was on screen instead.
+        XCTAssertTrue(shown, "not shown: \(text). On screen:\n\(shown ? "" : app.debugDescription)", line: line)
     }
 
     private func tab(_ name: String) { app.buttons[name].firstMatch.tap() }
@@ -40,7 +42,8 @@ final class QuarkUITests: XCTestCase {
         see("Enter your Quark Cloud's address")
     }
 
-    func test2AnswersChatsAndWakes() async throws {
+    // Not async: only then does a failure end the test.
+    func test2AnswersChatsAndWakes() {
         app.launchEnvironment["QUARK_TEST_CLOUD"] = cloud
         app.launch()
 
@@ -87,7 +90,9 @@ final class QuarkUITests: XCTestCase {
         shot("10 Activity")
 
         // Asleep: what was read stays, and an answer wakes it.
-        _ = try await URLSession.shared.data(from: URL(string: "\(cloud)/stub/sleep")!)
+        let slept = expectation(description: "asleep")
+        URLSession.shared.dataTask(with: URL(string: "\(cloud)/stub/sleep")!) { _, _, _ in slept.fulfill() }.resume()
+        wait(for: [slept], timeout: 10)
         tab("Needs you")
         see("Quark is asleep")
         see("Keep the old import format")

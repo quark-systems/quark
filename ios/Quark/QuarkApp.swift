@@ -14,6 +14,7 @@ struct QuarkApp: App {
                 .background(TouchSensor { model.touched() })
                 #if DEBUG
                 .task { await model.signInForTests() }
+                .overlay { if let why = model.testProblem { Text(why) } }
                 #endif
         }
         .onChange(of: scene, initial: true) { model.setActive(scene != .background) }

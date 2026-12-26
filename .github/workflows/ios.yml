@@ -38,12 +38,15 @@ jobs:
       - name: Test
         run: |
           for device in IPHONE IPAD; do
+            # A simulator's first start takes minutes on a runner: not on the tests' time.
+            xcrun simctl bootstatus "${!device}" -b > /dev/null
             node ios/scripts/stub.mjs & stub=$!
             xcodebuild test-without-building -project ios/Quark.xcodeproj -scheme Quark -destination "id=${!device}" \
               -derivedDataPath "$RUNNER_TEMP/dd" -resultBundlePath "$RUNNER_TEMP/$device.xcresult" -parallel-testing-enabled NO \
               > "$RUNNER_TEMP/$device.log" 2>&1 || failed="$failed $device"
             kill $stub
-            grep -E "error:|Test Case|\*\* TEST" "$RUNNER_TEMP/$device.log" || tail -60 "$RUNNER_TEMP/$device.log"
+            grep -E "Test Case|\*\* TEST" "$RUNNER_TEMP/$device.log" || tail -60 "$RUNNER_TEMP/$device.log"
+            grep -A 150 "error:" "$RUNNER_TEMP/$device.log" | head -400 || true
             xcrun xcresulttool export attachments --path "$RUNNER_TEMP/$device.xcresult" --output-path "$RUNNER_TEMP/shots/$device" || true
           done
           [ -z "$failed" ] || { echo "failed on:$failed"; exit 1; }
