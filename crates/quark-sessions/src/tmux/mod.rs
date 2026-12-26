@@ -378,11 +378,15 @@ impl SessionBackend for TmuxBackend {
         // client is attached until that client's size matches; giving it
         // the new size applies the resize at once. With no client attached
         // there is nothing to refresh, so a failure here is not an error.
-        let _ = self.inner.server.run(&[
-            "refresh-client",
-            "-C",
-            &format!("{}x{}", size.cols, size.rows),
-        ]).await;
+        let _ = self
+            .inner
+            .server
+            .run(&[
+                "refresh-client",
+                "-C",
+                &format!("{}x{}", size.cols, size.rows),
+            ])
+            .await;
         Ok(())
     }
 

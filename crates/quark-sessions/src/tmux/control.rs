@@ -268,7 +268,8 @@ impl<T: Send + 'static> ControlClient<T> {
                 .send(
                     &format!(
                         "refresh-client -C {}x{}",
-                        crate::tmux::server::DEFAULT_COLS, crate::tmux::server::DEFAULT_ROWS
+                        crate::tmux::server::DEFAULT_COLS,
+                        crate::tmux::server::DEFAULT_ROWS
                     ),
                     Waiter::Discard,
                 )
