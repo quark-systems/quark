@@ -49,8 +49,10 @@ finish() {
   exit
 }
 
+# jq first, on its own line: without it every check below fails confusingly.
+command -v jq >/dev/null || { echo "journey-native: jq is not installed; the scripted journeys need it. Install jq (apt-get install -y jq, brew install jq, or https://jqlang.github.io/jq/download/) and retry." >&2; exit 1; }
 missing=""
-for t in tmux jq git curl; do command -v "$t" >/dev/null || missing+=" $t"; done
+for t in tmux git curl; do command -v "$t" >/dev/null || missing+=" $t"; done
 if [ -n "$missing" ]; then
   skip "everything: not installed:$missing"
   finish

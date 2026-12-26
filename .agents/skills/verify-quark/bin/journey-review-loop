@@ -49,7 +49,9 @@ check() { # what cmd... ; one line for the command's result
   local what=$1; shift
   if "$@" >/dev/null 2>&1; then pass "$what"; else fail "$what"; fi
 }
-for t in tmux jq git curl node; do
+# jq first, on its own line: without it every check below fails confusingly.
+command -v jq >/dev/null || { echo "journey-review-loop: jq is not installed; the scripted journeys need it. Install jq (apt-get install -y jq, brew install jq, or https://jqlang.github.io/jq/download/) and retry." >&2; exit 1; }
+for t in tmux git curl node; do
   command -v "$t" >/dev/null || { say "SKIP everything: $t is not installed"; finish; }
 done
 

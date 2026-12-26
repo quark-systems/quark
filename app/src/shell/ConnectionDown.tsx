@@ -13,9 +13,15 @@ import { useConnections } from "./connectionStatus";
 
 const where = (c: Connection) => (c.kind === "cloud" ? c.control ?? c.address : c.address).replace(/^https?:\/\//, "");
 
-/** This computer, when the window shows something else and the app can go there. */
+/** Where to go back to, when the window shows something else: this computer,
+ *  or the page's own origin. The latter is a verify-quark run's daemon
+ *  (served through the app server); "This computer" there is the real
+ *  quarkd on 7380, which the run's guard refuses, so it is not a way back. */
 function wayBack(current: string): Connection | null {
-  return listConnections().find((c) => c.id === "local" && c.id !== current) ?? null;
+  const list = listConnections().filter((c) => c.id !== current);
+  return list.find((c) => c.address.replace(/\/$/, "") === location.origin)
+    ?? list.find((c) => c.id === "local")
+    ?? null;
 }
 
 export function ConnectionDownPage({ why }: { why: "down" | "signed_out" }) {
@@ -23,6 +29,11 @@ export function ConnectionDownPage({ why }: { why: "down" | "signed_out" }) {
   const back = wayBack(c.id);
   const [trying, setTrying] = useState(false);
   const { waiting, error, run, cancel } = useSignIn();
+  const storeError = useStore((s) => s.error);
+  // A verify-quark page's guard refuses another quarkd outright (its fetch
+  // rejects before anything is sent). Say so, instead of pretending the
+  // daemon did not answer: retrying can never get through.
+  const blocked = /quark-verify: blocked/i.test(storeError ?? "") ? storeError : null;
   const out = why === "signed_out";
   const retry = async () => { setTrying(true); try { await start(); } finally { setTrying(false); } };
   return (
@@ -30,13 +41,15 @@ export function ConnectionDownPage({ why }: { why: "down" | "signed_out" }) {
       <div role="alert" className="flex w-full max-w-[480px] min-w-0 flex-col gap-3.5 font-sans text-control text-dim">
         <StateShape state={out ? "needs" : "warn"} className="scale-150" />
         <h1 className="m-0 font-sans text-[22px] leading-[1.3] font-semibold text-fg wrap-anywhere">
-          {out ? `Signed out of ${c.name}` : `Can't reach ${c.name}`}
+          {out ? `Signed out of ${c.name}` : blocked ? "This run won't use another connection" : `Can't reach ${c.name}`}
         </h1>
         <p className="m-0 leading-normal wrap-anywhere">
           {waiting ? "Finish signing in in your browser. This page opens your projects when you're done."
             : out ? "Sign in through your browser to see its projects. Your other connections are not affected."
+              : blocked ? <>This verify-quark page may only talk to its own run's connection, so it refused <span className="font-mono text-fg">{where(c)}</span>. Relaunch with <span className="font-mono text-fg">--allow-daemon {c.address}</span> to use it, or switch back.</>
               : <>Nothing answered at <span className="font-mono text-fg">{where(c)}</span>. Quark keeps trying while this window is open.</>}
         </p>
+        {blocked && <p className="m-0 font-mono leading-normal wrap-anywhere">{blocked}</p>}
         {error && <Banner tone="danger" title="Sign in didn't work.">{error}</Banner>}
         <div className="flex flex-wrap gap-2 pt-1">
           {out
