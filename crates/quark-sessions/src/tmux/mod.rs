@@ -374,6 +374,15 @@ impl SessionBackend for TmuxBackend {
             ])
             .await
             .map_err(|e| not_found_or(e, id))?;
+        // On tmux 3.2 the pane's tty size is deferred while a control
+        // client is attached until that client's size matches; giving it
+        // the new size applies the resize at once. With no client attached
+        // there is nothing to refresh, so a failure here is not an error.
+        let _ = self.inner.server.run(&[
+            "refresh-client",
+            "-C",
+            &format!("{}x{}", size.cols, size.rows),
+        ]).await;
         Ok(())
     }
 

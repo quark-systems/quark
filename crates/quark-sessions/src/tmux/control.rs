@@ -223,6 +223,11 @@ impl<T: Send + 'static> ControlClient<T> {
     /// `pause-after`, so a pane whose output this client falls behind on is
     /// paused (and resynchronized by the handler) instead of buffering
     /// without bound inside tmux.
+    ///
+    /// The client is also given the default window size: a control client
+    /// with no terminal is otherwise assumed to be 80x24, and on tmux 3.2
+    /// that assumed size leaks into new windows and defers pane resizes
+    /// until the size is set explicitly, despite `ignore-size`.
     pub fn attach<H>(
         tmux: &Path,
         socket: &Path,
@@ -255,6 +260,20 @@ impl<T: Send + 'static> ControlClient<T> {
         };
         tokio::spawn(read_loop(stdout, client.clone(), handler));
         tokio::spawn(keepalive(Arc::downgrade(&client.inner)));
+        // Give the client the default size before any window is started
+        // beside it; see the note on `attach`.
+        let sizing = client.clone();
+        tokio::spawn(async move {
+            let _ = sizing
+                .send(
+                    &format!(
+                        "refresh-client -C {}x{}",
+                        crate::tmux::server::DEFAULT_COLS, crate::tmux::server::DEFAULT_ROWS
+                    ),
+                    Waiter::Discard,
+                )
+                .await;
+        });
         Ok(client)
     }
 
