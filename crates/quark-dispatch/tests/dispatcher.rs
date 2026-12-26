@@ -177,6 +177,14 @@ fn accounts() -> StaticAccounts {
     )]))
 }
 
+struct FakePressure(Arc<Mutex<Option<quark_dispatch::PressureSample>>>);
+
+impl quark_dispatch::PressureSource for FakePressure {
+    fn read(&self) -> Option<quark_dispatch::PressureSample> {
+        *self.0.lock().unwrap()
+    }
+}
+
 struct Rig {
     log: MemoryEventLog,
     hosts: Arc<MemoryHosts>,
@@ -184,6 +192,7 @@ struct Rig {
     guard: Arc<Guard>,
     hold: Option<quark_dispatch::Hold>,
     pool: Arc<Pool>,
+    pressure: Arc<Mutex<Option<quark_dispatch::PressureSample>>>,
 }
 
 impl Rig {
@@ -201,6 +210,7 @@ impl Rig {
             guard: Arc::default(),
             hold: None,
             pool: Arc::default(),
+            pressure: Arc::default(),
         }
     }
 
@@ -233,6 +243,7 @@ impl Rig {
                 guard: Some(self.guard.clone()),
                 hold: self.hold.clone(),
                 pool: Some(self.pool.clone()),
+                pressure: Some(Arc::new(FakePressure(self.pressure.clone()))),
             },
             Settings {
                 unhealthy_after,
@@ -879,6 +890,7 @@ async fn a_paused_or_full_project_waits_and_the_backlog_is_counted_back() {
     let one = Controls {
         paused: false,
         max_workers: Some(1),
+        ..Controls::default()
     };
     d.set_controls(&p, one).await.unwrap();
     let t = d.tick().await.unwrap();
@@ -888,6 +900,7 @@ async fn a_paused_or_full_project_waits_and_the_backlog_is_counted_back() {
     let none = Controls {
         paused: false,
         max_workers: Some(0),
+        ..Controls::default()
     };
     assert!(d.set_controls(&p, none).await.is_err());
 
@@ -904,4 +917,103 @@ async fn a_paused_or_full_project_waits_and_the_backlog_is_counted_back() {
     assert_eq!(waiting, [0, 0, 3]);
     let other = d.queue(Some(&"q".into()), step, 3).await.unwrap();
     assert!(other.projects.is_empty() && other.backlog.iter().all(|b| b.1 == 0));
+}
+
+#[tokio::test]
+async fn machine_overload_holds_new_workers_and_start_anyway_lifts_it() {
+    let rig = Rig::new().await;
+    rig.hosts.register(host("b", 4)).await.unwrap();
+    rig.sample("mac", 50).await;
+    rig.sample("b", 50).await;
+    let d = rig
+        .dispatcher(answer("rule_1", 0.9), Duration::from_secs(600))
+        .await;
+    d.submit("p".into(), "t1".into(), request("t1"))
+        .await
+        .unwrap();
+    let t = d.tick().await.unwrap();
+    assert_eq!((t.spawned, t.held), (1, 0));
+    d.submit("p".into(), "t2".into(), request("t2"))
+        .await
+        .unwrap();
+    *rig.pressure.lock().unwrap() = Some(quark_dispatch::PressureSample {
+        memory_avg10: 30.0,
+        memory_avg60: 20.0,
+        io_avg10: 0.0,
+        io_avg60: 0.0,
+        available_fraction: Some(0.5),
+    });
+    let t = d.tick().await.unwrap();
+    assert_eq!((t.spawned, t.held), (0, 1));
+    let held = d.pending().await.unwrap()[0].held.clone().unwrap();
+    assert!(held.contains("this machine is overloaded"), "{held}");
+    assert!(held.contains("start by themselves"), "{held}");
+    d.start_anyway();
+    let t = d.tick().await.unwrap();
+    assert_eq!(t.spawned, 1);
+}
+
+#[tokio::test]
+async fn the_machine_limit_holds_across_projects() {
+    let rig = Rig::new().await;
+    rig.sample("mac", 50).await;
+    let d = rig
+        .dispatcher(answer("rule_1", 0.9), Duration::from_secs(600))
+        .await;
+    d.set_controls(
+        &ProjectId::engine(),
+        Controls {
+            machine_max_workers: Some(1),
+            ..Controls::default()
+        },
+    )
+    .await
+    .unwrap();
+    d.submit("p".into(), "t1".into(), request("t1"))
+        .await
+        .unwrap();
+    d.submit("q".into(), "t2".into(), request("t2"))
+        .await
+        .unwrap();
+    let t = d.tick().await.unwrap();
+    assert_eq!((t.spawned, t.held), (1, 1));
+    let held = d.pending().await.unwrap()[0].held.clone().unwrap();
+    assert!(
+        held.contains("this machine already runs 1 of its 1"),
+        "{held}"
+    );
+}
+
+#[tokio::test]
+async fn a_held_task_starts_by_itself_when_the_pressure_ends() {
+    let rig = Rig::new().await;
+    rig.hosts.register(host("b", 4)).await.unwrap();
+    rig.sample("mac", 50).await;
+    rig.sample("b", 50).await;
+    let d = rig
+        .dispatcher(answer("rule_1", 0.9), Duration::from_secs(600))
+        .await;
+    d.submit("p".into(), "t1".into(), request("t1"))
+        .await
+        .unwrap();
+    *rig.pressure.lock().unwrap() = Some(quark_dispatch::PressureSample {
+        memory_avg10: 30.0,
+        memory_avg60: 20.0,
+        io_avg10: 0.0,
+        io_avg60: 0.0,
+        available_fraction: Some(0.5),
+    });
+    let t = d.tick().await.unwrap();
+    assert_eq!((t.spawned, t.held), (0, 1));
+    // Pressure ends; no new request, no user action: the next pass
+    // starts the task on its own.
+    *rig.pressure.lock().unwrap() = Some(quark_dispatch::PressureSample {
+        memory_avg10: 1.0,
+        memory_avg60: 1.0,
+        io_avg10: 1.0,
+        io_avg60: 1.0,
+        available_fraction: Some(0.6),
+    });
+    let t = d.tick().await.unwrap();
+    assert_eq!(t.spawned, 1);
 }

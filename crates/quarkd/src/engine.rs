@@ -484,6 +484,12 @@ pub trait EngineAdapter: Send + Sync {
         Ok(false)
     }
 
+    /// Lift the machine-overload hold for a while, at a person's
+    /// say-so. `Ok(false)` when the engine keeps no queue.
+    async fn start_anyway(&self) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+
     /// The task's worker cannot work until a person acts: its agent's
     /// sign-in was refused. `written_at` is when the agent reported it.
     /// Returns whether the engine recorded anything new. Engines that do not
