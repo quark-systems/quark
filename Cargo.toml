@@ -56,3 +56,26 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
 utoipa = { version = "6.0", features = ["axum_extras"] }
 uuid = { version = "1", features = ["v7"] }
+
+# Dev and test builds keep only line tables for the workspace's own crates,
+# so panics and backtraces still name a file and line, but carry no debug
+# information for dependencies and no incremental-compilation data. Full
+# debug information was 83-87% of a quarkd test binary (~800 MB each) and
+# several GB of incremental data per worktree. The release profile is
+# unchanged. To debug one crate with full information, see
+# docs/development/README.md ("Full debug information for a debugger
+# session"); CARGO_PROFILE_DEV_DEBUG=2 / CARGO_PROFILE_TEST_DEBUG=2
+# overrides these settings for one build.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+incremental = false
+
+[profile.test.package."*"]
+debug = false
