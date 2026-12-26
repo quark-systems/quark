@@ -92,6 +92,9 @@ pub struct Answer {
     status: String,
     /// What to do about a login `gh` could not get at, when it failed.
     pub help: Option<String>,
+    /// GitHub answered with a rate limit (its words, not a guess from
+    /// free text): the sign-in is fine, and `help` is never set.
+    pub rate_limited: bool,
 }
 
 impl Answer {
@@ -119,6 +122,10 @@ pub enum Error {
         /// What is wrong with the keyring, when that may be why.
         keyring: Option<Trouble>,
     },
+    /// GitHub is limiting this allowance, so the call is not made at
+    /// all: the message says until when. Background calls get this at
+    /// once instead of sleeping through a hold.
+    Limiting(String),
 }
 
 impl std::fmt::Display for Error {
@@ -136,11 +143,270 @@ impl std::fmt::Display for Error {
                     None => Ok(()),
                 }
             }
+            Self::Limiting(m) => write!(f, "{m}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+/// Which GitHub allowance a call uses. `gh api` is REST (`core`);
+/// `gh pr` and `gh repo` read through GraphQL (`graphql`); the two
+/// limits are kept apart, since a GraphQL success says nothing about
+/// the REST limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Resource {
+    Core,
+    Graphql,
+    Other,
+}
+
+fn resource_for(args: &[&str]) -> Resource {
+    match args.first() {
+        Some(&"api") => Resource::Core,
+        Some(&"pr") | Some(&"repo") => Resource::Graphql,
+        _ => Resource::Other,
+    }
+}
+
+/// One resource's hold: until when, how many limits in a row, and
+/// whether the deadline was learned from GitHub's reset header (a
+/// guess never shortens a learned wait).
+#[derive(Debug, Default, Clone)]
+struct Hold {
+    until: Option<Instant>,
+    fails: u32,
+    learned: bool,
+}
+
+/// When GitHub is limiting this account, background calls in quarkd
+/// fail at once on the shared hold for their resource instead of
+/// running `gh` again and deepening the limit. A successful call
+/// clears only its own resource's hold; a limited one sets it from
+/// GitHub's own wait (Retry-After / reset time) when it gives one,
+/// else a growing wait.
+#[derive(Debug, Default)]
+struct Throttle {
+    holds: std::collections::HashMap<Resource, Hold>,
+}
+
+fn throttle() -> &'static std::sync::Mutex<Throttle> {
+    static SHARED: OnceLock<std::sync::Mutex<Throttle>> = OnceLock::new();
+    SHARED.get_or_init(|| std::sync::Mutex::new(Throttle::default()))
+}
+
+/// Whether any resource is on hold, and until when (the latest).
+pub fn limiting_until() -> Option<Instant> {
+    throttle()
+        .lock()
+        .unwrap()
+        .holds
+        .values()
+        .filter_map(|h| h.until)
+        .filter(|u| *u > Instant::now())
+        .max()
+}
+
+/// Plain words for a hold on `resource`, for a person waiting on a click.
+fn hold_message(resource: Resource) -> Option<String> {
+    let until = throttle()
+        .lock()
+        .unwrap()
+        .holds
+        .get(&resource)
+        .and_then(|h| h.until)
+        .filter(|u| *u > Instant::now())?;
+    let secs = until.saturating_duration_since(Instant::now()).as_secs();
+    Some(format!(
+        "GitHub is limiting requests until about {} min from now: try again shortly",
+        secs.div_ceil(60)
+    ))
+}
+
+/// Clear every hold. Tests only: the hold is global, so tests that
+/// set one must not leak it into another. It cannot be `cfg(test)`:
+/// `quarkd`'s tests use it too.
+#[doc(hidden)]
+pub fn reset_holds_for_tests() {
+    throttle().lock().unwrap().holds.clear();
+}
+
+/// The words GitHub uses when it is limiting requests.
+fn rate_limit_words(text: &str) -> bool {
+    let e = text.to_ascii_lowercase();
+    e.contains("rate limit")
+        || e.contains("abuse detection")
+        || e.contains("http 429")
+        || e.contains("too many requests")
+}
+
+/// The `error` fields of `gh auth status --json hosts`, and only those:
+/// the JSON is structured, unlike the free text of a pull request body.
+fn auth_status_errors(stdout: &[u8]) -> Vec<String> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(stdout) else {
+        return Vec::new();
+    };
+    v.get("hosts")
+        .and_then(serde_json::Value::as_object)
+        .map(|hosts| {
+            hosts
+                .values()
+                .flat_map(|accounts| accounts.as_array().cloned().unwrap_or_default())
+                .filter_map(|a| {
+                    a.get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether `gh` answered with GitHub limiting requests. A call that
+/// succeeded is never a rate limit, whatever its output says (a pull
+/// request or comment may quote "API rate limit exceeded" itself). A
+/// failed call is judged on gh's stderr only; `gh auth status --json`
+/// is the one exception, judged on each account's `error` field, since
+/// it exits 0 even when an account's error is a rate limit.
+fn is_rate_limited(args: &[&str], a: &Answer) -> bool {
+    if args.first() == Some(&"auth") && args.get(1) == Some(&"status") && args.contains(&"--json") {
+        return rate_limit_words(&a.stderr)
+            || auth_status_errors(&a.stdout)
+                .iter()
+                .any(|e| rate_limit_words(e));
+    }
+    !a.ok && rate_limit_words(&a.stderr)
+}
+
+/// The text a rate-limit wait is read from: the auth JSON's error field
+/// when that is what reported it, else gh's stderr.
+fn rate_limit_text(args: &[&str], a: &Answer) -> String {
+    if args.first() == Some(&"auth") && args.get(1) == Some(&"status") && args.contains(&"--json") {
+        if let Some(e) = auth_status_errors(&a.stdout)
+            .into_iter()
+            .find(|e| rate_limit_words(e))
+        {
+            return e;
+        }
+    }
+    a.stderr.clone()
+}
+
+/// Longest a wait read from GitHub may be: a nonsense or far-future
+/// value must not stop quarkd's GitHub work for days.
+const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(60 * 60);
+
+/// How long to wait after a rate limit, from GitHub's words when it gives
+/// one (`Retry-After: 60`, `X-RateLimit-Reset: <epoch>`, "try again in
+/// 60 seconds"), capped at [`MAX_RATE_LIMIT_WAIT`]; a past or missing
+/// reset, and no wait named, use the growing wait (30 s, 60 s, 120 s,
+/// capped at 5 min).
+fn rate_limit_wait(text: &str, fails: u32) -> Duration {
+    let growing = || Duration::from_secs((30u64 << fails.min(4)).min(300));
+    let e = text.to_ascii_lowercase();
+    let after_num = |key: &str| -> Option<u64> {
+        let i = e.find(key)? + key.len();
+        e[i..]
+            .trim_start_matches([':', ' ', '"'])
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .ok()
+    };
+    if let Some(secs) = after_num("retry-after") {
+        return Duration::from_secs(secs.clamp(1, MAX_RATE_LIMIT_WAIT.as_secs()));
+    }
+    if let Some(epoch) = after_num("x-ratelimit-reset") {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if epoch > now {
+            return Duration::from_secs((epoch - now).min(MAX_RATE_LIMIT_WAIT.as_secs()));
+        }
+        // Past: the reset already passed, so fall through to growing.
+    }
+    if let Some(rest) = e.split("try again in ").nth(1) {
+        if let Ok(secs) = rest
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<u64>()
+        {
+            return Duration::from_secs(secs.clamp(1, MAX_RATE_LIMIT_WAIT.as_secs()));
+        }
+    }
+    growing()
+}
+
+/// Record a call's answer in the shared hold for its resource. Only a
+/// call that actually talked to the API clears a hold, and only its
+/// own resource's: `gh pr view` (GraphQL) succeeding says nothing
+/// about the REST limit, and `gh auth status --json` never clears
+/// anything. A guessed wait never shortens an existing (learned or
+/// guessed) deadline.
+fn record_throttle(args: &[&str], a: &Answer) {
+    let mut t = throttle().lock().unwrap();
+    let resource = resource_for(args);
+    if is_rate_limited(args, a) {
+        let hold = t.holds.entry(resource).or_default();
+        let wait = rate_limit_wait(&rate_limit_text(args, a), hold.fails);
+        hold.fails += 1;
+        let candidate = Instant::now() + wait;
+        if hold.until.is_none_or(|u| candidate > u) {
+            hold.until = Some(candidate);
+            // A guess is not a learned reset: the next window must
+            // look the reset up again.
+            hold.learned = false;
+        }
+    } else if a.ok && resource != Resource::Other {
+        if let Some(hold) = t.holds.get_mut(&resource) {
+            if hold.until.is_some() || hold.fails > 0 {
+                *hold = Hold::default();
+            }
+        }
+    }
+}
+
+/// The resource and wait until GitHub's reset, from `gh api -i`
+/// response headers, when a limit is exhausted
+/// (`X-RateLimit-Remaining: 0`). Capped at one hour; `None` when no
+/// usable reset is shown. The header names the resource, so a REST
+/// hold is never cleared or set by a GraphQL answer.
+fn parse_reset_header(stdout: &[u8]) -> Option<(Resource, Duration)> {
+    let mut reset: Option<u64> = None;
+    let mut remaining: Option<u64> = None;
+    let mut resource = Resource::Core;
+    for line in String::from_utf8_lossy(stdout).lines() {
+        if line.is_empty() {
+            break;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        match k.trim().to_ascii_lowercase().as_str() {
+            "x-ratelimit-reset" => reset = v.trim().parse().ok(),
+            "x-ratelimit-remaining" => remaining = v.trim().parse().ok(),
+            "x-ratelimit-resource" => {
+                resource = match v.trim().to_ascii_lowercase().as_str() {
+                    "graphql" => Resource::Graphql,
+                    _ => Resource::Core,
+                };
+            }
+            _ => {}
+        }
+    }
+    if remaining != Some(0) {
+        return None;
+    }
+    let reset = reset?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    (reset > now).then(|| (resource, Duration::from_secs((reset - now).min(3600))))
+}
 
 /// The GitHub CLI, run by quarkd.
 #[derive(Debug, Clone)]
@@ -187,14 +453,68 @@ impl Gh {
         *self.gate.last.lock().await = None;
     }
 
-    /// Run `gh` with `args` for at most `limit`.
+    /// Run `gh` with `args` for at most `limit`, as a background call:
+    /// while GitHub is limiting this call's allowance it answers at
+    /// once with [`Error::Limiting`] instead of running `gh` at all.
     pub async fn run(&self, args: &[&str], limit: Duration) -> Result<Answer, Error> {
         self.run_with(args, None, usize::MAX, limit).await
+    }
+
+    /// As [`Gh::run`], but for what a person asked for by a click: it
+    /// goes first, even during a rate-limit hold. Its answer still
+    /// records one when GitHub is limiting.
+    pub async fn run_now(&self, args: &[&str], limit: Duration) -> Result<Answer, Error> {
+        self.run_with_priority(args, None, usize::MAX, limit, true)
+            .await
+    }
+
+    /// As [`Gh::run_with`], but going first during a rate-limit hold:
+    /// what a person is waiting on.
+    pub async fn run_now_with(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        max: usize,
+        limit: Duration,
+    ) -> Result<Answer, Error> {
+        self.run_with_priority(args, input, max, limit, true).await
     }
 
     /// As [`Gh::run`], with `input` on its stdin, and at most `max` bytes of
     /// its stdout.
     pub async fn run_with(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        max: usize,
+        limit: Duration,
+    ) -> Result<Answer, Error> {
+        self.run_with_priority(args, input, max, limit, false).await
+    }
+
+    async fn run_with_priority(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        max: usize,
+        limit: Duration,
+        priority: bool,
+    ) -> Result<Answer, Error> {
+        if !priority {
+            // A background call during a hold answers at once instead
+            // of sleeping through it, so state already read stays
+            // fresh and the next refresh tries again.
+            if let Some(message) = hold_message(resource_for(args)) {
+                return Err(Error::Limiting(message));
+            }
+        }
+        let answer = self.run_once(args, input, max, limit).await?;
+        self.record_answer(args, answer).await
+    }
+
+    /// One `gh` run: no hold check, no recording. The reset-time
+    /// probe uses this so it never fails on a hold or recurses.
+    async fn run_once(
         &self,
         args: &[&str],
         input: Option<&[u8]>,
@@ -237,13 +557,60 @@ impl Gh {
                 return Err(Error::TimedOut { limit, keyring });
             }
         };
-        // `gh auth` says itself what it could not do.
+        // `gh auth` says itself what it could not do; other calls get
+        // sign-in help when they answer as someone without a login.
+        // A rate limit is never a sign-in problem.
+        answer.rate_limited = is_rate_limited(args, &answer);
         let lacks_login = match args.first() {
             Some(&"auth") => wants_sign_in(&answer),
             _ => wants_sign_in(&answer) || refused(&answer),
         };
-        if !answer.ok && lacks_login {
+        if !answer.ok && !answer.rate_limited && lacks_login {
             answer.help = trouble.and_then(|t| self.help(&t));
+        }
+        Ok(answer)
+    }
+
+    /// Record an answer in the shared hold, learning the real reset
+    /// time from response headers when GitHub is limiting.
+    async fn record_answer(&self, args: &[&str], answer: Answer) -> Result<Answer, Error> {
+        if is_rate_limited(args, &answer) {
+            let resource = resource_for(args);
+            // Only a first refusal asks the headers; a learned hold is
+            // never re-probed or shortened by later refusals.
+            let learned = throttle()
+                .lock()
+                .unwrap()
+                .holds
+                .get(&resource)
+                .is_some_and(|h| h.learned && h.until.is_some_and(|u| u > Instant::now()));
+            record_throttle(args, &answer);
+            if !learned {
+                // `gh`'s error text holds no reset time; one `gh api -i`
+                // request does. Never `gh api rate_limit`: it claimed
+                // thousands left minutes before the hourly limit hit.
+                if let Ok(probe) = self
+                    .run_once(
+                        &["api", "-i", "user"],
+                        None,
+                        64 * 1024,
+                        Duration::from_secs(15),
+                    )
+                    .await
+                {
+                    if let Some((res, reset)) = parse_reset_header(&probe.stdout) {
+                        let until = Instant::now() + reset;
+                        let mut t = throttle().lock().unwrap();
+                        let hold = t.holds.entry(res).or_default();
+                        if hold.until.is_none_or(|u| until > u) {
+                            hold.until = Some(until);
+                            hold.learned = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            record_throttle(args, &answer);
         }
         Ok(answer)
     }
@@ -483,5 +850,340 @@ fn is_executable(p: &Path) -> bool {
     #[cfg(not(unix))]
     {
         meta.is_file()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hold is global: tests that touch it run one at a time.
+    static THROTTLE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn answer(ok: bool, stderr: &str) -> Answer {
+        Answer {
+            ok,
+            stderr: stderr.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reset_header_gives_the_real_wait() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let headers = |reset: u64, remaining: u64| {
+            format!(
+                "HTTP/2 403\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: {remaining}\r\nX-RateLimit-Resource: core\r\nX-RateLimit-Reset: {reset}\r\n\r\n{{}}"
+            )
+        };
+        assert_eq!(
+            parse_reset_header(headers(now + 687, 0).as_bytes()),
+            Some((Resource::Core, Duration::from_secs(687)))
+        );
+        assert_eq!(
+            parse_reset_header(headers(now + 7200, 0).as_bytes()),
+            Some((Resource::Core, Duration::from_secs(3600)))
+        );
+        assert_eq!(parse_reset_header(headers(now + 60, 4991).as_bytes()), None);
+        assert_eq!(parse_reset_header(headers(now - 60, 0).as_bytes()), None);
+        assert_eq!(parse_reset_header(b"HTTP/2 200\r\n\r\n{}"), None);
+        let graphql = format!(
+            "HTTP/2 403\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Resource: graphql\r\nX-RateLimit-Reset: {}\r\n\r\n{{}}",
+            now + 120
+        );
+        assert_eq!(
+            parse_reset_header(graphql.as_bytes()),
+            Some((Resource::Graphql, Duration::from_secs(120)))
+        );
+    }
+
+    #[test]
+    fn auth_status_never_clears_the_hold() {
+        let _guard = THROTTLE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        record_throttle(
+            &["api", "repos/o/r"],
+            &answer(false, "HTTP 429: rate limit"),
+        );
+        assert!(throttle()
+            .lock()
+            .unwrap()
+            .holds
+            .get(&Resource::Core)
+            .is_some_and(|h| h.until.is_some()));
+        // A JSON auth probe exiting 0 with a clean-looking answer must
+        // not erase the hold; only a real API call clears it.
+        record_throttle(
+            &["auth", "status", "--json", "hosts"],
+            &answer(true, r#"{"hosts":{"github.com":[{"state":"success"}]}}"#),
+        );
+        assert!(throttle()
+            .lock()
+            .unwrap()
+            .holds
+            .get(&Resource::Core)
+            .is_some_and(|h| h.until.is_some()));
+        record_throttle(&["api", "repos/o/r"], &answer(true, ""));
+        assert!(throttle()
+            .lock()
+            .unwrap()
+            .holds
+            .get(&Resource::Core)
+            .is_none_or(|h| h.until.is_none()));
+    }
+
+    #[test]
+    fn a_guess_never_shortens_a_learned_hold_and_graphql_clears_only_graphql() {
+        let _guard = THROTTLE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        // A learned 40 minute hold on core.
+        {
+            let mut t = throttle().lock().unwrap();
+            t.holds.insert(
+                Resource::Core,
+                Hold {
+                    until: Some(Instant::now() + Duration::from_secs(2400)),
+                    fails: 1,
+                    learned: true,
+                },
+            );
+        }
+        // A refused click's guess (30 s) must not shorten it.
+        record_throttle(
+            &["api", "repos/o/r"],
+            &answer(false, "HTTP 429: rate limit"),
+        );
+        let core = throttle().lock().unwrap().holds[&Resource::Core].clone();
+        assert!(core.learned);
+        assert!(core.until.unwrap() > Instant::now() + Duration::from_secs(2300));
+        // A GraphQL success clears only GraphQL, not core.
+        record_throttle(
+            &["pr", "view", "https://github.com/o/r/pull/1"],
+            &answer(true, ""),
+        );
+        assert!(throttle()
+            .lock()
+            .unwrap()
+            .holds
+            .get(&Resource::Core)
+            .is_some_and(|h| h.until.is_some()));
+        // A REST success clears core.
+        record_throttle(&["api", "repos/o/r"], &answer(true, ""));
+        assert!(throttle()
+            .lock()
+            .unwrap()
+            .holds
+            .get(&Resource::Core)
+            .is_none_or(|h| h.until.is_none()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_rate_limit_is_never_reported_as_a_sign_in_problem() {
+        let _guard = THROTTLE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        reset_holds_for_tests();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("gh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncase \"$1\" in\n\
+             api) echo 'gh: HTTP 403: API rate limit exceeded for user ID 1' >&2; exit 1;;\n\
+             *) echo 'You are not logged in to GitHub, run gh auth login' >&2; exit 1;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // No usable keyring (the bus address is disabled) and no token
+        // in the environment: the old code blamed the keyring here.
+        let gh = Gh::new(script.display().to_string())
+            .on_bus("disabled:", Duration::from_millis(200))
+            .env("GH_TOKEN", "")
+            .env("GITHUB_TOKEN", "");
+        let a = gh
+            .run(&["api", "repos/o/r"], Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(!a.ok);
+        assert!(a.rate_limited);
+        assert!(a.help.is_none());
+        assert!(a.error().contains("rate limit"), "{}", a.error());
+        assert!(!a.error().contains("keyring"), "{}", a.error());
+        let a = gh
+            .run(&["auth", "token"], Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(!a.ok);
+        assert!(!a.rate_limited);
+        // Sign-in help when the keyring is the issue, else gh's own
+        // words (help is suppressed when a token is in the
+        // environment, as in CI).
+        assert!(
+            a.help.is_some() || a.error().contains("not logged in"),
+            "{}",
+            a.error()
+        );
+        assert!(wants_sign_in(&answer(
+            false,
+            "You are not logged in to GitHub, run gh auth login"
+        )));
+        assert!(!wants_sign_in(&answer(
+            false,
+            "gh: HTTP 403: API rate limit exceeded for user ID 1"
+        )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_click_goes_first_during_a_hold() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = THROTTLE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        throttle().lock().unwrap().holds.clear();
+        // A 40 minute GraphQL hold.
+        throttle().lock().unwrap().holds.insert(
+            Resource::Graphql,
+            Hold {
+                until: Some(Instant::now() + Duration::from_secs(2400)),
+                fails: 1,
+                learned: true,
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("gh");
+        std::fs::write(&script, "#!/bin/sh\necho '{\"ok\":true}'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = Gh::new(script.display().to_string());
+        let started = Instant::now();
+        let a = gh
+            .run_now(
+                &["pr", "view", "https://github.com/o/r/pull/1"],
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert!(a.ok);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "goes first, not behind the hold"
+        );
+        // A REST call has no hold of its own and also answers at once.
+        let started = Instant::now();
+        let a = gh
+            .run(&["api", "repos/o/r"], Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(a.ok);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_guess_on_an_expired_learned_hold_looks_up_the_reset_again() {
+        let _guard = THROTTLE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        throttle().lock().unwrap().holds.insert(
+            Resource::Core,
+            Hold {
+                until: Some(Instant::now() - Duration::from_secs(60)),
+                fails: 3,
+                learned: true,
+            },
+        );
+        record_throttle(
+            &["api", "repos/o/r"],
+            &answer(false, "HTTP 429: rate limit"),
+        );
+        let hold = throttle().lock().unwrap().holds[&Resource::Core].clone();
+        assert!(!hold.learned, "the next refusal probes the headers again");
+        assert!(hold.until.unwrap() > Instant::now());
+    }
+
+    #[test]
+    fn rate_limit_wait_uses_githubs_own_wait() {
+        assert_eq!(
+            rate_limit_wait("gh: HTTP 429: Too Many Requests\nRetry-After: 90", 0),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            rate_limit_wait(
+                "API rate limit exceeded for user ID 1; try again in 42 seconds",
+                0
+            ),
+            Duration::from_secs(42)
+        );
+        // No wait named: growing, capped.
+        assert_eq!(
+            rate_limit_wait("HTTP 403: API rate limit exceeded", 0),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            rate_limit_wait("HTTP 403: API rate limit exceeded", 2),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            rate_limit_wait("HTTP 403: API rate limit exceeded", 9),
+            Duration::from_secs(300)
+        );
+        // Huge and past waits never stop work for days.
+        assert_eq!(
+            rate_limit_wait("HTTP 429\nRetry-After: 99999999", 0),
+            Duration::from_secs(3600)
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(
+            rate_limit_wait(&format!("X-RateLimit-Reset: {}", now + 7200), 0),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            rate_limit_wait(&format!("X-RateLimit-Reset: {}", now.saturating_sub(60)), 1),
+            Duration::from_secs(60)
+        );
+        assert!(is_rate_limited(
+            &["api", "repos/o/r"],
+            &answer(false, "HTTP 403: API rate limit exceeded for user ID 1")
+        ));
+        assert!(is_rate_limited(
+            &["api", "repos/o/r"],
+            &answer(false, "You have triggered an abuse detection mechanism")
+        ));
+        assert!(!is_rate_limited(
+            &["api", "repos/o/r"],
+            &answer(false, "HTTP 401: Bad credentials")
+        ));
+        // A successful call is never a rate limit, whatever its text
+        // says: pull request bodies quote these words themselves.
+        assert!(!is_rate_limited(
+            &["pr", "view", "https://github.com/o/r/pull/1"],
+            &answer(true, "API rate limit exceeded\nRetry-After: 99999999")
+        ));
+        // Auth status JSON: only an account's error field counts.
+        let json = Answer {
+            ok: true,
+            stdout: br#"{"hosts":{"github.com":[{"state":"error","error":"HTTP 403: API rate limit exceeded for user ID 1","active":true,"host":"github.com","login":"matt"}]}}"#.to_vec(),
+            ..Default::default()
+        };
+        assert!(is_rate_limited(
+            &[
+                "auth",
+                "status",
+                "--hostname",
+                "github.com",
+                "--json",
+                "hosts"
+            ],
+            &json
+        ));
+        let clean = Answer {
+            ok: true,
+            stdout: br#"{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"matt"}]}}"#.to_vec(),
+            ..Default::default()
+        };
+        assert!(!is_rate_limited(
+            &["auth", "status", "--json", "hosts"],
+            &clean
+        ));
     }
 }

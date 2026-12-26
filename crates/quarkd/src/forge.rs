@@ -138,6 +138,12 @@ pub enum ForgeError {
     Missing,
     #[error("gh failed: {0}")]
     Command(String),
+    /// GitHub is limiting requests (a 403/429 with its rate-limit
+    /// words), so the call was refused by the allowance, not by the
+    /// sign-in. Typed, so callers never guess from the message text;
+    /// the message carries until when.
+    #[error("{0}")]
+    RateLimited(String),
     /// The repository can be read and has no such pull request.
     #[error("{0} does not exist")]
     NotFound(String),
@@ -147,8 +153,15 @@ pub enum ForgeError {
 
 #[async_trait]
 pub trait Forge: Send + Sync {
-    /// The pull request at `url` as it is now.
+    /// The pull request at `url` as it is now. A background read during
+    /// a rate-limit hold answers at once instead of running `gh`.
     async fn pull_request(&self, url: &str) -> Result<ForgePr, ForgeError>;
+
+    /// As [`Forge::pull_request`], but for what a person is waiting on
+    /// (a merge click): it goes first during a hold.
+    async fn pull_request_now(&self, url: &str) -> Result<ForgePr, ForgeError> {
+        self.pull_request(url).await
+    }
 
     /// Where the pull request at `url` comes from. Cheaper than
     /// [`Forge::pull_request`] where the forge can answer it alone.
@@ -431,6 +444,9 @@ fn is_app_token_refusal(e: &ForgeError) -> bool {
     matches!(e, ForgeError::Command(m) if m.contains("Resource not accessible by integration"))
 }
 
+/// Comments read for a pull request, with the `updatedAt` read with them.
+type CachedComments = (Option<String>, Vec<PrComment>);
+
 /// GitHub through the `gh` CLI.
 #[derive(Debug, Clone)]
 pub struct GhForge {
@@ -438,6 +454,10 @@ pub struct GhForge {
     repos: std::sync::Arc<Mutex<Option<CachedRepos>>>,
     /// Default branches by `host/owner/repo`; a repository's rarely changes.
     default_branches: std::sync::Arc<Mutex<HashMap<String, String>>>,
+    /// Comments by pull request URL, with the `updatedAt` they were read
+    /// at: a pull request whose `updatedAt` has not moved has the same
+    /// comments, so the three REST lists are not read again.
+    comments: std::sync::Arc<Mutex<HashMap<String, CachedComments>>>,
 }
 
 impl Default for GhForge {
@@ -460,7 +480,7 @@ impl GhForge {
                     "user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member&page={page}"
                 )
             };
-            let (out, cut) = self.run(&["api", &path], 16 * 1024 * 1024).await?;
+            let (out, cut) = self.run_now(&["api", &path]).await?;
             if cut {
                 return Err(ForgeError::Parse("answer too large".into()));
             }
@@ -484,6 +504,7 @@ impl GhForge {
             gh: Gh::new(gh),
             repos: Default::default(),
             default_branches: Default::default(),
+            comments: Default::default(),
         }
     }
 
@@ -500,6 +521,48 @@ impl GhForge {
         self.run_with(args, None, max).await
     }
 
+    /// The error for a failed `gh` answer: a rate limit is its own
+    /// kind, so a caller never mistakes it for a sign-in problem.
+    fn failed(answer: quark_gh::Answer) -> ForgeError {
+        if answer.rate_limited {
+            ForgeError::RateLimited(answer.error())
+        } else {
+            ForgeError::Command(answer.error())
+        }
+    }
+
+    /// The error for a `gh` run that did not answer: a background call
+    /// refused by a hold keeps its type and its until text.
+    fn gh_error(e: quark_gh::Error) -> ForgeError {
+        match e {
+            quark_gh::Error::Missing => ForgeError::Missing,
+            quark_gh::Error::Limiting(m) => ForgeError::RateLimited(m),
+            e => ForgeError::Command(e.to_string()),
+        }
+    }
+
+    /// As [`GhForge::run`], but going first during a
+    /// shared rate-limit hold: what a person is waiting on.
+    async fn run_now(&self, args: &[&str]) -> Result<(Vec<u8>, bool), ForgeError> {
+        self.run_now_capped(args, usize::MAX).await
+    }
+
+    async fn run_now_capped(
+        &self,
+        args: &[&str],
+        max: usize,
+    ) -> Result<(Vec<u8>, bool), ForgeError> {
+        let answer = self
+            .gh
+            .run_now_with(args, None, max, GH_TIMEOUT)
+            .await
+            .map_err(Self::gh_error)?;
+        if !answer.ok {
+            return Err(Self::failed(answer));
+        }
+        Ok((answer.stdout, answer.cut))
+    }
+
     /// As [`GhForge::run`], with `input` on gh's stdin.
     async fn run_with(
         &self,
@@ -511,12 +574,9 @@ impl GhForge {
             .gh
             .run_with(args, input, max, GH_TIMEOUT)
             .await
-            .map_err(|e| match e {
-                quark_gh::Error::Missing => ForgeError::Missing,
-                e => ForgeError::Command(e.to_string()),
-            })?;
+            .map_err(Self::gh_error)?;
         if !answer.ok {
-            return Err(ForgeError::Command(answer.error()));
+            return Err(Self::failed(answer));
         }
         Ok((answer.stdout, answer.cut))
     }
@@ -527,17 +587,21 @@ impl GhForge {
     /// comments and its inline review comments, through the REST API. The
     /// reviews are read too, to name each inline comment's review by the id
     /// `gh pr view` gives it.
-    async fn comments(&self, url: &str) -> Result<Vec<PrComment>, ForgeError> {
+    async fn comments(&self, url: &str, priority: bool) -> Result<Vec<PrComment>, ForgeError> {
         let r = PrRef::parse(url).ok_or_else(|| ForgeError::Parse(url.into()))?;
         let page = |path: String| {
             let host = r.host.clone();
             async move {
-                let (out, cut) = self
-                    .run(
+                let (out, cut) = if priority {
+                    self.run_now(&["api", "--hostname", &host, "--paginate", &path])
+                        .await?
+                } else {
+                    self.run(
                         &["api", "--hostname", &host, "--paginate", &path],
                         16 * 1024 * 1024,
                     )
-                    .await?;
+                    .await?
+                };
                 if cut {
                     return Err(ForgeError::Parse("answer too large".into()));
                 }
@@ -572,10 +636,15 @@ impl GhForge {
             "-",
         ];
         let input = body.to_string();
-        let (out, _) = self
-            .run_with(&args, Some(input.as_bytes()), 4 * 1024 * 1024)
-            .await?;
-        serde_json::from_slice(&out).map_err(|e| ForgeError::Parse(e.to_string()))
+        let out = self
+            .gh
+            .run_now_with(&args, Some(input.as_bytes()), 4 * 1024 * 1024, GH_TIMEOUT)
+            .await
+            .map_err(Self::gh_error)?;
+        if !out.ok {
+            return Err(Self::failed(out));
+        }
+        serde_json::from_slice(&out.stdout).map_err(|e| ForgeError::Parse(e.to_string()))
     }
 }
 
@@ -704,11 +773,68 @@ pub fn parse_gh_comments(
     Ok(out)
 }
 
+impl GhForge {
+    async fn pull_request_priority(
+        &self,
+        url: &str,
+        priority: bool,
+    ) -> Result<ForgePr, ForgeError> {
+        Self::github(url)?;
+        let args = ["pr", "view", url, "--json", GH_FIELDS];
+        let (out, cut) = if priority {
+            self.run_now(&args).await
+        } else {
+            self.run(&args, 16 * 1024 * 1024).await
+        }
+        .map_err(|e| no_such_pull_request(url, e))?;
+        if cut {
+            return Err(ForgeError::Parse("answer too large".into()));
+        }
+        let mut pr = parse_gh_view(&out)?;
+        // Closed pull requests never change: drop their cached comments.
+        if pr.state.is_final() {
+            self.comments.lock().unwrap().remove(url);
+            return Ok(pr);
+        }
+        // Comments are a second read: a failure keeps the ones recorded.
+        // `pr view` still runs every time (checks and reviews stay fresh);
+        // only the three comment lists are skipped while a known
+        // `updatedAt` is unchanged, since GitHub moves it on any new
+        // comment or push. A missing `updatedAt` never counts as unchanged.
+        let cached =
+            self.comments
+                .lock()
+                .unwrap()
+                .get(url)
+                .and_then(|(at, c)| match (at, &pr.updated_at) {
+                    (Some(at), Some(now)) if at == now => Some(c.clone()),
+                    _ => None,
+                });
+        if let Some(c) = cached {
+            pr.comments = Some(c);
+            return Ok(pr);
+        }
+        match self.comments(url, priority).await {
+            Ok(c) => {
+                if pr.updated_at.is_some() {
+                    self.comments
+                        .lock()
+                        .unwrap()
+                        .insert(url.to_string(), (pr.updated_at.clone(), c.clone()));
+                }
+                pr.comments = Some(c);
+            }
+            Err(e) => tracing::debug!(pr = url, error = %e, "pull request comments not read"),
+        }
+        Ok(pr)
+    }
+}
+
 #[async_trait]
 impl Forge for GhForge {
     async fn close(&self, url: &str) -> Result<(), ForgeError> {
         Self::github(url)?;
-        self.run(&["pr", "close", url], 64 * 1024).await.map(drop)
+        self.run_now(&["pr", "close", url]).await.map(drop)
     }
 
     async fn set_draft(&self, url: &str, draft: bool) -> Result<(), ForgeError> {
@@ -718,7 +844,7 @@ impl Forge for GhForge {
         } else {
             &["pr", "ready", url]
         };
-        self.run(args, 64 * 1024).await.map(drop)
+        self.run_now(args).await.map(drop)
     }
 
     async fn post_review(&self, url: &str, review: &NewReview) -> Result<PostedReview, ForgeError> {
@@ -818,21 +944,11 @@ impl Forge for GhForge {
     }
 
     async fn pull_request(&self, url: &str) -> Result<ForgePr, ForgeError> {
-        Self::github(url)?;
-        let (out, cut) = self
-            .run(&["pr", "view", url, "--json", GH_FIELDS], 16 * 1024 * 1024)
-            .await
-            .map_err(|e| no_such_pull_request(url, e))?;
-        if cut {
-            return Err(ForgeError::Parse("answer too large".into()));
-        }
-        let mut pr = parse_gh_view(&out)?;
-        // Comments are a second read: a failure keeps the ones recorded.
-        match self.comments(url).await {
-            Ok(c) => pr.comments = Some(c),
-            Err(e) => tracing::debug!(pr = url, error = %e, "pull request comments not read"),
-        }
-        Ok(pr)
+        self.pull_request_priority(url, false).await
+    }
+
+    async fn pull_request_now(&self, url: &str) -> Result<ForgePr, ForgeError> {
+        self.pull_request_priority(url, true).await
     }
 
     async fn pull_request_head(&self, url: &str) -> Result<PrHead, ForgeError> {
@@ -892,7 +1008,7 @@ impl Forge for GhForge {
         // A file answers with an object, which has no directories.
         let jq = r#"if type == "array" then .[] | select(.type == "dir") | .name else empty end"#;
         let args = ["api", "--hostname", &r.host, &api, "--jq", jq];
-        match self.run(&args, 64 * 1024).await {
+        match self.run_now(&args).await {
             Ok((out, _)) => Ok(String::from_utf8_lossy(&out)
                 .lines()
                 .map(str::to_string)
@@ -905,7 +1021,7 @@ impl Forge for GhForge {
     async fn diff(&self, url: &str) -> Result<(String, bool), ForgeError> {
         Self::github(url)?;
         let (out, cut) = self
-            .run(&["pr", "diff", url, "--color", "never"], MAX_PATCH_BYTES)
+            .run_now_capped(&["pr", "diff", url, "--color", "never"], MAX_PATCH_BYTES)
             .await?;
         Ok((String::from_utf8_lossy(&out).into_owned(), cut))
     }
@@ -928,17 +1044,14 @@ impl Forge for GhForge {
                     file.head_sha
                 );
                 let (out, _) = self
-                    .run(
-                        &[
-                            "api",
-                            "--hostname",
-                            &r.host,
-                            &path,
-                            "--jq",
-                            ".merge_base_commit.sha",
-                        ],
-                        4096,
-                    )
+                    .run_now(&[
+                        "api",
+                        "--hostname",
+                        &r.host,
+                        &path,
+                        "--jq",
+                        ".merge_base_commit.sha",
+                    ])
                     .await?;
                 let sha = String::from_utf8_lossy(&out).trim().to_string();
                 if sha.is_empty() {
@@ -957,7 +1070,7 @@ impl Forge for GhForge {
                 .join("/")
         );
         let res = self
-            .run(
+            .run_now_capped(
                 &[
                     "api",
                     "--hostname",
@@ -1008,6 +1121,7 @@ pub struct StubForge {
     closed: Mutex<Vec<String>>,
     branches: Mutex<HashMap<(String, String), Vec<String>>>,
     missing: Mutex<HashSet<String>>,
+    rate_limited: Mutex<HashSet<String>>,
     posts: Mutex<Vec<StubPost>>,
     stuck_drafts: Mutex<bool>,
     directories: Mutex<HashMap<String, Vec<String>>>,
@@ -1094,6 +1208,16 @@ impl StubForge {
             (repo.into(), branch.into()),
             urls.iter().map(|u| u.to_string()).collect(),
         );
+    }
+
+    /// Answer the pull request at `url` with a rate limit, or stop.
+    pub fn set_rate_limited(&self, url: &str, limited: bool) {
+        let mut m = self.rate_limited.lock().unwrap();
+        if limited {
+            m.insert(url.into());
+        } else {
+            m.remove(url);
+        }
     }
 
     /// Answer that the pull request at `url` does not exist, or stop.
@@ -1205,6 +1329,11 @@ impl Forge for StubForge {
 
     async fn pull_request(&self, url: &str) -> Result<ForgePr, ForgeError> {
         self.reads.lock().unwrap().push(url.into());
+        if self.rate_limited.lock().unwrap().contains(url) {
+            return Err(ForgeError::RateLimited(
+                "GitHub is rate limiting requests right now: try again shortly".into(),
+            ));
+        }
         if self.missing.lock().unwrap().contains(url) {
             return Err(ForgeError::NotFound(url.into()));
         }
@@ -1524,7 +1653,10 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_refused_review_is_posted_as_a_comment() {
+        let _guard = HOLD_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        quark_gh::reset_holds_for_tests();
         let url = "https://github.com/a/b/pull/1";
         let review = NewReview {
             commit: "abc".into(),
@@ -1565,7 +1697,10 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn posts_comments_statuses_and_drafts() {
+        let _guard = HOLD_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        quark_gh::reset_holds_for_tests();
         let url = "https://github.com/a/b/pull/1";
         let dir = tempfile::tempdir().unwrap();
         let gh = logging_gh(dir.path(), "never");
@@ -1589,6 +1724,96 @@ mod tests {
         assert_eq!(body["description"].as_str().unwrap().chars().count(), 140);
         assert_eq!(log[4], format!("pr ready {url} --undo"));
         assert!(log[6].contains("-X PUT repos/a/b/pulls/1/reviews/7/dismissals"));
+    }
+
+    /// The rate-limit hold is global: tests that touch it run serially.
+    static HOLD_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn unchanged_pull_request_skips_comment_reads() {
+        let _guard = HOLD_TEST.lock().unwrap();
+        quark_gh::reset_holds_for_tests();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = dir.path().join("gh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1\" in\n\
+                 pr) echo '{{\"number\":1,\"title\":\"t\",\"state\":\"OPEN\",\"isDraft\":false,\
+                 \"author\":{{\"login\":\"a\"}},\"headRefName\":\"f\",\"baseRefName\":\"main\",\
+                 \"headRefOid\":\"abc\",\"mergeable\":\"MERGEABLE\",\"reviewDecision\":\"\",\
+                 \"additions\":0,\"deletions\":0,\"changedFiles\":0,\
+                 \"createdAt\":\"2026-10-02T00:00:00Z\",\"updatedAt\":\"2026-10-02T01:00:00Z\",\
+                 \"mergedAt\":null,\"closedAt\":null,\"statusCheckRollup\":[],\"reviews\":[]}}';;\n\
+                 api) echo '[]';;\nesac\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = GhForge::new(script.display().to_string());
+        // Eight open pull requests, read three times each (three 30 s
+        // refreshes): before, 96 gh calls (24 pr views + 72 api reads);
+        // after, 48 (24 pr views + 24 api reads, comments only once).
+        // At 120 refreshes an hour that is 960 calls, not 3840.
+        for n in 1..=8 {
+            let url = format!("https://github.com/a/b/pull/{n}");
+            for _ in 0..3 {
+                assert_eq!(gh.pull_request(&url).await.unwrap().comments, Some(vec![]));
+            }
+        }
+        let lines = sent(dir.path());
+        assert_eq!(lines.iter().filter(|l| l.starts_with("pr ")).count(), 24);
+        assert_eq!(lines.iter().filter(|l| l.starts_with("api ")).count(), 24);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_rest_hold_does_not_hold_back_fresh_pr_state() {
+        let _guard = HOLD_TEST.lock().unwrap();
+        quark_gh::reset_holds_for_tests();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let count = dir.path().join("count");
+        std::fs::write(&count, "0").unwrap();
+        let script = dir.path().join("gh");
+        // `pr view` moves to a new updatedAt on the second call; every
+        // `api` call is refused with a rate limit, which puts a hold on.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1\" in\n\
+                 pr) n=$(cat {count}); n=$((n+1)); echo \"$n\" > {count}\n\
+                 if [ \"$n\" -ge 2 ]; then upd=2026-10-02T02:00:00Z; else upd=2026-10-02T01:00:00Z; fi\n\
+                 echo \"{{\\\"number\\\":1,\\\"title\\\":\\\"t\\\",\\\"state\\\":\\\"OPEN\\\",\\\"isDraft\\\":false,\\\"author\\\":{{\\\"login\\\":\\\"a\\\"}},\\\"headRefName\\\":\\\"f\\\",\\\"baseRefName\\\":\\\"main\\\",\\\"headRefOid\\\":\\\"abc\\\",\\\"mergeable\\\":\\\"MERGEABLE\\\",\\\"reviewDecision\\\":\\\"\\\",\\\"additions\\\":0,\\\"deletions\\\":0,\\\"changedFiles\\\":0,\\\"createdAt\\\":\\\"2026-10-02T00:00:00Z\\\",\\\"updatedAt\\\":\\\"$upd\\\",\\\"mergedAt\\\":null,\\\"closedAt\\\":null,\\\"statusCheckRollup\\\":[],\\\"reviews\\\":[]}}\";;\n\
+                 api) echo 'gh: HTTP 403: API rate limit exceeded for user ID 1' >&2; exit 1;;\nesac\n",
+                log = log.display(),
+                count = count.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = GhForge::new(script.display().to_string());
+        let url = "https://github.com/a/b/pull/1";
+        let first = gh.pull_request(url).await.unwrap();
+        assert_eq!(first.updated_at.as_deref(), Some("2026-10-02T01:00:00Z"));
+        let started = std::time::Instant::now();
+        let second = gh.pull_request(url).await.unwrap();
+        // Fresh state, fast: the comment read fails at once on the hold
+        // instead of sleeping, and no second api call is made.
+        assert_eq!(second.updated_at.as_deref(), Some("2026-10-02T02:00:00Z"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let lines = sent(dir.path());
+        assert_eq!(lines.iter().filter(|l| l.starts_with("pr ")).count(), 2);
+        // One refused comment read plus its one header probe; the
+        // second refresh made no api call at all, failing at once.
+        assert_eq!(lines.iter().filter(|l| l.starts_with("api ")).count(), 2);
     }
 
     #[test]

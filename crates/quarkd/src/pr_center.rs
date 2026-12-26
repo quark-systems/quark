@@ -566,6 +566,16 @@ impl PrCenter {
     }
 
     async fn standing_approval(&self) {
+        // While GitHub is limiting, do not attempt background merges at
+        // all: each attempt would spend the allowance the hold is
+        // protecting. The next pass after the hold tries again.
+        if let Some(until) = quark_gh::limiting_until() {
+            tracing::debug!(
+                until = ?until,
+                "standing approval waits: GitHub is limiting requests"
+            );
+            return;
+        }
         let store = self.store.clone();
         let ready = match tokio::task::spawn_blocking(move || store.standing_approval_ready()).await
         {
@@ -1473,6 +1483,25 @@ pub async fn merge(
             &default_branch,
         )));
     }
+    // Do not merge on a state that cannot be read: a fresh read, going
+    // first during a rate-limit hold, must succeed, and
+    // a still-open pull request must read mergeable; or the merge waits
+    // (a forge error ends on its own, so standing approval tries again).
+    // The stored record may be stale after a rate limit. An already-final
+    // state is left for the engine to refuse as before.
+    let fresh = match forge.pull_request_now(&pr.url).await {
+        Ok(f) => f,
+        Err(ForgeError::RateLimited(m)) => {
+            return Err(PrError::Forge(ForgeError::RateLimited(m)));
+        }
+        Err(e) => return Err(PrError::Forge(e)),
+    };
+    if !fresh.state.is_final() && !matches!(fresh.mergeable, Mergeability::Mergeable) {
+        return Err(PrError::Forge(ForgeError::Command(format!(
+            "pull request state could not be confirmed as mergeable (state {:?}, mergeable {:?}): try again shortly",
+            fresh.state, fresh.mergeable
+        ))));
+    }
     crate::review_loop::ready_to_merge(forge, pr).await?;
     match target {
         Target::Task(ws, task) => {
@@ -1541,6 +1570,16 @@ mod tests {
             submitted_at: None,
             commit: Some(commit.into()),
         }
+    }
+
+    #[test]
+    fn an_unreadable_forge_state_ends_on_its_own_so_merge_retries() {
+        // merge() reads the forge fresh and refuses on any read failure,
+        // so a rate limit does not merge on stale state; the error is
+        // retried, not refused for good.
+        assert!(ends_on_its_own(&PrError::Forge(ForgeError::Command(
+            "HTTP 403: API rate limit exceeded".into()
+        ))));
     }
 
     #[test]
@@ -1625,5 +1664,14 @@ mod tests {
         ))));
         assert!(!ends_on_its_own(&PrError::NoOwner("no task")));
         assert!(!ends_on_its_own(&PrError::OffDefault("off".into())));
+    }
+
+    #[test]
+    fn a_verify_check_read_rate_limited_is_retried() {
+        // quark-verify's forge reports a rate limit only as text, as a
+        // command failure; standing approval still tries again.
+        assert!(ends_on_its_own(&PrError::Engine(EngineError::Command(
+            "gh api repos/o/r/commits/abc/check-runs: gh: HTTP 403: API rate limit exceeded for user ID 1".into()
+        ))));
     }
 }
