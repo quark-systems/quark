@@ -13,6 +13,8 @@
 //! stdin, see `quark_relay::bob`).
 //! `quark-relay opencode`: what OpenCode wrote in one session (JSON on stdin,
 //! see `quark_relay::opencode`).
+//! `quark-relay opencode-session`: whether OpenCode's database holds one
+//! exact session id (JSON on stdin, see `quark_relay::opencode_session`).
 //! `quark-relay gh-shim <gh arguments>`: a worker's `gh` (see
 //! `quark_gh::shim`), and `quark-relay gh-env <command>`: a command whose
 //! `gh` is that one.
@@ -23,7 +25,7 @@ const USAGE: &str =
                      [--listen-port N] [--token-file PATH] | quark-relay accept [--listen ADDR] \
                      [--listen-port N] | quark-relay prepare | \
                      quark-relay conversation | quark-relay bob | \
-                     quark-relay opencode | quark-relay version";
+                     quark-relay opencode | quark-relay opencode-session | quark-relay version";
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
@@ -101,6 +103,19 @@ async fn main() {
                 };
             let db = quark_transcript::opencode::db_from_env();
             let answer = quark_relay::opencode::run(&req, db.as_deref());
+            println!("{}", serde_json::to_string(&answer).unwrap_or_default());
+        }
+        Some("opencode-session") => {
+            let req: quark_relay::opencode_session::Request =
+                match serde_json::from_reader(std::io::stdin().lock()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("quark-relay opencode-session: {e}");
+                        std::process::exit(2);
+                    }
+                };
+            let db = quark_transcript::opencode::db_from_env();
+            let answer = quark_relay::opencode_session::run(&req, db.as_deref());
             println!("{}", serde_json::to_string(&answer).unwrap_or_default());
         }
         Some("serve") => {

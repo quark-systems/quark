@@ -90,7 +90,7 @@ behind the contracts it already uses, by routing on the placement, so its
 | Worker protocol | HTTP on quarkd's loopback port, file fallback | Same HTTP routes reached through the relay's `listen` channel. The status file lives on the host; the file fallback is off for remote workers in the PoC. |
 | Generation state dir | `~/.quark/workers/<project>/<task>/<gen>` on the Mac | The same path under the host's home (`HostPlace::state_dir`), the brief and env file written private (umask 077) over `Exec`. |
 | Harness config | `quark_harness::prepare_folder` (trust, hooks) | `quark-relay prepare` runs the same code on the host, under its home, and says whether the hooks reach quarkd. |
-| Transcripts (`Conversations`) | harness session files on the Mac | `quark-relay conversation` finds the log on the host and quarkd reads it by offset over `Exec`; `quark-relay bob` reads IBM Bob's database there, and `quark-relay opencode` one session of OpenCode's. |
+| Transcripts (`Conversations`) | harness session files on the Mac | `quark-relay conversation` finds the log on the host and quarkd reads it by offset over `Exec`; `quark-relay bob` reads IBM Bob's database there, and `quark-relay opencode` one session of OpenCode's. `quark-relay opencode-session` says whether the host's own OpenCode database holds one exact session id, so an OpenCode worker there resumes, is parked and wakes like a local one. |
 
 `SessionSpec` and `WorktreeRequest` gain an optional `host: Option<HostId>`.
 `None` is the local machine, so every existing caller is unchanged.
@@ -255,7 +255,8 @@ memory, loses its machine) Substrate brings it back as its last snapshot, agents
   is made from the checkpoint; a marked one is brought up to it when origin's is another than the clone knows, after what
   the clone held is kept on origin too. Two workers start between two memory samples, and none while the host is over
   75% of its memory. Ten losses in a row, with no run of 30 minutes between them, fail the task.
-- **A worker in review** is parked instead, and woken by the next message.
+- **A worker in review** is parked instead, and woken by the next message. An OpenCode worker there is parked and woken on its session id too, when `quark-relay opencode-session` proves its id is still in the host's OpenCode database. A "no", a "cannot tell" (a locked or unreadable database), an older relay that does not know the question, or a link lost mid-check is not proof: the worker starts a new conversation and is not parked.
+- **Resuming an OpenCode session by id** is read-only and time-bounded (a two-second busy timeout), in the host's own OpenCode data only, by a well-formed `ses_…` id: the relay never takes a path from the caller. A relay older than the question answers with its usage text, which quarkd reads as "too old" and starts fresh, so either side can be updated first.
 - **Conversations** (`quarkd/src/conversations.rs`). With each checkpoint, what the harness logged of the worker's session
   is copied to `<home>/worker-hosts/conversations/<host>/` on quarkd's machine. This needs only the host's link, not the
   origin. Before a lost worker starts again, its conversation is put back when the host has none or went back

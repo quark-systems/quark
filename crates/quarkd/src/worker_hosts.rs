@@ -934,6 +934,15 @@ impl quark_supervisor::HostPlace for Place {
             .map_err(|e| CoreError::Backend(format!("{e:#}")))
     }
 
+    /// Asks the host's relay whether its own OpenCode database holds
+    /// `session`.
+    async fn opencode_session_exists(
+        &self,
+        session: &str,
+    ) -> quark_core::Result<Option<quark_harness::opencode::SessionState>> {
+        ask_opencode_session(self.exec.as_ref(), &self.relay, session).await
+    }
+
     async fn prepare(
         &self,
         manifest: &quark_core::HarnessManifest,
@@ -950,6 +959,30 @@ impl quark_supervisor::HostPlace for Place {
         };
         prepare_on_host(self.exec.as_ref(), self.relay.as_str(), &req).await
     }
+}
+
+/// Whether the host's OpenCode database holds `session`, asked of its
+/// relay. `None` when the relay is too old to know the question
+/// ([`Place::ask_relay`]); the relay's own "cannot tell" comes back as
+/// [`quark_harness::opencode::SessionState::Unknown`].
+async fn ask_opencode_session(
+    exec: &dyn Exec,
+    relay: &str,
+    session: &str,
+) -> quark_core::Result<Option<quark_harness::opencode::SessionState>> {
+    let req = quark_relay::opencode_session::Request {
+        session: session.to_string(),
+    };
+    let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
+    let out = exec
+        .run(&Cmd::new([relay, "opencode-session"]).stdin(body))
+        .await?;
+    if !out.success() && out.stderr_str().starts_with("usage: quark-relay") {
+        return Ok(None);
+    }
+    let answer: quark_relay::opencode_session::Answer = serde_json::from_slice(&out.stdout)
+        .map_err(|e| CoreError::Backend(format!("quark-relay opencode-session: {e}")))?;
+    Ok(Some(answer.state))
 }
 
 /// Run `quark-relay prepare` on the host and read its answer. An
@@ -2580,6 +2613,53 @@ exit = "/exit"
                 .unwrap(),
             Some(true)
         );
+    }
+
+    #[tokio::test]
+    async fn opencode_session_asks_the_relay_and_keeps_unknown_apart() {
+        use quark_harness::opencode::SessionState;
+        let got = ask_opencode_session(
+            &ScriptedExec(answer(r#"{"state":"present"}"#)),
+            "/relay",
+            "ses_1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, Some(SessionState::Present));
+        let got = ask_opencode_session(
+            &ScriptedExec(answer(r#"{"state":"absent"}"#)),
+            "/relay",
+            "ses_1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, Some(SessionState::Absent));
+        // The relay could not tell: still an answer, not an older relay.
+        let got = ask_opencode_session(
+            &ScriptedExec(answer(r#"{"state":"unknown","error":"locked"}"#)),
+            "/relay",
+            "ses_1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, Some(SessionState::Unknown));
+        // An older relay prints its usage and exits non-zero.
+        let old = ScriptedExec(Ok(quark_runtime::Output {
+            code: Some(2),
+            stdout: Vec::new(),
+            stderr: b"usage: quark-relay serve | ...".to_vec(),
+        }));
+        assert_eq!(
+            ask_opencode_session(&old, "/relay", "ses_1").await.unwrap(),
+            None
+        );
+        // A link lost mid-check is an error, not a "no".
+        let lost = ScriptedExec(Err(CoreError::Backend(
+            "the relay link ended before the command finished".into(),
+        )));
+        assert!(ask_opencode_session(&lost, "/relay", "ses_1")
+            .await
+            .is_err());
     }
 
     #[test]

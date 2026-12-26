@@ -2339,6 +2339,37 @@ impl quark_supervisor::HostPlace for HereAsThere {
         Ok(std::fs::remove_file(self.root.join("conversations-lost")).is_ok())
     }
 
+    /// The host's OpenCode database, as marker files: `opencode-sessions`
+    /// lists the ids it holds, `session-unknown` cannot tell, `session-old`
+    /// is a relay too old to know the question, and `session-lost` ends
+    /// the link mid-check.
+    async fn opencode_session_exists(
+        &self,
+        session: &str,
+    ) -> quark_core::Result<Option<quark_harness::opencode::SessionState>> {
+        use quark_harness::opencode::SessionState;
+        if self.root.join("session-old").exists() {
+            return Ok(None);
+        }
+        if self.root.join("session-lost").exists() {
+            return Err(quark_core::CoreError::Backend(
+                "the relay link ended before the command finished".into(),
+            ));
+        }
+        if self.root.join("session-unknown").exists() {
+            return Ok(Some(SessionState::Unknown));
+        }
+        let known = std::fs::read_to_string(self.root.join("opencode-sessions"))
+            .unwrap_or_default()
+            .lines()
+            .any(|id| id == session);
+        Ok(Some(if known {
+            SessionState::Present
+        } else {
+            SessionState::Absent
+        }))
+    }
+
     async fn prepare(
         &self,
         _: &quark_core::HarnessManifest,
@@ -2957,6 +2988,177 @@ async fn a_worker_on_a_worker_host_is_parked_and_resumed_there() {
             .any(|l| l == "args: --continue")
     })
     .await;
+}
+
+/// A session-id worker on a worker host resumes after a crash when the
+/// host's OpenCode database still holds its id.
+#[tokio::test]
+async fn a_session_id_worker_on_a_worker_host_resumes_after_a_crash() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = ses_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    let id = first.agent_session.clone().unwrap();
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("opencode-sessions"), format!("{id}\n")).unwrap();
+    pty.kill(&first.session).await.unwrap();
+    eventually("recovered", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.current.unwrap().id != first.id
+    })
+    .await;
+    let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(new.cause, Cause::Recover);
+    assert_eq!(new.agent_session.as_deref(), Some(id.as_str()));
+    eventually("resumed there", async || {
+        std::fs::read_to_string(new.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.starts_with(&format!(
+                "args: --model genesis/glimmer --session {id} --prompt=Your previous session ended. This is the same conversation, resumed"
+            )))
+    })
+    .await;
+}
+
+/// Without proof the id is still there — gone, cannot tell, an older
+/// relay, or a link lost mid-check — a session-id worker on a worker
+/// host starts a new conversation under a new id, never the old one.
+#[tokio::test]
+async fn a_session_id_worker_on_a_worker_host_starts_fresh_without_proof() {
+    for marker in [
+        "opencode-sessions",
+        "session-unknown",
+        "session-old",
+        "session-lost",
+    ] {
+        let env = Env::new();
+        let pty = Arc::new(PtySupervisor::new());
+        let there = env.dir.path().join("there");
+        let sup = env
+            .supervisor(pty.clone())
+            .await
+            .with_hosts(Arc::new(HereAsThere {
+                root: there.clone(),
+                reads: Arc::default(),
+            }));
+        let (p, t) = ids("t1");
+        let mut req = ses_request(&env, "t1");
+        req.assignment.host = Some(quark_core::HostId::from("m1"));
+        let first = sup.spawn(req).await.unwrap().current.unwrap();
+        let id = first.agent_session.clone().unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        // `opencode-sessions` holds some other id, not this one's.
+        std::fs::write(there.join(marker), "ses_other\n").unwrap();
+        pty.kill(&first.session).await.unwrap();
+        eventually("recovered", async || {
+            sup.tick().await.unwrap();
+            sup.task(&p, &t).unwrap().1.current.unwrap().id != first.id
+        })
+        .await;
+        let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+        assert_eq!(new.cause, Cause::Recover, "{marker}");
+        let new_id = new.agent_session.clone().unwrap();
+        assert_ne!(new_id, id, "{marker}");
+        assert!(new_id.starts_with("ses_"), "{marker}");
+        eventually("a new conversation there", async || {
+            std::fs::read_to_string(new.dir.join("received"))
+                .unwrap_or_default()
+                .lines()
+                .any(|l| l.contains(&format!("--session {new_id}")))
+        })
+        .await;
+    }
+}
+
+/// A session-id worker on a worker host is parked only when the host
+/// proves its id is still there, and wakes on the same id.
+#[tokio::test]
+async fn a_session_id_worker_on_a_worker_host_is_parked_when_proven() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = ses_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    let id = first.agent_session.clone().unwrap();
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("opencode-sessions"), format!("{id}\n")).unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
+    eventually("woken on the same id", async || {
+        std::fs::read_to_string(woken.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.starts_with(&format!(
+                "args: --model genesis/glimmer --session {id} --prompt=You were stopped while you waited"
+            )))
+    })
+    .await;
+}
+
+/// Without proof, a session-id worker on a worker host is never parked:
+/// it would wake without its conversation.
+#[tokio::test]
+async fn a_session_id_worker_on_a_worker_host_is_not_parked_without_proof() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = ses_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("session-unknown"), "").unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    for _ in 0..3 {
+        assert_eq!(sup.tick().await.unwrap().parked, 0);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let w = sup.task(&p, &t).unwrap().1;
+    assert!(w.parked_since().is_none());
+    assert_eq!(w.current.unwrap().id, g.id);
 }
 
 #[tokio::test]

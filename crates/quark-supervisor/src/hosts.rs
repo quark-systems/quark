@@ -89,6 +89,21 @@ pub trait HostPlace: Send + Sync {
         Ok(false)
     }
 
+    /// Whether the host's OpenCode database holds a session with exactly
+    /// `session`, as [`crate::Conversations::session_exists`] reads this
+    /// machine, so a worker there that resumes by id can resume, be
+    /// parked and be woken like a local one. `None` when the host's relay
+    /// is too old to know the question; [`quark_harness::opencode::SessionState::Unknown`]
+    /// when it cannot tell (a locked or unreadable database, a malformed
+    /// id). Both are "not proven", so the caller starts fresh and does
+    /// not park. An `Err` means the check did not run (the link ended).
+    async fn opencode_session_exists(
+        &self,
+        _session: &str,
+    ) -> Result<Option<quark_harness::opencode::SessionState>> {
+        Ok(None)
+    }
+
     /// Prepare the harness's own config there for `folder` as
     /// `quark_harness::prepare_folder` does here. `Some(true)` when the
     /// harness's hooks reach quarkd, as `quark_harness::hooks_reach_quark`.
