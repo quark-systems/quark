@@ -106,7 +106,25 @@ Whichever of the six main agents a worker runs on, it gets the same from Quark: 
 | Antigravity CLI | `--add-dir` with a folder of the worker's own | `~/.gemini/config/hooks.json`, a no-op outside a worker |
 | Pi | an extension loaded with `-e`, since Pi has no MCP client | the same extension |
 
+OpenCode is not one of the six, but gets the tools and the signals too (below).
+
 The Antigravity CLI offers a model its MCP tools only from the second turn after a start or resume, so `launch.warm_up` starts it on a one-line message and the brief is typed in once that turn ends. Every worker still gets the status file: other agents report with it, and so does one whose tools did not load.
+
+### OpenCode
+
+Checked with OpenCode 2.6.7 only. It takes neither an MCP server nor a plugin on its command line, but reads one more configuration from `OPENCODE_CONFIG_CONTENT`, on top of the person's and the project's files. Quark puts three things in it for that one launch (`crates/quark-harness/src/opencode.rs`):
+
+- **Quark's tools:** quarkd's MCP server as `quark`, with `codemode: false` so the model calls `quark_report`, `quark_ask` and the rest directly. The configuration names the variable `QUARK_MCP_URL`, not the address, which holds the worker's token. A person's own server called `quark` gives way to it in a worker.
+- **One `allow` rule for each of those tools**, by its whole name. Every other permission stays as the person set it, and Quark never passes `--auto`. OpenCode applies the rules of an agent definition last, so one there that asks before every tool also asks before Quark's.
+- **A plugin** (`opencode_worker.ts`, written beside the brief) that posts `busy` when OpenCode starts working on the worker's session (`session.execution.started`) or reads a message in the middle of a turn (`session.inbox.delivered`), `turn_end` when the work succeeds, fails or is interrupted, and `ready` once OpenCode is connected to Quark's tools. Subagents' sessions are left out. It takes the configuration out of the environment, so an `opencode` the worker runs itself is not taken for the worker.
+
+A person who uses `OPENCODE_CONFIG_CONTENT` themselves keeps it: Quark's configuration then goes in a file named by `OPENCODE_CONFIG`, which a project's own OpenCode configuration can override. With both in use on quarkd's machine the worker starts without Quark's, and the log says so. On a worker host, Quark cannot see variables set there, and its own replaces them.
+
+When the tools or the plugin do not load, the worker carries on with its status file. No `ready` within `ready_timeout` (30 s) is logged as a warning, with the plugin's reason when it could give one; otherwise OpenCode's log (`~/.local/share/opencode/log`) has it.
+
+Quark picks the id of the worker's OpenCode session (`launch.session_id`, passed with `--session`, which creates a session that does not exist) and records it in `supervisor.launched` as `agent_session` (`Generation::agent_session`). A person who starts another session in the worker's terminal leaves that one behind.
+
+Not yet for OpenCode: its conversation in the app, resuming it after a restart, and noticing its permission prompts, which a person answers in the worker's terminal.
 
 ## In quarkd
 

@@ -336,6 +336,8 @@ mod tests {
             note: None,
             steers: &[],
             extra_env: &none,
+            inherited: &Default::default(),
+            agent_session: None,
             urls: Some(&urls),
             resume: false,
         })

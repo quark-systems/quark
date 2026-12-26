@@ -3,7 +3,7 @@
 //! Pure functions, so the launch command, the worker's environment and the
 //! instructions it reads can be tested without starting anything.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use quark_core::harness::HarnessManifest;
@@ -78,8 +78,12 @@ pub struct Plan {
     /// Whether the brief must be typed in after start (`paste` and `stdin`
     /// harnesses, and one that starts on its `warm_up` message).
     pub type_brief: bool,
-    /// Files the command line names, to write before the agent starts.
+    /// Files the command line or the environment names, to write before the
+    /// agent starts.
     pub files: Vec<(PathBuf, String)>,
+    /// Why the worker starts without Quark's tools, when it has to; for the
+    /// log.
+    pub warning: Option<String>,
 }
 
 /// What a generation is launched with.
@@ -100,6 +104,12 @@ pub struct Inputs<'a> {
     /// Steering messages its predecessors never received.
     pub steers: &'a [Steer],
     pub extra_env: &'a BTreeMap<String, String>,
+    /// The names of the variables the session starts with anyway, which the
+    /// launch must not take over from the person.
+    pub inherited: &'a BTreeSet<String>,
+    /// The id a new conversation of the agent gets
+    /// (`Launch::new_session_id`).
+    pub agent_session: Option<&'a str>,
     pub urls: Option<&'a WorkerUrls>,
     /// Continue the agent's latest conversation in the worktree (the
     /// manifest's `launch.resume` or `launch.resume_argv`), which already
@@ -160,6 +170,7 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
         prompt_file: on_argv.then(|| path_str(&brief_path)),
         cwd: Some(path_str(i.worktree)),
         worker_dir: i.urls.map(|_| path_str(&worker_dir)),
+        agent_session: i.agent_session.map(str::to_string),
         env: env.clone(),
     };
     let argv = match i.resume {
@@ -173,6 +184,17 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
         Some(mcp) => quark_harness::launch::worker_files(&argv, &worker_dir, mcp),
         None => Vec::new(),
     };
+    let mut warning = None;
+    if i.urls.is_some() {
+        match quark_harness::opencode::wire(m, &worker_dir, &env, i.inherited) {
+            Some(Ok(w)) => {
+                env.extend(w.env);
+                files.extend(w.files);
+            }
+            Some(Err(why)) => warning = Some(why),
+            None => {}
+        }
+    }
     if let Some(skill) = env.get(crate::skills::ENV) {
         files.extend(crate::skills::files(skill, i.dir).unwrap_or_default());
     }
@@ -187,6 +209,7 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
         brief,
         type_brief,
         files,
+        warning,
     })
 }
 
@@ -327,6 +350,8 @@ mod tests {
     use super::*;
     use quark_harness::ManifestRegistry;
 
+    static NOTHING: BTreeSet<String> = BTreeSet::new();
+
     fn inputs<'a>(
         ids: &'a (ProjectId, TaskId),
         m: &'a HarnessManifest,
@@ -348,6 +373,8 @@ mod tests {
             note: None,
             steers,
             extra_env: env,
+            inherited: &NOTHING,
+            agent_session: None,
             urls,
             resume: false,
         }
@@ -461,6 +488,66 @@ mod tests {
             assert!(p.files.is_empty() && !p.type_brief, "{}", m.id);
             assert!(!p.brief.contains("If you have Quark's own tools"));
         }
+    }
+
+    #[test]
+    fn an_opencode_worker_gets_quark_through_its_environment() {
+        let reg = ManifestRegistry::builtin();
+        let ids = (ProjectId::from("p"), TaskId::from("t1"));
+        let m = reg.get("opencode").unwrap();
+        let env = BTreeMap::new();
+        let urls = WorkerUrls {
+            base: "http://q".into(),
+        };
+        let mut i = inputs(&ids, m, &[], &env, Some(&urls));
+        i.effort = None;
+        i.model = Some("genesis/glimmer");
+        i.agent_session = Some("ses_1");
+        let p = plan(&i).unwrap();
+        // The command line has the conversation's id, and no address: that
+        // holds the worker's token.
+        assert_eq!(
+            p.argv[..7],
+            [
+                "opencode",
+                "mini",
+                "--standalone",
+                "--model",
+                "genesis/glimmer",
+                "--session",
+                "ses_1"
+            ]
+        );
+        assert!(!p.argv.iter().any(|a| a.contains("http://q")));
+        assert!(!p.argv.contains(&"--auto".to_string()));
+        assert!(!p.type_brief);
+        let config = &p.env["OPENCODE_CONFIG_CONTENT"];
+        assert!(config.contains("/state/p/t1/g1/tools"), "{config}");
+        assert!(!config.contains("http://q"), "{config}");
+        assert_eq!(p.env[env::MCP_URL], "http://q/mcp/t1/g1");
+        // Everything it writes is beside the brief, not in the worktree.
+        assert_eq!(p.files.len(), 1);
+        assert!(p.files.iter().all(|(f, _)| f.starts_with("/state/p/t1/g1")));
+        assert!(p.brief.contains("If you have Quark's own tools"));
+        assert_eq!(p.warning, None);
+
+        // With no room for Quark's configuration it still starts, with the
+        // status file.
+        let inherited = ["OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT"].map(String::from);
+        let inherited = BTreeSet::from(inherited);
+        i.inherited = &inherited;
+        let p = plan(&i).unwrap();
+        assert!(p.warning.unwrap().contains("status file"));
+        assert!(!p.env.contains_key("OPENCODE_CONFIG_CONTENT"));
+        assert!(p.files.is_empty());
+        assert!(p.brief.contains("/state/p/t1/g1/status"));
+
+        // Without worker routes there is nothing to add.
+        i.inherited = &NOTHING;
+        i.urls = None;
+        let p = plan(&i).unwrap();
+        assert!(p.files.is_empty() && p.warning.is_none());
+        assert!(!p.env.contains_key("OPENCODE_CONFIG_CONTENT"));
     }
 
     #[test]

@@ -14,6 +14,9 @@ page lists every merged pull request.
   sent to a sleeping Quark Cloud runtime can wait for it to wake.
 - An iPhone and iPad app, to build from source for now (`ios/`): sign in to Quark Cloud, see your projects, answer what
   needs you, talk to coordinators and follow workers. Looking never wakes a sleeping Quark; answering does.
+- OpenCode workers get Quark's tools, so they report, ask questions and finish as other workers do, and Quark knows when
+  they are working and when they are idle. Quark adds the tools for each launch and leaves your OpenCode config and
+  permission rules as they are. Checked with OpenCode 2.6.7.
 
 ### Fixed
 

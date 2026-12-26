@@ -498,6 +498,7 @@ mod tests {
             harness: "claude".into(),
             model: Some("opus".into()),
             effort: None,
+            agent_session: None,
         };
         let e = NewEvent::typed(
             HostId::from("local"),

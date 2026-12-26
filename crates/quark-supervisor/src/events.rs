@@ -84,6 +84,10 @@ pub enum SupervisorEvent {
         harness: String,
         model: Option<String>,
         effort: Option<String>,
+        /// The agent's own id for this generation's conversation, for a
+        /// harness that takes one from Quark. Older events leave it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_session: Option<String>,
     },
     /// A steering message for the task's worker, kept until delivered.
     Steer { id: String, text: String },

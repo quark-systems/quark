@@ -156,6 +156,12 @@ pub struct Launch {
     /// in `argv`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resume_argv: Vec<String>,
+    /// The id Quark gives the agent's new conversation, with `{uuid}` for a
+    /// fresh random part, for a harness that takes one (`{agent_session}` in
+    /// `argv` or `optional`). Quark then knows which conversation is the
+    /// worker's from the start (OpenCode's `ses_{uuid}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// Questions the harness asks on start that the engine answers before
     /// typing anything in.
     #[serde(default)]
@@ -211,6 +217,12 @@ impl Launch {
     /// Whether the harness can continue a conversation it logged.
     pub fn can_resume(&self) -> bool {
         !self.resume.is_empty() || !self.resume_argv.is_empty()
+    }
+
+    /// A fresh id for the agent's conversation, when the harness takes one.
+    pub fn new_session_id(&self) -> Option<String> {
+        let uuid = uuid::Uuid::now_v7().simple().to_string();
+        Some(self.session_id.as_ref()?.replace("{uuid}", &uuid))
     }
 }
 
@@ -403,6 +415,12 @@ impl HarnessManifest {
         {
             return bad("launch.prompt_via is argv but no argument has {prompt}".into());
         }
+        if let Some(id) = &self.launch.session_id {
+            let mut args = (self.launch.argv.iter()).chain(self.launch.optional.iter().flatten());
+            if !id.contains("{uuid}") || !args.any(|a| a.contains("{agent_session}")) {
+                return bad("launch.session_id needs {uuid}, and {agent_session} in argv".into());
+            }
+        }
         if let Some(a) = &self.account {
             if a.team_env.is_some() && a.key_env.is_none() {
                 return bad("account.team_env needs account.key_env".into());
@@ -476,6 +494,23 @@ mod tests {
         assert_eq!(m.launch.prompt_via, "paste");
         assert_eq!(m.transcript.as_ref().unwrap().key, "cwd-slug");
         m.validate().unwrap();
+    }
+
+    #[test]
+    fn each_new_conversation_gets_its_own_id() {
+        let mut m = claude();
+        assert_eq!(m.launch.new_session_id(), None);
+        m.launch.session_id = Some("ses_{uuid}".into());
+        assert!(m.validate().is_err(), "nothing hands the id to the agent");
+        (m.launch.optional).push(vec!["--session".into(), "{agent_session}".into()]);
+        m.validate().unwrap();
+        let ids = [(); 2].map(|()| m.launch.new_session_id().unwrap());
+        assert!(ids
+            .iter()
+            .all(|id| id.starts_with("ses_") && id.len() == 36));
+        assert_ne!(ids[0], ids[1]);
+        m.launch.session_id = Some("ses_same".into());
+        assert!(m.validate().is_err());
     }
 
     #[test]
