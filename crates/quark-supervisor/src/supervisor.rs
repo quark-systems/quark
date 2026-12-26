@@ -48,6 +48,10 @@ const KEEP_ARTIFACT_WAIT: Duration = Duration::from_secs(60);
 /// without it.
 const MEMORY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a host that gave no answer to a warm-up ask is left
+/// alone before being asked ahead again.
+pub const WARM_BACKOFF: Duration = Duration::from_secs(5 * 60);
+
 /// The worker signal an agent's start-up hook sends once its input is live.
 const READY: &str = "ready";
 /// How a message that answers a worker's question starts, up to the
@@ -682,6 +686,11 @@ pub struct Supervisor {
     /// holding for good. In memory only: after a restart there is no
     /// kept answer and the bounded host-unasked hold applies.
     host_local_work: Mutex<HashMap<(ProjectId, TaskId, String), KeptLocalWork>>,
+    /// When a warm-up ask gave no answer for a host, until when not
+    /// to ask ahead for it again. The merge check itself still asks.
+    warm_backoff: Mutex<HashMap<HostId, std::time::Instant>>,
+    /// [`WARM_BACKOFF`], unless set otherwise.
+    warm_backoff_after: Duration,
     handling: tokio::sync::Mutex<Seq>,
     /// Notified with the tasks a pass recovered, so the daemon can
     /// name them (e.g. in a kill notice).
@@ -748,6 +757,8 @@ impl Supervisor {
             unpushed_nudged: Mutex::default(),
             unpushed_check_missed: Mutex::default(),
             host_local_work: Mutex::default(),
+            warm_backoff: Mutex::default(),
+            warm_backoff_after: WARM_BACKOFF,
             handling: tokio::sync::Mutex::new(handled),
             recovered_hook: None,
         })
@@ -894,7 +905,41 @@ impl Supervisor {
                 return Ok(Some(kept.work));
             }
         }
-        self.ask_host_local_work(&place, w, wt, head_sha).await
+        if self
+            .warm_backoff
+            .lock()
+            .unwrap()
+            .get(host)
+            .is_some_and(|until| std::time::Instant::now() < *until)
+        {
+            return Ok(None);
+        }
+        match self.ask_host_local_work(&place, w, wt, head_sha).await {
+            Ok(Some(work)) => {
+                self.warm_backoff.lock().unwrap().remove(host);
+                Ok(Some(work))
+            }
+            Ok(None) => {
+                // The ask gave no answer (error, timeout, old relay,
+                // or git could not say): do not ask ahead for this
+                // host again for a while, so one hanging host does
+                // not hold up every refresh. The merge check asks
+                // regardless.
+                self.warm_backoff.lock().unwrap().insert(
+                    host.clone(),
+                    std::time::Instant::now() + self.warm_backoff_after,
+                );
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Ask ahead for a host again after this much no-answer time,
+    /// instead of [`WARM_BACKOFF`].
+    pub fn warm_backoff_after(mut self, after: Duration) -> Self {
+        self.warm_backoff_after = after;
+        self
     }
 
     /// Whether the worker's turn was over when asked: the task is done

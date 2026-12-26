@@ -5076,6 +5076,60 @@ async fn a_steer_drops_the_answer_and_the_refresh_asks_again() {
 }
 
 #[tokio::test]
+async fn a_host_that_never_answers_is_not_asked_ahead_again_for_a_while() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("localwork-lost"), "").unwrap();
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .warm_backoff_after(std::time::Duration::from_millis(200))
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
+    let wt = w.worktree.clone().unwrap();
+    let head = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
+    sup.steer(&p, &t, "ship").await.unwrap();
+    eventually("in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    // Asked ahead once, and the host gave no answer.
+    assert_eq!(
+        sup.warm_host_local_work(&worker, &head).await.unwrap(),
+        None
+    );
+    // The host answers now, but the backoff holds the next ask
+    // ahead, so the next pass does not wait for it.
+    std::fs::remove_file(there.join("localwork-lost")).unwrap();
+    assert_eq!(
+        sup.warm_host_local_work(&worker, &head).await.unwrap(),
+        None
+    );
+    // The merge check itself still asks.
+    let work = sup
+        .local_work_on_host(&worker, &head)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(work.commits.is_empty(), "{work:?}");
+    // After the backoff, asking ahead works again.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert!(sup
+        .warm_host_local_work(&worker, &head)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
 async fn a_steer_during_the_ask_is_not_stored_as_trusted() {
     let env = Env::new();
     let pty = Arc::new(PtySupervisor::new());
