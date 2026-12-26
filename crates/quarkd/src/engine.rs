@@ -147,6 +147,10 @@ pub struct EngineResolution {
     /// Why the classifier's answer was not used and the default rule was
     /// resolved instead (`on_failure: default`), when that happened.
     pub fallback: Option<String>,
+    /// How the chosen candidate was picked, e.g. which earlier candidates
+    /// were passed over and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<String>,
     /// Whether the classifier answered, and what it answered.
     pub classifier_consulted: bool,
     pub classifier_model: Option<String>,

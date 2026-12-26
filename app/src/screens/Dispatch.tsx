@@ -15,7 +15,7 @@ import {
   HarnessInfo, HarnessModelList, HarnessValidation, NotAvailable,
 } from "../api";
 import { poolsFor } from "../accounts";
-import { allProfiles, cleanDraft, cleanProfile, move, problems, profileKey, profileLabel, sameDraft } from "../dispatch";
+import { allProfiles, cleanDraft, cleanProfile, isBudget, move, problems, profileKey, profileLabel, sameDraft, unpickableWarning } from "../dispatch";
 import { href } from "../nav";
 import { useStore } from "../store";
 import { errText } from "../util";
@@ -484,7 +484,7 @@ function CandidateList({ at, ruleName, list, mode, ctx, onChange }: {
     const auto = h?.models.selection === "automatic";
     const name = h?.name ?? (c.harness || "No harness");
     const text = auto || !c.model ? name : c.model;
-    const problem = check?.errors[0]?.message ?? (!c.harness ? "Pick a harness." : null);
+    const problem = check?.errors[0]?.message ?? (!c.harness ? "Pick a harness." : unpickableWarning(c));
     const words = [name, c.model && !auto ? c.model : null, c.effort ? `${c.effort} effort` : null, c.pool ? `pool ${c.pool}` : null,
       c.floor ? `skipped below ${c.floor.min_percent}% quota left` : null, h && !h.install.installed ? "not installed" : null, problem].filter(Boolean).join(" · ");
     const listed = modelLists[c.harness];
@@ -503,7 +503,7 @@ function CandidateList({ at, ruleName, list, mode, ctx, onChange }: {
         trigger={
           <CandidateChip testid="dispatch-candidate" aria-label={`${n}: ${words}`} title={words} open={open}
             mark={<HarnessLogo harness={c.harness} size={16} />} text={text} mono={!(auto || !c.model)} effort={c.effort}
-            tags={[...(c.pool ? [<span key="p">pool {c.pool}</span>] : []), ...(c.floor ? [<FloorTag key="f" percent={c.floor.min_percent} />] : [])]}
+            tags={[...(c.pool ? [<span key="p">pool {c.pool}</span>] : []), ...(c.floor ? [<FloorTag key="f" percent={c.floor.min_percent} />] : []), ...(isBudget(c) ? [<span key="nq">no quota to check</span>] : [])]}
             quotaLeft={mode === "pool" ? quotaLeft(c, accounts) : null} problem={problem} />
         }>
         <CandidateEditor label={n} title={`${n} in ${ruleName}`} harnesses={tiles(c.harness)} harness={c.harness}
@@ -518,6 +518,8 @@ function CandidateList({ at, ruleName, list, mode, ctx, onChange }: {
           efforts={h?.efforts ?? []} effort={c.effort ?? null} onEffort={(effort) => set(i, { ...c, effort })}
           pools={poolsFor(accounts, c.harness)} pool={c.pool ?? null} onPool={(pool) => set(i, { ...c, pool })}
           floor={c.floor ?? null} scopes={FLOOR_SCOPES} onFloor={(floor) => set(i, { ...c, floor })}
+          noQuota={isBudget(c)} onNoQuota={(on) => set(i, { ...c, pricing: on ? "budget" : null })}
+          warning={unpickableWarning(c)}
           issues={<>
             {check?.errors.map((x) => <div key={x.field + x.code} data-testid="dispatch-issue"><FieldError>{x.message}</FieldError></div>)}
             {check?.warnings.map((x) => <FieldHint key={x.field + x.code}>{x.message}</FieldHint>)}

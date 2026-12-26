@@ -628,7 +628,7 @@ export const CATALOGUE: CatalogueEntry[] = [
   {
     name: "CandidateEditor",
     when: "Edit one dispatch candidate inside a Popover: harness tiles, model, effort, account and quota floor, each on one labelled line.",
-    contract: "label (prefix for every control's name), title, harnesses (tiles) + harness + onHarness, model (a ModelPicker or a note), efforts + effort + onEffort (null = default), pools + pool + onPool, floor + scopes + onFloor (null = off), issues, onMove (earlier/later, ordered rules only), onRemove.",
+    contract: "label (prefix for every control's name), title, harnesses (tiles) + harness + onHarness, model (a ModelPicker or a note), efforts + effort + onEffort (null = default), pools + pool + onPool, floor + scopes + onFloor (null = off), noQuota + onNoQuota (mark a candidate as having no quota to check), warning (why dispatch can never choose it, with the fix), issues, onMove (earlier/later, ordered rules only), onRemove.",
     example: () => <CandidateEditorExample />,
   },
   {
@@ -1019,7 +1019,8 @@ function CandidateEditorExample() {
         harnesses={[{ id: "claude-code", name: "Claude Code", mark: <CoordinatorMark size={14} /> }, { id: "codex", name: "Codex", mark: <CoordinatorMark size={14} /> }]}
         model={<ModelPicker label="Example candidate model" value={m} onChange={setM} choices={[{ id: "opus" }, { id: "sonnet" }]} />}
         efforts={["low", "medium", "high"]} effort={e} onEffort={setE} pools={["work", "personal"]} pool={p} onPool={setP}
-        floor={f} scopes={[["all_models", "All models"], ["all_products", "All products"]]} onFloor={setF} onRemove={() => {}} />
+        floor={f} scopes={[["all_models", "All models"], ["all_products", "All products"]]} onFloor={setF}
+        noQuota={false} onNoQuota={() => {}} onRemove={() => {}} />
     </div>
   );
 }

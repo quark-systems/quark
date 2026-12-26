@@ -66,6 +66,7 @@ pub fn build(
         status: DispatchStatus::NotConsulted,
         reason: Some(reason),
         notes: Vec::new(),
+        selected: None,
         output: None,
     };
     let mut record = DispatchRecord {
@@ -104,6 +105,7 @@ pub fn build(
                 status: DispatchStatus::Error,
                 reason: Some(error),
                 notes: Vec::new(),
+                selected: None,
                 output: None,
             };
         }
@@ -155,6 +157,7 @@ pub fn build(
                 status: r.status,
                 reason: r.reason,
                 notes,
+                selected: r.selected,
                 output: r.output,
             };
         }
@@ -358,6 +361,7 @@ mod tests {
                 account: None,
             }),
             fallback: None,
+            selected: None,
             classifier_consulted: true,
             classifier_model: Some("jev-1.13.0".into()),
             confidence: Some(0.91),
@@ -433,6 +437,7 @@ mod tests {
             candidates: vec![],
             profile: None,
             fallback: None,
+            selected: None,
             classifier_consulted: false,
             classifier_model: None,
             confidence: None,

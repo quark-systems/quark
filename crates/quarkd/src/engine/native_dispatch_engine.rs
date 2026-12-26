@@ -902,6 +902,7 @@ pub fn engine_resolution(r: &Resolution) -> EngineResolution {
             .collect(),
         profile: r.profile().map(|p| choice_of(p, None)),
         fallback: r.fallback.clone(),
+        selected: r.selected.clone(),
         classifier_consulted: r.answer.is_some(),
         classifier_model: r.answer.as_ref().and_then(|a| a.model.clone()),
         confidence: r.answer.as_ref().map(|a| a.confidence),

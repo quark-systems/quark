@@ -27,6 +27,40 @@ In the rule editor, Copy from… fills the editor with another Project's rules o
 Each refresh compiles a changed `dispatch.yaml` on `main` into the workspace's `config/crew-dispatch.json`, mapping Quark harness ids (`claude-code`) to the engine's (`claude`).
 A file that does not compile, or that the engine refuses, is recorded as a failed `dispatch` adapter call and the last good config stays.
 
+## Harnesses that reach several providers
+
+Some harnesses (Pi, OpenCode and OMP) run models from any provider you have
+signed in with, so Quark has no single quota family for them. A candidate
+for such a harness needs one of:
+
+- `provider`: the provider Quark should read quota for, e.g. `genesis` for a
+  model your own server serves. Quark only reads quota for providers it has
+  a reader for (Claude Code, Codex, Grok, Kimi, Cursor, Antigravity, Muse,
+  Gemini, Copilot and IBM Bob, plus keyed providers). A provider with no
+  reader is unverifiable: in an ordered rule dispatch passes over the
+  candidate for the next one whose quota reads, and takes it only when no
+  candidate's quota can be read.
+- `pricing: "budget"`: there is no quota to check. This is the mark for a
+  self-hosted or custom provider on your own server or GPU, with no plan
+  and no quota to read: dispatch keeps the candidate, and in an ordered
+  rule it is chosen in its listed place. The mark is your explicit choice:
+  unknown quota never counts as unlimited on its own, and a candidate you
+  have not marked is still judged on the quota it declares.
+
+```yaml
+rules:
+  - when: "Anything a local model can handle."
+    select: "ordered"
+    use:
+      # Your own model server: no quota to check.
+      - { harness: "opencode", model: "genesis/glimmer", pricing: "budget" }
+      - { harness: "claude-code", model: "claude-sonnet-5", effort: "low" }
+```
+
+In the app's rule editor the same mark is the “No quota to check” toggle on
+the candidate. A candidate for a multi-provider harness with neither a
+provider nor the mark is warned about there, because dispatch will skip it.
+
 ## Classifier
 
 The optional classifier (`crates/quarkd/src/classifier.rs`) is a System-1-compatible provider you choose; Quark ships none.

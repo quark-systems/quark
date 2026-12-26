@@ -88,6 +88,12 @@ function RecordView({ r, latest, projectId }: { r: DispatchRecord; latest: boole
           <span className={"pill " + st.cls}>{st.label}</span>
           {r.resolution.reason && <span className="faint"> {r.resolution.reason}</span>}
         </dd>
+        {r.resolution.selected && (
+          <>
+            <dt>Why this agent</dt>
+            <dd data-testid="why-selected">{r.resolution.selected}</dd>
+          </>
+        )}
       </dl>
       {r.candidates.length > 0 && (
         <div className="gate" data-testid="why-candidates">
