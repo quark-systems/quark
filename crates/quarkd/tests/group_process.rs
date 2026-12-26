@@ -1,7 +1,7 @@
 #![allow(clippy::duplicate_mod)]
 //! Each included file declares its own `mod common` / `mod fake`, so the
 //! same file is loaded once per module; that is intended.
-//! Grouped quarkd integration tests: firstmate_import, gh, git_shim, hosted, hosted_startup, ptyd, secrets.rs
+//! Grouped quarkd integration tests: firstmate_import, gh, git_shim, hosted, hosted_startup, ptyd, secrets, startup_notice.rs
 //!
 //! Each file is included as its own module, unchanged, so helpers and
 //! `mod common` in one file do not clash with another's. See
@@ -29,3 +29,6 @@ mod ptyd;
 
 #[path = "secrets.rs"]
 mod secrets;
+
+#[path = "startup_notice.rs"]
+mod startup_notice;
