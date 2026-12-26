@@ -127,6 +127,36 @@ fn validates_agent_configs() {
         codes(config("opencode", Some("gpt-5"), None), AgentRole::Worker),
         (false, vec!["model_needs_provider".into()], vec![])
     );
+    // OpenCode's effort is the model's variant, so a variant the manifest
+    // does not list is refused here, before any launch; a variant in the
+    // model id itself is not a model id.
+    assert_eq!(
+        codes(
+            config("opencode", Some("genesis/glimmer"), Some(Effort::Xhigh)),
+            AgentRole::Worker
+        ),
+        (true, vec![], vec![])
+    );
+    assert_eq!(
+        codes(
+            config("opencode", Some("genesis/glimmer"), Some(Effort::Max)),
+            AgentRole::Worker
+        ),
+        (false, vec!["unsupported_effort".into()], vec![])
+    );
+    let mut bad = config("opencode", Some("genesis/glimmer"), None);
+    bad.effort = Some("bogus".into());
+    assert_eq!(
+        codes(bad, AgentRole::Worker),
+        (false, vec!["invalid_effort".into()], vec![])
+    );
+    assert_eq!(
+        codes(
+            config("opencode", Some("genesis/glimmer#xhigh"), None),
+            AgentRole::Worker
+        ),
+        (false, vec!["invalid_model".into()], vec![])
+    );
     assert_eq!(
         codes(config("codex", Some("--yolo"), None), AgentRole::Worker),
         (false, vec!["invalid_model".into()], vec![])

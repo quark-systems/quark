@@ -395,6 +395,17 @@ mod tests {
         assert!(!p.env.contains_key(env::MCP_URL));
     }
 
+    /// An OpenCode effort is a model variant, so an effort the manifest
+    /// does not list is refused while planning, before the launch starts.
+    #[test]
+    fn opencode_refuses_an_effort_it_has_no_variant_for() {
+        let reg = ManifestRegistry::builtin();
+        let m = reg.get("opencode").unwrap();
+        check_agent(m, Some("genesis/glimmer"), Some("xhigh")).unwrap();
+        let err = check_agent(m, Some("genesis/glimmer"), Some("max")).unwrap_err();
+        assert!(err.to_string().contains("has no effort max"), "{err}");
+    }
+
     #[test]
     fn a_task_with_a_skill_gets_its_files_and_is_told_where() {
         let reg = ManifestRegistry::builtin();

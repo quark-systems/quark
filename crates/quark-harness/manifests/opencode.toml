@@ -2,12 +2,6 @@ schema = 1
 id = "opencode"
 name = "OpenCode"
 roles = ["worker"]
-
-[detect]
-bins = ["opencode"]
-version_args = ["--version"]
-install_hint = "npm install -g opencode-ai"
-
 # Effort is the model's variant, not a separate flag: `mini --model` takes
 # `provider/model#variant`, and a variant is a reasoning level the model is
 # defined with (checked with OpenCode 2.6.7: `glimmer [xhigh]` in the header,
@@ -17,6 +11,11 @@ install_hint = "npm install -g opencode-ai"
 # effort is refused by OpenCode itself, on the first turn, rather than
 # silently running at the default.
 efforts = ["low", "medium", "high", "xhigh"]
+
+[detect]
+bins = ["opencode"]
+version_args = ["--version"]
+install_hint = "npm install -g opencode-ai"
 
 [models]
 selection = "provider_qualified"

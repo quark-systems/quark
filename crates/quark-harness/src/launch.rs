@@ -436,20 +436,35 @@ mod tests {
                     v.env.insert(name.into(), "set".into());
                 }
             }
+            // A group guarded by `{ifnot:...}` fills only when that
+            // placeholder is unset, so a group must fill with the effort
+            // set or without it, not necessarily both.
+            let mut v_plain = v.clone();
+            v_plain.effort = None;
             let optional: Vec<Vec<String>> = (m.launch.optional.iter())
-                .map(|g| {
-                    let filled = g.iter().map(|a| v.fill(a)).collect::<Option<_>>();
-                    filled.unwrap_or_else(|| panic!("{}: {g:?} has no value here", m.id))
+                .filter_map(|g| {
+                    g.iter()
+                        .map(|a| v.fill(a))
+                        .collect::<Option<_>>()
+                        .or_else(|| g.iter().map(|a| v_plain.fill(a)).collect())
                 })
                 .collect();
+            assert_eq!(
+                optional.len(),
+                m.launch.optional.len(),
+                "{}: a group fills in neither effort state",
+                m.id
+            );
             for template in [&m.launch.argv, &m.launch.resume_argv] {
                 let Some(at) = template.iter().position(|a| holds_prompt(a)) else {
                     continue;
                 };
                 checked += 1;
                 let got = fill_argv(m, template, &v);
-                for g in &optional {
-                    assert!(got.windows(g.len()).any(|w| w == g), "{}: {got:?}", m.id);
+                for raw in &m.launch.optional {
+                    if let Some(g) = raw.iter().map(|a| v.fill(a)).collect::<Option<Vec<String>>>() {
+                        assert!(got.windows(g.len()).any(|w| w == g), "{}: {got:?}", m.id);
+                    }
                 }
                 let prompt = v.fill(&template[at]).unwrap();
                 let i = got.iter().position(|a| *a == prompt).unwrap();
