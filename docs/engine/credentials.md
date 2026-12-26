@@ -171,13 +171,14 @@ A worker without the MCP `recall` tool reads memory with the
 token.
 
 Tmux has no way to set a variable without an argument (`new-window -e
-NAME=value` shows the value in the client's `ps` line), so secret
-variables -- `QUARK_WORKER_TOKEN`, `QUARK_WORKER_AUTHORIZATION`, and
-any name carrying `TOKEN`, `SECRET` or `API_KEY` -- go in a private
-(0600) file beside the tmux socket instead; the pane shell sources it
-and deletes it before running the program. Other variables still use
-`-e`. The relay, the pty spawner, dispatch and the isolation wrappers
-pass environment through the process environment, not arguments.
+NAME=value` shows the value in the client's `ps` line), so *every*
+variable goes in a private (0600) file beside the tmux socket instead
+-- a project secret's name is the user's choice (`DATABASE_PASSWORD`,
+`PGPASSWORD`, ...), so no name-based guess is safe; the pane shell
+sources it and deletes it before running the program, and a failed
+launch removes it too. The relay, the pty spawner, dispatch and the
+isolation wrappers pass environment through the process environment,
+not arguments.
 
 Generations launched before this change recorded no hash and are
 accepted by generation id alone, only while they are current; a new
