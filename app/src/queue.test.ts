@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { Account, Task } from "./api";
-import { backlogBars, queueView } from "./queue";
+import type { Account, DispatchQueue, Task } from "./api";
+import { backlogBars, globalPauseControls, queueView } from "./queue";
 
 const NOW = new Date(2026, 11, 24, 15, 0);
 const at = (h: number) => new Date(2026, 11, 24, h, 0).toISOString();
@@ -39,5 +39,33 @@ describe("queueView", () => {
     const b = backlogBars([{ at: at(9), waiting: 0 }, { at: at(10), waiting: 4 }]);
     expect(b.most).toBe(4);
     expect(b.bars.map((x) => x.n)).toEqual([0, 4]);
+  });
+});
+
+describe("globalPauseControls", () => {
+  it("keeps the machine limit when pausing and resuming", () => {
+    const queue = (over: Partial<DispatchQueue>): DispatchQueue => ({
+      paused: false,
+      projects: [],
+      backlog: [],
+      ...over,
+    });
+    expect(globalPauseControls(queue({ machine_max_workers: 2 }))).toEqual({
+      paused: true,
+      machine_max_workers: 2,
+    });
+    expect(globalPauseControls(queue({ paused: true, machine_max_workers: 2 }))).toEqual({
+      paused: false,
+      machine_max_workers: 2,
+    });
+  });
+
+  it("omits the field when the queue does not know it", () => {
+    const controls = globalPauseControls({
+      paused: false,
+      projects: [],
+      backlog: [],
+    });
+    expect(JSON.stringify(controls)).toBe('{"paused":true}');
   });
 });

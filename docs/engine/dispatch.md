@@ -115,6 +115,7 @@ A host takes a new worker only when all of these hold:
 | memory pressure at most `max_memory_pressure` | 75% | same |
 | free disk at least `min_disk_free_bytes` | 5 GiB | same |
 | the Project's workers per host and in total under its caps | no caps | `Limits.project` / `Limits.projects` |
+| all workers on this machine under the machine cap | no cap | engine-wide `machine_max_workers` |
 
 Resource checks use the host's latest `telemetry.sample` (from `quark-hosts`). A sample older than `max_sample_age` (2 minutes) is not trusted: the host is judged by worker count alone and the placement says so, so a stopped sampler never stops work.
 Among hosts that pass, the least loaded (workers over cap) wins, then one with a fresh sample, then the least CPU in use.
@@ -131,6 +132,8 @@ A person holds dispatch back from the app's Queue tab (`GET/PUT /v1/dispatch/que
 
 - **Pause** places nothing new. Waiting tasks keep their place with the reason "Dispatch is paused", and running workers carry on.
 - **Workers at once** (`max_workers`) replaces the configured cap for that Project. Lowering it stops no worker; new ones wait until the Project is under it.
+- **Workers at once on this machine** (`machine_max_workers`, engine-wide only) caps workers across every Project. Placements are tried oldest first, so a Project that waits keeps its place ahead of newer ones. The supervisor applies the same cap when a finished task's worker is relaunched.
+- **Machine overload**: on Linux, `/proc/pressure/memory`, `/proc/pressure/io` and `MemAvailable` hold new placements while memory or disk stalls are high (memory `avg10` ≥ 15% or `avg60` ≥ 10%, I/O `avg10` ≥ 60% or `avg60` ≥ 40%, or under 8% of memory free). The lines were checked against read-only samples of this host (60 GiB, one SATA disk) while a 4-job `cargo test -p quarkd` build ran: memory `avg10` peaked at 1.6% and `avg60` at 0.7% (an order of magnitude under the entry lines), I/O `avg10` peaked at 19.5% and `avg60` at 8.4% — so disk holds only at 60%/40%: eight workers building in turn keep I/O `avg60` between 5% and 10% for hours on a machine that is fine, and a steady 8% releases after a burst. The memory lines stay low because the kernel OOM-kills on memory pressure. The hold releases only when memory `avg10` < 10% and `avg60` < 6%, I/O `avg10` < 40% and `avg60` < 25%, and at least 12% of memory is free, so it does not flap. Recovery, wakes and answers to the user never consult it, and running workers carry on. **Start anyway** (`POST /v1/dispatch/queue:start-anyway`) lifts the hold for 15 minutes; the gate re-arms on the next reading above the entry lines. Where the pressure files do not exist, nothing changes. The waiting task's reason and system health say in plain words why it waits and that it starts by itself.
 
 `Dispatcher::queue` also answers how many tasks waited at each step of the last hours (quarkd asks for 6 hours in steps of 5 minutes). That history is kept in memory, rebuilt from the log when quarkd starts.
 

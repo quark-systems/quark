@@ -112,6 +112,9 @@ pub struct DispatchParts {
     pub pool: Option<Arc<dyn quark_dispatch::IdlePool>>,
     /// Why no worker may start now ([`crate::memory_guard`]).
     pub hold: Option<quark_dispatch::Hold>,
+    /// This machine's overload signal; `None` never holds new
+    /// workers for pressure (tests, and hosts without `/proc`).
+    pub pressure: Option<Arc<dyn quark_dispatch::PressureSource>>,
 }
 
 impl DispatchParts {
@@ -142,6 +145,7 @@ impl DispatchParts {
             },
             pool: None,
             hold: None,
+            pressure: Some(Arc::new(quark_dispatch::FilePressureSource::default())),
         }
     }
 }
@@ -193,6 +197,13 @@ impl quark_supervisor::WorkerLimit for NativeDispatch {
             .await
             .map(|n| n as usize)
     }
+
+    async fn machine_max_workers(&self) -> Option<usize> {
+        self.dispatcher
+            .machine_max_workers()
+            .await
+            .map(|n| n as usize)
+    }
 }
 
 impl NativeDispatch {
@@ -223,6 +234,7 @@ impl NativeDispatch {
                 guard: None,
                 hold: parts.hold,
                 pool: parts.pool,
+                pressure: parts.pressure,
             },
             parts.settings,
         )
@@ -277,6 +289,8 @@ impl NativeDispatch {
         let rfc3339 = time::format_description::well_known::Rfc3339;
         Ok(quark_systems::DispatchQueue {
             paused: q.paused,
+            machine_max_workers: self.dispatcher.machine_max_workers().await,
+            pressure_hold: self.dispatcher.pressure_hold(),
             projects: q
                 .projects
                 .into_iter()
@@ -305,15 +319,38 @@ impl NativeDispatch {
         controls: quark_systems::QueueControls,
     ) -> Result<(), EngineError> {
         let project = project_id.map_or_else(ProjectId::engine, ProjectId::from);
+        if project_id.is_some() && controls.machine_max_workers.is_some() {
+            return Err(EngineError::Invalid(
+                "machine_max_workers is set for every Project".into(),
+            ));
+        }
+        // A field absent from the request keeps the stored limit;
+        // only an explicit value or `null` changes it, so an older
+        // app that never sends the field cannot clear it.
+        let existing = self.dispatcher.controls(&project).await;
         let controls = Controls {
             paused: controls.paused,
-            max_workers: controls.max_workers,
+            max_workers: controls.max_workers.unwrap_or(existing.max_workers),
+            machine_max_workers: controls
+                .machine_max_workers
+                .unwrap_or(existing.machine_max_workers),
         };
         self.dispatcher
             .set_controls(&project, controls)
             .await
             .map_err(engine_error)?;
         self.place().await
+    }
+
+    /// Why new workers wait on this machine's overload, from the
+    /// dispatcher's gate.
+    pub fn pressure_hold(&self) -> Option<String> {
+        self.dispatcher.pressure_hold()
+    }
+
+    /// Lift the overload hold for a while, then place what may start.
+    pub fn start_anyway(&self) {
+        self.dispatcher.start_anyway();
     }
 
     /// Create the task, resolve its agent, and start it if a host has room.

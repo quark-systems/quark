@@ -24,6 +24,7 @@ export interface HealthCheck {
 export interface SystemHealth { level: HealthLevel; headline: string; checks: HealthCheck[]; checked_at: string }
 
 export const systemHealthApi = {
+  dismissKill: () => req<SystemHealth>("POST", "/v1/system-health:dismiss"),
   systemHealth: (opts: { project?: string; fresh?: boolean } = {}) => {
     const q = [opts.project ? `project=${enc(opts.project)}` : "", opts.fresh ? "fresh=true" : ""].filter(Boolean).join("&");
     return req<SystemHealth>("GET", `/v1/system-health${q ? `?${q}` : ""}`);

@@ -74,6 +74,11 @@ pub struct Controls {
     /// hosts. Only a Project's own controls use it.
     #[serde(default)]
     pub max_workers: Option<u32>,
+    /// The most workers this machine runs at once, across every
+    /// Project; `None` is no machine limit. Only the engine-wide
+    /// controls (every Project) use it.
+    #[serde(default)]
+    pub machine_max_workers: Option<u32>,
 }
 
 /// Payload of every `dispatch.*` event; the kind is `dispatch.<type>`.

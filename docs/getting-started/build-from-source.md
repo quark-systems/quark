@@ -73,6 +73,12 @@ Environment=PATH=/home/you/.local/bin:/usr/local/bin:/usr/bin:/bin
 Restart=on-failure
 RestartSec=2
 KillMode=process
+# Record how the service ended before a restart, so the next start
+# can say whether it was killed for memory. systemd resets Result
+# when the service starts again, so this file is the only record
+# that survives; without it Quark says only that it stopped
+# unexpectedly.
+ExecStopPost=/bin/sh -c 'echo "$SERVICE_RESULT" > "${QUARK_HOME:-$HOME/.quark}/last-stop-result"'
 
 [Install]
 WantedBy=default.target
@@ -82,6 +88,13 @@ WantedBy=default.target
 systemctl --user daemon-reload
 systemctl --user enable --now quarkd.service
 ```
+
+The `ExecStopPost` line writes systemd's `$SERVICE_RESULT`
+(`oom-kill`, `exit-code`, ...) to the home's `last-stop-result`
+before a restart. `systemctl show` cannot be trusted for this:
+the Result is reset when the service starts again, so a memory
+kill reads as `success` from inside the new run. Without the line
+Quark says only that it stopped unexpectedly.
 
 `KillMode=process` stops a restart killing the PTY supervisor quarkd
 starts, and quarkd puts `quark-ptyd` and every worker session in its own

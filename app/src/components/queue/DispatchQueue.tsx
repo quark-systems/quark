@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, DispatchQueue as Queue, NotAvailable, QueueControls } from "../../api";
 import { href } from "../../nav";
-import { backlogBars, controlsOf, queueView } from "../../queue";
+import { backlogBars, controlsOf, globalPauseControls, queueView } from "../../queue";
 import { unlistedIds } from "../../shell/groups";
 import { useShowHidden } from "../../shell/reveal";
 import { loadAccounts, useStore } from "../../store";
@@ -68,16 +68,33 @@ export function DispatchQueue({ project }: { project?: string }) {
 
   const mine = project ? controlsOf(queue, project) : null;
   const paused = !!queue && (queue.paused || !!mine?.paused);
-  const pauseMine = () => (mine ? set({ paused: !mine.paused, max_workers: mine.max_workers }, project) : set({ paused: !queue?.paused }));
+  const pauseMine = () => (mine ? set({ paused: !mine.paused, max_workers: mine.max_workers }, project) : queue && set(globalPauseControls(queue)));
   const pause = queue && !(project && queue.paused) && (
     <Button disabled={busy} onClick={() => void pauseMine()} data-testid="queue-pause">
       {paused ? "Resume dispatch" : project ? "Pause this project" : "Pause all dispatch"}
     </Button>
   );
+  const startAnyway = async () => {
+    if (busy) return;
+    setBusy(true); setError(null);
+    try {
+      setQueue(await api.startAnyway());
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
   const backlog = queue && backlogBars(queue.backlog);
   const waiting = all ? view.waiting : view.waiting.slice(0, SHOWN);
   return (
     <div className="flex min-w-0 flex-col gap-5 font-sans text-control" data-testid="dispatch-queue">
+      {queue?.pressure_hold && (
+        <Banner tone="warn" testid="queue-overloaded" title="New workers wait: this machine is overloaded."
+          action={<Button disabled={busy} onClick={() => void startAnyway()} data-testid="queue-start-anyway">Start anyway</Button>}>
+          {queue.pressure_hold} Running workers carry on, and new workers start by themselves when the pressure eases.
+        </Banner>
+      )}
       {paused ? (
         <Banner tone="warn" testid="queue-paused" title={queue.paused ? "Dispatch is paused for every project." : "Dispatch is paused for this project."}
           action={project && queue.paused ? <ButtonLink href={href({ name: "defaults" })}>Open Dispatch</ButtonLink> : pause}>
@@ -119,6 +136,20 @@ export function DispatchQueue({ project }: { project?: string }) {
         </Lane>
       </div>
 
+      {queue && !project && (
+        <section className="flex min-w-0 flex-col gap-2" aria-label="Workers at once on this machine" data-testid="queue-machine-limit">
+          <SectionLabel>Workers at once on this machine</SectionLabel>
+          <p className="m-0 text-s text-dim">Across every project. A lower limit stops nobody: new workers wait until the machine is under it.</p>
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 rounded-l border border-line bg-surface-1 px-3 py-2">
+            <span className="flex min-w-0 flex-1 basis-[160px]">This machine</span>
+            <Select className="w-36" value={String(queue.machine_max_workers ?? 0)} disabled={busy} aria-label="Workers at once on this machine" testid="queue-machine-limit-select"
+              onValueChange={(v) => void set({ paused: queue.paused, machine_max_workers: Number(v) || null })}>
+              <option value="0">No limit</option>
+              {(LIMITS.includes(queue.machine_max_workers ?? 0) || !queue.machine_max_workers ? LIMITS : [...LIMITS, queue.machine_max_workers!].sort((a, b) => a - b)).map((n) => <option key={n} value={String(n)}>{n}</option>)}
+            </Select>
+          </div>
+        </section>
+      )}
       {queue && (
         <section className="flex min-w-0 flex-col gap-2" aria-label="Workers at once" data-testid="queue-limits">
           <SectionLabel>Workers at once</SectionLabel>

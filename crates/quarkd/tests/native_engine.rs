@@ -284,6 +284,7 @@ async fn starts_tasks_through_native_dispatch() {
             settings: Settings::default(),
             pool: None,
             hold: None,
+            pressure: None,
         },
         sup.clone(),
     )
@@ -415,6 +416,7 @@ async fn starts_tasks_through_native_dispatch() {
     let paused = QueueControls {
         paused: true,
         max_workers: None,
+        ..QueueControls::default()
     };
     assert!(engine.set_queue(None, paused).await.unwrap());
     let q = engine.queue(Some("p")).await.unwrap().unwrap();
@@ -434,6 +436,66 @@ async fn starts_tasks_through_native_dispatch() {
         waits.unwrap().state_note.as_deref(),
         Some("Dispatch is paused")
     );
+    // A machine limit survives a pause and a resume that do not
+    // mention it, and an explicit null clears it.
+    assert!(engine
+        .set_queue(
+            None,
+            QueueControls {
+                machine_max_workers: Some(Some(2)),
+                ..QueueControls::default()
+            },
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        engine
+            .queue(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .machine_max_workers,
+        Some(2)
+    );
+    assert!(engine
+        .set_queue(
+            None,
+            QueueControls {
+                paused: true,
+                ..QueueControls::default()
+            },
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        engine
+            .queue(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .machine_max_workers,
+        Some(2)
+    );
+    assert!(engine
+        .set_queue(
+            None,
+            QueueControls {
+                machine_max_workers: Some(None),
+                ..QueueControls::default()
+            },
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        engine
+            .queue(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .machine_max_workers,
+        None
+    );
+
     let resumed = QueueControls::default();
     assert!(engine.set_queue(None, resumed).await.unwrap());
     assert!(sup.task(&"p".into(), &"fix-the-parser-2".into()).is_some());
@@ -478,6 +540,7 @@ async fn a_reviewer_reads_the_pull_requests_branch_and_leaves_nothing_behind() {
             settings: Settings::default(),
             pool: None,
             hold: None,
+            pressure: None,
         },
         sup.clone(),
     )
@@ -1955,4 +2018,137 @@ async fn a_worker_can_answer_only_while_it_can_still_work() {
         !engine.worker_can_answer(&ws, "t1").await.unwrap()
     })
     .await;
+}
+
+/// The queue limits over HTTP with real JSON bodies: an absent field
+/// keeps the stored limit, `null` clears it — for the machine limit
+/// and for a Project's `max_workers`.
+#[tokio::test]
+async fn queue_limits_over_http_keep_absent_and_clear_on_null() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use quarkd::api::{self, AppState};
+    use quarkd::store::Store;
+    use tower::ServiceExt;
+
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let hosts = Arc::new(MemoryHosts::default());
+    hosts.register(one_worker_host()).await.unwrap();
+    let dispatch = NativeDispatch::open(
+        DispatchParts {
+            log: env.log(),
+            host: "h".into(),
+            hosts,
+            classifier: Arc::new(Given(Classification::Failed {
+                reason: "never asked".into(),
+            })),
+            quota: Arc::new(FixedQuota(Some(Default::default()))),
+            families: ProviderFamilies::builtin(),
+            settings: Settings::default(),
+            pool: None,
+            hold: None,
+            pressure: None,
+        },
+        sup.clone(),
+    )
+    .await
+    .unwrap();
+    let engine: Arc<dyn quarkd::engine::EngineAdapter> =
+        Arc::new(NativeEngine::new(env.log(), sup.clone()).with_dispatch(dispatch));
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Quark".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let app = api::router(AppState {
+        store: store.clone(),
+        engine: engine.clone(),
+        harnesses: Arc::new(HarnessRegistry::new(
+            quarkd::harness::builtin(),
+            Default::default(),
+        )),
+        accounts: Arc::new(Accounts::new(
+            store.clone(),
+            Arc::new(HarnessRegistry::new(
+                quarkd::harness::builtin(),
+                Default::default(),
+            )),
+            Arc::new(StubQuota::new()),
+            &["CLAUDE_CONFIG_DIR"],
+        )),
+        sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
+        layout: Layout::new(home.path()),
+        chat: Arc::new(RecordingInput::new()),
+        forge: Arc::new(quarkd::forge::StubForge::new()),
+        events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+        triggers: None,
+        compaction: Default::default(),
+        beads: Default::default(),
+        coordinator: None,
+        side_chats: None,
+    });
+    async fn put(app: &axum::Router, uri: String, body: serde_json::Value) -> serde_json::Value {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    }
+
+    // Machine limit: set, keep on an absent field, clear on null.
+    let q = put(
+        &app,
+        "/v1/dispatch/queue".into(),
+        serde_json::json!({"paused": false, "machine_max_workers": 2}),
+    )
+    .await;
+    assert_eq!(q["machine_max_workers"], 2);
+    let q = put(
+        &app,
+        "/v1/dispatch/queue".into(),
+        serde_json::json!({"paused": true}),
+    )
+    .await;
+    assert_eq!(q["machine_max_workers"], 2);
+    let q = put(
+        &app,
+        "/v1/dispatch/queue".into(),
+        serde_json::json!({"paused": true, "machine_max_workers": null}),
+    )
+    .await;
+    assert!(q["machine_max_workers"].is_null());
+
+    // Project limit: same through its endpoint.
+    let uri = format!("/v1/projects/{}/dispatch/queue", project.id);
+    let q = put(
+        &app,
+        uri.clone(),
+        serde_json::json!({"paused": false, "max_workers": 2}),
+    )
+    .await;
+    assert_eq!(q["projects"][0]["max_workers"], 2);
+    let q = put(&app, uri.clone(), serde_json::json!({"paused": true})).await;
+    assert_eq!(q["projects"][0]["max_workers"], 2);
+    let q = put(
+        &app,
+        uri,
+        serde_json::json!({"paused": true, "max_workers": null}),
+    )
+    .await;
+    assert!(q["projects"][0]["max_workers"].is_null());
 }

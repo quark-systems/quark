@@ -660,6 +660,28 @@ pub async fn put_project_queue(
     set_queue(&state, Some(project.id), input).await
 }
 
+/// Start new workers despite machine overload, for a while.
+///
+/// Running workers are never held; this lifts only the overload hold
+/// on new placements. The hold returns when pressure crosses the
+/// entry lines again.
+#[utoipa::path(
+    post,
+    path = "/v1/dispatch/queue:start-anyway",
+    tag = "dispatch",
+    responses(
+        (status = 200, body = DispatchQueue),
+        (status = 501, description = "The engine keeps no queue (`unsupported`)", body = ErrorBody)
+    )
+)]
+pub async fn start_anyway(State(state): State<AppState>) -> Result<Json<DispatchQueue>, ApiError> {
+    if !state.engine.start_anyway().await? {
+        return Err(no_queue());
+    }
+    let queue = state.engine.queue(None).await?;
+    queue.map(Json).ok_or_else(no_queue)
+}
+
 async fn set_queue(
     state: &AppState,
     project: Option<String>,
@@ -689,7 +711,8 @@ async fn set_queue(
         put_harness_defaults,
         get_queue,
         put_queue,
-        put_project_queue
+        put_project_queue,
+        start_anyway
     ),
     components(schemas(
         quark_systems::DispatchRecord,
@@ -710,6 +733,7 @@ pub(super) fn router() -> axum::Router<AppState> {
             axum::routing::put(put_project_queue),
         )
         .route("/v1/dispatch/queue", get(get_queue).put(put_queue))
+        .route("/v1/dispatch/queue:start-anyway", post(start_anyway))
         .route("/v1/projects/{id}/dispatch:test", post(test))
         .route("/v1/projects/{id}/dispatch:reset", post(reset))
         .route(
