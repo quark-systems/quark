@@ -3902,6 +3902,20 @@ async fn done_on_a_worker_host_finishes_when_the_check_cannot_be_made() {
             sup.task(&p, &t).unwrap().0.state == TaskState::Done
         })
         .await;
+        // The done report says the check was not made, once.
+        let said = env
+            .log()
+            .read(quark_core::Seq::ZERO, 1000)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| e.decode::<quark_core::worker::WorkerEnvelope>().ok())
+            .filter(|e| {
+                matches!(&e.message, quark_core::worker::WorkerMessage::Report { note, .. }
+                    if note.contains("could not check for unpushed commits"))
+            })
+            .count();
+        assert_eq!(said, 1, "marker {marker}");
     }
 }
 
@@ -3922,14 +3936,55 @@ async fn local_work_on_a_worker_host_asks_the_host_and_errors_when_it_cannot() {
     .await;
     let (_, worker) = sup.task(&p, &t).unwrap();
     let head = git(&env.repo, &["rev-parse", "main"]).trim().to_string();
-    let work = sup.local_work_on_host(&worker, &head).await.unwrap();
+    let work = sup
+        .local_work_on_host(&worker, &head)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(work.commits, vec!["x".to_string()], "{work:?}");
-    // An older relay and a lost link are errors, never "nothing there".
+    // An older relay and a lost link fall back to the kept answer for
+    // this head, never to "nothing there".
     std::fs::write(there.join("localwork-old"), "").unwrap();
-    assert!(sup.local_work_on_host(&worker, &head).await.is_err());
+    let work = sup
+        .local_work_on_host(&worker, &head)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.commits, vec!["x".to_string()]);
     std::fs::remove_file(there.join("localwork-old")).unwrap();
     std::fs::write(there.join("localwork-lost"), "").unwrap();
-    assert!(sup.local_work_on_host(&worker, &head).await.is_err());
+    let work = sup
+        .local_work_on_host(&worker, &head)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.commits, vec!["x".to_string()]);
+    std::fs::remove_file(there.join("localwork-lost")).unwrap();
+    // Asleep, the kept answer still stands; another head has none.
+    std::fs::write(there.join("asleep"), "").unwrap();
+    let work = sup
+        .local_work_on_host(&worker, &head)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.commits, vec!["x".to_string()]);
+    let other = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_eq!(sup.local_work_on_host(&worker, &other).await.unwrap(), None);
+    // A kept clean answer (head is HEAD) also stands while asleep.
+    std::fs::remove_file(there.join("asleep")).unwrap();
+    let clean = sup
+        .local_work_on_host(&worker, &other)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(clean.commits.is_empty(), "{clean:?}");
+    std::fs::write(there.join("asleep"), "").unwrap();
+    let clean = sup
+        .local_work_on_host(&worker, &other)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(clean.commits.is_empty(), "{clean:?}");
 }
 
 #[tokio::test]

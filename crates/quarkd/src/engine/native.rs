@@ -618,14 +618,18 @@ impl EngineAdapter for NativeEngine {
         };
         if worker.assignment.host.is_some() {
             // The clone is on a worker host, not this machine: ask it,
-            // without waking it. A host that cannot be asked (sleeping,
-            // older relay, lost link) is an error, so the merge hold
-            // waits and says so instead of reading "nothing there".
-            return self
-                .supervisor
-                .local_work_on_host(&worker, head_sha)
-                .await
-                .map_err(engine_error);
+            // without waking it. The supervisor reuses its last answer
+            // for this head while the host is away; with none kept, a
+            // host that cannot be asked is a typed HostUnasked error,
+            // so the merge hold bounds itself instead of reading
+            // "nothing there".
+            return match self.supervisor.local_work_on_host(&worker, head_sha).await {
+                Ok(Some(work)) => Ok(work),
+                Ok(None) => Err(EngineError::HostUnasked(format!(
+                    "worker host could not be asked about head {head_sha}"
+                ))),
+                Err(e) => Err(engine_error(e)),
+            };
         }
         Ok(quark_worktree::checks::local_work_in(&worktree.path, head_sha).await)
     }

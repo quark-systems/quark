@@ -14,7 +14,7 @@ use quark_core::worker::{Transport, WorkerEnvelope, WorkerMessage};
 use quark_core::worktree::{ReturnOutcome, WorktreeRequest};
 use quark_core::{
     replay, CoreError, EventLog, HostId, Isolation, NewEvent, ProjectId, Result, Seq, TaskEvent,
-    TaskId, WorktreeProvider,
+    TaskId, WorkerProtocol, WorktreeProvider,
 };
 use quark_eventlog::{TaskLedger, TaskRecord};
 use quark_harness::ManifestRegistry;
@@ -103,34 +103,46 @@ fn says_no_pr_meant(summary: &str) -> bool {
 
 /// Commits in `w`'s worktree that are on no remote: ahead of its
 /// upstream when it has one, else ahead of the merge base with the
-/// repository's default branch. `None` when git cannot say, or when a
-/// worker host's check could not be made (a sleeping host, an older
-/// relay, a lost link): the caller finishes the task and says the
-/// check was not made, rather than reading "could not ask" as
-/// "nothing there". A host is never woken only to ask.
-async fn unpushed_commits(sup: &Supervisor, w: &Worker) -> Option<u32> {
-    let wt = w.worktree.as_ref()?;
+/// repository's default branch. `count` is `None` when git cannot say,
+/// or when a worker host's check could not be made (a sleeping host,
+/// an older relay, a lost link): the caller finishes the task and
+/// says the check was not made, rather than reading "could not ask"
+/// as "nothing there". A host is never woken only to ask. `missed`
+/// carries why, the first time for the generation, so the caller can
+/// say it in the task's done report.
+struct UnpushedCheck {
+    count: Option<u32>,
+    missed: Option<String>,
+}
+
+async fn unpushed_commits(sup: &Supervisor, w: &Worker) -> UnpushedCheck {
+    let Some(wt) = w.worktree.as_ref() else {
+        return UnpushedCheck {
+            count: None,
+            missed: None,
+        };
+    };
     let Some(host) = &w.assignment.host else {
-        return quark_worktree::checks::unpushed_commits_in(&wt.path, Some(&wt.repo)).await;
+        return UnpushedCheck {
+            count: quark_worktree::checks::unpushed_commits_in(&wt.path, Some(&wt.repo)).await,
+            missed: None,
+        };
+    };
+    let missed = |why: String| UnpushedCheck {
+        count: None,
+        missed: sup.check_missed(w, &why).then_some(why),
     };
     let Some(place) = sup.hosts.as_ref().and_then(|h| h.connected(host)) else {
-        sup.check_missed(w, "worker host is not connected");
-        return None;
+        return missed("worker host is not connected".into());
     };
     match place.unpushed_commits(wt).await {
-        Ok(crate::hosts::Unpushed::Known(n)) => Some(n),
-        Ok(crate::hosts::Unpushed::NotAsked) => {
-            sup.check_missed(w, "relay is too old to answer");
-            None
-        }
-        Ok(crate::hosts::Unpushed::Unknown) => {
-            sup.check_missed(w, "git could not tell on the host");
-            None
-        }
-        Err(e) => {
-            sup.check_missed(w, &format!("check did not run: {e}"));
-            None
-        }
+        Ok(crate::hosts::Unpushed::Known(n)) => UnpushedCheck {
+            count: Some(n),
+            missed: None,
+        },
+        Ok(crate::hosts::Unpushed::NotAsked) => missed("relay is too old to answer".into()),
+        Ok(crate::hosts::Unpushed::Unknown) => missed("git could not tell on the host".into()),
+        Err(e) => missed(format!("check did not run: {e}")),
     }
 }
 
@@ -559,6 +571,13 @@ pub struct Supervisor {
     /// Generations whose unpushed check was not made on a worker host,
     /// already said once.
     unpushed_check_missed: Mutex<HashSet<(ProjectId, TaskId, String)>>,
+    /// The last local-work answer a worker host gave, by
+    /// `(project, task, head sha)`: a host that goes to sleep holds no
+    /// new commits while it is away, so a merge check that finds it
+    /// asleep uses the kept answer for the same head instead of
+    /// holding for good. In memory only: after a restart there is no
+    /// kept answer and the bounded host-unasked hold applies.
+    host_local_work: Mutex<HashMap<(ProjectId, TaskId, String), quark_worktree::checks::LocalWork>>,
     handling: tokio::sync::Mutex<Seq>,
 }
 
@@ -621,16 +640,17 @@ impl Supervisor {
             give_backs: Mutex::default(),
             unpushed_nudged: Mutex::default(),
             unpushed_check_missed: Mutex::default(),
+            host_local_work: Mutex::default(),
             handling: tokio::sync::Mutex::new(handled),
         })
     }
 
-    /// Where tasks assigned to a worker host launch.
     /// Say once, per generation, that a worker host's unpushed check was
     /// not made: the task still finishes (a sleeping host or an older
     /// relay must never block it for good), but the check is not read
-    /// as "nothing there".
-    fn check_missed(&self, w: &Worker, why: &str) {
+    /// as "nothing there". Whether this was the first time, so the
+    /// caller can say it in the task's done report too.
+    fn check_missed(&self, w: &Worker, why: &str) -> bool {
         let key = (
             w.project.clone(),
             w.task.clone(),
@@ -641,35 +661,70 @@ impl Supervisor {
         );
         if self.unpushed_check_missed.lock().unwrap().insert(key) {
             tracing::warn!(task = %w.task, why, "unpushed-commits check was not made on its worker host; finishing without knowing");
+            return true;
+        }
+        false
+    }
+
+    /// Record, once, in the task's own report, that its unpushed check
+    /// was not made on its worker host: the coordinator reads the
+    /// task's tail, and a bare log line reaches nobody.
+    async fn note_check_missed(&self, env: &WorkerEnvelope, why: &str) {
+        let envelope = WorkerEnvelope {
+            task: env.task.clone(),
+            generation: env.generation.clone(),
+            via: Transport::File,
+            message: WorkerMessage::Report {
+                state: "working".into(),
+                note: format!(
+                    "Quark could not check for unpushed commits on this worker's host \
+                     ({why}), so this done was accepted without knowing whether commits \
+                     are unpushed."
+                ),
+                key: None,
+                pull_requests: Vec::new(),
+            },
+        };
+        if let Err(e) = self.recorder.receive(envelope).await {
+            tracing::warn!(task = %env.task, error = %e, "could not record that the unpushed check was not made");
         }
     }
 
     /// What a worker host's worktree holds past `head_sha`, asked of the
-    /// host while it is connected, without waking it. `Err` when the
-    /// host is not connected, the relay is too old to know the
-    /// question, or the check did not run: never "nothing there".
+    /// host while it is connected, without waking it. `Some` is an
+    /// answer (kept for this task and head, and reused while the host
+    /// is away: nothing can be committed there while it is). `None`
+    /// means the host could not be asked at all — asleep, an older
+    /// relay, a lost link, or git could not say — and no answer is
+    /// kept for this head. Never "nothing there".
     pub async fn local_work_on_host(
         &self,
         w: &Worker,
         head_sha: &str,
-    ) -> Result<quark_worktree::checks::LocalWork> {
+    ) -> Result<Option<quark_worktree::checks::LocalWork>> {
         let (Some(host), Some(wt)) = (&w.assignment.host, &w.worktree) else {
             return Err(CoreError::Backend("worker is not on a worker host".into()));
         };
+        let key = (w.project.clone(), w.task.clone(), head_sha.to_string());
         let Some(place) = self.hosts.as_ref().and_then(|h| h.connected(host)) else {
-            return Err(CoreError::Backend(format!(
-                "worker host {host} is not connected"
-            )));
+            return Ok(self.host_local_work.lock().unwrap().get(&key).cloned());
         };
-        match place.local_work(wt, head_sha).await? {
-            Some(work) => Ok(work),
-            None => Err(CoreError::Backend(
-                "worker host's relay is too old to answer".into(),
-            )),
+        match place.local_work(wt, head_sha).await {
+            Ok(Some(work)) if !work.unknown => {
+                self.host_local_work
+                    .lock()
+                    .unwrap()
+                    .insert(key, work.clone());
+                Ok(Some(work))
+            }
+            // An answer that cannot say, an old relay, or a failed
+            // ask: fall back to what the host last said for this head.
+            _ => Ok(self.host_local_work.lock().unwrap().get(&key).cloned()),
         }
     }
 
-    /// Worker host `h`, woken and connected.
+    /// Where tasks assigned to a worker host launch: worker host `h`,
+    /// woken and connected.
     async fn host_ready(&self, h: &HostId) -> Result<Arc<dyn crate::hosts::HostPlace>> {
         match &self.hosts {
             Some(w) => w.ready(h).await,
@@ -3332,7 +3387,11 @@ impl Supervisor {
         {
             if let WorkerMessage::Done { summary, .. } = &message {
                 if !says_no_pr_meant(summary) {
-                    if let Some(n) = unpushed_commits(self, &w).await {
+                    let check = unpushed_commits(self, &w).await;
+                    if let Some(why) = &check.missed {
+                        self.note_check_missed(env, why).await;
+                    }
+                    if let Some(n) = check.count {
                         if n > 0 {
                             let gen = env.generation.clone();
                             let nudged_key = (project.clone(), env.task.clone(), gen.clone());

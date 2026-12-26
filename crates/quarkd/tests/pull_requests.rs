@@ -1142,6 +1142,61 @@ async fn an_unknown_local_work_check_holds_instead_of_assuming_nothing() {
 }
 
 #[tokio::test]
+async fn a_host_that_cannot_be_asked_holds_then_tells_once_and_merges() {
+    let h = approved().await;
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    // A center that still waits: the host-unasked hold holds, and
+    // nothing is told yet.
+    let waiting = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::from_secs(60 * 60));
+    waiting.refresh().await;
+    assert!(h
+        .engine
+        .writes()
+        .iter()
+        .all(|w| !matches!(w, StubWrite::MergePullRequest { .. })));
+    assert!(held_reasons(&h).is_empty());
+    // The report limit passes: told once that the check was not
+    // made, and the merge goes on.
+    let past = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    past.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .any(|w| matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+    let held = held_reasons(&h);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].contains("could not be asked"), "{held:?}");
+    // Told once: a further pass merges without telling again.
+    past.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn host_unasked_leftovers_finish_after_the_report_limit() {
+    let h = harness().await;
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+    let held = held_reasons(&h);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].contains("could not be asked"), "{held:?}");
+}
+
+#[tokio::test]
 async fn uncommitted_changes_do_not_hold_but_are_mentioned() {
     let h = approved().await;
     h.engine.set_local_work(
