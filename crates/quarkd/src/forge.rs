@@ -138,6 +138,11 @@ pub enum ForgeError {
     Missing,
     #[error("gh failed: {0}")]
     Command(String),
+    /// GitHub is limiting requests (a 403/429 with its rate-limit
+    /// words), so the call was refused by the allowance, not by the
+    /// sign-in. Typed, so callers never guess from the message text.
+    #[error("GitHub is rate limiting requests right now: try again shortly")]
+    RateLimited,
     /// The repository can be read and has no such pull request.
     #[error("{0} does not exist")]
     NotFound(String),
@@ -147,8 +152,8 @@ pub enum ForgeError {
 
 #[async_trait]
 pub trait Forge: Send + Sync {
-    /// The pull request at `url` as it is now. Background reads wait
-    /// out a shared GitHub rate-limit hold.
+    /// The pull request at `url` as it is now. A background read during
+    /// a rate-limit hold answers at once instead of running `gh`.
     async fn pull_request(&self, url: &str) -> Result<ForgePr, ForgeError>;
 
     /// As [`Forge::pull_request`], but for what a person is waiting on
@@ -515,6 +520,16 @@ impl GhForge {
         self.run_with(args, None, max).await
     }
 
+    /// The error for a failed `gh` answer: a rate limit is its own
+    /// kind, so a caller never mistakes it for a sign-in problem.
+    fn failed(answer: quark_gh::Answer) -> ForgeError {
+        if answer.rate_limited {
+            ForgeError::RateLimited
+        } else {
+            ForgeError::Command(answer.error())
+        }
+    }
+
     /// As [`GhForge::run`], but going first instead of waiting out a
     /// shared rate-limit hold: what a person is waiting on.
     async fn run_now(&self, args: &[&str]) -> Result<(Vec<u8>, bool), ForgeError> {
@@ -535,7 +550,7 @@ impl GhForge {
                 e => ForgeError::Command(e.to_string()),
             })?;
         if !answer.ok {
-            return Err(ForgeError::Command(answer.error()));
+            return Err(Self::failed(answer));
         }
         Ok((answer.stdout, answer.cut))
     }
@@ -556,7 +571,7 @@ impl GhForge {
                 e => ForgeError::Command(e.to_string()),
             })?;
         if !answer.ok {
-            return Err(ForgeError::Command(answer.error()));
+            return Err(Self::failed(answer));
         }
         Ok((answer.stdout, answer.cut))
     }
@@ -625,7 +640,7 @@ impl GhForge {
                 e => ForgeError::Command(e.to_string()),
             })?;
         if !out.ok {
-            return Err(ForgeError::Command(out.error()));
+            return Err(Self::failed(out));
         }
         serde_json::from_slice(&out.stdout).map_err(|e| ForgeError::Parse(e.to_string()))
     }
@@ -1104,6 +1119,7 @@ pub struct StubForge {
     closed: Mutex<Vec<String>>,
     branches: Mutex<HashMap<(String, String), Vec<String>>>,
     missing: Mutex<HashSet<String>>,
+    rate_limited: Mutex<HashSet<String>>,
     posts: Mutex<Vec<StubPost>>,
     stuck_drafts: Mutex<bool>,
     directories: Mutex<HashMap<String, Vec<String>>>,
@@ -1193,6 +1209,15 @@ impl StubForge {
     }
 
     /// Answer that the pull request at `url` does not exist, or stop.
+    pub fn set_rate_limited(&self, url: &str, limited: bool) {
+        let mut m = self.rate_limited.lock().unwrap();
+        if limited {
+            m.insert(url.into());
+        } else {
+            m.remove(url);
+        }
+    }
+
     pub fn set_missing(&self, url: &str, missing: bool) {
         let mut m = self.missing.lock().unwrap();
         if missing {
@@ -1301,6 +1326,9 @@ impl Forge for StubForge {
 
     async fn pull_request(&self, url: &str) -> Result<ForgePr, ForgeError> {
         self.reads.lock().unwrap().push(url.into());
+        if self.rate_limited.lock().unwrap().contains(url) {
+            return Err(ForgeError::RateLimited);
+        }
         if self.missing.lock().unwrap().contains(url) {
             return Err(ForgeError::NotFound(url.into()));
         }

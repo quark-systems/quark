@@ -1491,10 +1491,8 @@ pub async fn merge(
     // state is left for the engine to refuse as before.
     let fresh = match forge.pull_request_now(&pr.url).await {
         Ok(f) => f,
-        Err(e) if e.to_string().to_ascii_lowercase().contains("rate limit") => {
-            return Err(PrError::Forge(ForgeError::Command(
-                "GitHub is rate limiting requests right now: try again shortly".into(),
-            )));
+        Err(ForgeError::RateLimited) => {
+            return Err(PrError::Forge(ForgeError::RateLimited));
         }
         Err(e) => return Err(PrError::Forge(e)),
     };
