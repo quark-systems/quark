@@ -1336,7 +1336,9 @@ mod tests {
         std::thread::spawn(move || {
             use std::io::{Read as _, Write as _};
             for _ in 0..want {
-                let Ok((mut s, _)) = listener.accept() else { return };
+                let Ok((mut s, _)) = listener.accept() else {
+                    return;
+                };
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 1024];
                 loop {
@@ -1344,13 +1346,20 @@ mod tests {
                         Ok(0) => break,
                         Ok(n) => {
                             buf.extend_from_slice(&chunk[..n]);
-                            if buf.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
                         }
                         Err(_) => break,
                     }
                 }
-                seen2.lock().unwrap().push(String::from_utf8_lossy(&buf).into_owned());
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                seen2
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
             }
         });
         (port, seen)
@@ -1359,7 +1368,13 @@ mod tests {
     fn shells() -> Vec<&'static str> {
         ["sh", "dash", "bash"]
             .into_iter()
-            .filter(|s| std::process::Command::new(s).arg("-c").arg("true").status().is_ok())
+            .filter(|s| {
+                std::process::Command::new(s)
+                    .arg("-c")
+                    .arg("true")
+                    .status()
+                    .is_ok()
+            })
             .collect()
     }
 
@@ -1372,7 +1387,10 @@ mod tests {
             .arg(command)
             .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
             .env("CURL_LOG", &log)
-            .env("QUARK_HOOK_URL", format!("http://127.0.0.1:{port}/hooks/t1/g1"))
+            .env(
+                "QUARK_HOOK_URL",
+                format!("http://127.0.0.1:{port}/hooks/t1/g1"),
+            )
             .env_remove("QUARK_WORKER_TOKEN")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -1382,7 +1400,12 @@ mod tests {
         }
         let mut child = c.spawn().unwrap();
         use std::io::Write as _;
-        child.stdin.take().unwrap().write_all(b"{\"session_id\":\"x\"}").ok();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"session_id\":\"x\"}")
+            .ok();
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "{shell} {command}: {:?}", out);
         let recorded = std::fs::read_to_string(&log).unwrap_or_default();
@@ -1390,12 +1413,17 @@ mod tests {
         // section is where the token belongs.
         let args_section = recorded.split("STDIN").next().unwrap_or("");
         for line in args_section.lines() {
-            assert!(!line.contains(TEST_TOKEN), "{shell} leaked token in argv: {line}");
+            assert!(
+                !line.contains(TEST_TOKEN),
+                "{shell} leaked token in argv: {line}"
+            );
         }
         if token.is_some() {
             let stdin = recorded.split_once("STDIN").map(|(_, s)| s).unwrap_or("");
             assert!(
-                stdin.lines().any(|l| l.trim() == format!("Authorization: Bearer {TEST_TOKEN}")),
+                stdin
+                    .lines()
+                    .any(|l| l.trim() == format!("Authorization: Bearer {TEST_TOKEN}")),
                 "{shell}: stdin missing the header: {recorded}"
             );
         }
@@ -1461,7 +1489,9 @@ mod tests {
                 run_hook(shell, command, dir.path(), port, None);
                 let seen = seen.lock().unwrap();
                 assert!(
-                    !seen[0].lines().any(|l| l.to_ascii_lowercase().starts_with("authorization:")),
+                    !seen[0]
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("authorization:")),
                     "{shell} {command}: {seen:?}"
                 );
                 assert!(seen[0].contains("/hooks/t1/g1/"));
@@ -1469,10 +1499,14 @@ mod tests {
             if *agy {
                 let (port, _seen) = header_server(1);
                 let mut c = std::process::Command::new("sh");
-                c.arg("-c").arg(command)
+                c.arg("-c")
+                    .arg(command)
                     .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
                     .env("CURL_LOG", dir.path().join("agy.log"))
-                    .env("QUARK_HOOK_URL", format!("http://127.0.0.1:{port}/hooks/t1/g1"))
+                    .env(
+                        "QUARK_HOOK_URL",
+                        format!("http://127.0.0.1:{port}/hooks/t1/g1"),
+                    )
                     .env("QUARK_WORKER_TOKEN", TEST_TOKEN)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped());

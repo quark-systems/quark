@@ -295,10 +295,10 @@ fn is_secret_env(k: &str) -> bool {
         || k == "GITHUB_TOKEN"
 }
 
-fn partition_env(env: &[(String, String)]) -> (Vec<(String, String)>, Vec<(String, String)>) {
-    env.iter()
-        .cloned()
-        .partition(|(k, _)| !is_secret_env(k))
+type EnvList = Vec<(String, String)>;
+
+fn partition_env(env: &[(String, String)]) -> (EnvList, EnvList) {
+    env.iter().cloned().partition(|(k, _)| !is_secret_env(k))
 }
 
 /// One `KEY='value'` assignment per line, single quotes escaped, so the
@@ -552,7 +552,10 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.starts_with("env-"))
             .collect();
-        assert!(leftovers.is_empty(), "secret env file left behind: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "secret env file left behind: {leftovers:?}"
+        );
         server.kill().await;
     }
 }

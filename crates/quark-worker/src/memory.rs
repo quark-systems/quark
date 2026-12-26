@@ -434,7 +434,12 @@ mod tests {
             .into_iter()
             .find(|p| std::path::Path::new(p).is_file())
             .unwrap_or("curl");
-        if std::process::Command::new("sh").arg("-c").arg("true").status().is_err() {
+        if std::process::Command::new("sh")
+            .arg("-c")
+            .arg("true")
+            .status()
+            .is_err()
+        {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -447,11 +452,8 @@ mod tests {
         );
         let curl = dir.path().join("curl");
         std::fs::write(&curl, script).unwrap();
-        std::fs::set_permissions(
-            &curl,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
+        std::fs::set_permissions(&curl, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
         let mem = dir.path().join("quark-memory");
         std::fs::write(&mem, MEMORY_SCRIPT).unwrap();
 
@@ -462,7 +464,9 @@ mod tests {
         std::thread::spawn(move || {
             use std::io::{Read as _, Write as _};
             for _ in 0..100 {
-                let Ok((mut s, _)) = listener.accept() else { return };
+                let Ok((mut s, _)) = listener.accept() else {
+                    return;
+                };
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 1024];
                 loop {
@@ -470,22 +474,35 @@ mod tests {
                         Ok(0) => break,
                         Ok(n) => {
                             buf.extend_from_slice(&chunk[..n]);
-                            if buf.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
                         }
                         Err(_) => break,
                     }
                 }
-                seen2.lock().unwrap().push(String::from_utf8_lossy(&buf).into_owned());
+                seen2
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
                 let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nMEMORY-BODY");
             }
         });
         let token = "test-token-0123456789abcdef";
         for shell in ["sh", "dash", "bash"].into_iter().filter(|s| {
-            std::process::Command::new(s).arg("-c").arg("true").status().is_ok()
+            std::process::Command::new(s)
+                .arg("-c")
+                .arg("true")
+                .status()
+                .is_ok()
         }) {
             for (args, want_path, with_token) in [
                 (vec!["my-key"], "/memory/t1/g1?key=my-key", true),
-                (vec!["two", "words"], "/memory/t1/g1?query=two%20words", true),
+                (
+                    vec!["two", "words"],
+                    "/memory/t1/g1?query=two%20words",
+                    true,
+                ),
                 (vec![], "/memory/t1/g1", true),
                 (vec!["my-key"], "/memory/t1/g1?key=my-key", false),
             ] {
@@ -496,7 +513,10 @@ mod tests {
                     .args(&args)
                     .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
                     .env("CURL_LOG", &log)
-                    .env("QUARK_MEMORY_URL", format!("http://127.0.0.1:{port}/memory/t1/g1"))
+                    .env(
+                        "QUARK_MEMORY_URL",
+                        format!("http://127.0.0.1:{port}/memory/t1/g1"),
+                    )
                     .env_remove("QUARK_WORKER_TOKEN");
                 if with_token {
                     c.env("QUARK_WORKER_TOKEN", token);
@@ -506,7 +526,10 @@ mod tests {
                 assert_eq!(String::from_utf8_lossy(&out.stdout), "MEMORY-BODY");
                 let recorded = std::fs::read_to_string(&log).unwrap_or_default();
                 let args_section = recorded.split("STDIN").next().unwrap_or("");
-                assert!(!args_section.contains(token), "{shell} {args:?}: {recorded}");
+                assert!(
+                    !args_section.contains(token),
+                    "{shell} {args:?}: {recorded}"
+                );
                 let last = seen.lock().unwrap().last().unwrap().clone();
                 assert!(last.contains(want_path), "{shell} {args:?}: {last}");
                 let auths: Vec<String> = last
