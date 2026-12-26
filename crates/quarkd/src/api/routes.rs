@@ -1346,9 +1346,7 @@ pub(crate) async fn answer(
             // A harness permission request: send the decision's name,
             // never the prose a framed question is relayed in.
             let engine_answer = permission_engine_answer(&decision, input.answer.trim())?;
-            if engine_answer == "always"
-                && (answered_by == "coordinator" || rule.is_some())
-            {
+            if engine_answer == "always" && (answered_by == "coordinator" || rule.is_some()) {
                 // `always` saves an approval beyond this session: only
                 // a person may choose it, and a standing rule made from
                 // it would let a later non-person answer choose it too.
@@ -1476,11 +1474,7 @@ fn worker_answer(d: &quark_systems::Decision, answer: &str, why: Option<&str>) -
 /// stays open and the answerer is told which choices there are.
 fn permission_engine_answer(d: &quark_systems::Decision, answer: &str) -> Result<String, ApiError> {
     let shown: Vec<String> = if !d.brief.options.is_empty() {
-        d.brief
-            .options
-            .iter()
-            .map(|o| o.label.clone())
-            .collect()
+        d.brief.options.iter().map(|o| o.label.clone()).collect()
     } else {
         // Unframed: the choices are the question's own `Choices:` list.
         let Some(decisions) = quark_supervisor::prompt::permission_original_decisions(&d.question)
@@ -2587,14 +2581,8 @@ mod tests {
         let d = framed(&["Reject", "Allow once"]);
         assert_eq!(permission_engine_answer(&d, "1").unwrap(), "reject");
         assert_eq!(permission_engine_answer(&d, "Reject").unwrap(), "reject");
-        assert_eq!(
-            permission_engine_answer(&d, "1. Reject").unwrap(),
-            "reject"
-        );
-        assert_eq!(
-            permission_engine_answer(&d, "Allow once").unwrap(),
-            "once"
-        );
+        assert_eq!(permission_engine_answer(&d, "1. Reject").unwrap(), "reject");
+        assert_eq!(permission_engine_answer(&d, "Allow once").unwrap(), "once");
         assert_eq!(permission_engine_answer(&d, "2").unwrap(), "once");
         // The rewritten list dropped `always`, so it is not offered.
         assert!(permission_engine_answer(&d, "always").is_err());
@@ -2629,10 +2617,7 @@ mod tests {
         // Renamed with an annotation, and reordered: the name, not the
         // position, is sent.
         let renamed = framed(&["Reject (recommended)", "Allow once — reads .env this time"]);
-        assert_eq!(
-            permission_engine_answer(&renamed, "1").unwrap(),
-            "reject"
-        );
+        assert_eq!(permission_engine_answer(&renamed, "1").unwrap(), "reject");
         assert_eq!(
             permission_engine_answer(&renamed, "2. Allow once").unwrap(),
             "once"

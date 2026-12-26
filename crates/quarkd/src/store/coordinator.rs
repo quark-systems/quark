@@ -118,32 +118,28 @@ impl Store {
                         |r| r.get(0),
                     )
                     .optional()?;
-                if engine_id
-                    .as_deref()
-                    .is_some_and(|id| id.rsplit(':').next().is_some_and(quark_supervisor::prompt::is_permission_key))
-                {
-                    let original = quark_supervisor::prompt::permission_original_decisions(
-                        &old.question,
-                    )
-                        .or_else(|| {
-                            // Already rewritten once: the decisions its
-                            // options map to are the original choices.
-                            if old.brief.options.is_empty() {
-                                None
-                            } else {
-                                let labels: Vec<String> = old
-                                    .brief
-                                    .options
-                                    .iter()
-                                    .map(|o| o.label.clone())
-                                    .collect();
-                                quark_supervisor::prompt::map_permission_options(
-                                    &labels,
-                                    &["once", "always", "reject"],
-                                )
-                                .ok()
-                            }
-                        });
+                if engine_id.as_deref().is_some_and(|id| {
+                    id.rsplit(':')
+                        .next()
+                        .is_some_and(quark_supervisor::prompt::is_permission_key)
+                }) {
+                    let original =
+                        quark_supervisor::prompt::permission_original_decisions(&old.question)
+                            .or_else(|| {
+                                // Already rewritten once: the decisions its
+                                // options map to are the original choices.
+                                if old.brief.options.is_empty() {
+                                    None
+                                } else {
+                                    let labels: Vec<String> =
+                                        old.brief.options.iter().map(|o| o.label.clone()).collect();
+                                    quark_supervisor::prompt::map_permission_options(
+                                        &labels,
+                                        &["once", "always", "reject"],
+                                    )
+                                    .ok()
+                                }
+                            });
                     let Some(original) = original else {
                         return Err(StoreError::Conflict(format!(
                             "this permission question's original choices cannot be read \
@@ -566,7 +562,10 @@ mod tests {
                     Some("a:opencode-perm-per_1"),
                 )
                 .unwrap_err();
-            assert!(err.to_string().contains("original choices"), "{bad:?}: {err}");
+            assert!(
+                err.to_string().contains("original choices"),
+                "{bad:?}: {err}"
+            );
             assert_eq!(
                 store.pending_for_coordinator(&p).unwrap().len(),
                 2,

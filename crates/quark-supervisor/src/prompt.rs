@@ -283,10 +283,11 @@ pub fn decision_for_label(label: &str) -> Option<&'static str> {
     if rest.is_empty() {
         return Some(decision);
     }
-    let Some(sep) = rest.chars().next() else {
-        return None;
-    };
-    if !matches!(sep, '(' | '[' | '—' | '–' | '-' | ':' | ';' | ',' | '.' | '!' | '?') {
+    let sep = rest.chars().next()?;
+    if !matches!(
+        sep,
+        '(' | '[' | '—' | '–' | '-' | ':' | ';' | ',' | '.' | '!' | '?'
+    ) {
         return None;
     }
     if matches!(sep, '.' | '!' | '?') {
@@ -1162,7 +1163,14 @@ Antigravity CLI requires permission to read, edit, and execute files here.
             Ok(vec!["reject", "once"])
         );
         assert_eq!(
-            map_permission_options(&labels(&["Allow always: saves for the project", "Reject", "Allow once"]), original),
+            map_permission_options(
+                &labels(&[
+                    "Allow always: saves for the project",
+                    "Reject",
+                    "Allow once"
+                ]),
+                original
+            ),
             Ok(vec!["always", "reject", "once"])
         );
         // Duplicated, extra, `always` not offered, no Reject.
