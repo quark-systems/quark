@@ -557,7 +557,10 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.starts_with("env-"))
             .collect();
-        assert!(leftovers.is_empty(), "secret env file left behind: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "secret env file left behind: {leftovers:?}"
+        );
     }
 
     #[tokio::test]
