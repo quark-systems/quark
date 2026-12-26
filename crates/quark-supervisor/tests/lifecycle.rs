@@ -1484,6 +1484,51 @@ async fn interrupt_keys_arrive_one_at_a_time() {
     .await;
 }
 
+/// A status-file line written before a steer, but polled only after it
+/// was delivered, is not the worker reacting to the steer: the steer
+/// stays Read until the turn ends.
+#[tokio::test]
+async fn a_status_line_written_before_a_steer_does_not_answer_it() {
+    let mut env = Env::new();
+    let config = opencode_agent(&mut env);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await;
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "opencode".into();
+    req.assignment.effort = None;
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    // The agent's startup line is on disk, but no tick has polled it yet.
+    eventually("the startup line in the status file", async || {
+        std::fs::read_to_string(g.dir.join("status")).is_ok_and(|s| s.contains("working: on it"))
+    })
+    .await;
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    let signal = async |name: &str| {
+        let envelope = quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: quark_core::worker::Transport::Hook,
+            message: quark_core::WorkerMessage::Signal {
+                signal: name.into(),
+            },
+        };
+        sup.recorder().receive(envelope).await.unwrap();
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1
+    };
+    let w = signal("busy").await;
+    assert_eq!(w.steers[0].status(), quark_supervisor::SteerStatus::Read);
+    assert!(w.current.unwrap().in_turn);
+    let w = signal("turn_end").await;
+    assert_eq!(
+        w.steers[0].status(),
+        quark_supervisor::SteerStatus::Answered
+    );
+    assert!(!w.current.unwrap().in_turn);
+}
+
 /// Shows a still loading screen for longer than `ready_quiet`, throwing
 /// away anything typed meanwhile, before its composer is live.
 const SLOW_START_AGENT: &str = r#"#!/bin/sh

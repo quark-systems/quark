@@ -1866,6 +1866,11 @@ impl Supervisor {
             // to be answered.
             return Ok(0);
         }
+        // Record anything the worker wrote before this delivery first: a
+        // status-file line is sequenced when it is polled, not when it is
+        // written, so one written before the message but polled after it
+        // would otherwise look like the worker reacting to it.
+        self.poll_status_files().await;
         let mut n = 0;
         for s in w.undelivered() {
             // The message is already recorded; a session that just died
