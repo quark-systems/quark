@@ -197,7 +197,14 @@ impl Server {
             std::fs::create_dir_all(dir)?;
         }
         let mut c = self.command();
-        if self.has_session(SESSION_NAME).await {
+        // A window added to a live session takes the size of the most recent
+        // client (`window-size latest`), not `default-size`: with a control
+        // client attached (as the hub's rescan leaves one), tmux 3.2 sizes it
+        // 80x24, the size it assumes for a client with no terminal. New
+        // windows are therefore resized to the default below. The first
+        // window is created with `-x`/`-y` and needs no resize.
+        let existing = self.has_session(SESSION_NAME).await;
+        if existing {
             c.args(["new-window", "-d", "-t"])
                 .arg(format!("{SESSION_NAME}:"));
         } else {
@@ -228,7 +235,20 @@ impl Server {
             c.arg("-e").arg(format!("{k}={v}"));
         }
         c.args(&spec.argv);
-        Ok(self.output(c, "new-window").await?.trim().to_string())
+        let target = self.output(c, "new-window").await?.trim().to_string();
+        if existing {
+            self.run(&[
+                "resize-window",
+                "-t",
+                &target,
+                "-x",
+                &DEFAULT_COLS.to_string(),
+                "-y",
+                &DEFAULT_ROWS.to_string(),
+            ])
+            .await?;
+        }
+        Ok(target)
     }
 
     async fn has_session(&self, name: &str) -> bool {
