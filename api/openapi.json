@@ -967,7 +967,7 @@
         "tags": [
           "dispatch"
         ],
-        "summary": "Remove the classifier key and its binding for `service`. Always\nallowed, like removing a project secret.",
+        "summary": "Remove the classifier key for `service` (its binding rides in the\nsame value). Always allowed, like removing a project secret.",
         "operationId": "delete_key",
         "parameters": [
           {
