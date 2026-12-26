@@ -39,18 +39,43 @@ const decisions = [
     brief: { options: [{ label: "Yes, one more" }, { label: "Drop it now" }] },
   },
 ];
+const branches = { tsk_1: "quark/calendar", tsk_2: "quark/sort" };
 const task = (id, project_id, title, state, tone, state_note) =>
-  ({ id, project_id, title, state, tone, state_note, harness: "claude-code", created_at: ago(90), updated_at: ago(2) });
+  ({ id, branch: branches[id], project_id, title, state, tone, state_note, harness: "claude-code", created_at: ago(90), updated_at: ago(2) });
 const tasks = [
   task("tsk_1", "prj_orchard", "Read the harvest calendar from the new API", "running", "busy", "running the tests"),
   task("tsk_2", "prj_orchard", "Sort varieties by ripening week", "in_review", "ready", "PR is green"),
   task("tsk_3", "prj_widget", "Draw the small widget", "failed", "failed", "the build stopped"),
+  task("tsk_5", "prj_widget", "Cache the widget's pictures", "in_review", "ready", "the PR is open"),
   task("tsk_4", "prj_search", "Index shared pages", "running", "busy", "writing the index"),
 ];
+const pr = {
+  id: "pr_1", project_id: "prj_widget", task_id: "tsk_5", url: "https://example.com/acme/widget/pull/31", repo: "acme/widget", number: 31,
+  title: "Keep the widget's pictures on the device", state: "open", base_ref: "main", mergeable: "mergeable", checks_state: "failing",
+  checks: [
+    { name: "ci / lint", status: "success", conclusion: "success", details_url: "https://example.com/run/1" },
+    { name: "ci / test", status: "failure", conclusion: "timed_out", details_url: "https://example.com/run/2" },
+  ],
+};
 const say = (role, text, more = {}) => ({ id: ++seq, role, text, is_error: false, truncated: false, ts: ago(5), ...more });
 const step = (title) => say("tool_call", "{}", { tool_name: "Bash", tool: { kind: "shell", title } });
 const talks = {
   "coordinators:prj_orchard": [
+    say("user", "Plan the harvest calendar. Write the plan down so the workers can follow it."),
+    step("Read the repository"),
+    say("assistant", "Let me check what the old calendar did first."),
+    say("tool_call", JSON.stringify({ title: "Read the harvest calendar from the new API", brief: "…" }), { tool_name: "mcp__quark-coordinator__start_task", tool_call_id: "c1", tool: { kind: "other", title: "start_task" } }),
+    say("tool_result", "Started calendar on claude-code sonnet at high effort.", { tool_call_id: "c1" }),
+    say("tool_call", "{}", { tool_name: "mcp__quark-coordinator__publish_artifact", tool_call_id: "c2", tool: { kind: "other", title: "publish_artifact" } }),
+    say("tool_result", 'Published doc "Harvest plan" as harvest-plan version 2 (art_1, library/harvest-plan/plan.md).', { tool_call_id: "c2" }),
+    say("tool_call", JSON.stringify({ question: "Keep the old import format readable for one more release?", options: ["Yes, one more", "Drop it now"] }), { tool_name: "mcp__quark-coordinator__ask_user", tool_call_id: "c3", tool: { kind: "other", title: "ask_user" } }),
+    say("tool_result", "Asked the user (decision 4). Their answer wakes you.", { tool_call_id: "c3" }),
+    say("assistant", "The plan is in the library and the first worker is on it."),
+    say("user", "[JOB NOTIFICATION]\n\n<notification status=\"completed\" exitCode=\"0\" ranFor=\"1m06s\" description=\"Load the sample harvest\">\n<result>\nOutput:\n240 rows\n\nExit Code: 0\n</result>\n</notification>"),
+    say("user", "Engine note: Project memory: a new memory was added to the Project's Beads as `weeks`. The entry:\n\n  Harvest weeks start on Monday."),
+    say("user", "Wake prj_orchard#7: 2 items need your judgment. Act through your tools and end your turn when nothing more needs you.\n- [done] sort: done: sorted by week.\n- [decision] calendar: asks: v1 or v2 of the API?"),
+    step("Read the two updates"),
+    say("assistant", "Sorting is done. I told the calendar worker to use v2."),
     say("user", "Where are we with the harvest calendar?"),
     step("Check the workers"), step("Read the pull request"),
     say("assistant", "Two things are moving:\n\n- The calendar now reads from the **new API**. Its tests are running.\n- Sorting by ripening week is ready to merge.\n\n```\n14 passed, 0 failed\n```\n\nI need one answer from you about the old import format."),
@@ -73,6 +98,7 @@ function statusView() {
   const open = decisions.filter((d) => d.state === "open");
   const attention = [
     ...tasks.filter((t) => t.state === "failed").map((t) => ({ key: `worker:${t.id}`, kind: "worker", target_id: t.id, title: t.title, project_id: t.project_id, since: ago(40) })),
+    ...(pr.checks_state === "failing" ? [{ key: `pr:${pr.id}`, kind: "pull_request", target_id: pr.id, title: pr.title, project_id: pr.project_id, since: ago(20) }] : []),
     ...open.map((d) => ({ key: `decision:${d.id}`, kind: "decision", target_id: d.id, title: d.question, project_id: d.project_id, since: d.opened_at })),
   ].map((a) => ({ ...a, project_name: projects.find((p) => p.id === a.project_id).name }));
   const rows = projects.map((p) => {
@@ -140,7 +166,17 @@ async function runtime(req, res, path, query) {
   }
   if (path === "/v1/projects") return send(res, 200, projects);
   if (path === "/v1/status") return send(res, 200, statusView());
-  if (path === "/v1/decisions") return send(res, 200, decisions.filter((d) => d.state === "open"));
+  if (path === "/v1/decisions") {
+    const of = query.get("project_id");
+    return send(res, 200, decisions.filter((d) => (of ? d.project_id === of : d.state === "open")));
+  }
+  if (path === "/v1/projects/prj_orchard/artifacts/harvest-plan") {
+    return send(res, 200, { id: "art_1", project_id: "prj_orchard", slug: "harvest-plan", title: "Harvest plan", kind: "doc", current_version: 2, file_name: "plan.md", mime: "text/markdown", bytes: 90 });
+  }
+  if (path === "/v1/projects/prj_orchard/artifacts/harvest-plan/versions/2/content") {
+    res.writeHead(200, { "content-type": "text/markdown" });
+    return res.end("# Steps\n\n- Read weeks from the new API\n- Sort varieties by ripening week\n\nBoth ship together.");
+  }
   if (path === "/v1/activity") return send(res, 200, { entries: activity, head: seq, more: false });
   let m;
   if ((m = /^\/v1\/decisions\/(\w+)(:answer)?$/.exec(path))) {
@@ -158,6 +194,13 @@ async function runtime(req, res, path, query) {
   }
   if ((m = /^\/v1\/projects\/(\w+)\/tasks$/.exec(path))) return send(res, 200, tasks.filter((t) => t.project_id === m[1]));
   if ((m = /^\/v1\/projects\/(\w+)\/activity$/.exec(path))) return send(res, 200, { entries: activity.filter((a) => a.project_id === m[1]), head: seq, more: false });
+  if (path === "/v1/pull-requests/pr_1") return send(res, 200, pr);
+  if ((m = /^\/v1\/tasks\/(\w+):relaunch$/.exec(path))) {
+    const t = tasks.find((x) => x.id === m[1]);
+    Object.assign(t, { state: "running", tone: "busy", state_note: "building again" });
+    send(res, 204);
+    return emit("task.updated", t.project_id, { task_id: t.id });
+  }
   if ((m = /^\/v1\/tasks\/(\w+)$/.exec(path))) {
     const t = tasks.find((x) => x.id === m[1]);
     return t ? send(res, 200, t) : refuse(res, 404, "not_found", "no such task");
@@ -179,6 +222,12 @@ async function runtime(req, res, path, query) {
     if (isChat) send(res, 202, { coordinator_id: id, confirmed: true, accepted_at: ago(0), message_id: "msg_1", state: "sent" });
     else send(res, 204);
     add("user", text);
+    // Its worker pushes a fix, and the checks run again.
+    if (id === pr.task_id && text.includes("ci / test: timed out")) {
+      pr.checks_state = "pending";
+      Object.assign(pr.checks[1], { status: "pending", conclusion: null });
+      emit("pr.updated", project, { id: pr.id });
+    }
     setTimeout(() => add("assistant", "On it. I will tell you when it is done."), 700);
     return;
   }

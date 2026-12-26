@@ -7,6 +7,45 @@ enum Place: Hashable {
     case project(String)
     case worker(id: String, title: String, project: String)
     case decision(String)
+    case pullRequest(id: String, title: String, project: String)
+    case artifact(slug: String, title: String, project: String)
+
+    /// Where one of the desktop app's own links leads (app/src/nav.ts), as far as this app shows it.
+    init?(link: String, title: String, project: String) {
+        let parts = link.drop { $0 == "#" || $0 == "/" }.split(separator: "/").map { String($0).removingPercentEncoding ?? String($0) }
+        switch (parts.first, parts.count) {
+        case ("t", 2): self = .worker(id: parts[1], title: title, project: project)
+        case ("pr", 2): self = .pullRequest(id: parts[1], title: title, project: project)
+        case ("inbox", 2): self = .decision(parts[1])
+        case ("p", 4) where parts[2] == "decisions": self = .decision(parts[3])
+        case ("p", 4) where parts[2] == "prs": self = .pullRequest(id: parts[3], title: title, project: parts[1])
+        case ("p", 4) where parts[2] == "a" || parts[2] == "library": self = .artifact(slug: parts[3], title: title, project: parts[1])
+        default: return nil
+        }
+    }
+
+    /// Where what waits on the person is dealt with.
+    init(_ item: AttentionItem) {
+        switch item.kind {
+        case .decision: self = .decision(item.targetId)
+        case .worker: self = .worker(id: item.targetId, title: item.title, project: item.projectId)
+        case .pullRequest: self = .pullRequest(id: item.targetId, title: item.title, project: item.projectId)
+        case .unknown: self = .project(item.projectId)
+        }
+    }
+
+    /// What an activity moment is about, else its Project.
+    init(_ entry: ActivityEntry) {
+        if let d = entry.ref(.decision) {
+            self = .decision(d.id)
+        } else if let pr = entry.ref(.pullRequest), !pr.id.hasPrefix("http") {
+            self = .pullRequest(id: pr.id, title: pr.label, project: entry.projectId)
+        } else if let t = entry.actor.taskId ?? entry.ref(.task)?.id {
+            self = .worker(id: t, title: entry.ref(.task)?.label ?? entry.actor.name ?? "Worker", project: entry.projectId)
+        } else {
+            self = .project(entry.projectId)
+        }
+    }
 }
 
 struct MainView: View {
@@ -46,6 +85,8 @@ extension View {
                 case let .project(id): ProjectView(id: id)
                 case let .worker(id, title, project): WorkerView(id: id, title: title, project: project)
                 case let .decision(id): DecisionView(id: id)
+                case let .artifact(slug, title, project): ArtifactView(slug: slug, title: title, project: project)
+                case let .pullRequest(id, title, project): PullRequestView(id: id, title: title, project: project)
                 }
             }
             .withStatus()

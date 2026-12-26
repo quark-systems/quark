@@ -47,8 +47,27 @@ final class QuarkUITests: XCTestCase {
         app.launchEnvironment["QUARK_TEST_CLOUD"] = cloud
         app.launch()
 
-        see("Index personal notes")
+        // A failed worker opens where it can be started again.
         see("Draw the small widget")
+        shot("02a Needs you, all")
+        find("Draw the small widget").tap()
+        app.buttons["Relaunch"].firstMatch.tap()
+        see("building again")
+        shot("02b Relaunched")
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(find("Draw the small widget").waitForNonExistence(timeout: 10))
+
+        // A PR with a failed check opens where it can be fixed.
+        find("Keep the widget's pictures").tap()
+        see("timed out")
+        shot("02c PR")
+        app.buttons["Ask its worker to fix it"].firstMatch.tap()
+        see("Sent to its worker")
+        shot("02d PR, asked")
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(find("Keep the widget's pictures").waitForNonExistence(timeout: 10))
+
+        see("Index personal notes")
         see("From the Search team")
         shot("02 Needs you")
 
@@ -66,11 +85,26 @@ final class QuarkUITests: XCTestCase {
         see("Atlas Lead")
         shot("04 Projects")
         find("Orchard").tap()
-        see("Opened a pull request")
-        shot("05 Project activity")
-        app.segmentedControls.buttons["Chat"].tap()
+        // The project opens on its coordinator; what the engine told it is in cards.
         see("The calendar now reads")
-        shot("06 Chat")
+        see("2 updates")
+        shot("05 Chat")
+        find("2 steps").tap()
+        see("Read the pull request")
+        shot("05a Its steps")
+        app.buttons["Done"].firstMatch.tap()
+        for _ in 0..<6 where !(find("Harvest plan").exists && find("Harvest plan").isHittable) { app.swipeDown() }
+        see("Harvest plan")
+        see("Project memory updated")
+        shot("06 Chat, cards")
+        find("Harvest plan").tap()
+        see("Both ship together")
+        shot("06a Artifact")
+        app.navigationBars.buttons.firstMatch.tap()
+        app.descendants(matching: .any)["project-needs-you"].firstMatch.tap()
+        see("Drop it now")
+        shot("06b Needs you, over the project")
+        app.buttons["Done"].firstMatch.tap()
         let box = app.descendants(matching: .any)["composer"].firstMatch
         box.tap()
         box.typeText("Merge the sorting one")
@@ -78,6 +112,8 @@ final class QuarkUITests: XCTestCase {
         // The reply arrives over the live connection.
         see("I will tell you when it is done")
         shot("07 Chat, answered")
+        app.segmentedControls.buttons["Activity"].tap()
+        see("Opened a pull request")
         app.segmentedControls.buttons["Workers"].tap()
         see("Sort varieties")
         shot("08 Workers")

@@ -100,9 +100,13 @@ public struct TranscriptItem: Codable, Equatable, Identifiable, Sendable {
     public var text: String
     public var ts: Date?
     public var toolName: String?
+    /// Pairs a result with its call.
+    public var toolCallId: String?
     public var tool: Tool?
     public var isError: Bool
     public var truncated: Bool
+    /// The harness ended its turn here.
+    public var turnEnd: Bool?
     /// The sent message this entry records.
     public var messageId: String?
 }
@@ -136,11 +140,102 @@ public struct Worker: Codable, Equatable, Identifiable, Sendable {
     public var stateNote: String?
     public var harness: String?
     public var model: String?
+    public var branch: String?
     public var pullRequestUrl: String?
     public var clearedAt: Date?
     public var updatedAt: Date?
 
     public var isOver: Bool { state == .done || state == .failed || state == .cancelled }
+
+    /// Whether the engine calls it `name`: its branch is `quark/<name>`.
+    public func isCalled(_ name: String) -> Bool { id == name || branch == name || branch?.hasSuffix("/" + name) == true }
+}
+
+/// A file in a project's library (`GET /v1/projects/{id}/artifacts/{slug}`).
+public struct Artifact: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var slug: String
+    public var title: String
+    /// `doc`, `page`, `diagram`, `image`, `data` or `file`.
+    public var kind: String
+    public var summary: String?
+    public var currentVersion: Int
+    public var fileName: String
+    public var mime: String
+    public var bytes: Int64
+
+    /// The kind in the app's words (app/src/ui/ArtifactCard.tsx).
+    public static func label(_ kind: String) -> String {
+        ["doc": "Document", "page": "Page", "diagram": "Diagram", "image": "Image", "data": "Data"][kind] ?? "File"
+    }
+}
+
+/// A pull request with its checks (`GET /v1/pull-requests/{id}`).
+public struct PullRequest: Codable, Equatable, Identifiable, Sendable {
+    public enum State: String, Codable, Sendable, UnknownDecodable { case open, draft, merged, closed, unknown }
+    public enum Checks: String, Codable, Sendable, UnknownDecodable { case passing, failing, pending, none, unknown }
+
+    public struct Check: Codable, Equatable, Sendable {
+        public enum Status: String, Codable, Sendable, UnknownDecodable { case pending, success, failure, neutral, cancelled, unknown }
+
+        public var name: String
+        public var status: Status
+        /// The forge's own word, such as `timed_out`.
+        public var conclusion: String?
+        public var detailsUrl: String?
+
+        public var isFailed: Bool { status == .failure || status == .cancelled }
+        /// How it went, in the app's words (app/src/prs.ts).
+        public var outcome: String {
+            if let c = conclusion, !c.isEmpty { return c.replacingOccurrences(of: "_", with: " ") }
+            switch status {
+            case .pending: return "running"
+            case .success: return "passed"
+            case .failure: return "failed"
+            case .neutral: return "neutral"
+            case .cancelled: return "cancelled"
+            case .unknown: return ""
+            }
+        }
+    }
+
+    public var id: String
+    public var projectId: String
+    /// The worker that opened it.
+    public var taskId: String?
+    public var url: String
+    public var repo: String
+    public var number: UInt64
+    public var title: String?
+    public var state: State
+    public var baseRef: String?
+    public var mergeable: String?
+    public var checksState: Checks
+    public var checks: [Check]
+
+    public var isOpen: Bool { state == .open || state == .draft }
+    public var hasConflicts: Bool { mergeable == "conflicting" }
+    /// Failed checks first, then running ones, then the rest, by name.
+    public var sortedChecks: [Check] {
+        func rank(_ c: Check) -> Int { c.isFailed ? 0 : c.status == .pending ? 1 : 2 }
+        return checks.sorted { (rank($0), $0.name) < (rank($1), $1.name) }
+    }
+
+    /// What to send to have it fixed; nil when nothing is wrong with it.
+    public var fixRequest: String? {
+        guard isOpen else { return nil }
+        var wrong: [String] = []
+        if checksState == .failing {
+            let failed = sortedChecks.filter(\.isFailed).map { c in
+                "- \(c.name): \(c.outcome)" + (c.detailsUrl.map { " (\($0))" } ?? "")
+            }
+            wrong.append((["These checks fail:"] + failed).joined(separator: "\n"))
+        }
+        if hasConflicts { wrong.append("It has merge conflicts with \(baseRef ?? "its base branch").") }
+        guard !wrong.isEmpty else { return nil }
+        let whose = taskId == nil ? "Have the pull request \(url) fixed." : "Fix your pull request \(url)."
+        return ([whose] + wrong + ["Find the cause, fix it on the same branch and push."]).joined(separator: "\n\n")
+    }
 }
 
 extension QuarkClient {
@@ -150,6 +245,19 @@ extension QuarkClient {
         try await get("/v1/decisions", query: [.init(name: "state", value: "open")])
     }
 
+    /// Every decision of a project, answered ones too.
+    public func decisions(project: String) async throws -> [Decision] {
+        try await get("/v1/decisions", query: [.init(name: "project_id", value: project)])
+    }
+
+    public func artifact(project: String, slug: String) async throws -> Artifact {
+        try await get("/v1/projects/\(Self.segment(project))/artifacts/\(Self.segment(slug))")
+    }
+
+    public func artifactContent(project: String, slug: String, version: Int) async throws -> Data {
+        try await data("GET", "/v1/projects/\(Self.segment(project))/artifacts/\(Self.segment(slug))/versions/\(version)/content", timeout: 60)
+    }
+
     public func decision(_ id: String) async throws -> Decision { try await get("/v1/decisions/\(Self.segment(id))") }
 
     public func workers(project: String) async throws -> [Worker] {
@@ -157,6 +265,13 @@ extension QuarkClient {
     }
 
     public func worker(_ id: String) async throws -> Worker { try await get("/v1/tasks/\(Self.segment(id))") }
+
+    public func pullRequest(_ id: String) async throws -> PullRequest { try await get("/v1/pull-requests/\(Self.segment(id))") }
+
+    /// Closes a pull request without merging it.
+    public func close(pullRequest: String) async throws {
+        try await data("POST", "/v1/pull-requests/\(Self.segment(pullRequest)):close", timeout: 60)
+    }
 
     /// The newest entries, or those after `after`.
     public func conversation(_ of: Conversation, after: Int64? = nil, limit: Int = 200) async throws -> [TranscriptItem] {
@@ -182,6 +297,11 @@ extension QuarkClient {
 
     public func cancel(worker: String) async throws {
         try await data("POST", "/v1/tasks/\(Self.segment(worker)):cancel")
+    }
+
+    /// Starts a worker that stopped again, where it left off.
+    public func relaunch(worker: String) async throws {
+        try await data("POST", "/v1/tasks/\(Self.segment(worker)):relaunch", timeout: 120)
     }
 
     /// Says the app is on screen and in use, so Quark Cloud doesn't put this Quark to sleep.

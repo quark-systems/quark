@@ -2,17 +2,25 @@ import QuarkKit
 import QuarkUI
 import SwiftUI
 
-/// A coordinator's or worker's conversation, and the box to write to it.
+/// A coordinator's or worker's conversation, and the box to write to it: what was said and what
+/// came of it, with the work between folded into a line that opens beside it.
 struct ConversationView: View {
     @Environment(LiveQuark.self) private var live
     let of: Conversation
     @State private var items: [TranscriptItem] = []
     @State private var sent: [SentMessage] = []
     @State private var isRead = false
+    @State private var hasEarlier = false
     @State private var epoch: Int?
     @State private var problem: String?
+    @State private var known = Known()
+    @State private var position = ScrollPosition(edge: .bottom)
+    @State private var isAway = false
 
     init(of: Conversation) { self.of = of }
+
+    /// Entries read at first, and with "Earlier messages": all quarkd gives at once.
+    private static let page = 300, most = 1000
 
     private var key: String {
         switch of {
@@ -35,9 +43,20 @@ struct ConversationView: View {
     }
 
     var body: some View {
+        let turns = Turn.group(items)
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                ForEach(Turn.group(items)) { TurnView(turn: $0) }
+            LazyVStack(alignment: .leading, spacing: 18) {
+                if hasEarlier {
+                    Button("Earlier messages") { Task { await read(earlier: true) } }
+                        .font(.footnote).frame(maxWidth: .infinity)
+                }
+                ForEach(TalkRow.rows(turns)) { row in
+                    if let at = row.breakBefore { TimeBreak(at: at) }
+                    switch row.kind {
+                    case let .quiet(turns): QuietRow(turns: turns, known: known)
+                    case let .turn(t): TurnView(turn: t, isLast: t.id == turns.last?.id, isBrief: isBrief(t, turns), known: known)
+                    }
+                }
                 ForEach(waiting) { m in
                     Bubble(text: m.text) {
                         Text(m.state == .failed ? m.error ?? "It did not arrive." : m.state == .queued ? "Waits for the current turn to end" : "Sending…")
@@ -53,7 +72,20 @@ struct ConversationView: View {
             .frame(maxWidth: .infinity)
         }
         .defaultScrollAnchor(.bottom)
+        .scrollPosition($position)
+        .onScrollGeometryChange(for: Bool.self) { g in
+            g.contentOffset.y + g.containerSize.height < g.contentSize.height - 500
+        } action: { _, away in isAway = away }
         .scrollDismissesKeyboard(.interactively)
+        .overlay(alignment: .bottomTrailing) {
+            if isAway {
+                Button { withAnimation { position.scrollTo(edge: .bottom) } } label: {
+                    Image(systemName: "arrow.down").font(.body.weight(.semibold)).frame(width: 40, height: 40)
+                }
+                .buttonStyle(.plain).background(.regularMaterial, in: .circle).padding(14)
+                .accessibilityLabel("Newest message")
+            }
+        }
         .overlay {
             if items.isEmpty, waiting.isEmpty, !live.outbox.items.contains(where: { $0.out.target == target }) {
                 if let problem {
@@ -66,34 +98,61 @@ struct ConversationView: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            Composer(prompt: prompt) { live.send(target, $0) }
+            Composer(prompt: prompt) {
+                live.send(target, $0)
+                position.scrollTo(edge: .bottom)
+            }
         }
-        .task(id: live.revision(key)) { await read() }
+        .task(id: revision) { await read() }
+    }
+
+    /// A question of the coordinator's is answered in its project, not in its conversation.
+    private var revision: Int {
+        if case let .coordinator(p) = of { return live.revision(key) + live.revision("project:\(p)") }
+        return live.revision(key)
     }
 
     private var prompt: String {
         if case .coordinator = of { return "Message the coordinator" } else { return "Message this worker" }
     }
 
+    /// A worker's first message is its instructions: long, and rarely what one came for.
+    private func isBrief(_ t: Turn, _ all: [Turn]) -> Bool {
+        if case .worker = of { return !hasEarlier && t.id == all.first?.id } else { return false }
+    }
+
     /// The newest entries first time, then what came since.
-    private func read() async {
+    private func read(earlier: Bool = false) async {
         do {
             let client = try await live.client
             let now = live.epoch
             if epoch != now {
                 items = []
                 sent = []
+                known = Known()
                 epoch = now
             }
-            var more = true
-            while more {
-                let last = items.last?.id
-                let page = try await client.conversation(of, after: last)
+            if items.isEmpty || earlier {
+                let page = try await client.conversation(of, limit: earlier ? Self.most : Self.page)
                 if Task.isCancelled { return }
-                items += page.filter { $0.id > last ?? .min }
-                more = last != nil && page.count == 200
+                items = page
+                hasEarlier = !earlier && page.count == Self.page
+            } else {
+                var more = true
+                while more {
+                    let last = items.last?.id ?? 0
+                    let page = try await client.conversation(of, after: last)
+                    if Task.isCancelled { return }
+                    items += page.filter { $0.id > last }
+                    more = page.count == 200
+                }
             }
-            if case let .coordinator(p) = of { sent = (try? await client.sentMessages(project: p)) ?? [] }
+            if case let .coordinator(p) = of {
+                sent = (try? await client.sentMessages(project: p)) ?? []
+                var next = known
+                await next.read(client, project: p, for: Turn.group(items))
+                known = next
+            }
             isRead = true
             problem = nil
         } catch {
@@ -102,83 +161,7 @@ struct ConversationView: View {
     }
 }
 
-/// What the conversation shows as one thing: a message, or a run of an agent's steps.
-struct Turn: Identifiable, Equatable {
-    enum Kind: Equatable { case said(TranscriptItem), steps([TranscriptItem]) }
-    var kind: Kind
-    var id: Int64 {
-        switch kind {
-        case let .said(i): return i.id
-        case let .steps(s): return s[0].id
-        }
-    }
-
-    static func group(_ items: [TranscriptItem]) -> [Turn] {
-        var out: [Turn] = []
-        for i in items {
-            switch i.role {
-            case .user, .assistant:
-                if !i.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { out.append(Turn(kind: .said(i))) }
-            case .toolCall, .thinking, .compaction:
-                if case let .steps(s) = out.last?.kind { out[out.count - 1].kind = .steps(s + [i]) } else { out.append(Turn(kind: .steps([i]))) }
-            // A step's output stays on the computer; the step says what it did.
-            case .toolResult, .compactionSummary, .unknown: break
-            }
-        }
-        return out
-    }
-}
-
-private struct TurnView: View {
-    let turn: Turn
-    @State private var isOpen = false
-
-    var body: some View {
-        switch turn.kind {
-        case let .said(i):
-            if i.role == .user { Bubble(text: i.text) { EmptyView() } } else { Prose(text: i.text) }
-        case let .steps(steps):
-            DisclosureGroup(isExpanded: $isOpen) {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(steps) { Text($0.step).lineLimit(4).frame(maxWidth: .infinity, alignment: .leading) }
-                }
-                .padding(.top, 6)
-            } label: {
-                Text(steps.count == 1 ? steps[0].step : "\(steps.count) steps · \(steps[steps.count - 1].step)").lineLimit(1)
-            }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-        }
-    }
-}
-
-extension TranscriptItem {
-    var step: String {
-        switch role {
-        case .thinking: return text.isEmpty ? "Thinking" : text
-        case .compaction: return "Made room in its memory"
-        default: return tool?.title ?? toolName ?? "A step"
-        }
-    }
-}
-
-private struct Bubble<Footer: View>: View {
-    let text: String
-    @ViewBuilder var footer: Footer
-
-    var body: some View {
-        VStack(alignment: .trailing, spacing: 4) {
-            Text(Prose.inline(text)).textSelection(.enabled)
-                .padding(.horizontal, 14).padding(.vertical, 10)
-                .background(.blue.opacity(0.18), in: .rect(cornerRadius: 18))
-            footer.font(.footnote)
-        }
-        .frame(maxWidth: .infinity, alignment: .trailing)
-        .padding(.leading, 48)
-    }
-}
-
-/// One worker: its conversation, and stopping it.
+/// One worker: its conversation, stopping it, and starting it again.
 struct WorkerView: View {
     @Environment(LiveQuark.self) private var live
     let id: String
@@ -187,6 +170,7 @@ struct WorkerView: View {
     @State private var worker: Worker?
     @State private var problem: String?
     @State private var isCancelling = false
+    @State private var isRelaunching = false
 
     var body: some View {
         ConversationView(of: .worker(id))
@@ -198,10 +182,19 @@ struct WorkerView: View {
                         if let w = worker {
                             Text("·")
                             ToneDot(tone: w.tone)
-                            Text([w.state.label, w.stateNote].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")).lineLimit(1)
+                            Text(w.state.label).lineLimit(1)
                         }
                     }
                     .font(.footnote).foregroundStyle(.secondary)
+                    if let note = worker?.stateNote, !note.isEmpty {
+                        Text(Prose.inline(note)).font(.footnote).foregroundStyle(.secondary).lineLimit(isStopped ? 6 : 1)
+                    }
+                    if isStopped {
+                        Button { relaunch() } label: {
+                            if isRelaunching { ProgressView().controlSize(.small) } else { Label("Relaunch", systemImage: "arrow.clockwise") }
+                        }
+                        .buttonStyle(.bordered).tint(.purple).disabled(isRelaunching || live.phase != .live)
+                    }
                     if let problem { Text(problem).font(.footnote).foregroundStyle(.red) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -228,13 +221,29 @@ struct WorkerView: View {
                 Button("Cancel worker", role: .destructive) { act { try await $0.cancel(worker: id) } }
                 Button("Keep it", role: .cancel) {}
             } message: {
-                Text("It stops. Its working copy is kept, and Relaunch on a computer picks it up again.")
+                Text("It stops. Its working copy is kept, and Relaunch picks it up again.")
             }
             .task(id: live.revision("project:\(project)")) { worker = (try? await live.client.worker(id)) ?? worker }
     }
 
     /// Stopping something needs it to be running now, so it never waits for a wake.
     private var canStop: Bool { live.phase == .live && worker.map { !$0.isOver } == true }
+
+    /// It waits for someone: a message or starting it again.
+    private var isStopped: Bool { worker.map { $0.state == .failed || $0.state == .blocked || $0.state == .cancelled } == true }
+
+    private func relaunch() {
+        problem = nil
+        isRelaunching = true
+        Task {
+            do {
+                let client = try await live.client
+                try await client.relaunch(worker: id)
+                worker = (try? await client.worker(id)) ?? worker
+            } catch { problem = error.localizedDescription }
+            isRelaunching = false
+        }
+    }
 
     private func act(_ f: @escaping (QuarkClient) async throws -> Void) {
         problem = nil

@@ -32,6 +32,9 @@ CI (`.github/workflows/ios.yml`) runs them on an iPhone and an iPad and keeps th
 - **Sleep.** Reading never wakes a sleeping Quark; its Projects' states come from Quark Cloud
   meanwhile. **Wake**, an answer and a message do. The app says it is in use only while it is on
   screen and was touched in the last 10 minutes.
+- **Conversations.** `Turn` (QuarkKit) folds what an agent did between two messages into one line, which opens over
+  the conversation. `EngineEvent` and `Made` read what the engine sent and what the coordinator made, as the desktop
+  app's `components/transcript` does; a new kind of engine message needs both.
 - **Sending.** `Outbox` keeps answers and messages on disk until they arrive, sending each with an
   `Idempotency-Key`. What can't be delivered stays, with the reason.
 - What was last read is kept on the device, unreadable while it is locked.

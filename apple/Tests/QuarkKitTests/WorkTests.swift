@@ -52,6 +52,29 @@ final class WorkTests: XCTestCase {
         XCTAssertEqual(r.value(forHTTPHeaderField: "authorization"), "Bearer secret")
     }
 
+    func testAFixRequestNamesWhatIsWrongWithAPullRequest() throws {
+        func read(_ more: String) throws -> PullRequest {
+            try JSONDecoder.quark.decode(PullRequest.self, from: Data(#"""
+            {"id":"pr_1","project_id":"prj_1","url":"https://example.com/pull/7","repo":"acme/orchard","number":7,"base_ref":"main",
+             "checks":[{"name":"lint","status":"success"},{"name":"test","status":"failure","conclusion":"timed_out","details_url":"https://example.com/run/1"}],
+            """#.utf8 + Data(more.utf8)))
+        }
+        let red = try read(#""task_id":"tsk_1","state":"open","mergeable":"conflicting","checks_state":"failing"}"#)
+        XCTAssertEqual(red.sortedChecks.map(\.name), ["test", "lint"])
+        XCTAssertEqual(red.fixRequest, """
+        Fix your pull request https://example.com/pull/7.
+
+        These checks fail:
+        - test: timed out (https://example.com/run/1)
+
+        It has merge conflicts with main.
+
+        Find the cause, fix it on the same branch and push.
+        """)
+        XCTAssertNil(try read(#""state":"open","mergeable":"mergeable","checks_state":"passing"}"#).fixRequest)
+        XCTAssertNil(try read(#""state":"merged","mergeable":"unknown","checks_state":"failing"}"#).fixRequest)
+    }
+
     func testDecodesADecisionWithTheRecommendedOptionFirst() throws {
         let d = try JSONDecoder.quark.decode(Decision.self, from: Data(#"""
         {"id":"dec_1","number":12,"project_id":"prj_1","question":"Which store?","state":"open","opened_at":"2026-12-24T10:00:00Z",

@@ -21,7 +21,8 @@ permissions:
 jobs:
   testflight:
     if: github.ref == 'refs/heads/main'
-    runs-on: macos-26
+    # Intel: GitHub has too few Apple silicon runners, and cancels a job that gets none in 15 minutes.
+    runs-on: macos-26-intel
     timeout-minutes: 45
     environment: release
     steps:

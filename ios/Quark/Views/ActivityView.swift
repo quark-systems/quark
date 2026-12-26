@@ -70,13 +70,7 @@ private struct ActivityRow: View {
     let entry: ActivityEntry
     let showsProject: Bool
 
-    private var place: Place {
-        if let d = entry.ref(.decision) { return .decision(d.id) }
-        if let t = entry.actor.taskId ?? entry.ref(.task)?.id {
-            return .worker(id: t, title: entry.ref(.task)?.label ?? entry.actor.name ?? "Worker", project: entry.projectId)
-        }
-        return .project(entry.projectId)
-    }
+    private var place: Place { Place(entry) }
 
     var body: some View {
         if showsProject || place != .project(entry.projectId) {

@@ -25,6 +25,7 @@ jobs:
         device: [iPhone 17, iPad]
     name: ${{ matrix.device }}
     # iOS 26's SDK needs Xcode 26.
+    # Not macos-26-intel: its simulators are too slow to drive.
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -66,7 +67,8 @@ jobs:
   device:
     # Release, unsigned: what an archive compiles.
     name: Build for a device
-    runs-on: macos-26
+    # Intel: GitHub has too few Apple silicon runners, and cancels a job that gets none in 15 minutes.
+    runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
