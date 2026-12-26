@@ -24,20 +24,31 @@ case $endpoint in
   */git/commits/*)
     printf '%s' "$HEAD_TREE" ;;
   *"/actions/workflows/ci.yml/runs?head_sha="*)
+    # Strict: only the exact full id of the head or the parent answers;
+    # anything else (a "<sha>^1" sent literally, a short id) is an
+    # unknown commit and fails, as GitHub would.
     case $endpoint in
-      *head_sha="$HEAD_SHA"*)
+      *head_sha="$HEAD_SHA"\&per_page=*)
         if [ "$HEAD_RUN_STATUS" = completed ] && [ "$HEAD_RUN_CONCLUSION" = success ]; then
           printf '1'
         fi ;;
-      *)
+      *head_sha="$PARENT_SHA"\&per_page=*)
         [ "${FAKE_GH_FAIL_PARENT:-}" = "1" ] && exit 1
-        # Newest finished run's conclusion, or "none" when there is
-        # none finished; failure only when that one failed.
-        case $PARENT_RUNS_JSON in
-          *'"status":"completed","conclusion":"failure"'*) printf 'failure' ;;
-          *'"status":"completed"'*) printf 'other' ;;
-          *) printf 'none' ;;
-        esac ;;
+        # The newest finished run that was not cancelled, in list
+        # order: failure, timed_out and startup_failure are failures.
+        for pair in $(printf '%s' "$PARENT_RUNS_JSON" \
+          | grep -o '"status":"[^"]*","conclusion":[^,}]*'); do
+          case $pair in
+            '"status":"completed","conclusion":"cancelled"') ;;
+            '"status":"completed","conclusion":"failure"'| \
+            '"status":"completed","conclusion":"timed_out"'| \
+            '"status":"completed","conclusion":"startup_failure"')
+              printf 'failure'; exit 0 ;;
+            '"status":"completed",'*) printf 'other'; exit 0 ;;
+          esac
+        done
+        printf 'none' ;;
+      *) exit 1 ;;
     esac ;;
   */actions/runs/*/jobs*)
     printf 'ok' ;;
@@ -65,6 +76,7 @@ setup_repo() {
   git checkout -q main
   git merge -q --no-ff feature -m "Merge pull request #1"
   GITHUB_SHA=$(git rev-parse HEAD)
+  PARENT_SHA=$(git rev-parse "$GITHUB_SHA^1")
   HEAD_TREE=$(git rev-parse "$HEAD_SHA^{tree}")
 }
 
@@ -74,7 +86,7 @@ expect() {
   want=$1; label=$2; shift 2
   setup_repo
   got=$(cd "$TMP/repo" && env PATH="$BIN:$PATH" GITHUB_SHA="$GITHUB_SHA" GITHUB_REPOSITORY=o/r \
-    HEAD_SHA="$HEAD_SHA" HEAD_TREE="$HEAD_TREE" \
+    HEAD_SHA="$HEAD_SHA" PARENT_SHA="$PARENT_SHA" HEAD_TREE="$HEAD_TREE" \
     HEAD_RUN_STATUS=${HEAD_RUN_STATUS:-completed} \
     HEAD_RUN_CONCLUSION=${HEAD_RUN_CONCLUSION:-success} \
     PARENT_RUNS_JSON=${PARENT_RUNS_JSON:-'{"workflow_runs":[]}'} \
@@ -97,6 +109,14 @@ expect skip "parent only cancelled and unfinished runs" \
 expect run "parent API call fails" FAKE_GH_FAIL_PARENT=1
 expect skip "parent's newest finished run succeeded" \
   PARENT_RUNS_JSON='{"workflow_runs":[{"id":1,"status":"completed","conclusion":"success"}]}'
+expect run "a cancelled run after a failure does not hide it" \
+  PARENT_RUNS_JSON='{"workflow_runs":[{"id":2,"status":"completed","conclusion":"cancelled"},{"id":1,"status":"completed","conclusion":"failure"}]}'
+expect run "parent's newest finished run timed out" \
+  PARENT_RUNS_JSON='{"workflow_runs":[{"id":1,"status":"completed","conclusion":"timed_out"}]}'
+expect run "parent's newest finished run had a startup failure" \
+  PARENT_RUNS_JSON='{"workflow_runs":[{"id":1,"status":"completed","conclusion":"startup_failure"}]}'
+expect skip "a failure behind a newer success does not run" \
+  PARENT_RUNS_JSON='{"workflow_runs":[{"id":2,"status":"completed","conclusion":"success"},{"id":1,"status":"completed","conclusion":"failure"}]}'
 # The head itself must be green.
 expect run "head run failed" HEAD_RUN_CONCLUSION=failure
 
