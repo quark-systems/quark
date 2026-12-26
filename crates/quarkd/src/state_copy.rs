@@ -1191,9 +1191,25 @@ mod tests {
                 }
             });
             let _stop = Stop(stop);
+            // A save with nothing committed since the last one is right to
+            // say `Packed::Nothing`; wait for a new commit first, so each
+            // round has a change to find. One deadline for all rounds.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut seen = writes.load(std::sync::atomic::Ordering::Relaxed);
             for round in 0..8 {
+                while writes.load(std::sync::atomic::Ordering::Relaxed) <= seen {
+                    assert!(
+                        Instant::now() < deadline,
+                        "round {round}: no new commit in 30s (last seen {seen})"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
                 let before = writes.load(std::sync::atomic::Ordering::Relaxed);
-                assert!(matches!(e.save(), Packed::Part(_)));
+                assert!(
+                    matches!(e.save(), Packed::Part(_)),
+                    "round {round}: a commit since the last save ({seen} -> {before}) was not packed"
+                );
+                seen = writes.load(std::sync::atomic::Ordering::Relaxed);
                 let copy = Env::new();
                 copy.restore_from(&e.parts, e.had.unwrap()).unwrap();
                 let c = rusqlite::Connection::open(copy.root().join(".quark/quark.db")).unwrap();
@@ -1261,6 +1277,7 @@ mod tests {
                 "{args:?}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+            out
         };
         fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q"]);
@@ -1278,9 +1295,34 @@ mod tests {
                 }
             });
             let _stop = Stop(&stop);
+            // As with the database above: a save with no new commit since
+            // the last one may say `Packed::Nothing` and add no part, so
+            // wait for a new head before each save after the first (the
+            // first packs the initial commit whole, whatever the writer
+            // has done). One deadline for all saves.
+            let head = || {
+                String::from_utf8_lossy(&git(&repo, &["rev-parse", "HEAD"]).stdout)
+                    .trim()
+                    .to_string()
+            };
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut seen = head();
             let copies: Vec<_> = (0..6)
-                .map(|_| {
-                    e.save();
+                .map(|round| {
+                    if round > 0 {
+                        while head() == seen {
+                            assert!(
+                                Instant::now() < deadline,
+                                "no new commit in 30s (head still {seen})"
+                            );
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    assert!(
+                        matches!(e.save(), Packed::Part(_)),
+                        "round {round}: a commit since the last save was not packed"
+                    );
+                    seen = head();
                     (e.parts.clone(), e.had.unwrap())
                 })
                 .collect();
