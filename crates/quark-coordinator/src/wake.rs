@@ -372,6 +372,7 @@ mod tests {
             generation: "g1".into(),
             via: Transport::Mcp,
             message,
+            file: None,
         };
         ev(
             seq,

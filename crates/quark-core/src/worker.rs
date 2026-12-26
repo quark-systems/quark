@@ -189,6 +189,18 @@ pub enum Transport {
     Screen,
 }
 
+/// Where a status-file line ends in its file: the file's identity (device
+/// and inode) and the byte just past the line. A delivery records the
+/// same pair for the file as it stood when the message was typed, so a
+/// line at or below that length in the same file was already there before
+/// the message was typed and never answers it, however late it is polled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusMark {
+    pub identity: String,
+    /// Byte just past the line (or, at delivery, the file's length).
+    pub len: u64,
+}
+
 /// Payload of a worker event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerEnvelope {
@@ -198,6 +210,11 @@ pub struct WorkerEnvelope {
     pub generation: String,
     pub via: Transport,
     pub message: WorkerMessage,
+    /// Where a `File` message's line ends in the status file; `None` for
+    /// other transports and for status files whose identity could not be
+    /// read. Older events leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<StatusMark>,
 }
 
 /// Receives worker messages from any transport and records them.

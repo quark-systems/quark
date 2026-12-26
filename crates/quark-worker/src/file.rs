@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use quark_core::worker::{Transport, WorkerMessage};
+use quark_core::worker::{StatusMark, Transport, WorkerMessage};
 use quark_core::{CoreError, EventId, Result};
 use uuid::Uuid;
 
@@ -451,6 +451,16 @@ impl StatusFile {
         self.poll_read(read, recorder).await
     }
 
+    /// The file as it stands now: identity and length. `None` when it is
+    /// missing or its identity cannot be read.
+    pub fn mark(&self) -> Option<StatusMark> {
+        let md = std::fs::metadata(&self.path).ok()?;
+        Some(StatusMark {
+            identity: identity_of(&md)?,
+            len: md.len(),
+        })
+    }
+
     /// The file's path, as the worker writes it.
     pub fn path(&self) -> &Path {
         &self.path
@@ -458,10 +468,12 @@ impl StatusFile {
 
     /// As [`StatusFile::poll`], with the file read elsewhere (such as on a
     /// worker host): `start` is where `bytes` begin, from
-    /// [`StatusFile::offset`] or `0` when the file was replaced.
+    /// [`StatusFile::offset`] or `0` when the file was replaced, and
+    /// `identity` names that file (`None` when it could not be read, so
+    /// lines then carry no position and answer as before).
     pub async fn poll_read(
         &mut self,
-        (start, bytes): (u64, Vec<u8>),
+        (start, bytes, identity): (u64, Vec<u8>, Option<String>),
         recorder: &Recorder,
     ) -> Result<Polled> {
         self.offset = start;
@@ -475,10 +487,17 @@ impl StatusFile {
                 Ok(None) => {}
                 Ok(Some(message)) => {
                     let id = line_id(&self.who, at, raw);
-                    match recorder
-                        .receive_as(id, self.who.envelope(Transport::File, message))
-                        .await
-                    {
+                    // The line's end in the file as read: at or below a
+                    // delivery's mark means it was already there when the
+                    // message was typed.
+                    let mut envelope = self.who.envelope(Transport::File, message);
+                    if let Some(identity) = &identity {
+                        envelope.file = Some(StatusMark {
+                            identity: identity.clone(),
+                            len: at + end as u64 + 1,
+                        });
+                    }
+                    match recorder.receive_as(id, envelope).await {
                         Ok(_) => polled.recorded += 1,
                         Err(CoreError::Refused(_)) => {
                             polled.recorded += 1;
@@ -503,21 +522,26 @@ impl StatusFile {
         Ok(polled)
     }
 
-    /// Where reading starts and the bytes from there to the end.
-    fn read_new(&self) -> Result<(u64, Vec<u8>)> {
+    /// Where reading starts, the bytes from there to the end, and the
+    /// file's identity.
+    fn read_new(&self) -> Result<(u64, Vec<u8>, Option<String>)> {
         let mut file = match std::fs::File::open(&self.path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, Vec::new())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, Vec::new(), None)),
             Err(e) => return Err(io(&self.path, e)),
         };
-        let len = file.metadata().map_err(|e| io(&self.path, e))?.len();
-        let start = if len < self.offset { 0 } else { self.offset };
+        let md = file.metadata().map_err(|e| io(&self.path, e))?;
+        let start = if md.len() < self.offset {
+            0
+        } else {
+            self.offset
+        };
         file.seek(SeekFrom::Start(start))
             .map_err(|e| io(&self.path, e))?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .map_err(|e| io(&self.path, e))?;
-        Ok((start, bytes))
+        Ok((start, bytes, identity_of(&md)))
     }
 
     /// Polls every `every` until the worker is replaced or the task is gone.
@@ -541,6 +565,19 @@ impl StatusFile {
             }
         })
     }
+}
+
+/// A file's identity, device and inode: a replaced file has a new one,
+/// a cut-in-place file keeps its own.
+#[cfg(unix)]
+fn identity_of(md: &std::fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    Some(format!("{}:{}", md.dev(), md.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity_of(_md: &std::fs::Metadata) -> Option<String> {
+    None
 }
 
 fn io(path: &std::path::Path, e: std::io::Error) -> CoreError {

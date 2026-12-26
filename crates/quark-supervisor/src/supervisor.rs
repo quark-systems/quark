@@ -659,6 +659,12 @@ type Key = (ProjectId, TaskId);
 /// Called with the tasks a supervision pass recovered.
 pub type RecoveredHook = Arc<dyn Fn(&[TaskId]) + Send + Sync>;
 
+/// Called with a generation's status file after a steering message has
+/// been typed into its session and before its delivery is recorded, so a
+/// test can write a line into the gap the delivery's mark must cover.
+/// Production supervisors set none.
+pub type BeforeDeliveredHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
 pub struct Supervisor {
     log: Arc<dyn EventLog>,
     ledger: TaskLedger,
@@ -713,6 +719,7 @@ pub struct Supervisor {
     /// Notified with the tasks a pass recovered, so the daemon can
     /// name them (e.g. in a kill notice).
     recovered_hook: Option<RecoveredHook>,
+    before_delivered: Option<BeforeDeliveredHook>,
 }
 
 /// How often a done task whose worktree was kept (it held work that had not
@@ -779,6 +786,7 @@ impl Supervisor {
             warm_backoff_after: WARM_BACKOFF,
             handling: tokio::sync::Mutex::new(handled),
             recovered_hook: None,
+            before_delivered: None,
         })
     }
 
@@ -821,6 +829,7 @@ impl Supervisor {
                 key: None,
                 pull_requests: Vec::new(),
             },
+            file: None,
         };
         if let Err(e) = self.recorder.receive(envelope).await {
             tracing::warn!(task = %env.task, error = %e, "could not record that the unpushed check was not made");
@@ -1004,6 +1013,14 @@ impl Supervisor {
     /// relaunched after an exit.
     pub fn with_recovered_hook(mut self, hook: RecoveredHook) -> Self {
         self.recovered_hook = Some(hook);
+        self
+    }
+
+    /// Called with a status file after a steering message is typed and
+    /// before its delivery is recorded. Tests use it to write a line into
+    /// that gap; a supervisor in production leaves it unset.
+    pub fn with_before_delivered_hook(mut self, hook: BeforeDeliveredHook) -> Self {
+        self.before_delivered = Some(hook);
         self
     }
 
@@ -1805,6 +1822,10 @@ impl Supervisor {
                 SupervisorEvent::Delivered {
                     id: s.id,
                     generation: generation.clone(),
+                    // In the brief of a new generation: its status file
+                    // starts empty with it, so there is no earlier file
+                    // state to guard against.
+                    mark: None,
                 },
             )
             .await?;
@@ -2362,12 +2383,29 @@ impl Supervisor {
                 tracing::info!(%task, error = %e, "steering message waits for the next worker");
                 break;
             }
+            // The mark is taken after typing, before the record: a line
+            // already in the file then was there before the record, and
+            // the fleet will not take it for a reaction to this message,
+            // however late it is polled. A line written after typing but
+            // before this mark is likewise held until a later line past
+            // the mark (or a report through another transport) arrives.
+            if let Some(hook) = &self.before_delivered {
+                hook(&g.status_file());
+            }
+            let mark = self
+                .status_mark(
+                    &(project.clone(), task.clone()),
+                    &g,
+                    w.assignment.host.clone(),
+                )
+                .await;
             self.record(
                 project,
                 task,
                 SupervisorEvent::Delivered {
                     id: s.id.clone(),
                     generation: g.id.clone(),
+                    mark,
                 },
             )
             .await?;
@@ -3213,6 +3251,32 @@ impl Supervisor {
         }
     }
 
+    /// The status file as it stands now, for a delivery's mark: this
+    /// machine's file from the watch, a worker host's through its place.
+    /// `None` when it cannot be read, which leaves the delivery to the
+    /// sequence guard alone.
+    async fn status_mark(
+        &self,
+        key: &Key,
+        g: &Generation,
+        host: Option<HostId>,
+    ) -> Option<quark_core::worker::StatusMark> {
+        match host {
+            None => self
+                .watches
+                .lock()
+                .unwrap()
+                .get(key)
+                .filter(|w| w.generation == g.id)
+                .map(|w| w.status.mark())
+                .unwrap_or(None),
+            Some(h) => match self.hosts.as_ref().and_then(|w| w.connected(&h)) {
+                Some(place) => place.file_mark(&g.status_file()).await.ok().flatten(),
+                None => None,
+            },
+        }
+    }
+
     /// Poll one worker's status file, recording every complete line past
     /// its cursor and remembering the new offset.
     async fn poll_status_file(
@@ -3242,7 +3306,7 @@ impl Supervisor {
                 let Some(place) = self.hosts.as_ref().and_then(|w| w.connected(&h)) else {
                     return;
                 };
-                match place.read_from(status.path(), before).await {
+                match place.read_from_marked(status.path(), before).await {
                     Ok(read) => status.poll_read(read, &self.recorder).await,
                     Err(e) => Err(e),
                 }

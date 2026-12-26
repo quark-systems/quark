@@ -73,6 +73,26 @@ pub trait HostPlace: Send + Sync {
     /// replaced). A missing file is empty.
     async fn read_from(&self, path: &Path, offset: u64) -> Result<(u64, Vec<u8>)>;
 
+    /// As [`HostPlace::read_from`], with the file's identity when it can be
+    /// read, so a status-file line carries its position in the file.
+    /// `None` identity when it cannot: lines then answer as before.
+    async fn read_from_marked(
+        &self,
+        path: &Path,
+        offset: u64,
+    ) -> Result<(u64, Vec<u8>, Option<String>)> {
+        let (start, bytes) = self.read_from(path, offset).await?;
+        Ok((start, bytes, None))
+    }
+
+    /// The file's identity and length as it stands now, when they can be
+    /// read: the mark a delivery records for it. `None` when they cannot
+    /// be read (missing file, older relay): delivery then records no
+    /// mark and status-file lines answer as before.
+    async fn file_mark(&self, _path: &Path) -> Result<Option<quark_core::worker::StatusMark>> {
+        Ok(None)
+    }
+
     /// Remove `path` on the host; absent is fine.
     async fn remove(&self, path: &Path) -> Result<()>;
 

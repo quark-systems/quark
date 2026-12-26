@@ -688,6 +688,26 @@ const READ_FROM: &str = r#"f=$1; o=$2; [ -f "$f" ] || { echo 0; exit 0; }; n=$(w
 /// [`READ_FROM`] with at most `$3` bytes; a missing file fails.
 const READ_LOG: &str = r#"f=$1; o=$2; n=$(wc -c < "$f") || exit 1; [ "$n" -lt "$o" ] && o=0; echo "$o"; tail -c +"$((o + 1))" "$f" | head -c "$3""#;
 
+/// [`READ_FROM`] with the file's identity on a first line, then where
+/// reading starts, then the bytes. A missing file prints `0` for both.
+const READ_FROM_MARKED: &str = r#"f=$1; o=$2; if [ -f "$f" ]; then stat -c '%d:%i' "$f" 2>/dev/null || echo unknown; else echo missing; fi; n=$(wc -c < "$f" 2>/dev/null || echo 0); [ "$n" -lt "$o" ] && o=0; echo "$o"; [ -f "$f" ] && tail -c +"$((o + 1))" "$f""#;
+
+fn parse_read_from_marked(out: &[u8]) -> Option<(u64, Vec<u8>, Option<String>)> {
+    let first = out.iter().position(|b| *b == b'\n')?;
+    let identity = std::str::from_utf8(&out[..first]).ok()?.trim();
+    let rest = &out[first + 1..];
+    let nl = rest.iter().position(|b| *b == b'\n')?;
+    let start = std::str::from_utf8(&rest[..nl]).ok()?.trim().parse().ok()?;
+    Some((
+        start,
+        rest[nl + 1..].to_vec(),
+        match identity {
+            "missing" | "unknown" => None,
+            other => Some(other.to_string()),
+        },
+    ))
+}
+
 fn parse_read_from(out: &[u8]) -> Option<(u64, Vec<u8>)> {
     let nl = out.iter().position(|b| *b == b'\n')?;
     let start = std::str::from_utf8(&out[..nl]).ok()?.trim().parse().ok()?;
@@ -881,6 +901,50 @@ impl quark_supervisor::HostPlace for Place {
             .check(&format!("reading {path}"))?;
         parse_read_from(&out.stdout)
             .ok_or_else(|| CoreError::Backend(format!("reading {path}: unexpected output")))
+    }
+
+    async fn read_from_marked(
+        &self,
+        path: &Path,
+        offset: u64,
+    ) -> quark_core::Result<(u64, Vec<u8>, Option<String>)> {
+        let path = path.to_string_lossy().into_owned();
+        let out = self
+            .exec
+            .run(&Cmd::sh(
+                READ_FROM_MARKED,
+                [path.clone(), offset.to_string()],
+            ))
+            .await?
+            .check(&format!("reading {path}"))?;
+        parse_read_from_marked(&out.stdout)
+            .ok_or_else(|| CoreError::Backend(format!("reading {path}: unexpected output")))
+    }
+
+    async fn file_mark(
+        &self,
+        path: &Path,
+    ) -> quark_core::Result<Option<quark_core::worker::StatusMark>> {
+        let path = path.to_string_lossy().into_owned();
+        let out = self
+            .exec
+            .run(&Cmd::sh(
+                "stat -c '%d:%i %s' \"$1\" 2>/dev/null",
+                [path.clone()],
+            ))
+            .await?;
+        if !out.success() {
+            return Ok(None);
+        }
+        let stdout = out.stdout_str();
+        let mut parts = stdout.split_whitespace();
+        Ok(parts
+            .next()
+            .zip(parts.next().and_then(|s| s.parse().ok()))
+            .map(|(identity, len)| quark_core::worker::StatusMark {
+                identity: identity.into(),
+                len,
+            }))
     }
 
     async fn remove(&self, path: &Path) -> quark_core::Result<()> {
@@ -3220,6 +3284,28 @@ exit = "/exit"
         // Shorter than the offset: replaced, read from the start.
         std::fs::write(&f, "x\n").unwrap();
         assert_eq!(read(19).await, (0, b"x\n".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn status_files_read_marked_with_the_file_identity() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("status");
+        let exec = LocalRuntime::new(crate::host());
+        let read = |offset: u64| {
+            let cmd = Cmd::sh(
+                READ_FROM_MARKED,
+                [f.to_string_lossy().into_owned(), offset.to_string()],
+            );
+            let exec = &exec;
+            async move { parse_read_from_marked(&exec.run(&cmd).await.unwrap().stdout).unwrap() }
+        };
+        assert_eq!(read(0).await, (0, Vec::new(), None));
+        std::fs::write(&f, "working: a\ndone: b\n").unwrap();
+        let (start, bytes, identity) = read(11).await;
+        assert_eq!((start, bytes), (11, b"done: b\n".to_vec()));
+        assert!(identity.is_some());
+        // A missing file names no identity.
+        assert_eq!(read(0).await.2, identity);
     }
 
     #[tokio::test]

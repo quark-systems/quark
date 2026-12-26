@@ -171,6 +171,7 @@ impl Rig {
             generation: "g1".into(),
             via: Transport::Mcp,
             message,
+            file: None,
         };
         self.log
             .append(
