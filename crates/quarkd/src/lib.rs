@@ -644,6 +644,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                         hosted,
                         memory: memory.clone(),
                         github_connect_url: config.github_connect_url(),
+                        places: native.as_ref().map(|n| n.places.clone()),
                     })
                     .with_issues(
                         issues::Issues::new(beads.clone(), store.clone(), layout.home.clone())

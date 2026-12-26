@@ -1981,6 +1981,71 @@ async fn a_parked_worker_whose_host_lost_its_worktree_wakes_in_it_restored() {
 }
 
 #[tokio::test]
+async fn losing_its_host_again_and_again_does_not_fail_a_worker() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: env.dir.path().join("there"),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let wt = sup.spawn(req).await.unwrap().worktree.unwrap().path;
+    // More often than a worker that ends by itself is started again.
+    for n in 1..=4 {
+        let g = sup.task(&p, &t).unwrap().1.current.unwrap();
+        pty.kill(&g.session).await.unwrap();
+        std::fs::remove_dir_all(&wt).unwrap();
+        eventually("relaunched", async || {
+            sup.tick().await.unwrap();
+            sup.task(&p, &t).unwrap().1.current.unwrap().id != g.id
+        })
+        .await;
+        let (record, w) = sup.task(&p, &t).unwrap();
+        assert_eq!(record.state, TaskState::Running);
+        assert_eq!((w.host_losses, w.recoveries), (n, 0));
+        assert!(wt.is_dir(), "its worktree is taken again");
+    }
+}
+
+#[tokio::test]
+async fn a_worker_in_review_lost_with_its_host_is_woken_by_a_message() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: env.dir.path().join("there"),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    pty.kill(&first.session).await.unwrap();
+    eventually("parked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    sup.steer(&p, &t, "fix the conflict").await.unwrap();
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_ne!(woken.id, first.id);
+    assert_eq!(woken.cause, Cause::Wake);
+}
+
+#[tokio::test]
 async fn opening_a_parked_workers_terminal_wakes_it_to_wait() {
     let env = Env::new();
     let sup = parking(&env, true).await;

@@ -64,6 +64,22 @@ fn lost_worktree(w: &Worker, code: Option<i32>) -> bool {
     w.assignment.host.is_some() && code == Some(crate::hosts::NO_WORKTREE)
 }
 
+/// Whether a worker ended because what it ran on went away, not because of
+/// anything it did: its session is gone without an exit code (the host
+/// crashed or restarted), or its worktree was not there.
+fn lost(w: &Worker, code: Option<i32>) -> bool {
+    code.is_none() || lost_worktree(w, code)
+}
+
+/// A worker's worktree on a worker host ([`Supervisor::worktrees_on`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostWorktree {
+    pub task: TaskId,
+    pub path: PathBuf,
+    /// When its worker's last turn ended, while it is not in one.
+    pub rested_at: Option<SystemTime>,
+}
+
 /// How a generation ended, for [`Supervisor::recover_worker`]: its exit
 /// `code`, the screen it showed when it ended (`None` when the session
 /// was already gone and no screen could be read), and the previous
@@ -115,6 +131,11 @@ pub struct Config {
     /// Times in a row the supervisor relaunches a worker whose session
     /// ended unexpectedly before failing the task.
     pub max_recoveries: u32,
+    /// Times in a row a worker is relaunched after its worker host was lost
+    /// under it, before the task fails. Not the worker's fault, so far more
+    /// than [`Config::max_recoveries`]; bounded, since a worker may be what
+    /// brings its host down.
+    pub max_host_losses: u32,
     /// A worker that exits non-zero within this of its launch is not
     /// recovered: it never got going, and relaunching it lands on the
     /// same start-up problem. The task fails with its last screen, so a
@@ -159,6 +180,7 @@ impl Config {
             stall_settle: Duration::from_secs(60),
             stall_retries: 4,
             max_recoveries: 2,
+            max_host_losses: 10,
             fast_exit_after: Duration::from_secs(10),
             reach_wait: Duration::from_secs(45),
             exit_grace: Duration::from_secs(3),
@@ -602,13 +624,23 @@ impl Supervisor {
     }
 
     /// The worktrees of workers on worker host `host` that are still at
-    /// work there (not parked or released), as `(task, worktree path)`.
-    pub fn worktrees_on(&self, host: &HostId) -> Vec<(TaskId, std::path::PathBuf)> {
+    /// work there (not released).
+    pub fn worktrees_on(&self, host: &HostId) -> Vec<HostWorktree> {
         self.fleet
             .all()
             .iter()
             .filter(|w| w.assignment.host.as_ref() == Some(host) && !w.is_released())
-            .filter_map(|w| Some((w.task.clone(), w.worktree.as_ref()?.path.clone())))
+            .filter_map(|w| {
+                Some(HostWorktree {
+                    task: w.task.clone(),
+                    path: w.worktree.as_ref()?.path.clone(),
+                    rested_at: w
+                        .current
+                        .as_ref()
+                        .filter(|g| !g.in_turn)
+                        .and_then(|g| g.last_turn_at),
+                })
+            })
             .collect()
     }
 
@@ -1661,7 +1693,7 @@ impl Supervisor {
         if let Some(h) = self.host_away(&w) {
             self.host_ready(h).await?;
         }
-        if let Some(g) = w.current.filter(|g| g.exited.is_none()) {
+        if let Some(g) = w.current.clone().filter(|g| g.exited.is_none()) {
             self.stop(project, task, &g).await?;
         }
         if w.worktree.is_none() {
@@ -1670,6 +1702,9 @@ impl Supervisor {
                 .await
                 .and_then(|()| self.live(project, task));
         }
+        // Its host may have lost the worktree since, as it may have what the
+        // task failed on: it comes back from its last checkpoint.
+        self.retake_host_worktree(project, task, &w).await?;
         let note = Some(relaunch.note.as_str()).filter(|n| !n.trim().is_empty());
         self.launch(project, task, Cause::Relaunch, note, Some(&relaunch), false)
             .await
@@ -2600,7 +2635,7 @@ impl Supervisor {
                         t,
                     )
                     .await?;
-                } else if lost_worktree(&w, code) {
+                } else if !state.is_finished() && lost(&w, code) {
                     self.park_lost(project, task, &g).await?;
                 }
                 return Ok(());
@@ -2653,7 +2688,7 @@ impl Supervisor {
                 t,
             )
             .await?;
-        } else if !w.is_released() && lost_worktree(&w, g.exited.flatten()) {
+        } else if !w.is_released() && !state.is_finished() && lost(&w, g.exited.flatten()) {
             self.park_lost(project, task, &g).await?;
         }
         Ok(())
@@ -2697,14 +2732,35 @@ impl Supervisor {
                 .transition(project, task, TaskEvent::Failed { reason })
                 .await;
         }
-        if w.recoveries >= self.config.max_recoveries {
-            let reason = format!(
-                "the worker's session {how} and was restarted {} times already",
-                w.recoveries
-            );
+        let host_lost = w.assignment.host.is_some() && lost(w, exit.code);
+        // Read again: recording this exit starts the count over after a long
+        // run, and `w` is from before that.
+        let host_losses = self.worker(project, task)?.host_losses;
+        let spent = match host_lost {
+            true => (host_losses >= self.config.max_host_losses).then(|| {
+                format!(
+                    "its worker host was lost {} times in a row while it worked; its work is in \
+                     its last checkpoint, and relaunching the task carries on from there",
+                    host_losses + 1
+                )
+            }),
+            false => (w.recoveries >= self.config.max_recoveries).then(|| {
+                format!(
+                    "the worker's session {how} and was restarted {} times already",
+                    w.recoveries
+                )
+            }),
+        };
+        if let Some(reason) = spent {
             return self
                 .transition(project, task, TaskEvent::Failed { reason })
                 .await;
+        }
+        if let (true, Some(h), Some(hosts)) = (host_lost, &w.assignment.host, &self.hosts) {
+            if !hosts.may_restart(h) {
+                tracing::debug!(%project, %task, host = %h, "waiting for room on the worker host before starting its lost worker again");
+                return Ok(());
+            }
         }
         let resume = self.resumable(w).await;
         let what = if resume {
@@ -2720,8 +2776,8 @@ impl Supervisor {
             note = format!(
                 "Your previous session {how}. This is {what}. If your worker host restarted, \
                  your worktree was restored from Quark's last checkpoint of it, taken every few \
-                 minutes, so the newest changes may be missing: check `git status` and the log, \
-                 then carry on."
+                 minutes, so the newest changes may be missing: run `git fetch`, compare with \
+                 what you pushed, check `git status` and the log, then carry on."
             );
         }
         self.launch(project, task, Cause::Recover, Some(&note), None, resume)
@@ -2759,12 +2815,12 @@ impl Supervisor {
         Ok(true)
     }
 
-    /// A worker of a task in review or waiting could not start because its
-    /// worktree was gone from its worker host: park it again, so it is
-    /// woken (and its worktree taken again) when it is needed, rather than
-    /// left ended with nothing to bring it back.
+    /// The worker of a task in review was lost with what it ran on (its host
+    /// crashed or restarted, or its worktree was gone from it): park it, so
+    /// it is woken (and its worktree taken again) when it is needed, rather
+    /// than left ended with nothing to bring it back.
     async fn park_lost(&self, project: &ProjectId, task: &TaskId, g: &Generation) -> Result<()> {
-        tracing::info!(%project, %task, generation = %g.id, "worker's worktree was missing on its host; parking it to be woken with the worktree restored");
+        tracing::info!(%project, %task, generation = %g.id, "worker lost with its host while it waited; parking it to be woken when it is needed");
         self.record(
             project,
             task,

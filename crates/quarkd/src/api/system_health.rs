@@ -34,6 +34,7 @@ pub fn probe(state: &AppState, rt: &DaemonRuntime) -> Probe {
         hosted: rt.hosted,
         memory: rt.memory.clone(),
         github_connect_url: rt.github_connect_url.clone(),
+        places: rt.places.clone(),
     }
 }
 

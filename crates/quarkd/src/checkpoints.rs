@@ -1,5 +1,6 @@
-//! Work-in-progress checkpoints: every few minutes each worker's worktree,
-//! committed or not, goes to its origin as `refs/quark/wip/<task>`.
+//! Work-in-progress checkpoints: each worker's worktree, committed or not,
+//! goes to its origin as `refs/quark/wip/<task>`, at the end of each of its
+//! turns and at least every few minutes while it works.
 //!
 //! A worker host can be lost with everything on it: a Quark Cluster's
 //! sandbox keeps its files in memory until it sleeps, so a crash takes all
@@ -9,51 +10,79 @@
 //! own index, branch and stash are never touched. Hidden refs don't show as
 //! branches on GitHub. A checkpoint that would match the last one pushed is
 //! skipped.
+//!
+//! A checkpoint never overwrites one this worktree doesn't know: a host
+//! brought back from an older snapshot would otherwise replace newer work
+//! with older. The other one is kept under [`KEPT_REFS`] first.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
+use futures_util::StreamExt;
 use quark_core::{HostId, TaskId};
-use quark_runtime::{Cmd, Exec};
+use quark_runtime::{Cmd, Exec, KEPT_REFS, TREE_FN, WENT_BACK};
+use quark_supervisor::HostWorktree;
 
-/// How often a worker host's worktrees are checkpointed.
+/// Longest a working worker goes without a checkpoint.
 pub const EVERY: Duration = Duration::from_secs(5 * 60);
+/// How soon one that failed is tried again.
+pub const RETRY: Duration = Duration::from_secs(60);
+/// How soon after its host connects a worktree is first checkpointed.
+const FIRST: Duration = Duration::from_secs(30);
+/// How often [`Checkpoints::keep`] looks for what is due.
+const LOOK_EVERY: Duration = Duration::from_secs(10);
+/// Checkpoints made at once on one host.
+const AT_ONCE: usize = 2;
 
 /// The ref a task's checkpoint is pushed to on its origin.
 pub fn wip_ref(task: &TaskId) -> String {
     format!("refs/quark/wip/{task}")
 }
 
-/// `$1` the worktree, `$2` the task. Prints `pushed <sha>`, `same`, `none` or `missing`.
+/// `$1` the worktree, `$2` the task, `$3` [`KEPT_REFS`], `$4` [`WENT_BACK`].
+/// Prints `pushed <sha>`, `same`, `none`, `missing` or `behind`, after
+/// `kept <sha>` when origin had a checkpoint this worktree doesn't know.
 const SCRIPT: &str = r#"set -e
 [ -d "$1" ] || { echo missing; exit 0; }
 cd "$1"
 git rev-parse -q --verify HEAD >/dev/null || { echo none; exit 0; }
 git remote get-url origin >/dev/null 2>&1 || { echo none; exit 0; }
+[ ! -f "$(git rev-parse --git-dir)/$4" ] || { echo behind; exit 0; }
 ref="refs/quark/wip/$2"
 mine="refs/quark/wip-pushed/$2"
-idx="$(git rev-parse --git-dir)/quark-wip-index"
-trap 'rm -f "$idx"' EXIT
-rm -f "$idx"
-GIT_INDEX_FILE="$idx" git read-tree HEAD
-GIT_INDEX_FILE="$idx" git add -A .
-tree=$(GIT_INDEX_FILE="$idx" git write-tree)
+tree=$(quark_tree)
 head=$(git rev-parse HEAD)
 if [ "$(git rev-parse -q --verify "$mine^{tree}" 2>/dev/null)" = "$tree" ] &&
    [ "$(git rev-parse -q --verify "$mine^1" 2>/dev/null)" = "$head" ]; then
   echo same; exit 0
 fi
-git config user.email >/dev/null 2>&1 || export GIT_AUTHOR_NAME=Quark GIT_AUTHOR_EMAIL=quark@localhost \
-  GIT_COMMITTER_NAME=Quark GIT_COMMITTER_EMAIL=quark@localhost
-c=$(git commit-tree "$tree" -p "$head" -m "Quark checkpoint of $2")
-git push -q --no-verify -f origin "$c:$ref"
+c=$(quark_commit "$tree" "$2")
+last=$(git rev-parse -q --verify "$mine" 2>/dev/null || true)
+if ! said=$(git push -q --no-verify --force-with-lease="$ref:$last" origin "$c:$ref" 2>&1); then
+  theirs=$(git ls-remote origin "$ref")
+  theirs=$(printf %s "$theirs" | cut -f1)
+  [ "$theirs" != "$last" ] || { printf '%s\n' "$said" >&2; exit 1; }
+  if [ -n "$theirs" ]; then
+    git fetch -q origin "$ref"
+    git push -q --no-verify origin "$theirs:$3/$2/$theirs"
+    echo "kept $theirs"
+  fi
+  git push -q --no-verify --force-with-lease="$ref:$theirs" origin "$c:$ref"
+fi
 git update-ref "$mine" "$c"
 echo "pushed $c""#;
 
 /// What one checkpoint did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    Pushed(String),
+    /// Pushed; `kept` is the checkpoint it would have overwritten, which
+    /// this worktree didn't know and which is now under [`KEPT_REFS`].
+    Pushed {
+        commit: String,
+        kept: Option<String>,
+    },
     /// Nothing changed since the last one.
     Same,
     /// No commit or no origin to checkpoint to.
@@ -61,6 +90,9 @@ pub enum Outcome {
     /// The worktree is not on the host (lost with it): the task's last
     /// checkpoint on origin stays as it is, for recovery to restore.
     Missing,
+    /// The worktree went back to an earlier snapshot with its host and has
+    /// not been brought up to its checkpoint yet.
+    Behind,
 }
 
 /// Checkpoint one worktree.
@@ -71,35 +103,170 @@ pub async fn checkpoint(
 ) -> anyhow::Result<Outcome> {
     let out = rt
         .run(
-            &Cmd::sh(SCRIPT, [path.display().to_string(), task.to_string()])
-                .timeout(Duration::from_secs(120)),
+            &Cmd::sh(
+                &format!("{TREE_FN}{SCRIPT}"),
+                [
+                    path.display().to_string(),
+                    task.to_string(),
+                    KEPT_REFS.to_string(),
+                    WENT_BACK.to_string(),
+                ],
+            )
+            .timeout(Duration::from_secs(120)),
         )
         .await?
         .check("checkpointing the worktree")?;
     let text = out.stdout_str();
-    let last = text.lines().last().unwrap_or("").trim();
-    Ok(match last.split_once(' ') {
-        Some(("pushed", sha)) => Outcome::Pushed(sha.to_string()),
-        _ if last == "same" => Outcome::Same,
-        _ if last == "missing" => Outcome::Missing,
-        _ => Outcome::Nothing,
+    let said = |what: &str| {
+        text.lines()
+            .filter_map(|l| l.trim().split_once(' '))
+            .find(|(w, _)| *w == what)
+            .map(|(_, sha)| sha.to_string())
+    };
+    Ok(match text.lines().last().unwrap_or("").trim() {
+        "same" => Outcome::Same,
+        "missing" => Outcome::Missing,
+        "behind" => Outcome::Behind,
+        _ => match said("pushed") {
+            Some(commit) => Outcome::Pushed {
+                commit,
+                kept: said("kept"),
+            },
+            None => Outcome::Nothing,
+        },
     })
 }
 
-/// Checkpoint every worktree on a host, one at a time; failures are logged.
-pub async fn all(rt: &dyn Exec, host: &HostId, worktrees: Vec<(TaskId, PathBuf)>) {
-    for (task, path) in worktrees {
-        match checkpoint(rt, &path, &task).await {
-            Ok(Outcome::Pushed(sha)) => {
-                tracing::info!(host = %host, task = %task, commit = %sha, "checkpointed the worker's work")
+/// A worker's work that could not be checkpointed.
+#[derive(Debug, Clone)]
+pub struct Unsaved {
+    pub since: time::OffsetDateTime,
+    pub error: String,
+}
+
+/// The last checkpoint tried of one worktree.
+struct Tried {
+    at: Instant,
+    /// The same moment, to compare with when the worker's turn ended.
+    when: SystemTime,
+    failed: bool,
+}
+
+/// One host's checkpoints while it is connected.
+pub struct Checkpoints {
+    started: Instant,
+    tried: Mutex<HashMap<TaskId, Tried>>,
+    /// Told to checkpoint everyone now.
+    now: tokio::sync::Notify,
+}
+
+impl Default for Checkpoints {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            tried: Mutex::default(),
+            now: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+impl Checkpoints {
+    /// Whether `w` is to be checkpointed at `now`: soon after its host
+    /// connected, soon after one failed, at the end of its turn, and every
+    /// [`EVERY`] whatever it does.
+    fn due(&self, w: &HostWorktree, now: Instant) -> bool {
+        match self.tried.lock().unwrap().get(&w.task) {
+            None => now.duration_since(self.started) >= FIRST,
+            Some(t) if t.failed => now.duration_since(t.at) >= RETRY,
+            Some(t) => now.duration_since(t.at) >= EVERY || w.rested_at.is_some_and(|r| r > t.when),
+        }
+    }
+
+    /// Checkpoint every worker on the host now, in case it is lost.
+    pub fn hurry(&self) {
+        self.now.notify_one();
+    }
+
+    /// Checkpoint `worktrees`, a few at once; failures are logged and kept
+    /// in `unsaved`.
+    pub async fn save(
+        &self,
+        rt: &dyn Exec,
+        host: &HostId,
+        worktrees: Vec<HostWorktree>,
+        unsaved: &Mutex<BTreeMap<TaskId, Unsaved>>,
+    ) {
+        futures_util::stream::iter(worktrees)
+            .for_each_concurrent(AT_ONCE, |w| async move {
+                let (at, when) = (Instant::now(), SystemTime::now());
+                let error = save_one(rt, host, &w.task, w.path).await;
+                let failed = error.is_some();
+                self.tried
+                    .lock()
+                    .unwrap()
+                    .insert(w.task.clone(), Tried { at, when, failed });
+                let mut unsaved = unsaved.lock().unwrap();
+                match error {
+                    Some(error) => {
+                        unsaved
+                            .entry(w.task)
+                            .or_insert_with(|| Unsaved {
+                                since: time::OffsetDateTime::now_utc(),
+                                error: String::new(),
+                            })
+                            .error = error;
+                    }
+                    None => {
+                        unsaved.remove(&w.task);
+                    }
+                }
+            })
+            .await;
+    }
+
+    /// Keep the workers `on` the host checkpointed, until dropped.
+    pub async fn keep(
+        &self,
+        rt: &dyn Exec,
+        host: &HostId,
+        on: impl Fn() -> Vec<HostWorktree>,
+        unsaved: &Mutex<BTreeMap<TaskId, Unsaved>>,
+    ) {
+        loop {
+            let all = tokio::select! {
+                _ = self.now.notified() => true,
+                _ = tokio::time::sleep(LOOK_EVERY) => false,
+            };
+            let now = Instant::now();
+            let mut worktrees = on();
+            worktrees.retain(|w| all || self.due(w, now));
+            self.save(rt, host, worktrees, unsaved).await;
+        }
+    }
+}
+
+/// Checkpoint one worktree and log it. The error, if it failed.
+async fn save_one(rt: &dyn Exec, host: &HostId, task: &TaskId, path: PathBuf) -> Option<String> {
+    match checkpoint(rt, &path, task).await {
+        Ok(Outcome::Pushed { commit, kept }) => {
+            tracing::info!(host = %host, task = %task, commit = %commit, "checkpointed the worker's work");
+            if let Some(kept) = kept {
+                tracing::warn!(host = %host, task = %task, kept = %kept, "origin had a checkpoint this worktree did not know; kept it under {KEPT_REFS}/{task}");
             }
-            Ok(Outcome::Missing) => {
-                tracing::debug!(host = %host, task = %task, path = %path.display(), "no worktree to checkpoint")
-            }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(host = %host, task = %task, error = %format!("{e:#}"), "could not checkpoint the worker's work")
-            }
+            None
+        }
+        Ok(o @ (Outcome::Missing | Outcome::Behind)) => {
+            tracing::info!(host = %host, task = %task, path = %path.display(), outcome = ?o, "the worker's worktree is not up to its checkpoint; it is restored when next taken");
+            None
+        }
+        Ok(o) => {
+            tracing::debug!(host = %host, task = %task, outcome = ?o, "nothing new to checkpoint");
+            None
+        }
+        Err(e) => {
+            let e = format!("{e:#}");
+            tracing::warn!(host = %host, task = %task, error = %e, "could not checkpoint the worker's work");
+            Some(e)
         }
     }
 }
@@ -160,7 +327,11 @@ mod tests {
 
         let rt = LocalRuntime::new("local".into());
         let task: TaskId = "t-1".into();
-        let Outcome::Pushed(sha) = checkpoint(&rt, &wt, &task).await.unwrap() else {
+        let Outcome::Pushed {
+            commit: sha,
+            kept: None,
+        } = checkpoint(&rt, &wt, &task).await.unwrap()
+        else {
             panic!("expected a push")
         };
         assert_eq!(git(&origin, &["rev-parse", "refs/quark/wip/t-1"]), sha);
@@ -187,7 +358,7 @@ mod tests {
         std::fs::write(wt.join("new.txt"), "newer\n").unwrap();
         assert!(matches!(
             checkpoint(&rt, &wt, &task).await.unwrap(),
-            Outcome::Pushed(_)
+            Outcome::Pushed { kept: None, .. }
         ));
 
         // A worktree lost with its host leaves its checkpoint alone.
@@ -198,5 +369,76 @@ mod tests {
             Outcome::Missing
         );
         assert_eq!(git(&origin, &["rev-parse", "refs/quark/wip/t-1"]), pushed);
+
+        // Taken back to before the last checkpoint: the newer one is never lost.
+        git(&wt, &["update-ref", "refs/quark/wip-pushed/t-1", &sha]);
+        std::fs::write(wt.join("new.txt"), "older\n").unwrap();
+        let Outcome::Pushed { commit, kept } = checkpoint(&rt, &wt, &task).await.unwrap() else {
+            panic!("expected a push")
+        };
+        assert_eq!(kept.as_deref(), Some(pushed.as_str()));
+        assert_eq!(git(&origin, &["rev-parse", "refs/quark/wip/t-1"]), commit);
+        assert_eq!(
+            git(
+                &origin,
+                &["show", &format!("{KEPT_REFS}/t-1/{pushed}:new.txt")]
+            ),
+            "newer"
+        );
+
+        // One known to be behind waits to be restored.
+        std::fs::write(wt.join(".git").join(WENT_BACK), "").unwrap();
+        std::fs::write(wt.join("new.txt"), "x\n").unwrap();
+        assert_eq!(checkpoint(&rt, &wt, &task).await.unwrap(), Outcome::Behind);
+        std::fs::remove_file(wt.join(".git").join(WENT_BACK)).unwrap();
+
+        // Origin out of reach is an error, and shows as unsaved work until it is back.
+        let (host, saver, unsaved) = (HostId::from("m1"), Checkpoints::default(), Mutex::default());
+        let on = || {
+            vec![HostWorktree {
+                task: task.clone(),
+                path: wt.clone(),
+                rested_at: None,
+            }]
+        };
+        let away = tmp.path().join("away.git");
+        std::fs::rename(&origin, &away).unwrap();
+        saver.save(&rt, &host, on(), &unsaved).await;
+        assert!(unsaved.lock().unwrap().contains_key(&task));
+        std::fs::rename(&away, &origin).unwrap();
+        saver.save(&rt, &host, on(), &unsaved).await;
+        assert!(unsaved.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_checkpoint_is_due_when_a_turn_ends_and_soon_after_one_failed() {
+        let c = Checkpoints::default();
+        let (t0, when) = (c.started, SystemTime::now());
+        let w = |rested_at| HostWorktree {
+            task: "t-1".into(),
+            path: "/w".into(),
+            rested_at,
+        };
+        assert!(!c.due(&w(None), t0));
+        assert!(c.due(&w(None), t0 + FIRST));
+        let tried = |failed| {
+            c.tried.lock().unwrap().insert(
+                "t-1".into(),
+                Tried {
+                    at: t0,
+                    when,
+                    failed,
+                },
+            );
+        };
+        tried(false);
+        let soon = t0 + Duration::from_secs(10);
+        assert!(!c.due(&w(None), soon), "still in its turn");
+        assert!(!c.due(&w(Some(when - RETRY)), soon), "saved since");
+        assert!(c.due(&w(Some(when + RETRY)), soon), "its turn ended");
+        assert!(c.due(&w(None), t0 + EVERY));
+        tried(true);
+        assert!(!c.due(&w(Some(when + RETRY)), soon));
+        assert!(c.due(&w(None), t0 + RETRY));
     }
 }

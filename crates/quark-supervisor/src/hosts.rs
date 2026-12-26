@@ -28,6 +28,13 @@ pub trait WorkerHosts: Send + Sync {
     /// Ask `host` to wake and connect, without waiting for it: a worker
     /// there has something to be told.
     fn wake(&self, host: &HostId);
+
+    /// Whether a worker lost with `host` may be started there again now.
+    /// Everyone lost with a host at once, started again at once, can take it
+    /// down the same way; `false` keeps one waiting for the next pass.
+    fn may_restart(&self, _host: &HostId) -> bool {
+        true
+    }
 }
 
 /// One connected worker host.

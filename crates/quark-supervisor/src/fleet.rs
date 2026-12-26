@@ -171,6 +171,10 @@ impl Generation {
     }
 }
 
+/// A generation that ran this long before its host was lost got real work
+/// done: the losses before it no longer count.
+const STEADY_AFTER: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 /// One supervised task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Worker {
@@ -186,6 +190,11 @@ pub struct Worker {
     /// Generations started by the supervisor itself since the last spawn
     /// or relaunch a caller asked for.
     pub recoveries: u32,
+    /// How many of its generations in a row were lost with their worker
+    /// host. Not among [`Worker::recoveries`]; one that ran
+    /// [`STEADY_AFTER`] starts the count over.
+    #[serde(default)]
+    pub host_losses: u32,
     /// The visible screen the previous generation showed when it ended,
     /// when it could be captured. Kept across a recovery launch, so the
     /// next exit can be compared with it; cleared by a launch a person
@@ -270,10 +279,18 @@ impl Worker {
                         // next exit is compared with it. Clearing it here
                         // would make the same-screen check always see no
                         // previous screen.
-                        self.recoveries += 1;
+                        let last = self.current.as_ref();
+                        let code = last.and_then(|g| g.exited).flatten();
+                        let host_lost = self.assignment.host.is_some()
+                            && code.is_none_or(|c| c == crate::hosts::NO_WORKTREE);
+                        match host_lost {
+                            true => self.host_losses += 1,
+                            false => self.recoveries += 1,
+                        }
                     }
                     Cause::Spawn | Cause::Relaunch | Cause::Wake => {
                         self.recoveries = 0;
+                        self.host_losses = 0;
                         self.last_exit_screen = None;
                     }
                 }
@@ -355,6 +372,10 @@ impl Worker {
                 if let Some(g) = self.current.as_mut().filter(|g| g.id == generation) {
                     g.exited = Some(code);
                     g.in_turn = false;
+                    let ran = g.started_at.and_then(|s| at.duration_since(s).ok());
+                    if ran.is_some_and(|ran| ran >= STEADY_AFTER) {
+                        self.host_losses = 0;
+                    }
                 }
                 if let Some(screen) = screen {
                     if self.current.as_ref().is_some_and(|g| g.id == generation) {
@@ -547,6 +568,7 @@ impl ReadModel for Fleet {
                         worktree_at: None,
                         current: None,
                         recoveries: 0,
+                        host_losses: 0,
                         last_exit_screen: None,
                         steers: Vec::new(),
                         unhealthy: None,
@@ -875,6 +897,33 @@ mod tests {
             .unwrap();
         assert_eq!(worker().last_exit_screen, None);
         assert_eq!(worker().recoveries, 0);
+    }
+
+    #[tokio::test]
+    async fn a_long_run_starts_the_count_of_host_losses_over_when_it_ends() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let key = (ProjectId::from("p"), TaskId::from("t1"));
+        fleet.lock().workers.get_mut(&key).unwrap().host_losses = 10;
+        let steady = STEADY_AFTER.as_secs();
+        for (seq, ran, left) in [(3, steady - 1, 10), (4, steady, 0)] {
+            fleet
+                .apply(&supervisor_event(
+                    seq,
+                    "t1",
+                    sys_ts(100 + ran),
+                    SupervisorEvent::Exited {
+                        generation: "g1".into(),
+                        code: None,
+                        screen: None,
+                    },
+                ))
+                .await
+                .unwrap();
+            assert_eq!(fleet.get(&key.0, &key.1).unwrap().host_losses, left);
+        }
     }
 
     #[tokio::test]

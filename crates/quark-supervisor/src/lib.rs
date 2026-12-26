@@ -45,6 +45,6 @@ pub use ready::dialog_key;
 pub use secrets::Secrets;
 pub use stall::WAKE_GAP;
 pub use supervisor::{
-    assert_isolated, Config, Conversations, Nudge, Quiet, Relaunch, SpawnRequest, Supervisor, Tick,
-    PARK_AFTER,
+    assert_isolated, Config, Conversations, HostWorktree, Nudge, Quiet, Relaunch, SpawnRequest,
+    Supervisor, Tick, PARK_AFTER,
 };
