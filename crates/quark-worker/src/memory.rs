@@ -129,6 +129,34 @@ pub fn by_words(mut all: BTreeMap<String, String>, query: &str, limit: usize) ->
         .collect()
 }
 
+/// The script Quark writes into a worker's `tools` folder so a worker
+/// without the MCP `recall` tool can read a memory over HTTP:
+/// `sh <tools>/quark-memory <key>`, `... <words...>` to search, or no
+/// argument for the list. It is short enough for the brief to name, and
+/// holds no token: the token comes from the worker's environment, sent to
+/// curl as a `--config -` line on standard input (as in the worker hooks),
+/// never in curl's arguments. With no token -- a worker launched before
+/// the token existed -- it asks without a header, as before.
+pub const MEMORY_SCRIPT: &str = "\
+#!/bin/sh\n\
+# Quark memory for a worker without the MCP recall tool.\n\
+url=$QUARK_MEMORY_URL\n\
+[ -n \"$url\" ] || exit 1\n\
+if [ $# -eq 0 ]; then\n\
+  query=\"\"\n\
+elif [ $# -eq 1 ]; then\n\
+  query=\"?key=$1\"\n\
+else\n\
+  query=\"?query=$1\"\n\
+  shift\n\
+  for w in \"$@\"; do query=\"$query%20$w\"; done\n\
+fi\n\
+if [ -n \"$QUARK_WORKER_TOKEN\" ]; then\n\
+  printf 'header = \"Authorization: Bearer %s\"\\n' \"$QUARK_WORKER_TOKEN\" | curl -fsS -m 10 --config - \"$url$query\"\n\
+else\n\
+  curl -fsS -m 10 \"$url$query\"\n\
+fi\n";
+
 /// The memories' index: one line per memory, its key and the start of its
 /// text, cut at `max_bytes` with a note naming how many of `total` were left
 /// out.
@@ -169,9 +197,10 @@ pub fn brief_section(charter: Option<&str>, top: &[Memory], total: usize) -> Opt
     Some(format!(
         "{first}Project memory: what this Quark Project has learned, kept apart from any Beads \
          database the repo has (use the repo's own `bd` as its instructions say). Each line \
-         is a memory's key and how it starts.{which} Read one in full with the `recall` tool, or \
-         with `curl -s \"$QUARK_MEMORY_URL?key=<key>\"` (`?query=<words>` searches, no \
-         argument lists them all). Report a durable fact worth keeping with a `learned` report; \
+         is a memory's key and how it starts.{which} Read one in full with the `recall` tool, or, \
+         without it, with the `quark-memory` script in this generation's `tools` folder: \
+         `sh <tools>/quark-memory <key>` (several words search, no argument lists them all). \
+         Report a durable fact worth keeping with a `learned` report; \
          work still to do goes under `Follow-ups:` in your `done` summary instead.\n\n{}",
         index(top, total, MAX_INDEX_BYTES)
     ))
@@ -395,6 +424,104 @@ mod tests {
         assert!(r.text.starts_with("- `aws`") && r.found == 2 && r.read.is_empty());
         let none = recall(&fixed(&[]), &p(), None, None).await.unwrap();
         assert_eq!(none.text, "This Project has no memories yet.");
+    }
+
+    #[test]
+    fn memory_script_sends_the_token_on_curls_stdin() {
+        // The same stand-in-curl shape as the hook tests: record arguments
+        // and `--config -` stdin, then forward to the real curl.
+        let real = ["/usr/bin/curl", "/bin/curl"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).is_file())
+            .unwrap_or("curl");
+        if std::process::Command::new("sh").arg("-c").arg("true").status().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!(
+            "#!/bin/sh\nuse_config=0\nfor a in \"$@\"; do [ \"$a\" = \"--config\" ] && use_config=1; done\n\
+             : > \"$CURL_LOG.args\"; for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$CURL_LOG.args\"; done\n\
+             if [ \"$use_config\" = 1 ]; then cat > \"$CURL_LOG.config\"; fi\n\
+             {{ printf 'ARGS\\n'; cat \"$CURL_LOG.args\"; if [ \"$use_config\" = 1 ]; then printf 'STDIN\\n'; cat \"$CURL_LOG.config\"; fi; }} >> \"$CURL_LOG\"\n\
+             if [ \"$use_config\" = 1 ]; then set --; prev=\"\"; while IFS= read -r a; do if [ \"$prev\" = \"--config\" ] && [ \"$a\" = \"-\" ]; then a=\"$CURL_LOG.config\"; fi; set -- \"$@\" \"$a\"; prev=\"$a\"; done < \"$CURL_LOG.args\"; exec {real} \"$@\"; else exec {real} \"$@\" </dev/null; fi\n"
+        );
+        let curl = dir.path().join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(
+            &curl,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let mem = dir.path().join("quark-memory");
+        std::fs::write(&mem, MEMORY_SCRIPT).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            for _ in 0..100 {
+                let Ok((mut s, _)) = listener.accept() else { return };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                seen2.lock().unwrap().push(String::from_utf8_lossy(&buf).into_owned());
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nMEMORY-BODY");
+            }
+        });
+        let token = "test-token-0123456789abcdef";
+        for shell in ["sh", "dash", "bash"].into_iter().filter(|s| {
+            std::process::Command::new(s).arg("-c").arg("true").status().is_ok()
+        }) {
+            for (args, want_path, with_token) in [
+                (vec!["my-key"], "/memory/t1/g1?key=my-key", true),
+                (vec!["two", "words"], "/memory/t1/g1?query=two%20words", true),
+                (vec![], "/memory/t1/g1", true),
+                (vec!["my-key"], "/memory/t1/g1?key=my-key", false),
+            ] {
+                let log = dir.path().join(format!("curl-{shell}.log"));
+                std::fs::remove_file(&log).ok();
+                let mut c = std::process::Command::new(shell);
+                c.arg(&mem)
+                    .args(&args)
+                    .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                    .env("CURL_LOG", &log)
+                    .env("QUARK_MEMORY_URL", format!("http://127.0.0.1:{port}/memory/t1/g1"))
+                    .env_remove("QUARK_WORKER_TOKEN");
+                if with_token {
+                    c.env("QUARK_WORKER_TOKEN", token);
+                }
+                let out = c.output().unwrap();
+                assert!(out.status.success(), "{shell} {args:?}: {:?}", out);
+                assert_eq!(String::from_utf8_lossy(&out.stdout), "MEMORY-BODY");
+                let recorded = std::fs::read_to_string(&log).unwrap_or_default();
+                let args_section = recorded.split("STDIN").next().unwrap_or("");
+                assert!(!args_section.contains(token), "{shell} {args:?}: {recorded}");
+                let last = seen.lock().unwrap().last().unwrap().clone();
+                assert!(last.contains(want_path), "{shell} {args:?}: {last}");
+                let auths: Vec<String> = last
+                    .lines()
+                    .filter(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .map(str::to_string)
+                    .collect();
+                let want: Vec<String> = if with_token {
+                    vec![format!("Authorization: Bearer {token}")]
+                } else {
+                    vec![]
+                };
+                assert_eq!(auths, want, "{shell} {args:?}");
+            }
+        }
     }
 
     #[tokio::test]
