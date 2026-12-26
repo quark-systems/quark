@@ -455,8 +455,35 @@ impl PrCenter {
         let Ok((ws, task)) = owner_target(&owner) else {
             return;
         };
-        if let Err(e) = self.engine.warm_host_local_work(&ws, &task, &head).await {
+        let query = self.local_work_query(&owner, &head).await;
+        if let Err(e) = self
+            .engine
+            .warm_host_local_work(&ws, &task, &head, &query)
+            .await
+        {
             tracing::debug!(pr = %target.url, error = %e, "worker host not asked yet");
+        }
+    }
+
+    /// What the local-work check already knows about `head` of
+    /// `owner`'s pull request: heads Quark rebased from, and its base
+    /// branch. A failed read falls back to no knowledge, which is the
+    /// conservative check, not an assumed-clean one.
+    async fn local_work_query(
+        &self,
+        owner: &PrOwner,
+        head: &str,
+    ) -> quark_worktree::checks::LocalWorkQuery {
+        let store = self.store.clone();
+        let (url, head) = (owner.pull_request.url.clone(), head.to_string());
+        let rebased_from = tokio::task::spawn_blocking(move || store.rebased_from(&url, &head))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        quark_worktree::checks::LocalWorkQuery {
+            rebased_from,
+            base: owner.pull_request.base_ref.clone(),
         }
     }
 
@@ -733,7 +760,39 @@ impl PrCenter {
         };
         for owner in stuck {
             let pr = &owner.pull_request;
+            // A head Quark rebased is new to the worker too: say so in
+            // the next message it is already owed, never as its own
+            // wake-up, and never over a head it already knows.
+            let rebase_note = match &pr.head_sha {
+                Some(head) => {
+                    let store = self.store.clone();
+                    let (url, head) = (pr.url.clone(), head.clone());
+                    tokio::task::spawn_blocking(move || store.latest_rebase(&url, &head))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten()
+                        .map(|(from, to)| {
+                            format!(
+                                "\n\nQuark rebased this branch from {from} to {to} and pushed \
+                                 the rebased head. Your worktree may still be on the old head. \
+                                 Only if `git status` is clean and HEAD is {from}, fetch and \
+                                 reset to the rebased head (`git fetch origin {to} && git reset --hard {to}`). \
+                                 Otherwise keep your work: commit it, then move it onto the rebased \
+                                 head with `git rebase --onto {to} {from}`, and do not push over {to}."
+                            )
+                        })
+                }
+                None => None,
+            };
             for (on, problem, message) in worker_problems(pr) {
+                // The note goes at the end: `automatic_message` recognises
+                // Quark's own messages by how they start, and a note in
+                // front would make them look like a person's message.
+                let message = match &rebase_note {
+                    Some(note) => format!("{message}{note}"),
+                    None => message,
+                };
                 let key = (pr.id.clone(), on, problem);
                 if self.flagged.lock().unwrap().contains(&key) {
                     continue;
@@ -1255,7 +1314,8 @@ impl PrCenter {
         let mut unknown = false;
         let mut host_unasked = false;
         for head in &heads {
-            match self.engine.local_work(&ws, &task, head).await {
+            let query = self.local_work_query(owner, head).await;
+            match self.engine.local_work(&ws, &task, head, &query).await {
                 Ok(work) if work.commits.is_empty() && !work.unknown => {
                     return LeftoversState::Made;
                 }
@@ -1302,8 +1362,9 @@ impl PrCenter {
                             if Some(head.as_str()) == owner.pull_request.head_sha.as_deref() {
                                 continue;
                             }
+                            let query = self.local_work_query(owner, &head).await;
                             if matches!(
-                                self.engine.local_work(&ws, &task, &head).await,
+                                self.engine.local_work(&ws, &task, &head, &query).await,
                                 Ok(work)
                                     if work.commits.is_empty()
                                         && !work.unknown
@@ -1373,7 +1434,8 @@ impl PrCenter {
             }
         }
         if let Some(head) = pr.head_sha.as_deref() {
-            match self.engine.local_work(&ws, &task, head).await {
+            let query = self.local_work_query(owner, head).await;
+            match self.engine.local_work(&ws, &task, head, &query).await {
                 Ok(work) => {
                     for c in work.commits {
                         found.blocking.push(format!(
@@ -2102,6 +2164,34 @@ mod tests {
             message.contains("gh api repos/o/r/pulls/7/comments"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_rebase_note_at_the_end_keeps_every_automatic_message_automatic() {
+        const URL: &str = "https://github.com/o/r/pull/7";
+        let note = "\n\nQuark rebased this branch from aaaa to bbbb and pushed the rebased head.";
+        for text in [
+            format!("Your pull request {URL} has merge conflicts with main. Fix them.{note}"),
+            format!("Checks failed on your pull request {URL}. Read the failures.{note}"),
+            format!("CI / desktop-app was cancelled on your pull request {URL} before it finished. A cancelled check says nothing about your change.{note}"),
+            format!(
+                "Your pull request {URL} targets main, whose own pull request has merged.{note}"
+            ),
+            format!("matt requested changes on your pull request {URL}:\n\nRename it.{note}"),
+            format!("matt commented on your pull request {URL}:\n\nWhy a loop here?{note}"),
+            format!("One of Quark's review loop failed on your pull request {URL}.{note}"),
+            // Without the note they are automatic too, and a person's
+            // message is not, even when it mentions the pull request.
+            format!("Your pull request {URL} has merge conflicts with main. Fix them."),
+            format!("Checks failed on your pull request {URL}. Read the failures."),
+            "Please look again at the pull request.".to_string(),
+        ] {
+            assert_eq!(
+                automatic_message(&text, URL),
+                !text.starts_with("Please look"),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]

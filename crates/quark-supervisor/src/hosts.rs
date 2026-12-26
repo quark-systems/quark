@@ -148,6 +148,7 @@ pub trait HostPlace: Send + Sync {
         &self,
         _worktree: &quark_core::worktree::Worktree,
         _head_sha: &str,
+        _query: &quark_worktree::checks::LocalWorkQuery,
     ) -> Result<Option<quark_worktree::checks::LocalWork>> {
         Ok(None)
     }

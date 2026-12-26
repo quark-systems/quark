@@ -159,6 +159,24 @@ struct KeptLocalWork {
     stopped: bool,
 }
 
+/// Cache key for a host answer: the query changes what "past the head"
+/// means, so answers for different rebased-from sets or bases differ.
+fn local_work_key(
+    w: &Worker,
+    head_sha: &str,
+    query: &quark_worktree::checks::LocalWorkQuery,
+) -> (ProjectId, TaskId, String) {
+    (
+        w.project.clone(),
+        w.task.clone(),
+        format!(
+            "{head_sha}|{}|{}",
+            query.rebased_from.join(","),
+            query.base.as_deref().unwrap_or("")
+        ),
+    )
+}
+
 /// How a [`Supervisor::launch`] failed. A failed `prepare` on a worker
 /// host is its own case: the host is connected and the harness is not
 /// ready to start there, so callers that would otherwise retry on the
@@ -832,11 +850,12 @@ impl Supervisor {
         &self,
         w: &Worker,
         head_sha: &str,
+        query: &quark_worktree::checks::LocalWorkQuery,
     ) -> Result<Option<quark_worktree::checks::LocalWork>> {
         let (Some(host), Some(wt)) = (&w.assignment.host, &w.worktree) else {
             return Err(CoreError::Backend("worker is not on a worker host".into()));
         };
-        let key = (w.project.clone(), w.task.clone(), head_sha.to_string());
+        let key = local_work_key(w, head_sha, query);
         let Some(place) = self.hosts.as_ref().and_then(|h| h.connected(host)) else {
             return Ok(
                 match self.host_local_work.lock().unwrap().get(&key).cloned() {
@@ -845,7 +864,8 @@ impl Supervisor {
                 },
             );
         };
-        self.ask_host_local_work(&place, w, wt, head_sha).await
+        self.ask_host_local_work(&place, w, wt, head_sha, query)
+            .await
     }
 
     /// Ask a connected host about `head_sha` and keep the answer,
@@ -859,16 +879,17 @@ impl Supervisor {
         w: &Worker,
         wt: &quark_core::worktree::Worktree,
         head_sha: &str,
+        query: &quark_worktree::checks::LocalWorkQuery,
     ) -> Result<Option<quark_worktree::checks::LocalWork>> {
         let before = self.turn_over(w);
-        match place.local_work(wt, head_sha).await {
+        match place.local_work(wt, head_sha, query).await {
             Ok(Some(work)) if !work.unknown => {
                 let after = self
                     .worker(&w.project, &w.task)
                     .map(|fresh| self.turn_over(&fresh))
                     .unwrap_or(false);
                 self.host_local_work.lock().unwrap().insert(
-                    (w.project.clone(), w.task.clone(), head_sha.to_string()),
+                    local_work_key(w, head_sha, query),
                     KeptLocalWork {
                         work: work.clone(),
                         stopped: before && after,
@@ -889,6 +910,7 @@ impl Supervisor {
         &self,
         w: &Worker,
         head_sha: &str,
+        query: &quark_worktree::checks::LocalWorkQuery,
     ) -> Result<Option<quark_worktree::checks::LocalWork>> {
         let (Some(host), Some(wt)) = (&w.assignment.host, &w.worktree) else {
             return Err(CoreError::Backend("worker is not on a worker host".into()));
@@ -899,7 +921,7 @@ impl Supervisor {
         if !self.turn_over(w) {
             return Ok(None);
         }
-        let key = (w.project.clone(), w.task.clone(), head_sha.to_string());
+        let key = local_work_key(w, head_sha, query);
         if let Some(kept) = self.host_local_work.lock().unwrap().get(&key).cloned() {
             if kept.stopped {
                 return Ok(Some(kept.work));
@@ -914,7 +936,10 @@ impl Supervisor {
         {
             return Ok(None);
         }
-        match self.ask_host_local_work(&place, w, wt, head_sha).await {
+        match self
+            .ask_host_local_work(&place, w, wt, head_sha, query)
+            .await
+        {
             Ok(Some(work)) => {
                 self.warm_backoff.lock().unwrap().remove(host);
                 Ok(Some(work))

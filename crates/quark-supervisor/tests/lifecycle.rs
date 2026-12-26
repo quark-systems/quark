@@ -2745,6 +2745,7 @@ impl quark_supervisor::HostPlace for HereAsThere {
         &self,
         worktree: &quark_core::worktree::Worktree,
         head_sha: &str,
+        query: &quark_worktree::checks::LocalWorkQuery,
     ) -> quark_core::Result<Option<quark_worktree::checks::LocalWork>> {
         if self.root.join("localwork-slow").exists() {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -2758,7 +2759,7 @@ impl quark_supervisor::HostPlace for HereAsThere {
             ));
         }
         Ok(Some(
-            quark_worktree::checks::local_work_in(&worktree.path, head_sha).await,
+            quark_worktree::checks::local_work_with(&worktree.path, head_sha, query).await,
         ))
     }
 
@@ -4886,7 +4887,11 @@ async fn local_work_on_a_worker_host_asks_the_host_and_errors_when_it_cannot() {
     let (_, worker) = sup.task(&p, &t).unwrap();
     let head = git(&env.repo, &["rev-parse", "main"]).trim().to_string();
     let work = sup
-        .local_work_on_host(&worker, &head)
+        .local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -4894,33 +4899,77 @@ async fn local_work_on_a_worker_host_asks_the_host_and_errors_when_it_cannot() {
     // Connected but unaskable is None, never the kept answer: the
     // worker may have committed since it was asked.
     std::fs::write(there.join("localwork-old"), "").unwrap();
-    assert_eq!(sup.local_work_on_host(&worker, &head).await.unwrap(), None);
+    assert_eq!(
+        sup.local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
     std::fs::remove_file(there.join("localwork-old")).unwrap();
     std::fs::write(there.join("localwork-lost"), "").unwrap();
-    assert_eq!(sup.local_work_on_host(&worker, &head).await.unwrap(), None);
+    assert_eq!(
+        sup.local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
     std::fs::remove_file(there.join("localwork-lost")).unwrap();
     // Asleep, a kept answer with commits still holds; another head
     // has none.
     std::fs::write(there.join("asleep"), "").unwrap();
     let work = sup
-        .local_work_on_host(&worker, &head)
+        .local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
         .await
         .unwrap()
         .unwrap();
     assert_eq!(work.commits, vec!["x".to_string()]);
     let other = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
-    assert_eq!(sup.local_work_on_host(&worker, &other).await.unwrap(), None);
+    assert_eq!(
+        sup.local_work_on_host(
+            &worker,
+            &other,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
     // A kept clean answer asked while the worker was still running
     // is not trusted while asleep: it may have committed since.
     std::fs::remove_file(there.join("asleep")).unwrap();
     let clean = sup
-        .local_work_on_host(&worker, &other)
+        .local_work_on_host(
+            &worker,
+            &other,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
         .await
         .unwrap()
         .unwrap();
     assert!(clean.commits.is_empty(), "{clean:?}");
     std::fs::write(there.join("asleep"), "").unwrap();
-    assert_eq!(sup.local_work_on_host(&worker, &other).await.unwrap(), None);
+    assert_eq!(
+        sup.local_work_on_host(
+            &worker,
+            &other,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
     // In review, the turn is over: a clean answer asked then is
     // trusted while asleep.
     std::fs::remove_file(there.join("asleep")).unwrap();
@@ -4932,14 +4981,22 @@ async fn local_work_on_a_worker_host_asks_the_host_and_errors_when_it_cannot() {
     .await;
     let (_, worker) = sup.task(&p, &t).unwrap();
     let clean = sup
-        .local_work_on_host(&worker, &other)
+        .local_work_on_host(
+            &worker,
+            &other,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
         .await
         .unwrap()
         .unwrap();
     assert!(clean.commits.is_empty(), "{clean:?}");
     std::fs::write(there.join("asleep"), "").unwrap();
     let clean = sup
-        .local_work_on_host(&worker, &other)
+        .local_work_on_host(
+            &worker,
+            &other,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -4948,7 +5005,16 @@ async fn local_work_on_a_worker_host_asks_the_host_and_errors_when_it_cannot() {
     std::fs::remove_file(there.join("asleep")).unwrap();
     sup.steer(&p, &t, "check again").await.unwrap();
     std::fs::write(there.join("asleep"), "").unwrap();
-    assert_eq!(sup.local_work_on_host(&worker, &other).await.unwrap(), None);
+    assert_eq!(
+        sup.local_work_on_host(
+            &worker,
+            &other,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]
@@ -4970,7 +5036,13 @@ async fn warm_asks_only_after_the_turn_and_trusts_it_while_asleep() {
     // During the turn (still Running): no ask, nothing kept.
     let (_, worker) = sup.task(&p, &t).unwrap();
     assert_eq!(
-        sup.warm_host_local_work(&worker, &head).await.unwrap(),
+        sup.warm_host_local_work(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
         None
     );
     // Push, so the done check sees nothing unpushed.
@@ -4995,7 +5067,11 @@ async fn warm_asks_only_after_the_turn_and_trusts_it_while_asleep() {
     .await;
     let (_, worker) = sup.task(&p, &t).unwrap();
     let work = sup
-        .warm_host_local_work(&worker, &head)
+        .warm_host_local_work(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -5003,18 +5079,32 @@ async fn warm_asks_only_after_the_turn_and_trusts_it_while_asleep() {
     // Asleep: the trusted answer still stands.
     std::fs::write(there.join("asleep"), "").unwrap();
     let work = sup
-        .local_work_on_host(&worker, &head)
+        .local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
         .await
         .unwrap()
         .unwrap();
     assert!(work.commits.is_empty(), "{work:?}");
     // A second refresh while asleep asks nothing and keeps it.
     assert_eq!(
-        sup.warm_host_local_work(&worker, &head).await.unwrap(),
+        sup.warm_host_local_work(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
         None
     );
     let work = sup
-        .local_work_on_host(&worker, &head)
+        .local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -5039,14 +5129,27 @@ async fn a_steer_drops_the_answer_and_the_refresh_asks_again() {
     .await;
     let (_, worker) = sup.task(&p, &t).unwrap();
     assert!(sup
-        .warm_host_local_work(&worker, &head)
+        .warm_host_local_work(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
         .await
         .unwrap()
         .is_some());
     // A steer drops the kept answer: asleep, nothing is trusted.
     sup.steer(&p, &t, "check again").await.unwrap();
     std::fs::write(there.join("asleep"), "").unwrap();
-    assert_eq!(sup.local_work_on_host(&worker, &head).await.unwrap(), None);
+    assert_eq!(
+        sup.local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
     // Awake and the turn ended: the refresh asks again.
     std::fs::remove_file(there.join("asleep")).unwrap();
     sup.steer(&p, &t, "/exit").await.unwrap();
@@ -5062,13 +5165,21 @@ async fn a_steer_drops_the_answer_and_the_refresh_asks_again() {
     .await;
     let (_, worker) = sup.task(&p, &t).unwrap();
     assert!(sup
-        .warm_host_local_work(&worker, &head)
+        .warm_host_local_work(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
         .await
         .unwrap()
         .is_some());
     std::fs::write(there.join("asleep"), "").unwrap();
     let work = sup
-        .local_work_on_host(&worker, &head)
+        .local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -5103,19 +5214,35 @@ async fn a_host_that_never_answers_is_not_asked_ahead_again_for_a_while() {
     let (_, worker) = sup.task(&p, &t).unwrap();
     // Asked ahead once, and the host gave no answer.
     assert_eq!(
-        sup.warm_host_local_work(&worker, &head).await.unwrap(),
+        sup.warm_host_local_work(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
         None
     );
     // The host answers now, but the backoff holds the next ask
     // ahead, so the next pass does not wait for it.
     std::fs::remove_file(there.join("localwork-lost")).unwrap();
     assert_eq!(
-        sup.warm_host_local_work(&worker, &head).await.unwrap(),
+        sup.warm_host_local_work(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
         None
     );
     // The merge check itself still asks.
     let work = sup
-        .local_work_on_host(&worker, &head)
+        .local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -5123,7 +5250,11 @@ async fn a_host_that_never_answers_is_not_asked_ahead_again_for_a_while() {
     // After the backoff, asking ahead works again.
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     assert!(sup
-        .warm_host_local_work(&worker, &head)
+        .warm_host_local_work(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
         .await
         .unwrap()
         .is_some());
@@ -5149,13 +5280,23 @@ async fn a_steer_during_the_ask_is_not_stored_as_trusted() {
     .await;
     let (_, worker) = sup.task(&p, &t).unwrap();
     // The ask takes 300 ms on the slow host; steer inside it.
-    let warm = sup.warm_host_local_work(&worker, &head);
+    let query = quark_worktree::checks::LocalWorkQuery::default();
+    let warm = sup.warm_host_local_work(&worker, &head, &query);
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     sup.steer(&p, &t, "one more thing").await.unwrap();
     assert!(warm.await.unwrap().is_some());
     // Asleep, the answer stored during the steer is not trusted.
     std::fs::write(there.join("asleep"), "").unwrap();
-    assert_eq!(sup.local_work_on_host(&worker, &head).await.unwrap(), None);
+    assert_eq!(
+        sup.local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]

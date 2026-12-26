@@ -1656,6 +1656,81 @@ async fn leftovers_clear_once_the_message_is_answered_and_commits_pushed() {
     assert!(!merges[0].is_empty() && merges[1].is_empty(), "{merges:?}");
 }
 
+#[tokio::test]
+async fn the_local_work_query_reaches_the_engine_from_pr_center() {
+    let h = approved().await;
+    h.store.record_pr_rebase(URL, "old-head", "abc123").unwrap();
+    h.engine
+        .set_local_commits("ship-pr-center", vec!["Fix the empty cart".into()]);
+    h.center.refresh().await;
+    let queries = h.engine.local_work_queries();
+    assert!(
+        queries.iter().any(|(task, head, q)| {
+            task == "ship-pr-center"
+                && head == "abc123"
+                && q.rebased_from == vec!["old-head".to_string()]
+                && q.base.as_deref() == Some("main")
+        }),
+        "{queries:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_old_leftovers_record_naming_only_mains_commits_clears_with_no_report() {
+    let h = harness().await;
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let (pr_id, task_id) = (
+        list[0]["id"].as_str().unwrap().to_string(),
+        list[0]["task_id"].as_str().unwrap().to_string(),
+    );
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    let held_before = held_reasons(&h).len();
+    // As an older build recorded it: only main's own commit, named as
+    // if it were work left behind. The new build's check finds no
+    // local commits (base commits are exempt), so it clears at once.
+    h.store
+        .mark_merge_left(
+            &pr_id,
+            "a local commit not on the pull request's head: Show when an OpenCode worker starts without Quark's tools (#807)",
+        )
+        .unwrap();
+    assert_eq!(h.store.leftovers_ids().unwrap(), vec![pr_id]);
+    h.center.refresh().await;
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+    assert_eq!(
+        held_reasons(&h).len(),
+        held_before,
+        "no hold report to the coordinator"
+    );
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+}
+
+#[tokio::test]
+async fn an_old_leftovers_record_naming_real_work_stays() {
+    let h = harness().await;
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let pr_id = list[0]["id"].as_str().unwrap().to_string();
+    h.store
+        .mark_merge_left(
+            &pr_id,
+            "a local commit not on the pull request's head: fix the empty cart",
+        )
+        .unwrap();
+    // The work is still there: the record must not clear.
+    h.engine
+        .set_local_commits("ship-pr-center", vec!["fix the empty cart".into()]);
+    h.center.refresh().await;
+    assert_eq!(h.store.leftovers_ids().unwrap(), vec![pr_id]);
+}
+
 fn merged_writes(h: &Harness) -> Vec<Vec<String>> {
     merged_writes_of(&h.engine)
 }
@@ -1799,6 +1874,7 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
         conn.execute_batch(
             "DROP TABLE devices;
              DROP TABLE host_unasked_tells;
+             DROP TABLE pr_rebases;
              PRAGMA user_version = 83;",
         )
         .unwrap();

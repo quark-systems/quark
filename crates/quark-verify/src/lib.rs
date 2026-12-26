@@ -28,7 +28,8 @@ pub use merge::{
 };
 pub use pipeline::{
     check_log, forge_remote, journeys_log_prefix, logs_dir, CheckGate, GatesConfig, HoldoutGate,
-    JourneysGate, NativePipeline, PipelineTarget, RepoGates, GATES_SCHEMA, LEGACY_GATES_SCHEMA,
+    JourneysGate, NativePipeline, PipelineTarget, RebasedRecorder, RepoGates, GATES_SCHEMA,
+    LEGACY_GATES_SCHEMA,
 };
 
 /// Event kinds this crate owns (prefix `verify`).

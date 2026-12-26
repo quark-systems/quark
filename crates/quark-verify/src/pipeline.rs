@@ -124,7 +124,7 @@ pub struct HoldoutGate {
 }
 
 /// Where a Project's changes are verified.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct PipelineTarget {
     /// A clone of the Project's repo. Never changed: work happens in scratch
     /// worktrees made from it.
@@ -142,6 +142,30 @@ pub struct PipelineTarget {
     /// Push a rebased head to its branch (with a lease on the old head)
     /// before verifying it. Off in shadow mode, where native never writes.
     pub push_rebased: bool,
+    /// Records a rebase Quark is about to push, before the push, so a
+    /// crash in between cannot lose that Quark did it. A failure here
+    /// stops the push: an unrecorded rebase would read as unpushed work.
+    pub on_rebased: Option<std::sync::Arc<dyn RebasedRecorder>>,
+}
+
+impl std::fmt::Debug for PipelineTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipelineTarget")
+            .field("checkout", &self.checkout)
+            .field("remote", &self.remote)
+            .field("repo_name", &self.repo_name)
+            .field("base", &self.base)
+            .field("tip", &self.tip)
+            .field("push_rebased", &self.push_rebased)
+            .field("on_rebased", &self.on_rebased.is_some())
+            .finish()
+    }
+}
+
+/// Persists that Quark rebased a pull request from one head to another.
+#[async_trait::async_trait]
+pub trait RebasedRecorder: Send + Sync {
+    async fn record(&self, pull_request: &str, from_sha: &str, to_sha: &str) -> Result<()>;
 }
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1800);
@@ -342,6 +366,15 @@ async fn rebase_and_run(
     }
     let head = git(dir, &["rev-parse", "HEAD"]).await?;
     if t.push_rebased && head != change.head {
+        if let Some(recorder) = &t.on_rebased {
+            recorder
+                .record(
+                    change.pull_request.as_deref().unwrap_or_default(),
+                    &change.head,
+                    &head,
+                )
+                .await?;
+        }
         let lease = format!(
             "--force-with-lease=refs/heads/{}:{}",
             change.branch, change.head

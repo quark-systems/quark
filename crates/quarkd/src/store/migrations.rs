@@ -131,6 +131,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0083_task_warnings", additive),
     migration!("0084_host_unasked_tells", additive),
     migration!("0085_devices", additive),
+    migration!("0086_pr_rebases", additive),
 ];
 
 /// The schema version a fully migrated database has.
@@ -327,6 +328,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!((warning, kind), (None, None));
+    }
+
+    #[test]
+    fn pr_rebases_migration_upgrades_from_85_and_keeps_the_chain() {
+        // The schema before this migration: 0085, the last one before
+        // `pr_rebases` (0086).
+        const BEFORE: usize = 85;
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, m) in MIGRATIONS.iter().take(BEFORE).enumerate() {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(m.sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        migrate(&mut conn).unwrap();
+        assert_eq!(usable_version(&conn).unwrap(), SCHEMA_VERSION);
+        conn.execute(
+            "INSERT INTO pr_rebases (pull_request_url, from_sha, to_sha, recorded_at)
+             VALUES ('https://github.com/o/r/pull/1', 'a', 'b', 't'),
+                    ('https://github.com/o/r/pull/1', 'b', 'c', 't')",
+            [],
+        )
+        .unwrap();
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT from_sha, to_sha FROM pr_rebases ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![("a".into(), "b".into()), ("b".into(), "c".into())]
+        );
     }
 
     #[test]

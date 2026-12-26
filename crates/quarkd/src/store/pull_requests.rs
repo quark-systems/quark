@@ -889,6 +889,63 @@ impl Store {
         })
     }
 
+    /// Records that Quark rebased `url` from `from_sha` to `to_sha` and
+    /// pushed it. Written before the push, so a crash between the two
+    /// cannot lose the fact that Quark did the rebase.
+    pub fn record_pr_rebase(&self, url: &str, from_sha: &str, to_sha: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "INSERT OR IGNORE INTO pr_rebases (pull_request_url, from_sha, to_sha, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![url, from_sha, to_sha, now_rfc3339()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Every head `url` was rebased from, walking the chain back from
+    /// `head_sha`: for A to B to C, a check against C gets [A, B].
+    pub fn rebased_from(&self, url: &str, head_sha: &str) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut out = Vec::new();
+            let mut current = head_sha.to_string();
+            loop {
+                let prev: Option<String> = c
+                    .query_row(
+                        "SELECT from_sha FROM pr_rebases WHERE pull_request_url = ?1 AND to_sha = ?2
+                         ORDER BY recorded_at DESC, rowid DESC LIMIT 1",
+                        params![url, current],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(prev) = prev else { break };
+                if out.contains(&prev) {
+                    break;
+                }
+                out.push(prev.clone());
+                current = prev;
+            }
+            out.reverse();
+            Ok(out)
+        })
+    }
+
+    /// The latest rebase of `url`, as `(from_sha, to_sha)`, when its new
+    /// head is still the pull request's head.
+    pub fn latest_rebase(&self, url: &str, head_sha: &str) -> Result<Option<(String, String)>> {
+        self.read(|c| {
+            let row = c
+                .query_row(
+                    "SELECT from_sha, to_sha FROM pr_rebases WHERE pull_request_url = ?1 AND to_sha = ?2
+                     ORDER BY recorded_at DESC, rowid DESC LIMIT 1",
+                    params![url, head_sha],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            Ok(row)
+        })
+    }
+
     /// Forgets every telling of pull request `pr_id`, so clearing its
     /// leftovers tells the engine again, cleanly.
     pub fn forget_merge_tells(&self, pr_id: &str) -> Result<()> {
@@ -1876,6 +1933,30 @@ mod tests {
                 session_ended: false,
             }],
         }
+    }
+
+    #[test]
+    fn rebased_from_walks_the_chain_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quark.db");
+        let url = "https://github.com/o/r/pull/1";
+        {
+            let store = Store::open(&path).unwrap();
+            store.record_pr_rebase(url, "a", "b").unwrap();
+            store.record_pr_rebase(url, "b", "c").unwrap();
+            // A duplicate record changes nothing.
+            store.record_pr_rebase(url, "a", "b").unwrap();
+            assert_eq!(store.rebased_from(url, "c").unwrap(), vec!["a", "b"]);
+            assert_eq!(store.rebased_from(url, "b").unwrap(), vec!["a"]);
+            assert_eq!(store.rebased_from(url, "a").unwrap(), Vec::<String>::new());
+            assert_eq!(
+                store.latest_rebase(url, "c").unwrap(),
+                Some(("b".to_string(), "c".to_string()))
+            );
+        }
+        // Reopened from disk: the chain is still there.
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.rebased_from(url, "c").unwrap(), vec!["a", "b"]);
     }
 
     fn store_with_pr() -> (Store, String) {

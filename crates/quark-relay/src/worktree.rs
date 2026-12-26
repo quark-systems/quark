@@ -13,7 +13,7 @@
 
 use std::path::PathBuf;
 
-use quark_worktree::checks::{self, LocalWork};
+use quark_worktree::checks::{self, LocalWork, LocalWorkQuery};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -24,6 +24,15 @@ pub struct Request {
     /// also says what the worktree holds past it, by content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
+    /// Heads Quark rebased from and the base branch, so a worktree on
+    /// an old head or on the base is not read as unpushed work. An
+    /// older relay ignores these fields and answers as before.
+    #[serde(default, skip_serializing_if = "query_is_empty")]
+    pub query: LocalWorkQuery,
+}
+
+fn query_is_empty(query: &LocalWorkQuery) -> bool {
+    query.rebased_from.is_empty() && query.base.is_none()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -59,7 +68,7 @@ pub async fn run(req: &Request) -> Answer {
     }
     let unpushed_commits = checks::unpushed_commits_in(&req.worktree, None).await;
     let local_work = match &req.head_sha {
-        Some(head) => Some(checks::local_work_in(&req.worktree, head).await),
+        Some(head) => Some(checks::local_work_with(&req.worktree, head, &req.query).await),
         None => None,
     };
     Answer {
@@ -116,6 +125,7 @@ mod tests {
         let got = run(&Request {
             worktree: wt.clone(),
             head_sha: Some(head),
+            query: LocalWorkQuery::default(),
         })
         .await;
         assert_eq!(got.unpushed_commits, Some(1), "{got:?}");
@@ -126,10 +136,52 @@ mod tests {
         let got = run(&Request {
             worktree: wt,
             head_sha: None,
+            query: LocalWorkQuery::default(),
         })
         .await;
         assert_eq!(got.unpushed_commits, Some(1));
         assert!(got.local_work.is_none());
+    }
+
+    #[tokio::test]
+    async fn answers_with_a_query_for_a_rebased_old_head() {
+        let (dir, wt) = feat_repo();
+        let old = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["-C", wt.to_str().unwrap(), "rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        sh(
+            dir.path(),
+            "git checkout -q main && printf m > main.txt && git add . && git commit -qm main",
+        );
+        sh(&wt, "git rebase -q main");
+        let new = String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .args(["-C", wt.to_str().unwrap(), "rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        assert_ne!(old, new);
+        sh(&wt, &format!("git checkout -q -d {old}"));
+        let got = run(&Request {
+            worktree: wt.clone(),
+            head_sha: Some(new),
+            query: LocalWorkQuery {
+                rebased_from: vec![old],
+                base: None,
+            },
+        })
+        .await;
+        assert!(got.error.is_none(), "{got:?}");
+        assert_eq!(got.local_work.unwrap(), LocalWork::default());
     }
 
     #[tokio::test]
@@ -138,12 +190,14 @@ mod tests {
         let got = run(&Request {
             worktree: dir.path().to_path_buf(),
             head_sha: None,
+            query: LocalWorkQuery::default(),
         })
         .await;
         assert!(got.error.is_some() && got.unpushed_commits.is_none());
         let got = run(&Request {
             worktree: _wt,
             head_sha: Some("HEAD".into()),
+            query: LocalWorkQuery::default(),
         })
         .await;
         assert!(got.error.is_some() && got.local_work.is_none());
