@@ -21,7 +21,8 @@ permissions:
 jobs:
   # What a pull request can affect, from its changed files alone (plain git,
   # no third-party action). Anything unsure runs: on a push, and for any
-  # file outside the lists below. A skipped job reports `skipped`, which
+  # file outside the lists below. On a push, everything runs.
+  # A skipped job reports `skipped`, which
   # Quark reads as green (crates/quark-verify/src/health.rs), so skipping
   # here only saves runner minutes.
   changes:
