@@ -55,7 +55,7 @@ npm run e2e             # Playwright against the demo daemon
 
 The worktree parity tests compare with treehouse 3.1.2 (`selfhost/treehouse.sh`, or `TREEHOUSE_BIN`) and pass vacuously without it; CI installs it.
 
-The Beads-driving tests (`beads`, `project_export`, `firstmate_import`) make their homes with `common::test_home()`, under the `quarkd-test-home-` prefix in the system temp folder. `bd init --server` detaches a `dolt sql-server` that outlives its test, so each harness stops the servers under its home on drop, and the first harness in a test process sweeps servers left by a killed run: only a `dolt sql-server` of the same user whose `--config` is under a prefixed home that no longer exists and is older than five minutes is stopped. Tests still run where `bd` or `dolt` is not installed.
+The Beads-driving tests (`beads`, `project_export`, `firstmate_import`) make their homes with `common::test_home()`, under the `quarkd-test-home-` prefix in the system temp folder. `bd init --server` detaches a `dolt sql-server` that outlives its test, so each harness stops the servers under its home on drop, and the first harness in a test process sweeps servers left by a killed run: only a `dolt sql-server` of the same user whose `--config` is under a prefixed home and is older than five minutes is stopped. Each home records its owning test process (pid and start time) before any server starts; when that owner is gone the sweep also removes the home, and when the home itself is already gone it stops the server alone. Tests still run where `bd` or `dolt` is not installed.
 CI (`.github/workflows/ci.yml`) runs the same checks on every pull request.
 
 ## Build sizes
