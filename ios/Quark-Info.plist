@@ -23,11 +23,22 @@
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
-	<!-- A Quark Cloud run on this machine (http://localhost) in the simulator; everything else is HTTPS. -->
+	<!-- A Quark run on this machine (http://localhost) in the simulator, and Tailscale names, which
+	     Tailscale encrypts (QuarkAddress in QuarkKit); everything else is HTTPS. -->
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>ts.net</key>
+			<dict>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
+		</dict>
 	</dict>
 	<key>UIApplicationSceneManifest</key>
 	<dict>

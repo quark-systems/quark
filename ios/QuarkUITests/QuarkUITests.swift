@@ -147,4 +147,46 @@ final class QuarkUITests: XCTestCase {
         XCTAssertTrue(find("Quark is asleep").waitForNonExistence(timeout: 15))
         shot("13 Awake again")
     }
+
+    // A Quark at its own address, beside the Quark Cloud test 2 signed in to.
+    func test3ConnectsToAnAddress() {
+        app.launch()
+        app.buttons["connection"].firstMatch.tap()
+        app.buttons["Add connection"].firstMatch.tap()
+        app.segmentedControls.buttons["Another address"].tap()
+        see("Connect to your Quark")
+        shot("14 Another address")
+        let address = app.textFields["Address"].firstMatch
+        address.tap()
+        address.typeText("http://quark.example.com\n")
+        see("Over Tailscale, http:// works")
+        app.buttons["Cancel"].firstMatch.tap()
+
+        app.buttons["connection"].firstMatch.tap()
+        app.buttons["Add connection"].firstMatch.tap()
+        app.segmentedControls.buttons["Another address"].tap()
+        app.textFields["Name"].firstMatch.tap()
+        app.textFields["Name"].firstMatch.typeText("Workshop")
+        address.tap()
+        address.typeText("\(cloud)/direct\n")
+        see("Connection: Workshop")
+        tab("Projects")
+        find("Orchard").tap()
+        see("The calendar now reads")
+        let box = app.descendants(matching: .any)["composer"].firstMatch
+        box.tap()
+        box.typeText("Thanks")
+        app.buttons["Send"].tap()
+        // Over its live connection, without a sign-in.
+        see("Thanks")
+        shot("15 Connected to an address")
+        app.navigationBars.buttons.firstMatch.tap()
+
+        app.buttons["connection"].firstMatch.tap()
+        see("Acme")
+        shot("16 Connections")
+        app.buttons["Remove Workshop"].firstMatch.tap()
+        app.buttons["Remove"].firstMatch.tap()
+        see("Connection: Acme")
+    }
 }

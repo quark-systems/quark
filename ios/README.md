@@ -1,7 +1,7 @@
 # Quark for iPhone and iPad
 
 A SwiftUI app (iOS and iPadOS 26) for the moments Quark needs you: answer decisions, talk to a
-project's coordinator, watch its workers. It signs in to Quark Cloud and is a client only:
+project's coordinator, watch its workers. It signs in to Quark Cloud, or connects to a Quark at its own address, and is a client only:
 every fact and action goes through quarkd's `/v1` API (`api/openapi.json`) and Quark Cloud's own.
 Setting up projects, agents and dispatch stays on a computer.
 
@@ -25,6 +25,9 @@ CI (`.github/workflows/ios.yml`) runs them on an iPhone and an iPad and keeps th
 
 - **Sign-in.** The system's sign-in sheet opens `/v1/auth/github/start` with PKCE and comes back
   to `quark://signed-in`. The refresh token is in the Keychain, on this device only.
+- **Another address.** A Quark someone runs themselves (`quarkd --hosted-listen`) needs no sign-in: whoever reaches it
+  can use it. It takes `https`, or `http` with a Tailscale machine's full name (`QuarkAddress`); App Transport Security
+  in `Quark-Info.plist` allows the same. A connection is one or the other (`Home.isDirect`).
 - **Tokens** travel in headers, never in a URL. Requests use `URLSession.quark`, which keeps
   nothing on disk.
 - **Live updates.** One WebSocket on `/v1/events` while the app is on screen. `EventFollower`

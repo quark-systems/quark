@@ -1,17 +1,30 @@
 import Foundation
 import QuarkKit
 
-/// One connection of this app: a person's Projects in one org of a Quark Cloud.
+/// One connection of this app: a person's Projects in one org of a Quark Cloud, or a Quark
+/// they run themselves, at its own address.
 struct Home: Codable, Equatable, Identifiable {
-    /// The Quark Cloud's address.
+    /// The Quark Cloud's address, or the Quark's own.
     var control: String
-    var org: CloudOrg
-    var user: CloudUser
-    /// Where the Projects run; nil until the person has any. Never shown.
+    /// Both nil for a Quark at its own address.
+    var org: CloudOrg?
+    var user: CloudUser?
+    /// Where the Projects run on Quark Cloud; nil until the person has any. Never shown.
     var runtime: CloudRuntime?
+    /// What the person calls it.
+    var label: String?
 
-    var id: String { "\(control)|\(org.id)" }
-    var host: String { URL(string: control)?.host() ?? control }
+    /// Whether the app reaches this Quark itself, with no Quark Cloud and no sign-in.
+    var isDirect: Bool { org == nil }
+    var id: String { org.map { "\(control)|\($0.id)" } ?? "daemon:\(control)" }
+    var name: String { label ?? org?.name ?? host }
+
+    var host: String {
+        guard let url = URL(string: control), let host = url.host() else { return control }
+        return isDirect ? url.port.map { "\(host):\($0)" } ?? host : host
+    }
+
+    var isOnTailnet: Bool { isDirect && QuarkAddress.isOnTailnet(URL(string: control)?.host() ?? "") }
 }
 
 /// Where this app keeps what it knows, unreadable while the phone is locked.
