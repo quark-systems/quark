@@ -204,30 +204,45 @@ mod tests {
         s.put_project_secret(&row("sec_b00001", "p1", "GROQ_API_KEY", "value"))
             .unwrap();
         assert_eq!(
-            s.project_secret("p1", "sec_a00001").unwrap().unwrap().last_used,
+            s.project_secret("p1", "sec_a00001")
+                .unwrap()
+                .unwrap()
+                .last_used,
             None
         );
         // Listing (a read) never stamps anything.
         let _ = s.project_secrets("p1").unwrap();
         assert_eq!(
-            s.project_secret("p1", "sec_a00001").unwrap().unwrap().last_used,
+            s.project_secret("p1", "sec_a00001")
+                .unwrap()
+                .unwrap()
+                .last_used,
             None
         );
         // A launch stamps only the ids given, only in its own project.
         s.mark_project_secrets_used("p1", &["sec_a00001".into()], "2026-12-22T00:00:00Z")
             .unwrap();
         assert_eq!(
-            s.project_secret("p1", "sec_a00001").unwrap().unwrap().last_used,
+            s.project_secret("p1", "sec_a00001")
+                .unwrap()
+                .unwrap()
+                .last_used,
             Some("2026-12-22T00:00:00Z".into())
         );
         assert_eq!(
-            s.project_secret("p1", "sec_b00001").unwrap().unwrap().last_used,
+            s.project_secret("p1", "sec_b00001")
+                .unwrap()
+                .unwrap()
+                .last_used,
             None
         );
         s.mark_project_secrets_used("p2", &["sec_a00001".into()], "2026-12-23T00:00:00Z")
             .unwrap();
         assert_eq!(
-            s.project_secret("p1", "sec_a00001").unwrap().unwrap().last_used,
+            s.project_secret("p1", "sec_a00001")
+                .unwrap()
+                .unwrap()
+                .last_used,
             Some("2026-12-22T00:00:00Z".into())
         );
         // A later launch moves it; an empty list is a no-op.
@@ -236,7 +251,10 @@ mod tests {
         s.mark_project_secrets_used("p1", &["sec_a00001".into()], "2026-12-24T00:00:00Z")
             .unwrap();
         assert_eq!(
-            s.project_secret("p1", "sec_a00001").unwrap().unwrap().last_used,
+            s.project_secret("p1", "sec_a00001")
+                .unwrap()
+                .unwrap()
+                .last_used,
             Some("2026-12-24T00:00:00Z".into())
         );
     }
