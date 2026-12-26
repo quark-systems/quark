@@ -35,6 +35,7 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: theme, color scheme, dark mode (as a setting's name).
 - **Connection**: one Quark this app can show: This computer (always there), one through Quark Cloud, or another address. A window shows one connection at a time; the button at the top of the left list says which and switches it.
   _Avoid_: remote, server, daemon (in copy), This Mac.
+- **Code** (to sign in): the eight letters, like `BCDF-GHJK`, that sign one device in to your own Quark, once. Say "Sign in with a code", not "pair", except in the command `quarkd pair`.
 - **Connections**: the screen that adds, renames, checks, signs in or out of, and removes connections, and picks which one Quark opens on.
   _Avoid_: connection manager, remote panel.
 - **Quark Cloud**: the shared service you sign in to (by its address) to reach your team's Quark Cluster. It holds sign-in, orgs and roles, never a team's code or secrets. Desktop app only.

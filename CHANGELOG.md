@@ -10,19 +10,19 @@ page lists every merged pull request.
 
 ### Security
 
-- **Upgrade path — read first:** a `quarkd` started with `--hosted-listen` and
-  neither `--hosted-oidc-issuer`/`--hosted-oidc-audience` nor
-  `--hosted-trust-gateway` now **refuses to start** (loopback binds included),
-  instead of warning. Existing open setups stop at their next update until
-  their owner picks a way out. Add one of these to the start command:
-  `--hosted-oidc-issuer <url> --hosted-oidc-audience <client id>`, or
-  `--hosted-trust-gateway` only behind a gateway that checks every caller, or
-  `--hosted-allow-anyone-unsafe` (`QUARKD_HOSTED_ALLOW_ANYONE_UNSAFE=true`) to
-  start open anyway, with a warning at every start. Secrets stay refused
-  under the override. A hosted core (`--role core`) is unaffected: its
-  listener is behind the control plane's token gate. See
-  [Hosted listener](docs/engine/hosted-listener.md). Quark in a Kubernetes
-  workspace can now save secrets, since its gateway checks every caller.
+- **Your own Quark now asks each device to sign in.** A `quarkd` started with
+  `--hosted-listen` and nothing that checks its callers used to let in anyone
+  who could reach it. Now each device signs in once with a code: run
+  `quarkd pair` on the computer it runs on, and enter the code in the browser
+  page or in the desktop app. `quarkd devices` lists the devices and ends one's
+  sign-in. **When you update:** every device is asked for a code once. QuarkBar,
+  the CLI and the iPhone and iPad app can't enter one yet; to keep them
+  working until they can, start it with `--hosted-allow-anyone-unsafe`, which
+  checks nobody and warns at every start. `--hosted-oidc-issuer` and
+  `--hosted-trust-gateway` work as before, and a hosted core (`--role core`) is
+  unaffected. See [Hosted listener](docs/engine/hosted-listener.md). Quark in a
+  Kubernetes workspace can now save secrets, since its gateway checks every
+  caller.
 
 ### Fixed
 

@@ -2,29 +2,23 @@
 // on, always with a way back to this computer. Once something has loaded it is a bar instead, so
 // what is on the screen stays readable.
 import React, { useEffect, useState } from "react";
-import { type Connection, listConnections } from "../connections";
+import type { Connection } from "../connections";
 import { connectionKind } from "../api/client";
 import { go } from "../nav";
 import { start, useStore } from "../store";
 import { Banner, Button, StateShape } from "../ui";
 import { useSignIn } from "./cloudSignIn";
 import { showConnection } from "./ConnectionSwitcher";
-import { useConnections } from "./connectionStatus";
+import { type Down, useConnections, wayBack } from "./connectionStatus";
+import { EnterCodePage } from "./EnterCode";
 
 const where = (c: Connection) => (c.kind === "cloud" ? c.control ?? c.address : c.address).replace(/^https?:\/\//, "");
 
-/** Where to go back to, when the window shows something else: this computer,
- *  or the page's own origin. The latter is a verify-quark run's daemon
- *  (served through the app server); "This computer" there is the real
- *  quarkd on 7380, which the run's guard refuses, so it is not a way back. */
-function wayBack(current: string): Connection | null {
-  const list = listConnections().filter((c) => c.id !== current);
-  return list.find((c) => c.address.replace(/\/$/, "") === location.origin)
-    ?? list.find((c) => c.id === "local")
-    ?? null;
+export function ConnectionDownPage({ why }: { why: Down }) {
+  return why === "needs_code" ? <EnterCodePage /> : <NothingToShow why={why} />;
 }
 
-export function ConnectionDownPage({ why }: { why: "down" | "signed_out" }) {
+function NothingToShow({ why }: { why: "down" | "signed_out" }) {
   const { c } = useConnections().current;
   const back = wayBack(c.id);
   const [trying, setTrying] = useState(false);
@@ -71,6 +65,7 @@ export function ConnectionDownBar() {
   const { c } = useConnections().current;
   const loaded = useStore((s) => !!s.health);
   const authExpired = useStore((s) => s.authExpired);
+  const codeNeeded = useStore((s) => s.codeNeeded);
   const lost = useStore((s) => !!s.health && !s.connected && !s.asleep && !s.authExpired);
   const saving = useStore((s) => s.saving);
   const [quiet, setQuiet] = useState(false);
@@ -81,17 +76,19 @@ export function ConnectionDownBar() {
   }, [lost, c.id]);
   const { waiting, error, run } = useSignIn();
   const back = wayBack(c.id);
-  // A hosted page signs in through its gateway, whose sign-in runs on page load.
+  // A hosted page signs in through its gateway, whose sign-in runs on page load, unless its Quark
+  // asks for a code: then the page itself does, once nothing is loaded.
   const cloud = connectionKind() === "cloud";
-  if (authExpired && (loaded || !cloud)) {
+  if (authExpired && (loaded || (!cloud && !codeNeeded))) {
     return (
       <div className="session-banner auth-expired" role="alert" data-testid="auth-expired-banner">
-        <span className="min-w-0 wrap-anywhere">{!cloud ? "You were signed out. Sign in again to reconnect."
+        <span className="min-w-0 wrap-anywhere">{codeNeeded ? `This device was signed out of ${c.name}. Sign in with a new code to go on.`
+          : !cloud ? "You were signed out. Sign in again to reconnect."
           : error ? `Sign in didn't work. ${error}` : `Signed out of ${c.name}. Sign in to go on.`}</span>
         <span className="spacer" />
         {cloud && back && <Button onClick={() => showConnection(back)}>{`Switch to ${back.name}`}</Button>}
         <Button kind="primary" data-testid="sign-in-again" disabled={waiting}
-          onClick={() => { if (cloud) void run(c.control ?? ""); else location.reload(); }}>
+          onClick={() => { if (codeNeeded) void start(); else if (cloud) void run(c.control ?? ""); else location.reload(); }}>
           {waiting ? "Waiting for the browser…" : cloud ? "Sign in" : "Sign in again"}
         </Button>
       </div>

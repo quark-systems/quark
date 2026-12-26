@@ -160,8 +160,22 @@ export function setDaemonUrl(url: string) {
   });
 }
 
-let onAuthExpired: (() => void) | null = null;
-export function setAuthExpiredHandler(fn: (() => void) | null) { onAuthExpired = fn; }
+let onAuthExpired: ((code: string | null) => void) | null = null;
+/** Told of every 401, with the reason's code when the daemon gave one. */
+export function setAuthExpiredHandler(fn: ((code: string | null) => void) | null) { onAuthExpired = fn; }
+
+/**
+ * Whether a refusal means this device signs in with a code (`quarkd pair`): it has not yet, or
+ * its sign-in was ended.
+ */
+export function needsCode(code: string | null | undefined): boolean {
+  return code === "pairing_required" || code === "device_signed_out";
+}
+/** The code of a refusal, leaving `r` to be read again. */
+export async function errorCode(r: Response): Promise<string | null> {
+  const j = await r.clone().json().catch(() => null) as { error?: { code?: unknown } } | null;
+  return typeof j?.error?.code === "string" ? j.error.code : null;
+}
 
 let onWorkspaceAsleep: (() => void) | null = null;
 export function setWorkspaceAsleepHandler(fn: (() => void) | null) { onWorkspaceAsleep = fn; }
@@ -267,7 +281,7 @@ export function setRemoteConnection(conn: RemoteConnection | null, address?: str
 /** What Quark Cloud's refusals of a sign-in say. */
 export const SIGNED_OUT = /not signed in|signed out|sign in again/i;
 function signedOut(message: string): ApiError {
-  onAuthExpired?.();
+  onAuthExpired?.("not_signed_in");
   return new ApiError(401, "not_signed_in", message);
 }
 
@@ -294,8 +308,31 @@ export async function remoteToken(fresh = false): Promise<string | null> {
   return t.token;
 }
 
+// ---- a Quark at its own address (docs/engine/hosted-listener.md) ----
+// This computer signs in there once with a code. The desktop shell keeps the token, which
+// QuarkBar shares; a page the Quark served itself has a cookie instead, and never sees it.
+
+type DeviceTokenSource = (address: string) => Promise<string | null>;
+let deviceTokenSource: DeviceTokenSource | null = null;
+const deviceTokens = new Map<string, string | null>();
+/** Where sign-ins with a code are kept (the desktop shell's `pairing_token`; tests pass their own). */
+export function setDeviceTokenSource(f: DeviceTokenSource | null) { deviceTokenSource = f; deviceTokens.clear(); }
+
+/** This computer's token for the Quark at `address`, or null when it hasn't signed in there. */
+export async function deviceToken(address: string, fresh = false): Promise<string | null> {
+  if (!deviceTokenSource || address === DEFAULT_DAEMON || isHostedPage()) return null;
+  const known = deviceTokens.get(address);
+  if (known !== undefined && !fresh) return known;
+  const t = (await deviceTokenSource(address)) || null;
+  deviceTokens.set(address, t);
+  return t;
+}
+/** Forgets what was read of `address`'s sign-in, after it began or ended. */
+export function forgetDeviceToken(address: string) { deviceTokens.delete(address); }
+
 /**
- * `fetch` for the daemon's own URLs: carries the data plane's token when remote, and
+ * `fetch` for the daemon's own URLs: carries the data plane's token when remote, or this
+ * computer's own for a Quark at another address, and
  * asks for a fresh one once if the core refuses it. A request the gateway didn't pass on
  * because a snapshot is being saved is sent again until it is through, so nothing a person
  * sends then is lost; only the health check, which is how the app follows that, is answered.
@@ -304,8 +341,11 @@ export async function daemonFetch(url: string, init: RequestInit = {}): Promise<
   // The token goes only to the data plane itself, never to another host.
   const asked = connectionId();
   const own = url === daemon || url.startsWith(daemon + "/");
+  const at = daemon;
+  let sent: string | null = null;
   const send = async (fresh: boolean) => {
-    const token = own ? await remoteToken(fresh) : null;
+    const token = !own ? null : remote ? await remoteToken(fresh) : await deviceToken(at);
+    sent = token;
     const headers = new Headers(init.headers);
     if (token) headers.set("authorization", `Bearer ${token}`);
     const r = await fetch(url, { ...init, headers });
@@ -315,7 +355,10 @@ export async function daemonFetch(url: string, init: RequestInit = {}): Promise<
   const until = Date.now() + SAVING_FOR_MS;
   for (;;) {
     let r = await send(false);
-    if (r.status === 401 && remote && own && connectionId() === asked) r = await send(true);
+    if (r.status === 401 && own && connectionId() === asked) {
+      // Another app on this computer may have signed in again since the token was read.
+      if (remote || (await deviceToken(at, true)) !== sent) r = await send(true);
+    }
     if (r.status !== 503 || r.headers.get(SAVING_HEADER) !== "1" || connectionId() !== asked) return r;
     onSaving?.();
     if (url === daemonUrl() + "/v1/health" || Date.now() >= until) return r;
@@ -342,12 +385,12 @@ function noteSocketAuth(url: string, r: Response) {
 }
 
 /**
- * What to open a WebSocket for `path` with. When remote it needs a fresh token, and a webview
+ * What to open a WebSocket for `path` with. When remote it needs a fresh token (another address, this computer's), and a webview
  * can't set headers on it: the token goes as a subprotocol, never in the URL, which every
  * server and proxy on the way may log. Only a Quark Cloud from before that gets it there.
  */
 export async function socketTo(path: string): Promise<{ url: string; protocols?: string[] }> {
-  const token = await remoteToken(true);
+  const token = remote ? await remoteToken(true) : await deviceToken(daemon);
   const url = wsUrl(path);
   if (!token) return { url };
   if (!socketAuth.has(serverOf(daemon))) await daemonFetch(daemon + "/v1/health");
@@ -411,7 +454,7 @@ async function reqAt<T>(
   actionObserver?.(method, path, r.ok);
   const here = connectionId() === asked;
   if (r.status === 401 && here) {
-    onAuthExpired?.();
+    onAuthExpired?.(await errorCode(r));
   }
   if (r.status === 503) {
     const asleepHdr = r.headers.get(ASLEEP_HEADER)?.trim();

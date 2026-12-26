@@ -132,6 +132,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0084_host_unasked_tells", additive),
     migration!("0085_devices", additive),
     migration!("0086_pr_rebases", additive),
+    migration!("0087_paired_devices", additive),
 ];
 
 /// The schema version a fully migrated database has.

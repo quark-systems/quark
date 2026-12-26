@@ -9,10 +9,11 @@ import {
 import { openExternal } from "../links";
 import { go, href } from "../nav";
 import {
-  cloudMe, dataPlanes, deviceApprove, deviceLookup, lastControl, linkGitHub, orgGitHub, remoteAvailable, signOut, type OrgGitHub,
+  cloudMe, dataPlanes, deviceApprove, deviceLookup, endPairing, lastControl, linkGitHub, orgGitHub, remoteAvailable, signOut, type OrgGitHub,
   type RemoteDataPlane,
 } from "../remote";
 import { sameCloud, useSignIn } from "../shell/cloudSignIn";
+import { CodeField, isWholeCode, signInWithCode } from "../shell/EnterCode";
 import { connectionIcon, openWindow, showConnection } from "../shell/ConnectionSwitcher";
 import { type ShownConnection, useConnections } from "../shell/connectionStatus";
 import { setDeviceCode, useDeviceCode } from "../shell/deviceCode";
@@ -147,6 +148,7 @@ async function remove(c: Connection, current: boolean) {
   if (c.control && remoteAvailable() && !all.some((x) => x.id !== c.id && sameCloud(x.control, c.control))) {
     await signOut(c.control).catch(() => { /* already signed out, or Quark Cloud is unreachable */ });
   }
+  if (c.id !== "local" && c.kind !== "cloud") await endPairing(c.address).catch(() => { /* another signed-in device can end it there */ });
   if (current) {
     const next = all.find((x) => x.id !== c.id);
     switchTo(next ?? { id: "local", kind: "local", name: "", address: "", last_used: "" }, true);
@@ -177,6 +179,8 @@ function EditForm({ c, current }: { c: Connection; current: boolean }) {
     if (name.trim() !== c.name) next = renameConnection(next, name);
     setName(next.name);
     if (next.id !== c.id) {
+      // A sign-in belongs to the address it was made for.
+      void endPairing(c.address).catch(() => {});
       if (current) void start();
       go({ name: "connections", id: next.id });
     }
@@ -213,7 +217,7 @@ export function checkFacts(c: Connection, r: ConnectionCheck): [PillState, strin
       ...(c.kind === "cloud" ? [["done", "Awake"] as [PillState, string]] : []),
     ];
     case "asleep": return [["done", "Quark Cloud answers"], ["idle", "Asleep. It wakes when you open it."]];
-    case "signed_out": return [["needs", "Signed out. Sign in to see its projects."]];
+    case "signed_out": return [["needs", r.needsCode ? "It asks this computer for a code. Switch to it to enter one." : "Signed out. Sign in to see its projects."]];
     case "down": return [["failed", `${r.detail ?? "Nothing answered"}.`.replace(/\.\.$/, ".")]];
   }
 }
@@ -368,10 +372,15 @@ function AddDialog({ open, onClose, showing }: { open: boolean; onClose: () => v
   const [name, setName] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
   const [added, setAdded] = useState<Connection[] | null>(null);
+  // The address that answered but asks this computer to sign in, and the code typed for it.
+  const [asks, setAsks] = useState<string | null>(null);
+  const [code, setCode] = useState("");
+  const [codeProblem, setCodeProblem] = useState<string | null>(null);
   const { waiting, error, run, cancel } = useSignIn();
   useEffect(() => {
     if (!open) return;
     setKind(canCloud ? "cloud" : "address"); setAddress(canCloud ? lastControl() : ""); setName(""); setProblem(null); setAdded(null);
+    setAsks(null); setCode(""); setCodeProblem(null);
   }, [open]);
   const close = () => { cancel(); onClose(); };
 
@@ -398,7 +407,11 @@ function AddDialog({ open, onClose, showing }: { open: boolean; onClose: () => v
     }
     const taken = listConnections().find((c) => c.id === addressId(p.address));
     if (taken) { setProblem(`That is already here as ${taken.name}.`); return false; }
+    if (asks === p.address) {
+      try { await signInWithCode(p.address, code); } catch (e) { setCodeProblem(errText(e)); return false; }
+    }
     const r = await checkConnection({ id: addressId(p.address), kind: "local", name: "", address: p.address, last_used: "" });
+    if (r.needsCode) { setAsks(p.address); return false; }
     if (r.state === "down") {
       // A verify-quark page refuses another daemon outright; saying "check
       // that Quark is running there" would send the person the wrong way.
@@ -417,13 +430,13 @@ function AddDialog({ open, onClose, showing }: { open: boolean; onClose: () => v
     <Dialog open={open} onOpenChange={(o) => { if (!o) close(); }} form testid="add-connection"
       title={added ? `${names}: ${added[0].kind === "cloud" ? "signed in and added" : "added"}` : "Add connection"}
       keep={!added ? "Cancel" : added.length === 1 ? "Stay here" : undefined}
-      action={added ? (added.length === 1 ? "Switch now" : "Done") : kind === "cloud" ? "Sign in" : "Check and add"}
-      running="Checking…" canAct={!!added || (!!address.trim() && !waiting)} onAction={act}>
+      action={added ? (added.length === 1 ? "Switch now" : "Done") : kind === "cloud" ? "Sign in" : asks ? "Sign in and add" : "Check and add"}
+      running={asks ? "Signing in…" : "Checking…"} canAct={!!added || (!!address.trim() && !waiting && (!asks || isWholeCode(code)))} onAction={act}>
       {added ? <p className={LINE}>This window is still on <b>{showing}</b>. Switch whenever you like, from the top of the left list.</p> : <>
         {canCloud && (
           <Field label="What to connect to" group>
             <OptionCards<Kind> name="connection-kind" value={kind}
-              onChange={(k) => { setKind(k); setProblem(null); cancel(); setAddress(k === "cloud" ? lastControl() : ""); }}
+              onChange={(k) => { setKind(k); setProblem(null); cancel(); setAddress(k === "cloud" ? lastControl() : ""); setAsks(null); }}
               options={[
                 { value: "cloud", label: "Quark Cloud", description: "Your team's Quark. You sign in through the browser." },
                 { value: "address", label: "Another address", description: "A Quark you run yourself, such as a dev build on another port." },
@@ -432,9 +445,10 @@ function AddDialog({ open, onClose, showing }: { open: boolean; onClose: () => v
         )}
         <Field label="Address" error={problem}>
           <TextInput mono value={address} disabled={waiting} invalid={!!problem} spellCheck={false} autoComplete="url" data-testid="add-connection-address"
-            onChange={(e) => { setAddress(e.target.value); setProblem(null); }}
+            onChange={(e) => { setAddress(e.target.value); setProblem(null); setAsks(null); }}
             placeholder={kind === "cloud" ? "https://quark.example.com" : "http://127.0.0.1:7390"} />
         </Field>
+        {asks && <CodeField value={code} error={codeProblem} onChange={(v) => { setCode(v); setCodeProblem(null); }} />}
         <Field label="Name (optional)">
           <TextInput value={name} disabled={waiting} onChange={(e) => setName(e.target.value)} placeholder={kind === "cloud" ? "Acme" : "Dev build"} data-testid="add-connection-name" />
         </Field>

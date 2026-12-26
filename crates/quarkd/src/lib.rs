@@ -76,6 +76,8 @@ pub mod org_agents;
 pub mod outbox;
 pub mod overview;
 pub mod own_push;
+pub mod pairing;
+pub mod pairing_cli;
 pub mod person_agents;
 pub mod pr_center;
 pub mod pr_conflicts;
@@ -154,13 +156,6 @@ pub fn now_rfc3339() -> String {
 /// Opens the store, builds the engine adapter, starts the projector and
 /// serves the API until shutdown.
 pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
-    // First, before the store, migrations, listeners or workers: a hosted
-    // listener with no caller check refuses to start (see hosted_auth).
-    config.hosted_auth.startup_check(
-        config.hosted_listen,
-        config.remote.is_some(),
-        config.hosted_allow_anyone_unsafe,
-    )?;
     if !config.listen.ip().is_loopback() {
         anyhow::bail!(
             "refusing to listen on non-loopback address {}; Local mode serves localhost only",
@@ -799,7 +794,20 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     });
     let mut capabilities = capabilities;
     capabilities.shells = capabilities.shells && shells.available();
+    // Unless something else checks the hosted listener's callers, they are
+    // devices that paired with a code.
+    let pairing = config
+        .hosted_listen
+        .filter(|_| capabilities.pairing)
+        .map(|at| {
+            Arc::new(pairing::Pairing::new(
+                state.store.clone(),
+                at,
+                config.hosted_address.clone(),
+            ))
+        });
     let runtime = Arc::new(runtime::DaemonRuntime {
+        pairing: pairing.clone(),
         instance_id,
         hosted,
         memory,
@@ -936,10 +944,13 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         let activity = runtime.activity.clone();
         let hosted_app = match hosted_core_app {
             Some(app) => app,
-            None => config.hosted_auth.apply(guard::hosted_router(
-                api::router_with_runtime(state, runtime, &[]),
-                config.web_dir.clone(),
-            )),
+            None => config.hosted_auth.apply(
+                guard::hosted_router(
+                    api::router_with_runtime(state, runtime, &[]),
+                    config.web_dir.clone(),
+                ),
+                pairing,
+            ),
         };
         let hosted_app = guard::count_writes(hosted_app, activity);
         let (tx, mut rx_loopback) = tokio::sync::watch::channel(false);

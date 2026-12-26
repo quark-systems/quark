@@ -9,7 +9,7 @@
 // keeps it in connections.json (crates/quark-client) and says when any app
 // changes it. localStorage holds a copy so the list reads synchronously; a
 // plain browser has only that copy.
-import { ASLEEP_HEADER, apiMismatch, connectionId, connectionKind, daemonUrl, DEFAULT_DAEMON, isHostedPage, LAUNCH_KEY, onConnectionChange,
+import { ASLEEP_HEADER, apiMismatch, connectionId, connectionKind, daemonUrl, DEFAULT_DAEMON, deviceToken, errorCode, isHostedPage, LAUNCH_KEY, needsCode, onConnectionChange,
   remoteConnection, setDaemonUrl, setRemoteConnection, SIGNED_OUT, tokenFor, type ConnectionKind } from "./api/client";
 
 export interface Connection {
@@ -303,6 +303,8 @@ export interface ConnectionCheck {
   mismatch?: string | null;
   /** Why nothing useful answered. */
   detail?: string;
+  /** With `signed_out`: this device signs in with a code. */
+  needsCode?: boolean;
 }
 
 const CHECK_MS = 8_000;
@@ -317,7 +319,7 @@ function within<T>(ms: number, p: Promise<T>): Promise<T> {
 /** Asks `c` how it is, without moving any window to it, and records what it said. */
 export async function checkConnection(c: Connection): Promise<ConnectionCheck> {
   const r = await ask(c);
-  if (r.state === "ok") reportConnectionState({ asleep: false, last_error: null, ...(c.kind === "cloud" ? { signed_in: true } : {}) }, c.id);
+  if (r.state === "ok") reportConnectionState({ asleep: false, last_error: null, ...(c.id !== "local" ? { signed_in: true } : {}) }, c.id);
   else if (r.state === "asleep") reportConnectionState({ asleep: true, signed_in: true, last_error: null }, c.id);
   else if (r.state === "signed_out") reportConnectionState({ signed_in: false }, c.id);
   else reportConnectionState({ last_error: r.detail ?? "Nothing answered" }, c.id);
@@ -332,10 +334,14 @@ async function ask(c: Connection): Promise<ConnectionCheck> {
       const t = await within(CHECK_MS, tokenFor({ control: c.control, dataPlane: c.cluster }));
       address = t.address?.replace(/\/$/, "") || address;
       headers.authorization = `Bearer ${t.token}`;
+    } else if (c.id !== "local") {
+      // Read again: another app on this computer may have signed in or out.
+      const t = await within(CHECK_MS, deviceToken(address, true));
+      if (t) headers.authorization = `Bearer ${t}`;
     }
     if (!address) return { state: "down", detail: "It has no address yet" };
     const r = await within(CHECK_MS, fetch(`${address}/v1/health`, { headers }));
-    if (r.status === 401) return { state: "signed_out" };
+    if (r.status === 401) return { state: "signed_out", needsCode: needsCode(await errorCode(r)) };
     const asleep = r.headers.get(ASLEEP_HEADER)?.trim().toLowerCase();
     if (r.status === 503 && asleep && asleep !== "0" && asleep !== "false") return { state: "asleep" };
     const h = r.ok ? await r.json().catch(() => null) as { version?: string; build?: string; api_version?: number; api_min?: number } | null : null;

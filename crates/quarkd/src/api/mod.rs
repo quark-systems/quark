@@ -35,6 +35,7 @@ mod metrics;
 mod openapi;
 mod overview;
 mod owners;
+mod pairing;
 mod personas;
 mod preferences;
 mod project_export;
@@ -337,6 +338,10 @@ const MODULES: &[Module] = &[
     Module {
         router: owners::router,
         openapi: <owners::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: pairing::router,
+        openapi: <pairing::Api as OpenApi>::openapi,
     },
 ];
 

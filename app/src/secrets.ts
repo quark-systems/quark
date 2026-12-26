@@ -48,7 +48,7 @@ export function secretsHome(kind: SecretsKind | undefined): string {
 
 /** Why this Quark stores no secrets, and who can change that. */
 export function secretsOffText(why: SecretsOff | null | undefined): string {
-  if (why === "hosted_unchecked") return "Nothing checks who opens it, so anyone who reaches its address could change them. Whoever runs it can set up sign-in.";
+  if (why === "hosted_unchecked") return "Nothing checks who opens it, so anyone who reaches its address could change them. Whoever runs it can have each device sign in with a code.";
   if (why === "hosted_macos") return "A hosted Quark on a Mac stores none until whoever runs it turns that on.";
   if (why === "unsupported") return "Quark can't store them on this system.";
   return "Whoever runs it turned that off, and can turn it on again.";

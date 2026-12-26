@@ -32,6 +32,8 @@ var (
 		`\blin_(?:api|oauth)_[A-Za-z0-9]{20,}`,
 		`\bATATT[A-Za-z0-9_\-=]{20,}`,
 		`\b(?:dc|inv|lc|pv|reg|rt|st|x)_[A-Za-z0-9_\-]{43}`,
+		// A device's sign-in to a person's own Quark.
+		`\bqkd_[A-Za-z0-9_\-]{43}`,
 	}, "|"))
 	// What goes before the secret is kept, as group 1.
 	secretPlaces = []*regexp.Regexp{

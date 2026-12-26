@@ -397,16 +397,16 @@ impl Auth {
 
 /// The WebSocket subprotocol a client offers next to its token, and the one
 /// answered: a browser refuses a socket whose server picks none it offered.
-const SOCKET_PROTOCOL: &str = "quark.v1";
+pub(crate) const SOCKET_PROTOCOL: &str = "quark.v1";
 /// Prefix of the subprotocol that carries the token.
-const SOCKET_BEARER: &str = "bearer.";
+pub(crate) const SOCKET_BEARER: &str = "bearer.";
 /// On every answer: a socket's token may come as a subprotocol, so the
 /// client keeps it out of the URL. A Quark Cluster's gateway replaces `core`
 /// with `gateway`: behind one that doesn't, `core` must not be relied on.
 pub(crate) const SOCKET_AUTH_HEADER: &str = "x-quark-socket-auth";
 
 /// The subprotocols a WebSocket upgrade offers.
-fn socket_protocols(req: &Request) -> impl Iterator<Item = &str> {
+pub(crate) fn socket_protocols(req: &Request) -> impl Iterator<Item = &str> {
     req.headers()
         .get_all(header::SEC_WEBSOCKET_PROTOCOL)
         .iter()

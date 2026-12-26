@@ -112,6 +112,45 @@ pub async fn remote_device_approve(
     cloud.device_approve(&control, &user_code).await
 }
 
+/// Sign-ins to a person's own Quark at its address, kept as the Cloud ones are.
+pub struct Pairings(Box<dyn quark_client::Secrets>);
+
+pub fn pairings() -> Pairings {
+    let store = quark_client::Store::open_default();
+    Pairings(quark_client::default_secrets(
+        store.dir(),
+        cfg!(debug_assertions),
+    ))
+}
+
+/// Trades a code from `quarkd pair` for this computer's sign-in to `address`.
+#[tauri::command]
+pub async fn pairing_pair(
+    pairings: tauri::State<'_, Pairings>,
+    address: String,
+    code: String,
+) -> Result<String, String> {
+    let name = quark_client::cloud::device_name("Quark app");
+    quark_client::pairing::pair(pairings.0.as_ref(), &address, &code, &name, "desktop").await
+}
+
+/// This computer's token for `address`, or null when it hasn't signed in.
+#[tauri::command]
+pub async fn pairing_token(
+    pairings: tauri::State<'_, Pairings>,
+    address: String,
+) -> Result<Option<String>, String> {
+    quark_client::pairing::token(pairings.0.as_ref(), &address)
+}
+
+#[tauri::command]
+pub async fn pairing_sign_out(
+    pairings: tauri::State<'_, Pairings>,
+    address: String,
+) -> Result<(), String> {
+    quark_client::pairing::sign_out(pairings.0.as_ref(), &address).await
+}
+
 /// `quark://device?control=…&code=…` (a device sign-in QR code): the script
 /// that hands it to the page, which opens Quark Cloud's approve step.
 pub fn device_link_script(url: &str) -> Option<String> {

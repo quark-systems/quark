@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, connectionId, ConnectionMovedError, type DataPlaneToken, daemonFetch, daemonUrl, DEFAULT_DAEMON, localDaemonUrl, req, setAuthExpiredHandler, setRemoteConnection, setTokenSource, socketTo } from "./client";
+import { ApiError, connectionId, ConnectionMovedError, type DataPlaneToken, daemonFetch, daemonUrl, DEFAULT_DAEMON, localDaemonUrl, needsCode, req, setAuthExpiredHandler, setDaemonUrl, setDeviceTokenSource, setRemoteConnection, setTokenSource, socketTo } from "./client";
 
 const conn = { control: "https://cp.example.com", dataPlane: "dp_1", name: "pilot" };
 
 afterEach(() => {
   setRemoteConnection(null);
   setTokenSource(null);
+  setDeviceTokenSource(null);
   setAuthExpiredHandler(null);
   vi.unstubAllGlobals();
 });
@@ -143,5 +144,55 @@ describe("remote data plane requests", () => {
     setRemoteConnection(conn, "https://dp.example.com");
     expect(daemonUrl()).toBe("https://dp.example.com");
     expect(localDaemonUrl()).toBe(DEFAULT_DAEMON);
+  });
+});
+
+describe("a Quark at its own address", () => {
+  const at = "https://box.tail1.ts.net";
+  const refusal = (code: string) => new Response(JSON.stringify({ error: { code, message: "no" } }), { status: 401 });
+
+  it("sends this computer's sign-in, on the event stream as a subprotocol", async () => {
+    setDaemonUrl(at);
+    const read = vi.fn(async () => "qkd_a");
+    setDeviceTokenSource(read);
+    const seen: (string | null)[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_u: string, init: RequestInit) => {
+      seen.push(new Headers(init.headers).get("authorization"));
+      return new Response("{}", { headers: { "x-quark-socket-auth": "core" } });
+    }));
+    await req("GET", "/v1/projects");
+    await req("GET", "/v1/projects");
+    expect(seen).toEqual(["Bearer qkd_a", "Bearer qkd_a"]);
+    expect(read.mock.calls).toEqual([[at]]);
+    expect(await socketTo("/v1/events")).toEqual({ url: "wss://box.tail1.ts.net/v1/events", protocols: ["quark.v1", "bearer.qkd_a"] });
+  });
+
+  it("picks up a sign-in made by another app, and says when a code is needed", async () => {
+    setDaemonUrl(at);
+    let kept: string | null = null;
+    setDeviceTokenSource(async () => kept);
+    const codes: (string | null)[] = [];
+    setAuthExpiredHandler((code) => { codes.push(code); });
+    const f = vi.fn(async (_u: string, init: RequestInit) =>
+      (new Headers(init.headers).get("authorization") === "Bearer qkd_b" ? new Response("{}") : refusal("pairing_required")));
+    vi.stubGlobal("fetch", f);
+    const e = await req("GET", "/v1/projects").catch((x) => x);
+    expect(e).toMatchObject({ status: 401, code: "pairing_required" });
+    expect(f).toHaveBeenCalledTimes(1);
+    expect(codes.map(needsCode)).toEqual([true]);
+    kept = "qkd_b";
+    await req("GET", "/v1/projects");
+    expect(codes).toHaveLength(1);
+  });
+
+  it("never sends one to this computer's own quarkd", async () => {
+    setDaemonUrl(DEFAULT_DAEMON);
+    const read = vi.fn(async () => "qkd_a");
+    setDeviceTokenSource(read);
+    const f = vi.fn(async (_u: string, _init: RequestInit) => new Response("{}"));
+    vi.stubGlobal("fetch", f);
+    await req("GET", "/v1/projects");
+    expect(read).not.toHaveBeenCalled();
+    expect(new Headers(f.mock.calls[0][1].headers).has("authorization")).toBe(false);
   });
 });

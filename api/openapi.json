@@ -3498,6 +3498,174 @@
         }
       }
     },
+    "/v1/paired-devices": {
+      "get": {
+        "tags": [
+          "paired-devices"
+        ],
+        "summary": "Every device signed in to this Quark, the latest used first.",
+        "operationId": "list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PairedDevice"
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Devices don't sign in to this Quark with a code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/paired-devices/codes": {
+      "post": {
+        "tags": [
+          "paired-devices"
+        ],
+        "summary": "A new code, good once for ten minutes, for one more device to sign in.",
+        "operationId": "new_code",
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceCode"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Devices don't sign in to this Quark with a code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/paired-devices/pair": {
+      "post": {
+        "tags": [
+          "paired-devices"
+        ],
+        "summary": "Sign this device in with a code. The one call that needs no sign-in.",
+        "description": "The answer holds the device's token, except for a `browser`, which gets\nit as a cookie its page can't read.",
+        "operationId": "pair",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PairDevice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceSignIn"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`wrong_code`: the code is unknown, used or out of time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Devices don't sign in to this Quark with a code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many wrong codes lately",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/paired-devices/{id}": {
+      "delete": {
+        "tags": [
+          "paired-devices"
+        ],
+        "summary": "End a device's sign-in, by its id or `current` for the one asking. What\nit holds open closes, and its next call is refused.",
+        "operationId": "end",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Device id, or `current`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Ended"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Devices don't sign in to this Quark with a code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/personas": {
       "get": {
         "tags": [
@@ -16181,6 +16349,10 @@
             "type": "boolean",
             "description": "Whether Project folders are on the same machine as this daemon's\nloopback clients, so a desktop app there may open them in local\napps (Finder, VSCodium) and offer local folder pickers. False on a\nhosted workspace and on a Quark Cluster core."
           },
+          "pairing": {
+            "type": "boolean",
+            "description": "Whether devices that reach this daemon over a network sign in with a\ncode (`/v1/paired-devices`)."
+          },
           "sandbox": {
             "type": "boolean",
             "description": "Whether the loopback HTML artifact preview sandbox is running."
@@ -17666,6 +17838,77 @@
           "gated",
           "direct"
         ]
+      },
+      "DeviceCode": {
+        "type": "object",
+        "description": "A code one more device can sign in with, once.",
+        "required": [
+          "code",
+          "expires_at"
+        ],
+        "properties": {
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the device reaches this daemon, when this daemon knows."
+          },
+          "code": {
+            "type": "string",
+            "description": "Eight letters, as people read them: `BCDF-GHJK`."
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the Quark app opens to sign in, with the address and the code.\nPresent with `address`."
+          },
+          "qr": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/QrCode",
+                "description": "`link` as a QR code."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "DeviceKind": {
+        "type": "string",
+        "enum": [
+          "phone",
+          "tablet",
+          "desktop",
+          "cli",
+          "browser"
+        ]
+      },
+      "DeviceSignIn": {
+        "type": "object",
+        "description": "A device's new sign-in.",
+        "required": [
+          "device"
+        ],
+        "properties": {
+          "device": {
+            "$ref": "#/components/schemas/PairedDevice"
+          },
+          "token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Sent as `Authorization: Bearer` from now on, and never shown again.\nAbsent for a browser, which gets it as a cookie."
+          }
+        }
       },
       "Diagnostics": {
         "type": "object",
@@ -22828,6 +23071,61 @@
           }
         }
       },
+      "PairDevice": {
+        "type": "object",
+        "description": "A device signing in with a code.",
+        "required": [
+          "code",
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "The code, however it was typed."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DeviceKind"
+          },
+          "name": {
+            "type": "string",
+            "description": "What the person calls the device, up to 80 characters."
+          }
+        }
+      },
+      "PairedDevice": {
+        "type": "object",
+        "description": "A device signed in to this daemon with a code (`/v1/paired-devices`).",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "paired_at",
+          "last_seen_at"
+        ],
+        "properties": {
+          "current": {
+            "type": "boolean",
+            "description": "Whether it is the one asking."
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DeviceKind"
+          },
+          "last_seen_at": {
+            "type": "string",
+            "description": "When it last called, to about a minute."
+          },
+          "name": {
+            "type": "string"
+          },
+          "paired_at": {
+            "type": "string"
+          }
+        }
+      },
       "Persona": {
         "type": "object",
         "description": "One persona pack, as the app needs it. Prompt fragments stay in the\ndaemon.",
@@ -24804,6 +25102,24 @@
           },
           "when": {
             "type": "object"
+          }
+        }
+      },
+      "QrCode": {
+        "type": "object",
+        "description": "A QR code to draw: an SVG path of its dark squares, on a `size` by `size`\ngrid with no quiet zone around it.",
+        "required": [
+          "size",
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
           }
         }
       },
@@ -29696,6 +30012,9 @@
     },
     {
       "name": "hosts"
+    },
+    {
+      "name": "paired-devices"
     },
     {
       "name": "terminals"

@@ -2,7 +2,7 @@
 // tokens their cores take. The desktop shell does
 // the sign-in and holds the refresh token (src-tauri/src/remote.rs); this module only
 // calls it. A plain browser has no shell, so there it is not offered.
-import { setTokenSource, type DataPlaneToken, type RemoteConnection } from "./api/client";
+import { forgetDeviceToken, setDeviceTokenSource, setTokenSource, type DataPlaneToken, type RemoteConnection } from "./api/client";
 
 export interface RemoteDataPlane {
   org: { id: string; name: string; role: string };
@@ -25,6 +25,21 @@ export function initRemote() {
   if (!remoteAvailable()) return;
   setTokenSource((conn: RemoteConnection, fresh: boolean) =>
     invoke<DataPlaneToken>("remote_token", { control: conn.control, dataPlane: conn.dataPlane, fresh }));
+  setDeviceTokenSource((address) => invoke<string | null>("pairing_token", { address }));
+}
+
+/** Signs this computer in to the Quark at `address` with a code; the shell keeps the sign-in. */
+export async function pairWithCode(address: string, code: string): Promise<void> {
+  if (!remoteAvailable()) throw new Error("Open that address in this browser to sign in to it.");
+  await invoke<string>("pairing_pair", { address, code });
+  forgetDeviceToken(address);
+}
+
+/** Ends this computer's sign-in to the Quark at `address`, if it has one. */
+export async function endPairing(address: string): Promise<void> {
+  if (!remoteAvailable()) return;
+  await invoke("pairing_sign_out", { address });
+  forgetDeviceToken(address);
 }
 
 /** The control plane last signed in to, for the sign-in form. */

@@ -63,6 +63,8 @@ fn shapes() -> &'static Regex {
             r"\bATATT[A-Za-z0-9_\-=]{20,}",
             // Quark Cloud's own (`quark-control` secret::token).
             r"\b(?:dc|inv|lc|pv|reg|rt|st|x)_[A-Za-z0-9_\-]{43}",
+            // A device's sign-in to a person's own Quark (quarkd's devices).
+            r"\bqkd_[A-Za-z0-9_\-]{43}",
         ]
         .join("|"),
     )

@@ -67,6 +67,80 @@ pub struct Capabilities {
     /// Why nothing is kept, when `secrets` is `none`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets_off: Option<SecretsOff>,
+    /// Whether devices that reach this daemon over a network sign in with a
+    /// code (`/v1/paired-devices`).
+    #[serde(default)]
+    pub pairing: bool,
+}
+
+/// A device signed in to this daemon with a code (`/v1/paired-devices`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PairedDevice {
+    pub id: String,
+    pub name: String,
+    pub kind: DeviceKind,
+    pub paired_at: String,
+    /// When it last called, to about a minute.
+    pub last_seen_at: String,
+    /// Whether it is the one asking.
+    #[serde(default)]
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    Phone,
+    Tablet,
+    Desktop,
+    Cli,
+    Browser,
+}
+
+/// A code one more device can sign in with, once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DeviceCode {
+    /// Eight letters, as people read them: `BCDF-GHJK`.
+    pub code: String,
+    pub expires_at: String,
+    /// Where the device reaches this daemon, when this daemon knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// What the Quark app opens to sign in, with the address and the code.
+    /// Present with `address`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// `link` as a QR code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr: Option<QrCode>,
+}
+
+/// A QR code to draw: an SVG path of its dark squares, on a `size` by `size`
+/// grid with no quiet zone around it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct QrCode {
+    pub size: u32,
+    pub path: String,
+}
+
+/// A device signing in with a code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PairDevice {
+    /// The code, however it was typed.
+    pub code: String,
+    /// What the person calls the device, up to 80 characters.
+    pub name: String,
+    pub kind: DeviceKind,
+}
+
+/// A device's new sign-in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DeviceSignIn {
+    pub device: PairedDevice,
+    /// Sent as `Authorization: Bearer` from now on, and never shown again.
+    /// Absent for a browser, which gets it as a cookie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 /// Where a daemon keeps API keys and tokens ([`Capabilities::secrets`]).
@@ -106,8 +180,8 @@ impl std::fmt::Display for SecretsOff {
             }
             Self::HostedUnchecked => {
                 "this Quark stores no secrets because its hosted listener checks no caller; start \
-                 quarkd with --hosted-oidc-issuer, or with --hosted-trust-gateway when a gateway \
-                 checks them"
+                 quarkd without --hosted-allow-anyone-unsafe, so that each device signs in with a \
+                 code"
             }
             Self::HostedMacos => {
                 "a hosted Quark on macOS stores no secrets unless quarkd starts with \
@@ -183,6 +257,7 @@ impl Default for Capabilities {
             local_paths: true,
             secrets: SecretsKind::Keychain,
             secrets_off: None,
+            pairing: false,
         }
     }
 }
