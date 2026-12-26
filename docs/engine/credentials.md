@@ -176,9 +176,12 @@ variable goes in a private (0600) file beside the tmux socket instead
 -- a project secret's name is the user's choice (`DATABASE_PASSWORD`,
 `PGPASSWORD`, ...), so no name-based guess is safe; the pane shell
 sources it and deletes it before running the program, and a failed
-launch removes it too. The relay, the pty spawner, dispatch and the
-isolation wrappers pass environment through the process environment,
-not arguments.
+launch removes it too. The one exception is `BASH_FUNC_*`: Quark's
+`gh` shim is an exported bash function, which the pane shell cannot
+source, so it rides in `new-window -e` / `new-session -e` -- its
+value is a function definition naming the shim script, not a secret.
+The relay, the pty spawner, dispatch and the isolation wrappers
+pass environment through the process environment, not arguments.
 
 Generations launched before this change recorded no hash and are
 accepted by generation id alone, only while they are current; a new
