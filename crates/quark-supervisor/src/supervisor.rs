@@ -23,7 +23,7 @@ use quark_worker::{Recorder, StatusFile, WorkerIdentity};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::events::{Assignment, Cause, SupervisorEvent};
-use crate::fleet::{is_worker_message, Fleet, Generation, WarningKind, Worker};
+use crate::fleet::{is_worker_message, Fleet, Generation, SteerStatus, WarningKind, Worker};
 use crate::launch::{self, WorkerUrls};
 use crate::prompt::{self, Prompt};
 use crate::pull_requests::{self, Claimed, PullRequestLookup, TaskWork};
@@ -144,6 +144,15 @@ async fn unpushed_commits(sup: &Supervisor, w: &Worker) -> UnpushedCheck {
         Ok(crate::hosts::Unpushed::Unknown) => missed("git could not tell on the host".into()),
         Err(e) => missed(format!("check did not run: {e}")),
     }
+}
+
+/// A local-work answer kept from a worker host, with whether the
+/// worker's turn was over when it was asked (see
+/// [`Supervisor::turn_over`]).
+#[derive(Debug, Clone)]
+struct KeptLocalWork {
+    work: quark_worktree::checks::LocalWork,
+    stopped: bool,
 }
 
 /// How a [`Supervisor::launch`] failed. A failed `prepare` on a worker
@@ -672,7 +681,7 @@ pub struct Supervisor {
     /// asleep uses the kept answer for the same head instead of
     /// holding for good. In memory only: after a restart there is no
     /// kept answer and the bounded host-unasked hold applies.
-    host_local_work: Mutex<HashMap<(ProjectId, TaskId, String), quark_worktree::checks::LocalWork>>,
+    host_local_work: Mutex<HashMap<(ProjectId, TaskId, String), KeptLocalWork>>,
     handling: tokio::sync::Mutex<Seq>,
     /// Notified with the tasks a pass recovered, so the daemon can
     /// name them (e.g. in a kill notice).
@@ -789,13 +798,25 @@ impl Supervisor {
         }
     }
 
+    /// Forget kept local-work answers for `task`: a steer, a new
+    /// generation, or a released worktree may have changed the
+    /// worktree since they were asked, so they must not be trusted.
+    fn forget_host_local_work(&self, project: &ProjectId, task: &TaskId) {
+        self.host_local_work
+            .lock()
+            .unwrap()
+            .retain(|(p, t, _), _| p != project || t != task);
+    }
+
     /// What a worker host's worktree holds past `head_sha`, asked of the
-    /// host while it is connected, without waking it. `Some` is an
-    /// answer (kept for this task and head, and reused while the host
-    /// is away: nothing can be committed there while it is). `None`
-    /// means the host could not be asked at all — asleep, an older
-    /// relay, a lost link, or git could not say — and no answer is
-    /// kept for this head. Never "nothing there".
+    /// host while it is connected, without waking it. A kept answer is
+    /// used only when the host is not connected: a connected host that
+    /// cannot be asked (old relay, lost link, git could not say) is
+    /// `None`, so the bounded wait applies — the worker may have
+    /// committed since the kept answer was asked. A kept clean answer
+    /// is trusted only when the worker's turn was over when it was
+    /// asked; a kept answer with commits always holds. `None` is
+    /// never "nothing there".
     pub async fn local_work_on_host(
         &self,
         w: &Worker,
@@ -806,20 +827,36 @@ impl Supervisor {
         };
         let key = (w.project.clone(), w.task.clone(), head_sha.to_string());
         let Some(place) = self.hosts.as_ref().and_then(|h| h.connected(host)) else {
-            return Ok(self.host_local_work.lock().unwrap().get(&key).cloned());
+            return Ok(
+                match self.host_local_work.lock().unwrap().get(&key).cloned() {
+                    Some(kept) if !kept.work.commits.is_empty() || kept.stopped => Some(kept.work),
+                    _ => None,
+                },
+            );
         };
         match place.local_work(wt, head_sha).await {
             Ok(Some(work)) if !work.unknown => {
-                self.host_local_work
-                    .lock()
-                    .unwrap()
-                    .insert(key, work.clone());
+                self.host_local_work.lock().unwrap().insert(
+                    key,
+                    KeptLocalWork {
+                        work: work.clone(),
+                        stopped: self.turn_over(w),
+                    },
+                );
                 Ok(Some(work))
             }
-            // An answer that cannot say, an old relay, or a failed
-            // ask: fall back to what the host last said for this head.
-            _ => Ok(self.host_local_work.lock().unwrap().get(&key).cloned()),
+            _ => Ok(None),
         }
+    }
+
+    /// Whether the worker's turn was over when asked: the task is done
+    /// or in review, no generation is inside a turn, and no steer is
+    /// still queued to start one.
+    fn turn_over(&self, w: &Worker) -> bool {
+        let state = self.state(&w.project, &w.task);
+        (state == TaskState::Done || state == TaskState::InReview)
+            && !w.current.as_ref().is_some_and(|g| g.in_turn)
+            && !w.steers.iter().any(|s| s.status() == SteerStatus::Queued)
     }
 
     /// Where tasks assigned to a worker host launch: worker host `h`,
@@ -1219,6 +1256,7 @@ impl Supervisor {
         over: Option<&Relaunch>,
         resume: bool,
     ) -> std::result::Result<Generation, LaunchError> {
+        self.forget_host_local_work(project, task);
         let w = self.worker(project, task)?;
         let a = &w.assignment;
         let (harness, model, effort) = next_agent(&w, over);
@@ -1849,6 +1887,7 @@ impl Supervisor {
         let key = (project.clone(), task.clone());
         let _guard = self.lock(&key).await;
         self.refresh().await?;
+        self.forget_host_local_work(project, task);
         let w = self.worker(project, task)?;
         if self.state(project, task).is_finished()
             && w.current.as_ref().is_none_or(|g| g.exited.is_some())
@@ -2095,6 +2134,7 @@ impl Supervisor {
         let ready = {
             let _guard = self.lock(&key).await;
             self.refresh().await?;
+            self.forget_host_local_work(project, task);
             self.worker(project, task)?;
             match self.live(project, task) {
                 Ok(g)
@@ -2689,6 +2729,7 @@ impl Supervisor {
     ) -> Result<ReturnOutcome> {
         let key = (project.clone(), task.clone());
         self.refresh().await?;
+        self.forget_host_local_work(project, task);
         let w = self.worker(project, task)?;
         let state = self.state(project, task);
         if !state.is_finished() {

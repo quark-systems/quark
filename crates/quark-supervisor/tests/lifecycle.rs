@@ -4884,25 +4884,16 @@ async fn local_work_on_a_worker_host_asks_the_host_and_errors_when_it_cannot() {
         .unwrap()
         .unwrap();
     assert_eq!(work.commits, vec!["x".to_string()], "{work:?}");
-    // An older relay and a lost link fall back to the kept answer for
-    // this head, never to "nothing there".
+    // Connected but unaskable is None, never the kept answer: the
+    // worker may have committed since it was asked.
     std::fs::write(there.join("localwork-old"), "").unwrap();
-    let work = sup
-        .local_work_on_host(&worker, &head)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(work.commits, vec!["x".to_string()]);
+    assert_eq!(sup.local_work_on_host(&worker, &head).await.unwrap(), None);
     std::fs::remove_file(there.join("localwork-old")).unwrap();
     std::fs::write(there.join("localwork-lost"), "").unwrap();
-    let work = sup
-        .local_work_on_host(&worker, &head)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(work.commits, vec!["x".to_string()]);
+    assert_eq!(sup.local_work_on_host(&worker, &head).await.unwrap(), None);
     std::fs::remove_file(there.join("localwork-lost")).unwrap();
-    // Asleep, the kept answer still stands; another head has none.
+    // Asleep, a kept answer with commits still holds; another head
+    // has none.
     std::fs::write(there.join("asleep"), "").unwrap();
     let work = sup
         .local_work_on_host(&worker, &head)
@@ -4912,8 +4903,27 @@ async fn local_work_on_a_worker_host_asks_the_host_and_errors_when_it_cannot() {
     assert_eq!(work.commits, vec!["x".to_string()]);
     let other = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
     assert_eq!(sup.local_work_on_host(&worker, &other).await.unwrap(), None);
-    // A kept clean answer (head is HEAD) also stands while asleep.
+    // A kept clean answer asked while the worker was still running
+    // is not trusted while asleep: it may have committed since.
     std::fs::remove_file(there.join("asleep")).unwrap();
+    let clean = sup
+        .local_work_on_host(&worker, &other)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(clean.commits.is_empty(), "{clean:?}");
+    std::fs::write(there.join("asleep"), "").unwrap();
+    assert_eq!(sup.local_work_on_host(&worker, &other).await.unwrap(), None);
+    // In review, the turn is over: a clean answer asked then is
+    // trusted while asleep.
+    std::fs::remove_file(there.join("asleep")).unwrap();
+    sup.steer(&p, &t, "ship").await.unwrap();
+    eventually("in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    let (_, worker) = sup.task(&p, &t).unwrap();
     let clean = sup
         .local_work_on_host(&worker, &other)
         .await
@@ -4927,6 +4937,11 @@ async fn local_work_on_a_worker_host_asks_the_host_and_errors_when_it_cannot() {
         .unwrap()
         .unwrap();
     assert!(clean.commits.is_empty(), "{clean:?}");
+    // A steer drops kept answers.
+    std::fs::remove_file(there.join("asleep")).unwrap();
+    sup.steer(&p, &t, "check again").await.unwrap();
+    std::fs::write(there.join("asleep"), "").unwrap();
+    assert_eq!(sup.local_work_on_host(&worker, &other).await.unwrap(), None);
 }
 
 #[tokio::test]

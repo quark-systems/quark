@@ -708,6 +708,35 @@ impl EngineAdapter for NativeEngine {
         Ok(quark_worktree::checks::local_work_in(&worktree.path, head_sha).await)
     }
 
+    async fn warm_host_local_work(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+        head_sha: &str,
+    ) -> Result<Option<LocalWork>, EngineError> {
+        let project = project(ws);
+        let wanted = task_id(task)?;
+        let Some((_, worker)) = self
+            .supervisor
+            .tasks(&project)
+            .await
+            .map_err(engine_error)?
+            .into_iter()
+            .find(|(_, w)| w.task == wanted)
+        else {
+            return Ok(None);
+        };
+        if worker.assignment.host.is_none() {
+            return Ok(None);
+        }
+        // Ask only while connected, never waking the host; the
+        // supervisor keeps a good answer for this head.
+        match self.supervisor.local_work_on_host(&worker, head_sha).await {
+            Ok(work) => Ok(work),
+            Err(e) => Err(engine_error(e)),
+        }
+    }
+
     async fn merge_held(
         &self,
         ws: &WorkspaceRef,

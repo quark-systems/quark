@@ -667,6 +667,19 @@ pub trait EngineAdapter: Send + Sync {
         Ok(LocalWork::default())
     }
 
+    /// Ask a worker host about `head_sha` while it is connected, to keep
+    /// an answer for when it goes to sleep before checks turn green.
+    /// No-op for local workers. `Ok(None)` when the host is not
+    /// connected or could not be asked; the caller ignores errors too.
+    async fn warm_host_local_work(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _head_sha: &str,
+    ) -> Result<Option<LocalWork>, EngineError> {
+        Ok(None)
+    }
+
     /// Standing approval held an automatic merge of `url`: tell the
     /// coordinator `reason` once. A person's own Merge click never calls
     /// this. Called once per hold, by the PR center.
@@ -1314,6 +1327,8 @@ pub struct StubEngine {
     local_work_by_head: Mutex<HashMap<(String, String), LocalWork>>,
     /// `(engine task id, head sha)` whose host could not be asked.
     local_work_unasked: Mutex<HashSet<(String, String)>>,
+    /// Kept answers from `warm_host_local_work`, by `(task, head)`.
+    warm_local_work: Mutex<HashMap<(String, String), LocalWork>>,
 }
 
 impl StubEngine {
@@ -1866,6 +1881,35 @@ impl EngineAdapter for StubEngine {
         })
     }
 
+    async fn warm_host_local_work(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        head_sha: &str,
+    ) -> Result<Option<LocalWork>, EngineError> {
+        if self
+            .local_work_unasked
+            .lock()
+            .unwrap()
+            .contains(&(task_id.into(), head_sha.into()))
+        {
+            return Ok(None);
+        }
+        let work = self
+            .local_work_by_head
+            .lock()
+            .unwrap()
+            .get(&(task_id.into(), head_sha.into()))
+            .cloned()
+            .or_else(|| self.local_work.lock().unwrap().get(task_id).cloned())
+            .unwrap_or_default();
+        self.warm_local_work
+            .lock()
+            .unwrap()
+            .insert((task_id.into(), head_sha.into()), work.clone());
+        Ok(Some(work))
+    }
+
     async fn local_work(
         &self,
         _ws: &WorkspaceRef,
@@ -1878,6 +1922,15 @@ impl EngineAdapter for StubEngine {
             .unwrap()
             .contains(&(task_id.into(), head_sha.into()))
         {
+            if let Some(work) = self
+                .warm_local_work
+                .lock()
+                .unwrap()
+                .get(&(task_id.into(), head_sha.into()))
+                .cloned()
+            {
+                return Ok(work);
+            }
             return Err(EngineError::HostUnasked(format!(
                 "worker host could not be asked about head {head_sha}"
             )));

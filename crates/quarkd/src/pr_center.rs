@@ -86,6 +86,13 @@ pub struct PrCenter {
     /// `(pull request id, head sha)` whose unanswered messages the
     /// coordinator was told would never be answered.
     told_unanswered: Mutex<HashSet<(String, String)>>,
+    /// `(pull request id, head sha)` already asked of a worker host
+    /// while it was connected: asked again only when the head changes.
+    host_warmed: Mutex<HashSet<(String, String)>>,
+    /// Pull request ids whose host-unasked check was already told to
+    /// the coordinator, so the leftovers check does not report it
+    /// a second time.
+    host_unasked_told: Mutex<HashSet<String>>,
     /// When leftovers were first seen still unknown, by pull request id:
     /// a merge that cannot be told is let finish after the report limit.
     leftovers_unknown_since: Mutex<HashMap<String, Instant>>,
@@ -138,11 +145,32 @@ struct MergeHolds {
 }
 
 impl MergeHolds {
+    /// Every reason, with the host sentence added only here, when the
+    /// host could not be asked: `blocking` itself never carries it,
+    /// so a hold's kind is decided by `host_unasked` and the count
+    /// of other reasons, never by reading text.
+    fn reasons(&self) -> Vec<String> {
+        let mut out = self.blocking.clone();
+        if self.host_unasked {
+            out.push(
+                "worker host could not be asked whether the worker has unpushed \
+                 commits: waiting to check again"
+                    .to_string(),
+            );
+        }
+        out
+    }
+
     /// The reasons to name when a merge lands with work left.
     /// Uncommitted changes are left out: they are mentioned once
     /// separately and never keep a task open.
     fn left(&self) -> Vec<String> {
-        self.blocking.clone()
+        self.reasons()
+    }
+
+    /// Whether the only reason is the host could not be asked.
+    fn host_only(&self) -> bool {
+        self.host_unasked && self.blocking.is_empty() && !self.unknown
     }
 }
 
@@ -156,6 +184,8 @@ impl PrCenter {
             retry_after: RETRY_AFTER,
             flagged: Mutex::default(),
             holds: Mutex::default(),
+            host_warmed: Mutex::default(),
+            host_unasked_told: Mutex::default(),
             mentioned_uncommitted: Mutex::default(),
             told_unanswered: Mutex::default(),
             leftovers_unknown_since: Mutex::default(),
@@ -200,6 +230,7 @@ impl PrCenter {
             if let Err(e) = self.evidence(&t.id).await {
                 tracing::debug!(pr = %t.url, error = %e, "gate evidence not refreshed");
             }
+            self.warm_host(&t).await;
         }
         // merged_outside first: a merge that lands with leftovers marks
         // them, so finish_landed does not finish its task; then clear
@@ -324,6 +355,45 @@ impl PrCenter {
                 Err(e) => {
                     tracing::warn!(pr = %pr.url, error = %e, "engine not told of a merge")
                 }
+            }
+        }
+    }
+
+    /// Ask a worker host about an open pull request's head while it is
+    /// connected, once per head, so a kept answer exists when the host
+    /// goes to sleep before checks turn green. Local workers are a
+    /// no-op; an unasked host is never woken, and a failed ask is
+    /// retried on the next head.
+    async fn warm_host(&self, target: &crate::store::PrSyncTarget) {
+        if target.state != quark_systems::PullRequestState::Open {
+            return;
+        }
+        let store = self.store.clone();
+        let id = target.id.clone();
+        let Ok(Ok(owner)) =
+            tokio::task::spawn_blocking(move || store.pull_request_owner(&id)).await
+        else {
+            return;
+        };
+        let Some(head) = owner.pull_request.head_sha.clone() else {
+            return;
+        };
+        let key = (target.id.clone(), head.clone());
+        if self.host_warmed.lock().unwrap().contains(&key) {
+            return;
+        }
+        let Ok((ws, task)) = owner_target(&owner) else {
+            return;
+        };
+        match self.engine.warm_host_local_work(&ws, &task, &head).await {
+            Ok(Some(_)) => {
+                self.host_warmed.lock().unwrap().insert(key);
+            }
+            Ok(None) => {
+                tracing::debug!(pr = %target.url, "worker host not asked yet");
+            }
+            Err(e) => {
+                tracing::debug!(pr = %target.url, error = %e, "worker host not asked yet");
             }
         }
     }
@@ -730,7 +800,7 @@ impl PrCenter {
         let Some((ws, task)) = owner_target(owner).ok() else {
             return true;
         };
-        if found.blocking.is_empty() {
+        if found.blocking.is_empty() && !found.host_unasked {
             self.holds
                 .lock()
                 .unwrap()
@@ -754,14 +824,7 @@ impl PrCenter {
         // was not made, and let the merge go on. Every other hold
         // (unanswered messages, known commits, an unknown on this
         // machine) still waits after the report.
-        let host_only = found.host_unasked
-            && !found.unknown
-            && !found.blocking.is_empty()
-            && found
-                .blocking
-                .iter()
-                .all(|b| b.starts_with("worker host could not be asked"));
-        if host_only {
+        if found.host_only() {
             let elapsed = {
                 let mut holds = self.holds.lock().unwrap();
                 let entry = holds.entry(key.clone()).or_insert(Hold {
@@ -786,10 +849,15 @@ impl PrCenter {
                         if let Some(h) = self.holds.lock().unwrap().get_mut(&key) {
                             h.reported = true;
                         }
+                        // One report per pull request: the leftovers
+                        // check must not tell it again.
+                        self.host_unasked_told.lock().unwrap().insert(pr.id.clone());
                         tracing::info!(pr = %pr.url, "told the coordinator the host check was not made; merging anyway");
                     }
+                    // Untold is not merged: wait for the next pass.
                     Err(e) => {
                         tracing::warn!(pr = %pr.url, error = %e, "coordinator not told the host check was not made");
+                        return false;
                     }
                 }
             }
@@ -807,7 +875,7 @@ impl PrCenter {
             "automatic merge of {} is held: {}. The hold releases when the worker \
              finishes, crashes or is replaced, or when you merge by hand.",
             pr.url,
-            found.blocking.join("; ")
+            found.reasons().join("; ")
         );
         if report {
             match self.engine.merge_held(&ws, &task, &pr.url, &reason).await {
@@ -946,41 +1014,45 @@ impl PrCenter {
                         continue;
                     }
                     LeftoversState::HostUnasked => {
-                        // The host could not be asked and no kept answer
-                        // exists: let the task finish after the report
-                        // limit, telling the coordinator once that the
-                        // check was not made.
-                        let first_seen = *self
-                            .leftovers_unknown_since
-                            .lock()
-                            .unwrap()
-                            .entry(id.clone())
-                            .or_insert_with(Instant::now);
-                        let report = first_seen.elapsed() >= self.hold_report_after
-                            && !self
-                                .leftovers_unknown_reported
+                        // The merge already told the coordinator once:
+                        // let the task finish at once, with no second
+                        // report and no wait. Otherwise the host could
+                        // not be asked and no kept answer exists: let
+                        // the task finish after the report limit,
+                        // telling the coordinator once.
+                        if !self.host_unasked_told.lock().unwrap().contains(&id) {
+                            let first_seen = *self
+                                .leftovers_unknown_since
                                 .lock()
                                 .unwrap()
-                                .contains(&id);
-                        if !report {
-                            continue;
-                        }
-                        if let Ok((ws, task)) = owner_target(&owner) {
-                            let reason = format!(
-                                "{} landed but whether anything was left could not be told \
-                                 because its worker host could not be asked after waiting; \
-                                 letting the task finish. Check the worktree by hand if it \
-                                 matters.",
-                                owner.pull_request.url
-                            );
-                            let _ = self
-                                .engine
-                                .merge_held(&ws, &task, &owner.pull_request.url, &reason)
-                                .await;
-                            self.leftovers_unknown_reported
-                                .lock()
-                                .unwrap()
-                                .insert(id.clone());
+                                .entry(id.clone())
+                                .or_insert_with(Instant::now);
+                            let report = first_seen.elapsed() >= self.hold_report_after
+                                && !self
+                                    .leftovers_unknown_reported
+                                    .lock()
+                                    .unwrap()
+                                    .contains(&id);
+                            if !report {
+                                continue;
+                            }
+                            if let Ok((ws, task)) = owner_target(&owner) {
+                                let reason = format!(
+                                    "{} landed but whether anything was left could not be told \
+                                     because its worker host could not be asked after waiting; \
+                                     letting the task finish. Check the worktree by hand if it \
+                                     matters.",
+                                    owner.pull_request.url
+                                );
+                                let _ = self
+                                    .engine
+                                    .merge_held(&ws, &task, &owner.pull_request.url, &reason)
+                                    .await;
+                                self.leftovers_unknown_reported
+                                    .lock()
+                                    .unwrap()
+                                    .insert(id.clone());
+                            }
                         }
                     }
                     LeftoversState::Unknown => {
@@ -1228,11 +1300,6 @@ impl PrCenter {
                 Err(crate::engine::EngineError::TaskNotFound(_)) => {}
                 Err(crate::engine::EngineError::HostUnasked(_)) => {
                     found.host_unasked = true;
-                    found.blocking.push(
-                        "worker host could not be asked whether the worker has unpushed \
-                         commits: waiting to check again"
-                            .to_string(),
-                    );
                 }
                 Err(e) => {
                     tracing::debug!(pr = %pr.url, error = %e, "local work not read");

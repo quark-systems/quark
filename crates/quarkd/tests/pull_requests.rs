@@ -1284,6 +1284,83 @@ async fn a_host_that_cannot_be_asked_holds_then_tells_once_and_merges() {
 }
 
 #[tokio::test]
+async fn a_warm_answer_merges_at_once_when_the_host_is_asleep() {
+    let h = approved().await;
+    // Checks not green yet: the refresh asks the host and keeps a
+    // clean answer, but does not merge.
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Pending));
+    h.center.refresh().await;
+    assert!(h
+        .engine
+        .writes()
+        .iter()
+        .all(|w| !matches!(w, StubWrite::MergePullRequest { .. })));
+    // The host goes to sleep, then checks turn green: the kept
+    // answer merges at once, with no report.
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .any(|w| matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+    assert!(held_reasons(&h).is_empty());
+}
+
+#[tokio::test]
+async fn one_pull_request_brings_one_host_unasked_report() {
+    let h = approved().await;
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    // The bounded wait tells once and the merge goes on.
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    assert!(h
+        .engine
+        .writes()
+        .iter()
+        .any(|w| matches!(w, StubWrite::MergePullRequest { .. })));
+    // The pull request lands with leftovers: the leftovers check
+    // finds the host unasked again, but does not report a second
+    // time and does not keep the task open.
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    assert_eq!(held_reasons(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_telling_waits_for_the_next_pass_instead_of_merging() {
+    let h = approved().await;
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    h.engine.fail_writes(Some("coordinator unreachable"));
+    h.center.refresh().await;
+    assert!(h
+        .engine
+        .writes()
+        .iter()
+        .all(|w| !matches!(w, StubWrite::MergePullRequest { .. })));
+    assert!(held_reasons(&h).is_empty());
+    h.engine.fail_writes(None);
+    h.center.refresh().await;
+    assert!(h
+        .engine
+        .writes()
+        .iter()
+        .any(|w| matches!(w, StubWrite::MergePullRequest { .. })));
+    assert_eq!(held_reasons(&h).len(), 1);
+}
+
+#[tokio::test]
 async fn host_unasked_leftovers_finish_after_the_report_limit() {
     let h = harness().await;
     h.engine.set_local_work_unasked("ship-pr-center", "abc123");
