@@ -1980,7 +1980,7 @@ function provision(proj) {
   setTimeout(() => {
     proj.status = "ready"; proj.status_detail = null; proj.updated_at = now();
     emit("project.updated", { ...proj }, proj.id);
-  }, QUIET ? 200 : 1500);
+  }, 1500); // long enough for a slow runner to see the bar
 }
 
 // POST /v1/imports/firstmate: the mock reads no folder. It stands in for a firstmate home with two

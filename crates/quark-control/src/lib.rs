@@ -16,6 +16,7 @@ pub mod idp;
 pub mod instance;
 pub mod kiro_sso;
 pub mod pages;
+pub mod push;
 pub mod releases;
 pub mod runtime_map;
 pub mod secret;
@@ -71,6 +72,8 @@ pub struct App {
     pub kiro: Arc<dyn kiro_sso::KiroAuth>,
     /// Who may sign in: anyone, or the allowlist ([`sign_in`]).
     pub sign_in: sign_in::Policy,
+    /// Sends notifications to people's iPhones and iPads.
+    pub push: Arc<dyn push::Push>,
 }
 
 impl App {

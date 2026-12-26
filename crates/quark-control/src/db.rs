@@ -130,6 +130,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "031_runtime_fleet",
         include_str!("../migrations/031_runtime_fleet.sql"),
     ),
+    ("032_devices", include_str!("../migrations/032_devices.sql")),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -1909,7 +1910,8 @@ impl Db {
             .conn()
             .await?
             .query(
-                "SELECT family, (array_agg(device ORDER BY created_at))[1], min(created_at), max(created_at)
+                "SELECT family, (array_agg(device ORDER BY created_at))[1], min(created_at), max(created_at),
+                        EXISTS (SELECT 1 FROM devices d WHERE d.family = refresh_tokens.family)
                    FROM refresh_tokens WHERE user_id = $1
                   GROUP BY family
                  HAVING bool_or(revoked_at IS NULL AND spent_at IS NULL AND expires_at > now())
@@ -1924,6 +1926,7 @@ impl Db {
                 device: r.get(1),
                 since: r.get(2),
                 last: r.get(3),
+                notifications: r.get(4),
             })
             .collect())
     }
@@ -1964,6 +1967,115 @@ impl Db {
                   WHERE family = (SELECT family FROM refresh_tokens WHERE token_hash = $1)
                     AND revoked_at IS NULL",
                 &[&token_hash],
+            )
+            .await?;
+        Ok(())
+    }
+
+    // ---- devices that get notifications ----------------------------------
+
+    /// Registers the device holding this refresh token, or updates it, and
+    /// returns its id. `None` when the sign-in isn't theirs or is over. The app
+    /// signed in anew keeps its push token, which then belongs to that sign-in.
+    pub async fn register_device(
+        &self,
+        user_id: &str,
+        token_hash: &str,
+        push_token: &str,
+        sandbox: bool,
+        public_key: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await?;
+        let Some(sign_in) = tx
+            .query_opt(
+                "SELECT t.family, t.device FROM refresh_tokens t
+                  WHERE t.token_hash = $1 AND t.user_id = $2 AND EXISTS (
+                        SELECT 1 FROM refresh_tokens l WHERE l.family = t.family
+                           AND l.revoked_at IS NULL AND l.spent_at IS NULL AND l.expires_at > now())",
+                &[&token_hash, &user_id],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let family: String = sign_in.get(0);
+        let name: String = sign_in.get(1);
+        // One at a time per push token and sign-in, whichever comes first.
+        tx.execute("LOCK TABLE devices IN SHARE ROW EXCLUSIVE MODE", &[])
+            .await?;
+        tx.execute(
+            "DELETE FROM devices WHERE push_token = $1 AND family <> $2",
+            &[&push_token, &family],
+        )
+        .await?;
+        let row = tx
+            .query_one(
+                "INSERT INTO devices (id, user_id, family, name, push_token, sandbox, public_key)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 ON CONFLICT (family) DO UPDATE SET push_token = EXCLUDED.push_token,
+                    sandbox = EXCLUDED.sandbox, public_key = EXCLUDED.public_key, updated_at = now()
+                 RETURNING id",
+                &[
+                    &crate::secret::id("dev"),
+                    &user_id,
+                    &family,
+                    &name,
+                    &push_token,
+                    &sandbox,
+                    &public_key,
+                ],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(Some(row.get(0)))
+    }
+
+    /// Where `user_id` gets notifications: their devices still signed in.
+    pub async fn devices_of(&self, user_id: &str) -> anyhow::Result<Vec<crate::push::Device>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT id, push_token, sandbox, public_key FROM devices d
+                  WHERE user_id = $1 AND EXISTS (
+                        SELECT 1 FROM refresh_tokens t WHERE t.family = d.family
+                           AND t.revoked_at IS NULL AND t.spent_at IS NULL AND t.expires_at > now())
+                  ORDER BY created_at",
+                &[&user_id],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| crate::push::Device {
+                id: r.get(0),
+                push_token: r.get(1),
+                sandbox: r.get(2),
+                public_key: r.get(3),
+            })
+            .collect())
+    }
+
+    pub async fn forget_device(&self, user_id: &str, id: &str) -> anyhow::Result<bool> {
+        let n = self
+            .conn()
+            .await?
+            .execute(
+                "DELETE FROM devices WHERE user_id = $1 AND id = $2",
+                &[&user_id, &id],
+            )
+            .await?;
+        Ok(n > 0)
+    }
+
+    /// Forgets a device Apple no longer reaches, unless it registered again
+    /// at another token meanwhile.
+    pub async fn drop_device(&self, id: &str, push_token: &str) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "DELETE FROM devices WHERE id = $1 AND push_token = $2",
+                &[&id, &push_token],
             )
             .await?;
         Ok(())
@@ -3282,6 +3394,8 @@ pub struct SignedIn {
     /// When its tokens were last renewed.
     #[serde(with = "time::serde::rfc3339")]
     pub last: OffsetDateTime,
+    /// Whether it gets notifications.
+    pub notifications: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

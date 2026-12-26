@@ -34,6 +34,7 @@ Commands, in the order `up` runs them:
   substrate     mirror the pinned Substrate images and gVisor assets, bootstrap its database, install it
   cloud-db      Quark Cloud's database and login on the shared RDS
   github-app    store Quark Cloud's GitHub App (sign-in and cores' repo tokens) in Secrets Manager, from files
+  push-key      store Apple's push key for the iPhone and iPad app's notifications, from its .p8 file (optional)
   images        check and mirror into ECR the images CI published and signed for HEAD (workspace-gateway,
                 github-credential-provider, quark-control and the workspace image the Cluster templates run); see
                 "Images" below. Waits while CI is still building them.
@@ -436,6 +437,16 @@ def github_app(inst: Instance, a: argparse.Namespace) -> None:
     sm_put(inst, f"{inst.cluster}/quark-cloud/github-app", json.dumps(value), "Quark Cloud's GitHub App")
 
 
+def push_key(inst: Instance, a: argparse.Namespace) -> None:
+    """Apple's push key, limited to the Quark app, with its id and team: `deploy` then has Quark Cloud send
+    notifications. The key itself is only read from its .p8 file."""
+    key = Path(a.key_file).expanduser().read_text().strip()
+    if "BEGIN PRIVATE KEY" not in key:
+        raise SystemExit(f"{a.key_file} is not a .p8 file; nothing stored")
+    value = {"key": key, "key-id": a.key_id, "team": a.team, "app": a.app}
+    sm_put(inst, f"{inst.cluster}/quark-cloud/apns", json.dumps(value), "Apple's push key for the Quark app")
+
+
 # ---- Images: published by CI (.github/workflows/images.yml), verified here, mirrored into ECR (linux/arm64 nodes)
 #
 # Nothing is built on the operator's machine. For the commit being deployed, CI publishes each image as
@@ -540,7 +551,9 @@ def verify_signature(ref: str, hotfix: bool) -> None:
                         "--certificate-identity-regexp", signer(hotfix), ref],
                        text=True, capture_output=True, check=False)  # fmt: skip
     if r.returncode != 0:
-        sys.exit(f"{ref} isn't signed by {IMAGE_REPO}'s images workflow: not deploying it\n{r.stderr.strip()}")
+        sys.exit(
+            f"{ref} isn't signed by {IMAGE_REPO}'s images workflow: not deploying it\n{r.stderr.strip()}"
+        )
     console.print(f"[green]signed[/] by {IMAGE_REPO}'s images workflow: {ref}")
 
 
@@ -755,6 +768,7 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
     app = json.loads(sm_get(inst, f"{inst.cluster}/quark-cloud/github-app") or "null") or sys.exit(
         "no GitHub App yet: run `github-app` first"
     )
+    push = json.loads(sm_get(inst, f"{inst.cluster}/quark-cloud/apns") or "{}")
     db = json.loads(sm_get(inst, o["quark_cloud_db_secret_arn"]) or "{}")
     token = cluster_api_token(inst)
     tables = o["gateway_tables"]
@@ -841,6 +855,7 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
         "EKS_AWS_REGION": inst.region,
         "EKS_AGENTS_DEFAULT_AWS_REGION": inst.agents_region,
         "EKS_SIGN_IN": inst.sign_in,
+        "EKS_APNS_APP": push.get("app", "systems.quark.ios"),
         "EKS_ADMINS": inst.admins,
         "EKS_RELEASE_ID": rel["id"],
     })  # fmt: skip
@@ -852,7 +867,8 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
             "database-password": db["password"],
             "github-client-id": app["client-id"], "github-client-secret": app["client-secret"],
             "github-app-id": app["app-id"], "github-app-key": app["app-key"],
-            "posthog-key": tele.get("POSTHOG_KEY", ""), "posthog-host": tele.get("POSTHOG_HOST", "")}),
+            "posthog-key": tele.get("POSTHOG_KEY", ""), "posthog-host": tele.get("POSTHOG_HOST", ""),
+            **{f"apns-{k}": push[k] for k in ("key", "key-id", "team") if push}}),
         secret("quark-cluster-api", "quark-cloud", {"token": token}),
         {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "rds-ca", "namespace": "quark-cloud"},
          "data": {"ca.pem": ca}},
@@ -977,6 +993,13 @@ def main() -> int:
     gh.add_argument("--app-file", help="the JSON github_app_setup.py create --secret-file F --keep-key wrote")
     for f in ("client-id-file", "client-secret-file", "app-id-file", "app-key-file"):
         gh.add_argument(f"--{f}")
+    pk = sub.add_parser(
+        "push-key", help="store Apple's push key for the iPhone and iPad app, from its .p8 file"
+    )
+    pk.add_argument("--key-file", required=True)
+    pk.add_argument("--key-id", required=True, help="the key's id, as Apple lists it")
+    pk.add_argument("--team", required=True, help="the Apple developer team's id")
+    pk.add_argument("--app", default="systems.quark.ios", help="the app's bundle id")
     a = p.parse_args()
     inst = Instance(a.instance)
     commands = {
@@ -987,6 +1010,8 @@ def main() -> int:
     }  # fmt: skip
     if a.cmd == "github-app":
         github_app(inst, a)
+    elif a.cmd == "push-key":
+        push_key(inst, a)
     else:
         commands[a.cmd](inst)
     return 0
