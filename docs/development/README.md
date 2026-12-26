@@ -69,7 +69,14 @@ CARGO_PROFILE_TEST_DEBUG=2 cargo test -p quarkd --test activity
 CARGO_PROFILE_DEV_DEBUG=2 cargo build -p quarkd
 ```
 
-These environment variables override `Cargo.toml` for that invocation only (a full-debug `test` build also needs `CARGO_INCREMENTAL=1` if you want incremental data back for that build; it is not needed for a one-off debugging session). The next build without them returns to the small defaults. Debugging a dependency needs its debug information too: set `CARGO_PROFILE_DEV_DEBUG=2` on the build and expect a large binary, or step into the dependency's source from the line tables of the crates around it.
+These environment variables override `Cargo.toml` for that invocation only (a full-debug `test` build also needs `CARGO_INCREMENTAL=1` if you want incremental data back for that build; it is not needed for a one-off debugging session). The next build without them returns to the small defaults. Debugging a *dependency* needs a per-package override too: the environment variable does not beat the `package."*"` setting, so add a temporary section to the root `Cargo.toml` for the one crate, build, and revert it:
+
+```toml
+[profile.dev.package.<dependency-name>]
+debug = 2
+```
+
+(use `[profile.test.package.<dependency-name>]` for a test build). Expect a large binary while it is in place.
 
 After changing the API, regenerate the contract with `cargo run -p quarkd -- openapi > api/openapi.json`.
 
