@@ -8,7 +8,7 @@ use std::sync::Arc;
 use common::{eventually, git, received, Env};
 use quark_core::session::{SessionBackend, SessionSpec};
 use quark_core::worktree::ReturnOutcome;
-use quark_core::{CoreError, NewEvent, ProjectId, TaskEvent, TaskId, WorkerProtocol};
+use quark_core::{CoreError, NewEvent, ProjectId, Seq, TaskEvent, TaskId, WorkerProtocol};
 use quark_sessions::pty::PtySupervisor;
 use quark_supervisor::{Cause, Conversations, Nudge, Relaunch, SteerStatus, SupervisorEvent};
 use quark_systems::TaskState;
@@ -1693,7 +1693,24 @@ impl quark_supervisor::HostPlace for HereAsThere {
         _: &std::path::Path,
         _: &std::collections::BTreeMap<String, String>,
     ) -> quark_core::Result<Option<bool>> {
-        Ok(None)
+        // Marker files under the host's root, as `conversations-lost` is:
+        // `prepare-unreachable` makes the prepare fail as if the link
+        // dropped, `prepare-error` (its text is the error) fails it as
+        // if the host answered, and `prepare-hooks-off` makes it succeed
+        // with hooks not reaching quarkd.
+        if self.root.join("prepare-unreachable").exists() {
+            return Err(quark_core::CoreError::Unreachable(
+                "worker host m1 is not connected".into(),
+            ));
+        }
+        if let Ok(text) = std::fs::read_to_string(self.root.join("prepare-error")) {
+            return Err(quark_core::CoreError::Backend(text));
+        }
+        Ok(self
+            .root
+            .join("prepare-hooks-off")
+            .exists()
+            .then_some(false))
     }
 }
 
@@ -1746,6 +1763,292 @@ async fn a_worker_on_a_worker_host_keeps_its_files_and_environment_there() {
     let mut req = env.request("t2");
     req.assignment.host = Some(quark_core::HostId::from("gone"));
     assert!(sup.spawn(req).await.is_err());
+}
+
+#[tokio::test]
+async fn a_failed_prepare_fails_the_spawn_without_starting_a_session() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    std::fs::create_dir_all(&there).unwrap();
+    // The error echoes a secret reference and an ordinary value from
+    // the launch's environment: the reference must not reach the
+    // failure reason, the ordinary value (the path that could not be
+    // written) must stay, so the cause is still readable.
+    std::fs::write(
+        there.join("prepare-error"),
+        "harness config unreadable: keychain:quark/acc_1 at /srv/work/wt-1",
+    )
+    .unwrap();
+    struct FakeSecrets;
+    #[async_trait::async_trait]
+    impl quark_supervisor::Secrets for FakeSecrets {
+        async fn get(&self, _: &str) -> std::result::Result<String, String> {
+            Ok("sk-test".into())
+        }
+    }
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_secrets(Arc::new(FakeSecrets))
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    req.assignment
+        .env
+        .insert("QUARK_SECRET_API_KEY".into(), "keychain:quark/acc_1".into());
+    req.assignment
+        .env
+        .insert("WORKTREE".into(), "/srv/work/wt-1".into());
+    let err = sup.spawn(req).await.unwrap_err().to_string();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Failed);
+    let reason = &err;
+    assert!(
+        reason.contains("could not prepare the worker's harness on its worker host"),
+        "{reason}"
+    );
+    assert!(reason.contains("harness config unreadable"), "{reason}");
+    assert!(!reason.contains("keychain:quark/acc_1"), "{reason}");
+    assert!(reason.contains("/srv/work/wt-1"), "{reason}");
+    // Nothing was started, and the worktree is kept for a relaunch.
+    assert!(worker.current.is_none());
+    assert!(worker.worktree.is_some());
+    assert!(pty.list().await.unwrap().is_empty());
+    // A later tick does not retry it.
+    sup.tick().await.unwrap();
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Failed);
+    assert!(pty.list().await.unwrap().is_empty());
+    // Once the host prepares again, a relaunch starts the worker.
+    std::fs::remove_file(there.join("prepare-error")).unwrap();
+    sup.relaunch(&p, &t, Relaunch::default()).await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    let g = worker.current.unwrap();
+    assert_eq!(g.cause, Cause::Relaunch);
+    eventually("the brief after the relaunch", async || {
+        std::fs::read_to_string(g.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_prepare_on_recovery_fails_the_task_once() {
+    let env = Env::new();
+    let mut config = env.config();
+    // About the prepare, not the fast-exit guard.
+    config.fast_exit_after = std::time::Duration::from_millis(1);
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor_with(pty.clone(), config)
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    pty.kill(&g.session).await.unwrap();
+    std::fs::write(there.join("prepare-error"), "the host's harness is broken").unwrap();
+    sup.tick().await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Failed);
+    assert_eq!(worker.current.unwrap().id, g.id, "no new generation");
+    // The recorded failure carries the cause.
+    let events = env.log().read(Seq::ZERO, 1000).await.unwrap();
+    let failed = events
+        .iter()
+        .filter_map(|ev| ev.decode::<TaskEvent>().ok())
+        .find_map(|e| match e {
+            TaskEvent::Failed { reason } => Some(reason),
+            _ => None,
+        })
+        .expect("a recorded failure");
+    assert!(
+        failed.contains("could not prepare the worker's harness on its worker host"),
+        "{failed}"
+    );
+    assert!(failed.contains("the host's harness is broken"), "{failed}");
+    // A relaunch while the host is still broken reports the same cause,
+    // and leaves the task failed rather than starting anything.
+    let err = sup
+        .relaunch(&p, &t, Relaunch::default())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("could not prepare the worker's harness on its worker host"),
+        "{err}"
+    );
+    assert!(err.contains("the host's harness is broken"), "{err}");
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Failed);
+    // Further ticks do not retry the prepare.
+    for _ in 0..3 {
+        assert_eq!(sup.tick().await.unwrap().recovered, 0);
+    }
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Failed);
+    // Once the host is healthy, a relaunch starts the worker normally.
+    std::fs::remove_file(there.join("prepare-error")).unwrap();
+    sup.relaunch(&p, &t, Relaunch::default()).await.unwrap();
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
+}
+
+#[tokio::test]
+async fn a_prepare_with_hooks_not_reaching_quarkd_still_launches() {
+    let env = Env::new();
+    let there = env.dir.path().join("there");
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("prepare-hooks-off"), "").unwrap();
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    assert_eq!(g.cause, Cause::Spawn);
+    eventually("the brief", async || {
+        std::fs::read_to_string(g.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_prepare_on_wake_fails_the_task_once() {
+    let env = Env::new();
+    let there = env.dir.path().join("there");
+    let sup = parking(&env, false).await.with_hosts(Arc::new(HereAsThere {
+        root: there.clone(),
+        reads: Arc::default(),
+    }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    std::fs::write(there.join("prepare-error"), "the host's harness is broken").unwrap();
+    // The steer wakes it, and the wake fails the task with the cause.
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Failed);
+    assert_eq!(worker.current.unwrap().id, first.id, "no new generation");
+    let events = env.log().read(Seq::ZERO, 1000).await.unwrap();
+    let failed = events
+        .iter()
+        .filter_map(|ev| ev.decode::<TaskEvent>().ok())
+        .find_map(|e| match e {
+            TaskEvent::Failed { reason } => Some(reason),
+            _ => None,
+        })
+        .expect("a recorded failure");
+    assert!(failed.contains("the host's harness is broken"), "{failed}");
+    // Further ticks do not retry the wake.
+    for _ in 0..3 {
+        sup.tick().await.unwrap();
+    }
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Failed);
+    assert_eq!(sup.task(&p, &t).unwrap().1.current.unwrap().id, first.id);
+    // Once the host prepares again, a relaunch starts the worker.
+    std::fs::remove_file(there.join("prepare-error")).unwrap();
+    sup.relaunch(&p, &t, Relaunch::default()).await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    assert_ne!(worker.current.unwrap().id, first.id);
+}
+
+#[tokio::test]
+async fn an_unreachable_prepare_on_recovery_is_retried_not_failed() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.fast_exit_after = std::time::Duration::from_millis(1);
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor_with(pty.clone(), config)
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    pty.kill(&g.session).await.unwrap();
+    std::fs::write(there.join("prepare-unreachable"), "").unwrap();
+    sup.tick().await.unwrap();
+    // The link dropped during prepare: no session, but the task is
+    // not failed — the host may answer again.
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    assert_eq!(worker.current.as_ref().unwrap().id, g.id);
+    assert!(worker.current.as_ref().unwrap().exited.is_some());
+    std::fs::remove_file(there.join("prepare-unreachable")).unwrap();
+    eventually("recovered once the host answers", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.current.unwrap().id != g.id
+    })
+    .await;
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    assert_eq!(worker.current.unwrap().cause, Cause::Recover);
+}
+
+#[tokio::test]
+async fn an_unreachable_prepare_on_wake_is_retried_not_failed() {
+    let env = Env::new();
+    let there = env.dir.path().join("there");
+    let sup = parking(&env, false).await.with_hosts(Arc::new(HereAsThere {
+        root: there.clone(),
+        reads: Arc::default(),
+    }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    std::fs::write(there.join("prepare-unreachable"), "").unwrap();
+    let err = sup.steer(&p, &t, "fix it").await.unwrap_err();
+    assert!(matches!(err, CoreError::Unreachable(_)), "{err}");
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::InReview);
+    assert!(worker.parked_since().is_some(), "still parked");
+    assert_eq!(worker.current.unwrap().id, first.id);
+    // Once the host answers, the next steer wakes it.
+    std::fs::remove_file(there.join("prepare-unreachable")).unwrap();
+    sup.steer(&p, &t, "fix it again").await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::InReview);
+    let woken = worker.current.unwrap();
+    assert_ne!(woken.id, first.id);
+    assert_eq!(woken.cause, Cause::Wake);
+    assert!(woken.exited.is_none());
 }
 
 /// Keeps the files `artifact` lines name.
