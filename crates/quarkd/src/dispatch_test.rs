@@ -439,7 +439,10 @@ fn checks(p: &Profile, engine: Option<&DispatchCandidate>, host: &Host) -> Vec<D
             (false, static_verdict.as_ref().unwrap().reason().clone())
         }
         None if matches!(static_verdict, Some(Verdict::Budget)) => {
-            (true, "budget: no quota to check".to_string())
+            // No provider quota to check, but a named pool still needs a
+            // ready account with headroom, as it does when the resolution
+            // ran: the budget mark does not make an exhausted pool usable.
+            (own_quota.0, format!("budget: no quota to check; {}", own_quota.1))
         }
         None => own_quota,
         Some(e) => {
@@ -725,9 +728,12 @@ default:
         assert!(t.candidates[1].passed, "{:?}", t.candidates[1]);
         // The budget mark makes the candidate eligible, as dispatch does.
         assert!(t.candidates[2].passed, "{:?}", t.candidates[2]);
-        assert_eq!(
-            check(&t.candidates[2], DispatchCheckKind::QuotaHeadroom).detail,
-            "budget: no quota to check"
+        assert!(
+            check(&t.candidates[2], DispatchCheckKind::QuotaHeadroom)
+                .detail
+                .contains("budget: no quota to check"),
+            "{}",
+            check(&t.candidates[2], DispatchCheckKind::QuotaHeadroom).detail
         );
 
         // When the resolution ran, its verdict governs: an unreadable
@@ -765,6 +771,52 @@ default:
         assert!(!t.candidates[0].passed);
         assert!(t.candidates[0].reason.contains("provider genesis"));
         assert!(t.candidates[1].passed);
+    }
+
+    #[tokio::test]
+    async fn a_budget_candidate_still_needs_a_pool_account_with_headroom() {
+        // The budget mark drops the provider quota check only: with every
+        // account in the named pool exhausted, the candidate cannot start
+        // a worker, as dispatch would refuse it too.
+        let registry = registry();
+        let infos = infos(&registry, &["claude-code"]).await;
+        let accounts = [account(
+            "acc_1",
+            "claude-code",
+            &["max"],
+            AuthState::Configured,
+            0.0,
+        )];
+        let host = Host {
+            harnesses: &registry,
+            infos: &infos,
+            accounts: &accounts,
+        };
+        let yaml = r#"
+classifier:
+  provider: "none"
+rules:
+  - when: "Anything."
+    select: "ordered"
+    use:
+      - { harness: "claude-code", model: "claude-sonnet-5", pool: "max", pricing: "budget" }
+default:
+  - { harness: "claude-code" }
+"#;
+        let config = crate::crew_dispatch::compile(yaml, None).unwrap();
+        let t = build("p", &config, Resolved::NotRun("no workspace".into()), &host);
+        let budget = &t.candidates[0];
+        assert!(!budget.passed, "{budget:?}");
+        assert!(
+            !check(budget, DispatchCheckKind::QuotaHeadroom).passed,
+            "{budget:?}"
+        );
+        assert!(
+            check(budget, DispatchCheckKind::QuotaHeadroom)
+                .detail
+                .contains("budget: no quota to check"),
+            "{budget:?}"
+        );
     }
 
     #[tokio::test]
