@@ -1496,13 +1496,35 @@ test("dispatch: edit rules, test them, save them as a commit and test again", as
   await expect(rows).toHaveCount(3);
   await expect(page.getByTestId("dispatch-dirty")).toHaveCount(0);
 
+  // An OpenCode candidate takes an effort as its model variant: pick the
+  // harness, a provider/model, and xhigh, then save and reload.
+  await rows.first().getByTestId("dispatch-add-candidate").click();
+  await expect(editor).toHaveAttribute("aria-label", "Candidate 2 in big-feature");
+  await editor.getByRole("radio", { name: "OpenCode" }).click();
+  await typeModel("Candidate 2 model", "genesis/glimmer");
+  await editor.getByTestId("candidate-2-effort-xhigh").click();
+  await expect(editor.getByTestId("dispatch-issue")).toHaveCount(0);
+  await expect(chip(0, 1)).toContainText("genesis/glimmer");
+  await expect(chip(0, 1)).toContainText("xhigh");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Control+Enter");
+  await expect(page.getByTestId("dispatch-commit")).toHaveText(/^Saved as commit [0-9a-f]{10}$/);
+  const saved = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/dispatch")).json());
+  expect(saved.rules[0].candidates).toContainEqual({ harness: "opencode", model: "genesis/glimmer", effort: "xhigh", pool: null });
+  await page.reload();
+  await expect(page).toHaveURL(/#\/p\/quark\/settings\/dispatch$/);
+  await expect(rows.first().getByTestId("dispatch-candidate")).toHaveCount(2);
+  await expect(chip(0, 1)).toContainText("genesis/glimmer");
+  await expect(chip(0, 1)).toContainText("xhigh");
+
   // A save that started from rules main no longer has is refused, and the screen offers the rules on main.
+  const current = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/dispatch")).json());
   await page.evaluate(async (revision) => {
     await fetch("http://127.0.0.1:7392/v1/projects/quark/dispatch", {
       method: "PUT", headers: { "content-type": "application/json" },
       body: JSON.stringify({ revision, default_select: "ordered", rules: [], default: [{ harness: "codex" }] }),
     });
-  }, after.revision);
+  }, current.revision);
   await page.keyboard.press("x");
   await page.keyboard.press("x");
   await page.keyboard.press("Control+Enter");

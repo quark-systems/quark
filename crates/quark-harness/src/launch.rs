@@ -92,8 +92,18 @@ impl LaunchVars {
         // `{if:NAME}`: nothing, when placeholder NAME has a value. It keeps an
         // optional group to launches where NAME is set without putting its
         // value on the command line (a key account's secret reference).
+        // `{ifnot:NAME}` is the other way round: nothing when NAME has no
+        // value, so a group only survives a launch that does not set it
+        // (OpenCode's plain `--model`, when no effort asks for a variant).
         if let Some(cond) = name.strip_prefix("if:") {
             return self.value(cond).map(|_| "".into());
+        }
+        if let Some(cond) = name.strip_prefix("ifnot:") {
+            return if self.value(cond).is_some() {
+                None
+            } else {
+                Some("".into())
+            };
         }
         if name == "cwd_toml" {
             // A JSON string is a valid TOML basic string.
@@ -220,6 +230,14 @@ mod tests {
     }
 
     #[test]
+    fn ifnot_drops_an_argument_when_the_placeholder_is_set() {
+        let mut v = vars(Some("a/b"), None);
+        assert_eq!(v.fill("{model}{ifnot:effort}").as_deref(), Some("a/b"));
+        v.effort = Some("high".into());
+        assert_eq!(v.fill("{model}{ifnot:effort}"), None);
+    }
+
+    #[test]
     fn a_condition_keeps_a_group_without_its_value() {
         let mut v = vars(None, None);
         assert_eq!(v.fill("-c x=1{if:env:SECRET}"), None);
@@ -330,6 +348,57 @@ mod tests {
         );
     }
 
+    /// An effort is the model's variant, named after `#` in `--model`
+    /// (OpenCode 2.6.7). With no effort the model goes out plain, and an
+    /// effort without a model names nothing, so OpenCode keeps its own.
+    #[test]
+    fn opencode_names_an_effort_as_a_model_variant() {
+        let reg = ManifestRegistry::builtin();
+        let m = reg.get("opencode").unwrap();
+        let mut v = vars(Some("genesis/glimmer"), Some("xhigh"));
+        v.agent_session = Some("ses_1".into());
+        assert_eq!(
+            argv(m, &v),
+            [
+                "opencode",
+                "mini",
+                "--standalone",
+                "--model",
+                "genesis/glimmer#xhigh",
+                "--session",
+                "ses_1",
+                "--prompt=do it"
+            ]
+        );
+        v.effort = None;
+        assert_eq!(
+            argv(m, &v),
+            [
+                "opencode",
+                "mini",
+                "--standalone",
+                "--model",
+                "genesis/glimmer",
+                "--session",
+                "ses_1",
+                "--prompt=do it"
+            ]
+        );
+        v.model = None;
+        v.effort = Some("xhigh".into());
+        assert_eq!(
+            argv(m, &v),
+            [
+                "opencode",
+                "mini",
+                "--standalone",
+                "--session",
+                "ses_1",
+                "--prompt=do it"
+            ]
+        );
+    }
+
     #[test]
     fn an_optional_group_never_splits_a_flag_from_the_prompt() {
         let reg = ManifestRegistry::builtin();
@@ -367,20 +436,39 @@ mod tests {
                     v.env.insert(name.into(), "set".into());
                 }
             }
+            // A group guarded by `{ifnot:...}` fills only when that
+            // placeholder is unset, so a group must fill with the effort
+            // set or without it, not necessarily both.
+            let mut v_plain = v.clone();
+            v_plain.effort = None;
             let optional: Vec<Vec<String>> = (m.launch.optional.iter())
-                .map(|g| {
-                    let filled = g.iter().map(|a| v.fill(a)).collect::<Option<_>>();
-                    filled.unwrap_or_else(|| panic!("{}: {g:?} has no value here", m.id))
+                .filter_map(|g| {
+                    g.iter()
+                        .map(|a| v.fill(a))
+                        .collect::<Option<_>>()
+                        .or_else(|| g.iter().map(|a| v_plain.fill(a)).collect())
                 })
                 .collect();
+            assert_eq!(
+                optional.len(),
+                m.launch.optional.len(),
+                "{}: a group fills in neither effort state",
+                m.id
+            );
             for template in [&m.launch.argv, &m.launch.resume_argv] {
                 let Some(at) = template.iter().position(|a| holds_prompt(a)) else {
                     continue;
                 };
                 checked += 1;
                 let got = fill_argv(m, template, &v);
-                for g in &optional {
-                    assert!(got.windows(g.len()).any(|w| w == g), "{}: {got:?}", m.id);
+                for raw in &m.launch.optional {
+                    if let Some(g) = raw
+                        .iter()
+                        .map(|a| v.fill(a))
+                        .collect::<Option<Vec<String>>>()
+                    {
+                        assert!(got.windows(g.len()).any(|w| w == g), "{}: {got:?}", m.id);
+                    }
                 }
                 let prompt = v.fill(&template[at]).unwrap();
                 let i = got.iter().position(|a| *a == prompt).unwrap();

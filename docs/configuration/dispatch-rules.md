@@ -12,9 +12,14 @@ Claude Code and Kiro get Haiku for Trivial, Sonnet for Standard and the default,
 An agent is available when its harness is installed and it has an enabled, signed-in account. A Project cannot be created without one (`409 no_agent`).
 
 Projects made before this, whose `dispatch.yaml` lists no `rules` or `default` of their own, follow the default rules, filled the same way each time they are read. Reset to defaults puts a Project back on that footing (in a commit, so its rules stay in the history).
+
 A Project's `classifier` block is its own either way.
 
 Until default rules are saved, Quark ships recommended tiers with no candidates: Trivial, Standard, Complex and Scout, and a default for any other task.
+
+## OpenCode effort is a model variant
+
+An OpenCode worker's `effort` is the model's variant, not a separate flag: Quark starts it with `--model provider/model#effort` (for example `genesis/glimmer#xhigh`), and with no effort it starts the plain model and OpenCode uses its own default variant. The efforts a rule may name are the ones in the OpenCode manifest (`low`, `medium`, `high`, `xhigh`); a rule naming another is refused when it is saved and again before a launch, rather than quietly running at the default. A model that defines no variant for a named effort is refused by OpenCode itself on the first turn, with the variant it does not have named in the error; Quark then blocks the task at once, with that line as the reason, instead of leaving the worker sitting at the error while it shows as running. (OpenCode 2.6.7 cannot list a model's variants: `opencode models` has no `--verbose`, and `debug config` only lists user-configured providers, so the refusal is caught from the worker's screen.) `genesis/glimmer` defines all four efforts (`low`, `medium`, `high`, `xhigh`). Write the variant in `effort`, not in `model`: a `#` in a model id is refused.
 
 In the rule editor, Copy from… fills the editor with another Project's rules or the default rules, to save as this Project's own (or as the defaults).
 

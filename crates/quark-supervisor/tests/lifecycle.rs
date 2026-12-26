@@ -1933,6 +1933,50 @@ async fn a_worker_stalled_on_a_connection_error_is_asked_to_carry_on_then_escala
     .await;
 }
 
+#[tokio::test]
+async fn a_refused_first_turn_blocks_at_once_instead_of_stalling() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let mut request = env.request("t1");
+    request.assignment.model = Some("genesis/glimmer".into());
+    let g = sup.spawn(request).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+
+    // The model has no variant for the rule's effort: OpenCode prints the
+    // refusal and sits at its prompt. No nudge is typed; the task blocks.
+    show(
+        &pty,
+        &g.session,
+        "Variant unavailable for genesis/glimmer: low\n",
+    )
+    .await;
+    eventually("the task blocked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Blocked
+    })
+    .await;
+    let (_, w) = sup.task(&p, &t).unwrap();
+    let reason = &w.health().unwrap().reason;
+    assert!(
+        reason.contains("Variant unavailable for genesis/glimmer: low"),
+        "{reason}"
+    );
+    assert!(reason.contains("no variant"), "{reason}");
+    assert!(
+        !received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l.contains("stopped on a connection error")),
+        "a fatal refusal is not nudged"
+    );
+}
+
 /// A worker host that is this machine under another directory. While it has a
 /// file `asleep` it is not connected, until someone waits for it.
 struct HereAsThere {

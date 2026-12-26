@@ -2,6 +2,15 @@ schema = 1
 id = "opencode"
 name = "OpenCode"
 roles = ["worker"]
+# Effort is the model's variant, not a separate flag: `mini --model` takes
+# `provider/model#variant`, and a variant is a reasoning level the model is
+# defined with (checked with OpenCode 2.6.7: `glimmer [xhigh]` in the header,
+# and `Variant unavailable for genesis/glimmer: bogus` for one it does not
+# define). The launch below names the variant after `#` when an effort is
+# set, and the plain model when it is not. A model without a variant for an
+# effort is refused by OpenCode itself, on the first turn, rather than
+# silently running at the default.
+efforts = ["low", "medium", "high", "xhigh"]
 
 [detect]
 bins = ["opencode"]
@@ -33,7 +42,9 @@ catalog_format = "lines"
 # terminal, as before.
 [launch]
 argv = ["opencode", "mini", "--standalone", "--prompt={prompt}"]
-optional = [["--model", "{model}"], ["--session", "{agent_session}"]]
+# `--model {model}` only when no effort sets a variant; `--model {model}#{effort}`
+# when both are set. The two groups never fire together.
+optional = [["--model", "{model}{ifnot:effort}"], ["--model", "{model}#{effort}"], ["--session", "{agent_session}"]]
 prompt_via = "argv"
 session_id = "ses_{uuid}"
 
@@ -71,6 +82,12 @@ turn_end = "turn_end"
 busy = "extension"
 turn_end = "extension"
 summary = "Quark's OpenCode plugin (session.execution events)"
+# OpenCode has no `models --verbose` in 2.6.7, and `debug config` only lists
+# user-configured providers, so a model may define only some of the efforts
+# above and Quark cannot tell before launch. OpenCode refuses the first turn
+# with this line and sits at its prompt; the supervisor blocks the task at
+# once, with the line, instead of showing a worker that runs nowhere.
+fatal_patterns = ["Variant unavailable"]
 
 [keys]
 interrupt = ["Escape", "Escape"]

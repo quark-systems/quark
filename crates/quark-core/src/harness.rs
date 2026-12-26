@@ -327,6 +327,13 @@ pub struct TurnSignals {
     /// those.
     #[serde(default)]
     pub stall_patterns: Vec<String>,
+    /// Screen text that means the launch itself was refused, such as an
+    /// OpenCode model with no variant for the effort a rule named
+    /// (`Variant unavailable for genesis/glimmer: low`). Carrying on does
+    /// not help, and neither does asking again: the worker is marked
+    /// unhealthy and its task blocked at once, with the line as the reason.
+    #[serde(default)]
+    pub fatal_patterns: Vec<String>,
 }
 
 /// Where the session log lives.

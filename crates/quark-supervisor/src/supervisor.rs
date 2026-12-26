@@ -3749,6 +3749,34 @@ impl Supervisor {
         };
         let screen = ready::viewport(snap);
         let raw = String::from_utf8_lossy(&snap.bytes);
+        // A refusal of the launch itself (an effort the model has no
+        // variant for) is never nudged: carrying on fails the same way.
+        // Block at once, with the line OpenCode printed as the reason. Only
+        // Only in the first minutes after launch: the refusal comes with
+        // the first turn, and the same words in a worker's later output
+        // (inspecting this manifest, say) are not one. A launch names a
+        // variant only with a model and an effort.
+        const FIRST_TURN: Duration = Duration::from_secs(3 * 60);
+        if state == TaskState::Running
+            && g.model.is_some()
+            && g.effort.is_some()
+            && g.started_at.is_some_and(|at| {
+                SystemTime::now()
+                    .duration_since(at)
+                    .is_ok_and(|elapsed| elapsed <= FIRST_TURN)
+            })
+        {
+            if let Some(line) = stall::error_line(&screen, &m.turn_signals.fatal_patterns) {
+                let reason = format!(
+                    "the worker's first turn was refused: {line}. The model has no variant \
+                     for the effort the dispatch rule named; change the rule's effort (or \
+                     its model) and relaunch."
+                );
+                tracing::warn!(project = %key.0, task = %key.1, %reason, "a worker's launch was refused");
+                self.unhealthy_locked(&key.0, &key.1, g, &reason).await?;
+                return Ok(1);
+            }
+        }
         let judged = ready::judge(m, snap, &raw);
         let seen = stall::Seen {
             screen: hash(&snap.bytes),
