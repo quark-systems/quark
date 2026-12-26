@@ -12,8 +12,11 @@
 //! [`SessionBackend::attach`] polls the screen every [`POLL_EVERY`] and
 //! sends a repaint when it changed.
 //!
-//! Needs tmux 3.2 or later (`new-session -e`).
+//! Needs tmux 3.2 or later. Environment goes in a private file the
+//! pane shell sources and deletes (see [`TmuxSessions::create`]), never
+//! in `new-session -e` arguments.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -102,6 +105,53 @@ impl TmuxSessions {
     }
 }
 
+impl TmuxSessions {
+    /// Best-effort removal of a session's env file on the host.
+    async fn remove_env_file(&self, path: &str) {
+        let _ = self
+            .exec
+            .run(&Cmd::sh("rm -f -- \"$1\"", [path.to_string()]))
+            .await;
+    }
+}
+
+/// The pane command for `argv`: source and delete `env_file` first when
+/// the session has variables, then `exec` the program. The file path is
+/// the only env-related word in it -- no value ever appears here.
+fn pane_command(argv: &[String], env_file: Option<&str>) -> String {
+    let exec = format!("exec {}", quote::line(argv));
+    match env_file {
+        None => exec,
+        Some(path) => format!(
+            "set -a; . {}; rm -f -- {}; {}",
+            quote::word(path),
+            quote::word(path),
+            exec
+        ),
+    }
+}
+
+/// A name safe to paste as the left side of a shell assignment in the
+/// env file: `[A-Za-z_][A-Za-z0-9_]*`. Anything else is refused rather
+/// than pasted into the script text, where it could inject commands.
+fn valid_shell_name(k: &str) -> bool {
+    let mut chars = k.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// One `KEY='value'` assignment per line, single quotes escaped, so the
+/// pane shell can source the file with `.` and read every value exactly,
+/// whatever it holds: quotes, newlines, `$` and backticks stay inside
+/// the single quotes.
+fn env_file_content(env: &BTreeMap<String, String>) -> String {
+    env.iter()
+        .map(|(k, v)| format!("{}='{}'\n", k, v.replace('\'', "'\\''")))
+        .collect()
+}
+
 /// tmux reads `:` and `.` in names as target separators.
 fn check_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
@@ -136,12 +186,46 @@ impl SessionBackend for TmuxSessions {
         if spec.argv.is_empty() {
             return Err(CoreError::Invalid("empty command".into()));
         }
+        for k in spec.env.keys() {
+            if !valid_shell_name(k) {
+                return Err(CoreError::Invalid(format!(
+                    "environment name {k:?} is not a valid shell name"
+                )));
+            }
+        }
+        // Every variable goes in a private file written through the
+        // command's stdin -- never in `new-session -e` arguments, which
+        // would show every value in the tmux client's `ps` line (and,
+        // over SSH, in the ssh command line). The pane shell sources
+        // the file and deletes it before running the program.
+        let env_file = if spec.env.is_empty() {
+            None
+        } else {
+            let path = format!("/tmp/quark-env-{}", uuid::Uuid::new_v4().simple());
+            let write = Cmd::sh("umask 077; cat > \"$1\"; chmod 600 \"$1\"", [path.clone()])
+                .stdin(env_file_content(&spec.env).into_bytes());
+            match self.exec.run(&write).await {
+                Ok(out) if out.success() => Some(path),
+                Ok(out) => {
+                    self.remove_env_file(&path).await;
+                    let detail = out.stderr_str();
+                    return Err(CoreError::Backend(if detail.is_empty() {
+                        "writing the session environment file failed".to_string()
+                    } else {
+                        format!("writing the session environment file failed: {detail}")
+                    }));
+                }
+                Err(e) => {
+                    self.remove_env_file(&path).await;
+                    return Err(e);
+                }
+            }
+        };
+        let command = pane_command(&spec.argv, env_file.as_deref());
         let cols = spec.size.cols.to_string();
         let rows = spec.size.rows.to_string();
         let cwd = spec.cwd.to_string_lossy().into_owned();
-        let env: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        let command = format!("exec {}", quote::line(&spec.argv));
-        let mut args: Vec<&str> = vec![
+        let args: Vec<&str> = vec![
             "start-server",
             ";",
             "set-option",
@@ -169,11 +253,8 @@ impl SessionBackend for TmuxSessions {
             &rows,
             "-c",
             &cwd,
+            &command,
         ];
-        for e in &env {
-            args.extend(["-e", e]);
-        }
-        args.push(&command);
         let mut out = self.tmux(&args, None).await?;
         // `remain-on-exit` keeps an ended session under its name; a
         // relaunch with that name replaces it. A live one is never touched.
@@ -182,7 +263,12 @@ impl SessionBackend for TmuxSessions {
                 .await?;
             out = self.tmux(&args, None).await?;
         }
-        out.check(&format!("starting session {}", spec.name))?;
+        if let Err(e) = out.check(&format!("starting session {}", spec.name)) {
+            if let Some(path) = &env_file {
+                self.remove_env_file(path).await;
+            }
+            return Err(e);
+        }
         Ok(SessionInfo {
             id: SessionId(spec.name.clone()),
             name: spec.name.clone(),
@@ -412,6 +498,9 @@ fn parse_session(line: &str) -> Option<SessionInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quark_core::host::{Runtime, RuntimeKind};
+    use quark_core::session::{SessionSpec, TermSize};
+    use quark_core::HostId;
 
     #[test]
     fn dead_panes_are_exited_with_any_known_code() {
@@ -439,5 +528,106 @@ mod tests {
         assert!(check_name("a:b").is_err());
         assert!(check_name("a.b").is_err());
         assert!(check_name("").is_err());
+    }
+
+    #[test]
+    fn pane_command_carries_no_env_value() {
+        let cmd = pane_command(&["agent".into(), "--flag".into()], Some("/tmp/quark-env-1"));
+        assert!(
+            cmd.starts_with(
+                "set -a; . /tmp/quark-env-1; rm -f -- /tmp/quark-env-1; exec agent --flag"
+            ),
+            "{cmd}"
+        );
+        assert_eq!(pane_command(&["agent".into()], None), "exec agent");
+        let content = env_file_content(&BTreeMap::from([(
+            "DATABASE_PASSWORD".to_string(),
+            "p'w $HOME `id`\nsecond".to_string(),
+        )]));
+        assert_eq!(content, "DATABASE_PASSWORD='p'\\''w $HOME `id`\nsecond'\n");
+        assert!(valid_shell_name("DATABASE_PASSWORD"));
+        assert!(!valid_shell_name("BAD'; rm -rf /; echo '"));
+    }
+
+    #[tokio::test]
+    async fn create_writes_env_through_stdin_not_arguments() {
+        struct Fake {
+            cmds: std::sync::Mutex<Vec<Cmd>>,
+        }
+        #[async_trait]
+        impl Runtime for Fake {
+            fn kind(&self) -> RuntimeKind {
+                RuntimeKind::Local
+            }
+            fn host(&self) -> &HostId {
+                static HOST: std::sync::OnceLock<HostId> = std::sync::OnceLock::new();
+                HOST.get_or_init(|| HostId::from("fake"))
+            }
+            async fn health(&self) -> Result<quark_core::host::Health> {
+                Ok(quark_core::host::Health::Healthy)
+            }
+        }
+        #[async_trait]
+        impl Exec for Fake {
+            async fn run(&self, cmd: &Cmd) -> Result<Output> {
+                self.cmds.lock().unwrap().push(cmd.clone());
+                Ok(Output {
+                    code: Some(0),
+                    stdout: vec![],
+                    stderr: vec![],
+                })
+            }
+        }
+        let fake = Arc::new(Fake {
+            cmds: std::sync::Mutex::new(Vec::new()),
+        });
+        let sessions = TmuxSessions::new(fake.clone());
+        let spec = SessionSpec {
+            name: "sub-1".into(),
+            argv: vec!["agent".into()],
+            cwd: std::path::PathBuf::from("/tmp/work"),
+            size: TermSize { cols: 80, rows: 24 },
+            env: BTreeMap::from([
+                ("DATABASE_PASSWORD".to_string(), "pw-'$HOME`id`".to_string()),
+                ("QUARK_WORKER_TOKEN".to_string(), "tok-xyz".to_string()),
+            ]),
+            task: None,
+            host: None,
+        };
+        sessions.create(&spec).await.unwrap();
+        let cmds = fake.cmds.lock().unwrap();
+        for cmd in cmds.iter() {
+            for arg in &cmd.argv {
+                assert!(
+                    !arg.contains("pw-'$HOME`id`"),
+                    "argv holds the password: {arg}"
+                );
+                assert!(!arg.contains("tok-xyz"), "argv holds the token: {arg}");
+                assert!(arg != "-e", "tmux got -e: {cmd:?}");
+            }
+            assert!(!cmd
+                .env
+                .values()
+                .any(|v| v.contains("pw-") || v.contains("tok-")));
+        }
+        // The values went in one command's stdin, as shell assignments.
+        let stdin = cmds
+            .iter()
+            .find_map(|c| c.stdin.clone())
+            .expect("env file via stdin");
+        let stdin = String::from_utf8(stdin).unwrap();
+        assert!(
+            stdin.contains("DATABASE_PASSWORD='pw-'\\''$HOME`id`'"),
+            "{stdin}"
+        );
+        assert!(stdin.contains("QUARK_WORKER_TOKEN='tok-xyz'"), "{stdin}");
+        // And the new-session command sources and deletes the file.
+        let new_session = cmds
+            .iter()
+            .find(|c| c.argv.iter().any(|a| a == "new-session"))
+            .expect("new-session");
+        let pane = new_session.argv.last().unwrap();
+        assert!(pane.contains("set -a; . /tmp/quark-env-"), "{pane}");
+        assert!(pane.contains("rm -f -- /tmp/quark-env-"), "{pane}");
     }
 }

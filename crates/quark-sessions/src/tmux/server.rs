@@ -231,25 +231,31 @@ impl Server {
         if let Some(cwd) = &spec.cwd {
             c.arg("-c").arg(cwd);
         }
-        // Secret variables never go in `-e` arguments: tmux has no way to
-        // set a variable without an argument, so a token in `-e` shows in
-        // the tmux client's `ps` line. They go in a private (0600) file
-        // beside the socket instead, which the pane shell sources and
-        // removes before running the program; the file holds only the
-        // secrets, so it is gone the moment the program starts.
-        let (plain, secret) = partition_env(&spec.env);
-        for (k, v) in &plain {
-            c.arg("-e").arg(format!("{k}={v}"));
+        // Every variable goes in a private (0600) file beside the
+        // socket, never in `-e` arguments: tmux has no way to set a
+        // variable without an argument, so any value in `-e` shows in
+        // the tmux client's `ps` line. A project secret's name is the
+        // user's choice (`DATABASE_PASSWORD`, `PGPASSWORD`, ...), so
+        // guessing which names are secret would leave some exposed;
+        // the file holds all of them, and the pane shell sources it
+        // and removes it before running the program, so it is gone
+        // the moment the program starts.
+        for (k, _) in &spec.env {
+            if !valid_shell_name(k) {
+                return Err(ServerError::Parse(format!(
+                    "environment name {k:?} is not a valid shell name"
+                )));
+            }
         }
-        // The guard deletes the secret file when this function returns
-        // for any reason -- a failed or cancelled launch included --
-        // unless the window started, in which case the pane shell has
-        // already sourced and removed it and the guard is disarmed.
+        // The guard deletes the env file when this function returns for
+        // any reason -- a failed or cancelled launch included -- unless
+        // the window started, in which case the pane shell has already
+        // sourced and removed it and the guard is disarmed.
         let mut guard = None;
-        let argv = if secret.is_empty() {
+        let argv = if spec.env.is_empty() {
             spec.argv.clone()
         } else {
-            let file = write_secret_env(&self.socket, &secret)?;
+            let file = write_env_file(&self.socket, &spec.env)?;
             guard = Some(SecretEnvGuard(file.clone()));
             wrapped_argv(&spec.argv, &file)
         };
@@ -293,31 +299,23 @@ impl Server {
     }
 }
 
-/// Whether an environment variable's name marks it secret, so it must not
-/// ride in a tmux `-e` argument. Names, not values: a value is secret
-/// exactly when the variable is one of the token/secret variables the
-/// supervisor sets, and any name carrying one of those words is treated
-/// the same way rather than guessed at by value.
-fn is_secret_env(k: &str) -> bool {
-    k.contains("TOKEN")
-        || k.contains("SECRET")
-        || k.contains("API_KEY")
-        || k == "QUARK_WORKER_AUTHORIZATION"
-        || k == "GH_TOKEN"
-        || k == "GITHUB_TOKEN"
-}
-
-type EnvList = Vec<(String, String)>;
-
-fn partition_env(env: &[(String, String)]) -> (EnvList, EnvList) {
-    env.iter().cloned().partition(|(k, _)| !is_secret_env(k))
+/// A name safe to paste as the left side of a shell assignment in the
+/// env file: `[A-Za-z_][A-Za-z0-9_]*`. Anything else is refused rather
+/// than pasted into the script text, where it could inject commands.
+fn valid_shell_name(k: &str) -> bool {
+    let mut chars = k.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// One `KEY='value'` assignment per line, single quotes escaped, so the
-/// pane shell can source the file with `.` and read every value exactly.
-fn env_file_content(secret: &[(String, String)]) -> String {
-    secret
-        .iter()
+/// pane shell can source the file with `.` and read every value exactly,
+/// whatever it holds: quotes, newlines, `$` and backticks stay inside
+/// the single quotes.
+fn env_file_content(env: &[(String, String)]) -> String {
+    env.iter()
         .map(|(k, v)| format!("{}='{}'\n", k, v.replace('\'', "'\\''")))
         .collect()
 }
@@ -365,8 +363,11 @@ impl Drop for SecretEnvGuard {
     }
 }
 
-/// Writes `secret` to a fresh 0600 file beside `socket` and returns it.
-fn write_secret_env(socket: &Path, secret: &[(String, String)]) -> Result<PathBuf, ServerError> {
+/// Writes `env` to a fresh 0600 file beside `socket` and returns it.
+/// A name that already exists is retried with the next counter value;
+/// any other failure removes the partial file and is returned, so a
+/// failed write never leaves a half-written env file behind.
+fn write_env_file(socket: &Path, env: &[(String, String)]) -> Result<PathBuf, ServerError> {
     let dir = socket.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
     for _ in 0..10 {
@@ -375,25 +376,38 @@ fn write_secret_env(socket: &Path, secret: &[(String, String)]) -> Result<PathBu
         #[cfg(unix)]
         let mut opts = {
             use std::os::unix::fs::OpenOptionsExt as _;
-            std::fs::OpenOptions::new()
+            match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(&file)?
+                .open(&file)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(ServerError::Io(e)),
+            }
         };
         #[cfg(not(unix))]
-        let mut opts = std::fs::OpenOptions::new()
+        let mut opts = match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&file)?;
+            .open(&file)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(ServerError::Io(e)),
+        };
         use std::io::Write as _;
-        if opts.write_all(env_file_content(secret).as_bytes()).is_ok() {
-            return Ok(file);
+        if let Err(e) = opts.write_all(env_file_content(env).as_bytes()) {
+            drop(opts);
+            let _ = std::fs::remove_file(&file);
+            return Err(ServerError::Io(e));
         }
+        return Ok(file);
     }
     Err(ServerError::Io(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
-        "could not make a private file for secret environment",
+        "could not make a private file for the window environment",
     )))
 }
 
@@ -479,25 +493,10 @@ mod tests {
     }
 
     #[test]
-    fn secret_variables_never_go_in_tmux_arguments() {
-        let env = vec![
-            ("QUARK_HOOK_URL".into(), "http://q/hooks".into()),
-            ("QUARK_WORKER_TOKEN".into(), "tok-123".into()),
-            ("QUARK_WORKER_AUTHORIZATION".into(), "Bearer tok-123".into()),
-            ("QUARK_SECRET_API_KEY".into(), "key-123".into()),
-            ("PLAIN".into(), "value".into()),
-        ];
-        let (plain, secret) = partition_env(&env);
-        assert_eq!(
-            plain,
-            vec![
-                ("QUARK_HOOK_URL".into(), "http://q/hooks".into()),
-                ("PLAIN".into(), "value".into()),
-            ]
-        );
-        assert_eq!(secret.len(), 3);
-        assert!(secret.iter().all(|(k, _)| is_secret_env(k)));
-        // The wrapped argv carries the file path, never a secret value.
+    fn every_variable_goes_in_the_env_file_not_tmux_arguments() {
+        // No name is treated as safe: a user-named project secret such
+        // as DATABASE_PASSWORD carries its value the same way as a
+        // token. The wrapped argv carries only the file path.
         let file = Path::new("/run/quark/env-1-2");
         let wrapped = wrapped_argv(&["agent".into(), "--flag".into()], file);
         assert_eq!(wrapped[0], "/bin/sh");
@@ -505,33 +504,50 @@ mod tests {
         assert_eq!(wrapped[4], file.display().to_string());
         assert_eq!(wrapped[5..], ["agent", "--flag"]);
         let joined = wrapped.join(" ");
-        assert!(!joined.contains("tok-123") && !joined.contains("key-123"));
+        assert!(!joined.contains("pw-123") && !joined.contains("tok-123"));
+        assert!(!joined.contains("-e "));
         assert!(wrapped[2].contains("rm -f"));
         // Empty argv falls back to the user's shell, still sourced.
         let wrapped = wrapped_argv(&[], file);
         assert_eq!(wrapped.len(), 5);
         assert!(wrapped[2].contains("SHELL"));
+        // Only valid shell names may be pasted into the env file.
+        assert!(valid_shell_name("DATABASE_PASSWORD"));
+        assert!(valid_shell_name("_x1"));
+        assert!(!valid_shell_name("1BAD"));
+        assert!(!valid_shell_name("BAD-NAME"));
+        assert!(!valid_shell_name("BAD'; rm -rf /; echo '"));
+        assert!(!valid_shell_name(""));
     }
 
     #[test]
-    fn secret_env_file_quotes_values_exactly() {
+    fn env_file_quotes_values_exactly() {
         let content = env_file_content(&[
-            ("QUARK_WORKER_TOKEN".into(), "a'b c".into()),
-            ("PLAIN_TOKEN".into(), "x".into()),
+            (
+                "DATABASE_PASSWORD".into(),
+                "a'b $HOME `id`\nsecond line".into(),
+            ),
+            ("PLAIN".into(), "x".into()),
         ]);
-        assert_eq!(content, "QUARK_WORKER_TOKEN='a'\\''b c'\nPLAIN_TOKEN='x'\n");
-        // Sourcing it under sh gives the values back.
+        assert_eq!(
+            content,
+            "DATABASE_PASSWORD='a'\\''b $HOME `id`\nsecond line'\nPLAIN='x'\n"
+        );
+        // Sourcing it under sh gives the values back, byte for byte.
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("env");
         std::fs::write(&file, &content).unwrap();
         let out = std::process::Command::new("sh")
             .arg("-c")
-            .arg(". \"$1\"; printf '%s|%s' \"$QUARK_WORKER_TOKEN\" \"$PLAIN_TOKEN\"")
+            .arg(". \"$1\"; printf '%s|%s' \"$DATABASE_PASSWORD\" \"$PLAIN\"")
             .arg("sh")
             .arg(&file)
             .output()
             .unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "a'b c|x");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "a'b $HOME `id`\nsecond line|x"
+        );
     }
 
     #[tokio::test]
@@ -561,6 +577,93 @@ mod tests {
             leftovers.is_empty(),
             "secret env file left behind: {leftovers:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn no_tmux_argument_contains_an_env_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorded = dir.path().join("recorded.txt");
+        // A tmux stand-in that records every argument it is given, then
+        // fails `new-window` (so the env file must be cleaned up too).
+        let fake = dir.path().join("tmux");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \" $* \" in *' has-session '*) exit 0;; esac\nexit 1\n",
+                recorded.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let socket = dir.path().join("tmux.sock");
+        // `has_session` answers from the socket's existence alone.
+        std::fs::write(&socket, "").unwrap();
+        let server = Server::new(&fake, socket).unwrap();
+        let env = vec![
+            ("DATABASE_PASSWORD".into(), "pw-'$HOME`id`".into()),
+            ("QUARK_WORKER_TOKEN".into(), "tok-xyz".into()),
+            ("PLAIN".into(), "plain-1".into()),
+        ];
+        let spec = WindowSpec {
+            name: "recorded".into(),
+            argv: vec!["sh".into(), "-c".into(), "true".into()],
+            cwd: None,
+            env,
+        };
+        assert!(server.start_window(&spec).await.is_err());
+        let args = std::fs::read_to_string(&recorded).unwrap();
+        for value in ["pw-'$HOME`id`", "tok-xyz", "plain-1"] {
+            assert!(
+                !args.contains(value),
+                "tmux argument holds {value:?}:\n{args}"
+            );
+        }
+        assert!(!args.lines().any(|l| l == "-e"), "tmux got -e:\n{args}");
+        assert!(args.contains("new-window"));
+    }
+
+    #[tokio::test]
+    async fn a_window_gets_env_values_exactly_including_special_characters() {
+        if std::process::Command::new("tmux")
+            .arg("-V")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::new("tmux", dir.path().join("tmux.sock")).unwrap();
+        let out_file = dir.path().join("got.txt");
+        let password = "p'w $HOME `id`\nsecond line";
+        let spec = WindowSpec {
+            name: "specialchars".into(),
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                format!(
+                    "printf '%s' \"$DATABASE_PASSWORD\" > {}; sleep 1",
+                    out_file.display()
+                ),
+            ],
+            cwd: Some(dir.path().to_path_buf()),
+            env: vec![("DATABASE_PASSWORD".into(), password.into())],
+        };
+        server.start_window(&spec).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let got = loop {
+            if let Ok(got) = std::fs::read_to_string(&out_file) {
+                if got.len() == password.len() {
+                    break got;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "pane never wrote");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(got, password);
+        server.kill().await;
     }
 
     #[tokio::test]
