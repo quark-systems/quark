@@ -264,6 +264,144 @@ async fn session_logs_become_coordinator_and_worker_events() {
     assert_eq!(new[0].payload["entry"]["text"], "Tests pass.");
 }
 
+/// Quark's memory curator and side chats run `codex exec` in the
+/// coordinator's directory. Earlier versions read such a run as the
+/// coordinator's conversation and stopped reading the real one.
+#[tokio::test]
+async fn a_coordinators_conversation_comes_back_after_a_one_off_codex_run_was_read_as_it() {
+    use quark_systems::{TranscriptEntry, TranscriptRole};
+    use quarkd::store::TranscriptSource;
+
+    let h = harness();
+    let workspace = h.dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (_, project) = call(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({"name": "Quark", "workspace_path": workspace})),
+    )
+    .await;
+    let pid = project["id"].as_str().unwrap().to_string();
+    let source = TranscriptSource::Coordinator {
+        project_id: pid.clone(),
+    };
+
+    let meta = |source: &str| {
+        json!({"timestamp": "2026-11-15T10:00:00.000Z", "type": "session_meta",
+               "payload": {"id": source, "cwd": workspace, "source": source}})
+    };
+    let user = |ts: &str, text: &str| {
+        json!({"timestamp": ts, "type": "event_msg", "payload": {"type": "item_completed",
+               "item": {"type": "UserMessage", "content": [{"type": "text", "text": text}]}}})
+    };
+    let reply = |ts: &str, text: &str| {
+        json!({"timestamp": ts, "type": "response_item", "payload": {"type": "message",
+               "role": "assistant", "content": [{"type": "output_text", "text": text}]}})
+    };
+    let day = |d: &str| h.dir.path().join("codex/sessions/2026").join(d);
+    let session = day("11/15").join("rollout-2026-11-15T10-00-00-a.jsonl");
+    append(
+        &session,
+        &[
+            meta("cli"),
+            user("2026-11-15T10:00:01.000Z", "Ship it"),
+            reply("2026-11-15T10:00:02.000Z", "Shipped."),
+        ],
+    );
+    let run = day("12/26").join("rollout-2026-12-26T03-00-00-b.jsonl");
+    append(
+        &run,
+        &[
+            meta("exec"),
+            user("2026-12-26T03:00:01.000Z", "Curate the notes."),
+            reply("2026-12-26T03:00:02.000Z", "{\"items\": []}"),
+        ],
+    );
+
+    let texts = || -> Vec<String> {
+        h.store
+            .transcript(&source, None, 100)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.entry.text)
+            .collect()
+    };
+    h.projector().refresh_all().await.unwrap();
+    assert_eq!(texts(), ["Ship it", "Shipped."]);
+
+    // What an earlier version left: the run's entries, and its cursor there.
+    let said = |role, text: &str, ts: &str| TranscriptEntry {
+        role,
+        text: text.into(),
+        tool_name: None,
+        tool_call_id: None,
+        is_error: false,
+        truncated: false,
+        ts: Some(ts.into()),
+        tool: None,
+        turn_end: false,
+        compaction: None,
+    };
+    h.store
+        .apply_transcript(
+            &pid,
+            &source,
+            &run.to_string_lossy(),
+            std::fs::metadata(&run).unwrap().len(),
+            &[
+                said(
+                    TranscriptRole::User,
+                    "Curate the notes.",
+                    "2026-12-26T03:00:01.000Z",
+                ),
+                said(
+                    TranscriptRole::Assistant,
+                    "{\"items\": []}",
+                    "2026-12-26T03:00:02.000Z",
+                ),
+            ],
+        )
+        .unwrap();
+    // Meanwhile the person wrote, which Quark recorded as it typed it in, and
+    // the coordinator answered, unread.
+    let sent = h
+        .store
+        .new_outbox_message(&pid, "And now?", quark_systems::OutboxState::Sending)
+        .unwrap();
+    h.store.finish_outbox_delivery(&sent.id, Ok(true)).unwrap();
+    let typed_at = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    append(
+        &session,
+        &[
+            user(&typed_at, "And now?"),
+            reply(&typed_at, "Nothing left to do."),
+        ],
+    );
+    let before = texts();
+    assert!(
+        before.contains(&"{\"items\": []}".to_string()),
+        "{before:?}"
+    );
+
+    h.projector().refresh_all().await.unwrap();
+    let after = ["Ship it", "Shipped.", "And now?", "Nothing left to do."];
+    assert_eq!(texts(), after);
+
+    // Read on from there, once, and past the next run.
+    append(
+        &day("12/27").join("rollout-2026-12-27T03-00-00-c.jsonl"),
+        &[
+            meta("exec"),
+            user("2026-12-27T03:00:01.000Z", "Curate again."),
+        ],
+    );
+    h.projector().refresh_all().await.unwrap();
+    assert_eq!(texts(), after);
+}
+
 #[tokio::test]
 async fn a_reused_worktree_slot_never_shows_the_previous_tasks_log() {
     let h = harness();
