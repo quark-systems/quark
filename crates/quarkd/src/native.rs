@@ -136,7 +136,9 @@ impl NativeSupervision {
                 sup_config,
             )
             .await?
-            .with_settle(Arc::new(quark_supervisor::ProductionSettle { db: opencode_db }))
+            .with_settle(Arc::new(quark_supervisor::ProductionSettle {
+                db: opencode_db,
+            }))
             .with_conversations(Arc::new(Transcripts::from_env()))
             .with_launched(Arc::new(crate::project_secrets::LaunchedSecrets))
             .with_hosts(Arc::new(places.clone()))
