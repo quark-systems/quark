@@ -143,7 +143,15 @@ impl NativeVerify {
                 crate::clone_sync::after_merge(worker.assignment.repo.clone());
                 Ok(())
             }
-            Outcome::Refused { reason, retry } => Err(EngineError::MergeRefused { reason, retry }),
+            Outcome::Refused {
+                reason,
+                retry,
+                cause,
+            } => Err(EngineError::MergeRefused {
+                reason,
+                retry,
+                cause,
+            }),
         }
     }
 
@@ -185,7 +193,15 @@ impl NativeVerify {
                 crate::clone_sync::after_merge(checkout);
                 Ok(())
             }
-            Outcome::Refused { reason, retry } => Err(EngineError::MergeRefused { reason, retry }),
+            Outcome::Refused {
+                reason,
+                retry,
+                cause,
+            } => Err(EngineError::MergeRefused {
+                reason,
+                retry,
+                cause,
+            }),
         }
     }
 

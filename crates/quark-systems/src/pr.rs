@@ -278,6 +278,57 @@ pub struct PullRequest {
     /// Its `state` is `closed`, so it holds no task in review.
     #[serde(default)]
     pub missing: bool,
+    /// Why automatic merging is waiting on this pull request, when the
+    /// Project has standing approval on. Absent when nothing waits, and
+    /// from daemons that do not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_wait: Option<MergeWait>,
+}
+
+/// Why an automatic merge is waiting, in machine-readable form. The
+/// `text` says the same thing in plain words; an app that does not know
+/// a kind still shows the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeWaitKind {
+    /// A message the worker has not answered.
+    UnansweredMessage,
+    /// Commits the worker has not pushed.
+    UnpushedCommits,
+    /// Whether the worker has unanswered messages or unpushed commits
+    /// could not be checked.
+    CheckUnknown,
+    /// The worker's host could not be asked about unpushed commits.
+    HostUnasked,
+    /// The last try brought the pull request up to date and is checking
+    /// again before merging.
+    BroughtUpToDate,
+    /// The last try found the base branch failing.
+    MainFailing,
+    /// GitHub did not answer the last try.
+    GithubUnavailable,
+    /// Something else went wrong while merging the last try.
+    MergeError,
+    /// The last try was refused for good, for the reason in `text`.
+    Refused,
+    /// GitHub is limiting requests, so nothing is tried until `until`.
+    RateLimited,
+}
+
+/// Why automatic merging waits on a pull request, and since when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MergeWait {
+    pub kind: MergeWaitKind,
+    /// Plain words: what waits, and what the person can do.
+    pub text: String,
+    /// When this wait first appeared, RFC 3339.
+    pub since: Option<String>,
+    /// When trying resumes, RFC 3339; only for `rate_limited`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    /// The head the wait refers to, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
 }
 
 /// Payload of `pr.removed`: a pull request taken out of the PR center.

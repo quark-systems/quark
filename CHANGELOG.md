@@ -8,6 +8,10 @@ page lists every merged pull request.
 
 ## Unreleased
 
+### Added
+
+- A pull request whose automatic merge is waiting now says so in the PR list and on its page, with what waits and since when.
+
 ### Security
 
 - **Your own Quark now asks each device to sign in.** A `quarkd` started with

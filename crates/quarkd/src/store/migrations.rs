@@ -134,6 +134,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0086_pr_rebases", additive),
     migration!("0087_paired_devices", additive),
     migration!("0088_devices_paired", additive),
+    migration!("0089_pr_merge_waits", additive),
 ];
 
 /// The schema version a fully migrated database has.
@@ -365,6 +366,47 @@ mod tests {
             rows,
             vec![("a".into(), "b".into()), ("b".into(), "c".into())]
         );
+    }
+
+    #[test]
+    fn pr_merge_waits_migration_upgrades_from_88() {
+        const BEFORE: usize = 88;
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, m) in MIGRATIONS.iter().take(BEFORE).enumerate() {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(m.sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        migrate(&mut conn).unwrap();
+        assert_eq!(usable_version(&conn).unwrap(), SCHEMA_VERSION);
+        conn.execute(
+            "INSERT INTO pr_merge_waits (pull_request_id, head_sha, kind, text, since, until)
+             VALUES ('pr1', 'h1', 'rate_limited', 'waiting', 't', 'u')",
+            [],
+        )
+        .unwrap();
+        let kind: String = conn
+            .query_row(
+                "SELECT kind FROM pr_merge_waits WHERE pull_request_id = 'pr1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, "rate_limited");
+        conn.execute(
+            "INSERT INTO pr_merge_wait_reports (pull_request_id, head_sha, reported_at)
+             VALUES ('pr1', 'h1', 't')",
+            [],
+        )
+        .unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pr_merge_wait_reports", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 1);
     }
 
     #[test]

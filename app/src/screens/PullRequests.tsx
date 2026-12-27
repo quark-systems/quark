@@ -9,6 +9,7 @@ import { ago, errText } from "../util";
 import { checksMeta, countByState, filterPrs, outOfDate, PR_STATES, prStateMeta, prTitle, reviewMeta } from "../prs";
 import { Unavailable } from "../components/Unavailable";
 import { StandingApproval } from "../components/StandingApproval";
+import { MergeWaitRow } from "../components/MergeWait";
 import { Banner, ProjectLabel } from "../ui";
 import { WaitingForQuark } from "../ui/QuarkLoader";
 import { onCluster } from "../cloud";
@@ -128,6 +129,7 @@ function PrRow({ pr, selected, to, project, onHover }: {
           {project && <><span>·</span><ProjectLabel project={project} size="sm" /></>}
           {pr.head_ref && <><span>·</span><span className="mono ellipsis">{pr.head_ref} → {pr.base_ref ?? "?"}</span></>}
         </div>
+        <MergeWaitRow pr={pr} />
       </div>
       <div className="pr-pills">
         {pr.state !== "open" && <span className={"pill " + st.cls}>{st.label}</span>}

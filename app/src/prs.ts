@@ -96,6 +96,33 @@ export function mergeBlocker(pr: PullRequest, below?: PullRequest | null, closed
   return null;
 }
 
+/**
+ * The automatic-merge wait to show for a pull request, or null when
+ * nothing waits. The daemon's text already says what waits and what
+ * the person can do, so an unknown kind still shows it; the `since`
+ * is appended here, in relative words.
+ */
+export function mergeWaitText(pr: PullRequest): string | null {
+  const w = pr.merge_wait;
+  if (!w || pr.state !== "open") return null;
+  return w.text;
+}
+
+/** When the wait began, in the reader's own time: a duration for a recent wait, a clock time otherwise (with the date when it was not today). A refusal is never a duration: it has been true since a clock time. */
+export function mergeWaitSinceLabel(pr: PullRequest): string | null {
+  const since = pr.merge_wait?.since;
+  if (!since) return null;
+  const t = Date.parse(since);
+  if (!Number.isFinite(t)) return null;
+  const mins = Math.max(0, Math.round((Date.now() - t) / 60000));
+  if (mins < 60 && pr.merge_wait?.kind !== "refused") return `Waiting for ${mins} min`;
+  const d = new Date(t);
+  const clock = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const now = new Date();
+  const today = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  return today ? `Since ${clock}` : `Since ${clock}, ${d.getDate()} ${d.toLocaleString("en-GB", { month: "short" })}`;
+}
+
 function roundReason(r: ReviewRound, pr: PullRequest): string {
   if (r.head_sha !== pr.head_sha) return "The review loop has not judged the latest push.";
   if (r.state === "running") return `Round ${r.number} of the review loop is running.`;

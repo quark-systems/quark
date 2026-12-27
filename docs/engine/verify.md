@@ -34,6 +34,28 @@ Standing approval (the PR center) tries a head once and logs a lasting refusal a
 
 **Leftovers.** If a pull request lands anyway — a person merged it, or it merged on the forge — while a message or commits are left, the task is not completed: its worker and branch stay, the leftovers are recorded on the pull request, and the coordinator is told which messages and which commits were left, so nothing the worker was asked to do is lost with the merge. Only messages sent before the merge count as left behind by it; a message sent afterwards is about later work. A merged pull request is told at once, with no leftovers named or recorded, while another pull request of the task is still open: its messages are about that work, and the task finishes only when the last one lands, with real leftovers reported then. The store remembers which merges the engine was told of, so a restart does not tell them again; pull requests already merged before that record existed are marked, and are told with no leftovers named once their task lands. The leftovers clear once the messages are answered (or unanswerable, with the coordinator told once), and the commits have landed or been pushed (a follow-up pull request counts), or when the task is cancelled; only then does the task finish and its issue close. Uncommitted changes never count as leftovers. If a leftover can no longer be told at all — the worktree is gone or the head will not fetch — it clears after the thirty-minute report limit, with the coordinator told once, so no task waits for good. A merge that has already landed is told to the coordinator as merged, never as a held merge.
 
+### Why an automatic merge waits
+
+With Merge when green on, a green pull request merges by itself. When it
+does not, the pull request's row in the PR list and its page say in plain
+words that automatic merging is waiting, what waits, and since when — an
+unanswered message to the worker, commits the worker has not pushed, a
+check that could not be made, the last try ending without a merge, or
+GitHub limiting requests. A refusal is not called a wait: it says Quark
+can't merge this by itself and won't try the same commits again.
+
+The wait is carried by the API as an optional `merge_wait` on the pull
+request: a machine-readable `kind`, the plain-words `text`, and `since`
+(and `until` when GitHub is limiting requests). Older apps ignore it;
+an app that does not know a kind still shows the text. The daemon
+records the wait, with its start, in the database, so
+it survives a restart and a long hold is not reported to the coordinator
+a second time. It goes when the hold ends, the head changes, or the pull
+request merges or closes. Merging by hand is unaffected: the note never
+disables the merge button. Checks that are running, failing or
+cancelled, drafts, conflicts and requested reviews are already shown on
+their own and are not repeated as merge waits.
+
 ### Landing on the default branch
 
 A merge counts as landed only when its change reaches the repository's default branch, which the PR center reads from the forge. A pull request stacked on another branch lands when that branch's own pull request merges into the default branch at or after it. Until then its task stays open and nothing tells the coordinator it merged.

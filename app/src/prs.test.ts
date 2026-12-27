@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PullRequest } from "./api";
 import { applyEvent, initialState } from "./store";
-import { caseCounts, checkOutcome, closedBelow, countByState, evidenceOutcome, filterPrs, formatBytes, formatMs, mergeBlocker, outOfDate, sortCases, sortChecks, stackedOn, stackOrder, traceViewerUrl } from "./prs";
+import { caseCounts, checkOutcome, closedBelow, countByState, evidenceOutcome, filterPrs, formatBytes, formatMs, mergeBlocker, mergeWaitSinceLabel, mergeWaitText, outOfDate, sortCases, sortChecks, stackedOn, stackOrder, traceViewerUrl } from "./prs";
 import { anchorOf } from "./components/diff/model";
 
 const pr = (over: Partial<PullRequest> = {}): PullRequest => ({
@@ -11,6 +11,26 @@ const pr = (over: Partial<PullRequest> = {}): PullRequest => ({
   opened_at: "2026-10-02T10:00:00Z", updated_at: "2026-10-02T10:00:00Z", ...over,
 });
 const ev = (seq: number, type: string, payload: unknown) => ({ seq, type, payload, project_id: "p1", ts: "" });
+
+describe("mergeWaitText", () => {
+  it("returns the reason text", () => {
+    expect(mergeWaitText(pr({ merge_wait: { kind: "unpushed_commits", text: "the worker has commits that are not pushed yet.", since: new Date(Date.now() - 12 * 60000).toISOString() } }))).toBe("the worker has commits that are not pushed yet.");
+  });
+  it("labels a recent wait as a duration and an older one as a clock time", () => {
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "unpushed_commits", text: "x", since: new Date(Date.now() - 12 * 60000).toISOString() } }))).toBe("Waiting for 12 min");
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "unpushed_commits", text: "x", since: new Date(Date.now() - 3 * 3600000).toISOString() } }))).toMatch(/^Since \d\d:\d\d(,.+)?$/);
+    // A refusal is never a duration, and a wait from another day carries the date.
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "refused", text: "x", since: new Date(Date.now() - 12 * 60000).toISOString() } }))).toMatch(/^Since \d\d:\d\d$/);
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "refused", text: "x", since: new Date(Date.now() - 2 * 86400000).toISOString() } }))).toMatch(/^Since \d\d:\d\d, \d+ [A-Z][a-z]+$/);
+  });
+  it("shows the text for an unknown kind", () => {
+    expect(mergeWaitText(pr({ merge_wait: { kind: "some_new_kind", text: "Automatic merging is waiting: something new." } }))).toBe("Automatic merging is waiting: something new.");
+  });
+  it("shows nothing without a wait or when not open", () => {
+    expect(mergeWaitText(pr())).toBeNull();
+    expect(mergeWaitText(pr({ state: "merged", merge_wait: { kind: "refused", text: "x" } }))).toBeNull();
+  });
+});
 
 describe("PR events", () => {
   it("upserts a full PR from pr.updated and counts activity", () => {

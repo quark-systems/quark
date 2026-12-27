@@ -37,7 +37,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use quark_systems::{
-    ChecksState, Mergeability, PullRequest, Review, ReviewState, TaskMessageStatus,
+    ChecksState, MergeWaitKind, Mergeability, PullRequest, Review, ReviewState, TaskMessageStatus,
 };
 
 use crate::engine::{EngineAdapter, EngineError, WorkspaceRef};
@@ -77,9 +77,6 @@ pub struct PrCenter {
     retry_after: Duration,
     /// `(pull request id, head sha, problem)` its worker was told of.
     flagged: Mutex<HashSet<(String, String, &'static str)>>,
-    /// Holds on automatic merges, by `(pull request id, head sha)`: when
-    /// the hold first appeared and whether the coordinator was told.
-    holds: Mutex<HashMap<(String, String), Hold>>,
     /// `(pull request id, head sha)` whose uncommitted changes the
     /// coordinator was already told of.
     mentioned_uncommitted: Mutex<HashSet<(String, String)>>,
@@ -93,13 +90,8 @@ pub struct PrCenter {
     leftovers_unknown_reported: Mutex<HashSet<String>>,
     /// [`HOLD_REPORT_AFTER`], unless set otherwise.
     hold_report_after: Duration,
-}
-
-/// An automatic merge held while its worker still has something open.
-#[derive(Debug, Clone, Copy)]
-struct Hold {
-    since: Instant,
-    reported: bool,
+    /// When GitHub is limiting requests, for standing approval.
+    limiting: Arc<dyn Fn() -> Option<std::time::Instant> + Send + Sync>,
 }
 
 /// How the leftovers of a merged pull request stand.
@@ -176,13 +168,19 @@ impl PrCenter {
             attempted: Mutex::default(),
             retry_after: RETRY_AFTER,
             flagged: Mutex::default(),
-            holds: Mutex::default(),
             mentioned_uncommitted: Mutex::default(),
             told_unanswered: Mutex::default(),
             leftovers_unknown_since: Mutex::default(),
             leftovers_unknown_reported: Mutex::default(),
             hold_report_after: HOLD_REPORT_AFTER,
+            limiting: Arc::new(quark_gh::limiting_until),
         }
+    }
+
+    /// Report GitHub as limiting until the given instant (tests).
+    pub fn limiting_until(mut self, until: Option<std::time::Instant>) -> Self {
+        self.limiting = Arc::new(move || until);
+        self
     }
 
     /// Wait `after` (doubled per try, up to [`RETRY_MAX`]) before standing
@@ -812,16 +810,6 @@ impl PrCenter {
     }
 
     async fn standing_approval(&self) {
-        // While GitHub is limiting, do not attempt background merges at
-        // all: each attempt would spend the allowance the hold is
-        // protecting. The next pass after the hold tries again.
-        if let Some(until) = quark_gh::limiting_until() {
-            tracing::debug!(
-                until = ?until,
-                "standing approval waits: GitHub is limiting requests"
-            );
-            return;
-        }
         let store = self.store.clone();
         let ready = match tokio::task::spawn_blocking(move || store.standing_approval_ready()).await
         {
@@ -835,9 +823,63 @@ impl PrCenter {
                 return;
             }
         };
+        // Pull requests that are no longer ready keep no wait: a check
+        // failed or was cancelled, a draft, a conflict, a requested
+        // review, or a cancelled task. A brought-up-to-date wait
+        // survives while its checks run.
+        {
+            let store = self.store.clone();
+            let ids: Vec<String> = ready.iter().map(|o| o.pull_request.id.clone()).collect();
+            if let Ok(Ok(cleared)) =
+                tokio::task::spawn_blocking(move || store.clear_stale_merge_waits(&ids)).await
+            {
+                for id in cleared {
+                    tracing::debug!(pr = %id, "cleared a stale merge wait");
+                }
+            }
+        }
+        // While GitHub is limiting, do not attempt background merges at
+        // all: each attempt would spend the allowance the hold is
+        // protecting. The next pass after the hold tries again. Say so
+        // on each ready pull request, until the limit lifts.
+        if let Some(until) = (self.limiting)() {
+            tracing::debug!(
+                until = ?until,
+                "standing approval waits: GitHub is limiting requests"
+            );
+            let until_text = until_rfc3339(until);
+            for owner in &ready {
+                let pr = &owner.pull_request;
+                // A last-try reason is not overwritten: the pull
+                // request would not be tried now anyway, and the
+                // reason shows again, with its old start, once the
+                // limit lifts.
+                if matches!(
+                    self.current_wait_kind(&pr.id).await,
+                    Some(MergeWaitKind::Refused)
+                        | Some(MergeWaitKind::MainFailing)
+                        | Some(MergeWaitKind::GithubUnavailable)
+                        | Some(MergeWaitKind::BroughtUpToDate)
+                        | Some(MergeWaitKind::MergeError)
+                ) {
+                    continue;
+                }
+                self.set_wait(
+                    &pr.id,
+                    pr.head_sha.as_deref(),
+                    None,
+                    MergeWaitKind::RateLimited,
+                    "GitHub is limiting requests.",
+                    Some(&until_text),
+                )
+                .await;
+            }
+            return;
+        }
         for owner in ready {
             let pr = &owner.pull_request;
             if crate::review_loop::holds(&self.store, pr).await {
+                self.clear_wait(&pr.id).await;
                 continue;
             }
             // An automatic merge waits while the worker still has a message
@@ -845,7 +887,15 @@ impl PrCenter {
             // past the head. A person's own Merge click never goes through
             // here, so it is not held.
             if !self.holds_merge(&owner).await {
+                // A hold records itself over a rate-limit wait, keeping
+                // the hold's start; clearing first would restart it.
                 continue;
+            }
+            // Only once a hold has let the pull request through is a
+            // rate-limit wait cleared, so the try below records what
+            // is true now.
+            if self.current_wait_kind(&pr.id).await == Some(MergeWaitKind::RateLimited) {
+                self.clear_wait(&pr.id).await;
             }
             let key = (pr.id.clone(), pr.head_sha.clone().unwrap_or_default());
             let tries = {
@@ -876,9 +926,34 @@ impl PrCenter {
             )
             .await
             {
-                Ok(_) => continue,
+                Ok(_) => {
+                    self.clear_wait(&pr.id).await;
+                    continue;
+                }
                 Err(e) => e,
             };
+            // The last try ended without a merge: say why on the pull
+            // request, whether it will be tried again or refused for
+            // good. Checks still running and a cancelled check are
+            // shown on their own, so they record nothing. The same
+            // head is not tried again until `again`.
+            match attempt_wait(&e) {
+                Some((kind, text, head)) => {
+                    let from = (kind == MergeWaitKind::BroughtUpToDate)
+                        .then(|| pr.head_sha.clone())
+                        .flatten();
+                    self.set_wait(
+                        &pr.id,
+                        head.as_deref().or(pr.head_sha.as_deref()),
+                        from.as_deref(),
+                        kind,
+                        &text,
+                        None,
+                    )
+                    .await;
+                }
+                None => self.clear_wait(&pr.id).await,
+            }
             if !ends_on_its_own(&e) {
                 tracing::warn!(pr = %pr.url, error = %e, "standing approval merge refused");
                 continue;
@@ -911,10 +986,87 @@ impl PrCenter {
         }
     }
 
+    /// Records a wait on the pull request, for the app to show. A
+    /// failure to record is logged and the pass goes on: the wait is
+    /// re-recorded next pass.
+    async fn set_wait(
+        &self,
+        id: &str,
+        head_sha: Option<&str>,
+        from_sha: Option<&str>,
+        kind: MergeWaitKind,
+        text: &str,
+        until: Option<&str>,
+    ) -> Option<(quark_systems::MergeWait, bool)> {
+        let store = self.store.clone();
+        let (id, head_sha, from_sha, text, until) = (
+            id.to_string(),
+            head_sha.map(str::to_string),
+            from_sha.map(str::to_string),
+            text.to_string(),
+            until.map(str::to_string),
+        );
+        let id_for_log = id.clone();
+        match tokio::task::spawn_blocking(move || {
+            store.set_merge_wait(
+                &id,
+                head_sha.as_deref(),
+                from_sha.as_deref(),
+                kind,
+                &text,
+                until.as_deref(),
+            )
+        })
+        .await
+        {
+            Ok(Ok(v)) => Some(v),
+            Ok(Err(e)) => {
+                tracing::warn!(pr = %id_for_log, error = %e, "merge wait not recorded");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(pr = %id_for_log, error = %e, "merge wait recording panicked");
+                None
+            }
+        }
+    }
+
+    async fn current_wait_kind(&self, id: &str) -> Option<MergeWaitKind> {
+        let store = self.store.clone();
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || store.get_merge_wait(&id))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|w| w.map(|w| w.kind))
+    }
+
+    async fn clear_wait(&self, id: &str) {
+        let store = self.store.clone();
+        let id = id.to_string();
+        let id_for_log = id.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || store.clear_merge_wait(&id)).await {
+            tracing::warn!(pr = %id_for_log, error = %e, "merge wait not cleared");
+        }
+    }
+
+    async fn clear_hold_wait(&self, id: &str) {
+        let store = self.store.clone();
+        let id = id.to_string();
+        let id_for_log = id.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || store.clear_hold_merge_wait(&id)).await
+        {
+            tracing::warn!(pr = %id_for_log, error = %e, "hold merge wait not cleared");
+        }
+    }
+
     /// Whether `owner`'s automatic merge may go ahead: nothing holds it.
     /// A hold that has lasted [`Self::hold_report_after`] is reported to
     /// the coordinator once; the merge still waits. A check that cannot
     /// be made (reading messages or the worktree failed) also waits.
+    /// The wait is recorded on the pull request, with when it started,
+    /// so the app can show it and a restart neither loses it nor
+    /// reports it again.
     async fn holds_merge(&self, owner: &PrOwner) -> bool {
         let pr = &owner.pull_request;
         let found = self.merge_holds(owner).await;
@@ -922,10 +1074,9 @@ impl PrCenter {
             return true;
         };
         if found.blocking.is_empty() && !found.host_unasked {
-            self.holds
-                .lock()
-                .unwrap()
-                .remove(&(pr.id.clone(), pr.head_sha.clone().unwrap_or_default()));
+            // Only a hold wait goes: a last-try wait stays until a
+            // merge, a new head, or a later try that ends differently.
+            self.clear_hold_wait(&pr.id).await;
             // Messages the worker can no longer answer do not hold, but
             // the coordinator hears of them once per head.
             if !found.unanswerable.is_empty() {
@@ -939,7 +1090,6 @@ impl PrCenter {
             }
             return true;
         }
-        let key = (pr.id.clone(), pr.head_sha.clone().unwrap_or_default());
         // A hold that is only "the host could not be asked" ends at
         // the report limit: tell the coordinator once that the check
         // was not made, and let the merge go on. Every other hold
@@ -947,22 +1097,28 @@ impl PrCenter {
         // machine) still waits after the report.
         if found.host_only() {
             // Told already (before a restart, or by the leftovers
-            // check): go on without telling again.
+            // check): go on without telling again, and record nothing.
             if self.host_unasked_told(&pr.id).await {
                 return true;
             }
-            let elapsed = {
-                let mut holds = self.holds.lock().unwrap();
-                let entry = holds.entry(key.clone()).or_insert(Hold {
-                    since: Instant::now(),
-                    reported: false,
-                });
-                (entry.since.elapsed(), entry.reported)
+            let text = "The worker host could not be asked whether the worker has unpushed commits. Quark will ask again, or you can merge by hand.";
+            let Some((wait, reported)) = self
+                .set_wait(
+                    &pr.id,
+                    pr.head_sha.as_deref(),
+                    None,
+                    MergeWaitKind::HostUnasked,
+                    text,
+                    None,
+                )
+                .await
+            else {
+                return false;
             };
-            if elapsed.0 < self.hold_report_after && !elapsed.1 {
+            if wait_since_elapsed(&wait) < self.hold_report_after && !reported {
                 return false;
             }
-            if !elapsed.1 {
+            if !reported {
                 let reason = format!(
                     "automatic merge of {} went on without checking its worker host: \
                      the host could not be asked whether the worker has unpushed commits \
@@ -972,9 +1128,12 @@ impl PrCenter {
                 );
                 match self.engine.merge_held(&ws, &task, &pr.url, &reason).await {
                     Ok(()) => {
-                        if let Some(h) = self.holds.lock().unwrap().get_mut(&key) {
-                            h.reported = true;
-                        }
+                        let store = self.store.clone();
+                        let id = pr.id.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            store.mark_merge_wait_reported(&id)
+                        })
+                        .await;
                         // One report per pull request: the leftovers
                         // check must not tell it again.
                         self.mark_host_unasked_told(&pr.id).await;
@@ -989,14 +1148,14 @@ impl PrCenter {
             }
             return true;
         }
-        let report = {
-            let mut holds = self.holds.lock().unwrap();
-            let entry = holds.entry(key.clone()).or_insert(Hold {
-                since: Instant::now(),
-                reported: false,
-            });
-            !entry.reported && entry.since.elapsed() >= self.hold_report_after
+        let (kind, text) = hold_wait(&found);
+        let Some((wait, reported)) = self
+            .set_wait(&pr.id, pr.head_sha.as_deref(), None, kind, &text, None)
+            .await
+        else {
+            return false;
         };
+        let report = !reported && wait_since_elapsed(&wait) >= self.hold_report_after;
         let reason = format!(
             "automatic merge of {} is held: {}. The hold releases when the worker \
              finishes, crashes or is replaced, or when you merge by hand.",
@@ -1006,9 +1165,11 @@ impl PrCenter {
         if report {
             match self.engine.merge_held(&ws, &task, &pr.url, &reason).await {
                 Ok(()) => {
-                    if let Some(h) = self.holds.lock().unwrap().get_mut(&key) {
-                        h.reported = true;
-                    }
+                    let store = self.store.clone();
+                    let id = pr.id.clone();
+                    let _ =
+                        tokio::task::spawn_blocking(move || store.mark_merge_wait_reported(&id))
+                            .await;
                     tracing::info!(pr = %pr.url, "told the coordinator what holds its automatic merge");
                 }
                 Err(e) => {
@@ -1553,6 +1714,224 @@ fn automatic_message(text: &str, url: &str) -> bool {
         || text.contains("of Quark's review loop failed on your pull request")
         || text.contains(&format!("requested changes on your pull request {url}"))
         || text.contains(&format!("commented on your pull request {url}"))
+}
+
+/// The wait to show for a hold found by `merge_holds`, in plain
+/// words, with what the person can do. The first reason decides the
+/// kind; `unknown` (a check that could not be made) is named by its
+/// own sentence, which `merge_holds` puts in `blocking`.
+fn hold_wait(found: &MergeHolds) -> (MergeWaitKind, String) {
+    let first = found.blocking.first().map(String::as_str).unwrap_or("");
+    if first.starts_with("a message the worker has not answered") {
+        (
+            MergeWaitKind::UnansweredMessage,
+            "A message to the worker is still unanswered. It merges once the worker answers, or you can merge by hand."
+                .to_string(),
+        )
+    } else if first.starts_with("a local commit not on the pull request's head") {
+        (
+            MergeWaitKind::UnpushedCommits,
+            "The worker has commits that are not pushed yet. It merges once the worker pushes them, or you can merge by hand."
+                .to_string(),
+        )
+    } else if found.host_unasked {
+        (
+            MergeWaitKind::HostUnasked,
+            "The worker host could not be asked whether the worker has unpushed commits. Quark will ask again, or you can merge by hand."
+                .to_string(),
+        )
+    } else {
+        (
+            MergeWaitKind::CheckUnknown,
+            "Quark could not check whether the worker has unanswered messages or unpushed commits. Quark will check again, or you can merge by hand."
+                .to_string(),
+        )
+    }
+}
+
+/// The wait to show after a merge try ended without a merge, from
+/// the try's typed cause. `None` when the try only ended on checks
+/// still running or a cancelled check: those are shown on their
+/// own. A brought-up-to-date wait carries the new head, so it
+/// survives the sync that reads it.
+fn attempt_wait(e: &PrError) -> Option<(MergeWaitKind, String, Option<String>)> {
+    use quark_verify::RefusalCause;
+    let (reason, cause) = match e {
+        PrError::Engine(EngineError::MergeRefused { reason, cause, .. }) => {
+            (Some(reason.as_str()), Some(cause))
+        }
+        PrError::Forge(_) => {
+            return Some((
+                MergeWaitKind::GithubUnavailable,
+                "GitHub did not answer, so Quark could not try. It will try again.".to_string(),
+                None,
+            ));
+        }
+        // A read or write failed before anything was decided: not
+        // GitHub's fault in particular, and tried again.
+        PrError::Engine(EngineError::Unreachable(_) | EngineError::HostUnasked(_))
+        | PrError::Engine(EngineError::Command(_) | EngineError::Parse(_) | EngineError::Io(_))
+        | PrError::Store(_) => {
+            return Some((
+                MergeWaitKind::MergeError,
+                "Something went wrong while merging. Quark will try again.".to_string(),
+                None,
+            ));
+        }
+        PrError::NoOwner(r) => return Some((MergeWaitKind::Refused, refused_text(r), None)),
+        PrError::OffDefault(ref r) | PrError::Stacked(ref r) => {
+            return Some((MergeWaitKind::Refused, refused_text(r), None));
+        }
+        PrError::Engine(EngineError::Invalid(r)) => {
+            return Some((MergeWaitKind::Refused, refused_text(r), None));
+        }
+        _ => return None,
+    };
+    match cause? {
+        RefusalCause::ChecksRunning | RefusalCause::CheckCancelled => None,
+        RefusalCause::RebasedWaiting(head) => Some((
+            MergeWaitKind::BroughtUpToDate,
+            "Quark brought this up to date and is checking the updated version. It merges once those checks pass."
+                .to_string(),
+            Some(head.clone()),
+        )),
+        RefusalCause::RebasedGatesFailed(names) => Some((
+            MergeWaitKind::Refused,
+            format!(
+                "Quark brought this up to date, but the checks it ran on the updated version did not pass: {}. It won't try the same commits again \u{2014} push a fix, or merge by hand.",
+                name_list(names)
+            ),
+            None,
+        )),
+        RefusalCause::Conflict => Some((
+            MergeWaitKind::Refused,
+            "The change does not merge cleanly into the base branch. Quark won't try the same commits again \u{2014} fix the conflicts and push, or merge by hand."
+                .to_string(),
+            None,
+        )),
+        RefusalCause::ChecksFailed(names) => Some((
+            MergeWaitKind::Refused,
+            if names.len() == 1 {
+                format!(
+                    "The check {} failed. Quark won't try the same commits again \u{2014} fix it and push, or merge by hand.",
+                    names[0]
+                )
+            } else {
+                format!(
+                    "The checks {} failed. Quark won't try the same commits again \u{2014} fix them and push, or merge by hand.",
+                    name_list(names)
+                )
+            },
+            None,
+        )),
+        RefusalCause::GatesFailed(names) => Some((
+            MergeWaitKind::Refused,
+            format!(
+                "The checks Quark ran did not pass: {}. Quark won't try the same commits again \u{2014} push a fix, or merge by hand.",
+                name_list(names)
+            ),
+            None,
+        )),
+        RefusalCause::MethodNotAllowed => Some((
+            MergeWaitKind::Refused,
+            "The repository does not allow the merge method Quark would use. Quark won't try the same commits again \u{2014} merge by hand."
+                .to_string(),
+            None,
+        )),
+        RefusalCause::MainFailing => Some((
+            MergeWaitKind::MainFailing,
+            "The base branch is failing. Quark doesn't try again by itself yet: merge by hand once it passes."
+                .to_string(),
+            None,
+        )),
+        RefusalCause::MainMoved => Some((
+            MergeWaitKind::GithubUnavailable,
+            "The base branch changed while Quark was checking. It will try again.".to_string(),
+            None,
+        )),
+        RefusalCause::ForgeUnavailable => Some((
+            MergeWaitKind::GithubUnavailable,
+            "GitHub did not answer, so Quark could not try. It will try again."
+                .to_string(),
+            None,
+        )),
+        RefusalCause::Refused => Some((
+            MergeWaitKind::Refused,
+            refused_text(reason.unwrap_or("")),
+            None,
+        )),
+    }
+}
+
+/// Names up to three, then how many more: "a, b and 2 more".
+fn name_list(names: &[String]) -> String {
+    if names.is_empty() {
+        return "some checks".to_string();
+    }
+    let shown: Vec<&str> = names.iter().take(3).map(String::as_str).collect();
+    let mut out = shown.join(", ");
+    if names.len() > 3 {
+        out.push_str(&format!(", and {} more", names.len() - 3));
+    }
+    out
+}
+
+/// A refusal with its own reason, in plain words and without commit
+/// ids: the reason first (capital first), then what the person can
+/// do. The page title and row lead already say Quark can't merge
+/// this by itself, so the text does not repeat it.
+fn refused_text(reason: &str) -> String {
+    let clean = clean_reason(reason);
+    if clean.is_empty() {
+        "It won't try the same commits again \u{2014} merge by hand.".to_string()
+    } else {
+        let mut chars = clean.chars();
+        let first = chars
+            .next()
+            .unwrap_or_default()
+            .to_uppercase()
+            .collect::<String>();
+        format!(
+            "{first}{}. It won't try the same commits again \u{2014} fix what it names and push, or merge by hand.",
+            chars.as_str()
+        )
+    }
+}
+
+/// Drop commit ids (long hex tokens) from a reason.
+fn clean_reason(reason: &str) -> String {
+    reason
+        .split_whitespace()
+        .filter(|w| {
+            let token = w.trim_matches(|c: char| c == ',' || c == '.' || c == ':' || c == ';');
+            !(token.len() >= 7 && token.chars().all(|c| c.is_ascii_hexdigit()))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How long a stored wait has lasted, from its recorded start.
+fn wait_since_elapsed(wait: &quark_systems::MergeWait) -> Duration {
+    use time::format_description::well_known::Rfc3339;
+    let Some(since) = wait
+        .since
+        .as_deref()
+        .and_then(|s| time::OffsetDateTime::parse(s, &Rfc3339).ok())
+    else {
+        return Duration::ZERO;
+    };
+    let d = time::OffsetDateTime::now_utc() - since;
+    Duration::from_secs(d.whole_seconds().max(0) as u64)
+}
+
+/// When `until` falls, in RFC 3339, for showing a rate limit.
+fn until_rfc3339(until: std::time::Instant) -> String {
+    let secs = until
+        .saturating_duration_since(std::time::Instant::now())
+        .as_secs();
+    (time::OffsetDateTime::now_utc() + time::Duration::seconds(secs as i64))
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("RFC 3339 formatting never fails for UTC")
 }
 
 /// Whether a merge that failed with `e` can go through later with no one
@@ -2211,6 +2590,7 @@ mod tests {
             PrError::Engine(EngineError::MergeRefused {
                 reason: "r".into(),
                 retry,
+                cause: quark_verify::RefusalCause::Refused,
             })
         };
         assert!(ends_on_its_own(&refused(true)));
@@ -2224,6 +2604,133 @@ mod tests {
         ))));
         assert!(!ends_on_its_own(&PrError::NoOwner("no task")));
         assert!(!ends_on_its_own(&PrError::OffDefault("off".into())));
+    }
+
+    #[test]
+    fn attempt_waits_name_each_kind() {
+        use quark_verify::RefusalCause;
+        let refused = |cause: RefusalCause| {
+            PrError::Engine(EngineError::MergeRefused {
+                reason: "r".into(),
+                retry: !matches!(
+                    cause,
+                    RefusalCause::Refused
+                        | RefusalCause::MainFailing
+                        | RefusalCause::RebasedGatesFailed(_)
+                ),
+                cause,
+            })
+        };
+        assert_eq!(
+            attempt_wait(&refused(RefusalCause::RebasedWaiting("def".into()))),
+            Some((
+                MergeWaitKind::BroughtUpToDate,
+                "Quark brought this up to date and is checking the updated version. It merges once those checks pass."
+                    .to_string(),
+                Some("def".into())
+            ))
+        );
+        assert_eq!(
+            attempt_wait(&refused(RefusalCause::MainFailing)).unwrap().0,
+            MergeWaitKind::MainFailing
+        );
+        assert_eq!(
+            attempt_wait(&PrError::Forge(ForgeError::Command("gh: HTTP 502".into())))
+                .unwrap()
+                .0,
+            MergeWaitKind::GithubUnavailable
+        );
+        assert_eq!(
+            attempt_wait(&refused(RefusalCause::Refused)).unwrap().0,
+            MergeWaitKind::Refused
+        );
+        assert_eq!(
+            attempt_wait(&refused(RefusalCause::RebasedGatesFailed(vec![
+                "test".into()
+            ])))
+            .unwrap()
+            .0,
+            MergeWaitKind::Refused
+        );
+        // Checks still running and a cancelled check show as themselves.
+        assert_eq!(attempt_wait(&refused(RefusalCause::ChecksRunning)), None);
+        assert_eq!(attempt_wait(&refused(RefusalCause::CheckCancelled)), None);
+        // The frequent refusals name their cause in plain words.
+        for (cause, want) in [
+            (RefusalCause::Conflict, "does not merge cleanly"),
+            (
+                RefusalCause::ChecksFailed(vec!["CI / rust".into(), "CI / desktop-app".into()]),
+                "The checks CI / rust, CI / desktop-app failed",
+            ),
+            (
+                RefusalCause::MethodNotAllowed,
+                "does not allow the merge method",
+            ),
+            (
+                RefusalCause::GatesFailed(vec!["test".into()]),
+                "The checks Quark ran did not pass: test",
+            ),
+        ] {
+            let (_, text, _) = attempt_wait(&refused(cause)).unwrap();
+            assert!(text.contains(want), "{text}");
+        }
+        // More than three names are capped, with how many more.
+        let (_, text, _) = attempt_wait(&refused(RefusalCause::ChecksFailed(vec![
+            "a".into(),
+            "b".into(),
+            "c".into(),
+            "d".into(),
+            "e".into(),
+        ])))
+        .unwrap();
+        assert!(text.contains("a, b, c, and 2 more"), "{text}");
+        // The base branch moved is not GitHub not answering.
+        assert!(attempt_wait(&refused(RefusalCause::MainMoved))
+            .unwrap()
+            .1
+            .contains("The base branch changed while Quark was checking"));
+        // A command failure is not GitHub either.
+        assert_eq!(
+            attempt_wait(&PrError::Engine(EngineError::Command("gh: boom".into())))
+                .unwrap()
+                .0,
+            MergeWaitKind::MergeError
+        );
+        // A refusal with no typed cause shows its reason, without commit ids.
+        let (_, text, _) = attempt_wait(&PrError::OffDefault(
+            "abc12345 targets dev, not main: merged now it would not reach main".into(),
+        ))
+        .unwrap();
+        assert!(text.contains("Targets dev"), "{text}");
+        assert!(!text.contains("abc12345"), "{text}");
+    }
+
+    #[test]
+    fn hold_waits_name_the_first_reason() {
+        let found = MergeHolds {
+            blocking: vec!["a message the worker has not answered: look again".into()],
+            ..Default::default()
+        };
+        assert_eq!(hold_wait(&found).0, MergeWaitKind::UnansweredMessage);
+        let found = MergeHolds {
+            blocking: vec!["a local commit not on the pull request's head: abc".into()],
+            ..Default::default()
+        };
+        assert_eq!(hold_wait(&found).0, MergeWaitKind::UnpushedCommits);
+        let found = MergeHolds {
+            host_unasked: true,
+            ..Default::default()
+        };
+        assert_eq!(hold_wait(&found).0, MergeWaitKind::HostUnasked);
+        let found = MergeHolds {
+            unknown: true,
+            blocking: vec![
+                "whether the worker has unanswered messages or unpushed commits could not be told"
+                    .into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(hold_wait(&found).0, MergeWaitKind::CheckUnknown);
     }
 
     #[test]

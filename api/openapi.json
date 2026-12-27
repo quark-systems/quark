@@ -22317,6 +22317,60 @@
           }
         }
       },
+      "MergeWait": {
+        "type": "object",
+        "description": "Why automatic merging waits on a pull request, and since when.",
+        "required": [
+          "kind",
+          "text"
+        ],
+        "properties": {
+          "head_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The head the wait refers to, when known."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MergeWaitKind"
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When this wait first appeared, RFC 3339."
+          },
+          "text": {
+            "type": "string",
+            "description": "Plain words: what waits, and what the person can do."
+          },
+          "until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When trying resumes, RFC 3339; only for `rate_limited`."
+          }
+        }
+      },
+      "MergeWaitKind": {
+        "type": "string",
+        "description": "Why an automatic merge is waiting, in machine-readable form. The\n`text` says the same thing in plain words; an app that does not know\na kind still shows the text.",
+        "enum": [
+          "unanswered_message",
+          "unpushed_commits",
+          "check_unknown",
+          "host_unasked",
+          "brought_up_to_date",
+          "main_failing",
+          "github_unavailable",
+          "merge_error",
+          "refused",
+          "rate_limited"
+        ]
+      },
       "Mergeability": {
         "type": "string",
         "description": "Whether the forge can merge the head into the base without conflicts.",
@@ -24806,6 +24860,17 @@
           },
           "id": {
             "type": "string"
+          },
+          "merge_wait": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MergeWait",
+                "description": "Why automatic merging is waiting on this pull request, when the\nProject has standing approval on. Absent when nothing waits, and\nfrom daemons that do not report it."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "mergeable": {
             "$ref": "#/components/schemas/Mergeability"
