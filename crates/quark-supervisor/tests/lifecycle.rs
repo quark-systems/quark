@@ -2108,6 +2108,47 @@ async fn a_gap_line_on_a_worker_host_does_not_answer() {
     );
 }
 
+/// On a worker host, a file cut and polled before the steer does not
+/// make the delivery mark disagree with the reader: a gap line still
+/// does not answer.
+#[tokio::test]
+async fn a_cut_host_status_file_before_the_steer_keeps_the_gap_guard() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    std::fs::create_dir_all(&there).unwrap();
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }))
+        .with_before_delivered_hook(std::sync::Arc::new(|path: &std::path::Path| {
+            append_status(path, "working: written in the gap");
+        }));
+    let (p, t) = ids("t1");
+    let g = sup
+        .spawn(host_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    append_status(
+        &g.dir.join("status"),
+        "working: a long line that the poll before the cut consumes",
+    );
+    sup.tick().await.unwrap();
+    std::fs::write(&g.dir.join("status"), "working: after the cut\n").unwrap();
+    sup.tick().await.unwrap();
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Delivered
+    );
+}
+
 /// Shows a still loading screen for longer than `ready_quiet`, throwing
 /// away anything typed meanwhile, before its composer is live.
 const SLOW_START_AGENT: &str = r#"#!/bin/sh

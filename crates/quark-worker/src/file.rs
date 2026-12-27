@@ -484,6 +484,11 @@ impl StatusFile {
         self.pending_cut_len = Some(len);
     }
 
+    /// Cuts in place seen so far, for a delivery mark read elsewhere.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// The file's path, as the worker writes it.
     pub fn path(&self) -> &Path {
         &self.path

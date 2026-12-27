@@ -3659,18 +3659,20 @@ impl Supervisor {
             Some(h) => {
                 let place = self.hosts.as_ref().and_then(|w| w.connected(&h))?;
                 let mut mark = place.file_mark(&g.status_file()).await.ok().flatten()?;
-                // A host file shorter than the cursor was cut before
-                // this mark: adopt the cut, as a local mark does.
-                let cut = self
+                // The host's mark carries no epoch of its own: base it
+                // on the reader's, or lines from a file cut and polled
+                // earlier look newer than the mark. A file shorter
+                // than the cursor was cut before this mark: adopt it.
+                let (base, cut) = self
                     .watches
                     .lock()
                     .unwrap()
                     .get(key)
                     .filter(|w| w.generation == g.id)
-                    .map(|w| mark.len < w.status.offset())
-                    .unwrap_or(false);
+                    .map(|w| (w.status.epoch(), mark.len < w.status.offset()))
+                    .unwrap_or((0, false));
+                mark.epoch = base + u64::from(cut);
                 if cut {
-                    mark.epoch += 1;
                     let mut watches = self.watches.lock().unwrap();
                     if let Some(w) = watches.get_mut(key).filter(|w| w.generation == g.id) {
                         w.status.adopt_cut(mark.len);
