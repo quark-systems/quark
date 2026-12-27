@@ -15,24 +15,29 @@ this is about the files. The disk is a directory on the node (k8s/kind/base/acto
 gVisor costs, not EBS.
 
 1. A new host's home is on a disk, its own user's; speed there against /tmp (memory) and the rest of the sandbox.
-2. Its sandbox is killed. 3. It runs out of memory. 4. It sleeps and wakes. 5. It is told to sleep, and the node's
-   Substrate daemon is killed at that moment. After each: the files are all there, and the host runs again.
-6. A host made without a disk is marked `replace`; deleted and made again it has one.
+2. Its sandbox is killed. 3. It runs out of memory. 4. It sleeps and wakes. 5. It is told to sleep while the
+   node's Substrate daemon is down, so its save fails part-way. 6. It moves to a new template, as for a new image. After
+   each: the files are all there, and the host runs again.
+7. A host made without a disk is marked `replace`; deleted and made again it has one.
 """
 
 import base64
 import json
+import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 from rich.console import Console
 
 console = Console(width=160)
 CONTEXT, PORT = "kind-quark", 18090
-DP = "dp_disktest"
+DP, SPACE = "dp_disktest", "dp-disktest"
+ROOT = Path(__file__).resolve().parent.parent
 KUBECTL = ["kubectl", "--context", CONTEXT]
 WORK = "/home/dev/.quark/work"
 
@@ -130,6 +135,12 @@ def inside(machine: dict, script: str, check: bool = True) -> str:
 
 def kill(machine: dict) -> None:
     run("docker", "exec", node_of(machine), "sh", "-c", EXEC, "sh", machine["id"], "kill")
+
+
+def kate() -> list[str]:
+    commit = json.loads((ROOT / "k8s/substrate/release.json").read_text())["commit"]
+    binary = Path.home() / f".cache/quark-k8s/kubectl-ate-{commit[:7]}"
+    return [str(binary), "--context", CONTEXT, "--preview"]
 
 
 FILES = f"cd {WORK} && find . -type f | sort | xargs sha256sum | sha256sum"
@@ -254,15 +265,35 @@ def main() -> int:
         console.print(f"  asleep in {time.monotonic() - t0:.0f}s")
 
     def cut_sleep() -> None:
-        call("POST", "w1/suspend")
         run(*KUBECTL, "-n", "ate-system", "delete", "pod", "-l", "app=atelet", "--force", "--grace-period=0")
+        call("POST", "w1/suspend")
+        time.sleep(1)
+        console.print(f"  meanwhile: {call('GET', 'w1')[1]}")
         run(*KUBECTL, "-n", "ate-system", "rollout", "status", "daemonset/atelet", "--timeout=180s")
         console.print(f"  then: {call('GET', 'w1')[1]}")
+
+    def new_template() -> None:
+        sleep()
+        actor = json.loads(run(*kate(), "get", "actor", "w-w1", "-a", SPACE, "-o", "json"))
+        old = actor.get("actor", actor)["actorTemplate"]["name"]
+        template = json.loads(run(*kate(), "get", "actor-template", old, "-a", SPACE, "-o", "json"))
+        template = template.get("actorTemplate", template)
+        template.pop("status", None)
+        new = re.sub(r"-v(\d+)-disk", r"-v1\1-disk", old)
+        assert new != old, old
+        template["metadata"] = {"atespace": SPACE, "name": new}
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as f:
+            json.dump(template, f)  # JSON is YAML
+            f.flush()
+            run(*kate(), "create", "actor-template", "-f", f.name)
+        run(*kate(), "update", "actor", "w-w1", "-a", SPACE, "--template", new)
+        console.print(f"  {old} -> {new}")
 
     broken("killed", crash)
     broken("out of memory", out_of_memory)
     broken("asleep and awake", sleep)
     broken("save cut off", cut_sleep)
+    broken("moved to a new template", new_template)
 
     console.print("[bold]a host from before disks[/]")
     assert call("DELETE", "w1")[0] == 204
