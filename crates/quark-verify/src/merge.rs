@@ -354,6 +354,22 @@ impl GuardedMerge {
         &self.guard
     }
 
+    /// Whether `repo`/`branch` may be merged into without a full merge
+    /// try: its newest checks pass, or a person overrode the red-main
+    /// guardrail for the open episode. Reads only the base branch's tip
+    /// and checks (through the guard, so the episode and override are
+    /// the ones a merge would see); a base that cannot be read counts
+    /// as still failing. A head that itself turns the base green is not
+    /// covered by this: it is decided by [`Self::land`] on its first
+    /// try, which runs the gates and the guard's full decision.
+    pub async fn base_clear(&self, project: &ProjectId, repo: &str, branch: &str) -> Result<bool> {
+        self.restore().await?;
+        Ok(matches!(
+            self.guard.base_standing(project, repo, branch).await?,
+            crate::rules::MainStatus::Clear | crate::rules::MainStatus::Overridden
+        ))
+    }
+
     /// Rebuild the guard from the log, once.
     pub async fn restore(&self) -> Result<()> {
         self.restored
@@ -2085,5 +2101,138 @@ mod tests {
         let l = r.merge.land(&req).await.unwrap();
         assert_eq!(l.outcome, Outcome::Merged { head: head2 });
         assert_eq!(r.origin_sha("b2"), r.forge.merges()[1].2);
+    }
+    fn main_red(r: &Repo) {
+        let main = r.origin_sha("main");
+        r.forge.set_checks(&main, vec![ci("failure")], vec![]);
+    }
+
+    fn main_moves_red(r: &Repo, file: &str, content: &str) -> (String, String) {
+        let (old, main) = main_moves(r, file, content);
+        r.forge.set_checks(&main, vec![ci("failure")], vec![]);
+        (old, main)
+    }
+
+    #[tokio::test]
+    async fn repeats_ask_only_how_main_stands_while_it_stays_red() {
+        let r = Repo::new();
+        let head = r.origin_sha("b");
+        main_red(&r);
+        // The head passes no check main fails, so the guard refuses.
+        r.forge.set_checks(&head, vec![], vec![]);
+        let marker = r.dir.path().join("gate-ran");
+        let check = format!("touch {} && test -f feature", marker.display());
+        // First try: a full merge, refused only because main is red.
+        let l = r.land(&check).await;
+        assert!(!retried(&l));
+        assert!(
+            matches!(
+                &l.outcome,
+                Outcome::Refused {
+                    cause: RefusalCause::MainFailing,
+                    ..
+                }
+            ),
+            "{l:?}"
+        );
+        assert!(marker.exists(), "the first try ran the gates");
+        std::fs::remove_file(&marker).unwrap();
+        // Main moves on, staying red: repeats ask only how it stands.
+        let (_old, new_main) = main_moves_red(&r, "fix1", "fix1");
+        r.forge.set_checks(&head, vec![ci("success")], vec![]);
+        for _ in 0..3 {
+            let reads = r.forge.reads();
+            assert!(
+                !r.merge
+                    .base_clear(&"p".into(), "acme/app", "main")
+                    .await
+                    .unwrap(),
+                "still red"
+            );
+            assert_eq!(
+                r.forge.reads() - reads,
+                2,
+                "one question is the tip and its checks"
+            );
+            assert_eq!(r.origin_sha("b"), head, "no rebase was pushed");
+            assert!(!marker.exists(), "no gates ran");
+            assert!(r.forge.merges().is_empty());
+        }
+        // Main green: the question answers clear, and one try brings the
+        // head up to date; the new head then merges.
+        r.forge.set_checks(&new_main, vec![ci("success")], vec![]);
+        assert!(r
+            .merge
+            .base_clear(&"p".into(), "acme/app", "main")
+            .await
+            .unwrap());
+        let l = r.land(&check).await;
+        let Outcome::Refused {
+            cause: RefusalCause::RebasedWaiting(new_head),
+            ..
+        } = l.outcome
+        else {
+            panic!("expected the rebased head to wait, got {:?}", l.outcome);
+        };
+        assert_eq!(r.origin_sha("b"), new_head);
+        assert!(marker.exists(), "one try ran the gates once");
+        r.forge.set_pull(
+            "acme/app",
+            1,
+            PullHead {
+                sha: new_head.clone(),
+                branch: "b".into(),
+                base: "main".into(),
+                state: PullState::Open,
+            },
+        );
+        r.forge.set_checks(&new_head, vec![ci("success")], vec![]);
+        r.forge.set_behind(&new_main, &new_head, 0);
+        let l = r.land(&check).await;
+        assert_eq!(l.outcome, Outcome::Merged { head: new_head });
+    }
+
+    #[tokio::test]
+    async fn an_override_lets_a_repeat_through_the_question() {
+        let r = Repo::new();
+        main_red(&r);
+        r.forge.set_checks(&r.origin_sha("b"), vec![], vec![]);
+        let l = r.land("test -f feature").await;
+        assert!(!retried(&l));
+        assert!(
+            matches!(
+                &l.outcome,
+                Outcome::Refused {
+                    cause: RefusalCause::MainFailing,
+                    ..
+                }
+            ),
+            "{l:?}"
+        );
+        let p: ProjectId = "p".into();
+        r.merge.guard().decision_filed(&p, "d1").await.unwrap();
+        assert!(!r.merge.base_clear(&p, "acme/app", "main").await.unwrap());
+        r.merge.guard().answer("d1").await.unwrap();
+        assert!(r.merge.base_clear(&p, "acme/app", "main").await.unwrap());
+        let head = r.origin_sha("b");
+        let l = r.land("test -f feature").await;
+        assert_eq!(l.outcome, Outcome::Merged { head });
+    }
+
+    #[tokio::test]
+    async fn a_first_try_that_turns_main_green_merges_while_main_is_red() {
+        let r = Repo::new();
+        main_red(&r);
+        // The base stands red, but this head passes the failing check:
+        // a first try is never gated on the question.
+        assert!(!r
+            .merge
+            .base_clear(&"p".into(), "acme/app", "main")
+            .await
+            .unwrap());
+        let head = r.origin_sha("b");
+        r.forge.set_checks(&head, vec![ci("success")], vec![]);
+        let l = r.land("test -f feature").await;
+        assert_eq!(l.outcome, Outcome::Merged { head });
     }
 }

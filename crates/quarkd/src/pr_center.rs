@@ -19,9 +19,15 @@
 //! not repeated until the pull request moves, and is logged as a warning.
 //! A head refused only because its base branch is failing is tried again
 //! on the backoff below, keeping its wait's `since` while the base stays
-//! red: the merge itself still refuses while the base is red, and only
-//! the guard lets a try through once the base passes or a person
-//! overrode it.
+//! red. A repeat asks only how the base stands (one question per
+//! Project, repo and base branch in a pass, through the guard's own
+//! reading of the base's tip and checks) and runs the merge only when
+//! the base is no longer failing or a person overrode it, so a still-red
+//! base costs no fetch, gates, rebase or push. A first try of a new head
+//! is not gated: a change that itself turns the base green must get
+//! through while the base is red. The merge itself still refuses while
+//! the base is red, and only the guard lets a try through once the base
+//! passes or a person overrode it.
 //!
 //! A try that ends on its own is tried again without anyone asking, and is
 //! logged as information, not trouble: the merge pushed a rebased head that
@@ -880,6 +886,10 @@ impl PrCenter {
             }
             return;
         }
+        // The base-branch question, answered once per Project, repo and
+        // base branch in this pass: ten heads waiting on one red base
+        // cost one question, not ten.
+        let mut base_clear: HashMap<(String, String, String), bool> = HashMap::new();
         for owner in ready {
             let pr = &owner.pull_request;
             if crate::review_loop::holds(&self.store, pr).await {
@@ -901,20 +911,6 @@ impl PrCenter {
             if self.current_wait_kind(&pr.id).await == Some(MergeWaitKind::RateLimited) {
                 self.clear_wait(&pr.id).await;
             }
-            // A head refused only because its base branch was failing is
-            // tried again, on the backoff below. The recorded wait is what
-            // survives a restart: while it is younger than the first
-            // backoff step, a fresh daemon does not spend a merge try on
-            // it either; past that, it probes once and the backoff
-            // resumes from the try.
-            if let Some(wait) = self.current_wait(&pr.id).await {
-                if wait.kind == MergeWaitKind::MainFailing
-                    && wait.head_sha.as_deref() == pr.head_sha.as_deref()
-                    && !main_wait_due(&wait, self.retry_after)
-                {
-                    continue;
-                }
-            }
             let key = (pr.id.clone(), pr.head_sha.clone().unwrap_or_default());
             let tries = {
                 let mut attempted = self.attempted.lock().unwrap();
@@ -934,6 +930,55 @@ impl PrCenter {
                 );
                 tries
             };
+            // A repeat of a head refused only because its base branch
+            // was failing asks only how the base stands, and runs the
+            // merge only when the base is no longer failing or a person
+            // overrode the guardrail: a full try (fetch, gates, rebase,
+            // push, new CI round) spent only to be refused again is the
+            // expensive way to learn the base is still red. A stored
+            // wait for the same head goes through the question whatever
+            // its age, including after a restart. A first try of a new
+            // head is not gated: a change that itself turns the base
+            // green must get through while the base is red. An answer
+            // that cannot be read counts as still failing.
+            if let (Some(wait), Some(base)) =
+                (self.current_wait(&pr.id).await, pr.base_ref.as_deref())
+            {
+                if wait.kind == MergeWaitKind::MainFailing
+                    && wait.head_sha.as_deref() == pr.head_sha.as_deref()
+                {
+                    let asked = (pr.project_id.clone(), pr.repo.clone(), base.to_string());
+                    let clear = match base_clear.get(&asked) {
+                        Some(clear) => *clear,
+                        None => {
+                            let clear = self
+                                .engine
+                                .base_clear(&pr.project_id, &pr.repo, base)
+                                .await
+                                .unwrap_or(false);
+                            base_clear.insert(asked, clear);
+                            clear
+                        }
+                    };
+                    if !clear {
+                        let tries = tries + 1;
+                        let wait = retry_wait(self.retry_after, tries);
+                        self.attempted.lock().unwrap().insert(
+                            key,
+                            Attempt {
+                                unfinished: tries,
+                                again: Some(Instant::now() + wait),
+                            },
+                        );
+                        tracing::info!(
+                            pr = %pr.url,
+                            retry_in_s = wait.as_secs(),
+                            "standing approval waits on the base branch; it will be asked again"
+                        );
+                        continue;
+                    }
+                }
+            }
             tracing::info!(pr = %pr.url, "merging under standing approval");
             let e = match merge(
                 &self.store,
@@ -990,22 +1035,15 @@ impl PrCenter {
                         again: Some(Instant::now() + wait),
                     },
                 );
-                if tries < QUIET_TRIES {
-                    tracing::info!(
-                        pr = %pr.url,
-                        reason = %e,
-                        retry_in_s = wait.as_secs(),
-                        "standing approval merge waits on the base branch; it will be tried again"
-                    );
-                } else {
-                    tracing::warn!(
-                        pr = %pr.url,
-                        error = %e,
-                        tries,
-                        retry_in_s = wait.as_secs(),
-                        "standing approval merge keeps waiting on the base branch"
-                    );
-                }
+                // A long wait for the base is no fault of the merge:
+                // repeats are information, however many there are.
+                tracing::info!(
+                    pr = %pr.url,
+                    reason = %e,
+                    tries,
+                    retry_in_s = wait.as_secs(),
+                    "standing approval merge waits on the base branch; it will be tried again"
+                );
                 continue;
             }
             if !ends_on_its_own(&e) {
@@ -2009,15 +2047,6 @@ fn is_main_failing(e: &PrError) -> bool {
             ..
         })
     )
-}
-
-/// Whether a recorded base-branch wait is due for a probe after a restart:
-/// not before the first backoff step has passed since the wait began.
-/// Within a daemon run the `attempted` backoff governs instead, so this
-/// only stops a fresh daemon spending a try at once on a wait that has
-/// barely begun.
-fn main_wait_due(wait: &quark_systems::MergeWait, after: Duration) -> bool {
-    after.is_zero() || wait_since_elapsed(wait) >= after
 }
 
 /// Whether a merge that failed with `e` can go through later with no one

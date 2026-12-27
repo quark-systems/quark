@@ -3570,7 +3570,15 @@ async fn a_main_failing_refusal_is_tried_again_until_it_merges() {
         wait["text"]
     );
     let since = wait["since"].as_str().unwrap().to_string();
-    // Still red: tried again by itself, keeping the wait's start.
+    // Still red: a repeat asks only how the base stands, and does not
+    // spend a merge try; the wait keeps its start.
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+    assert_eq!(h.engine.base_clear_asks(), 1);
+    assert_eq!(merge_wait_of(&h).await.unwrap()["since"], since);
+    // The base stands clear: the head is tried again by itself, keeping
+    // the wait's start while the try still finds it failing.
+    h.engine.set_base_clear(true);
     h.center.refresh().await;
     assert_eq!(h.engine.merge_attempts(), 2);
     assert_eq!(merge_wait_of(&h).await.unwrap()["since"], since);
@@ -3596,10 +3604,16 @@ async fn a_main_failing_wait_survives_a_restart_and_is_tried_again() {
         .unwrap()
         .to_string();
     // A fresh PR center over the same store: the wait and its start are
-    // kept, and the head is tried again.
+    // kept, and the repeat goes through the base question, whatever the
+    // wait's age: still red, no merge try is spent.
     let center = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
         .retry_after(Duration::ZERO)
         .hold_report_after(Duration::ZERO);
+    center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+    assert_eq!(h.engine.base_clear_asks(), 1);
+    // The base stands clear: the head is tried again.
+    h.engine.set_base_clear(true);
     center.refresh().await;
     assert_eq!(h.engine.merge_attempts(), 2);
     let wait = merge_wait_of(&h).await.unwrap();
@@ -3677,10 +3691,17 @@ async fn two_pull_requests_waiting_on_a_failing_base_merge_one_after_another() {
     )));
     h.center.refresh().await;
     assert_eq!(h.engine.merge_attempts(), 2);
-    // The base passes: both merge, one after another in the same pass.
+    // Still red: one question for both, and no merge try is spent.
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 2);
+    assert_eq!(h.engine.base_clear_asks(), 1);
+    // The base passes: both merge, one after another in the same pass,
+    // after one more question.
+    h.engine.set_base_clear(true);
     h.engine.refuse_merges_with_cause(None);
     h.center.refresh().await;
     assert_eq!(h.engine.merge_attempts(), 4);
+    assert_eq!(h.engine.base_clear_asks(), 2);
     let writes = h.engine.writes();
     let merges = writes
         .iter()

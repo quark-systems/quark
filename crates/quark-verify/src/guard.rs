@@ -193,6 +193,30 @@ impl NativeGuard {
             .cloned()
     }
 
+    /// How the base branch `repo`/`branch` stands, from one read of its
+    /// tip and checks: clear, red, red with a person overriding the
+    /// episode, or unreadable. Advances the episode exactly as a merge
+    /// decision does, but reads nothing about any head, so asking costs
+    /// two forge reads and no fetch, gates or push. An unreadable base
+    /// answers [`MainStatus::Unknown`], not clear.
+    pub async fn base_standing(
+        &self,
+        project: &ProjectId,
+        repo: &str,
+        branch: &str,
+    ) -> Result<MainStatus> {
+        self.set_target(
+            project.clone(),
+            Target {
+                repo: repo.to_string(),
+                branch: branch.to_string(),
+            },
+        );
+        let t = self.target(project)?;
+        let _turn = self.turn.lock().await;
+        Ok(self.observe_locked(project, &t).await?.0.status)
+    }
+
     /// Whether a person has answered `decision`.
     pub fn is_answered(&self, decision: &str) -> bool {
         self.answered.lock().unwrap().contains(decision)

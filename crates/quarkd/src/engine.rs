@@ -630,6 +630,23 @@ pub trait EngineAdapter: Send + Sync {
         ))
     }
 
+    /// Whether `repo`'s `base` branch may be merged into without a full
+    /// merge try: its newest checks pass, or a person overrode the
+    /// red-main guardrail. Reads only the base branch's tip and checks,
+    /// through the guard, so no fetch, gates or push is spent asking.
+    /// An unreadable base answers `false`, as does an engine with no
+    /// guard to ask. Standing approval asks this before retrying a head
+    /// refused only because its base was failing, never before a head's
+    /// first try.
+    async fn base_clear(
+        &self,
+        _project_id: &str,
+        _repo: &str,
+        _base: &str,
+    ) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+
     /// The forge reports the pull request at `url`, which `task_id` opened,
     /// merged outside the engine's guarded merge: by a person on the forge,
     /// or by the worker itself. The engine marks the task landed and tells
@@ -1292,6 +1309,10 @@ pub struct StubEngine {
     merge_refusal: Mutex<Option<(String, bool, quark_verify::RefusalCause)>>,
     /// Merges asked for, refused or not.
     merge_attempts: Mutex<usize>,
+    /// What [`EngineAdapter::base_clear`] answers.
+    base_clear: Mutex<bool>,
+    /// How many times [`EngineAdapter::base_clear`] was asked.
+    base_clear_asks: Mutex<usize>,
     coordinators: Mutex<HashMap<String, String>>,
     /// Status entries per engine task id; the offset is an index.
     status: Mutex<HashMap<String, Vec<StatusEntry>>>,
@@ -1544,6 +1565,16 @@ impl StubEngine {
     /// How many merges were asked for, refused or not.
     pub fn merge_attempts(&self) -> usize {
         *self.merge_attempts.lock().unwrap()
+    }
+
+    /// What [`EngineAdapter::base_clear`] answers from now on.
+    pub fn set_base_clear(&self, clear: bool) {
+        *self.base_clear.lock().unwrap() = clear;
+    }
+
+    /// How many times [`EngineAdapter::base_clear`] was asked.
+    pub fn base_clear_asks(&self) -> usize {
+        *self.base_clear_asks.lock().unwrap()
     }
 
     fn accept(&self, write: StubWrite) -> Result<(), EngineError> {
@@ -1810,6 +1841,16 @@ impl EngineAdapter for StubEngine {
             .ok_or_else(|| EngineError::TaskNotFound(task_id.into()))?;
         listed_artifact(e, path)?;
         Ok(dir.join(path))
+    }
+
+    async fn base_clear(
+        &self,
+        _project_id: &str,
+        _repo: &str,
+        _base: &str,
+    ) -> Result<bool, EngineError> {
+        *self.base_clear_asks.lock().unwrap() += 1;
+        Ok(*self.base_clear.lock().unwrap())
     }
 
     async fn merge_pull_request(
