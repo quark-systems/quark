@@ -149,6 +149,13 @@ def on_node(machine: dict, *cmd: str, check: bool = True) -> str:
                     "labels": {"pod-security.kubernetes.io/enforce": "privileged"},
                 },
             },
+            # No default-deny and allow-dns pair as in network-policy/baseline.yaml: this pod talks to nothing at all.
+            {
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "NetworkPolicy",
+                "metadata": {"name": "default-deny", "namespace": NODES},
+                "spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]},
+            },
             {
                 "apiVersion": "v1",
                 "kind": "Pod",
@@ -275,6 +282,7 @@ def agent_goes_on(machine: dict) -> None:
 
 
 FORWARD: list[subprocess.Popen] = []
+MADE: list[str] = []  # the test host, once it is this trial's own to delete
 
 
 def forward() -> None:
@@ -307,7 +315,8 @@ def still_there(machine: dict, want: str, what: str) -> None:
 
 def main(in_use: bool) -> int:
     forward()
-    assert call("GET", "w1")[0] == 404, "the test host is there already: delete it first"
+    assert call("GET", "w1")[0] == 404, "the test host is there already: another trial, or delete it first"
+    MADE.append("w1")
     console.print("[bold]a new host[/]")
     m = wake("w1")
     assert m.get("disk"), f"made without a disk: {m}"
@@ -426,7 +435,9 @@ if __name__ == "__main__":
         sys.exit(main(a.in_use))
     finally:
         if a.in_use:
-            call("DELETE", "w1")
+            for name in MADE:
+                console.print(f"{name} deleted: {call('DELETE', name)}")
         for f in FORWARD:
             f.terminate()
-        run(*KUBECTL, "delete", "namespace", NODES, "--ignore-not-found", "--wait=false", check=False)
+        if MADE:
+            run(*KUBECTL, "delete", "namespace", NODES, "--ignore-not-found", check=False)
