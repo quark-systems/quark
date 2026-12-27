@@ -18,6 +18,8 @@ github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.20 h1:zXQAwhRiycHJYRk70aDVq5+1aAa
 github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.20/go.mod h1:qKCDzTCKRN+i50+Z0TlvmgaQ/VMEWwFVIn/NpkTRB50=
 github.com/aws/aws-sdk-go-v2/service/dynamodb v1.74.4 h1:WPRGNX99Z2DVFJcG8p6/KG5P8XbJq5VixL7FrMJU/Ys=
 github.com/aws/aws-sdk-go-v2/service/dynamodb v1.74.4/go.mod h1:ec4RtDp4jxo2Ou6qtMt0IUsptR52l58LBV4dOGZ6iTE=
+github.com/aws/aws-sdk-go-v2/service/ec2 v1.358.0 h1:JeA3SM5JOo+m1HNH00lsk71YNkRbQM2ec5h2oJ5/Lwo=
+github.com/aws/aws-sdk-go-v2/service/ec2 v1.358.0/go.mod h1:pq032Hh/0ysJf3obADMJxDg8YVlsSJ/aXy3Mk3V6nII=
 github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.32 h1:Uzg9h+4UW+oUPB4Y+TEFJ//1FmPwfIVCYLQT66HA0vE=
 github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.32/go.mod h1:IWECmFyVO7hKQCCAFyymmu/SfupMcybqaLPgAHnGeY8=
 github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.11.21 h1:aFCq0HRx/U1xJNe9qhRg0tY4Uol01anSDiG04Sl7xIY=
@@ -44,6 +46,8 @@ github.com/aws/aws-sdk-go-v2/service/sts v1.57.3 h1:UdcVvkuymC9/dJ7SWjhrx6Ytv8AZ
 github.com/aws/aws-sdk-go-v2/service/sts v1.57.3/go.mod h1:/Fhg1Xp5vdlhhp52VrB2yiT1oUynp+srxMAw4KGl8G0=
 github.com/aws/smithy-go v1.32.0 h1:5NA31XJg0zfhyeKUWhP+oaLjXOI+B1VbDdej8dVGiFw=
 github.com/aws/smithy-go v1.32.0/go.mod h1:ETKfyR6YQKD5kMM7NCLBFaL1TuQ+X9hLTHdy8IM7JTg=
+github.com/container-storage-interface/spec v1.14.0 h1:lVswmW9+n0J6FrdO4eVg28s8CEyfo//BEuwclY6FBsQ=
+github.com/container-storage-interface/spec v1.14.0/go.mod h1:fPZ7EFHYJwIwc9CMcoaT/yIhFTdToocYVtyafMG7EDM=
 github.com/coreos/go-oidc/v3 v3.22.0 h1:y8M77qLxyngarwgF2GyM8BNksxlcvofh5o/47cZNA+s=
 github.com/coreos/go-oidc/v3 v3.22.0/go.mod h1:hXahH/nlbP1Mi2E5FvVsIQVa6ZM2UlLSDizduhbtoDw=
 github.com/go-jose/go-jose/v4 v4.1.9 h1:pKfeQkig1NmgK4hJrZYXLEYURXfoJB61Larw0uIW4gY=

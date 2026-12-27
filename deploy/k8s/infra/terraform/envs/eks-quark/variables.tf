@@ -89,6 +89,22 @@ variable "worker_disk_gib" {
   default     = 800
 }
 
+variable "worker_host_disk_gib" {
+  description = "An EBS disk (gp3) of this many GiB for each new worker host, which keeps clones, builds and conversations through a crash; 0 keeps them on the node, saved only when the host sleeps. A disk is billed while its host sleeps too, and can't be resized. Puts every gVisor worker node in worker_zone."
+  type        = number
+  default     = 0
+  validation {
+    condition     = var.worker_host_disk_gib == 0 || (var.worker_host_disk_gib >= 20 && var.worker_host_disk_gib <= 1000 && floor(var.worker_host_disk_gib) == var.worker_host_disk_gib)
+    error_message = "worker_host_disk_gib is 0, or a whole number from 20 to 1000."
+  }
+}
+
+variable "worker_zone" {
+  description = "Availability zone of the gVisor worker nodes with worker_host_disk_gib (empty: the VPC's first). Disks can't move to another zone: don't change it once worker hosts have them."
+  type        = string
+  default     = ""
+}
+
 variable "worker_dirty_bytes" {
   description = "vm.dirty_bytes on gVisor workers: about 1/8 of node RAM (r8g.4xlarge = 128 GiB)."
   type        = number

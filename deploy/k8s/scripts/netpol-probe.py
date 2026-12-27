@@ -57,6 +57,7 @@ WORKER = "pod:ate-workspaces/ate.dev/worker-pool=workspace"  # gVisor worker: ru
 GATEWAY = "pod:agent-system/app=workspace-gateway"
 SSH = "pod:agent-system/app=ssh-gateway"
 AUTOSCALER = "pod:agent-system/app=worker-autoscaler"
+DISKS = "pod:agent-system/app=actor-disks"
 CREDS = "pod:agent-system/app=github-credential-provider"
 BEDROCK = "pod:agent-system/app=bedrock-finops-proxy"
 OAUTH2 = "pod:oauth2-proxy/app.kubernetes.io/name=oauth2-proxy"
@@ -85,6 +86,7 @@ CLUSTERS_T = "svc:agent-system/workspace-gateway-clusters:8090"
 KUBE_API_T = "svc:default/kubernetes:443"  # KUBE_API, wherever this cluster's Service CIDR puts it
 CREDS_T = "svc:agent-system/github-credential-provider:50051"
 BEDROCK_T = "svc:agent-system/bedrock-proxy:8080"
+DISKS_T = "svc:agent-system/actor-disks:10000"
 ROUTER = "svc:ate-system/atenet-router:8444"
 EGRESS_GW = "svc:ate-system/atenet-egress:443"
 ATE_API = "pod:ate-system/app=ate-api-server:443"
@@ -372,6 +374,18 @@ def run_source(source: str, dials: list[tuple[str, str]]) -> dict[str, str]:
     return dict(line.rsplit(" ", 1) for line in out.splitlines() if line.strip())
 
 
+# Only where worker hosts have disks (k8s/platform/actor-disks).
+DISKS_PROBES = [
+    (ATE_API_SOURCE, DISKS_T, "allow", "Substrate makes and deletes actors' disks"),
+    (OUTSIDER, DISKS_T, "deny", "actors' disks: only ate-api-server"),
+    (WORKER, DISKS_T, "deny", "agents can't touch anyone's disk"),
+    (GATEWAY, DISKS_T, "deny", "the gateway asks Substrate, never the disks"),
+    (DISKS, KUBE_API_T, "allow", "which instance a node is"),
+    (DISKS, ATE_API, "deny", "it answers Substrate and asks it nothing"),
+    (DISKS, GATEWAY_T, "deny", "no one inside the cluster but the kube API"),
+]
+
+
 MINIMAL_PROBES = [
     (GATEWAY, POD_IDENTITY, "deny", "the gateway only needs local AWS SDK credentials"),
     (GATEWAY, MOTO_TLS, "allow", "the gateway reaches the authenticated Moto listener"),
@@ -424,7 +438,9 @@ def main() -> None:
         KUBECTL.extend(["--context", args.context])
     probes = [
         p
-        for p in (minimal_probes(args.with_github, args.with_bedrock) if args.minimal else PROBES)
+        for p in (
+            minimal_probes(args.with_github, args.with_bedrock) if args.minimal else PROBES + DISKS_PROBES
+        )
         if args.only in p[0]
     ]
     if any(p[0] == SSH for p in probes) and not kubectl(
@@ -437,6 +453,11 @@ def main() -> None:
     ):
         console.print("[yellow]worker-autoscaler is not deployed; skipping its probes[/]")
         probes = [p for p in probes if p[0] != AUTOSCALER]
+    if any(DISKS_T in p or p[0] == DISKS for p in probes) and not kubectl(
+        "get", "deployment", "-n", "agent-system", "actor-disks", "--ignore-not-found", "-o", "name"
+    ):
+        console.print("[yellow]actor-disks is not deployed; skipping its probes[/]")
+        probes = [p for p in probes if DISKS_T not in p and p[0] != DISKS]
     addr = {t: resolve(t) for t in {p[1] for p in probes}}
     by_source: dict[str, list[tuple[str, str]]] = {}
     for src, tgt, _, _ in probes:

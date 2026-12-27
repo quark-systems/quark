@@ -111,13 +111,15 @@ func routerDialerFromEnv(resumeWait time.Duration) *routerDialer {
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(redactedLog(os.Stdout), nil)))
-	if len(os.Args) > 1 { // the same image runs the SSH gateway (ssh_gateway.go) and the autoscaler
+	if len(os.Args) > 1 { // the same image runs the SSH gateway (ssh_gateway.go), the autoscaler and the disks
 		err := fmt.Errorf("unknown command %q", os.Args[1])
 		switch os.Args[1] {
 		case "ssh":
 			err = sshMain()
 		case "autoscale": // autoscale.go
 			err = autoscaleMain()
+		case "disks": // disks.go
+			err = disksMain()
 		}
 		if err != nil {
 			slog.Error(os.Args[1], "err", err)
@@ -153,7 +155,14 @@ func main() {
 		os.Exit(1)
 	}
 	reg := &ddbRegistry{ddb: dynamodb.NewFromConfig(cfg), users: users, reqs: reqs, limit: limit, now: time.Now, requestLogDays: 90}
+	diskGiB, err1 := strconv.ParseInt(env("WORKER_HOST_DISK_GIB", "0"), 10, 64)
+	diskParameters, err2 := parseDiskParameters(os.Getenv("WORKER_HOST_DISK_PARAMETERS"))
+	if err := errors.Join(err1, err2); err != nil || diskGiB < 0 {
+		slog.Error("WORKER_HOST_DISK_GIB is a number of GiB (0: none) and WORKER_HOST_DISK_PARAMETERS k=v,k=v", "err", err)
+		os.Exit(2)
+	}
 	prov := &ateProvisioner{
+		disks:       workerDisks{gib: diskGiB, parameters: diskParameters},
 		addr:        env("ATE_API_ADDR", "api.ate-system.svc:443"),
 		serverName:  env("ATE_API_SERVER_NAME", "api.ate-system.svc"),
 		caFile:      env("ATE_API_CA", d.caFile), // same servicedns signer as the router
@@ -335,7 +344,7 @@ func main() {
 			slog.Error("CLUSTER_WORKER_HOSTS is 0 to 8 and CLUSTER_WORKER_IDLE_MINUTES a number of minutes", "err", err)
 			os.Exit(2)
 		}
-		cl.workers = &clusterWorkers{actors: prov, links: map[actorRef]*workerLink{}, hosts: hosts, idleMinutes: idle,
+		cl.workers = &clusterWorkers{actors: prov, links: map[actorRef]*workerLink{}, hosts: hosts, idleMinutes: idle, disks: prov.disks.gib > 0,
 			bridge: func(ctx context.Context, ref actorRef, port int) (io.ReadWriteCloser, error) {
 				return dialBridgePort(ctx, d, ref, pairPort, port)
 			}}

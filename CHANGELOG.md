@@ -8,6 +8,11 @@ page lists every merged pull request.
 
 ## Unreleased
 
+### Added
+
+- On a Quark Cluster, worker hosts can keep their files on disks of their own (`worker_host_disk_gib`), so clones, builds and
+  conversations outlive a crash. A host from before is replaced once it is idle with nothing on it that is only there.
+
 ### Fixed
 
 - Workers start again on a worker host that is still on an older release than the rest of the runtime, as when its upgrade failed. Every start there failed with "unknown field `fatal_patterns`". OpenCode workers still need the host upgraded.

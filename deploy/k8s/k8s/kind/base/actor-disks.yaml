@@ -1,0 +1,137 @@
+# Worker hosts' disks on kind: k8s/platform/actor-disks in one pod on the one node, with the CSI hostpath driver (a
+# directory on the node) in place of AWS EBS. The adapter is the real one, except for what is AWS's: instance ids, the
+# zone, and keeping deleted disks.
+apiVersion: v1
+kind: Service
+metadata:
+  name: actor-disks
+  namespace: agent-system
+spec:
+  selector:
+    app: actor-disks
+  ports:
+    - name: csi
+      port: 10000
+      targetPort: csi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: actor-disks
+  namespace: agent-system
+  labels:
+    app: actor-disks
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: actor-disks
+  template:
+    metadata:
+      labels:
+        app: actor-disks
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+      containers:
+        - name: disks
+          image: WORKSPACE_GATEWAY_IMAGE
+          args: [disks]
+          env:
+            - name: DISKS_MODE
+              value: controller
+          ports:
+            - { name: csi, containerPort: 10000 }
+            - { name: health, containerPort: 9091 }
+          readinessProbe:
+            httpGet: { path: /readyz, port: health }
+          volumeMounts:
+            - { name: driver, mountPath: /driver }
+            - { name: servicedns, mountPath: /run/servicedns, readOnly: true }
+            - { name: podidentity, mountPath: /run/podidentity, readOnly: true }
+        - name: disks-node
+          image: WORKSPACE_GATEWAY_IMAGE
+          args: [disks]
+          env:
+            - name: DISKS_MODE
+              value: node
+            - name: HEALTH_ADDR
+              value: ":9092"
+          volumeMounts:
+            - { name: driver, mountPath: /driver }
+            - { name: plugin, mountPath: /plugin }
+            - { name: ate, mountPath: /var/lib/ate, mountPropagation: HostToContainer }
+        - name: hostpath
+          image: registry.k8s.io/sig-storage/hostpathplugin:v1.17.1 # as Substrate's own kind setup
+          args:
+            - --drivername=hostpath.csi.k8s.io
+            - --endpoint=unix:///driver/csi.sock
+            - --nodeid=$(NODE_NAME)
+            - --enable-attach
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef: { fieldPath: spec.nodeName }
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - { name: driver, mountPath: /driver }
+            - { name: data, mountPath: /csi-data-dir }
+            - { name: ate, mountPath: /var/lib/ate, mountPropagation: Bidirectional }
+      volumes:
+        - name: driver
+          emptyDir: {}
+        - name: plugin
+          hostPath:
+            path: /var/lib/kubelet/plugins/disk.csi.quark.dev
+            type: DirectoryOrCreate
+        - name: data
+          hostPath:
+            path: /var/lib/quark-actor-disks
+            type: DirectoryOrCreate
+        - name: ate
+          hostPath:
+            path: /var/lib/ate
+            type: DirectoryOrCreate
+        - name: servicedns
+          projected:
+            sources:
+              - podCertificate:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+        - name: podidentity
+          projected:
+            sources:
+              - clusterTrustBundle:
+                  signerName: podidentity.podcert.ate.dev/identity
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: live
+                  path: trust-bundle.pem
+---
+# Only ate-api-server, as k8s/platform/actor-disks/networkpolicy.yaml. The hostpath driver needs no egress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: actor-disks
+  namespace: agent-system
+spec:
+  podSelector:
+    matchLabels:
+      app: actor-disks
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: ate-api-server
+      ports:
+        - { port: 10000, protocol: TCP }

@@ -14,6 +14,7 @@ extra_tags = {
 worker_warm_nodes = 1
 worker_max_nodes  = 3
 # cluster_worker_hosts = 1 # general worker hosts per runtime (0-8); a runtime core reads it on a fresh boot
+# worker_host_disk_gib = 100 # an EBS disk per worker host, so that its files outlive a crash; workers then share one zone
 # cluster_snapshot_every = "4h" # scheduled snapshots of running runtime cores; "0" turns them off
 
 # AWS region agents default to in other orgs' accounts (empty: region). Projects may choose another.
