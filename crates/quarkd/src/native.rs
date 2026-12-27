@@ -123,6 +123,8 @@ impl NativeSupervision {
         });
         sup_config.harness_defaults = Some(quark_harness::defaults::path(&config.home));
         sup_config.consents = Some(quark_harness::consents::path(&config.home));
+        sup_config.opencode_db = quark_transcript::opencode::db_from_env();
+        let opencode_db = sup_config.opencode_db.clone();
         sup_config.park_after = park_after_from_env();
         // What the deployment gives every agent, kept current on a Quark
         // Cluster's core ([`crate::agent_sidecar`]); empty elsewhere.
@@ -137,6 +139,9 @@ impl NativeSupervision {
                 sup_config,
             )
             .await?
+            .with_settle(Arc::new(quark_supervisor::ProductionSettle {
+                db: opencode_db,
+            }))
             .with_conversations(Arc::new(Transcripts::from_env()))
             .with_launched(Arc::new(crate::project_secrets::LaunchedSecrets))
             .with_hosts(Arc::new(places.clone()))
