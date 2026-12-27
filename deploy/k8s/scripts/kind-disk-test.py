@@ -10,12 +10,13 @@
 
   scripts/kind-disk-test.py      (the "Cluster test" workflow's test; needs `kind.py up`)
 
-Worker hosts are made and put to sleep through workspace-gateway's cluster API, as a core does. No core or agent runs:
-this is about the files. The disk is a directory on the node (k8s/kind/base/actor-disks.yaml), so its speed says what
+Worker hosts are made and put to sleep through workspace-gateway's cluster API, as a core does. No core runs: this is
+about the files, and the one agent is started here, not by quarkd. The disk is a directory on the node (k8s/kind/base/actor-disks.yaml), so its speed says what
 gVisor costs, not EBS.
 
 1. A new host's home is on a disk, its own user's; speed there against /tmp (memory) and the rest of the sandbox.
-2. Its sandbox is killed. 3. It runs out of memory. 4. It sleeps and wakes. 5. It is told to sleep while the
+2. Its sandbox is killed while Claude Code (its model is scripted-model.py) runs a command: it goes on in the same
+   conversation, with the command in it, as quarkd starts a lost worker again (`--continue`). 3. It runs out of memory. 4. It sleeps and wakes. 5. It is told to sleep while the
    node's Substrate daemon is down, so its save fails part-way. 6. It moves to a new template, as for a new image. After
    each: the files are all there, and the host runs again.
 7. A host made without a disk is marked `replace`; deleted and made again it has one.
@@ -181,6 +182,51 @@ def gateway_disk(gib: str) -> None:
     forward()
 
 
+AGENT = (
+    "export PATH=$PATH:/usr/local/bin HOME=/home/dev NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 "
+    "ANTHROPIC_BASE_URL=http://127.0.0.1:18999 ANTHROPIC_API_KEY=scripted CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1; "
+    f"cd {WORK}/agent; "
+)
+
+
+def model(machine: dict) -> None:
+    """The scripted model, on the host: memory, so it goes with the sandbox. Its log is in /tmp."""
+    code = base64.b64encode((ROOT / "scripts/scripted-model.py").read_bytes()).decode()
+    inside(
+        machine,
+        f"mkdir -p {WORK}/agent && echo {code} | base64 -d > /tmp/model.py && "
+        "(setsid python3 /tmp/model.py /tmp/said >/dev/null 2>&1 </dev/null &) && sleep 2",
+    )
+
+
+def agent_working(machine: dict) -> None:
+    """A conversation, and then a command that is still running."""
+    model(machine)
+    out = inside(machine, AGENT + "timeout 120 claude -p 'remember the word pelican' </dev/null 2>&1")
+    assert "ok" in out, out
+    inside(
+        machine,
+        AGENT + "(setsid claude -p 'WORK now' --continue --allowedTools Bash </dev/null >/tmp/agent 2>&1 &)",
+    )
+    until(
+        "the agent's command runs",
+        lambda: (
+            "yes" in (s := inside(machine, f"[ -e {WORK}/agent/working ] && echo yes; cat /tmp/agent")),
+            s,
+        ),
+        120,
+    )
+
+
+def agent_goes_on(machine: dict) -> None:
+    model(machine)
+    out = inside(machine, AGENT + "timeout 120 claude -p 'still there?' --continue </dev/null 2>&1")
+    said = inside(machine, "tail -1 /tmp/said")
+    for part in ("pelican", "WORK now", "sleep 600", "still there?"):
+        assert part in said, f"the conversation lost {part!r}: {said[-3000:]} {out}"
+    console.print("[green]the agent went on in its conversation[/]")
+
+
 FORWARD: list[subprocess.Popen] = []
 
 
@@ -289,7 +335,9 @@ def main() -> int:
         run(*kate(), "update", "actor", "w-w1", "-a", SPACE, "--template", new)
         console.print(f"  {old} -> {new}")
 
+    agent_working(m)
     broken("killed", crash)
+    agent_goes_on(m)
     broken("out of memory", out_of_memory)
     broken("asleep and awake", sleep)
     broken("save cut off", cut_sleep)
