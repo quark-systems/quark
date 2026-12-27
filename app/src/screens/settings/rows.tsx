@@ -273,7 +273,7 @@ function MergeCooldown({ ctx }: { ctx: SettingsCtx }) {
     try {
       ctx.setSettings(await api.updateProjectSettings(ctx.pid, {
         merge_cooldown_minutes: parsed,
-        merge_cooldown_reviewer: who.trim() || null,
+        merge_cooldown_reviewer: who.trim(),
       }));
     } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
   };

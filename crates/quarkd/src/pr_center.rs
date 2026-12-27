@@ -1442,11 +1442,8 @@ impl PrCenter {
         if pr.reviews.iter().any(|r| {
             r.author.as_deref() == Some(reviewer)
                 && r.commit.as_deref() == Some(head)
-                && matches!(
-                    r.state,
-                    ReviewState::Approved
-                        | ReviewState::Commented if r.body.trim().is_empty()
-                )
+                && (r.state == ReviewState::Approved
+                    || (r.state == ReviewState::Commented && r.body.trim().is_empty()))
         }) {
             return true;
         }
