@@ -1876,6 +1876,7 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
              DROP TABLE paired_devices;
              DROP TABLE devices;
              DROP TABLE host_unasked_tells;
+             DROP TABLE leftovers_unknown_tells;
              DROP TABLE pr_merge_waits;
              DROP TABLE pr_merge_wait_reports;
              DROP TABLE pr_rebases;
@@ -2338,6 +2339,55 @@ async fn a_failed_clean_telling_is_repeated_without_the_report() {
 }
 
 #[tokio::test]
+async fn a_report_that_works_but_a_clean_telling_that_fails_is_repeated() {
+    let h = harness().await;
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let pr_id = list[0]["id"].as_str().unwrap().to_string();
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    h.store
+        .mark_merge_left(
+            &pr_id,
+            "whether the worker has unanswered messages or unpushed commits could not be told: waiting to check again",
+        )
+        .unwrap();
+    h.store
+        .mark_merge_told_for_task(&pr_id, &task_id, true)
+        .unwrap();
+    h.engine.set_local_work(
+        "ship-pr-center",
+        LocalWork {
+            unknown: true,
+            ..Default::default()
+        },
+    );
+    // The report works; only the clean telling fails. The task
+    // still finishes and the leftovers stay cleared.
+    h.engine.fail_next_clean_tell();
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    assert_eq!(merged_writes(&h).len(), 1);
+    // The next pass repeats only the clean telling.
+    h.center.refresh().await;
+    let merges = merged_writes(&h);
+    assert_eq!(merges.len(), 2, "{merges:?}");
+    assert!(merges[1].is_empty(), "{merges:?}");
+    assert_eq!(held_reasons(&h).len(), 1);
+    // And a fresh center does not tell again.
+    let center = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    center.refresh().await;
+    assert_eq!(merged_writes(&h), merges);
+    assert_eq!(held_reasons(&h).len(), 1);
+}
+
+#[tokio::test]
 async fn unknown_leftovers_are_still_looked_at_when_a_sibling_lands() {
     const OPEN: &str = "https://github.com/quark-systems/quark/pull/17";
     let h = harness().await;
@@ -2421,6 +2471,42 @@ async fn unknown_leftovers_are_still_looked_at_when_a_sibling_lands() {
     assert_eq!(held_reasons(&h).len(), 2);
     assert!(h.store.leftovers_ids().unwrap().is_empty());
     assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+}
+
+#[tokio::test]
+async fn a_host_unasked_open_pull_request_still_records_known_leftovers() {
+    let h = approved().await;
+    // The host could not be asked while the pull request was open,
+    // and the coordinator was told once.
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    // It merges, and the worker has an unanswered message: the
+    // leftover is recorded, told with leftovers, and holds the
+    // task open, as the host report says nothing about it.
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Fix the essential thing.",
+            TaskMessageStatus::Delivered,
+        )],
+    );
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    assert_eq!(h.store.leftovers_ids().unwrap().len(), 1);
+    let merges = merged_writes(&h);
+    assert!(
+        merges.last().is_some_and(|left| left
+            .iter()
+            .any(|reason| reason.contains("has not answered"))),
+        "{merges:?}"
+    );
+    assert_ne!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
 }
 
 #[tokio::test]

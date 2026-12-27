@@ -135,6 +135,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0087_paired_devices", additive),
     migration!("0088_devices_paired", additive),
     migration!("0089_pr_merge_waits", additive),
+    migration!("0090_leftovers_unknown_tells", additive),
 ];
 
 /// The schema version a fully migrated database has.
@@ -403,6 +404,33 @@ mod tests {
         .unwrap();
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM pr_merge_wait_reports", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn leftovers_unknown_tells_migration_upgrades_from_89() {
+        const BEFORE: usize = 89;
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, m) in MIGRATIONS.iter().take(BEFORE).enumerate() {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(m.sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        migrate(&mut conn).unwrap();
+        assert_eq!(usable_version(&conn).unwrap(), SCHEMA_VERSION);
+        conn.execute(
+            "INSERT INTO leftovers_unknown_tells (pull_request_id, told_at)
+             VALUES ('pr1', 't')",
+            [],
+        )
+        .unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM leftovers_unknown_tells", [], |r| {
                 r.get(0)
             })
             .unwrap();

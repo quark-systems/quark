@@ -1186,14 +1186,14 @@ impl Store {
 
     /// Whether the coordinator was told that pull request `pr_id`'s
     /// leftovers could not be told about (the `Unknown` give-up), so
-    /// the leftovers are never looked at again. Kept in
-    /// `host_unasked_tells` alongside host-unasked tellings: both
-    /// record that a check that could not be made was reported once
-    /// for this pull request, and neither is a merge telling.
+    /// the leftovers are never looked at again. Kept apart from
+    /// `host_unasked_tells`: a host that could not be asked about an
+    /// open pull request says nothing about its leftovers once it
+    /// merges, which must still be looked at.
     pub fn leftovers_unknown_told(&self, pr_id: &str) -> Result<bool> {
         self.read(|c| -> Result<bool> {
             c.query_row(
-                "SELECT EXISTS (SELECT 1 FROM host_unasked_tells WHERE pull_request_id = ?1)",
+                "SELECT EXISTS (SELECT 1 FROM leftovers_unknown_tells WHERE pull_request_id = ?1)",
                 [pr_id],
                 |r| r.get(0),
             )
@@ -1207,7 +1207,7 @@ impl Store {
     pub fn mark_leftovers_unknown_told(&self, pr_id: &str) -> Result<()> {
         self.write(|tx, _| {
             tx.execute(
-                "INSERT OR IGNORE INTO host_unasked_tells (pull_request_id, told_at)
+                "INSERT OR IGNORE INTO leftovers_unknown_tells (pull_request_id, told_at)
                  VALUES (?1, ?2)",
                 params![pr_id, now_rfc3339()],
             )?;
