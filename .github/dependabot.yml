@@ -1,6 +1,9 @@
 # Keeps the pinned build inputs current: GitHub Actions (pinned by commit sha) and the base images the published
 # container images start from (pinned by digest). Tools inside the workspace image are pinned in
 # deploy/k8s/images/base (Containerfile ARGs, mise.toml, sha256sums.txt) and bumped by deploy/k8s/scripts/image-bump-*.py.
+# The Rust and npm dependencies below are checked weekly, grouped into one pull request per manifest for minor and
+# patch updates, with major updates left out and a 7-day cooldown before a release is proposed. Security updates
+# are not held back by the grouping, the major-update exclusion, or the cooldown.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -20,3 +23,54 @@ updates:
     groups:
       base-images:
         patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      rust:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types:
+          - minor
+          - patch
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - version-update:semver-major
+  - package-ecosystem: cargo
+    directory: /app/src-tauri
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      tauri-rust:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types:
+          - minor
+          - patch
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - version-update:semver-major
+  - package-ecosystem: npm
+    directory: /app
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      npm:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types:
+          - minor
+          - patch
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - version-update:semver-major
