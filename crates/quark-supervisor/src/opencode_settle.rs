@@ -87,6 +87,19 @@ fn own_claims() -> &'static std::sync::Mutex<std::collections::HashMap<String, i
     OWN_CLAIMS.get_or_init(Default::default)
 }
 
+/// Original models whose switch back did not complete, by session.
+/// A retry must restore these, not whatever the session currently
+/// shows (the dummy model).
+static ORIGINALS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, quark_harness::opencode::SessionModel>>,
+> = std::sync::OnceLock::new();
+
+fn originals() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, quark_harness::opencode::SessionModel>,
+> {
+    ORIGINALS.get_or_init(Default::default)
+}
+
 /// Whether the last claim is safe to settle: this settle's own
 /// earlier claim, or one inside Quark's own run that has ended
 /// (`claim_deadline`), or before boot. A later claim was made by
@@ -205,6 +218,9 @@ pub async fn settle_with_cancel_wait(
 ) -> bool {
     if let Ok(jobs) = api.jobs(session).await {
         for job in jobs {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
             // A job that cannot be cancelled is not a reason to leave the
             // session marked; the interrupt below still settles it.
             let _ = api.cancel_job(&job).await;
@@ -312,10 +328,16 @@ pub async fn settle(
     // The original model, whole (variant included): the settle run
     // switches away from it and back, and a model that cannot be read
     // is not switched at all.
-    let Some(original) = quark_harness::opencode::session_model(db, session) else {
+    let remembered = originals().lock().unwrap().get(session).cloned();
+    let Some(original) = remembered.or_else(|| quark_harness::opencode::session_model(db, session))
+    else {
         tracing::warn!(session, "not settling: cannot read the session's model");
         return SettleOutcome::Failed;
     };
+    // Already on the dummy model: a previous attempt left it there,
+    // and the remembered original is the only safe one to restore.
+    let already_dummy = quark_harness::opencode::session_model(db, session)
+        .is_some_and(|m| m.provider == DUMMY_PROVIDER);
     let Some(mut api) = start_private_server(session).await else {
         return SettleOutcome::Failed;
     };
@@ -324,7 +346,7 @@ pub async fn settle(
         id: DUMMY_MODEL.into(),
         variant: None,
     };
-    if api.switch_model(session, &dummy).await.is_err() {
+    if !already_dummy && api.switch_model(session, &dummy).await.is_err() {
         api.kill().await;
         return SettleOutcome::Failed;
     }
@@ -345,10 +367,26 @@ pub async fn settle(
     // switch back there is safe however the run ended.
     let _ = api.interrupt(session).await;
     api.kill().await;
-    if let Some(mut fresh) = start_private_server(session).await {
-        let _ = fresh.switch_model(session, &original).await;
-        fresh.kill().await;
+    let restored = match start_private_server(session).await {
+        Some(mut fresh) => {
+            let switched = fresh.switch_model(session, &original).await.is_ok();
+            fresh.kill().await;
+            switched
+                && quark_harness::opencode::session_model(db, session).as_ref() == Some(&original)
+        }
+        None => false,
+    };
+    if !restored {
+        // Keep the original for a retry: the session may still be on
+        // the dummy model, and reading it back as "original" would
+        // restore nothing.
+        originals()
+            .lock()
+            .unwrap()
+            .insert(session.to_string(), original);
+        return SettleOutcome::Failed;
     }
+    originals().lock().unwrap().remove(session);
     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
         return SettleOutcome::Cancelled;
     }

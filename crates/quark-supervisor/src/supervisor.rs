@@ -943,7 +943,9 @@ impl Supervisor {
     /// wait until it has stopped cleanly (run interrupted, model
     /// switched back, server ended), so a resume never starts beside
     /// it. The settle is asked, not aborted, so its cleanup runs.
-    pub async fn wait_or_cancel_settle(&self, session: &str) {
+    /// Err when the settle did not stop in time: the caller must not
+    /// resume the session beside it.
+    pub async fn wait_or_cancel_settle(&self, session: &str) -> Result<()> {
         {
             let mut inner = self.settle_state.inner.lock().unwrap();
             inner.pending.retain(|e| e.session != session);
@@ -967,10 +969,13 @@ impl Supervisor {
                 .as_ref()
                 .is_none_or(|(active, _)| active != session)
             {
-                return;
+                return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        Err(CoreError::Backend(format!(
+            "settling {session} did not stop in time; refusing to resume beside it"
+        )))
     }
 
     /// Say once, per generation, that a worker host's unpushed check was
@@ -1667,7 +1672,7 @@ impl Supervisor {
         let mut held_guard = None;
         if resume {
             if let Some(session) = &carried {
-                self.wait_or_cancel_settle(session).await;
+                self.wait_or_cancel_settle(session).await?;
                 held_guard = Some(HeldGuard {
                     state: self.settle_state.clone(),
                     session: session.clone(),

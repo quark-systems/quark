@@ -282,7 +282,7 @@ async fn a_running_settle_is_cancelled_cleanly_by_a_resume() {
     })
     .await;
     // A resume cancels it: asked, not aborted, and waited for.
-    sup.wait_or_cancel_settle(&session).await;
+    sup.wait_or_cancel_settle(&session).await.unwrap();
     assert!(
         calls
             .lock()
@@ -313,8 +313,8 @@ async fn a_waiting_settle_is_cancelled_by_a_resume() {
     // before it starts: it must never run.
     let second = "ses_waiting_1".to_string();
     sup.queue_settle(&second, Some(std::time::SystemTime::now()));
-    sup.wait_or_cancel_settle(&second).await;
-    sup.wait_or_cancel_settle(&first).await;
+    sup.wait_or_cancel_settle(&second).await.unwrap();
+    sup.wait_or_cancel_settle(&first).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(
         !calls.lock().unwrap().contains(&format!("started:{second}")),
@@ -469,7 +469,7 @@ async fn a_running_settle_is_not_queued_twice() {
     })
     .await;
     sup.queue_settle(&session, Some(std::time::SystemTime::now()));
-    sup.wait_or_cancel_settle(&session).await;
+    sup.wait_or_cancel_settle(&session).await.unwrap();
     assert_eq!(
         calls
             .lock()
@@ -533,7 +533,7 @@ async fn a_held_session_is_not_queued_until_its_run_ends() {
     sup.spawn(oc_request(&env, "t2")).await.unwrap();
     let second = agent_session(&sup, &p2, &t2);
     // Hold the second: a resume is coming. Queueing must not start it.
-    sup.wait_or_cancel_settle(&second).await;
+    sup.wait_or_cancel_settle(&second).await.unwrap();
     sup.queue_settle(&second, Some(std::time::SystemTime::now()));
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(
@@ -544,7 +544,7 @@ async fn a_held_session_is_not_queued_until_its_run_ends() {
     // Let the first settle finish being cancelled, then end the
     // second run by killing its terminal: the tick's Exited path
     // drops the hold and queues it.
-    sup.wait_or_cancel_settle(&first).await;
+    sup.wait_or_cancel_settle(&first).await.unwrap();
     let terminal = sup.task(&p2, &t2).unwrap().1.current.unwrap().session;
     pty.kill(&terminal).await.unwrap();
     sup.tick().await.unwrap();
