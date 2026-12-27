@@ -93,6 +93,7 @@ impl Rig {
             generation: "g1".into(),
             via: Transport::Mcp,
             message,
+            file: None,
         };
         self.log
             .append(
@@ -500,6 +501,7 @@ async fn an_escalation_a_tool_already_reported_does_not_wake() {
         rule: None,
         user_named: false,
         issue: None,
+        skill: None,
     };
     let told = c.call(&p(), start).await.unwrap();
     assert!(told.contains("Pick with choose_profile"), "{told}");

@@ -48,6 +48,14 @@
 .ll-collection-item { border-top: 2px solid transparent; }
 .ll-collection-item[draggable="true"] { cursor: grab; }
 .ll-collection-item.ll-drop-before { border-top-color: var(--accent); }
+/* A program office's teams hang off its icon: the line is the relation. */
+.ll-project-row { position: relative; }
+.ll-project-row:has(.ll-teams-toggle) > .ui-row { padding-right: 34px; }
+.ll-teams-toggle { position: absolute; right: 6px; top: 50%; translate: 0 -50%; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; background: none; border-radius: var(--radius-s); color: var(--fg-dim); cursor: pointer; }
+.ll-teams-toggle:hover { background: var(--selection-hover); color: var(--fg); }
+.ll-teams-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ll-teams { margin-left: 18px; padding-left: 5px; border-left: 1px solid var(--line-2); display: flex; flex-direction: column; }
+.ll-teams .ll-project { margin: 0; }
 .ll-foot { border-top: 1px solid var(--line); padding: 6px; display: flex; flex-direction: column; gap: 1px; }
 .left-list .ui-row-lead svg { color: var(--fg-dim); }
 
@@ -59,11 +67,11 @@
 .na-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .na-count { font: 600 11px var(--sans); color: var(--fg-dim); }
 
-/* The coordinator dock, at the bottom of the center region. */
+/* The dock: asks on the side about what is on screen, at the bottom of the center region. */
 .dock { flex: none; padding: 10px 16px 12px; border-top: 1px solid var(--line); background: var(--background); }
 .dock-box { display: flex; align-items: center; gap: 10px; min-height: 48px; box-sizing: border-box; padding: 6px 8px 6px 12px; border-radius: var(--radius-l);
-  border: 1px solid color-mix(in srgb, var(--tone-needs-you) 40%, transparent); background: color-mix(in srgb, var(--tone-needs-you) 5%, var(--surface-1)); }
-.dock-box:focus-within { border-color: var(--tone-needs-you); }
+  border: 1px solid color-mix(in srgb, var(--violet) 40%, transparent); background: color-mix(in srgb, var(--violet) 5%, var(--surface-1)); }
+.dock-box:focus-within { border-color: var(--violet); }
 .dock-about { flex: 0 1 auto; min-width: 0; max-width: 40%; font-size: 12px; color: var(--fg-dim); border: 1px solid var(--line-2); background: var(--surface-2); border-radius: 999px; padding: 3px 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dock-project { flex: 0 1 auto; min-width: 96px; max-width: 40%; text-overflow: ellipsis; font: 12px var(--sans); color: var(--fg-dim); background: var(--surface-2); border: 1px solid var(--line-2); border-radius: 999px; padding: 3px 8px; }
 .dock-input { flex: 1; min-width: 0; border: none; outline: none; background: transparent; color: var(--fg); font: 14px var(--sans); }
@@ -79,6 +87,12 @@
 .project-header { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 8px 16px; min-height: 52px; box-sizing: border-box; border-bottom: 1px solid var(--line); background: var(--background); }
 .ph-name { display: flex; flex: 0 1 auto; align-items: center; gap: 8px; min-width: 0; max-width: max(240px, 100% - 900px); }
 .ph-title { font: 600 15px var(--sans); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* In a program office or a team, the name says which over a line, and opens the group's menu. */
+.ph-group { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; max-width: calc(100% + 8px); margin-left: -8px; padding: 3px 8px; border: 0; border-radius: var(--radius-m); background: none; color: var(--fg); text-align: left; cursor: pointer; }
+.ph-group:hover, .ph-group[data-state="open"] { background: var(--selection-subtle); }
+.ph-group:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ph-group-role { max-width: 100%; font: 11px/1.3 var(--sans); color: var(--fg-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ph-group-name { display: flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; }
 .ph-tabs { display: flex; flex-wrap: wrap; gap: 2px; flex: 1 0 auto; max-width: 100%; }
 .ph-tab, .ph-settings { flex: none; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: var(--radius-m); text-decoration: none; font: 13px var(--sans); color: var(--fg-dim); }
 .ph-tab:hover, .ph-settings:hover { background: var(--selection-subtle); color: var(--fg); }
@@ -188,6 +202,10 @@ button.since-item { width: 100%; font: inherit; text-align: left; cursor: pointe
 .home-checks.passing { color: var(--tone-ready); }
 .home-more { align-self: flex-start; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
 .home-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
+/* A program office's card with its teams' under it, in one frame across the page. */
+.home-office { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 12px; padding: 12px; border: 1px solid var(--line-2); border-radius: var(--radius-l); }
+.home-office-teams { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; margin-left: 12px; padding-left: 12px; border-left: 1px solid var(--line-2); }
+.pc-role { font-size: 12px; color: var(--fg-dim); }
 .home-cards .pc-name { display: flex; align-items: center; gap: 8px; }
 
 /* The worker view's work pane: tabs styled like the project tabs, a full-height column beside the conversation. */
@@ -308,4 +326,4 @@ button.since-item { width: 100%; font: inherit; text-align: left; cursor: pointe
 .privacy .header-row { display: flex; align-items: center; gap: 8px; }
 .telemetry-events { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .telemetry-events li { overflow-wrap: anywhere; }
-.telemetry-ask { padding: 8px 12px 0; }
+.telemetry-ask, .updated-bar { padding: 8px 12px 0; }

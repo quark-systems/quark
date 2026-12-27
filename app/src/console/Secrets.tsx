@@ -48,12 +48,11 @@ export function OrgSecretPolicy({ org }: { org: CloudOrg }) {
         </div>
         <div className={rowClass}>
           <div className="flex min-w-[200px] flex-1 flex-col">
-            <span className="font-semibold">Real value in the worker</span>
-            <span className="text-s text-dim">{p.value_mode ? "Allowed, for tools the edge can't serve. Agents can read these values." : "Not allowed. Secrets that used it stay off until switched to the edge."}</span>
+            <span className="font-semibold">Secrets as environment variables</span>
+            <span className="text-s text-dim">{p.value_mode ? "Allowed. Any CLI or library can use them, and so can agents." : "Not allowed: projects can only add secrets at the edge. Ones already kept as variables stay off until switched."}</span>
           </div>
-          {p.value_mode && <StatePill state="warn" label="Weaker" />}
-          <Toggle checked={p.value_mode} disabled={!p.allowed} label="Allow the real value in the worker" testid="policy-value"
-            onCheckedChange={(on) => void save({ value_mode: on }, on ? "Real values are allowed" : "Real values are no longer allowed")} />
+          <Toggle checked={p.value_mode} disabled={!p.allowed} label="Allow secrets as environment variables" testid="policy-value"
+            onCheckedChange={(on) => void save({ value_mode: on }, on ? "Secrets as environment variables are allowed" : "Projects can only add secrets at the edge")} />
         </div>
         <div className={rowClass}>
           <div className="flex min-w-[200px] flex-1 flex-col">

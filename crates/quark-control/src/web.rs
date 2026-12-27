@@ -34,7 +34,7 @@ const ORG_COOKIE_TTL_SECS: u64 = 400 * 24 * 3600;
 
 type St = State<Arc<App>>;
 
-fn done_url(app: &App) -> String {
+pub(crate) fn done_url(app: &App) -> String {
     format!("{}/auth/web/done", app.url())
 }
 
@@ -181,6 +181,9 @@ pub async fn done(
     let clear = set_cookie(&app, PKCE_COOKIE, "", "/auth/web", 0);
     if q.error.as_deref() == Some("not_invited") {
         return Ok(([(header::SET_COOKIE, clear)], pages::invite_only()).into_response());
+    }
+    if q.error.as_deref() == Some("idp") {
+        return Ok(([(header::SET_COOKIE, clear)], pages::sign_in_refused()).into_response());
     }
     let (Some(code), None, Some(verifier)) = (q.code, q.error, cookie(&headers, PKCE_COOKIE))
     else {

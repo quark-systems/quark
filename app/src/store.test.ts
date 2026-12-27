@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  AppState, applyEvent, effectiveCapabilities, getState, handleEvent, initialState,
-  isPaused, NOTICES_KEPT, onOutput, resumeWorkspace, start,
+  AppState, applyEvent, checkStream, effectiveCapabilities, getState, handleEvent, initialState,
+  isPaused, NOTICES_KEPT, onOutput, resumeWorkspace, start, STREAM_CHECK_MS, STREAM_GRACE_MS, STREAM_WAIT_MS,
+  taskOf,
 } from "./store";
-import { api, ASLEEP_HEADER, type DaemonEvent, type Health, type Task, WAKE_HEADER } from "./api";
+import { api, ASLEEP_HEADER, type DaemonEvent, type Health, SAVING_HEADER, type Task, WAKE_HEADER } from "./api";
+import { liveStatus } from "./shell/connectionStatus";
 
 const task = (over: Partial<Task> = {}): Task => ({
   id: "t1", project_id: "p1", title: "Fix the parser", state: "queued",
@@ -13,6 +15,13 @@ const ev = (seq: number, type: string, payload: unknown, project_id: string | nu
   ({ seq, type, payload, project_id, ts: "2026-10-02T10:00:00Z" });
 
 describe("applyEvent", () => {
+  it("keeps the review loop's reviewers off the list of workers", () => {
+    let s = applyEvent(initialState, ev(1, "task.created", task({ id: "r1", kind: "review" })));
+    s = applyEvent(s, ev(2, "task.state_changed", { task: task({ id: "r1", kind: "review", state: "done" }), previous_state: "running" }));
+    expect(s.tasks).toEqual({});
+    expect(taskOf(s, "r1")?.state).toBe("done");
+  });
+
   it("merges an account's new quota and ignores accounts not loaded yet", () => {
     const quota = { state: "known" as const, remaining_percent: 40, windows: [], plan: "max", detail: null, checked_at: null };
     const account = {
@@ -214,6 +223,7 @@ describe("capabilities, session pause, wake, and instance_id", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -271,10 +281,36 @@ describe("capabilities, session pause, wake, and instance_id", () => {
     expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
+  it("says a snapshot is being saved, and is back from the last event when it is over", async () => {
+    vi.useFakeTimers();
+    let saving = false;
+    stubDaemon((path) => {
+      if (saving) return jsonResponse({ error: { code: "saving", message: "saving" } }, 503, { [SAVING_HEADER]: "1" });
+      if (path === "/v1/health") return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: 10, instance_id: "inst-1" });
+      return jsonResponse([]);
+    });
+    await start();
+    await socketOpened();
+    FakeWebSocket.instances[0].emitOpen();
+    saving = true;
+    FakeWebSocket.instances[0].emitClose();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(getState()).toMatchObject({ saving: true, connected: false, asleep: false });
+    expect(liveStatus(getState(), 1).word).toBe("Saving a snapshot…");
+
+    saving = false;
+    await vi.advanceTimersByTimeAsync(2_500);
+    await socketOpened();
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    FakeWebSocket.instances[1].emitOpen();
+    expect(getState()).toMatchObject({ saving: false, connected: true });
+  });
+
   it("pauses on 503 with ASLEEP_HEADER, stops reconnects, and wakes with X-Quark-Wake", async () => {
     vi.useFakeTimers();
     let asleep = false;
     let wakeSeen = false;
+    let head = 10;
     stubDaemon((path, init) => {
       if (path === "/v1/health") {
         if (new Headers(init?.headers).get(WAKE_HEADER) === "1") {
@@ -282,7 +318,7 @@ describe("capabilities, session pause, wake, and instance_id", () => {
           asleep = false;
         }
         if (asleep) return jsonResponse({ error: { message: "asleep" } }, 503, { [ASLEEP_HEADER]: "1" });
-        return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: 10, instance_id: "inst-1" });
+        return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: head, instance_id: "inst-1" });
       }
       if (path.startsWith("/v1/projects?include_archived=true")) {
         return jsonResponse([{ id: "p1", name: "Proj 1", created_at: "t", updated_at: "t" }]);
@@ -296,6 +332,7 @@ describe("capabilities, session pause, wake, and instance_id", () => {
     sock1.emitOpen();
     handleEvent(ev(12, "project.updated", { id: "p1", name: "Proj 1", created_at: "t", updated_at: "t" }));
     expect(getState().lastSeq).toBe(12);
+    head = 12;
 
     // Workspace goes asleep and WebSocket closes.
     asleep = true;
@@ -390,6 +427,115 @@ describe("capabilities, session pause, wake, and instance_id", () => {
     expect(getState().tasks).toEqual({});
     expect(getState().lastSeq).toBe(1);
     expect(FakeWebSocket.instances[FakeWebSocket.instances.length - 1].url).toMatch(/\/v1\/events\?cursor=1$/);
+  });
+
+  describe("a stream that dies without a close event", () => {
+    /** A daemon at `head`, with the stream open; `answers` false makes health hang. */
+    async function openStream() {
+      vi.useFakeTimers();
+      const daemon = { head: 5, answers: true };
+      stubDaemon((path) => {
+        if (path !== "/v1/health") return jsonResponse([]);
+        if (!daemon.answers) return new Promise<Response>(() => {});
+        return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: daemon.head, instance_id: "inst-1" });
+      });
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      await start();
+      await socketOpened();
+      FakeWebSocket.instances[0].emitOpen();
+      return daemon;
+    }
+    const sockets = () => FakeWebSocket.instances;
+    const notice = (seq: number) => ({ data: JSON.stringify(ev(seq, "notice.posted", { project_id: "p1", kind: "now", text: `n${seq}` })) });
+
+    it("reconnects from the last event when the daemon is ahead and nothing arrives", async () => {
+      const daemon = await openStream();
+      daemon.head = 9;
+      await checkStreamFor(STREAM_GRACE_MS);
+      expect(getState().connected).toBe(false);
+      expect(sockets()[0].closed).toBe(true);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sockets()).toHaveLength(2);
+      expect(sockets()[1].url).toMatch(/\/v1\/events\?cursor=5$/);
+      sockets()[1].emitOpen();
+      sockets()[1].onmessage?.(notice(6));
+      expect(getState().lastSeq).toBe(6);
+      // The stream it left has no say any more.
+      sockets()[0].onmessage?.(notice(7));
+      sockets()[0].emitClose();
+      expect(getState().lastSeq).toBe(6);
+      expect(getState().connected).toBe(true);
+    });
+
+    it.each(["the stream stays open", "the stream closed"])("starts over when the daemon was restored to an earlier event and %s", async (how) => {
+      const daemon = await openStream();
+      sockets()[0].onmessage?.(notice(40));
+      daemon.head = 9;
+      if (how === "the stream closed") {
+        sockets()[0].emitClose();
+        await vi.advanceTimersByTimeAsync(1_000);
+      } else {
+        await checkStreamFor(STREAM_GRACE_MS);
+      }
+      expect(sockets()).toHaveLength(2);
+      expect(sockets()[1].url).toMatch(/\/v1\/events\?cursor=9$/);
+      sockets()[1].emitOpen();
+      // Its next event has a number this app saw before the restore.
+      sockets()[1].onmessage?.({ data: JSON.stringify(ev(10, "project.updated", { id: "p1", name: "Tempo", status: "ready", parent_id: "p0" })) });
+      expect(getState().projects["p1"]).toMatchObject({ status: "ready", parent_id: "p0" });
+    });
+
+    it("notices on its own", async () => {
+      const daemon = await openStream();
+      daemon.head = 9;
+      await vi.advanceTimersByTimeAsync(STREAM_CHECK_MS * 2 + STREAM_GRACE_MS);
+      expect(sockets().length).toBeGreaterThan(1);
+    });
+
+    it("leaves a quiet stream and a slow one that still moves alone", async () => {
+      const daemon = await openStream();
+      await checkStreamFor(STREAM_GRACE_MS);
+      daemon.head = 9;
+      const checked = checkStream();
+      await vi.advanceTimersByTimeAsync(1_000);
+      sockets()[0].onmessage?.(notice(6));
+      await vi.advanceTimersByTimeAsync(STREAM_GRACE_MS);
+      await checked;
+      expect(sockets()).toHaveLength(1);
+      expect(getState().connected).toBe(true);
+    });
+
+    it("gives up on a stream after two checks without an answer, and keeps trying until there is one", async () => {
+      const daemon = await openStream();
+      daemon.answers = false;
+      await checkStreamFor(STREAM_WAIT_MS);
+      expect(getState().connected).toBe(true);
+      await checkStreamFor(STREAM_WAIT_MS);
+      expect(getState().connected).toBe(false);
+      // The probe before a reconnect hangs too: it must not hold the reconnect for good.
+      await vi.advanceTimersByTimeAsync(STREAM_WAIT_MS);
+      daemon.answers = true;
+      for (let i = 0; i < 25 && sockets().length < 2; i++) await vi.advanceTimersByTimeAsync(1_000);
+      expect(sockets()).toHaveLength(2);
+      sockets()[1].emitOpen();
+      expect(getState().connected).toBe(true);
+    });
+
+    it("tries again when a stream never opens", async () => {
+      await openStream();
+      sockets()[0].emitClose();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sockets()).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(STREAM_WAIT_MS + 2_000);
+      expect(sockets()).toHaveLength(3);
+      expect(sockets()[1].closed).toBe(true);
+    });
+
+    async function checkStreamFor(ms: number) {
+      const checked = checkStream();
+      await vi.advanceTimersByTimeAsync(ms);
+      await checked;
+    }
   });
 
   it("routes worker.output events for shell terminals to onOutput subscribers", () => {

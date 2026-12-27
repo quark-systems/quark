@@ -38,6 +38,16 @@ The app needs no change.
 
 A PTY worker's process ids are not reported to host attribution yet.
 
+## Worker transcripts
+
+The transcript tap (`crates/quarkd/src/transcripts.rs`) reads what each worker says from its harness on every refresh and appends it as `worker.transcript` events, so a transcript outlives the worker, its working copy and the harness's own files.
+
+- **Session logs** (Claude Code, Codex, Pi, Kiro CLI, Antigravity CLI): the newest log for the worktree since the task took it, read on from a byte offset.
+- **IBM Bob's database**: the messages of the tasks it ran in the worktree since then.
+- **OpenCode's database** (`quark_transcript::opencode`): one session, by id. OpenCode keeps every session of a login in one SQLite file, a person's own beside the workers', and a relaunch works in the same folder, so neither the folder nor the time tells them apart. So Quark reads the session it named at launch (`Generation::agent_session`, [how](supervision.md#opencode)), and none when it named none. OpenCode changes its rows in place while it works, so an entry is added once its row has settled: text once the model has written its whole reply, a tool call when its input is whole, its result when it ends. The file is opened read-only for one short transaction that waits at most 200 ms for a lock, and nothing is written beside it.
+
+Every other harness has no reader. `GET /v1/tasks/{id}/transcript/status` says so (`unsupported`), and says when an OpenCode conversation could not be read when last tried (`unreadable`: no database, a lock, tables Quark does not know, or a worker whose session Quark does not know). quarkd logs that once, keeps what it had read, and goes on from there when it can. The Transcript view shows either and leads to the terminal.
+
 ## Verification
 
 The slice 2 glue is `crates/quarkd/src/engine/native_verify.rs` (`NativeVerify`).

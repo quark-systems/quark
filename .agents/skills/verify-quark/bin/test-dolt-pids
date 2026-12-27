@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Tests for bin/dolt-pids: which processes belong to a run.
+# Fixtures are fake process tables; no dolt is started or stopped.
+set -uo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+dolt_pids=$here/dolt-pids
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+fail=0
+
+check() { # name root fixture expected-pids (space separated)
+  local name=$1 root=$2 fixture=$3 expected=$4 got
+  got=$("$dolt_pids" "$root" "$fixture" | tr '\n' ' ' | sed 's/ *$//')
+  if [ "$got" = "$expected" ]; then
+    echo "PASS $name"
+  else
+    echo "FAIL $name: expected [$expected], got [$got]"; fail=1
+  fi
+}
+
+# A run with two Beads databases, a live sibling run, the user's own
+# Quark, a plain dolt (not sql-server), a name-only lookalike, and a
+# prefix-sibling path that must not match.
+cat >"$tmp/table" <<'EOF'
+  101 /home/u/.local/bin/dolt sql-server --config /cache/verify/run1/instance/home/beads/prj_a/.beads/dolt-server-config.yaml
+  102 /home/u/.local/bin/dolt sql-server --config /cache/verify/run1/instance/home/beads/prj_b/.beads/dolt-server-config.yaml
+  103 /home/u/.local/bin/dolt sql-server --config /cache/verify/run2/instance/home/beads/prj_a/.beads/dolt-server-config.yaml
+  104 /home/u/.local/bin/dolt sql-server --config /home/u/.quark/beads/prj_own/.beads/dolt-server-config.yaml
+  105 /home/u/.local/bin/dolt version
+  106 /home/u/.local/bin/dolt sql-server --host 127.0.0.1 --port 3307
+  107 /home/u/.local/bin/dolt sql-server --config=/cache/verify/run1/instance/home/beads/prj_c/.beads/dolt-server-config.yaml
+  108 /home/u/.local/bin/dolt sql-server --config /cache/verify/run12/instance/home/beads/prj_a/.beads/dolt-server-config.yaml
+  109 bash -c dolt sql-server --config /cache/verify/run1/instance/home/beads/prj_x/.beads/dolt-server-config.yaml
+  110 /usr/bin/dolt sql-server --config /cache/verify/run1/.beads/dolt-server-config.yaml
+EOF
+check "run1 only" /cache/verify/run1 "$tmp/table" "101 102 107 110"
+check "run2 only" /cache/verify/run2 "$tmp/table" "103"
+check "trailing slash root" /cache/verify/run1/ "$tmp/table" "101 102 107 110"
+check "prefix sibling is not run1" /cache/verify/run12 "$tmp/table" "108"
+check "no matches" /cache/verify/none "$tmp/table" ""
+
+# Empty table and missing table file handling: empty is fine.
+: >"$tmp/empty"
+check "empty table" /cache/verify/run1 "$tmp/empty" ""
+
+exit $fail

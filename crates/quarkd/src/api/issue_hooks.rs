@@ -25,7 +25,7 @@ use quark_systems::{ErrorBody, IssueHook, IssueProviderKind, IssueTracking};
 use sha2::Sha256;
 
 use super::beads::issues;
-use super::{ApiError, AppState};
+use super::{ensure_secrets, ApiError, AppState};
 use crate::credentials::PROJECT;
 use crate::runtime::DaemonRuntime;
 
@@ -141,13 +141,7 @@ pub async fn make_hook(
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
 ) -> Result<Json<IssueHook>, ApiError> {
-    if !rt.capabilities.keychain {
-        return Err(ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "keychain_disabled",
-            "local Keychain storage is disabled in this environment",
-        ));
-    }
+    ensure_secrets(&rt)?;
     let pid = id.clone();
     super::db(&state, move |s| s.get_project(&pid)).await?;
     let tracking = issues(&state).tracking(&id);

@@ -28,20 +28,23 @@ mod fleet;
 pub mod hosts;
 pub mod launch;
 pub mod prompt;
+pub mod pull_requests;
 mod ready;
 pub mod rules;
 pub mod secrets;
+pub mod skills;
 mod stall;
 mod supervisor;
 
 pub use events::{Assignment, Cause, SupervisorEvent};
-pub use fleet::{Fleet, Generation, Parked, Steer, SteerStatus, Unhealthy, Worker};
-pub use hosts::{HostPlace, WorkerHosts};
+pub use fleet::{Fleet, Generation, Parked, Steer, SteerStatus, Unhealthy, WarningKind, Worker};
+pub use hosts::{HostPlace, Unpushed, WorkerHosts};
 pub use launch::{DeploymentEnv, WorkerUrls};
+pub use pull_requests::{Claimed, PullRequestLookup, TaskWork};
 pub use ready::dialog_key;
-pub use secrets::Secrets;
+pub use secrets::{Lookup, Secrets};
 pub use stall::WAKE_GAP;
 pub use supervisor::{
-    assert_isolated, Config, Conversations, Nudge, Quiet, Relaunch, SpawnRequest, Supervisor, Tick,
-    PARK_AFTER,
+    assert_isolated, BeforeDeliveredHook, Config, Conversations, HostWorktree, Launched, Nudge,
+    Quiet, Relaunch, SpawnRequest, Supervisor, Tick, WorkerLimit, PARK_AFTER,
 };

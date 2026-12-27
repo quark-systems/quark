@@ -36,7 +36,7 @@ use quark_dispatch::local::LocalReading;
 use quark_systems::{
     Account, AccountAvailability, AccountChange, AccountChanged, AccountOwner, AccountQuota,
     AccountSource, AgentConfig, AuthState, CreateAccount, EventType, ProviderQuota, QuotaState,
-    QuotaWindow, UpdateAccount,
+    QuotaWindow, SecretPlace, UpdateAccount,
 };
 use serde::Deserialize;
 use time::format_description::well_known::Rfc3339;
@@ -274,6 +274,14 @@ impl QuotaReader for StubQuota {
     }
 }
 
+/// How far quota reads of one account have got: `next` numbers the
+/// next read to start, `stored` the newest read stored so far.
+#[derive(Default)]
+struct QuotaOrder {
+    next: u64,
+    stored: u64,
+}
+
 /// Accounts, pools, leases and quota.
 pub struct Accounts {
     store: Arc<Store>,
@@ -288,6 +296,11 @@ pub struct Accounts {
     /// Serializes choices so two starts never pick the same idle account
     /// from stale counts.
     lease_lock: tokio::sync::Mutex<()>,
+    /// Per-account ordering of quota reads, taken only to store a
+    /// reading: each read is numbered when it starts, and a read whose
+    /// number is older than the last one stored is dropped, so a slow
+    /// background refresh cannot overwrite a newer reading.
+    quota_order: tokio::sync::Mutex<std::collections::HashMap<String, QuotaOrder>>,
     /// A data plane's core: no one logs in here, so harnesses' own logins
     /// are not accounts (only a kept key makes one).
     on_core: bool,
@@ -312,6 +325,7 @@ impl Accounts {
             secrets,
             forwarded,
             lease_lock: tokio::sync::Mutex::new(()),
+            quota_order: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             on_core: false,
             home: None,
         }
@@ -509,12 +523,13 @@ impl Accounts {
                 h.host_token_env()
                     .and_then(|_| host_tokens.get(id).cloned())
             };
+            let key_place = |id: &str| self.secrets.kept(&key_service(id)).map(|k| k.place);
             let default_id = default_account_id(h.id());
             // A kept key signs the default login in wherever quarkd runs.
             let keyed = h.key_env().is_some() && kept.contains(&default_id);
             let (health, launchable) = if keyed {
                 (
-                    kept_key_health(),
+                    kept_key_health(key_place(&default_id)),
                     account_env(h.as_ref(), &default_id, None, true, None)
                         .iter()
                         .all(|(v, _)| self.forwarded.contains(&v.as_str())),
@@ -531,6 +546,7 @@ impl Accounts {
                     availability,
                     removing,
                     health,
+                    key_kept_in: keyed.then(|| key_place(&default_id)).flatten(),
                     quota: quota_for(&default_id),
                     pools: pools.get(&default_id).cloned().unwrap_or_default(),
                     active_tasks: leases.get(&default_id).copied().unwrap_or(0),
@@ -576,7 +592,7 @@ impl Accounts {
                 } else if keyed {
                     (
                         None,
-                        kept_key_health(),
+                        kept_key_health(key_place(&r.id)),
                         account_env(h.as_ref(), &r.id, None, true, r.team_id.as_deref())
                             .iter()
                             .all(|(v, _)| self.forwarded.contains(&v.as_str())),
@@ -619,6 +635,7 @@ impl Accounts {
                     ),
                     config_dir,
                     api_key: keyed,
+                    key_kept_in: keyed.then(|| key_place(&r.id)).flatten(),
                     team_id: r.team_id.clone(),
                     default: false,
                     pools: pools.get(&r.id).cloned().unwrap_or_default(),
@@ -845,9 +862,10 @@ impl Accounts {
         };
         let pools = pools(&input.pools)?;
         let service = key_service(&id);
-        self.secrets.set(&service, &key).await.map_err(|e| {
-            AccountError::Invalid(format!("could not keep the key in the Keychain: {e}"))
-        })?;
+        self.secrets
+            .set(&service, &key)
+            .await
+            .map_err(|e| AccountError::Invalid(format!("could not keep the key: {e}")))?;
         let row = AccountRow {
             id: id.clone(),
             harness: h.id().into(),
@@ -876,9 +894,7 @@ impl Accounts {
         self.secrets
             .set(&key_service(id), &key)
             .await
-            .map_err(|e| {
-                AccountError::Invalid(format!("could not keep the key in the Keychain: {e}"))
-            })?;
+            .map_err(|e| AccountError::Invalid(format!("could not keep the key: {e}")))?;
         let (store, id2, at) = (self.store.clone(), id.to_string(), now_rfc3339());
         blocking(move || store.set_default_account_key(&id2, true, &at)).await?;
         tracing::info!(account = %id, harness = %h, "kept an API key for the default account");
@@ -894,7 +910,7 @@ impl Accounts {
         let (store, id2, at) = (self.store.clone(), id.to_string(), now_rfc3339());
         blocking(move || store.set_default_account_key(&id2, false, &at)).await?;
         if let Err(e) = self.secrets.delete(&key_service(id)).await {
-            tracing::warn!(account = %id, error = %e, "could not remove the account's key from the Keychain");
+            tracing::warn!(account = %id, error = %e, "could not remove the account's key from where it is kept");
         }
         self.announce(id, AccountChange::Updated).await;
         self.get(id).await
@@ -955,6 +971,7 @@ impl Accounts {
         let (store, id2) = (self.store.clone(), id.to_string());
         blocking(move || store.delete_account(&id2)).await?;
         self.forget_key(&account).await;
+        self.forget_quota_order(id).await;
         self.announce(id, AccountChange::Removed).await;
         Ok(())
     }
@@ -992,6 +1009,7 @@ impl Accounts {
             blocking(move || store.remove_account_when_idle(&id2, &now_rfc3339())).await?;
         if removed {
             self.forget_key(&account).await;
+            self.forget_quota_order(id).await;
         }
         let change = if removed {
             AccountChange::Removed
@@ -1012,6 +1030,7 @@ impl Accounts {
         let done = blocking(move || store.finish_removals()).await?;
         for id in &done {
             tracing::info!(account = %id, "removed the account now that its work finished");
+            self.forget_quota_order(id).await;
             self.announce(id, AccountChange::Removed).await;
             self.credentials
                 .forget_owner(credentials::ACCOUNT, id)
@@ -1021,7 +1040,7 @@ impl Accounts {
                 .find(|r| &r.id == id && r.key_service().is_some())
             {
                 if let Err(e) = self.secrets.delete(&key_service(&r.id)).await {
-                    tracing::warn!(account = %id, error = %e, "could not remove the account's key from the Keychain");
+                    tracing::warn!(account = %id, error = %e, "could not remove the account's key from where it is kept");
                 }
             }
         }
@@ -1056,7 +1075,7 @@ impl Accounts {
             .await;
         if account.api_key && !account.default {
             if let Err(e) = self.secrets.delete(&key_service(&account.id)).await {
-                tracing::warn!(account = %account.id, error = %e, "could not remove the account's key from the Keychain");
+                tracing::warn!(account = %account.id, error = %e, "could not remove the account's key from where it is kept");
             }
         }
     }
@@ -1386,10 +1405,17 @@ impl Accounts {
         self.get(id).await
     }
 
+    /// Drops `id`'s quota-order entry, when an account is removed.
+    async fn forget_quota_order(&self, id: &str) {
+        self.quota_order.lock().await.remove(id);
+    }
+
     async fn read_quota(&self, only: Option<&str>, grant: bool) -> Result<()> {
         // Accounts are read side by side: one slow reader (Kiro's /usage
         // with an API key takes tens of seconds) must not hold up the rest,
-        // nor an API call waiting on all of them.
+        // nor an API call waiting on all of them. Reads of one account
+        // also run side by side; only their stores are ordered, in
+        // `read_account_quota`.
         let reads = self
             .list()
             .await?
@@ -1410,6 +1436,15 @@ impl Accounts {
         };
         let Some(provider) = h.quota_provider() else {
             return Ok(());
+        };
+        // Number this read before taking the account's key or login, so
+        // a read that starts later is always newer than this one, even
+        // if it finishes first.
+        let seq = {
+            let mut orders = self.quota_order.lock().await;
+            let order = orders.entry(account.id.clone()).or_default();
+            order.next += 1;
+            order.next
         };
         let var = h.account_env().unwrap_or_default();
         // A single-account harness's login is wherever the harness
@@ -1462,9 +1497,48 @@ impl Accounts {
             checked_at: Some(now_rfc3339()),
             ..quota
         };
-        let quota = keep_last_reading(&account.quota, quota, OffsetDateTime::now_utc());
-        let (store, id, harness) = (self.store.clone(), account.id.clone(), account.harness);
+        // Store under the short lock, only if no read that started
+        // later has already stored one. `keep_last_reading`
+        // takes the quota stored now, not the one from when this read
+        // began, so a failed read keeps the newest reading, not an
+        // older one this read overtook.
+        let mut orders = self.quota_order.lock().await;
+        if orders.get(&account.id).is_some_and(|o| o.stored > seq) {
+            return Ok(());
+        }
+        let (store, id, harness, is_default) = (
+            self.store.clone(),
+            account.id.clone(),
+            account.harness.clone(),
+            account.default,
+        );
+        let (exists, current) = {
+            let (store, id) = (store.clone(), id.clone());
+            blocking(move || {
+                let exists = match is_default {
+                    true => true,
+                    false => match store.account_row(&id) {
+                        Ok(_) => true,
+                        Err(StoreError::NotFound) => false,
+                        Err(e) => return Err(e),
+                    },
+                };
+                Ok::<_, StoreError>((exists, store.account_quota(&id)?))
+            })
+            .await?
+        };
+        if !exists {
+            // Removed while this read ran: not an error, and its order
+            // entry goes with it.
+            orders.remove(&id);
+            return Ok(());
+        }
+        let last = current.unwrap_or_else(|| AccountQuota::empty(QuotaState::Pending, None));
+        let quota = keep_last_reading(&last, quota, OffsetDateTime::now_utc());
         blocking(move || store.set_account_quota(&id, &harness, &quota)).await?;
+        if let Some(order) = orders.get_mut(&account.id) {
+            order.stored = seq;
+        }
         Ok(())
     }
 
@@ -1633,10 +1707,17 @@ fn keep_last_reading(last: &AccountQuota, new: AccountQuota, now: OffsetDateTime
 }
 
 /// The health of an account that signs in with a key Quark keeps.
-fn kept_key_health() -> quark_systems::HarnessAuth {
+fn kept_key_health(place: Option<SecretPlace>) -> quark_systems::HarnessAuth {
+    let place = match place {
+        Some(SecretPlace::Keyring) => " in the system keyring",
+        Some(SecretPlace::File) => " in Quark's sealed file",
+        Some(SecretPlace::Managed) => " in the Quark Cluster's secret store",
+        Some(SecretPlace::Keychain) => " in the Keychain",
+        None => "",
+    };
     quark_systems::HarnessAuth {
         state: AuthState::Configured,
-        detail: "API key kept in the Keychain".into(),
+        detail: format!("API key kept{place}"),
     }
 }
 

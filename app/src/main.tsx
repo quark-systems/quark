@@ -8,22 +8,29 @@ import { terminalText } from "./terminal";
 import { initTheme } from "./theme";
 import { initRemote } from "./remote";
 import { initConnections, reportConnectionState } from "./connections";
-import { connectionKind } from "./api/client";
+import { connectionId } from "./api/client";
 import { startActivityPings } from "./activity";
+import { startAwayWatch } from "./away";
+import { watchParts } from "./parts";
 
+watchParts();
 initTheme();
 initRemote();
 initConnections();
 // What this window sees of its connection, for QuarkBar and the other windows.
 subscribe(() => {
   const s = getState();
-  const signIn = connectionKind() !== "local";
+  const signIn = connectionId() !== "local";
   if (s.authExpired) reportConnectionState({ signed_in: false });
   else if (s.asleep) reportConnectionState({ asleep: true });
-  else if (s.connected) reportConnectionState({ asleep: false, last_error: null, ...(signIn ? { signed_in: true } : {}) });
+  else if (s.connected) {
+    const projects = Object.values(s.projects).filter((p) => !p.archived_at).length;
+    reportConnectionState({ asleep: false, last_error: null, projects, ...(signIn ? { signed_in: true } : {}) });
+  } else if (s.error && !s.health) reportConnectionState({ last_error: s.error });
 });
 void start();
 startActivityPings();
+startAwayWatch();
 // Automation handle for the end-to-end tests.
 (window as any).__quark = { getState, terminalText };
 createRoot(document.getElementById("root")!).render(<App />);

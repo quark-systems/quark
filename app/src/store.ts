@@ -2,20 +2,26 @@
 // `applyEvent`, a pure function, so replays after a reconnect are idempotent.
 import { useMemo, useSyncExternalStore } from "react";
 import {
-  Account, AccountQuotaChanged, api, ApiError, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, Capabilities, ConnectionKind, connectionKind, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, NotAvailable, Notice, Preferences, Project, PullRequest,
-  COMMENT_THREAD_ANCHOR, ISSUE_DRAFT_ANCHOR, OutboxMessage, ReviewUpdated, setAuthExpiredHandler, setWorkspaceAsleepHandler, SideChat, socketUrl, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, WorkspaceAsleepError,
+  Account, AccountQuotaChanged, api, ApiError, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, Capabilities, ConnectionKind, connectionKind, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, needsCode, NotAvailable, Notice, Preferences, Project, PullRequest,
+  COMMENT_THREAD_ANCHOR, ISSUE_DRAFT_ANCHOR, OutboxMessage, ReviewUpdated, setAuthExpiredHandler, setSavingHandler, setWorkspaceAsleepHandler, SideChat, socketTo, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, WorkspaceAsleepError,
 } from "./api";
 
 export interface AppState {
   connected: boolean;
   asleep: boolean;
+  /** A snapshot of the Cluster is being saved: it is away for some seconds, and what is sent now waits for it. */
+  saving: boolean;
   authExpired: boolean;
+  /** With `authExpired`: this device signs in with a code from `quarkd pair`. */
+  codeNeeded: boolean;
   instanceId: string | null;
   lastSeq: number;
   error: string | null;
   health: Health | null;
   projects: Record<string, Project>;
   tasks: Record<string, Task>;
+  /** The review loop's reviewers by id. On no list; a round links to its own. Read either kind with `taskOf`. */
+  reviewers: Record<string, Task>;
   decisions: Record<string, Decision>;
   /** Standing rules by id, revoked ones included, so the log can show what each decision was decided under. */
   rules: Record<string, StandingRule>;
@@ -75,8 +81,8 @@ export interface AppState {
 export const NOTICES_KEPT = 50;
 
 export const initialState: AppState = {
-  connected: false, asleep: false, authExpired: false, instanceId: null, lastSeq: 0, error: null, health: null,
-  projects: {}, tasks: {}, decisions: {}, rules: {}, memoryProposals: {}, artifacts: {}, artifactComments: {}, chat: {}, outbox: {}, transcripts: {}, taskActivity: {}, dispatch: {},
+  connected: false, asleep: false, saving: false, authExpired: false, codeNeeded: false, instanceId: null, lastSeq: 0, error: null, health: null,
+  projects: {}, tasks: {}, reviewers: {}, decisions: {}, rules: {}, memoryProposals: {}, artifacts: {}, artifactComments: {}, chat: {}, outbox: {}, transcripts: {}, taskActivity: {}, dispatch: {},
   pullRequests: {}, prsAvailable: null, prActivity: {}, merges: {},
   accounts: {}, accountOrder: [], accountsAvailable: null,
   collections: [], collectionsAvailable: null, preferences: { group_by_collection: true },
@@ -112,6 +118,8 @@ export function effectiveCapabilities(health: Health | null, kind: ConnectionKin
     shells: c.shells ?? true,
     local_paths: (c.local_paths ?? true) && kind === "local" && !health?.hosted,
     secrets: c.secrets ?? (c.keychain === false ? "none" : "keychain"),
+    ...(c.secrets_off ? { secrets_off: c.secrets_off } : {}),
+    ...(c.pairing ? { pairing: true } : {}),
   };
 }
 
@@ -124,13 +132,18 @@ export function isPaused(): boolean {
   return state.asleep || state.authExpired;
 }
 
+/** A worker by id, the review loop's reviewers included. */
+export function taskOf(s: Pick<AppState, "tasks" | "reviewers">, id: string): Task | undefined {
+  return s.tasks[id] ?? s.reviewers[id];
+}
+
 /** The state without a deleted project and its workers, decisions and pull requests. */
 function withoutProject(s: AppState, id: unknown): AppState {
   if (typeof id !== "string" || !(id in s.projects)) return s;
   const keep = <T extends { project_id?: string | null }>(r: Record<string, T>) =>
     Object.fromEntries(Object.entries(r).filter(([, v]) => v.project_id !== id));
   const { [id]: _gone, ...projects } = s.projects;
-  return { ...s, projects, tasks: keep(s.tasks), decisions: keep(s.decisions), pullRequests: keep(s.pullRequests), artifacts: keep(s.artifacts) };
+  return { ...s, projects, tasks: keep(s.tasks), reviewers: keep(s.reviewers), decisions: keep(s.decisions), pullRequests: keep(s.pullRequests), artifacts: keep(s.artifacts) };
 }
 
 function upsertById<T extends { id: string | number }>(list: T[] | undefined, item: T): T[] {
@@ -153,11 +166,13 @@ export function applyEvent(s: AppState, e: DaemonEvent): AppState {
     case "project.deleted":
       return withoutProject(s, p?.id);
     case "task.created":
+      if (p.kind === "review") return { ...s, reviewers: { ...s.reviewers, [p.id]: p } };
       return { ...s, tasks: { ...s.tasks, [p.id]: { ...s.tasks[p.id], ...p } } };
     case "task.state_changed": {
       // quarkd sends `{ task, previous_state }`.
       const t = p?.task as Task | undefined;
       if (typeof t?.id !== "string") return s;
+      if (t.kind === "review") return { ...s, reviewers: { ...s.reviewers, [t.id]: t } };
       // A cleared worker leaves every list; the daemon keeps its history.
       if (t.cleared_at) {
         if (!(t.id in s.tasks)) return s;
@@ -239,6 +254,12 @@ export function applyEvent(s: AppState, e: DaemonEvent): AppState {
         pullRequests: { ...s.pullRequests, [p.id]: { ...s.pullRequests[p.id], ...(p as PullRequest) } },
         prActivity: { ...s.prActivity, [p.id]: (s.prActivity[p.id] ?? 0) + 1 },
       };
+    }
+    case "pr.removed": {
+      const id = p?.pull_request_id as string | undefined;
+      if (!id || !(id in s.pullRequests)) return s;
+      const { [id]: _gone, ...pullRequests } = s.pullRequests;
+      return { ...s, pullRequests };
     }
     case "comment.updated":
     case "check.updated":
@@ -439,7 +460,8 @@ export async function loadArchivedArtifacts(pid?: string): Promise<"ok" | "unava
 /** Loads one task. A cleared one is not added to the lists, but is returned. */
 export async function refreshTask(id: string): Promise<Task> {
   const t = await api.task(id);
-  if (!t.cleared_at) set({ tasks: { ...state.tasks, [t.id]: t } });
+  if (t.kind === "review") set({ reviewers: { ...state.reviewers, [t.id]: t } });
+  else if (!t.cleared_at) set({ tasks: { ...state.tasks, [t.id]: t } });
   return t;
 }
 
@@ -451,7 +473,7 @@ export async function clearWorkers(pid: string, state: "done" | "failed" | "canc
   const r = await api.clearTasks(pid, [state], discard);
   const n = r.cleared.length;
   const cleared = n === 0 ? "Nothing cleared." : `Cleared ${n} ${state} ${n === 1 ? "worker" : "workers"}${discard ? ", discarding their work" : ""}.`;
-  const unlanded = r.kept.filter((k) => k.code === "unlanded_work").length;
+  const unlanded = r.kept.filter((k) => k.code === "unlanded_work" || k.code === "host_unreachable").length;
   if (!r.kept.length) return { note: cleared, unlanded };
   return { note: `${cleared} Kept ${r.kept.map((k) => `${k.title}: ${k.reason}`).join("; ")}.`, unlanded };
 }
@@ -605,6 +627,24 @@ export async function closePullRequest(id: string) {
   }
 }
 
+/** Takes a PR out of Quark, leaving the forge alone. True once it is gone; otherwise the reason is noted on the PR. */
+export async function removePullRequest(id: string): Promise<boolean> {
+  const mark = (m: MergeAttempt) => set({ merges: { ...state.merges, [id]: m } });
+  mark({ busy: true, note: null });
+  try {
+    await api.removePullRequest(id);
+    const { [id]: _gone, ...pullRequests } = state.pullRequests;
+    set({ pullRequests });
+    mark({ busy: false, note: null });
+    return true;
+  } catch (e) {
+    const text = e instanceof NotAvailable ? "Removing is not available from this daemon yet"
+      : `Not removed: ${e instanceof Error ? e.message : String(e)}`;
+    mark({ busy: false, note: { ok: false, text } });
+    return false;
+  }
+}
+
 export function setPullRequest(pr: PullRequest) {
   set({ pullRequests: { ...state.pullRequests, [pr.id]: pr } });
 }
@@ -682,7 +722,24 @@ export function removeProject(id: string) {
 }
 
 // ---- event stream ----
+// A stream can die without a close event reaching the page (a network change, sleep, or a proxy
+// that drops its side), while ordinary requests keep working on other connections. So nothing
+// here waits for the network without a limit, and a watch compares the daemon's last event with
+// ours: a daemon that is ahead of a stream that brings nothing means the stream is dead.
+
+/** How often the open stream is checked against the daemon. */
+export const STREAM_CHECK_MS = 20_000;
+/** How long events the daemon already has may take to arrive before the stream counts as dead. */
+export const STREAM_GRACE_MS = 5_000;
+/** The longest wait for a health answer, or for the stream to open. */
+export const STREAM_WAIT_MS = 15_000;
+
 let ws: WebSocket | null = null;
+let watchTimer: ReturnType<typeof setInterval> | null = null;
+/** The stream being checked: one check of it at a time. */
+let checking: WebSocket | null = null;
+/** Checks in a row the daemon did not answer. */
+let missedChecks = 0;
 let backoff = 250;
 let generation = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -692,6 +749,67 @@ function clearReconnectTimer() {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+}
+
+/** `p`, or a rejection once `ms` pass without an answer. */
+function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`${what} took too long`)), ms);
+    p.then(resolve, reject).finally(() => clearTimeout(t));
+  });
+}
+
+/** Leaves the current stream, which may never report its own close, and reconnects from the last event. */
+function dropStream(why: string) {
+  const sock = ws;
+  ws = null;
+  missedChecks = 0;
+  console.warn(`event stream dropped: ${why}; reconnecting from event ${state.lastSeq}`);
+  sock?.close();
+  set({ connected: false });
+  void probeAndReconnect(generation);
+}
+
+/** Reconnects when the open stream has stopped bringing events the daemon has, and starts over when the daemon went back. */
+export async function checkStream(): Promise<void> {
+  const sock = ws;
+  const gen = generation;
+  const current = () => ws === sock && gen === generation && state.connected && !state.asleep && !state.authExpired;
+  if (!sock || checking === sock || !current()) return;
+  checking = sock;
+  try {
+    const before = state.lastSeq;
+    let head: number;
+    try {
+      head = (await within(api.health(), STREAM_WAIT_MS, "The health check")).last_seq;
+    } catch {
+      if (current() && state.saving) { dropStream("a snapshot is being saved"); return; }
+      // One slow answer proves nothing; two in a row and the stream is no better off.
+      if (current() && state.lastSeq === before && ++missedChecks >= 2) dropStream("the daemon did not answer twice");
+      return;
+    }
+    missedChecks = 0;
+    if (head < before && current()) { void start(); return; }
+    if (state.saving) set({ saving: false }); // over, and the stream came through it
+    if (head <= before) return;
+    await new Promise((r) => setTimeout(r, STREAM_GRACE_MS));
+    if (current() && state.lastSeq === before) dropStream(`the daemon is at event ${head}`);
+  } finally {
+    if (checking === sock) checking = null;
+  }
+}
+
+function watchStream() {
+  const first = watchTimer === null;
+  if (watchTimer !== null) clearInterval(watchTimer);
+  watchTimer = setInterval(() => void checkStream(), STREAM_CHECK_MS);
+  if (!first) return;
+  if (typeof window === "undefined" || typeof document === "undefined") return;
+  // Back from sleep, another network or another window: find out now, not at the next tick.
+  const now = () => { if (document.visibilityState !== "hidden") void checkStream(); };
+  window.addEventListener("online", now);
+  window.addEventListener("focus", now);
+  document.addEventListener("visibilitychange", now);
 }
 
 function applyHealthMetadata(health: Health) {
@@ -705,14 +823,22 @@ function instanceChanged(health: Health): boolean {
   return Boolean(prevInstanceId && health.instance_id && health.instance_id !== prevInstanceId);
 }
 
+/**
+ * Whether the daemon is behind the last event this app saw. A Cluster restored from a snapshot counts its
+ * events again from there, so what it sends would pass for duplicates until it caught up.
+ */
+function wentBack(health: Health): boolean {
+  return health.last_seq < state.lastSeq;
+}
+
 /** Pause event stream and polling when auth fails (401). */
-export function markAuthExpired() {
+export function markAuthExpired(code: string | null = null) {
   generation++;
   clearReconnectTimer();
   const sock = ws;
   ws = null;
   sock?.close();
-  set({ authExpired: true, connected: false });
+  set({ authExpired: true, codeNeeded: needsCode(code), connected: false });
 }
 
 /** Pause event stream and polling when the workspace goes to sleep (503 + ASLEEP_HEADER). */
@@ -722,11 +848,12 @@ export function markAsleep() {
   const sock = ws;
   ws = null;
   sock?.close();
-  set({ asleep: true, connected: false });
+  set({ asleep: true, saving: false, connected: false });
 }
 
 setAuthExpiredHandler(markAuthExpired);
 setWorkspaceAsleepHandler(markAsleep);
+setSavingHandler(() => { if (!state.saving) set({ saving: true }); });
 
 function scheduleHealthProbe(gen: number, delay: number) {
   clearReconnectTimer();
@@ -739,12 +866,12 @@ function scheduleHealthProbe(gen: number, delay: number) {
 }
 
 async function probeAndReconnect(gen: number) {
-  const delay = backoff;
+  const delay = state.saving ? Math.min(backoff, 1000) : backoff; // back in seconds: don't make people wait longer
   backoff = Math.min(backoff * 2, 5000);
   try {
-    const health = await api.health();
+    const health = await within(api.health(), STREAM_WAIT_MS, "The health check");
     if (gen !== generation || state.asleep || state.authExpired) return;
-    if (instanceChanged(health)) {
+    if (instanceChanged(health) || wentBack(health)) {
       void start();
       return;
     }
@@ -772,8 +899,16 @@ async function probeAndReconnect(gen: number) {
 
 function connect(cursor: number | null) {
   const gen = generation;
-  socketUrl("/v1/events" + (cursor === null ? "" : `?cursor=${cursor}`))
-    .then((url) => { if (gen === generation) openSocket(url, gen); })
+  within(socketTo("/v1/events" + (cursor === null ? "" : `?cursor=${cursor}`)), STREAM_WAIT_MS, "Signing in to the event stream")
+    .then((to) => {
+      if (gen !== generation) return;
+      try { openSocket(to, gen); }
+      catch (err) { // e.g. a verify-quark page's guard refusing the socket outright
+        set({ connected: false, error: String((err as Error)?.message ?? err) });
+        setTimeout(() => { if (gen === generation) connect(cursor); }, backoff);
+        backoff = Math.min(backoff * 2, 5000);
+      }
+    })
     .catch((err) => {
       if (gen !== generation) return;
       set({ connected: false, error: String(err?.message ?? err) });
@@ -782,16 +917,21 @@ function connect(cursor: number | null) {
     });
 }
 
-function openSocket(url: string, gen: number) {
-  const sock = new WebSocket(url);
+function openSocket(to: { url: string; protocols?: string[] }, gen: number) {
+  const sock = new WebSocket(to.url, to.protocols);
   ws = sock;
-  sock.onopen = () => { backoff = 250; set({ connected: true, error: null }); };
+  const opening = setTimeout(() => {
+    if (ws === sock && gen === generation) dropStream("it did not open");
+  }, STREAM_WAIT_MS);
+  sock.onopen = () => { clearTimeout(opening); backoff = 250; set({ connected: true, saving: false, error: null }); };
   sock.onmessage = (m) => {
+    if (ws !== sock) return; // a stream already left
     let e: DaemonEvent;
     try { e = JSON.parse(m.data); } catch { return; }
     handleEvent(e);
   };
   sock.onclose = () => {
+    clearTimeout(opening);
     if (ws !== sock || gen !== generation) return;
     ws = null;
     set({ connected: false });
@@ -833,7 +973,7 @@ export async function resumeWorkspace(): Promise<void> {
   const prevInstanceId = state.instanceId ?? state.health?.instance_id ?? null;
   const health = await wakeHealth(gen);
   if (gen !== generation) return;
-  if (!hadHealth || (prevInstanceId && health.instance_id && health.instance_id !== prevInstanceId)) {
+  if (!hadHealth || wentBack(health) || (prevInstanceId && health.instance_id && health.instance_id !== prevInstanceId)) {
     await start();
     return;
   }
@@ -853,6 +993,8 @@ export async function start() {
   const gen = generation;
   clearReconnectTimer();
   backoff = 250;
+  missedChecks = 0;
+  watchStream();
   const prev = ws;
   ws = null;
   prev?.close();
@@ -868,7 +1010,7 @@ export async function start() {
   } catch (e) {
     if (gen !== generation) return;
     if (e instanceof WorkspaceAsleepError || state.asleep || state.authExpired) return;
-    set({ error: `Cannot reach the daemon: ${String((e as Error).message ?? e)}` });
+    if (!state.saving) set({ error: `Cannot reach the daemon: ${String((e as Error).message ?? e)}` });
   }
   if (gen !== generation || state.asleep || state.authExpired) return;
   state = { ...state, lastSeq: cursor ?? 0 };

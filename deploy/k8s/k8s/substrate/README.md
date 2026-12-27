@@ -4,7 +4,7 @@ How [Agent Substrate](https://github.com/agent-substrate/substrate) (gVisor), at
 
 ## Pins and AWS support
 
-- **Substrate release**: [`release.json`](release.json) pins the tag (now `v1.0.1`), the commit it dereferences to, the
+- **Substrate release**: [`release.json`](release.json) pins the tag (now `v1.1.0`), the commit it dereferences to, the
   sha256 digest of each released image index, the gVisor tarballs and the sha256 of every upstream file we vendor.
   Every script reads it (`scripts/substrate_release.py`): clones are checked out at the commit and refused if `HEAD` is
   anything else, `mirror_substrate.py` copies only the pinned digests, and `install_substrate.py` / `kind.py` fail if any
@@ -13,15 +13,18 @@ How [Agent Substrate](https://github.com/agent-substrate/substrate) (gVisor), at
 - **Bumping**: `scripts/substrate-bump.py` pins the newest stable release at least 7 days old (the
   `update-substrate` workflow opens the PR weekly). It stops if a vendored file changed upstream or the AWS patch no longer
   applies. Roll out with `just substrate-mirror`, `terraform apply` (the `substrate_image_tag` default), `just substrate`,
-  then `just ws-deploy` / `just ws-migrate` for the worker image. Why v1.0.1: atenet-egress now refuses to dial loopback,
-  link-local and metadata addresses after DNS resolution (upstream #3881), plus Go and compress CVE fixes. Our only `*`
-  rule is TLS passthrough (raw TLS bytes, so Envoy's plain-HTTP admin port wasn't usefully reachable through it) and our
-  egress NetworkPolicy already blocks IMDS, but NetworkPolicy can't filter the egress pod's own loopback, so this closes
-  that gap in the gateway itself.
+  then `just ws-deploy` / `just ws-migrate` for the worker image. Why v1.1.0: external volumes on
+  their own `CsiDriver` / `ExternalVolumeClass` resources (1.0's don't carry over, so nothing used them yet), and gVisor
+  20261207.3's security fixes. It turns 20261102.0 off, so an actor that was put to sleep on v1.0 wakes with its files
+  but starts its processes again. Worker pods may now only dial atenet-egress and DNS (port 53).
+- **Upgrading a live cluster**: `install_substrate.py` and `kind.py` see an earlier ate-api-server and go through
+  upstream's order (certificates, atelet, worker pools, ate-api-server, ate-controller, the rest), waiting for each. The
+  workers are replaced twice. The gateway puts running cores to sleep and wakes them again; nothing does that for worker
+  hosts, so the scripts refuse while one is awake. Migrations can't be undone: take a database snapshot first.
 - **AWS installer patch**: [`patches/ate-setup-aws.patch`](patches/ate-setup-aws.patch) adds `--aws` / `ATE_INSTALL_AWS` to `cmd/ate-setup`, selects `manifests/ate-install/aws`, skips the GCP transfer service account check, and wires AWS paths for single-component redeploys (`ate-api-server`, `atelet`, OTEL config).
 - **AWS kustomize overlay**: [`overlay/aws/`](overlay/aws/) configures S3 on the `objectstore-plugin` sidecars, EKS AL2023 credential-provider hostPaths (`/etc/eks/image-credential-provider`), drops GKE-only `PodMonitoring`, disables OTLP trace export until a collector is deployed, and drops IRSA annotations in favor of EKS Pod Identity.
 
-`scripts/install_substrate.py` clones the pinned commit, applies the patch, copies `overlay/aws/` into the checkout, runs `go run ./cmd/ate-setup --aws --no-dev-env deploy ate-system --sandbox-classes=gvisor`, and patches the `gvisor` `SandboxConfig` to pull assets from the S3 mirror.
+`scripts/install_substrate.py` clones the pinned commit, applies the patch, copies `overlay/aws/` into the checkout, runs `go run ./cmd/ate-setup --aws --no-dev-env deploy ate-system --sandbox-classes=gvisor` (one component at a time first, over an earlier release), and patches the `gvisor` `SandboxConfig` to pull assets from the S3 mirror.
 
 ## Kubernetes prerequisites (EKS 1.37)
 

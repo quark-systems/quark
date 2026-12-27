@@ -284,7 +284,7 @@ pub fn note(command: CoordinatorCommand, asked: Asked, facts: &Facts) -> String 
                  1. `remember` each durable fact Project memory lacks: a preference or standing \
                  rule the user stated in passing, how something in the Project works, why a \
                  decision went the way it did. One fact per call; skip task progress and \
-                 anything `bd memories` already has. 2. File each piece of undone work you are \
+                 anything `recall` already finds. 2. File each piece of undone work you are \
                  holding that has no issue with `create_issue` (with `blocked_by` when it waits on \
                  other work), and fix an open issue you now know is wrong with `update_issue`. \
                  3. Where you cannot judge the right record, leave it. Do not start, steer or \

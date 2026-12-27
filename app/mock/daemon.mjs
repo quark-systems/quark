@@ -222,6 +222,7 @@ function addTask(projectId, t, { silent = false } = {}) {
     account_id: t.account_id ?? (ACCOUNT_ENV[t.harness ?? "claude-code"] ? `default-${t.harness ?? "claude-code"}` : null),
     failovers: t.failovers ?? [], model: t.model ?? null, branch: t.branch ?? null,
     ...(t.parked_at ? { parked_at: t.parked_at } : {}),
+    ...(t.warnings ? { warnings: t.warnings } : t.warning ? { warnings: [{ reason: t.warning, kind: "launch" }] } : {}),
   };
   tasks.set(task.id, task);
   transcripts.set(task.id, []);
@@ -368,7 +369,7 @@ const verification = new Map(); // project id -> VerificationSettings
 function verificationOf(proj) {
   if (!verification.has(proj.id)) {
     verification.set(proj.id, {
-      revision: hex40(), error: null,
+      revision: hex40(), error: null, review_loop: { enabled: false, post_to_pr: true, draft: true, max_rounds: 3, review: { enabled: true, reviewer: null, cross_model: true, block_on: ["blocking"], rules: null }, verify: { enabled: true, verifier: null } },
       sources: proj.repos.map((r) => ({
         source: r.name,
         checks: r.name === "quark" ? [{ name: "test", run: "cargo test --workspace", timeout_s: 1800 }] : [],
@@ -379,13 +380,49 @@ function verificationOf(proj) {
   }
   return verification.get(proj.id);
 }
+// Messages sent to each task's worker (GET /v1/tasks/{id}/messages), oldest first.
+const taskMessages = new Map();
+const messagesOf = (id) => { if (!taskMessages.has(id)) taskMessages.set(id, []); return taskMessages.get(id); };
+const heldBack = (task) => !!task.parked_at || task.state === "queued"
+  || [...decisions.values()].some((d) => d.task_id === task.id && d.state === "open" && /\n\s*1\. /.test(d.question));
+
+// GET /v1/tasks/{id}/cost: turns priced at list price, as quarkd's task_cost.rs folds them.
+const PRICE = { "claude-opus-5-5": [4, 20, 5, 0.2], "claude-sonnet-5-5": [2, 10, 2.5, 0.2] };
+function modelCost(model, calls, fresh, cache_write, cache_read, output) {
+  const [i, o, w, r] = PRICE[model], part = (tokens, per) => ({ tokens, usd: (tokens * per) / 1e6 });
+  const m = { model, calls, fresh: part(fresh, i), cache_write: part(cache_write, w), cache_read: part(cache_read, r), output: part(output, o) };
+  return { ...m, usd: m.fresh.usd + m.cache_write.usd + m.cache_read.usd + m.output.usd };
+}
+function costOf(task) {
+  if (task.state === "queued") return { steps: [] };
+  const said = task.id.startsWith("lt-") || task.project_id === "longtext" ? LONG_SENTENCE : "Use the new parser and keep the old one behind a flag";
+  const step = (n, trigger, text, ...models) => ({ id: `turn-${n}`, at: minutesAgo(90 - n * 20), trigger, text, models });
+  return { steps: [
+    step(1, "brief", null, modelCost("claude-opus-5-5", 41, 48_000, 210_000, 3_900_000, 62_000)),
+    step(2, "message", said, modelCost("claude-opus-5-5", 18, 9_000, 64_000, 2_100_000, 21_000), modelCost("claude-sonnet-5-5", 6, 30_000, 20_000, 240_000, 9_000)),
+    step(3, "other", null, modelCost("claude-opus-5-5", 4, 2_000, 11_000, 410_000, 3_000)),
+  ] };
+}
+
+// Dispatch holds and the backlog (GET/PUT /v1/dispatch/queue).
+const queueControls = new Map(); // project id, or "" for every project
+function queueOf(pid) {
+  const waiting = [...tasks.values()].filter((t) => t.state === "queued" && !t.cleared_at && (!pid || t.project_id === pid)).length;
+  const shape = [0, 0, 1, 2, 2, 4, 3, 2, 1, 1, 0, 0, 0, 1, 3, 5, 4, 3, 2, 2, 1, 1];
+  return {
+    paused: !!queueControls.get("")?.paused,
+    projects: [...queueControls].filter(([id]) => id && (!pid || id === pid)).map(([project_id, c]) => ({ project_id, ...c })),
+    backlog: Array.from({ length: 72 }, (_, i) => ({ at: minutesAgo((72 - i) * 5), waiting: i === 71 ? waiting : shape[i % shape.length] })),
+  };
+}
+
 // GET /v1/projects/{id}/metrics: the dashboard's Metrics tab. The mock derives a plausible history
 // from the Project's tasks: each finished task lands on a day of the window by its index.
 function metricsOf(proj, days) {
   days = Math.min(90, Math.max(1, days));
   const day = 86400000, end = new Date(), start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate()) - (days - 1) * day);
   const per_day = Array.from({ length: days }, (_, i) => ({ date: new Date(start.getTime() + i * day).toISOString().slice(0, 10), done: 0, failed: 0 }));
-  const mine = [...tasks.values()].filter((t) => t.project_id === proj.id);
+  const mine = [...tasks.values()].filter((t) => t.project_id === proj.id && t.kind !== "review");
   let done = 0, failed = 0, i = 0;
   for (const t of mine) {
     if (t.state !== "done" && t.state !== "failed") continue;
@@ -403,6 +440,7 @@ function metricsOf(proj, days) {
     throughput: { done, failed, per_day },
     lead_time: { tasks: done, median_s: done ? 2 * 3600 + 900 : null, p90_s: done ? 7 * 3600 : null },
     gates: { pass_rate: finished ? done / finished : null, first_time_green: Math.max(0, done - 1), first_time_green_rate: done ? Math.max(0, done - 1) / done : null },
+    review_loop: { pull_requests: done, rounds_per_pull_request: done ? 1.5 : null, first_time_green: Math.ceil(done / 2), first_time_green_rate: done ? Math.ceil(done / 2) / done : null },
     interventions: { decisions, blockers, per_finished_task: finished ? (decisions + blockers) / finished : null, relaunches: 1 },
     failovers: { relaunched: 1, no_healthy_account: 0, relaunch_failed: 0 },
     accounts: Object.entries(used).flatMap(([id, n]) => {
@@ -422,6 +460,10 @@ function metricsOf(proj, days) {
         { model: "claude-sonnet-5-5", input_tokens: 3_300_000, output_tokens: 120_000, usd: 3.82 },
         { model: "gpt-5-codex", input_tokens: 1_840_000, output_tokens: 26_000, usd: 2.31 },
       ],
+      by_task: mine.filter((t) => t.state !== "queued").slice(0, 6).map((t, n) => {
+        const usd = [6.4, 4.1, 3.2, 2.3, 1.5, 0.9][n];
+        return { task_id: t.id, title: t.title, spend: { turns: 12 - n, input_tokens: usd * 500_000, output_tokens: usd * 17_000, cache_read_tokens: usd * 440_000, usd, unpriced_tokens: 0 } };
+      }),
       done_tasks: done, usd_per_done_task: done ? 4.75 : null,
     },
     unavailable: [],
@@ -465,7 +507,9 @@ function startSwitch(proj, to) {
 function settingsOf(proj) {
   const rules = rulesOf(proj);
   return {
-    project_id: proj.id, standing_approval: proj.standing_approval, delivery: proj.delivery ?? "gated",
+    project_id: proj.id, standing_approval: proj.standing_approval,
+    merge_recheck: proj.merge_recheck ?? "always", merge_recheck_exempt: proj.merge_recheck_exempt ?? ["CHANGELOG.md"],
+    delivery: proj.delivery ?? "gated",
     agent_config: proj.agent_config, compaction: compactionOf(proj.id), verification: verificationOf(proj),
     dispatch: { source: rules.source, rules: rules.rules.length, default_candidates: rules.default.length, classifier: "none", error: null },
     memory: {
@@ -641,7 +685,7 @@ function overviewOf(proj, since) {
   const counts = { working: 0, needs_decision: 0, blocked: 0, paused: 0, done: 0, failed: 0, cancelled: 0 };
   const open = new Set([...decisions.values()].filter((d) => d.project_id === proj.id && d.state === "open" && d.task_id).map((d) => d.task_id));
   const day = Date.now() - 86_400_000;
-  const list = [...tasks.values()].filter((t) => t.project_id === proj.id)
+  const list = [...tasks.values()].filter((t) => t.project_id === proj.id && t.kind !== "review")
     .map((t) => ({ t, state: open.has(t.id) ? "needs_decision" : PULSE[t.state] ?? "working" }))
     .filter(({ t, state }) => !(state === "done" || state === "failed" || state === "cancelled") || Date.parse(t.updated_at) > day);
   const live = list.map(({ t, state }) => {
@@ -789,8 +833,22 @@ function chat(projectId, role, text, extra) {
 
 // Side chats (quarkd's side_chats): each answers on its own; briefs go to the coordinator's outbox.
 const sideChats = new Map(); // id -> { chat, messages, briefs }
+/** When its last brief went, and the answers since. */
+function briefFacts(c) {
+  const sent = c.briefs.filter((b) => b.sent_at && !["withdrawn", "failed"].includes(b.state)).at(-1);
+  c.chat.brief_sent_at = sent?.sent_at ?? null;
+  c.chat.answers_since_brief = c.messages.filter((x) => x.role === "assistant" && (!sent || x.created_at > sent.created_at)).length;
+}
+/** A brief as the coordinator reads it (quarkd's brief_message). */
+function briefText(c, brief, word) {
+  return [`${brief.update ? "Update" : "Brief"} from side chat ${c.chat.id} "${c.chat.title}" [${word}]`, `Ask: ${brief.ask}`,
+    ...(brief.because.length ? ["Because:", ...brief.because.map((x) => `- ${x}`)] : []),
+    ...(brief.still_open.length ? ["Still open:", ...brief.still_open.map((x) => `- ${x}`)] : []),
+    `(Ask it for more with read_side_chat id ${c.chat.id}; report what you do about it with side_chat_status.)`].join("\n");
+}
 function sideChanged(c) {
   c.chat.updated_at = now();
+  briefFacts(c);
   emit("side_chat.updated", { ...c.chat }, c.chat.project_id);
 }
 function sideMessage(c, role, text, extra = {}) {
@@ -939,6 +997,24 @@ function addMemoryEntry(e) {
 const beadsStatus = new Map(); // project id -> BeadsStatus
 const beadsIssues = new Map(); // project id -> Map(issue id -> stored issue: Issue fields minus the computed ones, plus `related`, `comments`)
 const beadsMemories = new Map(); // project id -> BeadsMemory[]
+const memoryArchive = new Map(); // project id -> ArchivedMemory[]
+const memoryCurators = new Map(); // project id -> MemoryCurator
+const memoryDetails = (kind, topic, days, reads, strength, extra = {}) => ({
+  kind, topic, strength, valid_from: minutesAgo(days * 1440), verified_at: null, reads, last_read: reads ? minutesAgo(90) : null, used_in: [], replaced: [], ...extra,
+});
+const curatorOf = (pid) => {
+  if (!memoryCurators.has(pid)) memoryCurators.set(pid, { enabled: true, auto_archive: false, running: false, last_run: null, last_note: null, charter: null, items: [] });
+  return memoryCurators.get(pid);
+};
+/** Moves a memory to the archive, as quarkd does for every way one leaves. */
+function archiveMemory(pid, key, reason, by = null) {
+  const list = beadsMemories.get(pid) ?? [], m = list.find((x) => x.key === key);
+  if (!m) return false;
+  const d = m.details ?? memoryDetails("fact", null, 0, 0, 0.6);
+  beadsMemories.set(pid, list.filter((x) => x !== m));
+  memoryArchive.set(pid, [{ key, value: m.value, kind: d.kind, topic: d.topic, reason, superseded_by: by, valid_from: d.valid_from, valid_to: now(), reads: d.reads }, ...(memoryArchive.get(pid) ?? [])]);
+  return true;
+}
 const issueTracking = new Map();
 const relabeled = new Set(); // Projects whose GitHub labels were fixed
 const projectJiraTokens = new Map();
@@ -1138,6 +1214,8 @@ function seed() {
     quota: quotaReading(62, "max") });
   addAccount({ id: "default-codex", harness: "codex", label: "Default", config_dir: "/home/demo/.codex", default: true,
     health: { state: "configured", detail: "found /home/demo/.codex/auth.json" }, quota: quotaReading(88, "plus") });
+  addAccount({ id: "default-opencode", harness: "opencode", label: "Default", config_dir: "/home/demo/.local/share/opencode", default: true,
+    health: { state: "configured", detail: "found /home/demo/.local/share/opencode/auth.json" } });
   addAccount({ id: "default-bob", harness: "bob", label: "Default", config_dir: "/home/demo/.bob", default: true,
     health: { state: "configured", detail: "found /home/demo/.bob/settings/auth-secrets.json" },
     quota: { state: "known", remaining_percent: 71, plan: "1500 Bobcoins a month", detail: null, checked_at: now(),
@@ -1166,10 +1244,11 @@ function seed() {
   });
 
   const T = (p, title, state, extra = {}) => addTask(p.id, { title, state, ...extra }, { silent: true });
-  const a = T(quark, "Event stream: resync slow clients from the store", "running", { diff: DIFFS[0], harness: "claude-code", model: "claude-sonnet-5-5", branch: "claude/event-stream-resync", updated_at: minutesAgo(1) });
+  const a = T(quark, "Event stream: resync slow clients from the store", "running", { diff: DIFFS[0], harness: "claude-code", model: "claude-sonnet-5-5", branch: "claude/event-stream-resync", warning: "IBM Bob will stop to ask before touching files outside the worktree: add an approval.permissionOptions entry {\"groupId\": <group>, \"enableOutsideWorkspace\": true} for read, write, edit in ~/.bob/settings/settings.json", updated_at: minutesAgo(1) });
   const b = T(quark, "Terminal sessions over tmux control mode", "running", { diff: DIFFS[1], harness: "codex", model: "gpt-5-codex", branch: "codex/tmux-control-mode", updated_at: minutesAgo(4) });
+  T(quark, "OpenCode worker without Quark's tools", "running", { harness: "opencode", model: "genesis/glimmer", updated_at: minutesAgo(2), warnings: [{ kind: "opencode_config", reason: "Both OPENCODE_CONFIG_CONTENT and OPENCODE_CONFIG are set, so this worker has no Quark tools or turn signals. Quark may not notice when it is busy or done. Unset one of them in the environment Quark runs in, restart Quark, then start the worker again." }] });
   T(quark, "Decision records carry who answered", "needs_decision", { diff: DIFFS[2], harness: "cursor", state_note: "Asked: keep answer history per decision?", updated_at: minutesAgo(12) });
-  T(quark, "Harness registry trait", "queued", { updated_at: minutesAgo(20) });
+  T(quark, "Harness registry trait", "queued", { state_note: "host mac is full (4 of 4 workers)", updated_at: minutesAgo(20) });
   T(quark, "OpenAPI check in CI", "in_review", { harness: "gemini", pull_request_url: "https://github.com/quark-systems/quark/pull/2", updated_at: minutesAgo(40) });
   T(quark, "Daemon skeleton", "done", { updated_at: minutesAgo(300) });
   T(site, "Pricing page on the new grid", "running", { diff: DIFFS[3], harness: "codex", updated_at: minutesAgo(8) });
@@ -1318,10 +1397,27 @@ function seed() {
     ["app/src-tauri/icons/32x32.png:head", fs.readFileSync(path.join(icons, "64x64.png"))],
     ["docs/flow.svg:head", Buffer.from(DIAGRAM.join("\n"))],
   ]));
+  // The review loop's reviewer: a worker on no list, opened from its round.
+  const verifier = addTask(quark.id, { id: "t-verifier", title: "Verify PR #2 (round 2)", kind: "review", state: "done", harness: "claude", model: "opus", state_note: "Used the check." }, { silent: true });
+  const reviewer = addTask(quark.id, { id: "t-reviewer", title: "Review PR #2 (round 2)", kind: "review", state: "done", harness: "codex", model: "gpt-5.5", state_note: "The check does what the task asked." }, { silent: true });
   PR("pr-1", quark, inReview, {
     number: 2, title: "OpenAPI check in CI", head_ref: "quark/openapi-check", base_ref: "main", diff: DIFFS[0] + IMAGES_DIFF + TREE_DIFF,
     body: "Fails CI when `api/openapi.json` is stale, so the app's types never drift from the daemon.",
     checks: [ok("CI / rust"), ok("CI / desktop-app")], updated_at: minutesAgo(40), evidence: evidence("pr-1", false),
+    merge_wait: { kind: "unanswered_message", text: "A message to the worker is still unanswered. It merges once the worker answers, or you can merge by hand.", since: minutesAgo(12), head_sha: "9f1e2d3c4b" },
+    // The review loop: a failed round, then the push that passed, rebased since.
+    rounds: [
+      { id: "rnd-1", number: 1, head_sha: "1a2b3c4d5e", carried: false, state: "failed", error: null, report_url: "https://github.com/quark-systems/quark/pull/2#issuecomment-1",
+        stages: [{ kind: "checks", state: "failed", summary: "test: failed (exit 101)" }, { kind: "holdout", state: "skipped", summary: null }],
+        started_at: minutesAgo(70), completed_at: minutesAgo(65) },
+      { id: "rnd-2", number: 2, head_sha: "9f1e2d3c4b", carried: false, state: "passed", error: null, report_url: "https://github.com/quark-systems/quark/pull/2#issuecomment-2",
+        stages: [{ kind: "checks", state: "passed", summary: "test: passed" }, { kind: "holdout", state: "passed", summary: "daemon-api: passed" }, { kind: "review", state: "passed", summary: "1 suggestion" }, { kind: "verify", state: "passed", summary: "1 feature passed, 1 not tried" }],
+        verifications: [{ skill: ".agents/skills/verify-quark", surface: "web", task_id: verifier.id, harness: "claude", model: "opus", summary: "The check fails on a stale file and passes on a fresh one.",
+          features: [{ name: "openapi-check", state: "passed", note: "Edited the file, ran the check, saw it fail." }, { name: "ci-annotation", state: "skipped", note: "Needs a GitHub Actions run." }] }],
+        review: { task_id: reviewer.id, harness: "codex", model: "gpt-5.5", summary: "The check does what the task asked.", url: "https://github.com/quark-systems/quark/pull/2#pullrequestreview-2",
+          findings: [{ severity: "suggestion", path: "scripts/openapi-check.sh", line: 12, message: "Print the diff when the file is stale, so the fix is clear from the log." }] },
+        started_at: minutesAgo(50), completed_at: minutesAgo(45) },
+    ],
   });
   PR("pr-2", quark, b, {
     number: 15, title: "Terminal sessions over tmux control mode", head_ref: "quark/tmux-control", base_ref: "main", diff: DIFFS[1],
@@ -1351,6 +1447,11 @@ function seed() {
     mergeable: "conflicting",
   });
   pullConflicts.set("pr-3", ["src/lib/plans.ts"]);
+  PR("pr-5", quark, null, {
+    number: 18, title: "Retry a cancelled check", head_ref: "quark/cancelled-check", base_ref: "main", diff: DIFFS[1],
+    checks: [ok("CI / rust"), { name: "CI / desktop-app", status: "cancelled", conclusion: "cancelled", details_url: null }], checks_state: "cancelled",
+    review_decision: "none", updated_at: minutesAgo(50),
+  });
   PR("pr-4", quark, null, {
     number: 1, title: "Daemon skeleton", head_ref: "quark/daemon", base_ref: "main", diff: DIFFS[2], state: "merged",
     checks: [ok("CI / rust")], review_decision: "approved", merged_at: minutesAgo(300), closed_at: minutesAgo(300), updated_at: minutesAgo(300),
@@ -1500,9 +1601,14 @@ function seed() {
   I("qk-46", "Glossary and copy rules for the app", { issue_type: "chore", priority: 2, created_by: "attention-model", created_at: minutesAgo(60),
     description: "One page of the words the app uses and the ones it avoids, so every screen reads the same." });
   beadsMemories.set(quark.id, [
-    { key: "one-task-one-pr", value: "One task, one PR against main; never stack PRs.", evidence: null, source: "coordinator", accepted_at: minutesAgo(880), accepted_by: "matt" },
+    { key: "one-task-one-pr", value: "One task, one PR against main; never stack PRs.", evidence: null, source: "coordinator", accepted_at: minutesAgo(880), accepted_by: "matt",
+      details: memoryDetails("rule", "reviews", 9, 14, 1) },
     { key: "e2e-serially-on-ci", value: "Run the app's e2e suite serially on CI; the demo daemon is shared between tests.", source: "worker", accepted_at: minutesAgo(400), accepted_by: "matt",
-      evidence: { task_id: null, task_title: "Flaky e2e on CI", pull_request_url: "https://github.com/quark-systems/quark/pull/94", files: ["app/playwright.config.ts"] } },
+      evidence: { task_id: null, task_title: "Flaky e2e on CI", pull_request_url: "https://github.com/quark-systems/quark/pull/94", files: ["app/playwright.config.ts"] },
+      details: memoryDetails("gotcha", "ci", 4, 3, 0.68, { replaced: ["e2e-two-workers"] }) },
+  ]);
+  memoryArchive.set(quark.id, [
+    { key: "e2e-two-workers", value: "Run the app's e2e suite with two workers on CI.", kind: "gotcha", topic: "ci", reason: "superseded", superseded_by: "e2e-serially-on-ci", valid_from: minutesAgo(20 * 1440), valid_to: minutesAgo(400), reads: 2 },
   ]);
   // The library: a coordinator's plan (two versions), a worker's data and a page, one pinned.
   publishArtifact(quark.id, { name: "plan.md", title: "Slice 3 rollout plan", summary: "How sessions move to the native engine, in three steps.", created_by: "coordinator",
@@ -1528,6 +1634,10 @@ fetch("http://127.0.0.1:${PORT}/v1/health").then(() => { document.getElementById
 const LONG_PATH = "tempo/iris/sandbox/environments/development/gateway-with-the-agentic-presign-route/deploy-the-tagged-release.sh";
 const LONG_URL = "https://tempo-prism.gateway.example.com/arke/v1/agentic/presign?route=agentic-presign-route&release=v0.10.2-rc.1";
 const LONG_SENTENCE = "cut a formal release from main with the merged agentic presign route, then deploy that tagged build to the development cluster and verify it with a bearer token";
+// The long-text Project's split plan (project id to { split, preview }); no other demo Project has one.
+const splits = new Map();
+// Its plan to hand work over, the same way.
+const transfers = new Map();
 const long = (lead) => `${lead}: ${LONG_SENTENCE} (${LONG_PATH})`;
 function seedLongText() {
   if (projects.has("longtext")) return projects.get("longtext");
@@ -1554,7 +1664,7 @@ function seedLongText() {
   T(long("Investigate the 401 responses"), "needs_decision", { state_note: long("Asked") + " " + LONG_URL, updated_at: minutesAgo(5) });
   T(long("Roll out to dev"), "in_review", { pull_request_url: "https://github.com/acme/prism-deploy/pull/190", updated_at: minutesAgo(9) });
   T(long("Old attempt"), "failed", { state_note: "Build failed: " + LONG_PATH, updated_at: minutesAgo(30) });
-  T(LONG_PATH, "queued", { updated_at: minutesAgo(40) });
+  T(LONG_PATH, "queued", { state_note: "waiting for its agent to be chosen: " + LONG_SENTENCE + " " + LONG_URL, updated_at: minutesAgo(40) });
   recordDispatch(t1, "coordinator", { silent: true, ts: minutesAgo(3) });
   transcript(t1, "user", long("Task contract") + " " + LONG_URL, { ts: minutesAgo(3) });
   transcript(t1, "assistant", `Read \`${LONG_PATH}\` and ${LONG_URL}; ${LONG_SENTENCE}.`, { ts: minutesAgo(2) });
@@ -1590,7 +1700,41 @@ function seedLongText() {
       { kind: "memory", id: null, title: "Deliverable and runbooks land as PRs in prism-deploy", meta: "runbooks land as PRs" },
     ],
     follow_ups: [long("Which cluster"), "Since when?"], suggestions: [{ action: "send_to_coordinator", text: long("Ask the coordinator") }], brief_id: null, created_at: at });
+  briefFacts(sc);
   publishArtifact(proj.id, { name: "runbook.md", title: long("Runbook"), summary: long("Summary") + " " + LONG_URL, body: `# Runbook\n\n${LONG_URL}\n\n\`${LONG_PATH}\`\n`, created_by: "coordinator", at });
+  const counts = { issues: 2, open_issues: 2, memories: 1, decisions: 0, open_decisions: 0, memory_proposals: 0, artifacts: 1, lfs_objects: 0 };
+  const teams = [long("Engine"), LONG_PATH.replace(/\//g, "-")].map((name, i) => ({ name, dir: `team-${i}`, counts }));
+  splits.set(proj.id, {
+    split: { project_id: proj.id, revision: 1, state: "proposed", updated_by: "coordinator", updated_at: at,
+      spec: { targets: teams.map((t) => ({ name: t.name, goal: long("Goal"), repos: [LONG_PATH, "prism-iris-gateway-with-a-very-long-repository-name"] })) } },
+    preview: { targets: teams, left_behind: counts,
+      items: [
+        { kind: "issue", id: "lt-1", title: long("Ship the route"), target: "team-0", in_work: true, task_id: t1.id },
+        { kind: "issue", id: "lt-2", title: LONG_URL, target: "team-1" },
+        { kind: "issue", id: "lt-3", title: long("Announce it") },
+        { kind: "memory", id: "presign", title: LONG_URL, target: "team-0" },
+        { kind: "artifact", id: "art-long", title: long("Runbook"), target: "team-0" },
+      ],
+      links: [{ target: "team-1", issue: "lt-2", depends_on_target: "team-0", depends_on: "lt-1", kind: "blocks" }],
+      checks: [{ level: "block", code: "issue_in_work", message: long("lt-1 has a worker on it") }, { level: "warn", code: "access_stays", message: long("Secrets stay") }] },
+  });
+  const taker = { name: long("Lakehouse"), dir: "taker", counts };
+  transfers.set(proj.id, {
+    plan: { project_id: proj.id, revision: 1, state: "proposed", updated_by: "coordinator", updated_at: at, spec: { to: "longtext", issues: ["lt-1", "lt-2"] } },
+    preview: { targets: [taker], left_behind: counts,
+      items: [
+        { kind: "issue", id: "lt-1", title: long("Ship the route"), target: "taker", in_work: true, task_id: t1.id },
+        { kind: "issue", id: "lt-2", title: LONG_URL, target: "taker" },
+        { kind: "issue", id: "lt-3", title: long("Announce it") },
+        { kind: "memory", id: "presign", title: LONG_URL, target: "taker", arrives_as: LONG_PATH.replace(/\W+/g, "-") },
+        { kind: "artifact", id: "art-long", title: long("Runbook"), target: "taker" },
+        { kind: "decision", id, title: `D-152 ${d.question}`, target: "taker", closed: true },
+      ],
+      links: [{ target: "", issue: "lt-3", depends_on_target: "taker", depends_on: "lt-1", kind: "blocks" }],
+      joined: [{ project_id: proj.id, issue_id: "lt-2", depends_on_project: "other", depends_on_issue: "lake-1" }],
+      checks: [{ level: "block", code: "issue_in_work", message: long("lt-1 has a worker on it") }, { level: "block", code: "decision_open", message: long("answer first") },
+        { level: "warn", code: "memory_renamed", message: long("arrives as") + " " + LONG_PATH }, { level: "warn", code: "settings_stay", message: long("Settings stay") }] },
+  });
   const pr = {
     id: "pr-long", number: 154, project_id: proj.id, task_id: t1.id, provider: "github", repo: "acme-platform-engineering/prism-iris-gateway-with-a-very-long-repository-name",
     author: "quark-bot", state: "open", title: long("Agentic presign route"), head_ref: "claude/" + LONG_PATH.replace(/\//g, "-"), base_ref: "main",
@@ -1598,6 +1742,7 @@ function seedLongText() {
     checks: [{ name: "CI / " + LONG_PATH, status: "success", conclusion: null, details_url: LONG_URL, started_at: minutesAgo(5), completed_at: minutesAgo(4) }],
     reviews: [], evidence: null, opened_at: minutesAgo(20), updated_at: minutesAgo(3), merged_at: null, closed_at: null, synced_at: minutesAgo(1), sync_error: null,
     additions: 0, deletions: 0, changed_files: 0,
+    merge_wait: { kind: "rate_limited", text: "GitHub is limiting requests.", since: minutesAgo(9), until: minutesAgo(-30), head_sha: "78d565f0aa" },
   };
   pr.url = `https://github.com/${pr.repo}/pull/${pr.number}`;
   pulls.set(pr.id, pr);
@@ -1689,7 +1834,10 @@ function send(res, status, body, type = "application/json") {
 const cors = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-  "access-control-allow-headers": "content-type",
+  "access-control-allow-headers": "content-type, authorization",
+  // As a core: it takes a WebSocket's token as a subprotocol (`ws` answers the first offered, quark.v1).
+  "access-control-expose-headers": "x-quark-socket-auth",
+  "x-quark-socket-auth": "core",
 };
 const notFound = (res) => send(res, 404, { error: { code: "not_found", message: "resource not found" } });
 const invalid = (res, message) => send(res, 400, { error: { code: "invalid_request", message } });
@@ -1827,6 +1975,9 @@ const HARNESSES = [
     install: { installed: true, version: "1.0", install_hint: "" }, models: { selection: "automatic" } },
   { id: "kiro", name: "Kiro CLI", roles: ["worker"], efforts: ["low", "medium", "high"],
     install: { installed: true, version: "2.1.0", install_hint: "" }, models: { selection: "free_form", discovery: null } },
+  { id: "opencode", name: "OpenCode", roles: ["worker"], efforts: ["low", "medium", "high", "xhigh"],
+    install: { installed: true, version: "2.6.7", install_hint: "npm install -g opencode-ai" },
+    models: { selection: "provider_qualified", discovery: "opencode models" } },
 ].map((h) => ({
   auth: { state: "configured", detail: null }, supervision: { confidence: "high", source: "hooks" }, transcript: true,
   account_env: ACCOUNT_ENV[h.id] ?? null, key_env: KEY_ENV[h.id] ?? null,
@@ -1839,7 +1990,7 @@ function provision(proj) {
   setTimeout(() => {
     proj.status = "ready"; proj.status_detail = null; proj.updated_at = now();
     emit("project.updated", { ...proj }, proj.id);
-  }, QUIET ? 200 : 1500);
+  }, 1500); // long enough for a slow runner to see the bar
 }
 
 // POST /v1/imports/firstmate: the mock reads no folder. It stands in for a firstmate home with two
@@ -2070,6 +2221,14 @@ const server = http.createServer(async (req, res) => {
     if (!proj) return notFound(res);
     return send(res, 200, projectHostsOf(proj, Math.min(48, Math.max(1, Number(url.searchParams.get("hours")) || 6))));
   }
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/split(\/preview)?$/)) && req.method === "GET") {
+    const plan = splits.get(decodeURIComponent(r[1]));
+    return plan ? send(res, 200, r[2] ? plan.preview : plan.split) : notFound(res);
+  }
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/transfer(\/preview)?$/)) && req.method === "GET") {
+    const plan = transfers.get(decodeURIComponent(r[1]));
+    return plan ? send(res, 200, r[2] ? plan.preview : plan.plan) : notFound(res);
+  }
   if ((r = m(/^\/v1\/projects\/([^/]+)\/activity$/)) && req.method === "GET") {
     const proj = projects.get(decodeURIComponent(r[1]));
     if (!proj) return notFound(res);
@@ -2134,7 +2293,7 @@ const server = http.createServer(async (req, res) => {
       if (!b || typeof b.env !== "string") return invalid(res, "env is required");
       const old = sid ? list.find((x) => x.id === sid) : null;
       if (sid && !old) return notFound(res);
-      const rec = { ...(old ?? { id: `sec_${hex40().slice(0, 8)}`, since: new Date().toISOString(), last_used: null }), name: b.name, env: b.env, hosts: b.hosts ?? [], header: b.header ?? "", prefix: b.prefix ?? "", mode: b.mode, hint: b.value ? String(b.value).slice(-4) : old?.hint ?? "" };
+      const rec = { ...(old ?? { id: `sec_${hex40().slice(0, 8)}`, since: new Date().toISOString(), last_used: null }), name: b.name, env: b.env, hosts: b.hosts ?? [], header: b.header ?? "", prefix: b.prefix ?? "", mode: b.mode, hint: b.value ? String(b.value).slice(-4) : old?.hint ?? "", ...(b.value ? { since: new Date().toISOString(), last_used: null } : {}) };
       if (old) Object.assign(old, rec); else list.push(rec);
       return send(res, 200, rec);
     }
@@ -2148,7 +2307,7 @@ const server = http.createServer(async (req, res) => {
     if (!b || (b.standing_approval !== undefined && typeof b.standing_approval !== "boolean")) return invalid(res, "standing_approval must be a boolean");
     const v = verificationOf(proj);
     const holdout = b.holdout ?? [];
-    if (holdout.length) {
+    if (holdout.length || b.review_loop) {
       if (b.revision != null && b.revision !== v.revision) {
         return send(res, 409, { error: { code: "settings_changed", message: "project.yaml changed on main since these settings were loaded; load them again and repeat the change" } });
       }
@@ -2159,6 +2318,7 @@ const server = http.createServer(async (req, res) => {
         const s = v.sources.find((x) => x.source === c.source);
         if (s.holdout.enabled !== c.enabled) { s.holdout.enabled = c.enabled; changed = true; }
       }
+      if (b.review_loop && JSON.stringify(b.review_loop) !== JSON.stringify(v.review_loop)) { v.review_loop = b.review_loop; changed = true; }
       if (changed) v.revision = hex40();
     }
     if (b.compaction) {
@@ -2170,6 +2330,14 @@ const server = http.createServer(async (req, res) => {
       proj.standing_approval = b.standing_approval;
       proj.updated_at = now();
       emit("project.updated", { ...proj }, proj.id);
+    }
+    if (b.merge_recheck !== undefined) {
+      if (!["always", "same_files"].includes(b.merge_recheck)) return invalid(res, "merge_recheck must be always or same_files");
+      proj.merge_recheck = b.merge_recheck;
+    }
+    if (b.merge_recheck_exempt !== undefined) {
+      if (!Array.isArray(b.merge_recheck_exempt) || b.merge_recheck_exempt.some((f) => typeof f !== "string")) return invalid(res, "merge_recheck_exempt must be a list of file names");
+      proj.merge_recheck_exempt = b.merge_recheck_exempt;
     }
     return send(res, 200, settingsOf(proj));
   }
@@ -2222,6 +2390,16 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { defaults: harnessDefaults });
     }
   }
+  if (url.pathname === "/v1/dispatch/queue" && req.method === "GET") return send(res, 200, queueOf(url.searchParams.get("project_id")));
+  if ((r = m(/^\/v1\/(?:projects\/([^/]+)\/)?dispatch\/queue$/)) && req.method === "PUT") {
+    const pid = r[1] ? decodeURIComponent(r[1]) : "";
+    if (pid && !projects.has(pid)) return notFound(res);
+    const b = (await readJson(req)) ?? {};
+    if (b.max_workers === 0) return invalid(res, "workers at once must be at least 1; pause dispatch to start none");
+    if (!pid && b.max_workers != null) return invalid(res, "max_workers is set per Project");
+    queueControls.set(pid, { paused: !!b.paused, max_workers: b.max_workers ?? null });
+    return send(res, 200, queueOf(pid || null));
+  }
   if (url.pathname === "/v1/dispatch/defaults") {
     if (req.method === "GET") return send(res, 200, defaultsBody());
     if (req.method === "DELETE") { savedDefaults = null; shippedRevision = hex40(); return send(res, 200, defaultsBody()); }
@@ -2240,7 +2418,7 @@ const server = http.createServer(async (req, res) => {
     const id = decodeURIComponent(r[1]);
     if (!projects.has(id)) return notFound(res);
     const all = url.searchParams.get("include_cleared") === "true";
-    return send(res, 200, [...tasks.values()].filter((t) => t.project_id === id && (all || !t.cleared_at)));
+    return send(res, 200, [...tasks.values()].filter((t) => t.project_id === id && t.kind !== "review" && (all || !t.cleared_at)));
   }
   // Like quarkd: clear each finished worker; one whose title mentions "unpushed" keeps its worktree.
   if ((r = m(/^\/v1\/projects\/([^/]+)\/tasks:clear$/)) && req.method === "POST") {
@@ -2456,6 +2634,59 @@ const server = http.createServer(async (req, res) => {
     if (!projects.has(pid)) return notFound(res);
     return send(res, 200, memoryEntries.get(pid) ?? []);
   }
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/memory\/(archive|map|curator|charter|curator\/run|curator\/decide|archive\/[^/]+\/restore)$/))) {
+    const pid = decodeURIComponent(r[1]), what = r[2], list = beadsMemories.get(pid) ?? [], c = curatorOf(pid);
+    if (what === "archive") return send(res, 200, memoryArchive.get(pid) ?? []);
+    if (what.startsWith("archive/")) {
+      const key = decodeURIComponent(what.split("/")[1]), old = (memoryArchive.get(pid) ?? []).find((a) => a.key === key);
+      if (!old) return send(res, 404, { error: { code: "not_found", message: `no memory ${key}` } });
+      memoryArchive.set(pid, memoryArchive.get(pid).filter((a) => a !== old));
+      beadsMemories.set(pid, [...list, { key, value: old.value, evidence: null, source: null, accepted_at: null, accepted_by: null,
+        details: { ...memoryDetails(old.kind, old.topic, 0, old.reads, 0.6), valid_from: old.valid_from } }]);
+      beadsChanged(pid, "memory");
+      return send(res, 204);
+    }
+    if (what === "map") {
+      // quarkd places them by what they say; here each topic is a ring of its own.
+      const names = [...new Set(list.map((x) => x.details?.topic ?? ""))].sort();
+      const middle = (t) => ({ x: (names.indexOf(t) + 0.5) / names.length, y: names.indexOf(t) % 2 ? 0.65 : 0.35 });
+      const points = list.map((x) => {
+        const t = x.details?.topic ?? "", same = list.filter((o) => (o.details?.topic ?? "") === t), i = same.indexOf(x), a = i * 2.4, rad = Math.sqrt(i) * 0.09, c0 = middle(t);
+        return { key: x.key, x: Math.min(1, Math.max(0, c0.x + rad * Math.cos(a))), y: Math.min(1, Math.max(0, c0.y + rad * Math.sin(a))) };
+      });
+      return send(res, 200, { points, topics: names.filter(Boolean).map((t) => ({ topic: t, memories: points.length, x: middle(t).x, y: Math.max(0, middle(t).y - 0.16) })) });
+    }
+    const b = req.method === "GET" ? {} : await readJson(req);
+    if (what === "curator" && req.method === "PATCH") Object.assign(c, b);
+    if (what === "charter") c.charter = b.text?.trim() ? { text: b.text.trim(), updated_at: now(), updated_by: "matt" } : null;
+    if (what === "curator/run") { c.last_run = now(); c.last_note = `I read ${list.length} memories. Nothing new needs you.`; }
+    if (what === "curator/decide") {
+      for (const id of [...(b.accept ?? []), ...(b.decline ?? [])]) {
+        const item = c.items.find((i) => i.id === id);
+        if (item?.state !== "proposed") return send(res, 409, { error: { code: "conflict", message: "this was already decided" } });
+        const yes = (b.accept ?? []).includes(id);
+        Object.assign(item, { state: yes ? "accepted" : "declined", decided_at: now(), decided_by: "matt" });
+        if (!yes) continue;
+        if (item.action === "charter") c.charter = { text: item.text, updated_at: now(), updated_by: "matt" };
+        if (item.action === "merge") { const keep = list.find((x) => x.key === item.keep); if (keep) keep.value = item.text; }
+        const reason = { supersede: "superseded", merge: "merged", expire: "expired" }[item.action];
+        if (reason) for (const key of item.keys) archiveMemory(pid, key, reason, item.keep);
+      }
+    }
+    if (req.method !== "GET") beadsChanged(pid, "memory");
+    return send(res, 200, c);
+  }
+  // Mock only, not a quarkd route: gives a project memories and proposals of the curator to try the
+  // Atlas, the River and the Curator with.
+  if ((r = m(/^\/mock\/projects\/([^/]+)\/memory\/curated$/)) && req.method === "POST") {
+    const pid = decodeURIComponent(r[1]), b = await readJson(req);
+    beadsMemories.set(pid, [...(beadsMemories.get(pid) ?? []), ...(b.memories ?? []).map((x) => ({ key: x.key, value: x.value, evidence: null, source: "worker", accepted_at: minutesAgo((x.days ?? 0) * 1440), accepted_by: "matt",
+      details: memoryDetails(x.kind ?? "fact", x.topic ?? null, x.days ?? 0, x.reads ?? 0, x.strength ?? 0.6) }))]);
+    curatorOf(pid).items = (b.items ?? []).map((i, n) => ({ id: `cur-${n + 1}`, keys: [], keep: null, text: null, state: "proposed", created_at: now(), decided_at: null, decided_by: null, ...i }));
+    Object.assign(curatorOf(pid), { last_run: minutesAgo(400), last_note: b.note ?? null });
+    beadsChanged(pid, "memory");
+    return send(res, 200, curatorOf(pid));
+  }
   if ((r = m(/^\/v1\/projects\/([^/]+)\/memory\/proposals$/)) && req.method === "GET") {
     const pid = decodeURIComponent(r[1]), st = url.searchParams.get("state");
     if (!projects.has(pid)) return notFound(res);
@@ -2470,6 +2701,7 @@ const server = http.createServer(async (req, res) => {
     const mp = {
       id: `mp-${memoryProposals.size + 1}-${Date.now()}`, project_id: pid, text: String(b.text ?? ""), source: "worker", state: "proposed",
       proposed_at: now(), decided_at: null, decided_by: null, entry: null, evidence: { task_id: null, task_title: null, pull_request_url: null, files: [] },
+      ...(b.replaces ? { replaces: b.replaces } : {}),
     };
     memoryProposals.set(mp.id, mp);
     emit("memory.proposed", { ...mp }, pid);
@@ -2692,9 +2924,17 @@ const server = http.createServer(async (req, res) => {
     if (rest.startsWith("beads/memories/") && req.method === "DELETE") {
       const key = decodeURIComponent(rest.slice(15)), list = beadsMemories.get(pid) ?? [];
       if (!list.some((x) => x.key === key)) return send(res, 404, { error: { code: "not_found", message: `no memory ${key}` } });
-      beadsMemories.set(pid, list.filter((x) => x.key !== key));
+      archiveMemory(pid, key, "forgotten");
       beadsChanged(pid, "forget");
       return send(res, 204);
+    }
+    if (rest.startsWith("beads/memories/") && req.method === "PATCH") {
+      const m = (beadsMemories.get(pid) ?? []).find((x) => x.key === decodeURIComponent(rest.slice(15)));
+      if (!m) return send(res, 404, { error: { code: "not_found", message: "no such memory" } });
+      const b = await readJson(req), d = m.details ?? memoryDetails("fact", null, 0, 0, 0.6);
+      m.details = { ...d, kind: b.kind ?? d.kind, topic: b.topic === undefined ? d.topic : b.topic || null, strength: b.kind === "rule" ? 1 : d.strength };
+      beadsChanged(pid, "memory");
+      return send(res, 200, m);
     }
   }
   // Side chats: a second conversation about one thing; it answers on its own and hands back briefs.
@@ -2783,10 +3023,7 @@ const server = http.createServer(async (req, res) => {
     if (b.intent === "decide" && (b.options ?? []).length < 2) return invalid(res, "a decision needs at least two options");
     Object.assign(brief, { intent: b.intent, ask: b.ask.trim(), because: b.because ?? [], still_open: b.still_open ?? [], options: b.options ?? [], sent_at: now() });
     const word = { do: "Do this", context: "For context", remember: "Remember", decide: "Needs a decision" }[brief.intent];
-    const text = [`${brief.update ? "Update" : "Brief"} from side chat ${c.chat.id} "${c.chat.title}" [${word}]`, `Ask: ${brief.ask}`,
-      ...(brief.because.length ? ["Because:", ...brief.because.map((x) => `- ${x}`)] : []),
-      ...(brief.still_open.length ? ["Still open:", ...brief.still_open.map((x) => `- ${x}`)] : []),
-      `(Ask it for more with read_side_chat id ${c.chat.id}; report what you do about it with side_chat_status.)`].join("\n");
+    const text = briefText(c, brief, word);
     if (brief.intent === "do" || brief.intent === "context") {
       const msg = outboxMessage(c.chat.project_id, text, "queued");
       brief.outbox_id = msg.id;
@@ -3123,8 +3360,19 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET") return send(res, 200, chats.get(cid));
     if (req.method === "POST") {
       const b = await readJson(req);
-      if (!b?.text?.trim()) return invalid(res, "text is required");
-      const text = b.text.trim();
+      // Side chat briefs the message carries, after its text; a draft among them counts as sent.
+      const carried = (b?.briefs ?? []).map((a) => {
+        const c = sideChats.get(a.chat_id), brief = c?.briefs.find((x) => x.id === a.brief_id);
+        return brief && c.chat.project_id === cid ? { c, brief, a } : null;
+      });
+      if (carried.includes(null)) return notFound(res);
+      if (!b?.text?.trim() && !carried.length) return invalid(res, "text is required");
+      for (const { c, brief, a } of carried) {
+        if (brief.state !== "draft") continue;
+        Object.assign(brief, { ask: a.ask || brief.ask, because: a.because.filter((x) => x.trim()), still_open: a.still_open.filter((x) => x.trim()), state: "delivered", intent: "context", sent_at: now() });
+        sideStatus(c, "Attached to your message to the coordinator", brief.id);
+      }
+      const text = [b.text?.trim(), ...carried.map(({ c, brief }) => briefText(c, brief, "For context"))].filter(Boolean).join("\n\n");
       // Like quarkd: recorded at once; one sent with `queue` while the coordinator works waits.
       if (b.queue && coordWorking.has(cid)) {
         const msg = outboxMessage(cid, text, "queued");
@@ -3216,10 +3464,28 @@ const server = http.createServer(async (req, res) => {
       const text = b?.text?.trim();
       if (!text) return invalid(res, "text is required");
       if (/^(--|\/|\$)/.test(text)) return invalid(res, "messages cannot start with --, / or $");
+      const sent = { id: nextId("msg"), text, status: "queued", sent_at: now(), delivered_at: null, read_at: null, answered_at: null };
+      messagesOf(task.id).push(sent);
+      // A prompt on the worker's screen, or a parked worker, holds messages back until it is gone.
+      if (heldBack(task)) return send(res, 204);
+      Object.assign(sent, { status: "delivered", delivered_at: now() });
       transcript(task, "user", text);
-      setTimeout(() => transcript(task, "assistant", `Noted: "${text}". Adjusting the plan.`), QUIET ? 50 : 600);
+      setTimeout(() => {
+        Object.assign(sent, { status: "answered", read_at: now(), answered_at: now() });
+        transcript(task, "assistant", `Noted: "${text}". Adjusting the plan.`);
+      }, QUIET ? 50 : 600);
       return send(res, 204);
     }
+    if (rest === "/messages" && req.method === "GET") return send(res, 200, messagesOf(task.id));
+    const oneMessage = rest.match(/^\/messages\/([^/]+)$/);
+    if (oneMessage && req.method === "DELETE") {
+      const list = messagesOf(task.id), i = list.findIndex((x) => x.id === oneMessage[1]);
+      if (i < 0) return notFound(res);
+      if (list[i].status !== "queued") return invalid(res, "the worker already has it");
+      list.splice(i, 1);
+      return send(res, 204);
+    }
+    if (rest === "/cost" && req.method === "GET") return send(res, 200, costOf(task));
     if (rest === ":cancel" && req.method === "POST") {
       if (ended(task)) return send(res, 409, { error: { code: "conflict", message: "task already finished" } });
       setState(task, "cancelled", "Cancelled from the app");
@@ -3262,6 +3528,7 @@ const server = http.createServer(async (req, res) => {
       output(task, `\x1b[1;35m${task.harness}\x1b[0m relaunched on \x1b[1m${task.title}\x1b[0m\r\n$ `);
       return send(res, 204);
     }
+    if (rest === "/transcript/status" && req.method === "GET") return send(res, 200, { availability: "available" });
     if (rest === "/transcript" && req.method === "GET") {
       // As quarkd: `after` reads forward from an entry, oldest first; without it, the latest `limit`.
       const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 1000, 1), 1000);
@@ -3341,6 +3608,9 @@ const server = http.createServer(async (req, res) => {
         await new Promise((r) => setTimeout(r, 500)); // the rebase takes a moment
         const old = pr.head_sha;
         Object.assign(pr, { behind: false, head_sha: "4c3b2a1f9e", updated_at: now() });
+        // A rebase that resolved nothing keeps the review loop's verdict.
+        const passed = pr.rounds?.findLast((x) => x.state === "passed");
+        if (passed) pr.rounds.push({ ...passed, id: `${passed.id}-rebased`, head_sha: pr.head_sha, carried: true, started_at: now(), completed_at: now() });
         emit("pr.updated", { ...pr }, pr.project_id);
         return send(res, 409, { error: { code: "merge_refused", message: `merge refused: ${old} did not contain ${pr.base_ref}'s tip, so it was rebased and pushed as ${pr.head_sha}; the gates passed on it, so merge again once its checks pass` } });
       }
@@ -3349,6 +3619,11 @@ const server = http.createServer(async (req, res) => {
       const task = pr.task_id && tasks.get(pr.task_id);
       if (task) setState(task, "done", "Merged from the PR center");
       return send(res, 200, pr);
+    }
+    if (rest === "" && req.method === "DELETE") {
+      pulls.delete(pr.id);
+      emit("pr.removed", { pull_request_id: pr.id, task_id: pr.task_id ?? null, url: pr.url }, pr.project_id);
+      return send(res, 204);
     }
     if (rest === ":close" && req.method === "POST") {
       // Any open PR closes, whatever its task's state; a task left with nothing to land fails.
@@ -3362,6 +3637,17 @@ const server = http.createServer(async (req, res) => {
     }
   }
   if (p === "/mock/long-text" && req.method === "POST") return send(res, 201, seedLongText());
+  if (p === "/mock/pull-requests/stray" && req.method === "POST") {
+    // An entry for a number its repo has no PR under.
+    const { evidence: _e, ...base } = pulls.get("pr-1");
+    const pr = { ...base, id: "pr-stray", number: 226, url: "https://github.com/quark-systems/quark/pull/226", title: null, body: null, author: null,
+      state: "closed", head_ref: null, base_ref: null, head_sha: null, mergeable: "unknown", checks_state: "none", review_decision: "none",
+      additions: null, deletions: null, changed_files: null, checks: [], reviews: [], evidence: null, opened_at: null, updated_at: null,
+      merged_at: null, closed_at: null, synced_at: null, sync_error: "https://github.com/quark-systems/quark/pull/226 does not exist", missing: true };
+    pulls.set(pr.id, pr);
+    emit("pr.updated", { ...pr }, pr.project_id);
+    return send(res, 201, pr);
+  }
   if (p === "/mock/pr-comments" && req.method === "GET") return send(res, 200, prComments);
   // Its base moves on: the next merge rebases it first, as the native engine's guarded merge does.
   if ((r = m(/^\/mock\/pull-requests\/([^/]+)\/behind$/)) && req.method === "POST") {
@@ -3410,6 +3696,17 @@ const server = http.createServer(async (req, res) => {
   if (p === "/mock/notice" && req.method === "POST") {
     const n = await readJson(req);
     return send(res, 200, emit("notice.posted", n, n.project_id));
+  }
+  // Go back `events` events, as a Quark Cluster restored from a snapshot does: open streams end, and
+  // new events take numbers that clients have already seen.
+  if (p === "/mock/restore" && req.method === "POST") {
+    seq = Math.max(0, seq - (await readJson(req)).events);
+    while (events.at(-1)?.seq > seq) events.pop();
+    for (const list of [...chats.values(), ...transcripts.values()]) {
+      for (let i = list.length - 1; i >= 0; i--) if (list[i].id > seq) list.splice(i, 1);
+    }
+    for (const ws of wss.clients) ws.close();
+    return send(res, 200, { last_seq: seq });
   }
   // Unknown route: an empty 404, like axum's default, which the app reads as "not available yet".
   res.writeHead(404, cors);

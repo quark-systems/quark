@@ -11,6 +11,55 @@ use serde::{Deserialize, Serialize};
 
 use crate::{EventId, Result, TaskId};
 
+/// How much a review finding matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// Must be fixed before the change merges.
+    Blocking,
+    /// Worth doing; the change can merge without it.
+    Suggestion,
+}
+
+/// One thing a reviewer found in a change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finding {
+    pub severity: Severity,
+    /// Relative to the repo's root; `None` for the change as a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// In the file as the change leaves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// What is wrong and when it goes wrong.
+    pub message: String,
+}
+
+/// How one feature behaved when a verifier used it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureOutcome {
+    /// It did what a person expects.
+    Passed,
+    /// It did not.
+    Failed,
+    /// It could not be tried here.
+    Skipped,
+}
+
+/// One feature a verifier tried in the running app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureResult {
+    pub feature: String,
+    pub result: FeatureOutcome,
+    /// What it did and what came of it, or why it could not be tried.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// Files in the verifier's worktree that show it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+}
+
 /// What a worker can say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tool", rename_all = "snake_case")]
@@ -56,8 +105,39 @@ pub enum WorkerMessage {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         more_pull_requests: Vec<String>,
     },
+    /// A review task's whole result: what it found in the change.
+    Review {
+        summary: String,
+        #[serde(default)]
+        findings: Vec<Finding>,
+        /// What it tried in the running app, when it was asked to.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<FeatureResult>,
+    },
     /// A harness signal from hooks (`busy`, `turn_end`).
     Signal { signal: String },
+    /// A permission request a harness asked before acting (OpenCode's
+    /// `permission.asked`), raised by the supervisor as the worker's
+    /// question. `resources` and `save` are the harness's own words,
+    /// untrusted: shown truncated, never acted on. `save` holds the
+    /// patterns an `always` answer would approve.
+    PermissionAsked {
+        request_id: String,
+        session_id: String,
+        action: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        resources: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        save: Vec<String>,
+    },
+    /// The answer to a [`PermissionAsked`](Self::PermissionAsked), given
+    /// in the harness's terminal or through its plugin (`once`, `always`
+    /// or `reject`).
+    PermissionReplied {
+        request_id: String,
+        session_id: String,
+        reply: String,
+    },
 }
 
 impl WorkerMessage {
@@ -109,6 +189,18 @@ pub enum Transport {
     Screen,
 }
 
+/// Where a status-file line ends in its file: the file's identity (device
+/// and inode) and the byte just past the line. A delivery records the
+/// same pair for the file as it stood when the message was typed, so a
+/// line at or below that length in the same file was already there before
+/// the message was typed and never answers it, however late it is polled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusMark {
+    pub identity: String,
+    /// Byte just past the line (or, at delivery, the file's length).
+    pub len: u64,
+}
+
 /// Payload of a worker event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerEnvelope {
@@ -118,6 +210,11 @@ pub struct WorkerEnvelope {
     pub generation: String,
     pub via: Transport,
     pub message: WorkerMessage,
+    /// Where a `File` message's line ends in the status file; `None` for
+    /// other transports and for status files whose identity could not be
+    /// read. Older events leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<StatusMark>,
 }
 
 /// Receives worker messages from any transport and records them.

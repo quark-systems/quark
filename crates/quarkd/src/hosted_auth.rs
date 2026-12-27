@@ -2,7 +2,7 @@
 //!
 //! The hosted listener serves the web app and the browser `/v1` API on a
 //! non-loopback address, so something must stand between it and the network.
-//! A hosted quarkd says which of two things that is:
+//! A hosted quarkd says which of these that is:
 //!
 //! - **An OIDC check** (`--hosted-oidc-issuer` and `--hosted-oidc-audience`):
 //!   every request must carry an ID token from that issuer, for that audience,
@@ -17,7 +17,13 @@
 //!   the listener (for example quark8s, whose gateway verifies the ID token
 //!   and strips it, and whose network policy only lets the router in).
 //!
-//! With neither, quarkd still starts but warns: a later release refuses to.
+//! With neither, each device signs in for itself with a code
+//! ([`crate::pairing`]): the default, and what a person's own Quark uses.
+//! `--hosted-allow-anyone-unsafe` is the explicit override that checks
+//! nobody, with a warning at every start: whoever can reach the listener,
+//! loopback included, then has the web app and the browser `/v1` API,
+//! terminals too. A hosted core (`--role core`) uses none of these: its
+//! hosted listener is behind the control plane's token gate.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -35,6 +41,8 @@ use quark_systems::{ErrorBody, ErrorDetail};
 use serde::Deserialize;
 use tokio::sync::RwLock;
 
+use crate::pairing::Pairing;
+
 /// How long an unknown `kid` waits before the keys are fetched again.
 const REFETCH_AFTER: Duration = Duration::from_secs(60);
 /// Clock skew allowed on `exp` and `nbf`.
@@ -43,9 +51,11 @@ const LEEWAY_SECS: u64 = 60;
 /// How the hosted listener checks its callers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum HostedAuth {
-    /// Nothing configured: allowed for now, with a warning.
+    /// Nothing configured: devices pair with a code ([`crate::pairing`]).
     #[default]
-    Unset,
+    Paired,
+    /// `--hosted-allow-anyone-unsafe`: nobody is checked.
+    Open,
     /// A gateway in front checks every caller (`--hosted-trust-gateway`).
     TrustGateway,
     /// quarkd checks an OIDC ID token on every request.
@@ -123,20 +133,44 @@ impl HostedAuth {
                 if !audience.is_empty() || !emails.is_empty() || header.is_some() {
                     bail!("--hosted-oidc-audience, --hosted-oidc-header and --hosted-oidc-email need --hosted-oidc-issuer");
                 }
-                Ok(Self::Unset)
+                Ok(Self::Paired)
             }
         }
     }
 
-    /// Wraps the hosted router with the check, logging what it is.
-    pub fn apply(&self, router: Router) -> Router {
+    /// Checks nobody when `unsafe_open` (`--hosted-allow-anyone-unsafe`) is
+    /// set and no other check was chosen: one that was stays in force.
+    pub fn or_open(self, unsafe_open: bool) -> Self {
         match self {
-            Self::Unset => {
+            Self::Paired if unsafe_open => Self::Open,
+            other => other,
+        }
+    }
+
+    /// Wraps the hosted router with the check, logging what it is. `pairing`
+    /// is what [`Self::Paired`] checks with; without it nobody gets in.
+    pub fn apply(&self, router: Router, pairing: Option<Arc<Pairing>>) -> Router {
+        match self {
+            Self::Paired => {
+                tracing::info!(
+                    "each device signs in to the hosted listener with a code (quarkd pair)"
+                );
+                router.layer(middleware::from_fn(move |req: Request, next: Next| {
+                    let pairing = pairing.clone();
+                    async move {
+                        match pairing {
+                            Some(p) => crate::pairing::gate(p, req, next).await,
+                            None => unauthorized("pairing_required", "pairing is not set up"),
+                        }
+                    }
+                }))
+            }
+            Self::Open => {
                 tracing::warn!(
-                    "the hosted listener checks no caller: start quarkd with \
-                     --hosted-oidc-issuer/--hosted-oidc-audience, or with \
-                     --hosted-trust-gateway when a gateway in front already does; \
-                     a later release will refuse to start without one"
+                    "the hosted listener checks no caller (--hosted-allow-anyone-unsafe): \
+                     anyone who can reach it can use the web app and the browser /v1 API, \
+                     terminals included; secrets stay refused. Without the flag each \
+                     device signs in with a code"
                 );
                 router
             }
@@ -353,11 +387,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_override_opens_only_what_nothing_else_checks() {
+        assert_eq!(HostedAuth::Paired.or_open(false), HostedAuth::Paired);
+        assert_eq!(HostedAuth::Paired.or_open(true), HostedAuth::Open);
+        assert_eq!(
+            HostedAuth::TrustGateway.or_open(true),
+            HostedAuth::TrustGateway
+        );
+    }
+
+    #[test]
     fn settings_refuse_contradictions() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert_eq!(
             HostedAuth::from_args(false, None, vec![], None, vec![]).unwrap(),
-            HostedAuth::Unset
+            HostedAuth::Paired
         );
         assert_eq!(
             HostedAuth::from_args(true, None, vec![], None, vec![]).unwrap(),

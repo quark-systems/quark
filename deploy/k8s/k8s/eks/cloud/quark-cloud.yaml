@@ -1,7 +1,8 @@
 # Quark Cloud (quark-control) on EKS, in namespace quark-cloud, on the shared RDS (rds.tf; database and login made by
 # `scripts/eks.py cloud-db`). scripts/eks.py fills in the EKS_* values and creates before applying:
-#   Secret quark-cloud: signing-key, database-password, github-client-id/-secret, github-app-id/-key
-#     (from Secrets Manager: <cluster>/quark-cloud/postgres, /signing-key, /github-app), and optional keys:
+#   Secret quark-cloud: signing-key, database-password, github-client-id/-secret, github-app-id/-key,
+#     and apns-key, apns-key-id and apns-team where the deployment sends notifications
+#     (from Secrets Manager: <cluster>/quark-cloud/postgres, /signing-key, /github-app, /apns), and optional keys:
 #     posthog-key/-host (the instance's telemetry.env), agent-sidecar-config/-agent-env (its agent-sidecar.env and
 #     <cluster>/quark-cloud/agent-sidecar)
 #   Secret quark-cluster-api: the token Quark Cloud and workspace-gateway share (also in agent-system)
@@ -142,6 +143,17 @@ spec:
             - name: QUARK_CONTROL_GITHUB_APP_KEY
               valueFrom:
                 secretKeyRef: {name: quark-cloud, key: github-app-key}
+            - name: QUARK_CONTROL_APNS_KEY # Apple's push key: notifications in the iPhone and iPad app (docs/engine/push.md)
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: apns-key, optional: true}
+            - name: QUARK_CONTROL_APNS_KEY_ID
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: apns-key-id, optional: true}
+            - name: QUARK_CONTROL_APNS_TEAM
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: apns-team, optional: true}
+            - name: QUARK_CONTROL_APNS_APP # another when an organization publishes its own build of the app
+              value: "EKS_APNS_APP"
             - name: QUARK_CONTROL_CLUSTERS_URL
               value: http://workspace-gateway-clusters.agent-system.svc.cluster.local:8090
             - name: QUARK_CONTROL_CLUSTERS_TOKEN

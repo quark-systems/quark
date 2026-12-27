@@ -6,7 +6,7 @@ import { enc, req } from "./client";
 export type TaskState =
   | "queued" | "running" | "needs_decision" | "blocked" | "paused"
   | "in_review" | "done" | "failed" | "cancelled" | "unknown";
-export type TaskKind = "ship" | "scout";
+export type TaskKind = "ship" | "scout" | "review";
 export interface Task {
   id: string; project_id: string; title: string; state: TaskState;
   kind?: TaskKind | null; state_note?: string | null; harness?: string | null;
@@ -23,12 +23,14 @@ export interface Task {
   cleared_at?: string | null;
   /** When the waiting worker was parked: stopped, its working copy kept, woken when needed. */
   parked_at?: string | null;
+  /** Non-fatal launch warnings for the current worker, such as a harness that may stop to ask before work outside its worktree, a prepare being retried, or OpenCode without Quark's tools. */
+  warnings?: { reason: string; kind?: "launch" | "retry" | "opencode_config" | null }[];
 }
 
 /** What clearing a project's finished workers did (`POST /v1/projects/{id}/tasks:clear`). */
 export interface ClearedTasks {
   cleared: string[];
-  /** Workers left on the board: `unlanded_work` (their worktree holds work) or `engine_failed`. */
+  /** Workers left on the board: `unlanded_work` (their worktree holds work), `host_unreachable` (their worker host did not wake to check) or `engine_failed`. */
   kept: { task_id: string; title: string; code: string; reason: string }[];
 }
 
@@ -70,10 +72,43 @@ export interface TaskBrief {
   pull_request_url?: string | null;
 }
 
+/** `delivered`: typed into its session, and it has not reacted since. */
+export type TaskMessageStatus = "queued" | "delivered" | "read" | "answered";
+export interface TaskMessage {
+  id: string; text: string; status: TaskMessageStatus;
+  sent_at?: string | null; delivered_at?: string | null; read_at?: string | null; answered_at?: string | null;
+}
+
+/** One kind of token; `usd` is absent when the price is unknown or the harness gives one figure for the whole call. */
+export interface CostPart { tokens: number; usd?: number | null }
+export interface ModelCost {
+  model: string; calls: number;
+  /** Input neither read from the prompt cache nor written to it. */
+  fresh: CostPart;
+  cache_write: CostPart; cache_read: CostPart; output: CostPart;
+  usd?: number | null;
+}
+/** One turn: from a prompt (the brief, a message, a wake) to the next. */
+export interface CostStep {
+  id: string; at: string; trigger: "brief" | "message" | "other";
+  /** The message that started it. */
+  text?: string | null;
+  models: ModelCost[];
+}
+export interface TaskCost { steps: CostStep[] }
+
 export const tasksApi = {
   tasks: (pid: string) => req<Task[]>("GET", `/v1/projects/${enc(pid)}/tasks`),
   task: (id: string) => req<Task>("GET", `/v1/tasks/${enc(id)}`),
-  steer: (id: string, text: string) => req<void>("POST", `/v1/tasks/${enc(id)}/messages`, { text }),
+  /** With `interrupt`, stops the worker's turn first, so it reads the message now instead of at its next step. */
+  steer: (id: string, text: string, interrupt = false) =>
+    req<void>("POST", `/v1/tasks/${enc(id)}/messages`, interrupt ? { text, interrupt } : { text }),
+  /** The messages sent to the task's workers, oldest first. */
+  taskMessages: (id: string) => req<TaskMessage[]>("GET", `/v1/tasks/${enc(id)}/messages`),
+  /** Takes back a message still `queued`; 400 once the worker has it. */
+  withdrawMessage: (id: string, message: string) => req<void>("DELETE", `/v1/tasks/${enc(id)}/messages/${enc(message)}`),
+  /** What its workers cost, turn by turn. */
+  taskCost: (id: string) => req<TaskCost>("GET", `/v1/tasks/${enc(id)}/cost`),
   /** Presses the worker's interrupt key; it keeps running and reads the next message. */
   interruptTask: (id: string) => req<void>("POST", `/v1/tasks/${enc(id)}:interrupt`),
   /** Starts a parked worker again, resuming its conversation, to wait for a message. */

@@ -108,6 +108,34 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0060_project_link_gates", additive),
     migration!("0061_project_move_targets", additive),
     migration!("0062_project_secrets", additive),
+    migration!("0063_project_move_groups", additive),
+    migration!("0064_project_splits", additive),
+    migration!("0065_project_split_applied", additive),
+    migration!("0066_project_transfers", additive),
+    migration!("0067_removed_pull_requests", additive),
+    migration!("0068_memory_book", additive),
+    migration!("0069_memory_curator", additive),
+    migration!("0070_review_rounds", additive),
+    migration!("0071_memory_curation_read", additive),
+    migration!("0072_round_ready_owed", additive),
+    migration!("0073_round_reviews", additive),
+    migration!("0074_accepted_rounds", additive),
+    migration!("0075_round_verifications", additive),
+    migration!("0076_verification_driver_asks", additive),
+    migration!("0077_request_answers", additive),
+    migration!("0078_transcript_unreadable", additive),
+    migration!("0079_project_secret_last_used", additive),
+    migration!("0080_pull_request_leftovers", additive),
+    migration!("0081_task_warning", additive),
+    migration!("0082_merge_tells", additive),
+    migration!("0083_task_warnings", additive),
+    migration!("0084_host_unasked_tells", additive),
+    migration!("0085_devices", additive),
+    migration!("0086_pr_rebases", additive),
+    migration!("0087_paired_devices", additive),
+    migration!("0088_devices_paired", additive),
+    migration!("0089_pr_merge_waits", additive),
+    migration!("0090_leftovers_unknown_tells", additive),
 ];
 
 /// The schema version a fully migrated database has.
@@ -244,6 +272,169 @@ mod tests {
             recorded_min_reader(&conn).unwrap(),
             Some(SCHEMA_VERSION + 1)
         );
+    }
+
+    #[test]
+    fn task_warnings_migration_carries_the_old_warning_and_keeps_its_columns() {
+        // The schema before this branch's migration: 0082, the last one
+        // before `warnings` (0083).
+        const BEFORE: usize = 82;
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, m) in MIGRATIONS.iter().take(BEFORE).enumerate() {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(m.sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        conn.execute(
+            "INSERT INTO projects (id, name, created_at, updated_at) VALUES ('p', 'P', 't', 't')",
+            [],
+        )
+        .unwrap();
+        let insert = |id: &str, warning: &str, kind: Option<&str>| {
+            conn.execute(
+                "INSERT INTO tasks (id, project_id, engine_id, title, state, created_at, updated_at, warning, warning_kind)
+                 VALUES (?1, 'p', ?1, 'T', 'running', 't', 't', ?2, ?3)",
+                rusqlite::params![id, warning, kind],
+            )
+            .unwrap()
+        };
+        insert("retry", "Trying again: busy (try 2 of 5)", Some("retry"));
+        insert("unkind", "may pause", None);
+        migrate(&mut conn).unwrap();
+        assert_eq!(usable_version(&conn).unwrap(), SCHEMA_VERSION);
+
+        let warnings = |id: &str| -> serde_json::Value {
+            let raw: String = conn
+                .query_row("SELECT warnings FROM tasks WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        assert_eq!(
+            warnings("retry"),
+            serde_json::json!([{"reason": "Trying again: busy (try 2 of 5)", "kind": "retry"}])
+        );
+        // A warning stored without a kind reads as a launch warning.
+        assert_eq!(
+            warnings("unkind"),
+            serde_json::json!([{"reason": "may pause", "kind": "launch"}])
+        );
+        // The old columns still exist and can be selected, now empty: an
+        // older quarkd on this database shows no stale warning.
+        let (warning, kind): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT warning, warning_kind FROM tasks WHERE id = 'retry'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((warning, kind), (None, None));
+    }
+
+    #[test]
+    fn pr_rebases_migration_upgrades_from_85_and_keeps_the_chain() {
+        // The schema before this migration: 0085, the last one before
+        // `pr_rebases` (0086).
+        const BEFORE: usize = 85;
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, m) in MIGRATIONS.iter().take(BEFORE).enumerate() {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(m.sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        migrate(&mut conn).unwrap();
+        assert_eq!(usable_version(&conn).unwrap(), SCHEMA_VERSION);
+        conn.execute(
+            "INSERT INTO pr_rebases (pull_request_url, from_sha, to_sha, recorded_at)
+             VALUES ('https://github.com/o/r/pull/1', 'a', 'b', 't'),
+                    ('https://github.com/o/r/pull/1', 'b', 'c', 't')",
+            [],
+        )
+        .unwrap();
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT from_sha, to_sha FROM pr_rebases ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![("a".into(), "b".into()), ("b".into(), "c".into())]
+        );
+    }
+
+    #[test]
+    fn pr_merge_waits_migration_upgrades_from_88() {
+        const BEFORE: usize = 88;
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, m) in MIGRATIONS.iter().take(BEFORE).enumerate() {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(m.sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        migrate(&mut conn).unwrap();
+        assert_eq!(usable_version(&conn).unwrap(), SCHEMA_VERSION);
+        conn.execute(
+            "INSERT INTO pr_merge_waits (pull_request_id, head_sha, kind, text, since, until)
+             VALUES ('pr1', 'h1', 'rate_limited', 'waiting', 't', 'u')",
+            [],
+        )
+        .unwrap();
+        let kind: String = conn
+            .query_row(
+                "SELECT kind FROM pr_merge_waits WHERE pull_request_id = 'pr1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, "rate_limited");
+        conn.execute(
+            "INSERT INTO pr_merge_wait_reports (pull_request_id, head_sha, reported_at)
+             VALUES ('pr1', 'h1', 't')",
+            [],
+        )
+        .unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pr_merge_wait_reports", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn leftovers_unknown_tells_migration_upgrades_from_89() {
+        const BEFORE: usize = 89;
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, m) in MIGRATIONS.iter().take(BEFORE).enumerate() {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(m.sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        migrate(&mut conn).unwrap();
+        assert_eq!(usable_version(&conn).unwrap(), SCHEMA_VERSION);
+        conn.execute(
+            "INSERT INTO leftovers_unknown_tells (pull_request_id, told_at)
+             VALUES ('pr1', 't')",
+            [],
+        )
+        .unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM leftovers_unknown_tells", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 1);
     }
 
     #[test]

@@ -65,6 +65,8 @@ pub struct NativeSupervision {
     pub worktrees: Arc<RoutedWorktrees>,
     /// Where the supervisor launches workers on worker hosts.
     pub places: crate::worker_hosts::Places,
+    /// Reads the files workers publish, here or on worker hosts.
+    pub files: crate::worker_files::WorkerFiles,
     task: tokio::task::JoinHandle<()>,
     reaper: tokio::task::JoinHandle<()>,
 }
@@ -105,6 +107,12 @@ impl NativeSupervision {
         )));
         let sessions = Arc::new(RoutedSessions::new(ptys));
         let places = crate::worker_hosts::Places::default();
+        let files = crate::worker_files::WorkerFiles::default()
+            .with_hosts({
+                let places = places.clone();
+                Arc::new(move |h| places.exec(h))
+            })
+            .with_kept(config.home.join("artifact-files"));
         let (manifests, errors) = ManifestRegistry::load(&config.home.join("harnesses"));
         for e in errors {
             tracing::warn!(path = %e.path.display(), error = %e.error, "harness manifest skipped");
@@ -130,6 +138,7 @@ impl NativeSupervision {
             )
             .await?
             .with_conversations(Arc::new(Transcripts::from_env()))
+            .with_launched(Arc::new(crate::project_secrets::LaunchedSecrets))
             .with_hosts(Arc::new(places.clone()))
             .with_secrets(Arc::new(crate::secrets::default_store()))
             .with_memory(Arc::new(
@@ -139,7 +148,22 @@ impl NativeSupervision {
                 )
                 .with_store(store.clone()),
             ))
-            .with_artifacts(Arc::new(crate::artifacts::WorkerArtifacts { store })),
+            .with_recovered_hook({
+                let home = config.home.clone();
+                Arc::new(move |tasks: &[quark_core::TaskId]| {
+                    crate::startup_notice::note_restarted(
+                        &home,
+                        tasks.iter().map(|t| t.to_string()).collect(),
+                    );
+                })
+            })
+            .with_pull_request_lookup(Arc::new(crate::pr_discovery::PrLookup::new(Arc::new(
+                crate::forge::GhForge::default(),
+            ))))
+            .with_artifacts(Arc::new(crate::artifacts::WorkerArtifacts {
+                store,
+                files: files.clone(),
+            })),
         );
         let orphans = supervisor.recover().await?;
         tracing::info!(socket = %socket.display(), orphans, "native supervisor running");
@@ -149,6 +173,7 @@ impl NativeSupervision {
             sessions,
             worktrees,
             places,
+            files,
             task,
             reaper,
         })
@@ -175,17 +200,24 @@ impl NativeSupervision {
 /// `~/.gemini/antigravity-cli/brain`.
 pub struct Transcripts {
     pub bob_db: PathBuf,
+    /// OpenCode's database (`$XDG_DATA_HOME/opencode/opencode.db`, else
+    /// `~/.local/share/opencode/opencode.db`), where its sessions live.
+    pub opencode_db: PathBuf,
     /// Each harness's default session roots.
     pub roots: SessionRoots,
 }
 
 impl Transcripts {
-    /// Bob's database under `$HOME`.
+    /// The databases and roots under `$HOME` (and `$XDG_DATA_HOME`).
     pub fn from_env() -> Self {
         Self {
             bob_db: std::env::var_os("HOME")
                 .map(|h| PathBuf::from(h).join(".bob").join("db").join("bob.db"))
                 .unwrap_or_default(),
+            // The same database the Transcript view reads, so a resume
+            // check and a transcript read never disagree about where
+            // OpenCode's sessions live (including `OPENCODE_DB`).
+            opencode_db: quark_transcript::opencode::db_from_env().unwrap_or_default(),
             roots: SessionRoots::from_env(),
         }
     }
@@ -228,6 +260,21 @@ impl Conversations for Transcripts {
             roots.for_format_mut(format).insert(0, PathBuf::from(dir));
         }
         locate_since(format, cwd, &roots, since).is_some()
+    }
+
+    fn session_exists(&self, m: &HarnessManifest, session: &str) -> bool {
+        self.session_state(m, session) == quark_harness::opencode::SessionState::Present
+    }
+
+    fn session_state(
+        &self,
+        m: &HarnessManifest,
+        session: &str,
+    ) -> quark_harness::opencode::SessionState {
+        if quark_harness::engine_name(m) != "opencode" {
+            return quark_harness::opencode::SessionState::Absent;
+        }
+        quark_harness::opencode::session_state(&self.opencode_db, session)
     }
 }
 
@@ -272,6 +319,7 @@ mod tests {
         let account = dir.path().join("account");
         let t = Transcripts {
             bob_db: dir.path().join("bob.db"),
+            opencode_db: dir.path().join("opencode.db"),
             roots: SessionRoots::default(),
         };
         let env = BTreeMap::from([(
@@ -297,6 +345,137 @@ mod tests {
     }
 
     #[test]
+    fn opencode_resumes_only_an_id_its_database_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = quark_harness::builtin()
+            .iter()
+            .find(|m| m.id == "opencode")
+            .unwrap();
+        assert!(m.launch.can_resume());
+        let t = Transcripts {
+            bob_db: dir.path().join("bob.db"),
+            opencode_db: dir.path().join("opencode.db"),
+            roots: SessionRoots::default(),
+        };
+        assert!(!t.session_exists(m, "ses_known"));
+        let con = rusqlite::Connection::open(&t.opencode_db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY); \
+             INSERT INTO session_v2 VALUES ('ses_known');",
+        )
+        .unwrap();
+        drop(con);
+        assert!(t.session_exists(m, "ses_known"));
+        assert!(!t.session_exists(m, "ses_missing"));
+        // Another harness never resumes by OpenCode's id.
+        let claude = quark_harness::builtin()
+            .iter()
+            .find(|m| m.id == "claude-code")
+            .unwrap();
+        assert!(!t.session_exists(claude, "ses_known"));
+    }
+
+    /// The agents Quark is built around: whichever one a worker runs on, it
+    /// gets the same from Quark. A new one goes here once it has all of it.
+    const MAIN_AGENTS: [&str; 6] = ["claude-code", "codex", "kiro", "bob", "antigravity", "pi"];
+
+    /// Everything a worker of `id` is started with: its command line, the
+    /// files written for it, and its harness's config under `home`.
+    fn wiring_of(id: &str, home: &std::path::Path, worktree: &std::path::Path) -> String {
+        let reg = quark_harness::ManifestRegistry::builtin();
+        let m = reg.get(id).unwrap();
+        let (project, task) = ("p".into(), "t1".into());
+        let urls = quark_supervisor::WorkerUrls {
+            base: "http://127.0.0.1:1/v1/worker".into(),
+        };
+        let none = BTreeMap::new();
+        let plan = quark_supervisor::launch::plan(&quark_supervisor::launch::Inputs {
+            manifest: m,
+            project: &project,
+            task: &task,
+            generation: "g1",
+            dir: std::path::Path::new("/state/g1"),
+            worktree,
+            brief: "Do it.",
+            memory: None,
+            model: None,
+            effort: None,
+            note: None,
+            steers: &[],
+            extra_env: &none,
+            inherited: &Default::default(),
+            config_unknown: false,
+            agent_session: None,
+            deployment_env: &none,
+            urls: Some(&urls),
+            token: Some("test-token"),
+            resume: false,
+        })
+        .unwrap();
+        quark_harness::prepare_folder(m, worktree, &plan.env, Some(home)).unwrap();
+        let mut out = plan.argv.join("\n");
+        for (_, text) in &plan.files {
+            out.push_str(text);
+        }
+        let mut dirs = vec![home.to_path_buf(), worktree.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    out.push_str(&std::fs::read_to_string(path).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_main_agents_workers_get_the_same_from_quark() {
+        for id in MAIN_AGENTS {
+            let home = tempfile::tempdir().unwrap();
+            let worktree = tempfile::tempdir().unwrap();
+            let wiring = wiring_of(id, home.path(), worktree.path());
+            // Quark's tools: by address, or by the variable it is in.
+            assert!(
+                wiring.contains("/v1/worker/mcp/t1/g1") || wiring.contains("QUARK_MCP_URL"),
+                "{id} workers get no Quark tools"
+            );
+            assert!(
+                wiring.contains("QUARK_HOOK_URL"),
+                "{id} workers never say when a turn ends"
+            );
+            let reg = quark_harness::ManifestRegistry::builtin();
+            let m = reg.get(id).unwrap();
+            assert!(
+                manifest_format(m).is_some() || id == "bob",
+                "Quark cannot read what {id} workers say"
+            );
+            assert!(
+                m.launch.can_resume(),
+                "{id} workers lose their conversation when restarted"
+            );
+            assert!(
+                !m.turn_signals.stall_patterns.is_empty(),
+                "Quark cannot see {id} workers stuck on a passing error"
+            );
+        }
+    }
+
+    #[test]
+    fn harness_configs_name_every_worker_tool() {
+        let tools = quark_worker::mcp::tools();
+        let names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, quark_harness::prepare::WORKER_TOOLS);
+    }
+
+    #[test]
     fn finds_a_bob_task_in_the_worktree() {
         let dir = tempfile::tempdir().unwrap();
         let bob = quark_harness::builtin()
@@ -306,6 +485,7 @@ mod tests {
         assert!(!bob.launch.resume.is_empty());
         let t = Transcripts {
             bob_db: dir.path().join("bob.db"),
+            opencode_db: dir.path().join("opencode.db"),
             roots: SessionRoots::default(),
         };
         let wt = dir.path().join("wt");
@@ -344,6 +524,7 @@ mod tests {
         let home = dir.path().join(".kiro");
         let t = Transcripts {
             bob_db: dir.path().join("bob.db"),
+            opencode_db: dir.path().join("opencode.db"),
             roots: SessionRoots {
                 kiro: vec![home.clone()],
                 ..Default::default()

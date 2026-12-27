@@ -14,15 +14,15 @@ use std::time::Duration;
 use common::{eventually, received, Env};
 use quark_core::fake::MemoryHosts;
 use quark_core::host::{Capacity, Health, Host, HostRegistry, Platform, RuntimeKind};
-use quark_core::ProjectId;
+use quark_core::{ProjectId, TaskId};
 use quark_dispatch::classify::{Answer, Classification};
 use quark_dispatch::{FixedQuota, Given, ProviderFamilies, Settings};
 use quark_harness::ManifestRegistry;
 use quark_sessions::pty::PtySupervisor;
 use quark_systems::{
     AgentConfig, CreateProject, DeliveryPolicy, DispatchStatus, EventType, ProjectStatus,
-    SwitchKind, SwitchState, TaskState, TerminalChunkKind, TerminalOutput, TranscriptEntry,
-    TranscriptRole,
+    SwitchKind, SwitchState, TaskKind, TaskState, TerminalChunkKind, TerminalOutput,
+    TranscriptEntry, TranscriptRole,
 };
 use quark_transcript::SessionRoots;
 use quarkd::accounts::{Accounts, StubQuota};
@@ -31,8 +31,8 @@ use quarkd::engine::native::NativeEngine;
 use quarkd::engine::native_dispatch_engine::{DispatchParts, NativeDispatch};
 use quarkd::engine::native_project::{ProjectSetup, WINDOW_PREFIX};
 use quarkd::engine::{
-    EngineAdapter, EngineError, NewTask, SourceRepo, StartOutcome, TaskControl, WorkspacePlan,
-    WorkspaceRef,
+    EngineAdapter, EngineError, NewTask, ReviewRequest, ReviewStage, ReviewerChoice, SourceRepo,
+    StartOutcome, TaskControl, WorkspacePlan, WorkspaceRef,
 };
 use quarkd::harness::HarnessRegistry;
 use quarkd::projector::Projector;
@@ -207,6 +207,7 @@ async fn unknown_tasks_and_unserved_operations_are_refused() {
         repo: None,
         agent: None,
         rule: None,
+        skill: None,
     };
     assert!(engine.start_task(&ws, &task).await.is_err());
     assert!(engine
@@ -282,6 +283,8 @@ async fn starts_tasks_through_native_dispatch() {
             families: ProviderFamilies::builtin(),
             settings: Settings::default(),
             pool: None,
+            hold: None,
+            pressure: None,
         },
         sup.clone(),
     )
@@ -319,6 +322,7 @@ async fn starts_tasks_through_native_dispatch() {
         repo: None,
         agent: None,
         rule: None,
+        skill: None,
     };
     let s = engine.start_task(&ws, &fix).await.unwrap();
     assert_eq!(s.task_id, "fix-the-parser");
@@ -358,6 +362,14 @@ async fn starts_tasks_through_native_dispatch() {
     assert_eq!(queued.state, TaskState::Queued);
     assert_eq!(queued.title, "Fix the parser");
 
+    // Only a skill Quark ships.
+    let unknown = NewTask {
+        skill: Some("fly".into()),
+        ..fix.clone()
+    };
+    let refused = engine.start_task(&ws, &unknown).await.unwrap_err();
+    assert!(refused.to_string().contains("create-verification"));
+
     // A pool with no accounts escalates; the coordinator's pick goes on.
     let pooled = NewTask {
         title: "Write docs".into(),
@@ -370,6 +382,7 @@ async fn starts_tasks_through_native_dispatch() {
             pool: Some("team".into()),
         }),
         rule: None,
+        skill: None,
     };
     let s3 = engine.start_task(&ws, &pooled).await.unwrap();
     assert!(
@@ -398,12 +411,93 @@ async fn starts_tasks_through_native_dispatch() {
     assert_eq!(r.status, DispatchStatus::NotConsulted);
     assert!(engine.choose_profile(&ws, "nope", &pick).await.is_err());
 
+    // Paused, a free host takes nothing, and the waiting tasks say why.
+    use quark_systems::QueueControls;
+    let paused = QueueControls {
+        paused: true,
+        max_workers: None,
+        ..QueueControls::default()
+    };
+    assert!(engine.set_queue(None, paused).await.unwrap());
+    let q = engine.queue(Some("p")).await.unwrap().unwrap();
+    assert!(q.paused && q.projects.is_empty());
+    assert_eq!((q.backlog.len(), q.backlog[71].waiting), (72, 2));
+
     // When the first task ends, the oldest waiting one takes the host.
     engine
         .control(&ws, "fix-the-parser", &TaskControl::Cancel)
         .await
         .unwrap();
     dispatch.place().await.unwrap();
+    assert!(sup.task(&"p".into(), &"fix-the-parser-2".into()).is_none());
+    let snap = engine.snapshot(&ws).await.unwrap();
+    let waits = snap.tasks.iter().find(|t| t.id == "fix-the-parser-2");
+    assert_eq!(
+        waits.unwrap().state_note.as_deref(),
+        Some("Dispatch is paused")
+    );
+    // A machine limit survives a pause and a resume that do not
+    // mention it, and an explicit null clears it.
+    assert!(engine
+        .set_queue(
+            None,
+            QueueControls {
+                machine_max_workers: Some(Some(2)),
+                ..QueueControls::default()
+            },
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        engine
+            .queue(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .machine_max_workers,
+        Some(2)
+    );
+    assert!(engine
+        .set_queue(
+            None,
+            QueueControls {
+                paused: true,
+                ..QueueControls::default()
+            },
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        engine
+            .queue(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .machine_max_workers,
+        Some(2)
+    );
+    assert!(engine
+        .set_queue(
+            None,
+            QueueControls {
+                machine_max_workers: Some(None),
+                ..QueueControls::default()
+            },
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        engine
+            .queue(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .machine_max_workers,
+        None
+    );
+
+    let resumed = QueueControls::default();
+    assert!(engine.set_queue(None, resumed).await.unwrap());
     assert!(sup.task(&"p".into(), &"fix-the-parser-2".into()).is_some());
     assert!(sup.task(&"p".into(), &"write-docs".into()).is_none());
     assert!(engine
@@ -416,6 +510,121 @@ async fn starts_tasks_through_native_dispatch() {
         )
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn a_reviewer_reads_the_pull_requests_branch_and_leaves_nothing_behind() {
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let hosts = Arc::new(MemoryHosts::default());
+    hosts
+        .register(Host {
+            capacity: Capacity {
+                max_workers: 4,
+                ..one_worker_host().capacity
+            },
+            ..one_worker_host()
+        })
+        .await
+        .unwrap();
+    let dispatch = NativeDispatch::open(
+        DispatchParts {
+            log: env.log(),
+            host: "h".into(),
+            hosts,
+            classifier: Arc::new(Given(Classification::Failed {
+                reason: "never asked".into(),
+            })),
+            quota: Arc::new(FixedQuota(Some(Default::default()))),
+            families: ProviderFamilies::builtin(),
+            settings: Settings::default(),
+            pool: None,
+            hold: None,
+            pressure: None,
+        },
+        sup.clone(),
+    )
+    .await
+    .unwrap();
+    let engine = NativeEngine::new(env.log(), sup.clone()).with_dispatch(dispatch);
+    let ws = ws(&env);
+    // The first agent that is not the author's has no account in its pool.
+    engine
+        .set_crew_dispatch(
+            &ws,
+            r#"{"rules":[],"default":[{"harness":"fake"},{"harness":"esc","pool":"none"},{"harness":"plain"}]}"#,
+        )
+        .await
+        .unwrap();
+    let p = ProjectId::from("p");
+    sup.spawn(env.request("ship")).await.unwrap();
+    common::git(&env.repo, &["branch", "feature"]);
+    common::git(&env.repo, &["checkout", "-q", "feature"]);
+    common::git(
+        &env.repo,
+        &["commit", "-q", "--allow-empty", "-m", "change"],
+    );
+    let head = sha(&env.repo, "feature");
+    common::git(&env.repo, &["checkout", "-q", "main"]);
+
+    let request = ReviewRequest {
+        title: "Review PR #1".into(),
+        brief: "Read the change.".into(),
+        branch: "feature".into(),
+        reviewer: ReviewerChoice::Any { cross_model: true },
+    };
+    let id = engine.start_review(&ws, "ship", &request).await.unwrap();
+    assert_eq!(id, "review.ship.1");
+    let (_, w) = sup.task(&p, &id.as_str().into()).unwrap();
+    assert_eq!(w.assignment.harness, "plain");
+    assert_eq!(sha(&w.worktree.unwrap().path, "HEAD"), head);
+    let task =
+        |snap: quarkd::engine::FleetSnapshot| snap.tasks.into_iter().find(|t| t.id == id).unwrap();
+    let snap = engine.snapshot(&ws).await.unwrap();
+    assert_eq!(task(snap).kind, Some(TaskKind::Review));
+    assert!(matches!(
+        engine.review(&ws, &id).await.unwrap(),
+        ReviewStage::Running { harness: Some(h), .. } if h == "plain"
+    ));
+
+    // It names a pull request in passing, then reports.
+    let status = w.current.unwrap().dir.join("status");
+    let report = r#"{"tool":"review","summary":"One bug.","findings":[{"severity":"blocking","path":"a","line":2,"message":"Off by one."}]}"#;
+    std::fs::write(
+        &status,
+        format!("working: reading https://github.com/o/r/pull/7\n{report}\n"),
+    )
+    .unwrap();
+    let mut done = None;
+    for _ in 0..100 {
+        sup.tick().await.unwrap();
+        if let ReviewStage::Done { review, .. } = engine.review(&ws, &id).await.unwrap() {
+            done = Some(review);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let review = done.expect("a review");
+    assert_eq!(review.findings[0].line, Some(2));
+    engine.end_review(&ws, &id).await.unwrap();
+    let t = task(engine.snapshot(&ws).await.unwrap());
+    assert_eq!((t.state.is_finished(), t.pull_request_url), (true, None));
+    assert!(t.terminal.is_none());
+
+    // The next review ends one still running.
+    let second = engine.start_review(&ws, "ship", &request).await.unwrap();
+    let third = engine.start_review(&ws, "ship", &request).await.unwrap();
+    assert_eq!(
+        (second.as_str(), third.as_str()),
+        ("review.ship.2", "review.ship.3")
+    );
+    assert!(matches!(
+        engine.review(&ws, &second).await.unwrap(),
+        ReviewStage::Failed(_)
+    ));
+    engine.end_review(&ws, &third).await.unwrap();
+    assert!(engine.end_review(&ws, "ship").await.is_err());
+    assert_eq!(state(&engine, &ws, "ship").await, TaskState::Running);
 }
 
 fn sha(dir: &std::path::Path, rev: &str) -> String {
@@ -509,6 +718,45 @@ async fn a_task_whose_pull_requests_all_closed_fails() {
     // Again: a no-op.
     engine.pull_requests_closed(&ws, "t1", &urls).await.unwrap();
     assert_eq!(state(&engine, &ws, "t1").await, TaskState::Failed);
+}
+
+/// A stray pull request that does not exist holds a task in review until
+/// the merge of its real one is reported (quark#687); then the task is done.
+#[tokio::test]
+async fn a_stray_pull_request_does_not_keep_a_merged_task_open() {
+    use quark_verify::{FakeForge, PullHead, PullState};
+
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let forge = Arc::new(FakeForge::new());
+    let engine = NativeEngine::with_forge(env.log(), sup.clone(), forge.clone());
+    let ws = ws(&env);
+    sup.spawn(env.request("t1")).await.unwrap();
+    let stray = "https://github.com/o/r/pull/226";
+    let (p, t) = (ProjectId::from(ws.project_id.as_str()), TaskId::from("t1"));
+    assert!(sup.record_pull_request(&p, &t, stray).await.unwrap());
+    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    eventually("review", async || {
+        state(&engine, &ws, "t1").await == TaskState::InReview
+    })
+    .await;
+    forge.set_pull(
+        "o/r",
+        7,
+        PullHead {
+            sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            branch: "quark/t1".into(),
+            base: "main".into(),
+            state: PullState::Merged,
+        },
+    );
+    let url = "https://github.com/o/r/pull/7";
+    // The stray cannot be read: it may exist, so the task waits.
+    engine.pull_request_merged(&ws, "t1", url).await.unwrap();
+    assert_eq!(state(&engine, &ws, "t1").await, TaskState::InReview);
+    forge.set_no_pull("o/r", 226);
+    engine.pull_request_merged(&ws, "t1", url).await.unwrap();
+    assert_eq!(state(&engine, &ws, "t1").await, TaskState::Done);
 }
 
 /// A cancelled task's pull request is not stranded: a person can still
@@ -642,6 +890,34 @@ async fn merges_through_the_gates_and_the_guard_then_lands_the_task() {
         .merge_pull_request(&ws, "t1", "https://github.com/o/r/pull/8", None)
         .await;
     assert!(other.is_err());
+
+    // A round of the review loop runs the gates on the head and nothing else.
+    let round = |sha: &str| quarkd::engine::HeadToVerify {
+        url: url.into(),
+        repo: "o/r".into(),
+        sha: sha.into(),
+        branch: "quark/t1".into(),
+        base: "main".into(),
+    };
+    let e = engine.verify_head(&ws, "t1", &round(&head)).await.unwrap();
+    let e = e.expect("the repo declares gates");
+    assert_eq!(
+        (e.state, e.head_sha.as_deref()),
+        (GateState::Passed, Some(head.as_str()))
+    );
+    assert_eq!(
+        engine.gate_evidence(&ws, "t1").await.unwrap(),
+        Some(e.clone())
+    );
+    let log = &e.gates[0].cases[0].artifacts[0].id;
+    assert!(log.starts_with("round/logs/"), "{log}");
+    assert!(engine.gate_artifact(&ws, "t1", log).unwrap().is_file());
+    assert!(engine
+        .verify_head(&ws, "t1", &round(&"0".repeat(40)))
+        .await
+        .is_err());
+    assert!(forge.merges().is_empty());
+    assert_eq!(state(&engine, &ws, "t1").await, TaskState::InReview);
 
     // Its checks are still running: refused, but the gates ran and passed.
     forge.set_checks(
@@ -1581,4 +1857,299 @@ async fn reports_unhealthy_workers_and_unanswered_steers() {
         engine.messages(&ws, "nope").await,
         Err(EngineError::TaskNotFound(_))
     ));
+}
+
+/// A number in a message is looked up on the forge (quark#687): one from the
+/// task's own work is recorded, one it only refers to is not, and a `done`
+/// that opens with one is taken at its word if it exists.
+#[tokio::test]
+async fn a_pull_request_given_by_number_is_looked_up() {
+    use quarkd::forge::{ForgePr, StubForge};
+    use quarkd::pr_discovery::PrLookup;
+
+    let env = Env::new();
+    let origin = "https://github.com/o/r";
+    common::git(&env.repo, &["remote", "add", "origin", origin]);
+    let url = |n: u32| format!("{origin}/pull/{n}");
+    let forge = Arc::new(StubForge::new());
+    let pr = |n: u32, branch: &str, sha: &str| {
+        let pr = ForgePr {
+            title: String::new(),
+            body: String::new(),
+            author: None,
+            state: quark_systems::PullRequestState::Open,
+            head_ref: Some(branch.into()),
+            base_ref: Some("main".into()),
+            head_sha: Some(sha.into()),
+            mergeable: quark_systems::Mergeability::Mergeable,
+            review_decision: quark_systems::ReviewDecision::None,
+            additions: None,
+            deletions: None,
+            changed_files: None,
+            opened_at: None,
+            updated_at: None,
+            merged_at: None,
+            closed_at: None,
+            checks: vec![],
+            reviews: vec![],
+            comments: None,
+            default_branch: None,
+        };
+        forge.set(&url(n), pr);
+    };
+    let sup = Arc::new(
+        env.supervisor(Arc::new(PtySupervisor::new()))
+            .await
+            .with_pull_request_lookup(Arc::new(PrLookup::new(forge.clone()))),
+    );
+    // Reports `lines` as `task`'s worker and returns the task.
+    let report = async |task: &str, lines: &str| {
+        let (p, t) = (ProjectId::from("p"), TaskId::from(task));
+        if sup.task(&p, &t).is_none() {
+            sup.spawn(env.request(task)).await.unwrap();
+        }
+        let g = sup.task(&p, &t).unwrap().1.current.unwrap();
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(g.dir.join("status"))
+            .unwrap();
+        writeln!(f, "{lines}").unwrap();
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0
+    };
+
+    // Its own, by branch, mid-task; 226 exists but is other work, and 45 is
+    // an issue.
+    pr(100, "quark/t1", "a1");
+    pr(226, "someone/tooling", "b1");
+    forge.set_missing(&url(45), true);
+    let r = report("t1", "working: opened PR #100 for #45, built on PR #226").await;
+    assert_eq!(r.state, TaskState::Running);
+    assert_eq!(r.pull_requests, [url(100)]);
+    let r = report("t1", "blocked: PR #226 must land first").await;
+    assert_eq!(r.pull_requests, [url(100)]);
+
+    // `done: PR100` exists: the task goes to review on it, whoever's it is.
+    let r = report("t2", "done: PR226").await;
+    assert_eq!(r.state, TaskState::InReview);
+    assert_eq!(r.pull_requests, [url(226)]);
+
+    // Pushed under another name: its head is a commit made here.
+    let (p, t3) = (ProjectId::from("p"), TaskId::from("t3"));
+    sup.spawn(env.request("t3")).await.unwrap();
+    let wt = sup.task(&p, &t3).unwrap().1.worktree.unwrap().path;
+    std::fs::write(wt.join("file.txt"), "x").unwrap();
+    common::git(&wt, &["add", "."]);
+    common::git(&wt, &["commit", "-qm", "x"]);
+    let sha = common::git(&wt, &["rev-parse", "HEAD"]);
+    pr(103, "feature/x", sha.trim());
+    let r = report("t3", "done: all green, see PR #103").await;
+    assert_eq!(r.pull_requests, [url(103)]);
+
+    // No such pull request: found by its branch instead.
+    forge.set_missing(&url(999), true);
+    forge.set_branch_pull_requests(origin, "quark/t4", &[&url(104)]);
+    let r = report("t4", "done: PR #999").await;
+    assert_eq!(r.state, TaskState::InReview);
+    assert_eq!(r.pull_requests, [url(104)]);
+
+    // Nothing holds up: done, with no stray entry.
+    let r = report("t5", "done: pinned in PR #226 and PR #999").await;
+    assert_eq!(r.state, TaskState::Done);
+    assert!(r.pull_requests.is_empty());
+
+    // The forge does not answer: a stated result is kept, not a mention.
+    let r = report("t6", "done: PR #500").await;
+    assert_eq!(r.pull_requests, [url(500)]);
+    let r = report("t7", "done: follows PR #500").await;
+    assert_eq!(r.state, TaskState::Done);
+
+    // The done tool's field, given a number.
+    let r = report(
+        "t8",
+        r##"{"tool":"done","summary":"shipped","pull_request":"#226"}"##,
+    )
+    .await;
+    assert_eq!(r.pull_requests, [url(226)]);
+}
+
+#[tokio::test]
+async fn a_worker_can_answer_only_while_it_can_still_work() {
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let engine = NativeEngine::new(env.log(), sup.clone());
+    let ws = ws(&env);
+    let project = ProjectId::from("p");
+    let task = TaskId::from("t1");
+
+    sup.spawn(env.request("t1")).await.unwrap();
+    engine
+        .send_message(&ws, "t1", "fix the essential thing")
+        .await
+        .unwrap();
+    assert!(engine.worker_can_answer(&ws, "t1").await.unwrap());
+    assert_eq!(engine.messages(&ws, "t1").await.unwrap().len(), 1);
+
+    // Finished: the steer stays listed, but nothing can answer it.
+    sup.complete(&project, &task).await.unwrap();
+    eventually("finished", async || {
+        !engine.worker_can_answer(&ws, "t1").await.unwrap()
+    })
+    .await;
+    assert_eq!(engine.messages(&ws, "t1").await.unwrap().len(), 1);
+
+    // A replacement can answer again.
+    sup.relaunch(&project, &task, quark_supervisor::Relaunch::default())
+        .await
+        .unwrap();
+    eventually("relaunched", async || {
+        engine.worker_can_answer(&ws, "t1").await.unwrap()
+    })
+    .await;
+
+    // Failed: same as finished. (The exited-but-awaiting-recovery
+    // window is covered by `can_answer`'s unit test: recovery runs
+    // inside one tick, and a crash within the fast-exit window fails
+    // outright.)
+    sup.fail(&project, &task, "boom").await.unwrap();
+    eventually("failed", async || {
+        !engine.worker_can_answer(&ws, "t1").await.unwrap()
+    })
+    .await;
+}
+
+/// The queue limits over HTTP with real JSON bodies: an absent field
+/// keeps the stored limit, `null` clears it — for the machine limit
+/// and for a Project's `max_workers`.
+#[tokio::test]
+async fn queue_limits_over_http_keep_absent_and_clear_on_null() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use quarkd::api::{self, AppState};
+    use quarkd::store::Store;
+    use tower::ServiceExt;
+
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let hosts = Arc::new(MemoryHosts::default());
+    hosts.register(one_worker_host()).await.unwrap();
+    let dispatch = NativeDispatch::open(
+        DispatchParts {
+            log: env.log(),
+            host: "h".into(),
+            hosts,
+            classifier: Arc::new(Given(Classification::Failed {
+                reason: "never asked".into(),
+            })),
+            quota: Arc::new(FixedQuota(Some(Default::default()))),
+            families: ProviderFamilies::builtin(),
+            settings: Settings::default(),
+            pool: None,
+            hold: None,
+            pressure: None,
+        },
+        sup.clone(),
+    )
+    .await
+    .unwrap();
+    let engine: Arc<dyn quarkd::engine::EngineAdapter> =
+        Arc::new(NativeEngine::new(env.log(), sup.clone()).with_dispatch(dispatch));
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Quark".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let app = api::router(AppState {
+        store: store.clone(),
+        engine: engine.clone(),
+        harnesses: Arc::new(HarnessRegistry::new(
+            quarkd::harness::builtin(),
+            Default::default(),
+        )),
+        accounts: Arc::new(Accounts::new(
+            store.clone(),
+            Arc::new(HarnessRegistry::new(
+                quarkd::harness::builtin(),
+                Default::default(),
+            )),
+            Arc::new(StubQuota::new()),
+            &["CLAUDE_CONFIG_DIR"],
+        )),
+        sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
+        layout: Layout::new(home.path()),
+        chat: Arc::new(RecordingInput::new()),
+        forge: Arc::new(quarkd::forge::StubForge::new()),
+        events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+        triggers: None,
+        compaction: Default::default(),
+        beads: Default::default(),
+        coordinator: None,
+        side_chats: None,
+        pushes: false,
+    });
+    async fn put(app: &axum::Router, uri: String, body: serde_json::Value) -> serde_json::Value {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    }
+
+    // Machine limit: set, keep on an absent field, clear on null.
+    let q = put(
+        &app,
+        "/v1/dispatch/queue".into(),
+        serde_json::json!({"paused": false, "machine_max_workers": 2}),
+    )
+    .await;
+    assert_eq!(q["machine_max_workers"], 2);
+    let q = put(
+        &app,
+        "/v1/dispatch/queue".into(),
+        serde_json::json!({"paused": true}),
+    )
+    .await;
+    assert_eq!(q["machine_max_workers"], 2);
+    let q = put(
+        &app,
+        "/v1/dispatch/queue".into(),
+        serde_json::json!({"paused": true, "machine_max_workers": null}),
+    )
+    .await;
+    assert!(q["machine_max_workers"].is_null());
+
+    // Project limit: same through its endpoint.
+    let uri = format!("/v1/projects/{}/dispatch/queue", project.id);
+    let q = put(
+        &app,
+        uri.clone(),
+        serde_json::json!({"paused": false, "max_workers": 2}),
+    )
+    .await;
+    assert_eq!(q["projects"][0]["max_workers"], 2);
+    let q = put(&app, uri.clone(), serde_json::json!({"paused": true})).await;
+    assert_eq!(q["projects"][0]["max_workers"], 2);
+    let q = put(
+        &app,
+        uri,
+        serde_json::json!({"paused": true, "max_workers": null}),
+    )
+    .await;
+    assert!(q["projects"][0]["max_workers"].is_null());
 }

@@ -1,0 +1,13 @@
+<!-- @dsCard group="Agent work" height=110 subtitle="A night of work" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>EventSpark preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { maxWidth: '480px' } }, h(Q.EventSpark, { label: '38 events, 1 needed you, 1 failed', from: '9:40 PM', to: '7:55 AM',
+    bars: [0, 1, 2, 1, 0, 3, 5, 2, 1, 0, 0, 1, 2, 4, 6, 3, 1, 0, 0, 1, 0, 0, 1, 3].map(function (n, i) { return { n: n, state: i === 6 ? 'needs' : i === 14 ? 'failed' : undefined }; }) })));
+</script>
+</body>
+</html>

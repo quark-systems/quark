@@ -14,7 +14,8 @@
 
 use quark_core::{Event, Seq, TaskId};
 use quark_triggers::away::AwayState;
-use quark_triggers::Occasion;
+use quark_triggers::channel::{ChannelEvent, PREFIX as CHANNEL};
+use quark_triggers::{Inbound, Occasion};
 use serde::{Deserialize, Serialize};
 
 use crate::events::{CoordinatorEvent, PREFIX};
@@ -55,6 +56,9 @@ pub enum Need {
     /// A stacked pull request's base pull request was closed without
     /// merging: rebase, retarget or close the one above is a judgment call.
     BaseClosed,
+    /// An automatic merge waited on an unanswered message or unpushed
+    /// commits, or landed with some left.
+    MergeHeld,
     /// An occasion a Project's away policy routes to the coordinator
     /// although the default does not (progress, paused, stale, a rule that
     /// fired).
@@ -93,6 +97,7 @@ impl Need {
             Need::Merged => "merged",
             Need::Stranded => "not landed",
             Need::BaseClosed => "base closed",
+            Need::MergeHeld => "merge held",
             Need::Policy => "policy",
         }
     }
@@ -114,6 +119,9 @@ pub struct WakeItem {
 
 /// The wake item `e` becomes, or `None` when it needs no judgment.
 pub fn judgment(e: &Event, away: &AwayState) -> Option<WakeItem> {
+    if e.task.as_ref().is_some_and(|t| t.is_review()) {
+        return None;
+    }
     let task_prefix = e
         .task
         .as_ref()
@@ -136,6 +144,12 @@ pub fn judgment(e: &Event, away: &AwayState) -> Option<WakeItem> {
         let key = match (need, &e.task, ask_key(e)) {
             (Need::Decision, Some(task), Some(k)) => format!("ask:{task}:{k}"),
             _ => by_event(),
+        };
+        // An occasion's summary is one short line, for digests. The wake is
+        // the only place the coordinator reads a message, so it gets all of it.
+        let summary = match inbound(e) {
+            Some(m) => format!("{} from {}: {}", m.channel, m.from, m.body.trim()),
+            None => summary,
         };
         return Some(item(need, summary, key));
     }
@@ -248,6 +262,33 @@ pub fn judgment(e: &Event, away: &AwayState) -> Option<WakeItem> {
             by_event(),
         ));
     }
+    // `quark_verify::kinds::MERGE_HELD`: standing approval held an
+    // automatic merge, or one landed with work left. The reason names
+    // the unanswered messages and unpushed commits.
+    if kind == "verify.merge_held" {
+        let field = |name: &str| {
+            e.payload
+                .get(name)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let (pr, reason) = (field("pull_request"), field("reason"));
+        // A merge that already landed is not held: it landed with work
+        // left, or its leftovers could no longer be told.
+        let need = if reason.starts_with(&format!("{pr} merged"))
+            || reason.starts_with(&format!("{pr} landed"))
+        {
+            Need::Merged
+        } else {
+            Need::MergeHeld
+        };
+        return Some(item(
+            need,
+            format!("{task_prefix}{reason} ({pr})"),
+            by_event(),
+        ));
+    }
     if e.kind.prefix() == PREFIX {
         return match e.decode::<CoordinatorEvent>() {
             Ok(CoordinatorEvent::Requested { note, by }) => Some(item(
@@ -285,6 +326,17 @@ pub fn judgment(e: &Event, away: &AwayState) -> Option<WakeItem> {
     None
 }
 
+/// The channel message `e` brought, when it brought one.
+fn inbound(e: &Event) -> Option<Inbound> {
+    if e.kind.prefix() != CHANNEL {
+        return None;
+    }
+    match e.decode::<ChannelEvent>().ok()? {
+        ChannelEvent::Received { message } => Some(message),
+        ChannelEvent::Acked { .. } => None,
+    }
+}
+
 /// The key a worker's question is asked under, when it has one.
 fn ask_key(e: &Event) -> Option<String> {
     let p = &e.payload;
@@ -320,6 +372,7 @@ mod tests {
             generation: "g1".into(),
             via: Transport::Mcp,
             message,
+            file: None,
         };
         ev(
             seq,
@@ -410,6 +463,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(blocked.need, Need::Blocked);
+    }
+
+    #[test]
+    fn a_message_reaches_the_coordinator_whole() {
+        let body = format!(
+            "From Tempo, your program office:\nSend a status with report_status.\n\n{}",
+            "What is blocked, and on what? ".repeat(20)
+        );
+        let received = ChannelEvent::Received {
+            message: Inbound::note("Tempo", body.clone()),
+        };
+        let e = ev(
+            1,
+            None,
+            received.kind().as_str(),
+            serde_json::to_value(&received).unwrap(),
+        );
+        let got = judgment(&e, &AwayState::default()).unwrap();
+        assert_eq!(got.need, Need::Inbound);
+        assert_eq!(got.summary, format!("inbox from Tempo: {}", body.trim()));
     }
 
     #[test]
@@ -552,6 +625,41 @@ mod tests {
             m.summary
         );
         assert!(m.summary.contains("or close it"), "{}", m.summary);
+    }
+
+    #[test]
+    fn a_held_automatic_merge_wakes_with_what_holds_it() {
+        let m = judgment(
+            &ev(
+                12,
+                Some("t1"),
+                "verify.merge_held",
+                json!({"pull_request": "https://x/pr/3", "reason": "automatic merge of https://x/pr/3 is held: a message the worker has not answered: fix it"}),
+            ),
+            &AwayState::default(),
+        )
+        .unwrap();
+        assert_eq!(m.need, Need::MergeHeld);
+        assert!(
+            m.summary.contains("a message the worker has not answered"),
+            "{}",
+            m.summary
+        );
+    }
+
+    #[test]
+    fn a_merge_that_landed_with_leftovers_is_not_a_held_merge() {
+        let m = judgment(
+            &ev(
+                13,
+                Some("t1"),
+                "verify.merge_held",
+                json!({"pull_request": "https://x/pr/3", "reason": "https://x/pr/3 merged with 1 still left: a message the worker has not answered: fix it"}),
+            ),
+            &AwayState::default(),
+        )
+        .unwrap();
+        assert_eq!(m.need, Need::Merged);
     }
 
     #[test]

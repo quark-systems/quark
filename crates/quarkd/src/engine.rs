@@ -28,9 +28,14 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use quark_systems::{
     AgentConfig, DeliveryPolicy, DispatchCandidate, DispatchChoice, DispatchRule, DispatchStatus,
-    Evidence, MergeMethod, TaskKind, TaskState,
+    Evidence, GateState, MergeMethod, TaskKind, TaskMessage, TaskState,
 };
 use serde::{Deserialize, Serialize};
+
+/// What a worker's worktree holds past a pull request's head, read by
+/// [`quark_worktree::checks::local_work_in`] here and by the relay on a
+/// worker host.
+pub use quark_worktree::checks::LocalWork;
 
 /// Addresses one engine workspace (a Project's home). Location-neutral so a
 /// cloud runtime can become another kind of location later.
@@ -84,6 +89,16 @@ pub struct EngineTask {
     /// is an earlier task's.
     #[serde(skip)]
     pub worktree_at: Option<std::time::SystemTime>,
+    /// The agent's own id for its current worker's conversation, when Quark
+    /// chose it (`Generation::agent_session`): what tells it from the others
+    /// in the same folder.
+    #[serde(skip)]
+    pub agent_session: Option<String>,
+    /// Whether the current generation has exited, so nothing more can be
+    /// written to its conversation. Its transcript is read with that, to
+    /// drain what it left half-written.
+    #[serde(skip)]
+    pub session_ended: bool,
     /// The worker host the task runs on; `None` for this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -92,6 +107,12 @@ pub struct EngineTask {
     /// the engine does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unhealthy: Option<String>,
+    /// Non-fatal launch warnings for the current worker, such as a
+    /// harness that may stop to ask before work outside its worktree,
+    /// a prepare being retried, or OpenCode without Quark's tools.
+    /// Empty while the launch had none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<quark_systems::TaskWarning>,
     /// When the newest steering message the current worker got was
     /// delivered, while the worker has not answered it.
     #[serde(skip)]
@@ -147,6 +168,10 @@ pub struct EngineResolution {
     /// Why the classifier's answer was not used and the default rule was
     /// resolved instead (`on_failure: default`), when that happened.
     pub fallback: Option<String>,
+    /// How the chosen candidate was picked, e.g. which earlier candidates
+    /// were passed over and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<String>,
     /// Whether the classifier answered, and what it answered.
     pub classifier_consulted: bool,
     pub classifier_model: Option<String>,
@@ -254,6 +279,10 @@ pub struct NewTask {
     /// Ignored when `agent` is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// A skill Quark ships ([`quark_supervisor::skills`]) that the worker
+    /// follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
 }
 
 /// Where a task the engine was asked to start stands.
@@ -293,13 +322,27 @@ pub enum EngineError {
     TaskNotFound(String),
     #[error("engine command failed: {0}")]
     Command(String),
+    /// The worker's host is out of reach (asleep, or its link is down); the
+    /// same call can go through once it connects.
+    #[error("{0}")]
+    Unreachable(String),
+    /// A worker host could not be asked about its worktree at all (asleep,
+    /// an older relay, a lost link, or git could not say) and no kept
+    /// answer for this head exists. Kept apart from every other failure:
+    /// a merge hold for this reason is bounded, not held for good.
+    #[error("worker host could not be asked: {0}")]
+    HostUnasked(String),
     /// The guarded merge refused a pull request, with the reason a person
     /// reads. `retry` says the same merge can go through later with no one
     /// acting on the pull request: its rebased head waits for checks, its
     /// checks are still running, main moved under the gates, or a forge read
     /// failed.
     #[error("engine command failed: merge refused: {reason}")]
-    MergeRefused { reason: String, retry: bool },
+    MergeRefused {
+        reason: String,
+        retry: bool,
+        cause: quark_verify::RefusalCause,
+    },
     #[error("could not parse engine output: {0}")]
     Parse(String),
     #[error(transparent)]
@@ -308,6 +351,63 @@ pub enum EngineError {
 
 /// Read access to engine workspaces. Implementations must be cheap to call on
 /// a short timer; the daemon diffs successive results itself.
+/// A pull request's head for [`EngineAdapter::verify_head`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadToVerify {
+    pub url: String,
+    /// `owner/name` on the forge.
+    pub repo: String,
+    pub sha: String,
+    pub branch: String,
+    pub base: String,
+}
+
+/// A review of a task's pull request, for [`EngineAdapter::start_review`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewRequest {
+    pub title: String,
+    pub brief: String,
+    /// The pull request's branch: the reviewer's worktree starts there.
+    pub branch: String,
+    pub reviewer: ReviewerChoice,
+}
+
+/// Who reviews.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewerChoice {
+    Agent(AgentConfig),
+    /// One of the Project's own agents. `cross_model` prefers another
+    /// harness than the author's, then another model.
+    Any {
+        cross_model: bool,
+    },
+}
+
+/// What a reviewer said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Review {
+    pub summary: String,
+    pub findings: Vec<quark_core::Finding>,
+    pub features: Vec<quark_core::FeatureResult>,
+}
+
+/// Where a review stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewStage {
+    /// With no harness, it waits for a host.
+    Running {
+        harness: Option<String>,
+        model: Option<String>,
+    },
+    Done {
+        review: Review,
+        harness: String,
+        model: Option<String>,
+    },
+    /// It ended with no review; why.
+    Failed(String),
+}
+
 #[async_trait]
 pub trait EngineAdapter: Send + Sync {
     /// Short name reported by `GET /v1/health`.
@@ -361,6 +461,18 @@ pub trait EngineAdapter: Send + Sync {
         self.send_message(ws, task_id, text).await
     }
 
+    /// Whether `task_id`'s worker can still answer a steering message:
+    /// running, in review with a live session, or parked and wakeable.
+    /// A finished, failed or replaced worker cannot answer, however
+    /// many steers the engine still lists for it.
+    async fn worker_can_answer(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+    ) -> Result<bool, EngineError> {
+        Ok(true)
+    }
+
     /// The steering messages sent to a task's worker, oldest first, with
     /// whether the worker acknowledged each. Empty when the engine does not
     /// track them.
@@ -370,6 +482,45 @@ pub trait EngineAdapter: Send + Sync {
         _task_id: &str,
     ) -> Result<Vec<quark_systems::TaskMessage>, EngineError> {
         Ok(Vec::new())
+    }
+
+    /// Take back a steering message no worker has received yet.
+    async fn withdraw_message(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _message_id: &str,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::Invalid(
+            "this engine cannot take a message back".into(),
+        ))
+    }
+
+    /// Whether dispatch is paused, each Project's limits, and how many
+    /// tasks waited for a worker lately, for one Project or all of them.
+    /// `None` when the engine keeps no queue.
+    async fn queue(
+        &self,
+        _project_id: Option<&str>,
+    ) -> Result<Option<quark_systems::DispatchQueue>, EngineError> {
+        Ok(None)
+    }
+
+    /// Pause or resume dispatch for one Project, or for all of them when
+    /// `project_id` is `None`, and set how many workers the Project runs at
+    /// once. `Ok(false)` when the engine keeps no queue.
+    async fn set_queue(
+        &self,
+        _project_id: Option<&str>,
+        _controls: quark_systems::QueueControls,
+    ) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+
+    /// Lift the machine-overload hold for a while, at a person's
+    /// say-so. `Ok(false)` when the engine keeps no queue.
+    async fn start_anyway(&self) -> Result<bool, EngineError> {
+        Ok(false)
     }
 
     /// The task's worker cannot work until a person acts: its agent's
@@ -437,6 +588,34 @@ pub trait EngineAdapter: Send + Sync {
         method: Option<MergeMethod>,
     ) -> Result<(), EngineError>;
 
+    /// [`EngineAdapter::merge_pull_request`] with the Project's re-check
+    /// setting: `same_files` may merge a head behind its base on the checks
+    /// it already passed when the base changed no file it changes.
+    async fn merge_pull_request_with_recheck(
+        &self,
+        ws: &WorkspaceRef,
+        task_id: &str,
+        url: &str,
+        method: Option<MergeMethod>,
+        _recheck: quark_systems::MergeRecheck,
+        _exempt: &[String],
+    ) -> Result<(), EngineError> {
+        self.merge_pull_request(ws, task_id, url, method).await
+    }
+
+    /// [`EngineAdapter::merge_untasked_pull_request`] with the Project's
+    /// re-check setting.
+    async fn merge_untasked_pull_request_with_recheck(
+        &self,
+        ws: &WorkspaceRef,
+        url: &str,
+        method: Option<MergeMethod>,
+        _recheck: quark_systems::MergeRecheck,
+        _exempt: &[String],
+    ) -> Result<(), EngineError> {
+        self.merge_untasked_pull_request(ws, url, method).await
+    }
+
     /// Merge the pull request at `url`, one no task owns (the workspace's
     /// coordinator opened it itself), through the same guarded merge. `Ok`
     /// and errors as for [`EngineAdapter::merge_pull_request`].
@@ -451,6 +630,23 @@ pub trait EngineAdapter: Send + Sync {
         ))
     }
 
+    /// Whether `repo`'s `base` branch may be merged into without a full
+    /// merge try: its newest checks pass, or a person overrode the
+    /// red-main guardrail. Reads only the base branch's tip and checks,
+    /// through the guard, so no fetch, gates or push is spent asking.
+    /// An unreadable base answers `false`, as does an engine with no
+    /// guard to ask. Standing approval asks this before retrying a head
+    /// refused only because its base was failing, never before a head's
+    /// first try.
+    async fn base_clear(
+        &self,
+        _project_id: &str,
+        _repo: &str,
+        _base: &str,
+    ) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+
     /// The forge reports the pull request at `url`, which `task_id` opened,
     /// merged outside the engine's guarded merge: by a person on the forge,
     /// or by the worker itself. The engine marks the task landed and tells
@@ -461,6 +657,61 @@ pub trait EngineAdapter: Send + Sync {
         _ws: &WorkspaceRef,
         _task_id: &str,
         _url: &str,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    /// As [`EngineAdapter::pull_request_merged`], but `left` names what the
+    /// merge left behind: messages the worker had not answered and commits
+    /// not in the merged head. The engine keeps the task's worker and branch
+    /// so the leftovers can still be made, and tells the coordinator what
+    /// was left. Empty `left` behaves as [`EngineAdapter::pull_request_merged`].
+    async fn pull_request_merged_with_left(
+        &self,
+        ws: &WorkspaceRef,
+        task_id: &str,
+        url: &str,
+        _left: &[String],
+    ) -> Result<(), EngineError> {
+        self.pull_request_merged(ws, task_id, url).await
+    }
+
+    /// What `task`'s worktree holds past the pull request's `head_sha`:
+    /// commits whose content is not on the head, whether the tree is
+    /// dirty, and whether either could not be told.
+    async fn local_work(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _head_sha: &str,
+        _query: &quark_worktree::checks::LocalWorkQuery,
+    ) -> Result<LocalWork, EngineError> {
+        Ok(LocalWork::default())
+    }
+
+    /// Ask a worker host about `head_sha` while it is connected, to keep
+    /// an answer for when it goes to sleep before checks turn green.
+    /// No-op for local workers. `Ok(None)` when the host is not
+    /// connected or could not be asked; the caller ignores errors too.
+    async fn warm_host_local_work(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _head_sha: &str,
+        _query: &quark_worktree::checks::LocalWorkQuery,
+    ) -> Result<Option<LocalWork>, EngineError> {
+        Ok(None)
+    }
+
+    /// Standing approval held an automatic merge of `url`: tell the
+    /// coordinator `reason` once. A person's own Merge click never calls
+    /// this. Called once per hold, by the PR center.
+    async fn merge_held(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _url: &str,
+        _reason: &str,
     ) -> Result<(), EngineError> {
         Ok(())
     }
@@ -521,6 +772,18 @@ pub trait EngineAdapter: Send + Sync {
         Ok(())
     }
 
+    /// Take `url` off `task_id`'s pull requests, for good: it was never the
+    /// task's, or does not exist. A task in review with none left completes.
+    /// Repeating it, or a task the engine no longer has, is a no-op.
+    async fn remove_pull_request(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _url: &str,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+
     /// Set whether green pull requests for the workspace's `repos` merge
     /// without asking a person (standing approval).
     async fn set_standing_approval(
@@ -529,6 +792,57 @@ pub trait EngineAdapter: Send + Sync {
         repos: &[String],
         on: bool,
     ) -> Result<(), EngineError>;
+
+    /// Run the gates of the task's repo on exactly `head`, with no rebase
+    /// and no merge. The result replaces [`EngineAdapter::gate_evidence`]
+    /// and is `None` when the repo declares no gates.
+    async fn verify_head(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _head: &HeadToVerify,
+    ) -> Result<Option<Evidence>, EngineError> {
+        Err(EngineError::Invalid(
+            "this engine cannot run a repo's gates".into(),
+        ))
+    }
+
+    /// Start an agent that reviews `task_id`'s pull request, ending any
+    /// earlier review of it still running. Returns the review task's id.
+    async fn start_review(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _request: &ReviewRequest,
+    ) -> Result<String, EngineError> {
+        Err(EngineError::Invalid(
+            "this engine cannot start a reviewer".into(),
+        ))
+    }
+
+    /// Where the review task `review` stands.
+    async fn review(&self, _ws: &WorkspaceRef, review: &str) -> Result<ReviewStage, EngineError> {
+        Err(EngineError::TaskNotFound(review.into()))
+    }
+
+    /// Stop the review task `review` and give its worktree back, with
+    /// whatever the reviewer left in it. Done already is fine.
+    async fn end_review(&self, _ws: &WorkspaceRef, _review: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    /// Adds `gate` to the task's evidence for `head`, replacing an earlier
+    /// one of its kind, and keeps its `files` by artifact id.
+    async fn keep_evidence(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _head: &str,
+        _gate: quark_systems::Gate,
+        _files: Vec<(String, Vec<u8>)>,
+    ) -> Result<Evidence, EngineError> {
+        Err(EngineError::Invalid("this engine keeps no evidence".into()))
+    }
 
     /// The task's verification gate results, if its gates have run. Each
     /// artifact's `id` is its path relative to the task's gate directory and
@@ -807,6 +1121,32 @@ pub fn listed_artifact(e: &Evidence, path: &str) -> Result<(), EngineError> {
     }
 }
 
+/// Evidence for `head` with no gates yet.
+pub fn new_evidence(head: &str) -> Evidence {
+    Evidence {
+        head_sha: Some(head.into()),
+        state: GateState::Passed,
+        stale: false,
+        started_at: None,
+        completed_at: None,
+        gates: Vec::new(),
+    }
+}
+
+/// Puts `gate` in `e`, in place of an earlier one of its kind. A failed gate
+/// fails the whole.
+pub fn add_gate(e: &mut Evidence, gate: quark_systems::Gate) {
+    if gate.state == GateState::Failed {
+        e.state = GateState::Failed;
+    }
+    if e.started_at.is_none() {
+        e.started_at = gate.started_at.clone();
+    }
+    e.completed_at = gate.completed_at.clone().or(e.completed_at.take());
+    e.gates.retain(|g| g.kind != gate.kind);
+    e.gates.push(gate);
+}
+
 /// The stub carries every built-in harness's account variable.
 const STUB_ACCOUNT_ENVS: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
@@ -868,15 +1208,28 @@ pub enum StubWrite {
         task_id: String,
         url: String,
         method: Option<MergeMethod>,
+        recheck: quark_systems::MergeRecheck,
+        exempt: Vec<String>,
     },
     MergeUntaskedPullRequest {
         project_id: String,
         url: String,
         method: Option<MergeMethod>,
+        recheck: quark_systems::MergeRecheck,
+        exempt: Vec<String>,
     },
     PullRequestMerged {
         task_id: String,
         url: String,
+        /// What was still unanswered or unpushed when it landed; empty
+        /// when nothing was left.
+        left: Vec<String>,
+    },
+    /// An automatic merge was held: the coordinator was told why, once.
+    MergeHeld {
+        task_id: String,
+        url: String,
+        reason: String,
     },
     CoordinatorPullRequestMerged {
         project_id: String,
@@ -891,6 +1244,10 @@ pub enum StubWrite {
     PullRequestsClosed {
         task_id: String,
         urls: Vec<String>,
+    },
+    RemovePullRequest {
+        task_id: String,
+        url: String,
     },
     PullRequestBaseClosed {
         task_id: Option<String>,
@@ -949,14 +1306,25 @@ pub struct StubEngine {
     write_error: Mutex<Option<String>>,
     /// The refusal every merge gets: its reason, and whether it ends on its
     /// own.
-    merge_refusal: Mutex<Option<(String, bool)>>,
+    merge_refusal: Mutex<Option<(String, bool, quark_verify::RefusalCause)>>,
     /// Merges asked for, refused or not.
     merge_attempts: Mutex<usize>,
+    /// What [`EngineAdapter::base_clear`] answers.
+    base_clear: Mutex<bool>,
+    /// How many times [`EngineAdapter::base_clear`] was asked.
+    base_clear_asks: Mutex<usize>,
     coordinators: Mutex<HashMap<String, String>>,
     /// Status entries per engine task id; the offset is an index.
     status: Mutex<HashMap<String, Vec<StatusEntry>>>,
     /// Gate evidence and its artifact directory per engine task id.
     evidence: Mutex<HashMap<String, (Evidence, PathBuf)>>,
+    /// Heads verified, in order.
+    verified: Mutex<Vec<HeadToVerify>>,
+    /// Reviews asked for, in order.
+    reviews: Mutex<Vec<ReviewRequest>>,
+    /// What [`EngineAdapter::review`] answers next; the last one stays.
+    review_stages: Mutex<Vec<ReviewStage>>,
+    reviews_ended: Mutex<Vec<String>>,
     /// Current worker spawn per engine task id.
     spawns: Mutex<HashMap<String, EngineSpawn>>,
     /// Dispatch resolution per engine task id, or the error to fail with.
@@ -976,6 +1344,31 @@ pub struct StubEngine {
     unhealthy: Mutex<HashMap<String, String>>,
     /// What each task's worker's screen shows, by engine task id.
     screens: Mutex<HashMap<String, String>>,
+    /// Steering messages per engine task id, for `messages`.
+    steers: Mutex<HashMap<String, Vec<TaskMessage>>>,
+    /// Engine task ids whose worker cannot answer a steering message.
+    cannot_answer: Mutex<HashSet<String>>,
+    /// Local work past the head, per engine task id.
+    local_work: Mutex<HashMap<String, LocalWork>>,
+    /// Local work by `(engine task id, head sha)`, for follow-ups.
+    local_work_by_head: Mutex<HashMap<(String, String), LocalWork>>,
+    /// `(engine task id, head sha)` whose host could not be asked.
+    local_work_unasked: Mutex<HashSet<(String, String)>>,
+    /// Kept answers from `warm_host_local_work`, by `(task, head)`.
+    warm_local_work: Mutex<HashMap<(String, String), LocalWork>>,
+    /// Every query `local_work` was asked with, as `(task, head, query)`.
+    local_work_queries: Mutex<Vec<(String, String, quark_worktree::checks::LocalWorkQuery)>>,
+    /// Fail the next clean merge telling (empty leftovers) once.
+    fail_next_clean_tell: Mutex<bool>,
+}
+
+impl StubEngine {
+    /// The queries `local_work` was last asked with.
+    pub fn local_work_queries(
+        &self,
+    ) -> Vec<(String, String, quark_worktree::checks::LocalWorkQuery)> {
+        self.local_work_queries.lock().unwrap().clone()
+    }
 }
 
 impl StubEngine {
@@ -989,6 +1382,53 @@ impl StubEngine {
 
     pub fn set_holds(&self, holds: Vec<Hold>) {
         *self.holds.lock().unwrap() = holds;
+    }
+
+    /// Whether `task_id`'s worker can still answer a steering message.
+    pub fn set_worker_can_answer(&self, task_id: &str, can: bool) {
+        let mut cannot = self.cannot_answer.lock().unwrap();
+        if can {
+            cannot.remove(task_id);
+        } else {
+            cannot.insert(task_id.into());
+        }
+    }
+
+    /// Steering messages `messages` reports for `task_id`.
+    pub fn set_messages(&self, task_id: &str, messages: Vec<TaskMessage>) {
+        self.steers.lock().unwrap().insert(task_id.into(), messages);
+    }
+
+    /// Local work past the pull request's head, for `task_id`.
+    pub fn set_local_work(&self, task_id: &str, work: LocalWork) {
+        self.local_work.lock().unwrap().insert(task_id.into(), work);
+    }
+
+    /// Local work past `head_sha`, for `task_id`.
+    pub fn set_local_work_for_head(&self, task_id: &str, head_sha: &str, work: LocalWork) {
+        self.local_work_by_head
+            .lock()
+            .unwrap()
+            .insert((task_id.into(), head_sha.into()), work);
+    }
+
+    /// Local commits past the pull request's head, for `task_id`.
+    pub fn set_local_commits(&self, task_id: &str, commits: Vec<String>) {
+        self.set_local_work(
+            task_id,
+            LocalWork {
+                commits,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// `task_id`'s host could not be asked about `head_sha`.
+    pub fn set_local_work_unasked(&self, task_id: &str, head_sha: &str) {
+        self.local_work_unasked
+            .lock()
+            .unwrap()
+            .insert((task_id.into(), head_sha.into()));
     }
 
     /// What `task_id`'s worker's screen shows.
@@ -1012,6 +1452,24 @@ impl StubEngine {
             .entry(task_id.to_string())
             .or_default()
             .push(entry);
+    }
+
+    /// What each next look at a review finds, the last one from then on.
+    /// Without any, a review finds nothing wrong.
+    pub fn set_review(&self, stages: Vec<ReviewStage>) {
+        *self.review_stages.lock().unwrap() = stages;
+    }
+
+    /// The reviews started, and the ids of those ended.
+    pub fn reviews(&self) -> (Vec<ReviewRequest>, Vec<String>) {
+        let ended = self.reviews_ended.lock().unwrap().clone();
+        (self.reviews.lock().unwrap().clone(), ended)
+    }
+
+    /// The heads [`EngineAdapter::verify_head`] ran on, in order. It answers
+    /// with the evidence [`StubEngine::set_evidence`] set.
+    pub fn verified(&self) -> Vec<HeadToVerify> {
+        self.verified.lock().unwrap().clone()
     }
 
     /// Gate results for an engine task, with artifacts under `dir`.
@@ -1076,6 +1534,11 @@ impl StubEngine {
         self.writes.lock().unwrap().clone()
     }
 
+    /// Fail the next merge telling with no leftovers, once.
+    pub fn fail_next_clean_tell(&self) {
+        *self.fail_next_clean_tell.lock().unwrap() = true;
+    }
+
     /// Make every later write fail as an engine command error.
     pub fn fail_writes(&self, message: Option<&str>) {
         *self.write_error.lock().unwrap() = message.map(str::to_string);
@@ -1084,12 +1547,41 @@ impl StubEngine {
     /// Refuse every later merge as the guarded merge does, with `reason` and
     /// whether the refusal ends with no one acting; `None` merges again.
     pub fn refuse_merges(&self, refusal: Option<(&str, bool)>) {
-        *self.merge_refusal.lock().unwrap() = refusal.map(|(r, retry)| (r.to_string(), retry));
+        *self.merge_refusal.lock().unwrap() = refusal.map(|(r, retry)| {
+            (
+                r.to_string(),
+                retry,
+                if retry {
+                    quark_verify::RefusalCause::MainMoved
+                } else {
+                    quark_verify::RefusalCause::Refused
+                },
+            )
+        });
+    }
+
+    /// Refuse every later merge with an explicit typed cause.
+    pub fn refuse_merges_with_cause(
+        &self,
+        refusal: Option<(&str, bool, quark_verify::RefusalCause)>,
+    ) {
+        *self.merge_refusal.lock().unwrap() =
+            refusal.map(|(r, retry, cause)| (r.to_string(), retry, cause));
     }
 
     /// How many merges were asked for, refused or not.
     pub fn merge_attempts(&self) -> usize {
         *self.merge_attempts.lock().unwrap()
+    }
+
+    /// What [`EngineAdapter::base_clear`] answers from now on.
+    pub fn set_base_clear(&self, clear: bool) {
+        *self.base_clear.lock().unwrap() = clear;
+    }
+
+    /// How many times [`EngineAdapter::base_clear`] was asked.
+    pub fn base_clear_asks(&self) -> usize {
+        *self.base_clear_asks.lock().unwrap()
     }
 
     fn accept(&self, write: StubWrite) -> Result<(), EngineError> {
@@ -1264,6 +1756,73 @@ impl EngineAdapter for StubEngine {
         })
     }
 
+    async fn verify_head(
+        &self,
+        ws: &WorkspaceRef,
+        task_id: &str,
+        head: &HeadToVerify,
+    ) -> Result<Option<Evidence>, EngineError> {
+        if let Some(e) = self.write_error.lock().unwrap().clone() {
+            return Err(EngineError::Command(e));
+        }
+        self.verified.lock().unwrap().push(head.clone());
+        self.gate_evidence(ws, task_id).await
+    }
+
+    async fn start_review(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        request: &ReviewRequest,
+    ) -> Result<String, EngineError> {
+        let mut reviews = self.reviews.lock().unwrap();
+        reviews.push(request.clone());
+        Ok(format!("review.{task_id}.{}", reviews.len()))
+    }
+
+    async fn review(&self, _ws: &WorkspaceRef, _review: &str) -> Result<ReviewStage, EngineError> {
+        let mut stages = self.review_stages.lock().unwrap();
+        Ok(match stages.len() {
+            0 => ReviewStage::Done {
+                review: Review {
+                    summary: "Fine.".into(),
+                    findings: Vec::new(),
+                    features: Vec::new(),
+                },
+                harness: "codex".into(),
+                model: None,
+            },
+            1 => stages[0].clone(),
+            _ => stages.remove(0),
+        })
+    }
+
+    async fn keep_evidence(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        head: &str,
+        gate: quark_systems::Gate,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> Result<Evidence, EngineError> {
+        let mut evidence = self.evidence.lock().unwrap();
+        let (e, dir) = evidence
+            .entry(task_id.into())
+            .or_insert_with(|| (new_evidence(head), PathBuf::new()));
+        for (id, bytes) in files {
+            let path = dir.join(id);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, bytes)?;
+        }
+        add_gate(e, gate);
+        Ok(e.clone())
+    }
+
+    async fn end_review(&self, _ws: &WorkspaceRef, review: &str) -> Result<(), EngineError> {
+        self.reviews_ended.lock().unwrap().push(review.into());
+        Ok(())
+    }
+
     async fn gate_evidence(
         &self,
         _ws: &WorkspaceRef,
@@ -1291,6 +1850,16 @@ impl EngineAdapter for StubEngine {
         Ok(dir.join(path))
     }
 
+    async fn base_clear(
+        &self,
+        _project_id: &str,
+        _repo: &str,
+        _base: &str,
+    ) -> Result<bool, EngineError> {
+        *self.base_clear_asks.lock().unwrap() += 1;
+        Ok(*self.base_clear.lock().unwrap())
+    }
+
     async fn merge_pull_request(
         &self,
         _ws: &WorkspaceRef,
@@ -1299,13 +1868,47 @@ impl EngineAdapter for StubEngine {
         method: Option<MergeMethod>,
     ) -> Result<(), EngineError> {
         *self.merge_attempts.lock().unwrap() += 1;
-        if let Some((reason, retry)) = self.merge_refusal.lock().unwrap().clone() {
-            return Err(EngineError::MergeRefused { reason, retry });
+        if let Some((reason, retry, cause)) = self.merge_refusal.lock().unwrap().clone() {
+            return Err(EngineError::MergeRefused {
+                reason,
+                retry,
+                cause,
+            });
+        }
+        self.merge_pull_request_with_recheck(
+            _ws,
+            task_id,
+            url,
+            method,
+            quark_systems::MergeRecheck::Always,
+            &[],
+        )
+        .await
+    }
+
+    async fn merge_pull_request_with_recheck(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        url: &str,
+        method: Option<MergeMethod>,
+        recheck: quark_systems::MergeRecheck,
+        exempt: &[String],
+    ) -> Result<(), EngineError> {
+        *self.merge_attempts.lock().unwrap() += 1;
+        if let Some((reason, retry, cause)) = self.merge_refusal.lock().unwrap().clone() {
+            return Err(EngineError::MergeRefused {
+                reason,
+                retry,
+                cause,
+            });
         }
         self.accept(StubWrite::MergePullRequest {
             task_id: task_id.into(),
             url: url.into(),
             method,
+            recheck,
+            exempt: exempt.to_vec(),
         })
     }
 
@@ -1315,14 +1918,38 @@ impl EngineAdapter for StubEngine {
         url: &str,
         method: Option<MergeMethod>,
     ) -> Result<(), EngineError> {
+        self.merge_untasked_pull_request_with_recheck(
+            ws,
+            url,
+            method,
+            quark_systems::MergeRecheck::Always,
+            &[],
+        )
+        .await
+    }
+
+    async fn merge_untasked_pull_request_with_recheck(
+        &self,
+        ws: &WorkspaceRef,
+        url: &str,
+        method: Option<MergeMethod>,
+        recheck: quark_systems::MergeRecheck,
+        exempt: &[String],
+    ) -> Result<(), EngineError> {
         *self.merge_attempts.lock().unwrap() += 1;
-        if let Some((reason, retry)) = self.merge_refusal.lock().unwrap().clone() {
-            return Err(EngineError::MergeRefused { reason, retry });
+        if let Some((reason, retry, cause)) = self.merge_refusal.lock().unwrap().clone() {
+            return Err(EngineError::MergeRefused {
+                reason,
+                retry,
+                cause,
+            });
         }
         self.accept(StubWrite::MergeUntaskedPullRequest {
             project_id: ws.project_id.clone(),
             url: url.into(),
             method,
+            recheck,
+            exempt: exempt.to_vec(),
         })
     }
 
@@ -1332,10 +1959,140 @@ impl EngineAdapter for StubEngine {
         task_id: &str,
         url: &str,
     ) -> Result<(), EngineError> {
+        self.pull_request_merged_with_left(_ws, task_id, url, &[])
+            .await
+    }
+
+    async fn pull_request_merged_with_left(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        url: &str,
+        left: &[String],
+    ) -> Result<(), EngineError> {
+        if left.is_empty() && *self.fail_next_clean_tell.lock().unwrap() {
+            *self.fail_next_clean_tell.lock().unwrap() = false;
+            return Err(EngineError::Command("clean telling refused".into()));
+        }
         self.accept(StubWrite::PullRequestMerged {
             task_id: task_id.into(),
             url: url.into(),
+            left: left.to_vec(),
         })
+    }
+
+    async fn warm_host_local_work(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        head_sha: &str,
+        _query: &quark_worktree::checks::LocalWorkQuery,
+    ) -> Result<Option<LocalWork>, EngineError> {
+        if self
+            .local_work_unasked
+            .lock()
+            .unwrap()
+            .contains(&(task_id.into(), head_sha.into()))
+        {
+            return Ok(None);
+        }
+        let work = self
+            .local_work_by_head
+            .lock()
+            .unwrap()
+            .get(&(task_id.into(), head_sha.into()))
+            .cloned()
+            .or_else(|| self.local_work.lock().unwrap().get(task_id).cloned())
+            .unwrap_or_default();
+        self.warm_local_work
+            .lock()
+            .unwrap()
+            .insert((task_id.into(), head_sha.into()), work.clone());
+        Ok(Some(work))
+    }
+
+    async fn local_work(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        head_sha: &str,
+        query: &quark_worktree::checks::LocalWorkQuery,
+    ) -> Result<LocalWork, EngineError> {
+        self.local_work_queries.lock().unwrap().push((
+            task_id.into(),
+            head_sha.into(),
+            query.clone(),
+        ));
+        if self
+            .local_work_unasked
+            .lock()
+            .unwrap()
+            .contains(&(task_id.into(), head_sha.into()))
+        {
+            if let Some(work) = self
+                .warm_local_work
+                .lock()
+                .unwrap()
+                .get(&(task_id.into(), head_sha.into()))
+                .cloned()
+            {
+                return Ok(work);
+            }
+            return Err(EngineError::HostUnasked(format!(
+                "worker host could not be asked about head {head_sha}"
+            )));
+        }
+        if let Some(work) = self
+            .local_work_by_head
+            .lock()
+            .unwrap()
+            .get(&(task_id.into(), head_sha.into()))
+        {
+            return Ok(work.clone());
+        }
+        Ok(self
+            .local_work
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn merge_held(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        url: &str,
+        reason: &str,
+    ) -> Result<(), EngineError> {
+        self.accept(StubWrite::MergeHeld {
+            task_id: task_id.into(),
+            url: url.into(),
+            reason: reason.into(),
+        })
+    }
+
+    async fn worker_can_answer(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+    ) -> Result<bool, EngineError> {
+        Ok(!self.cannot_answer.lock().unwrap().contains(task_id))
+    }
+
+    async fn messages(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+    ) -> Result<Vec<TaskMessage>, EngineError> {
+        Ok(self
+            .steers
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn coordinator_pull_request_merged(
@@ -1391,6 +2148,18 @@ impl EngineAdapter for StubEngine {
         self.accept(StubWrite::PullRequestsClosed {
             task_id: task_id.into(),
             urls: urls.to_vec(),
+        })
+    }
+
+    async fn remove_pull_request(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        url: &str,
+    ) -> Result<(), EngineError> {
+        self.accept(StubWrite::RemovePullRequest {
+            task_id: task_id.into(),
+            url: url.into(),
         })
     }
 

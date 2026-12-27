@@ -25,6 +25,8 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 Q=${QV_HELPER:-$here/quark-verify}
 base=${QUARK_VERIFY_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/quark-verify}
 
+# jq first, on its own line: without it every check below fails confusingly.
+command -v jq >/dev/null || { echo "journey-durability: jq is not installed; the scripted journeys need it. Install jq (apt-get install -y jq, brew install jq, or https://jqlang.github.io/jq/download/) and retry." >&2; exit 1; }
 only=() recovery=60 launch_args=()
 while [ $# -gt 0 ]; do
   case $1 in

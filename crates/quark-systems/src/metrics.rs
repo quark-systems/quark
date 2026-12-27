@@ -27,6 +27,8 @@ pub struct ProjectMetrics {
     pub throughput: Throughput,
     pub lead_time: LeadTime,
     pub gates: GateMetrics,
+    #[serde(default)]
+    pub review_loop: ReviewLoopMetrics,
     pub interventions: Interventions,
     pub failovers: Failovers,
     /// Accounts this Project's tasks ran under, with their quota now.
@@ -81,6 +83,19 @@ pub struct GateMetrics {
     /// relaunched.
     pub first_time_green: u32,
     /// `first_time_green` over done tasks, 0 to 1; absent when none were done.
+    pub first_time_green_rate: Option<f64>,
+}
+
+/// How many rounds the review loop took, over the pull requests whose first
+/// passed round was in the window.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ReviewLoopMetrics {
+    pub pull_requests: u32,
+    /// Mean rounds up to and with the first that passed.
+    pub rounds_per_pull_request: Option<f64>,
+    /// Pull requests that passed their first round.
+    pub first_time_green: u32,
+    /// `first_time_green` over `pull_requests`, 0 to 1.
     pub first_time_green_rate: Option<f64>,
 }
 
@@ -171,11 +186,84 @@ pub struct SpendMetrics {
     pub coordinator: TokenSpend,
     /// Every model used, most expensive first.
     pub by_model: Vec<ModelSpend>,
+    /// The workers that spent the most in the window, most expensive first,
+    /// at most 20.
+    #[serde(default)]
+    pub by_task: Vec<TaskSpend>,
     /// Tasks done in the window whose workers' turns were read.
     pub done_tasks: u32,
     /// Their workers' spend over their whole life, per task; absent when
     /// none was priced.
     pub usd_per_done_task: Option<f64>,
+}
+
+/// One task's workers' tokens and cost.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct TaskSpend {
+    pub task_id: String,
+    pub title: String,
+    pub spend: TokenSpend,
+}
+
+/// What a task's workers cost, turn by turn.
+///
+/// A turn runs from one prompt (the brief, a message, a wake) to the next.
+/// Agents record what each model call used but not what each tool cost, so a
+/// turn is the smallest step there is; work a harness hands to its own
+/// sub-agents is counted only where it logs it in the same session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct TaskCost {
+    /// Oldest first.
+    pub steps: Vec<CostStep>,
+}
+
+/// One turn's cost.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CostStep {
+    pub id: String,
+    /// When it started (RFC 3339), or was read when the log does not say.
+    pub at: String,
+    pub trigger: CostTrigger,
+    /// The message that started it, for `message`.
+    pub text: Option<String>,
+    /// Each model it used, most expensive first.
+    pub models: Vec<ModelCost>,
+}
+
+/// What started a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CostTrigger {
+    /// The task's brief, given to its first worker.
+    Brief,
+    /// A message sent to the worker.
+    Message,
+    /// Anything else: a new worker, or something typed in its terminal.
+    Other,
+}
+
+/// What one model used and cost in a turn.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ModelCost {
+    /// As the harness reported it; empty when it did not say.
+    pub model: String,
+    pub calls: u32,
+    /// Input tokens neither read from the prompt cache nor written to it.
+    pub fresh: CostPart,
+    pub cache_write: CostPart,
+    pub cache_read: CostPart,
+    pub output: CostPart,
+    /// US dollars; absent when the model has no known price.
+    pub usd: Option<f64>,
+}
+
+/// One kind of token.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CostPart {
+    pub tokens: u64,
+    /// Absent when the price is unknown, or the harness gives one figure
+    /// for the whole call.
+    pub usd: Option<f64>,
 }
 
 /// One kind of agent's tokens and cost.

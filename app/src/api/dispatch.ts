@@ -12,7 +12,7 @@ export interface DispatchRecord {
   id: string; task_id: string; project_id: string; trigger: DispatchTrigger; decided_by: DispatchDecider;
   summary: string;
   rule?: { id: string; when?: string | null } | null;
-  resolution: { status: DispatchStatus; reason?: string | null; notes: string[]; output?: string | null };
+  resolution: { status: DispatchStatus; reason?: string | null; notes: string[]; selected?: string | null; output?: string | null };
   candidates: DispatchCandidate[];
   /** `account` is an `Account.id` (quark#23), the task's account when the spawn was recorded; null when unknown. */
   chosen: { harness: string; model?: string | null; effort?: string | null; account?: string | null };
@@ -92,7 +92,36 @@ export interface DispatchDefaults extends DispatchRulesDraft {
   projects: string[];
 }
 
+/** One project's hold on its own dispatch. */
+export interface ProjectQueue { project_id: string; paused: boolean; max_workers?: number | null }
+export interface DispatchQueue {
+  /** Paused for every project. */
+  paused: boolean;
+  /** The most workers this machine runs at once, across every project; absent is no machine limit. */
+  machine_max_workers?: number | null;
+  /** Why new workers wait on machine overload, if they do. */
+  pressure_hold?: string | null;
+  /** Only projects whose controls were ever set. */
+  projects: ProjectQueue[];
+  /** The most tasks waiting in each step of the last 6 hours, oldest first. */
+  backlog: { at: string; waiting: number }[];
+}
+export interface QueueControls { paused: boolean; max_workers?: number | null; machine_max_workers?: number | null }
+
+/** A classifier key's status, without its value. */
+export interface ClassifierKeyStatus {
+  service: string; saved: boolean;
+  kept_in?: string | null; storage?: { place?: string | null };
+  binding?: { provider: string; url: string } | null;
+}
+
 export const dispatchApi = {
+  dispatchQueue: (pid?: string) => req<DispatchQueue>("GET", `/v1/dispatch/queue${pid ? `?project_id=${enc(pid)}` : ""}`),
+  /** Pauses or resumes dispatch for one project, or for all of them without `pid`; running workers carry on. */
+  setDispatchQueue: (controls: QueueControls, pid?: string) =>
+    req<DispatchQueue>("PUT", pid ? `/v1/projects/${enc(pid)}/dispatch/queue` : "/v1/dispatch/queue", controls),
+  /** Start new workers despite machine overload, for a while. */
+  startAnyway: () => req<DispatchQueue>("POST", "/v1/dispatch/queue:start-anyway"),
   /** What the Project's dispatch rules would do with a task description; with a `draft`, what those unsaved rules would do. 409 `dispatch_invalid` when `dispatch.yaml` does not compile. */
   testDispatch: (pid: string, description: string, draft?: DispatchRulesDraft) =>
     req<DispatchTest>("POST", `/v1/projects/${enc(pid)}/dispatch:test`, { description, ...(draft ? { draft } : {}) }),
@@ -115,4 +144,11 @@ export const dispatchApi = {
   saveHarnessDefaults: (defaults: HarnessDefault[]) => req<HarnessDefaults>("PUT", "/v1/harness-defaults", { defaults }),
   /** Every dispatch of the task, oldest first: its first spawn, then each relaunch. */
   dispatch: (id: string) => req<DispatchRecord[]>("GET", `/v1/tasks/${enc(id)}/dispatch`),
+  /** Whether a classifier key is saved, and where it is kept; never its value. */
+  classifierKey: (service: string) => req<ClassifierKeyStatus>("GET", `/v1/classifier-key?service=${enc(service)}`),
+  /** Save or replace a classifier key, bound to the provider and server given. */
+  saveClassifierKey: (service: string, provider: string, url: string | undefined, value: string) =>
+    req<ClassifierKeyStatus>("PUT", "/v1/classifier-key", { service, provider, url, value }),
+  /** Remove a classifier key and its binding. */
+  removeClassifierKey: (service: string) => req<unknown>("DELETE", `/v1/classifier-key?service=${enc(service)}`),
 };

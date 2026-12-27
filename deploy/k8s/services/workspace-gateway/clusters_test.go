@@ -187,6 +187,74 @@ func TestClusterRequestsNeedATokenForThatCluster(t *testing.T) {
 	}
 }
 
+// The app's event stream carries its token in the URL. The core must get it as a header only: the router between the
+// gateway and the core logs every URL.
+func TestClusterTokenInTheURLStopsAtTheGateway(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	f.keys.keys["dp_abc"] = make([]byte, 32)
+	tok := f.token(t, nil)
+	r := httptest.NewRequest("GET", "/dp/dp_abc/v1/events?cursor=7&access_token="+tok, nil)
+	r.Header.Set("Upgrade", "websocket")
+	r.Header.Set("Connection", "Upgrade")
+	w := httptest.NewRecorder()
+	f.c.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("stream: %d %s", w.Code, w.Body)
+	}
+	got := <-f.seen
+	if got.RequestURI != "/v1/events?cursor=7" || got.Header.Get("Authorization") != "Bearer "+tok {
+		t.Fatalf("core saw %q, Authorization set: %v", got.RequestURI, got.Header.Get("Authorization") != "")
+	}
+	for in, want := range map[string]string{
+		"": "", "access_token=t": "", "a=1&access_token=t&b=%2F": "a=1&b=%2F", "access%5Ftoken=t&a": "a", "x_access_token=1": "x_access_token=1",
+	} {
+		if got := withoutToken(in); got != want {
+			t.Errorf("withoutToken(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestClusterTokenAsASubprotocol(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	f.keys.keys["dp_abc"] = make([]byte, 32)
+	tok := f.token(t, nil)
+	seen := make(chan http.Header, 1)
+	f.core.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { // a core that upgrades
+		seen <- r.Header.Clone()
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"+
+			"X-Quark-Socket-Auth: core\r\nAccess-Control-Allow-Origin: tauri://localhost\r\n\r\n")
+	})
+	gw := httptest.NewServer(f.c)
+	defer gw.Close()
+	req, _ := http.NewRequest("GET", gw.URL+"/dp/dp_abc/v1/events?cursor=7", nil)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Origin", "tauri://localhost")
+	req.Header.Set("Sec-WebSocket-Protocol", "quark.v1, bearer."+tok+", other")
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 101 || resp.Header.Get("Sec-WebSocket-Protocol") != "quark.v1" {
+		t.Fatalf("answer: %d %v", resp.StatusCode, resp.Header)
+	}
+	if v := resp.Header.Values("X-Quark-Socket-Auth"); len(v) != 1 || v[0] != "gateway" ||
+		!strings.Contains(strings.Join(resp.Header.Values("Access-Control-Expose-Headers"), ","), "X-Quark-Socket-Auth") {
+		t.Fatalf("the app can't tell: %v", resp.Header)
+	}
+	got := <-seen
+	if got.Get("Authorization") != "Bearer "+tok || got.Get("Sec-WebSocket-Protocol") != "other" {
+		t.Fatalf("core saw protocols %q, Authorization set: %v", got.Get("Sec-WebSocket-Protocol"), got.Get("Authorization") != "")
+	}
+}
+
 func TestClusterRequestReachesCoreWithoutPrefix(t *testing.T) {
 	f := newClusterFixture(t, 200)
 	f.keys.keys["dp_abc"] = make([]byte, 32)
@@ -300,6 +368,15 @@ func TestClusterBrowserSessionIsTradedForAToken(t *testing.T) {
 	}
 	if w := get("/dp/dp_abc/v1/projects", "rt_bad", "application/json"); w.Code != 401 {
 		t.Fatalf("bad session, api: %d", w.Code)
+	}
+	// From the desktop app's origin the session cookie counts for nothing: the app sends its bearer token.
+	r := httptest.NewRequest("GET", "/dp/dp_abc/v1/projects", nil)
+	r.Header.Set("Origin", "tauri://localhost")
+	r.AddCookie(&http.Cookie{Name: "quark_cloud_session", Value: "rt_good"})
+	w := httptest.NewRecorder()
+	f.c.ServeHTTP(w, r)
+	if w.Code != 401 {
+		t.Fatalf("good session from the app's origin: %d", w.Code)
 	}
 }
 
@@ -438,8 +515,142 @@ func TestClusterStaysAsleepRightAfterTheIdleSuspend(t *testing.T) {
 	if w := poll(); w.Code != 503 || w.Header().Get("X-Quark-Workspace-Asleep") != "1" {
 		t.Fatalf("after the idle suspend: %d %v", w.Code, w.Header())
 	}
+	// Asleep only while its snapshot is made (keeper.go): the tab keeps asking.
+	f.c.pauses = &fakePauses{left: 1}
+	if w := poll(); w.Code != 503 || w.Header().Get("X-Quark-Workspace-Asleep") != "" || w.Header().Get("X-Quark-Saving") != "1" {
+		t.Fatalf("while being saved: %d %v %s", w.Code, w.Header(), w.Body)
+	}
 	if _, resumes := wk.counts(); resumes != 0 {
 		t.Fatalf("woke it: %d", resumes)
+	}
+}
+
+// A message sent while the Cluster is paused for a snapshot waits, and reaches the core once: never an error, never twice.
+func TestAMessageSentDuringASnapshotIsHeld(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	tok := f.token(t, nil)
+	send := func(method string, pauses *fakePauses) *httptest.ResponseRecorder {
+		f.c.pauses = pauses
+		r := httptest.NewRequest(method, "/dp/dp_abc/v1/projects/p1/coordinator/messages", strings.NewReader(`{"text":"hi"}`))
+		r.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		f.c.ServeHTTP(w, r)
+		return w
+	}
+	if w := send("POST", &fakePauses{left: 2}); w.Code != 200 {
+		t.Fatalf("held: %d %s", w.Code, w.Body)
+	}
+	<-f.seen
+	defer func(d time.Duration) { holdFor = d }(holdFor)
+	holdFor = 0
+	w := send("POST", &fakePauses{left: 1000})
+	if w.Code != 503 || w.Header().Get("X-Quark-Saving") != "1" || !strings.Contains(w.Body.String(), "wasn't sent") {
+		t.Fatalf("a long pause: %d %v %s", w.Code, w.Header(), w.Body)
+	}
+	select {
+	case <-f.seen:
+		t.Fatal("reached the core although the app sends it again")
+	default:
+	}
+}
+
+// A phone's answer to a sleeping Cluster is one request: it wakes the Cluster, waits until quarkd there is up (not only
+// the actor), and reaches it once.
+func TestAnAnswerWaitsForTheClusterToWake(t *testing.T) {
+	defer func(d time.Duration) { wakePoll = d }(wakePoll)
+	wakePoll = 5 * time.Millisecond
+	send := func(f *clusterFixture, h map[string]string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/dp/dp_abc/v1/decisions/d1:answer", strings.NewReader(`{"answer":"yes"}`))
+		r.Header.Set("Authorization", "Bearer "+f.token(t, nil))
+		for k, v := range h {
+			r.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		f.c.ServeHTTP(w, r)
+		return w
+	}
+	hold := map[string]string{"X-Quark-Wake": "1", "Prefer": "respond-async, wait=10"}
+
+	f := newClusterFixture(t, 200)
+	var mu sync.Mutex
+	starting, answers := 2, 0
+	f.core.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.URL.Path == "/v1/health" && starting > 0: // workspace-web before quarkd is up
+			starting--
+			w.WriteHeader(http.StatusBadGateway)
+		case r.URL.Path == "/v1/health":
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			answers++
+		}
+	})
+	wk := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	f.c.g.waker = wk
+	if w := send(f, hold); w.Code != 200 {
+		t.Fatalf("held: %d %s", w.Code, w.Body)
+	}
+	if _, resumes := wk.counts(); resumes != 1 || answers != 1 || starting != 0 {
+		t.Fatalf("resumes %d, answers %d, starting %d", resumes, answers, starting)
+	}
+
+	// One that arrives during another's wake finds the actor running and quarkd still starting: it waits too.
+	mu.Lock()
+	starting = 2
+	mu.Unlock()
+	if w := send(f, hold); w.Code != 200 {
+		t.Fatalf("during another wake: %d %s", w.Code, w.Body)
+	}
+	if _, resumes := wk.counts(); resumes != 1 || answers != 2 || starting != 0 {
+		t.Fatalf("during another wake: resumes %d, answers %d, starting %d", resumes, answers, starting)
+	}
+
+	// Without X-Quark-Wake nothing wakes, however long it would wait.
+	f = newClusterFixture(t, 200)
+	wk = newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	f.c.g.waker = wk
+	if w := send(f, map[string]string{"Prefer": "wait=10"}); w.Code != 503 || w.Header().Get("X-Quark-Workspace-Asleep") != "1" {
+		t.Fatalf("no wake asked: %d %v", w.Code, w.Header())
+	}
+	if _, resumes := wk.counts(); resumes != 0 {
+		t.Fatalf("woke it: %d", resumes)
+	}
+
+	// The wait ends with the ordinary "waking" answer, and nothing reached the core: the client sends it again.
+	wk.release = make(chan struct{})
+	if w := send(f, map[string]string{"X-Quark-Wake": "1", "Prefer": "wait=1"}); w.Code != 503 || !strings.Contains(w.Body.String(), "waking") {
+		t.Fatalf("a long wake: %d %s", w.Code, w.Body)
+	}
+	select {
+	case <-f.seen:
+		t.Fatal("reached the core after the client was told to try again")
+	default:
+	}
+	close(wk.release)
+	<-wk.done
+}
+
+func TestPreferredWait(t *testing.T) {
+	for header, want := range map[string]time.Duration{
+		"":                       0,
+		"wait=20":                20 * time.Second,
+		"respond-async, Wait=5":  5 * time.Second,
+		`wait="7"; foo`:          7 * time.Second,
+		"wait=600":               maxWait,
+		"wait=99999999999999999": maxWait,
+		"wait=-1":                0,
+		"wait=soon":              0,
+		"waiting=9":              0,
+	} {
+		r := httptest.NewRequest("POST", "/", nil)
+		if header != "" {
+			r.Header.Set("Prefer", header)
+		}
+		if got := preferredWait(r); got != want {
+			t.Errorf("%q: %v, want %v", header, got, want)
+		}
 	}
 }
 
@@ -625,5 +836,53 @@ func TestClusterActivityPingIsRecordedWithoutWaking(t *testing.T) {
 	case r := <-f.seen:
 		t.Fatalf("proxied %s", r.URL.Path)
 	default:
+	}
+}
+
+// The desktop app calls a Cluster from its own origin: its preflight (no token) and this gateway's own errors must
+// carry CORS headers, and the core's answers only quarkd's.
+func TestClusterAnswersTheDesktopAppsCORS(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	f.keys.keys["dp_abc"] = make([]byte, 32)
+	req := func(method, origin, auth string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "/dp/dp_abc/v1/projects", nil)
+		r.Header.Set("Origin", origin)
+		if method == http.MethodOptions {
+			r.Header.Set("Access-Control-Request-Method", "GET")
+			r.Header.Set("Access-Control-Request-Headers", "authorization")
+		}
+		if auth != "" {
+			r.Header.Set("Authorization", "Bearer "+auth)
+		}
+		w := httptest.NewRecorder()
+		f.c.ServeHTTP(w, r)
+		return w
+	}
+
+	w := req(http.MethodOptions, "tauri://localhost", "")
+	if w.Code != 204 || w.Header().Get("Access-Control-Allow-Origin") != "tauri://localhost" ||
+		!strings.Contains(w.Header().Get("Access-Control-Allow-Headers"), "authorization") {
+		t.Fatalf("preflight: %d %v", w.Code, w.Header())
+	}
+	select {
+	case r := <-f.seen:
+		t.Fatalf("preflight reached the core: %s", r.URL.Path)
+	default:
+	}
+
+	w = req(http.MethodGet, "http://localhost:1420", "")
+	if w.Code != 401 || w.Header().Get("Access-Control-Allow-Origin") != "http://localhost:1420" ||
+		!strings.Contains(w.Header().Get("Access-Control-Expose-Headers"), asleepHeader) {
+		t.Fatalf("401: %d %v", w.Code, w.Header())
+	}
+
+	if w = req(http.MethodOptions, "https://evil.example", ""); w.Code != 401 || w.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("other origin's preflight: %d %v", w.Code, w.Header())
+	}
+
+	w = req(http.MethodGet, "tauri://localhost", f.token(t, nil))
+	<-f.seen
+	if w.Code != 200 || len(w.Header().Values("Access-Control-Allow-Origin")) != 0 {
+		t.Fatalf("proxied answer keeps only the core's CORS: %d %v", w.Code, w.Header())
 	}
 }

@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use time::OffsetDateTime;
 
 use crate::api::{require_deployment_admin, ApiError, ApiResult, St};
+use crate::clusters::{machines_of, Machine};
 use crate::db::{InstanceOrg, InstanceProject, InstanceRuntime};
 use crate::App;
 
@@ -79,8 +80,8 @@ pub struct RuntimeSeen {
     pub state: Option<String>,
     pub wake_error: Option<String>,
     pub wake_error_since: Option<String>,
-    /// Its worker hosts (`name`, `state`); `None` when not known.
-    pub hosts: Option<Vec<(String, String)>>,
+    /// Its worker hosts; `None` when not known.
+    pub hosts: Option<Vec<Machine>>,
 }
 
 /// A node with the numbers the alarms need.
@@ -113,7 +114,7 @@ pub struct Seen {
     pub first_seen: HashMap<String, OffsetDateTime>,
 }
 
-fn rfc(t: OffsetDateTime) -> String {
+pub(crate) fn rfc(t: OffsetDateTime) -> String {
     t.format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default()
 }
@@ -360,8 +361,14 @@ pub fn alarms(seen: &Seen) -> Vec<Alarm> {
                 },
             ));
         }
-        for (host, state) in c.hosts.iter().flatten() {
-            if matches!(state.as_str(), "failed" | "unknown" | "unspecified") {
+        for Machine {
+            name: host, state, ..
+        } in c.hosts.iter().flatten()
+        {
+            if matches!(
+                state.as_str(),
+                "crashed" | "failed" | "unknown" | "unspecified"
+            ) {
                 out.push(repairing(
                     "worker-host",
                     &format!("{}/{host}", r.id),
@@ -418,6 +425,7 @@ async fn gather(app: &App) -> ApiResult<Value> {
     let orgs = app.db.instance_orgs().await?;
     let runtimes = app.db.instance_runtimes().await?;
     let projects = app.db.instance_projects().await?;
+    let workers = app.db.workers_running().await?;
 
     // The Quark Cluster: each active runtime's state and worker hosts, and the
     // nodes, at once.
@@ -426,6 +434,8 @@ async fn gather(app: &App) -> ApiResult<Value> {
     let mut metrics: Value = Value::Null;
     let mut metrics_problem = None;
     let mut metrics_not_set_up = false;
+    // The nodes runtimes wake on, by name (workspace-gateway nodes.go).
+    let mut wake_nodes: BTreeMap<String, Value> = BTreeMap::new();
     if let Some(clusters) = app.clusters.clone() {
         let mut asks = tokio::task::JoinSet::new();
         let active: Vec<String> = runtimes
@@ -439,43 +449,39 @@ async fn gather(app: &App) -> ApiResult<Value> {
             asks.spawn(async move {
                 let ask = async {
                     let state = clusters.state(&id).await.ok();
-                    let hosts = match clusters.machines(&id, "GET", "", None).await {
-                        Ok((200, v)) => v.as_array().map(|a| {
-                            a.iter()
-                                .map(|m| {
-                                    (
-                                        m["name"].as_str().unwrap_or("").to_string(),
-                                        m["state"].as_str().unwrap_or("").to_string(),
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                        }),
-                        _ => None,
-                    };
+                    let hosts = machines_of(clusters.as_ref(), &id).await;
                     (state, hosts)
                 };
                 let got = tokio::time::timeout(Duration::from_secs(6), ask).await.ok();
                 (id, got)
             });
         }
-        let fleet = clusters.fleet("");
-        let (fleet, _) = tokio::join!(fleet, async {
-            while let Some(Ok((id, got))) = asks.join_next().await {
-                let mut seen = RuntimeSeen::default();
-                if let Some((state, hosts)) = got {
-                    if let Some(Some(s)) = state {
-                        reachable = true;
-                        seen.state = Some(s.state);
-                        seen.wake_error = s.wake_error;
-                        seen.wake_error_since = s.wake_error_since;
-                    } else if state.is_some() {
-                        reachable = true;
+        let (fleet, got_nodes, _) =
+            tokio::join!(clusters.fleet(""), clusters.nodes("GET", "", None), async {
+                while let Some(Ok((id, got))) = asks.join_next().await {
+                    let mut seen = RuntimeSeen::default();
+                    if let Some((state, hosts)) = got {
+                        if let Some(Some(s)) = state {
+                            reachable = true;
+                            seen.state = Some(s.state);
+                            seen.wake_error = s.wake_error;
+                            seen.wake_error_since = s.wake_error_since;
+                        } else if state.is_some() {
+                            reachable = true;
+                        }
+                        seen.hosts = hosts;
                     }
-                    seen.hosts = hosts;
+                    cluster.insert(id, seen);
                 }
-                cluster.insert(id, seen);
+            });
+        // An older Quark Cluster can't hold nodes: they are shown without it.
+        if let Ok((200, v)) = got_nodes {
+            for n in v["nodes"].as_array().into_iter().flatten() {
+                if let Some(name) = n["name"].as_str() {
+                    wake_nodes.insert(name.to_string(), n.clone());
+                }
             }
-        });
+        }
         match fleet {
             Ok((200, v)) => metrics = v,
             Ok((503, v)) => {
@@ -535,9 +541,18 @@ async fn gather(app: &App) -> ApiResult<Value> {
     let mut nodes = Vec::new();
     let (mut mem_used, mut mem_total, mut cpu_used, mut cpu_total, mut disk_used, mut disk_total) =
         (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    let mut ready = 0;
-    for n in metrics["nodes"].as_array().into_iter().flatten() {
+    let (mut ready, mut counted_nodes) = (0, 0);
+    // Nodes the metrics know, then those only the Quark Cluster names (no
+    // metrics, or gone but still held): with no numbers.
+    let mut all: Vec<Value> = metrics["nodes"].as_array().cloned().unwrap_or_default();
+    for name in wake_nodes.keys() {
+        if !all.iter().any(|n| n["name"] == name.as_str()) {
+            all.push(json!({"name": name}));
+        }
+    }
+    for n in &all {
         let name = n["name"].as_str().unwrap_or_default().to_string();
+        let wakes = wake_nodes.get(&name);
         let (mt, mu) = (num(&n["memory_bytes"]), num(&n["memory_used_bytes"]));
         let (ct, cu) = (num(&n["cpu_cores"]), num(&n["cpu_used_cores"]));
         let (dt, du) = (num(&n["disk_bytes"]), num(&n["disk_used_bytes"]));
@@ -547,7 +562,17 @@ async fn gather(app: &App) -> ApiResult<Value> {
         cpu_used += cu.unwrap_or(0.0);
         disk_total += dt.unwrap_or(0.0);
         disk_used += du.unwrap_or(0.0);
-        let is_ready = n["ready"].as_bool();
+        let pods = wakes.map_or(0, |w| w["workers"].as_u64().unwrap_or(0));
+        let held = wakes.is_some_and(|w| w["held"].is_object());
+        let taking = wakes.is_some_and(|w| w["taking"].as_u64() > Some(0));
+        // Kubernetes' word, else the Quark Cluster's: a node that takes wakes,
+        // or would but for a hold, is up.
+        let is_ready = n["ready"]
+            .as_bool()
+            .or((pods > 0 && (taking || held)).then_some(true));
+        if !(pods == 0 && held && n["memory_bytes"].is_null()) {
+            counted_nodes += 1; // one that is gone, and only still held, isn't there
+        }
         if is_ready == Some(true) {
             ready += 1;
         }
@@ -583,6 +608,11 @@ async fn gather(app: &App) -> ApiResult<Value> {
             "system_bytes": system,
             "system_percent": pct(system, mt),
             "runtimes": runtimes_here,
+            // Whether runtimes can wake here at all, whether they do now, and
+            // who stopped it since when.
+            "takes_runtimes": pods > 0,
+            "taking_wakes": taking,
+            "held": wakes.map(|w| &w["held"]),
         }));
     }
 
@@ -654,12 +684,12 @@ async fn gather(app: &App) -> ApiResult<Value> {
                         .hosts
                         .iter()
                         .flatten()
-                        .map(|(name, state)| {
+                        .map(|Machine { name, state, node }| {
                             hosts_all += 1;
                             if state == "running" {
                                 hosts_awake += 1;
                             }
-                            json!({"name": name, "state": state})
+                            json!({"name": name, "state": state, "node": node})
                         })
                         .collect();
                     let projects: Vec<&&InstanceProject> =
@@ -671,6 +701,8 @@ async fn gather(app: &App) -> ApiResult<Value> {
                         "memory_bytes": rt_mem.get(&r.id),
                         "nodes": rt_nodes.get(&r.id).cloned().unwrap_or_default(),
                         "worker_hosts": if c.hosts.is_some() { Value::Array(hosts) } else { Value::Null },
+                        // Its last word, so only while it is up.
+                        "workers_running": if c.state.as_deref() == Some("running") { workers.get(&r.id) } else { None },
                         "projects": projects,
                     })
                 })
@@ -702,7 +734,7 @@ async fn gather(app: &App) -> ApiResult<Value> {
             "runtimes": runtimes.len(), "runtimes_awake": awake,
             "projects": projects.len(),
             "worker_hosts": hosts_all, "worker_hosts_awake": hosts_awake,
-            "nodes": nodes.len(), "nodes_ready": ready,
+            "nodes": counted_nodes, "nodes_ready": ready,
             "memory": if have { json!({"used": mem_used, "total": mem_total, "percent": pct(Some(mem_used), Some(mem_total))}) } else { Value::Null },
             "cpu": if have { json!({"used": cpu_used, "total": cpu_total, "percent": pct(Some(cpu_used), Some(cpu_total))}) } else { Value::Null },
             "disk": if have { json!({"used": disk_used, "total": disk_total, "percent": pct(Some(disk_used), Some(disk_total))}) } else { Value::Null },
@@ -754,8 +786,7 @@ pub async fn history(
         return Err(ApiError::bad("window is 1h, 24h or 7d"));
     }
     let node = q.node.unwrap_or_default();
-    let ok = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.';
-    if node.len() > 253 || !node.chars().all(ok) {
+    if !node_name(&node) {
         return Err(ApiError::bad("not a node name"));
     }
     let Some(clusters) = app.clusters.clone() else {
@@ -783,6 +814,63 @@ pub async fn history(
             "no_metrics",
             format!("{e:#}"),
         )),
+    }
+}
+
+/// PUT /v1/instance/nodes/{node}/hold: nothing new wakes on the node; what
+/// runs there stays until it sleeps.
+pub async fn hold_node(
+    State(app): St,
+    headers: HeaderMap,
+    Path(node): Path<String>,
+) -> ApiResult<StatusCode> {
+    let who = require_deployment_admin(&app, &headers).await?;
+    let by = app.db.user(&who.sub).await?.map(|u| u.name);
+    set_hold(&app, "PUT", &node, Some(json!({"by": by}))).await
+}
+
+/// DELETE /v1/instance/nodes/{node}/hold: the node takes new wakes again.
+pub async fn release_node(
+    State(app): St,
+    headers: HeaderMap,
+    Path(node): Path<String>,
+) -> ApiResult<StatusCode> {
+    require_deployment_admin(&app, &headers).await?;
+    set_hold(&app, "DELETE", &node, None).await
+}
+
+fn node_name(node: &str) -> bool {
+    let ok = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.';
+    node.len() <= 253 && node.chars().all(ok)
+}
+
+async fn set_hold(
+    app: &App,
+    method: &str,
+    node: &str,
+    body: Option<Value>,
+) -> ApiResult<StatusCode> {
+    if node.is_empty() || !node_name(node) {
+        return Err(ApiError::bad("not a node name"));
+    }
+    let failed = |why: String| ApiError::new(StatusCode::BAD_GATEWAY, "unavailable", why);
+    let Some(clusters) = &app.clusters else {
+        return Err(failed("this Quark Cloud has no Quark Cluster".into()));
+    };
+    match clusters.nodes(method, &format!("/{node}/hold"), body).await {
+        Ok((200..=299, _)) => Ok(StatusCode::NO_CONTENT),
+        // Its own word for a node it doesn't know. An older one has no such
+        // path, and says that in another way.
+        Ok((404, v)) if v["error"]["message"] == "no runtime can wake on that node" => {
+            Err(ApiError::not_found("node"))
+        }
+        Ok((s, v)) => Err(failed(
+            v["error"]["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("the Quark Cluster answered {s}")),
+        )),
+        Err(e) => Err(failed(format!("{e:#}"))),
     }
 }
 
@@ -840,6 +928,14 @@ mod tests {
         }
     }
 
+    fn machine(name: &str, state: &str) -> Machine {
+        Machine {
+            name: name.into(),
+            state: state.into(),
+            node: None,
+        }
+    }
+
     fn base() -> Seen {
         Seen {
             now: Some(at("2026-12-18T10:00:00Z")),
@@ -863,7 +959,7 @@ mod tests {
             "dp_1".into(),
             RuntimeSeen {
                 state: Some("running".into()),
-                hosts: Some(vec![("w1".into(), "running".into())]),
+                hosts: Some(vec![machine("w1", "running")]),
                 ..Default::default()
             },
         );
@@ -972,10 +1068,7 @@ mod tests {
             "dp_1".into(),
             RuntimeSeen {
                 state: Some("running".into()),
-                hosts: Some(vec![
-                    ("w1".into(), "failed".into()),
-                    ("w2".into(), "suspended".into()),
-                ]),
+                hosts: Some(vec![machine("w1", "crashed"), machine("w2", "suspended")]),
                 ..Default::default()
             },
         );

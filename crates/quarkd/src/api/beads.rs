@@ -9,11 +9,12 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
-    AcceptIssueDraft, BeadsMemory, BeadsState, BeadsStatus, DraftMessage, DraftRole, DraftText,
-    ErrorBody, Issue, IssueDetail, IssueDraft, IssueDraftState, IssueLink, IssueMigration,
-    IssueMigrationReport, IssuePatch, IssueProviderKind, IssueRelabel, IssueRelabelReport,
-    IssueTracking, IssueTrackingStatus, NewIssue, NewIssueComment, SyncDirection, SyncRule,
-    TrackerHealth, WriteIssueDraft, WriteSyncRules,
+    AcceptIssueDraft, ArchivedMemory, BeadsMemory, BeadsState, BeadsStatus, DraftMessage,
+    DraftRole, DraftText, ErrorBody, Issue, IssueDetail, IssueDraft, IssueDraftState, IssueLink,
+    IssueMigration, IssueMigrationReport, IssuePatch, IssueProviderKind, IssueRelabel,
+    IssueRelabelReport, IssueTracking, IssueTrackingStatus, MemoryArchiveReason, MemoryMap,
+    NewIssue, NewIssueComment, SyncDirection, SyncRule, TrackerHealth, UpdateMemoryDetails,
+    WriteIssueDraft, WriteSyncRules,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -476,7 +477,7 @@ fn changed_issues(state: &AppState, project_id: &str) {
 
 /// Who a person's write in the app is recorded as: the Project's owner,
 /// when it has one, else the tracker's own credential.
-fn by_person(state: &AppState, project_id: &str) -> Authorship {
+pub(super) fn by_person(state: &AppState, project_id: &str) -> Authorship {
     Authorship::person(issues(state).owner(project_id))
 }
 
@@ -667,10 +668,145 @@ pub async fn forget_memory(
     Path((id, key)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     project(&state, &id).await?;
+    crate::memory_book::put_away(
+        &state.beads,
+        &state.store,
+        &state.layout.home,
+        &id,
+        &key,
+        MemoryArchiveReason::Forgotten,
+        None,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Correct what Quark takes one of the Project's memories to be: its kind,
+/// which decides how fast it fades, and its topic.
+#[utoipa::path(
+    patch,
+    path = "/v1/projects/{id}/beads/memories/{key}",
+    tag = "beads",
+    params(
+        ("id" = String, Path, description = "Project id"),
+        ("key" = String, Path, description = "Memory key")
+    ),
+    request_body = UpdateMemoryDetails,
+    responses(
+        (status = 200, body = BeadsMemory),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody, description = "`no_beads`")
+    )
+)]
+pub async fn update_memory(
+    State(state): State<AppState>,
+    Path((id, key)): Path<(String, String)>,
+    Json(input): Json<UpdateMemoryDetails>,
+) -> Result<Json<BeadsMemory>, ApiError> {
+    project(&state, &id).await?;
+    let topic = input.topic.map(|t| t.trim().to_string());
+    if topic
+        .as_ref()
+        .is_some_and(|t| t.chars().count() > 60 || t.chars().any(char::is_control))
+    {
+        return Err(ApiError::invalid(
+            "a topic is one line of at most 60 characters",
+        ));
+    }
+    let list = || state.beads.memories(&state.store, &state.layout.home, &id);
+    if !list().await?.iter().any(|m| m.key == key) {
+        return Err(ApiError::not_found());
+    }
+    {
+        let (p, k) = (id.clone(), key.clone());
+        db(&state, move |s| {
+            s.set_memory_details(&p, &k, input.kind, topic.as_deref())
+        })
+        .await?;
+    }
+    crate::beads::memories_changed(&state.store, &id);
+    let found = list().await?.into_iter().find(|m| m.key == key);
+    found.map(Json).ok_or_else(ApiError::not_found)
+}
+
+/// The memories the Project no longer uses, the latest first: replaced by a
+/// newer one, merged, expired, moved to the docs or forgotten. Nothing is
+/// ever removed from here.
+#[utoipa::path(
+    get,
+    path = "/v1/projects/{id}/memory/archive",
+    tag = "memory",
+    params(("id" = String, Path, description = "Project id")),
+    responses((status = 200, body = Vec<ArchivedMemory>), (status = 404, body = ErrorBody))
+)]
+pub async fn memory_archive(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ArchivedMemory>>, ApiError> {
+    project(&state, &id).await?;
+    Ok(Json(
+        db(&state, move |s| crate::memory_book::archive(s, &id)).await?,
+    ))
+}
+
+/// Where the Project's memories stand on a map of what they say, for the
+/// app's Atlas.
+#[utoipa::path(
+    get,
+    path = "/v1/projects/{id}/memory/map",
+    tag = "memory",
+    params(("id" = String, Path, description = "Project id")),
+    responses(
+        (status = 200, body = MemoryMap),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody, description = "`no_beads`")
+    )
+)]
+pub async fn memory_map(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<MemoryMap>, ApiError> {
+    project(&state, &id).await?;
+    // Also answers `no_beads`, and brings the book up to what Beads holds.
     state
         .beads
-        .forget(&state.store, &state.layout.home, &id, &key)
+        .memories(&state.store, &state.layout.home, &id)
         .await?;
+    let entries = db(&state, move |s| s.memory_book(&id)).await?;
+    let map = tokio::task::spawn_blocking(move || {
+        let live: Vec<_> = entries
+            .into_iter()
+            .filter(|e| e.archived.is_none())
+            .collect();
+        crate::memory_map::place(&live)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(map))
+}
+
+/// Put an archived memory back in force, as it was.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{id}/memory/archive/{key}/restore",
+    tag = "memory",
+    params(
+        ("id" = String, Path, description = "Project id"),
+        ("key" = String, Path, description = "Memory key")
+    ),
+    responses(
+        (status = 204),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody, description = "`no_beads`")
+    )
+)]
+pub async fn restore_memory(
+    State(state): State<AppState>,
+    Path((id, key)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    project(&state, &id).await?;
+    crate::memory_book::restore(&state.beads, &state.store, &state.layout.home, &id, &key).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1136,6 +1272,10 @@ pub(super) async fn ready(state: &AppState, project_id: &str) -> bool {
         unlink_issue,
         list_memories,
         forget_memory,
+        update_memory,
+        memory_archive,
+        memory_map,
+        restore_memory,
         list_drafts,
         start_draft,
         refine_draft,
@@ -1199,7 +1339,13 @@ pub(super) fn router() -> axum::Router<AppState> {
         .route("/v1/projects/{id}/beads/memories", get(list_memories))
         .route(
             "/v1/projects/{id}/beads/memories/{key}",
-            delete(forget_memory),
+            delete(forget_memory).patch(update_memory),
+        )
+        .route("/v1/projects/{id}/memory/archive", get(memory_archive))
+        .route("/v1/projects/{id}/memory/map", get(memory_map))
+        .route(
+            "/v1/projects/{id}/memory/archive/{key}/restore",
+            post(restore_memory),
         )
         .route(
             "/v1/projects/{id}/issue-drafts",

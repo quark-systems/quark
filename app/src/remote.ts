@@ -1,8 +1,8 @@
-// Remote data planes from the desktop app: sign in to a control plane, pick one of its
-// data planes, and talk to that core instead of a local daemon. The desktop shell does
+// Quark Cloud from the desktop app: sign in, list the data planes it reaches, and get the
+// tokens their cores take. The desktop shell does
 // the sign-in and holds the refresh token (src-tauri/src/remote.rs); this module only
 // calls it. A plain browser has no shell, so there it is not offered.
-import { setRemoteConnection, setTokenSource, type DataPlaneToken, type RemoteConnection } from "./api/client";
+import { forgetDeviceToken, setDeviceTokenSource, setTokenSource, type DataPlaneToken, type RemoteConnection } from "./api/client";
 
 export interface RemoteDataPlane {
   org: { id: string; name: string; role: string };
@@ -25,6 +25,21 @@ export function initRemote() {
   if (!remoteAvailable()) return;
   setTokenSource((conn: RemoteConnection, fresh: boolean) =>
     invoke<DataPlaneToken>("remote_token", { control: conn.control, dataPlane: conn.dataPlane, fresh }));
+  setDeviceTokenSource((address) => invoke<string | null>("pairing_token", { address }));
+}
+
+/** Signs this computer in to the Quark at `address` with a code; the shell keeps the sign-in. */
+export async function pairWithCode(address: string, code: string): Promise<void> {
+  if (!remoteAvailable()) throw new Error("Open that address in this browser to sign in to it.");
+  await invoke<string>("pairing_pair", { address, code });
+  forgetDeviceToken(address);
+}
+
+/** Ends this computer's sign-in to the Quark at `address`, if it has one. */
+export async function endPairing(address: string): Promise<void> {
+  if (!remoteAvailable()) return;
+  await invoke("pairing_sign_out", { address });
+  forgetDeviceToken(address);
 }
 
 /** The control plane last signed in to, for the sign-in form. */
@@ -43,18 +58,14 @@ export function dataPlanes(control: string): Promise<RemoteDataPlane[]> {
   return invoke<RemoteDataPlane[]>("remote_data_planes", { control });
 }
 
-/** Points the app at `dp`'s core; the caller restarts the event stream. */
-export async function connectDataPlane(control: string, dp: RemoteDataPlane): Promise<void> {
-  const conn: RemoteConnection = { control: control.trim(), dataPlane: dp.data_plane.id, name: dp.data_plane.name };
-  const t = await invoke<DataPlaneToken>("remote_token", { control: conn.control, dataPlane: conn.dataPlane, fresh: true });
-  if (!t.address) throw new Error(`${dp.data_plane.name} has no address yet; its core has not registered.`);
-  setRemoteConnection(conn, t.address);
+/** Who is signed in to a Quark Cloud from this computer; refused when nobody is. */
+export function cloudMe(control: string): Promise<{ user: { login?: string | null; name: string } }> {
+  return invoke("remote_me", { control });
 }
 
-/** Back to the local daemon; signs out of the control plane too when `signOut`. */
-export async function leaveRemote(control: string | null, signOut: boolean): Promise<void> {
-  setRemoteConnection(null);
-  if (signOut && control) await invoke<void>("remote_sign_out", { control });
+/** Signs this computer out of a Quark Cloud, for every connection through it. */
+export function signOut(control: string): Promise<void> {
+  return invoke("remote_sign_out", { control });
 }
 
 export interface GitHubInstallation { id: number; account: string; kind?: string }
@@ -89,3 +100,6 @@ export function deviceApprove(control: string, userCode: string): Promise<{ devi
 /** A device sign-in code that arrived by link (`quark://device?control=…&code=…`). */
 export interface DeviceCodeLink { control: string; code: string }
 export const DEVICE_CODE_EVENT = "quark:device-code";
+/** A code for a Quark at its own address, by link (`quark://pair?address=…&code=…`). */
+export interface PairLink { address: string; code: string }
+export const PAIR_EVENT = "quark:pair-code";

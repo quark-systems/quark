@@ -1,10 +1,12 @@
-//! Credentials Quark keeps for accounts and Projects, in the macOS Keychain.
+//! Credentials Quark keeps for accounts and Projects, in this daemon's secret
+//! store ([`crate::secrets`]): the macOS Keychain, or on Linux the system
+//! keyring or a sealed file.
 //!
 //! Each credential belongs to one owner: an account's host token (the
 //! token its workers sign in with on worker hosts, such as a Claude Code
 //! setup-token) or a Project's GitHub token (what its workers on worker
 //! hosts clone, push and open pull requests with). The secret is kept in
-//! the Keychain under [`service`]; the store records only that one is kept
+//! that store under [`service`]; the store records only that one is kept
 //! ([`crate::store::CredentialRow`]), and a worker's environment carries a
 //! reference the supervisor resolves at launch
 //! ([`quark_supervisor::secrets`]).
@@ -146,7 +148,7 @@ pub fn service(scope: &str, owner: &str, kind: &str) -> String {
     }
 }
 
-/// Kept credentials: the Keychain plus the store's record of them.
+/// Kept credentials: the secret store plus the store's record of them.
 pub struct Credentials {
     store: Arc<Store>,
     secrets: Arc<dyn SecretStore>,
@@ -168,21 +170,20 @@ impl Credentials {
         &self.store
     }
 
-    /// Keep `secret` under the Keychain (or secret store) `service`, with no
-    /// record: the caller keeps its own ([`crate::project_secrets`]).
-    pub async fn keep(&self, service: &str, secret: &str) -> Result<()> {
-        self.secrets.set(service, secret).await.map_err(|e| {
-            StoreError::Invalid(format!("could not keep the secret in the Keychain: {e}"))
-        })
+    /// Where secrets are kept: for one with no record here, because the
+    /// caller keeps its own ([`crate::project_secrets`]).
+    pub fn secrets(&self) -> &dyn SecretStore {
+        self.secrets.as_ref()
     }
 
-    /// Forget what `service` keeps.
-    pub async fn forget(&self, service: &str) -> Result<()> {
-        self.secrets.delete(service).await.map_err(|e| {
-            StoreError::Invalid(format!(
-                "could not remove the secret from the Keychain: {e}"
-            ))
-        })
+    fn with_place(&self, r: CredentialRow) -> KeptCredential {
+        let at = self.secrets.kept(&service(&r.scope, &r.owner, &r.kind));
+        KeptCredential {
+            hint: r.hint,
+            set_at: r.set_at,
+            kept_in: at.map(|k| k.place),
+            old_copy: at.is_some_and(|k| k.old_copy),
+        }
     }
 
     /// [`git_env`] for `project`.
@@ -192,7 +193,10 @@ impl Credentials {
 
     /// `owner`'s `kind` credential, when one is kept.
     pub fn kept(&self, scope: &str, owner: &str, kind: &str) -> Result<Option<KeptCredential>> {
-        Ok(self.store.credential(scope, owner, kind)?.map(kept))
+        Ok(self
+            .store
+            .credential(scope, owner, kind)?
+            .map(|r| self.with_place(r)))
     }
 
     /// Every account with a kept host token, by id.
@@ -202,7 +206,7 @@ impl Credentials {
             .credentials()?
             .into_iter()
             .filter(|r| r.scope == ACCOUNT && r.kind == HOST_TOKEN)
-            .map(|r| (r.owner.clone(), kept(r)))
+            .map(|r| (r.owner.clone(), self.with_place(r)))
             .collect())
     }
 
@@ -219,9 +223,7 @@ impl Credentials {
         self.secrets
             .set(&service(scope, owner, kind), &secret)
             .await
-            .map_err(|e| {
-                StoreError::Invalid(format!("could not keep the token in the Keychain: {e}"))
-            })?;
+            .map_err(|e| StoreError::Invalid(format!("could not keep the token: {e}")))?;
         let row = CredentialRow {
             scope: scope.into(),
             owner: owner.into(),
@@ -232,17 +234,15 @@ impl Credentials {
                 .unwrap_or_default(),
         };
         self.store.put_credential(&row)?;
-        Ok(kept(row))
+        Ok(self.with_place(row))
     }
 
-    /// Forget `owner`'s `kind` credential, from the Keychain too.
+    /// Forget `owner`'s `kind` credential, from the secret store too.
     pub async fn clear(&self, scope: &str, owner: &str, kind: &str) -> Result<()> {
         self.secrets
             .delete(&service(scope, owner, kind))
             .await
-            .map_err(|e| {
-                StoreError::Invalid(format!("could not remove the token from the Keychain: {e}"))
-            })?;
+            .map_err(|e| StoreError::Invalid(format!("could not remove the token: {e}")))?;
         self.store.delete_credential(scope, owner, kind)
     }
 
@@ -465,13 +465,6 @@ fn github_service_of(project: &str, own: bool, core: bool) -> Option<String> {
         (true, _) => Some(service(PROJECT, project, GITHUB_TOKEN)),
         (false, true) => Some(CORE_GITHUB_TOKEN.to_string()),
         (false, false) => None,
-    }
-}
-
-fn kept(r: CredentialRow) -> KeptCredential {
-    KeptCredential {
-        hint: r.hint,
-        set_at: r.set_at,
     }
 }
 

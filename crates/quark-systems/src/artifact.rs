@@ -135,24 +135,6 @@ pub struct UpdateArtifact {
     pub archived: Option<bool>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn kinds_round_trip() {
-        for k in LibraryKind::ALL {
-            assert_eq!(LibraryKind::parse(k.as_str()), Some(k));
-            assert_eq!(
-                serde_json::to_string(&k).unwrap(),
-                format!("\"{}\"", k.as_str())
-            );
-        }
-        assert_eq!(LibraryKind::parse(" Doc "), Some(LibraryKind::Doc));
-        assert_eq!(LibraryKind::parse("canvas"), None);
-    }
-}
-
 /// Where the library's pages load: a loopback origin apart from the API's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ArtifactSandbox {
@@ -318,4 +300,22 @@ pub struct SendArtifactComment {
 pub struct ResolveArtifactComment {
     #[serde(default)]
     pub note: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds_round_trip() {
+        for k in LibraryKind::ALL {
+            assert_eq!(LibraryKind::parse(k.as_str()), Some(k));
+            assert_eq!(
+                serde_json::to_string(&k).unwrap(),
+                format!("\"{}\"", k.as_str())
+            );
+        }
+        assert_eq!(LibraryKind::parse(" Doc "), Some(LibraryKind::Doc));
+        assert_eq!(LibraryKind::parse("canvas"), None);
+    }
 }

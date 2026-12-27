@@ -13,6 +13,8 @@ name = "quark-control"
 path = "src/main.rs"
 
 [dependencies]
+quark-redact.workspace = true
+quark-apns.workspace = true
 quark-build.workspace = true
 quark-auth.workspace = true
 anyhow.workspace = true
@@ -23,7 +25,7 @@ base64.workspace = true
 clap.workspace = true
 deadpool-postgres = "0.14"
 getrandom = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true

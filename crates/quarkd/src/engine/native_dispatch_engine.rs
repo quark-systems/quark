@@ -39,18 +39,18 @@ use quark_core::{
 };
 use quark_dispatch::events::PREFIX;
 use quark_dispatch::{
-    Accounts, Choice, Classifier, Configs, DispatchConfig, DispatchEvent, Dispatcher, LocalSpawner,
-    NoAccounts, Parts, Pending, PoolAccount, Profile, ProviderFamilies, QuotaSource, Request,
-    Resolution, Settings, Spawner, Stage, Status,
+    Accounts, Choice, Classifier, Configs, Controls, DispatchConfig, DispatchEvent, Dispatcher,
+    LocalSpawner, NoAccounts, Parts, Pending, PoolAccount, Profile, ProviderFamilies, QuotaSource,
+    Request, Resolution, Settings, Spawner, Stage, Status,
 };
 use quark_supervisor::{SpawnRequest, Supervisor};
 use quark_systems::{
-    AgentConfig, DispatchCandidate, DispatchChoice, DispatchRule, DispatchStatus, TaskKind,
-    TaskState,
+    AgentConfig, DispatchCandidate, DispatchChoice, DispatchRule, DispatchStatus, TaskState,
 };
 
 use super::{
-    EngineError, EngineResolution, EngineTask, NewTask, StartOutcome, TaskStart, WorkspaceRef,
+    EngineError, EngineResolution, EngineTask, NewTask, ReviewRequest, ReviewStage, ReviewerChoice,
+    StartOutcome, TaskStart, WorkspaceRef,
 };
 
 /// Where a Project workspace keeps its source repos' primary checkouts.
@@ -92,6 +92,10 @@ const MAX_SLUG: usize = 40;
 const MAX_SUFFIX: usize = 100;
 const REPLAY_BATCH: usize = 512;
 
+/// The queue's backlog: the last 6 hours in steps of 5 minutes.
+const BACKLOG_STEP: Duration = Duration::from_secs(5 * 60);
+const BACKLOG_STEPS: u32 = 72;
+
 type Key = (ProjectId, TaskId);
 
 /// What [`NativeDispatch`] is built from, besides the supervisor.
@@ -106,6 +110,11 @@ pub struct DispatchParts {
     pub settings: Settings,
     /// Frees disk on a host running low by pruning idle pool worktrees.
     pub pool: Option<Arc<dyn quark_dispatch::IdlePool>>,
+    /// Why no worker may start now ([`crate::memory_guard`]).
+    pub hold: Option<quark_dispatch::Hold>,
+    /// This machine's overload signal; `None` never holds new
+    /// workers for pressure (tests, and hosts without `/proc`).
+    pub pressure: Option<Arc<dyn quark_dispatch::PressureSource>>,
 }
 
 impl DispatchParts {
@@ -119,7 +128,15 @@ impl DispatchParts {
             hosts: Arc::new(quark_hosts::EventHosts::new(log.clone(), host.clone())),
             log,
             host,
-            classifier: Arc::new(quark_dispatch::SystemOne::default()),
+            // The daemon's own secret store, so a classifier's
+            // `keychain:` credential on Linux resolves the same way
+            // every other secret does (system keyring or sealed file).
+            // On macOS SystemOne keeps reading `security` directly, so
+            // an item the user stored themselves keeps working.
+            classifier: Arc::new(
+                quark_dispatch::SystemOne::default()
+                    .with_secrets(Arc::new(crate::secrets::default_store())),
+            ),
             quota: Arc::new(crate::native_dispatch::quota(config)),
             families: crate::native_dispatch::families(config),
             settings: Settings {
@@ -127,6 +144,8 @@ impl DispatchParts {
                 ..Settings::default()
             },
             pool: None,
+            hold: None,
+            pressure: Some(Arc::new(quark_dispatch::FilePressureSource::default())),
         }
     }
 }
@@ -170,6 +189,23 @@ pub struct NativeDispatch {
     recorded: Recorded,
 }
 
+#[async_trait::async_trait]
+impl quark_supervisor::WorkerLimit for NativeDispatch {
+    async fn max_workers(&self, project: &ProjectId) -> Option<usize> {
+        self.dispatcher
+            .max_workers(project)
+            .await
+            .map(|n| n as usize)
+    }
+
+    async fn machine_max_workers(&self) -> Option<usize> {
+        self.dispatcher
+            .machine_max_workers()
+            .await
+            .map(|n| n as usize)
+    }
+}
+
 impl NativeDispatch {
     /// A dispatcher over `parts.log`, caught up with it, spawning on
     /// `supervisor`.
@@ -196,7 +232,9 @@ impl NativeDispatch {
                 spawner: spawner.clone(),
                 // The red-main guard comes with native verification (slice 2).
                 guard: None,
+                hold: parts.hold,
                 pool: parts.pool,
+                pressure: parts.pressure,
             },
             parts.settings,
         )
@@ -237,12 +275,102 @@ impl NativeDispatch {
         self.dispatcher.tick().await.map(drop).map_err(engine_error)
     }
 
+    /// What holds dispatch back, and the backlog over the last 6 hours.
+    pub async fn queue(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<quark_systems::DispatchQueue, EngineError> {
+        let project = project_id.map(ProjectId::from);
+        let q = self
+            .dispatcher
+            .queue(project.as_ref(), BACKLOG_STEP, BACKLOG_STEPS)
+            .await
+            .map_err(engine_error)?;
+        let rfc3339 = time::format_description::well_known::Rfc3339;
+        Ok(quark_systems::DispatchQueue {
+            paused: q.paused,
+            machine_max_workers: self.dispatcher.machine_max_workers().await,
+            pressure_hold: self.dispatcher.pressure_hold(),
+            projects: q
+                .projects
+                .into_iter()
+                .map(|(p, c)| quark_systems::ProjectQueue {
+                    project_id: p.to_string(),
+                    paused: c.paused,
+                    max_workers: c.max_workers,
+                })
+                .collect(),
+            backlog: q
+                .backlog
+                .into_iter()
+                .map(|(at, waiting)| quark_systems::BacklogPoint {
+                    at: at.format(&rfc3339).unwrap_or_default(),
+                    waiting,
+                })
+                .collect(),
+        })
+    }
+
+    /// Set what holds dispatch back for one Project, or for all of them,
+    /// and place what may start now.
+    pub async fn set_queue(
+        &self,
+        project_id: Option<&str>,
+        controls: quark_systems::QueueControls,
+    ) -> Result<(), EngineError> {
+        let project = project_id.map_or_else(ProjectId::engine, ProjectId::from);
+        if project_id.is_some() && controls.machine_max_workers.is_some() {
+            return Err(EngineError::Invalid(
+                "machine_max_workers is set for every Project".into(),
+            ));
+        }
+        // A field absent from the request keeps the stored limit;
+        // only an explicit value or `null` changes it, so an older
+        // app that never sends the field cannot clear it.
+        let existing = self.dispatcher.controls(&project).await;
+        let controls = Controls {
+            paused: controls.paused,
+            max_workers: controls.max_workers.unwrap_or(existing.max_workers),
+            machine_max_workers: controls
+                .machine_max_workers
+                .unwrap_or(existing.machine_max_workers),
+        };
+        self.dispatcher
+            .set_controls(&project, controls)
+            .await
+            .map_err(engine_error)?;
+        self.place().await
+    }
+
+    /// Why new workers wait on this machine's overload, from the
+    /// dispatcher's gate.
+    pub fn pressure_hold(&self) -> Option<String> {
+        self.dispatcher.pressure_hold()
+    }
+
+    /// Lift the overload hold for a while, then place what may start.
+    pub fn start_anyway(&self) {
+        self.dispatcher.start_anyway();
+    }
+
     /// Create the task, resolve its agent, and start it if a host has room.
     pub async fn start(&self, ws: &WorkspaceRef, task: &NewTask) -> Result<TaskStart, EngineError> {
         if task.title.trim().is_empty() || task.brief.trim().is_empty() {
             return Err(EngineError::Invalid(
                 "a task needs a title and a brief".into(),
             ));
+        }
+        let mut env = BTreeMap::new();
+        if let Some(skill) = &task.skill {
+            if !quark_supervisor::skills::names().any(|n| n == skill) {
+                return Err(EngineError::Invalid(format!(
+                    "Quark ships no skill {skill:?}; it has {}",
+                    quark_supervisor::skills::names()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+            env.insert(quark_supervisor::skills::ENV.to_string(), skill.clone());
         }
         let p = self.roots.remember(ws);
         let repo = source_repo(&ws.root, task.repo.as_deref())?;
@@ -268,7 +396,7 @@ impl NativeDispatch {
                 base: None,
                 isolation: IsolationMode::Native,
                 policy: Default::default(),
-                env: BTreeMap::new(),
+                env: env.clone(),
                 profile: profile.clone(),
             };
             let submitted = match (&profile, task.rule.as_deref()) {
@@ -289,6 +417,141 @@ impl NativeDispatch {
         Err(EngineError::Invalid(format!(
             "no free task id for {base:?}; give the task another title"
         )))
+    }
+
+    /// Start a reviewer of `author`'s pull request: a review task in a
+    /// worktree of the author's repo at the pull request's branch. When the
+    /// first agent has no account to run under, the next one is tried.
+    pub async fn start_review(
+        &self,
+        ws: &WorkspaceRef,
+        author: &TaskId,
+        review: &ReviewRequest,
+    ) -> Result<String, EngineError> {
+        let p = self.roots.remember(ws);
+        let (_, worker) = self
+            .supervisor
+            .task(&p, author)
+            .ok_or_else(|| EngineError::TaskNotFound(author.to_string()))?;
+        let mut agents = match &review.reviewer {
+            ReviewerChoice::Agent(a) => vec![profile_of(a)],
+            ReviewerChoice::Any { cross_model } => {
+                let g = worker.current.as_ref();
+                let a = &worker.assignment;
+                let by = Profile {
+                    harness: g.map_or(&a.harness, |g| &g.harness).clone(),
+                    model: g.map_or(&a.model, |g| &g.model).clone(),
+                    ..Profile::default()
+                };
+                let config = self.roots.config(&p).await.unwrap_or_default();
+                reviewers(&config, &by, *cross_model)
+            }
+        }
+        .into_iter();
+        let prefix = format!("{}{author}.", TaskId::REVIEW);
+        let pending = self.dispatcher.pending().await.map_err(engine_error)?;
+        let mut n = 0;
+        let earlier = (self.supervisor.fleet().all().into_iter())
+            .map(|w| (w.project, w.task))
+            .chain(pending.into_iter().map(|x| (x.project, x.task)))
+            .filter(|(q, _)| q == &p);
+        for (_, t) in earlier {
+            if let Some(k) = t.as_str().strip_prefix(&prefix) {
+                n = n.max(k.parse::<usize>().unwrap_or(0));
+                self.end_review(ws, &t).await?;
+            }
+        }
+        let first = agents.next();
+        let mut submitted = None;
+        // An id whose task was withdrawn is in neither list above.
+        for k in n + 1..=n + MAX_SUFFIX {
+            let t = TaskId::new(format!("{prefix}{k}"));
+            let request = Request {
+                title: review.title.clone(),
+                brief: review.brief.clone(),
+                repo: worker.assignment.repo.clone(),
+                branch: format!("quark/{t}"),
+                base: Some(review.branch.clone()),
+                isolation: IsolationMode::Native,
+                policy: Default::default(),
+                env: BTreeMap::new(),
+                profile: first.clone(),
+            };
+            match self.dispatcher.submit(p.clone(), t.clone(), request).await {
+                Ok(stage) => {
+                    submitted = Some((t, stage));
+                    break;
+                }
+                Err(CoreError::Invalid(m)) if m.contains("already dispatched") => continue,
+                Err(e) => return Err(engine_error(e)),
+            }
+        }
+        let Some((t, mut stage)) = submitted else {
+            return Err(EngineError::Invalid(format!(
+                "no free review id for {author}"
+            )));
+        };
+        while let Stage::Escalated { reason } = &stage {
+            let Some(next) = agents.next() else {
+                let reason = format!("no agent could review: {reason}");
+                self.end_review(ws, &t).await?;
+                return Err(EngineError::Command(reason));
+            };
+            stage = (self.dispatcher.choose(&p, &t, next).await).map_err(engine_error)?;
+        }
+        match self.settle(&p, &t, stage).await {
+            Ok(_) => Ok(t.to_string()),
+            Err(e) => {
+                let _ = self.end_review(ws, &t).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Where a review the supervisor does not have stands.
+    pub async fn review_waits(
+        &self,
+        p: &ProjectId,
+        t: &TaskId,
+    ) -> Result<ReviewStage, EngineError> {
+        let pending = self.dispatcher.pending().await.map_err(engine_error)?;
+        if pending.iter().any(|x| &x.project == p && &x.task == t) {
+            return Ok(ReviewStage::Running {
+                harness: None,
+                model: None,
+            });
+        }
+        Ok(ReviewStage::Failed(self.spawner.failure(p, t).map_or_else(
+            || "the reviewer is gone".into(),
+            |e| format!("the reviewer did not start: {e}"),
+        )))
+    }
+
+    /// Stop a review task wherever it is, and give its worktree back.
+    pub async fn end_review(&self, ws: &WorkspaceRef, t: &TaskId) -> Result<(), EngineError> {
+        let p = self.roots.remember(ws);
+        if !t.is_review() {
+            return Err(EngineError::Invalid(format!("{t} is not a review")));
+        }
+        match self.dispatcher.withdraw(&p, t).await {
+            // It is with the supervisor, or gone.
+            Ok(()) | Err(CoreError::NotFound(_)) | Err(CoreError::Invalid(_)) => {}
+            Err(e) => return Err(engine_error(e)),
+        }
+        let Some((record, worker)) = self.supervisor.task(&p, t) else {
+            return Ok(());
+        };
+        if !record.state.is_finished() {
+            self.supervisor.cancel(&p, t).await.map_err(engine_error)?;
+        }
+        if !worker.is_released() {
+            // Its changes are nobody's: a reviewer delivers findings.
+            self.supervisor
+                .discard_teardown(&p, t)
+                .await
+                .map_err(engine_error)?;
+        }
+        Ok(())
     }
 
     /// The coordinator's agent for a task whose dispatch escalated.
@@ -422,7 +685,7 @@ impl NativeDispatch {
         if !ws.root.is_dir() {
             return Err(EngineError::WorkspaceNotFound(ws.root.clone()));
         }
-        DispatchConfig::parse(config)
+        DispatchConfig::parse_for_save(config)
             .map_err(|e| EngineError::Invalid(format!("crew dispatch config refused: {e}")))?;
         let path = ws.root.join(CONFIG_FILE);
         let text = config.to_string();
@@ -451,6 +714,38 @@ impl NativeDispatch {
             .map(queued_task)
             .collect())
     }
+}
+
+/// The Project's agents in the order they are asked to review `by`'s work.
+/// First the ones dispatch would have picked instead of `by` (the same
+/// rule's), then the default's, then every other rule's. With `cross_model`
+/// another harness comes before another model of `by`'s own, and `by`
+/// itself is last.
+fn reviewers(config: &DispatchConfig, by: &Profile, cross_model: bool) -> Vec<Profile> {
+    let harness = |p: &Profile| super::engine_harness(&p.harness).to_string();
+    let own = harness(by);
+    let same = |p: &Profile| harness(p) == own && p.model == by.model;
+    let (peers, others): (Vec<_>, Vec<_>) = config
+        .rules
+        .iter()
+        .partition(|r| r.profiles.iter().any(same));
+    let mut out: Vec<Profile> = Vec::new();
+    let all = peers
+        .iter()
+        .flat_map(|r| &r.profiles)
+        .chain(&config.default)
+        .chain(others.iter().flat_map(|r| &r.profiles))
+        .chain(std::iter::once(by));
+    for p in all {
+        let seen = |q: &Profile| q.harness == p.harness && q.model == p.model && q.pool == p.pool;
+        if !out.iter().any(seen) {
+            out.push(p.clone());
+        }
+    }
+    if cross_model {
+        out.sort_by_key(|p| (harness(p) == own, same(p)));
+    }
+    out
 }
 
 fn started(t: &TaskId, outcome: StartOutcome) -> TaskStart {
@@ -492,7 +787,7 @@ fn queued_task(p: &Pending) -> EngineTask {
     EngineTask {
         id: p.task.to_string(),
         title: p.request.title.clone(),
-        kind: Some(TaskKind::Ship),
+        kind: Some(super::native::kind_of(&p.task)),
         state: TaskState::Queued,
         state_note: Some(note(p)),
         state_source: Some(super::native::SOURCE.to_string()),
@@ -502,10 +797,13 @@ fn queued_task(p: &Pending) -> EngineTask {
         terminal: None,
         worktree: None,
         worktree_at: None,
+        agent_session: None,
         host: None,
         unhealthy: None,
+        warnings: Vec::new(),
         unanswered_since: None,
         parked_at: None,
+        session_ended: false,
     }
 }
 
@@ -532,6 +830,7 @@ fn engine_error(e: CoreError) -> EngineError {
         CoreError::Invalid(m) | CoreError::Refused(m) | CoreError::Unsupported(m) => {
             EngineError::Invalid(m)
         }
+        CoreError::Unreachable(m) => EngineError::Unreachable(m),
         other => EngineError::Command(other.to_string()),
     }
 }
@@ -661,6 +960,7 @@ pub fn engine_resolution(r: &Resolution) -> EngineResolution {
             .collect(),
         profile: r.profile().map(|p| choice_of(p, None)),
         fallback: r.fallback.clone(),
+        selected: r.selected.clone(),
         classifier_consulted: r.answer.is_some(),
         classifier_model: r.answer.as_ref().and_then(|a| a.model.clone()),
         confidence: r.answer.as_ref().map(|a| a.confidence),
@@ -765,7 +1065,8 @@ impl Spawner for RecordingSpawner {
             .env
             .extend(crate::cloud_credentials::env_for(request.project.as_str()));
         // Its custom secrets: a stand-in for one at the edge, a reference
-        // the supervisor resolves for one with the real value.
+        // the supervisor resolves for one with the real value. A started
+        // worker is stamped by the supervisor's Launched hook.
         request
             .assignment
             .env
@@ -983,5 +1284,30 @@ mod tests {
         }
         assert!(source_repo(root, Some("nope")).is_err());
         assert!(source_repo(root, Some("../app")).is_err());
+    }
+
+    #[test]
+    fn another_harness_reviews_first_and_the_author_last() {
+        let config = DispatchConfig::parse(
+            r#"{"rules":[
+                {"when":"small","use":{"harness":"pi"}},
+                {"when":"big","use":[{"harness":"claude","model":"opus"},{"harness":"codex"}]}],
+              "default":[{"harness":"claude","model":"sonnet"},{"harness":"codex"}]}"#,
+        )
+        .unwrap();
+        let by = Profile {
+            harness: "claude-code".into(),
+            model: Some("opus".into()),
+            ..Profile::default()
+        };
+        let order = |cross| -> Vec<String> {
+            let all = reviewers(&config, &by, cross);
+            all.iter().map(Profile::label).collect()
+        };
+        assert_eq!(
+            order(true)[..3],
+            ["codex:-", "pi:-", "claude:sonnet"].map(String::from)
+        );
+        assert_eq!(order(false)[0], "claude:opus");
     }
 }

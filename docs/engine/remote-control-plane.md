@@ -19,6 +19,7 @@ If it is down, running data planes keep working, and clients holding a valid tok
 | `QUARK_CONTROL_SIGNING_KEY` | `<kid>.<seed>` from `quark-control keygen`, injected as a secret |
 | `QUARK_CONTROL_GITHUB_CLIENT_ID`, `_SECRET` | The GitHub OAuth app people sign in with. Without them sign-in answers 503 and everything else (keys, registration, heartbeats) works |
 | `QUARK_CONTROL_GITHUB_APP_ID`, `_KEY` | The Quark GitHub App and its private key (PEM), for cores' installation tokens ([GitHub on a data plane](remote-github.md)). Without them cores get no GitHub tokens |
+| `QUARK_CONTROL_APNS_KEY`, `_KEY_ID`, `_TEAM`, `_APP` | Apple's push key, for notifications in the iPhone and iPad app ([Notifications](push.md)). Without it none are sent |
 | `QUARK_CONTROL_SIGN_IN`, `QUARK_CONTROL_ADMINS` | Who may sign in. `open` (default): any GitHub account. `allowlist`: only the deployment admins in `QUARK_CONTROL_ADMINS` (comma-separated numeric GitHub user ids, required), the people they add on the console's Access page (`/v1/sign-in`, kept by GitHub id), and anyone with a pending org invitation (added to the list when they first sign in). Others get the invite-only page and no account. Removing someone revokes their refresh tokens and withdraws their invitations. `QUARK_CONTROL_SIGN_IN` only seeds the rule at first start (table `instance_settings`); after that admins change it on the Access page (`PUT /v1/sign-in/rule {mode}`), and it takes effect at once. With no admins it is always open |
 | `QUARK_CONTROL_TEST_PEOPLE` | `true`: the sign-in page also offers made-up test people (subject `test-<login>`), beside GitHub, to try invitations and a second developer. Refused unless `QUARK_CONTROL_URL` is on this machine. On in the local Quark Cluster |
 | `QUARK_CONTROL_DEV_IDENTITY` | A login. While no GitHub OAuth app is set, sign-in skips GitHub and signs in this one person (subject `dev-<login>`). Refused unless `QUARK_CONTROL_URL` is on this machine. For the local Quark Cluster and tests |
@@ -36,7 +37,7 @@ GitHub sign-in is OAuth 2.0, not OpenID Connect, so each identity provider is an
 1. The app opens `GET /v1/auth/github/start?redirect_uri=…&code_challenge=…&state=…&device=…` in the browser. `redirect_uri` must be a loopback address on any port (RFC 8252) or `quark://`; the challenge must be PKCE S256. The desktop app sends `redirect_port=<port>` instead, meaning `http://127.0.0.1:<port>/signed-in`, because AWS WAF's common rule set refuses (403) a query that holds a loopback URL.
 2. GitHub calls back to `/v1/auth/github/callback`. The control plane finds or makes the user and redirects to the app's `redirect_uri` with a one-time code that lasts two minutes.
 3. The app trades it with its PKCE verifier at `POST /v1/auth/token` for a refresh token and a 15-minute session token.
-4. `POST /v1/auth/refresh` rotates the refresh token on every use. A refresh token used twice revokes every token of that sign-in, so a stolen copy signs both holders out. `POST /v1/auth/logout` revokes too. Refresh tokens last 30 days unused.
+4. `POST /v1/auth/refresh` rotates the refresh token on every use. A device can lose the answer with its new token, so for a day the last spent token still works while its replacement is unused, and the lost replacement stops working. Any other spent token revokes every token of that sign-in, so a stolen copy signs both holders out. `POST /v1/auth/logout` revokes too. Refresh tokens last 30 days unused.
 
 Tokens, codes and invitations are random 256-bit values, shown once and stored only as hashes.
 
@@ -71,6 +72,10 @@ An invitation link is `/invite/<code>`. It shows the org, the role and who sent 
 | `POST /v1/orgs/{org}/data-planes {name, region}`, `DELETE …/{dp}` | admin; the registration code is shown once |
 | `POST /v1/data-planes/{dp}/register {code, jwk, address, version}` | the core, once, with its registration code |
 | `POST /v1/data-planes/{dp}/heartbeat {address, version, epoch, nodes}` | the core, with its own `core` token |
+| `GET /v1/instance/fleet`, `…/alarms`, `…/history` | a deployment admin: every org, runtime, worker host and node with its use, and the alarms |
+| `GET /v1/instance/runtimes/{dp}` | a deployment admin: one runtime's worker hosts and workers, joined from its core's last heartbeat (table `runtime_fleet`) and the Quark Cluster's word now. Names, states and use only |
+| `PUT /v1/instance/runtimes/{dp}/memory {gib}` | a deployment admin: give one runtime more memory, or the default again (null). One that is up is saved and restarts |
+| `PUT /v1/instance/nodes/{node}/hold`, `DELETE …` | a deployment admin: stop new wakes on a node, or allow them again. What runs there stays until it sleeps |
 | `GET /v1/data-planes/{dp}/jwks.json` | anyone: the core's public key |
 | `GET /v1/orgs/{org}/github` | any member: the linked installation; for an admin, the installations they may link |
 | `PUT /v1/orgs/{org}/github {installation_id}`, `DELETE …` | admin; only an installation on their own GitHub account or an organization they own |

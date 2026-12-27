@@ -2,7 +2,7 @@ import { daemonUrl, enc, req } from "./client";
 
 // PR center (Phase 2 workstream 3, quark#16).
 export type PullRequestState = "open" | "draft" | "merged" | "closed";
-export type ChecksState = "passing" | "failing" | "pending" | "none";
+export type ChecksState = "passing" | "failing" | "pending" | "cancelled" | "none";
 export type ReviewDecision = "approved" | "changes_requested" | "review_required" | "none";
 export type Mergeability = "mergeable" | "conflicting" | "unknown";
 export type CheckStatus = "pending" | "success" | "failure" | "neutral" | "cancelled";
@@ -15,8 +15,8 @@ export interface Review {
   id: string; author?: string | null; state: "approved" | "changes_requested" | "commented" | "dismissed" | "pending";
   body: string; submitted_at?: string | null; commit?: string | null;
 }
-// Verification evidence (ADR-15): repo-native checks, Playwright journeys and holdout tests.
-export type GateKind = "checks" | "journeys" | "holdout";
+// Verification evidence (ADR-15): repo-native checks, Playwright journeys, holdout tests, and an agent's use of the app.
+export type GateKind = "checks" | "journeys" | "holdout" | "verify";
 export type GateState = "pending" | "running" | "passed" | "failed" | "skipped";
 export type ArtifactKind = "trace" | "screenshot" | "video" | "log" | "report";
 export interface EvidenceArtifact {
@@ -37,8 +37,64 @@ export interface Evidence {
   stale: boolean;
   started_at?: string | null; completed_at?: string | null; gates: EvidenceGate[];
 }
+/** One round of the review loop: Quark's verdict on one head of a pull request. */
+export type RoundState = "running" | "passed" | "failed" | "error";
+export type RoundStageKind = "checks" | "journeys" | "holdout" | "review" | "verify";
+export type FindingSeverity = "blocking" | "suggestion";
+export interface ReviewFinding { severity: FindingSeverity; path?: string | null; line?: number | null; message: string }
+/** Another agent's review of the change, in a round. */
+export interface RoundReview {
+  /** The reviewer's worker, which can be opened; it is on no list. */
+  task_id?: string | null;
+  harness?: string | null; model?: string | null;
+  summary?: string | null; findings: ReviewFinding[];
+  /** The review on the pull request. */
+  url?: string | null;
+}
+/** What an agent found using the running app through one of the repo's verification drivers. */
+export interface RoundVerification {
+  /** The driver's skill directory in the repo. */
+  skill: string; surface?: string | null;
+  /** The verifier's worker, which can be opened; it is on no list. */
+  task_id?: string | null;
+  harness?: string | null; model?: string | null;
+  summary?: string | null; features: VerifiedFeature[];
+}
+/** `skipped` when it could not be tried. */
+export interface VerifiedFeature { name: string; state: GateState; note?: string | null }
+export interface RoundStage { kind: RoundStageKind; state: GateState; summary?: string | null }
+export interface ReviewRound {
+  id: string; number: number; head_sha: string;
+  /** Nothing ran: this head only rebases a change an earlier round passed. */
+  carried: boolean;
+  state: RoundState; stages: RoundStage[];
+  /** Set from the moment the reviewer starts; absent from an older daemon. */
+  review?: RoundReview | null;
+  /** One for each driver, from the moment its verifier starts; absent from an older daemon. */
+  verifications?: RoundVerification[];
+  /** The report on the pull request. */
+  report_url?: string | null;
+  /** Why it could not run (`error`). */
+  error?: string | null;
+  started_at: string; completed_at?: string | null;
+  /** Who accepted the change although the round failed; absent from an older daemon. */
+  accepted_by?: string | null;
+}
+/** Why automatic merging waits, in machine-readable form; `text` says the same in plain words. */
+export type MergeWaitKind = "unanswered_message" | "unpushed_commits" | "check_unknown" | "host_unasked" | "brought_up_to_date" | "main_failing" | "github_unavailable" | "refused" | "rate_limited" | (string & {});
+export interface MergeWait {
+  kind: MergeWaitKind;
+  /** Plain words: what waits, and what the person can do. */
+  text: string;
+  since?: string | null;
+  /** When trying resumes; only for `rate_limited`. */
+  until?: string | null;
+  head_sha?: string | null;
+}
 export interface PullRequest {
   id: string; project_id: string; task_id?: string | null; url: string; provider: string; repo: string; number: number;
+  /** Why automatic merging waits; absent when nothing waits or from older daemons. */
+  merge_wait?: MergeWait | null;
   title?: string | null;
   /** The description, Markdown; empty when it has none, absent until the forge has been read. */
   body?: string | null;
@@ -47,9 +103,14 @@ export interface PullRequest {
   mergeable: Mergeability; checks_state: ChecksState; review_decision: ReviewDecision;
   additions?: number | null; deletions?: number | null; changed_files?: number | null;
   checks: Check[]; reviews: Review[]; evidence?: Evidence | null;
+  /** The review loop's rounds, oldest first; absent from an older daemon. */
+  rounds?: ReviewRound[];
   opened_at?: string | null; updated_at?: string | null; merged_at?: string | null; closed_at?: string | null;
   synced_at?: string | null; sync_error?: string | null;
+  /** The forge says the repository has no pull request with this number; `state` is then `closed`. */
+  missing?: boolean;
 }
+export interface PullRequestRemoved { pull_request_id: string; task_id?: string | null; url: string }
 export interface CheckUpdated { pull_request_id: string; task_id?: string | null; head_sha?: string | null; check: Check }
 export interface ReviewUpdated { pull_request_id: string; task_id?: string | null; review: Review }
 /** Where a comment was left: on the conversation, or inline on a line of the diff (in a review). */
@@ -99,6 +160,8 @@ export const pullRequestsApi = {
     req<PullRequest>("POST", `/v1/pull-requests/${enc(id)}:merge`, method ? { method } : {}),
   /** Close without merging; works whatever its task's state. 409 `close_refused` once merged or closed. */
   closePullRequest: (id: string) => req<PullRequest>("POST", `/v1/pull-requests/${enc(id)}:close`, {}),
+  /** Take a stray entry out of the PR center and off its workers, for good; nothing changes on the forge. */
+  removePullRequest: (id: string) => req<void>("DELETE", `/v1/pull-requests/${enc(id)}`),
   /** Absolute URL of one version of a file the PR changes; images come with their content type. */
   pullRequestFileUrl: (id: string, path: string, side: "base" | "head") =>
     `${daemonUrl()}/v1/pull-requests/${enc(id)}/files?path=${enc(path)}&side=${side}`,

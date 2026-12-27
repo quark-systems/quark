@@ -20,12 +20,14 @@ import { commandLabel, fromSlash, HINTS, slashMatches } from "../commands";
 import { Welcome } from "../components/Welcome";
 import { ScreenPromptCard } from "../components/ScreenPromptCard";
 import { coordinatorScreenPrompt, ScreenPrompt } from "../screenPrompt";
-import { dockMessage } from "../shell/Dock";
+import { dockMessage, SHIFT } from "../shell/askContext";
 import { BeadText } from "../ui/BeadText";
 import { Agents } from "./Agents";
 import type { Decision } from "../api";
 import { sideCommand } from "../sideChat";
 import { startChat } from "../components/sidechat/ChatsPanel";
+import { BriefTray, MentionMenu, useMentions } from "../components/sidechat/BriefMentions";
+import { readBriefs, toSend, useBriefs } from "../briefAttachments";
 import type { SideChatAnchor } from "../api";
 import { WaitingForQuark } from "../ui/QuarkLoader";
 import { onCluster } from "../cloud";
@@ -237,6 +239,9 @@ export function CoordinatorChat({ cid, welcome = false, about = null }: { cid: s
   const [err, setErr] = useState<string | null>(null);
   const [text, setText] = useDraft(`coordinator:${cid}`);
   const attach = useAttachments(cid, `coordinator:${cid}`);
+  const briefs = useBriefs(`coordinator:${cid}`);
+  const drafting = briefs.items.some((b) => b.state === "drafting");
+  const mentions = useMentions({ pid: cid, text, setText, box, briefs });
   const typed = useRef(text);
   typed.current = text;
   // What you sent shows at once, then stays until the coordinator's session records it.
@@ -271,6 +276,7 @@ export function CoordinatorChat({ cid, welcome = false, about = null }: { cid: s
   const [dropped, setDropped] = useState<string | null>(null);
   const aboutOn = about && dropped !== about.key ? about : null;
   const matches = slashMatches(text);
+  const sideOffered = /^\/\S*$/.test(text) && text !== "/side" && "/side".startsWith(text);
   const label = useCallback((c: CoordinatorCommand) => commandLabel(l, c), [l]);
 
   useEffect(() => {
@@ -296,9 +302,12 @@ export function CoordinatorChat({ cid, welcome = false, about = null }: { cid: s
   const send = async () => {
     const typedText = text.trim();
     const files = attach.items;
-    if ((!typedText && !files.length) || attach.uploading) return;
+    const carried = briefs.items;
+    if ((!typedText && !files.length && !carried.length) || attach.uploading || drafting) return;
+    // One that could not be drafted would be left out without a word.
+    if (carried.some((b) => b.state === "failed")) return setErr("A side chat's brief could not be drafted. Try it again or remove it, then send.");
     // `/side <question>` discusses on the side: a side chat about what is open, never this conversation.
-    const side = files.length ? null : sideCommand(typedText);
+    const side = files.length || carried.length ? null : sideCommand(typedText);
     if (side !== null) {
       setErr(null);
       setText("");
@@ -309,21 +318,24 @@ export function CoordinatorChat({ cid, welcome = false, about = null }: { cid: s
       return;
     }
     // A slash command is a request, not a message: it shows as its command card.
-    const command = files.length ? null : fromSlash(typedText);
+    const command = files.length || carried.length ? null : fromSlash(typedText);
     if (command) return ask(command);
-    const t = dockMessage(withAttachments(typedText, files), { projectId: cid, pinned: true, about: aboutOn?.title ?? null, link: aboutOn?.link ?? null });
+    const t = dockMessage(withAttachments(typedText, files), { about: aboutOn?.title ?? null, link: aboutOn?.link ?? null });
     setErr(null);
     // Only entries recorded after this point can be this message.
     const key = Date.now() + Math.random();
-    setPending((p) => [...p, { key, text: t, sending: true, confirmed: false, after: lastId(items) }]);
+    setPending((p) => [...p, { key, text: t || `Brief from "${carried[0]?.title}"`, sending: true, confirmed: false, after: lastId(items) }]);
     setText("");
     attach.clear();
+    briefs.clear();
     try {
       // While the coordinator works it waits, editable, until the step ends.
-      const r = await api.sendChat(cid, t, queueing);
+      const r = await api.sendChat(cid, t, queueing, toSend(carried));
       if (r?.message_id && r.state) {
         // The daemon recorded it: the transcript (or its outbox) shows it from here.
-        noteOutbox({ id: r.message_id, coordinator_id: cid, text: t, state: r.state, created_at: r.accepted_at, updated_at: r.accepted_at });
+        // With briefs, only the daemon has the whole text.
+        if (carried.length) void api.outbox(cid).then((list) => list.forEach(noteOutbox), () => undefined);
+        else noteOutbox({ id: r.message_id, coordinator_id: cid, text: t, state: r.state, created_at: r.accepted_at, updated_at: r.accepted_at });
         setPending((p) => p.filter((x) => x.key !== key));
         return;
       }
@@ -334,6 +346,7 @@ export function CoordinatorChat({ cid, welcome = false, about = null }: { cid: s
       // Give the text and files back unless something new was typed or attached meanwhile.
       if (!typed.current.trim()) setText(typedText);
       if (!readAttached(`coordinator:${cid}`).length) attach.set(files);
+      if (!readBriefs(`coordinator:${cid}`).length) briefs.set(carried);
     }
   };
 
@@ -360,7 +373,8 @@ export function CoordinatorChat({ cid, welcome = false, about = null }: { cid: s
               : <div className="empty">Ask the {coordinator} to plan or delegate work.</div>)
               : status === "loading" ? <div className="empty">Loading…</div> : null} />
           {(err ?? outbox.err ?? commands.err ?? stopper.err) && <div className="form-error">{err ?? outbox.err ?? commands.err ?? stopper.err}</div>}
-          {matches.length > 0 && (
+          <MentionMenu m={mentions} />
+          {(matches.length > 0 || sideOffered) && (
             <div className="slash-menu" role="listbox" aria-label="Slash commands" data-testid="slash-menu">
               {matches.map((m) => (
                 <button key={m.command} role="option" aria-selected={false} className="slash-item" disabled={commands.busy !== null}
@@ -368,15 +382,23 @@ export function CoordinatorChat({ cid, welcome = false, about = null }: { cid: s
                   <span className="mono">/{m.alias}</span><b>{label(m.command)}</b><span className="faint">{HINTS[m.command]}</span>
                 </button>
               ))}
+              {sideOffered && (
+                <button role="option" aria-selected={false} className="slash-item" onClick={() => { setText("/side "); box.current?.querySelector("textarea")?.focus(); }}>
+                  <span className="mono">/side</span><b>Side chat</b><span className="faint">Ask on the side, without interrupting the {coordinator} · {SHIFT}K anywhere</span>
+                </button>
+              )}
             </div>
           )}
-          <Composer value={text} onChange={setText} onSend={() => void send()} sending={false} attachments={attach}
-            above={screenPrompts.length ? screenPrompts.map(({ d, p }) => <ScreenPromptCard key={d.id} d={d} p={p} who={coordinator} />) : null}
+          <Composer value={text} onChange={setText} onSend={() => void send()} sending={drafting} attachments={attach} input={mentions.input} carries={briefs.items.length > 0}
+            above={screenPrompts.length || briefs.items.length ? <>
+              {screenPrompts.map(({ d, p }) => <ScreenPromptCard key={d.id} d={d} p={p} who={coordinator} />)}
+              <BriefTray pid={cid} briefs={briefs} />
+            </> : null}
             label={`Message the ${coordinator}`} placeholder={aboutOn ? `Ask the ${coordinator} about this ${aboutOn.key.startsWith("artifact:") ? "artifact" : l.role("worker")}` : `Ask the ${coordinator} to plan, start or check work`}
-            tools={<>{about && <AboutChip about={about} on={!!aboutOn} onToggle={() => setDropped(aboutOn ? about.key : null)} />}<button type="button" className="composer-tool" aria-label="Commands" title="Catch up, status report, wrap up" data-testid="composer-commands"
+            tools={<>{about && <AboutChip about={about} on={!!aboutOn} onToggle={() => setDropped(aboutOn ? about.key : null)} />}<button type="button" className="composer-tool" aria-label="Commands" title="Catch up, status report, wrap up, side chat" data-testid="composer-commands"
               onClick={() => { setText(text.startsWith("/") ? "" : "/"); box.current?.querySelector("textarea")?.focus(); }}>
               <span className="mono">/</span><span className="composer-tool-label">Commands</span></button></>}
-            hint={<><kbd>↵</kbd> {queueing ? "queues it until this step ends" : "sends"} · <kbd>⇧↵</kbd> new line</>}
+            hint={drafting ? "Drafting the brief…" : <><kbd>↵</kbd> {queueing ? "queues it until this step ends" : "sends"} · <kbd>⇧↵</kbd> new line</>}
             onStop={busy || live.activity === "quiet" ? () => void stopper.stop() : undefined} stopping={stopper.resting} />
         </>
       )}

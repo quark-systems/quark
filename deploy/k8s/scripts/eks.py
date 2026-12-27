@@ -40,14 +40,15 @@ Commands, in the order `up` runs them:
   substrate     mirror the pinned Substrate images and gVisor assets, bootstrap its database, install it
   cloud-db      Quark Cloud's database and login on the shared RDS
   github-app    store Quark Cloud's GitHub App (sign-in and cores' repo tokens) in Secrets Manager, from files
+  push-key      store Apple's push key for the iPhone and iPad app's notifications, from its .p8 file (optional)
   agent-sidecar-secrets
                 store the agent sidecar's secrets (agent-sidecar.env's keys, from a file) in Secrets Manager
   images        check and mirror into ECR the images CI published and signed for HEAD (workspace-gateway,
                 github-credential-provider, quark-control and the workspace image the Cluster templates run); see
                 "Images" below. Waits while CI is still building them.
   image-policy  sigstore policy-controller and the policies that make the cluster refuse unsigned Quark pods
-  deploy        images and image-policy, then workspace-gateway, github-credential-provider, the WorkerPool and Cluster
-                templates (k8s/eks/platform),
+  deploy        images and image-policy, then workspace-gateway, github-credential-provider, worker-autoscaler, the
+                WorkerPool and Cluster templates (k8s/eks/platform),
                 then Quark Cloud (k8s/eks/cloud), as a Quark Cloud release (below). Only from a clean checkout of a
                 commit on origin/main; --hotfix allows a commit that isn't on main (marked hotfix), never uncommitted
                 changes.
@@ -59,7 +60,8 @@ merged since the release before. It is kept in the ConfigMap quark-cloud/quark-c
 quark-control (QUARK_CONTROL_RELEASE), which records every release and serves them at /v1/releases.
 
 Images: built only by CI (.github/workflows/images.yml) in the public repo, never here, and the same for every
-deployment: a deployment's own settings reach Quark at run time. For each commit CI publishes
+deployment: a deployment's own settings reach Quark at run time. Main is built once a night (plus v* releases,
+hotfix/* branches and hand-started runs), not on every push. For a built commit CI publishes
 ghcr.io/<QUARK_IMAGE_REPO>/<name>:sha-<commit> (multi-arch), scans it with Trivy, signs it with cosign (keyless,
 GitHub OIDC) and attests its build provenance and SBOM. Deploys pull those digests, check the signature, and mirror
 them into ECR. QUARK_IMAGE_REPO (default quark-systems/quark) names another repo's images, for a fork. A --hotfix
@@ -72,6 +74,7 @@ import argparse
 import base64
 import contextlib
 import hashlib
+import hmac
 import importlib.util
 import io
 import json
@@ -107,7 +110,7 @@ ENVOY_GATEWAY_VERSION = "v1.10.0"  # = edge.just
 KPS_CHART_VERSION = "93.6.0"  # kube-prometheus-stack, = monitoring.just
 MONITORING = ROOT / "k8s/platform/monitoring"
 POLICY_CONTROLLER_CHART = "0.10.8"  # sigstore/helm-charts policy-controller (app 0.13.1)
-ACTORS_PER_WORKER = 7  # 112 GiB over 6 GiB cores and 24 GiB worker hosts, about 15 GiB each (workerpool.yaml)
+ACTORS_PER_WORKER = 4  # 112 GiB over 24 GiB cores and 24 GiB worker hosts (workerpool.yaml)
 CLUSTER_TEMPLATES = (
     "base",
     *kind.CLUSTER_TEMPLATES,
@@ -291,6 +294,8 @@ def karpenter(inst: Instance) -> None:
             "EKS_WORKER_DIRTY_BYTES": str(o["worker_dirty_bytes"]),
             "EKS_WORKER_INSTANCE_TYPES": json.dumps(types),
             "EKS_WORKER_CPU_LIMIT": str(int(o["worker_max_nodes"]) * 16),
+            "EKS_WORKER_ZONE_RULE": "In" if o.get("worker_zone") else "Exists",
+            "EKS_WORKER_ZONES": json.dumps([o["worker_zone"]] if o.get("worker_zone") else []),
             "EKS_TAGS_JSON": json.dumps(o["tags"] | {"Name": f"{inst.cluster}-gvisor"}),
         },
     )
@@ -389,8 +394,9 @@ def substrate(inst: Instance) -> None:
     run([f"{s}/bootstrap_substrate_db.py", "--context", inst.cluster, *inst.common(), *tf])
     run([f"{s}/egress_ca.py", "restore", "--context", inst.cluster, *inst.common()])
     apply_docs(inst, [d for d in yaml.safe_load_all((MANIFESTS / "operator.yaml").read_text()) if d])
-    run([f"{s}/install_substrate.py", "--context", inst.cluster, *inst.common(), *tf,
-         "--bootstrap-owners", OPERATOR_PRINCIPAL])  # fmt: skip
+    with operator_token(inst) as tok:
+        run([f"{s}/install_substrate.py", "--context", inst.cluster, *inst.common(), *tf,
+             "--bootstrap-owners", OPERATOR_PRINCIPAL, "--ate-token-file", str(tok)])  # fmt: skip
     run([f"{s}/egress_ca.py", "backup", "--context", inst.cluster, *inst.common()])
 
 
@@ -443,11 +449,22 @@ def github_app(inst: Instance, a: argparse.Namespace) -> None:
     sm_put(inst, f"{inst.cluster}/quark-cloud/github-app", json.dumps(value), "Quark Cloud's GitHub App")
 
 
+def push_key(inst: Instance, a: argparse.Namespace) -> None:
+    """Apple's push key, limited to the Quark app, with its id and team: `deploy` then has Quark Cloud send
+    notifications. The key itself is only read from its .p8 file."""
+    key = Path(a.key_file).expanduser().read_text().strip()
+    if "BEGIN PRIVATE KEY" not in key:
+        raise SystemExit(f"{a.key_file} is not a .p8 file; nothing stored")
+    value = {"key": key, "key-id": a.key_id, "team": a.team, "app": a.app}
+    sm_put(inst, f"{inst.cluster}/quark-cloud/apns", json.dumps(value), "Apple's push key for the Quark app")
+
+
 # ---- Images: published by CI (.github/workflows/images.yml), verified here, mirrored into ECR (linux/arm64 nodes)
 #
 # Nothing is built on the operator's machine. For the commit being deployed, CI publishes each image as
 # ghcr.io/<IMAGE_REPO>/<name>:sha-<commit>, a multi-arch index, signed keylessly by that workflow on main, a v* tag or
-# a hotfix/* branch. This checks the signature, then copies the index by digest into the cluster's ECR (atelet pulls
+# a hotfix/* branch (main once a night, plus hand-started runs, not on every push). This checks the signature, then
+# copies the index by digest into the cluster's ECR (atelet pulls
 # actor images from ECR, and ECR keeps a deployment independent of GHCR). The cluster checks the same signature again
 # when it starts a pod (image_policy).
 
@@ -511,22 +528,35 @@ def image_runs(commit: str) -> list[dict]:
 
 
 def wait_for_published(commit: str) -> dict[str, str]:
-    """name -> ghcr.io digest ref of every image CI published for commit, waiting while its run is still going."""
+    """name -> ghcr.io digest ref of every image CI published for commit, waiting while its run is still going: an
+    image is pushed before it is scanned and signed, so a published image is ready only once its run is over."""
     deadline = time.monotonic() + IMAGES_WAIT
     told = False
     while True:
         found = {n: published_digest(n, commit) for n in PUBLISHED.values()}
-        if all(found.values()):
-            return {n: f"{GHCR}/{n}@{d}" for n, d in found.items()}
-        missing = ", ".join(n for n, d in found.items() if not d)
         runs = image_runs(commit)
+        # A run whose state GitHub didn't say (its API unreachable) holds nothing up: the signature check decides.
+        running = [r for r in runs if r.get("status") not in ("completed", "unknown")]
+        if all(found.values()) and not running:
+            return {n: f"{GHCR}/{n}@{d}" for n, d in found.items()}
+        missing = ", ".join(n for n, d in found.items() if not d) or "signatures"
         page = f"https://github.com/{IMAGE_REPO}/actions/workflows/images.yml"
         if not runs:
-            sys.exit(f"no published images for {commit[:12]} ({missing}) and no images run for it: run the Images "
-                     f"workflow on its branch ({page}), or deploy a commit CI has published")  # fmt: skip
+            # No run means nothing is coming: main is only built once a night.
+            # Stop at once instead of waiting out IMAGES_WAIT for a run that
+            # was never started. A hand run builds main's newest commit, so it
+            # only helps when this commit is still that tip.
+            sys.exit(f"no published images for {commit[:12]} ({missing}) and no Images run for it. "
+                     f"Start the Images workflow by hand on main ({page}: Actions -> Images -> Run workflow, "
+                     f"or `gh workflow run images.yml --ref main`) and wait about 20 minutes for it to publish, "
+                     f"or deploy the newest commit that already has images (an earlier commit on origin/main "
+                     f"with sha-<commit> images for all four)")  # fmt: skip
         if all(r.get("status") == "completed" for r in runs):
             sys.exit(
-                f"the images run for {commit[:12]} finished without publishing {missing}: {runs[0].get('html_url', page)}"
+                f"the images run for {commit[:12]} finished without publishing {missing}: {runs[0].get('html_url', page)}. "
+                f"Open that run first and see why it stopped (a Trivy scan can stop an image unsigned, before it "
+                f"is published) before starting another. If it was a transient failure, start the Images workflow "
+                f"by hand on main and wait about 20 minutes, or deploy the newest commit that already has images"
             )
         if time.monotonic() > deadline:
             sys.exit(f"gave up waiting for CI to publish {missing} for {commit[:12]}: {page}")
@@ -544,7 +574,9 @@ def verify_signature(ref: str, hotfix: bool) -> None:
                         "--certificate-identity-regexp", signer(hotfix), ref],
                        text=True, capture_output=True, check=False)  # fmt: skip
     if r.returncode != 0:
-        sys.exit(f"{ref} isn't signed by {IMAGE_REPO}'s images workflow: not deploying it\n{r.stderr.strip()}")
+        sys.exit(
+            f"{ref} isn't signed by {IMAGE_REPO}'s images workflow: not deploying it\n{r.stderr.strip()}"
+        )
     console.print(f"[green]signed[/] by {IMAGE_REPO}'s images workflow: {ref}")
 
 
@@ -615,6 +647,9 @@ def image_policy(inst: Instance) -> None:
          # The controller adds its own term to its webhooks' namespaceSelector, which then belongs to it: without this
          # every upgrade after the first install stops on that conflict. It puts the term back by itself.
          "--force-conflicts",
+         # Two webhooks, spread across nodes: with one, its PodDisruptionBudget (minAvailable 1) stops every node
+         # drain, such as a node group update, and a refused pod while it restarts (failurePolicy Fail).
+         "--set", "webhook.replicaCount=2",
          # Pods whose images no policy names (other platform pods in the labelled namespaces) are only warned about.
          "--set-string", "webhook.configData.no-match-policy=warn"])  # fmt: skip
     registry = inst.out()["ecr_registry"]
@@ -664,6 +699,18 @@ def cluster_api_token(inst: Instance) -> str:
         token = secrets.token_urlsafe(32)
         sm_put(inst, name, token, "Token Quark Cloud and workspace-gateway share (cluster API)")
     return token
+
+
+def capacity_api_token(cluster_token: str) -> str:
+    """worker-autoscaler's token for the gateway's /_capacity: made from the cluster API token, which it can't be
+    turned back into, so there is nothing more to keep."""
+    return hmac.new(cluster_token.encode(), b"worker-autoscaler", hashlib.sha256).hexdigest()
+
+
+def pool_replicas(live: str, warm: int) -> int:
+    """The worker pool's size for a deploy: worker-autoscaler's live one (empty: no pool yet), or the warm workers if
+    that is more. Setting fewer than are live would take workers with sandboxes running on them."""
+    return max(int(live or 0), warm)
 
 
 def signing_key(inst: Instance, image: str) -> str:
@@ -807,9 +854,11 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
     app = json.loads(sm_get(inst, f"{inst.cluster}/quark-cloud/github-app") or "null") or sys.exit(
         "no GitHub App yet: run `github-app` first"
     )
+    push = json.loads(sm_get(inst, f"{inst.cluster}/quark-cloud/apns") or "{}")
     db = json.loads(sm_get(inst, o["quark_cloud_db_secret_arn"]) or "{}")
     token = cluster_api_token(inst)
     tables = o["gateway_tables"]
+    warm = int(o["worker_warm_nodes"])
     values = {
         "EKS_REGION": inst.region,
         "EKS_PUBLIC_URL": inst.url,
@@ -820,7 +869,18 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
         "EKS_SEALED_KMS_KEY": o["sealed_kms_key_arn"],
         "EKS_AGENT_GUARD_POLICY_ARN": o.get("agent_guard_policy_arn") or "",
         "EKS_WORKSPACE_CAP": str(int(o["worker_max_nodes"]) * ACTORS_PER_WORKER),
+        # Older Terraform state has no such output until the next apply: keep the gateway's default of 1.
+        "EKS_CLUSTER_WORKER_HOSTS": str(int(o.get("cluster_worker_hosts", 1))),
+        "EKS_CLUSTER_SNAPSHOT_EVERY": str(o.get("cluster_snapshot_every", "4h")),
+        "EKS_WORKER_HOST_DISK_GIB": str(int(o.get("worker_host_disk_gib") or 0)),
+        "EKS_STATE_BUCKET": o.get("state_bucket") or "",  # from the next apply on: no copies until then
         "EKS_ECR_REGISTRY": o["ecr_registry"],
+        "EKS_WORKER_MIN": str(warm),
+        "EKS_WORKER_MAX": str(max(1, warm, int(o["worker_max_nodes"]))),
+        "EKS_KUBE_API_IP": run(
+            inst.kc("-n", "default", "get", "service", "kubernetes", "-o", "jsonpath={.spec.clusterIP}"),
+            capture=True,
+        ).strip(),
         "WORKSPACE_GATEWAY_IMAGE": pinned["platform/workspace-gateway"],
         "GITHUB_PROVIDER_IMAGE": pinned["platform/github-credential-provider"],
     }
@@ -828,6 +888,12 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
     # 1. The platform Quark Clusters run on (agent-system, ate-workspaces).
     text = run(["kubectl", "kustomize", "--load-restrictor", "LoadRestrictionsNone", str(MANIFESTS / "platform")],
                capture=True)  # fmt: skip
+    if int(o.get("worker_host_disk_gib") or 0):
+        text += "\n---\n" + run(
+            ["kubectl", "kustomize", str(ROOT / "k8s/platform/actor-disks")], capture=True
+        )
+        values |= {"EKS_WORKER_ZONE": o["worker_zone"], "EKS_CLUSTER": inst.cluster,
+                   "EKS_TAGS_CSV": tags_csv(o["tags"])}  # fmt: skip
     for k in ("WORKSPACE_GATEWAY_IMAGE", "GITHUB_PROVIDER_IMAGE"):
         text = text.replace(k, values.pop(k))
     docs = verified_namespaces([d for d in yaml.safe_load_all(fill(text, values)) if d])
@@ -843,10 +909,13 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
             manifests["data"][egress.name] = egress.read_text()
     for d in docs:
         if d["kind"] == "WorkerPool":
-            d["spec"]["replicas"] = int(o["worker_warm_nodes"])
+            live = run(inst.kc("-n", d["metadata"]["namespace"], "get", "workerpool", d["metadata"]["name"],
+                               "--ignore-not-found", "-o", "jsonpath={.spec.replicas}"), capture=True)  # fmt: skip
+            d["spec"]["replicas"] = pool_replicas(live.strip(), warm)
     apply_docs(inst, [d for d in docs if d["kind"] == "Namespace"])
     apply_docs(inst, [
         secret("quark-cluster-api", "agent-system", {"token": token}),
+        secret("worker-autoscaler", "agent-system", {"token": capacity_api_token(token)}),
         # The provider refreshes people's GitHub sign-ins with Quark Cloud's App client.
         secret("quark-cloud-github", "agent-system",
                {"client-id": app["client-id"], "client-secret": app["client-secret"]}),
@@ -855,11 +924,11 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
     with operator_token(inst) as tok:
         run(["just", f"cluster={inst.cluster}", f"ate_token_file={tok}", "gateway-ate-owner"], cwd=ROOT)
 
-    # 2. The edge's route to the gateway (edge applied the rest).
+    # 2. The edge's route to the gateway, and its proxy's settings (its access log). `edge` applied the rest.
     edge_docs = yaml.safe_load_all(fill((MANIFESTS / "edge.yaml").read_text(), {
         "EKS_EDGE_CERT_ARN": o["edge_acm_certificate_arn"], "EKS_EDGE_SG": o["edge_nlb_security_group_id"],
         "EKS_CLUSTER": inst.cluster, "EKS_HOSTNAME": inst.hostname, "EKS_TAGS_CSV": tags_csv(o["tags"])}))  # fmt: skip
-    apply_docs(inst, [d for d in edge_docs if d and d["kind"] == "HTTPRoute"])
+    apply_docs(inst, [d for d in edge_docs if d and d["kind"] in ("EnvoyProxy", "HTTPRoute")])
 
     # 3. Quark Cloud.
     ca = urllib.request.urlopen(o["rds_ca_bundle_url"], timeout=30).read().decode()
@@ -881,6 +950,7 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
         "EKS_AWS_REGION": inst.region,
         "EKS_AGENTS_DEFAULT_AWS_REGION": inst.agents_region,
         "EKS_SIGN_IN": inst.sign_in,
+        "EKS_APNS_APP": push.get("app", "systems.quark.ios"),
         "EKS_ADMINS": inst.admins,
         "EKS_RELEASE_ID": rel["id"],
     })  # fmt: skip
@@ -893,6 +963,7 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
             "github-client-id": app["client-id"], "github-client-secret": app["client-secret"],
             "github-app-id": app["app-id"], "github-app-key": app["app-key"],
             "posthog-key": tele.get("POSTHOG_KEY", ""), "posthog-host": tele.get("POSTHOG_HOST", ""),
+            **{f"apns-{k}": push[k] for k in ("key", "key-id", "team") if push},
             # JSON objects for quark-control; an empty config means no sidecar, while {} is one with no settings.
             "agent-sidecar-config": json.dumps(sidecar[0]) if sidecar else "",
             "agent-sidecar-agent-env": json.dumps(sidecar[1]) if sidecar and sidecar[1] else ""}),
@@ -904,7 +975,7 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
     ])  # fmt: skip
     apply_docs(inst, [d for d in docs if d["kind"] != "Namespace"])
     for ns, dep in [("agent-system", "workspace-gateway"), ("agent-system", "github-credential-provider"),
-                    ("quark-cloud", "quark-control")]:  # fmt: skip
+                    ("agent-system", "worker-autoscaler"), ("quark-cloud", "quark-control")]:  # fmt: skip
         run(inst.kc("-n", ns, "rollout", "status", f"deployment/{dep}", "--timeout=5m"))
     console.print(f"[green]Quark Cloud is up[/] at {inst.url}, release {rel['id']}")
 
@@ -1020,6 +1091,13 @@ def main() -> int:
     gh.add_argument("--app-file", help="the JSON github_app_setup.py create --secret-file F --keep-key wrote")
     for f in ("client-id-file", "client-secret-file", "app-id-file", "app-key-file"):
         gh.add_argument(f"--{f}")
+    pk = sub.add_parser(
+        "push-key", help="store Apple's push key for the iPhone and iPad app, from its .p8 file"
+    )
+    pk.add_argument("--key-file", required=True)
+    pk.add_argument("--key-id", required=True, help="the key's id, as Apple lists it")
+    pk.add_argument("--team", required=True, help="the Apple developer team's id")
+    pk.add_argument("--app", default="systems.quark.ios", help="the app's bundle id")
     sc = sub.add_parser("agent-sidecar-secrets", help="store the agent sidecar's secrets, from a file")
     sc.add_argument("--file", required=True, help="KEY=VALUE lines: AGENT_SIDECAR_<KEY> or AGENT_ENV_<NAME>")
     a = p.parse_args()
@@ -1032,6 +1110,8 @@ def main() -> int:
     }  # fmt: skip
     if a.cmd == "github-app":
         github_app(inst, a)
+    elif a.cmd == "push-key":
+        push_key(inst, a)
     elif a.cmd == "agent-sidecar-secrets":
         agent_sidecar_secrets(inst, a)
     else:

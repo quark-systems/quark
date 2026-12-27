@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use quark_core::verify::{Change, VerifyPipeline};
 use quark_core::{CoreError, EventLog, HostId, ProjectId, TaskId};
 use quark_eventlog::TaskRecord;
 use quark_supervisor::Supervisor;
@@ -20,7 +21,8 @@ use quark_systems::{
     TaskState,
 };
 use quark_verify::{
-    Forge, GatesConfig, GuardedMerge, LandRequest, Outcome, RepoGates, StandingApproval,
+    default_recheck_exempt, Forge, GatesConfig, GuardedMerge, LandRequest, MergeRecheck,
+    NativePipeline, Outcome, PipelineTarget, RepoGates, StandingApproval,
 };
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -32,16 +34,31 @@ pub const GATES_CONFIG: &str = "config/gates.json";
 /// Each task's gate directory, relative to the workspace root.
 pub const VERIFY_DIR: &str = "verify";
 const EVIDENCE: &str = "evidence.json";
+/// Where a review loop round runs a task's gates, in its gate directory.
+const ROUND_DIR: &str = "round";
 
 pub struct NativeVerify {
     merge: GuardedMerge,
+    /// Held while gates that start an app run: two runs of one repo's
+    /// journeys would want the same port.
+    app: tokio::sync::Mutex<()>,
 }
 
 impl NativeVerify {
     pub fn new(forge: Arc<dyn Forge>, log: Arc<dyn EventLog>, host: HostId) -> Self {
         Self {
             merge: GuardedMerge::new(forge, log, host),
+            app: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Records each rebase Quark pushes before the push, in the store.
+    pub fn with_rebased_recorder(
+        mut self,
+        recorder: Arc<dyn quark_verify::RebasedRecorder>,
+    ) -> Self {
+        self.merge = self.merge.with_rebased_recorder(recorder);
+        self
     }
 
     /// Merge `url`, the pull request `task` opened, through the guarded
@@ -55,6 +72,30 @@ impl NativeVerify {
         task: &TaskId,
         url: &str,
         method: Option<MergeMethod>,
+    ) -> Result<(), EngineError> {
+        self.merge_with_recheck(
+            supervisor,
+            ws,
+            task,
+            url,
+            method,
+            MergeRecheck::Always,
+            default_recheck_exempt(),
+        )
+        .await
+    }
+
+    /// [`Self::merge`] with the Project's re-check setting.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn merge_with_recheck(
+        &self,
+        supervisor: &Supervisor,
+        ws: &WorkspaceRef,
+        task: &TaskId,
+        url: &str,
+        method: Option<MergeMethod>,
+        recheck: MergeRecheck,
+        exempt: Vec<String>,
     ) -> Result<(), EngineError> {
         let project = ProjectId::new(ws.project_id.clone());
         let (record, worker) = supervisor
@@ -76,7 +117,15 @@ impl NativeVerify {
             )));
         }
         let outcome = self
-            .land(ws, Some(task), worker.assignment.repo.clone(), url, method)
+            .land(
+                ws,
+                Some(task),
+                worker.assignment.repo.clone(),
+                url,
+                method,
+                recheck,
+                exempt,
+            )
             .await?;
         match outcome {
             Outcome::Merged { .. } => {
@@ -94,7 +143,15 @@ impl NativeVerify {
                 crate::clone_sync::after_merge(worker.assignment.repo.clone());
                 Ok(())
             }
-            Outcome::Refused { reason, retry } => Err(EngineError::MergeRefused { reason, retry }),
+            Outcome::Refused {
+                reason,
+                retry,
+                cause,
+            } => Err(EngineError::MergeRefused {
+                reason,
+                retry,
+                cause,
+            }),
         }
     }
 
@@ -108,19 +165,50 @@ impl NativeVerify {
         url: &str,
         method: Option<MergeMethod>,
     ) -> Result<(), EngineError> {
+        self.merge_untasked_with_recheck(
+            ws,
+            url,
+            method,
+            MergeRecheck::Always,
+            default_recheck_exempt(),
+        )
+        .await
+    }
+
+    /// [`Self::merge_untasked`] with the Project's re-check setting.
+    pub async fn merge_untasked_with_recheck(
+        &self,
+        ws: &WorkspaceRef,
+        url: &str,
+        method: Option<MergeMethod>,
+        recheck: MergeRecheck,
+        exempt: Vec<String>,
+    ) -> Result<(), EngineError> {
         let checkout = untasked_checkout(ws, url)?;
-        match self.land(ws, None, checkout.clone(), url, method).await? {
+        match self
+            .land(ws, None, checkout.clone(), url, method, recheck, exempt)
+            .await?
+        {
             Outcome::Merged { .. } | Outcome::AlreadyMerged => {
                 crate::clone_sync::after_merge(checkout);
                 Ok(())
             }
-            Outcome::Refused { reason, retry } => Err(EngineError::MergeRefused { reason, retry }),
+            Outcome::Refused {
+                reason,
+                retry,
+                cause,
+            } => Err(EngineError::MergeRefused {
+                reason,
+                retry,
+                cause,
+            }),
         }
     }
 
     /// One guarded merge of `url` from `checkout`, with the repo's gates,
     /// keeping the run's evidence under the task's (or the coordinator's)
     /// verify directory.
+    #[allow(clippy::too_many_arguments)]
     async fn land(
         &self,
         ws: &WorkspaceRef,
@@ -128,6 +216,8 @@ impl NativeVerify {
         checkout: PathBuf,
         url: &str,
         method: Option<MergeMethod>,
+        recheck: MergeRecheck,
+        recheck_exempt: Vec<String>,
     ) -> Result<Outcome, EngineError> {
         let project = ProjectId::new(ws.project_id.clone());
         let repo_name = checkout
@@ -151,6 +241,10 @@ impl NativeVerify {
         if logs.exists() {
             std::fs::remove_dir_all(&logs)?;
         }
+        let _app = match gates.journeys {
+            Some(_) => Some(self.app.lock().await),
+            None => None,
+        };
         let started_at = now();
         let landing = self
             .merge
@@ -163,6 +257,8 @@ impl NativeVerify {
                 repo_name,
                 gates: gates.clone(),
                 scratch: dir.clone(),
+                recheck,
+                recheck_exempt,
             })
             .await
             .map_err(core)?;
@@ -178,6 +274,85 @@ impl NativeVerify {
         Ok(landing.outcome)
     }
 
+    /// Run the gates of `task`'s repo on exactly `head`, for a round of the
+    /// review loop. It keeps its files under [`ROUND_DIR`], away from a merge
+    /// that runs meanwhile, and its evidence becomes the task's.
+    pub async fn verify_head(
+        &self,
+        supervisor: &Supervisor,
+        ws: &WorkspaceRef,
+        task: &TaskId,
+        head: &super::HeadToVerify,
+    ) -> Result<Option<Evidence>, EngineError> {
+        let project = ProjectId::new(ws.project_id.clone());
+        let checkout = supervisor
+            .tasks(&project)
+            .await
+            .map_err(core)?
+            .into_iter()
+            .find(|(_, w)| &w.task == task)
+            .map(|(_, w)| w.assignment.repo.clone())
+            .ok_or_else(|| EngineError::TaskNotFound(task.to_string()))?;
+        let repo_name = checkout
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| EngineError::Invalid(format!("{} has no repo checkout", head.url)))?;
+        let gates = GatesConfig::load(&ws.root.join(GATES_CONFIG))
+            .map_err(core)?
+            .repos
+            .remove(&repo_name)
+            .unwrap_or_default();
+        if !gates.declared() {
+            return Ok(None);
+        }
+        let dir = task_dir(ws, task);
+        let scratch = dir.join(ROUND_DIR);
+        let logs = quark_verify::logs_dir(&scratch);
+        if logs.exists() {
+            std::fs::remove_dir_all(&logs)?;
+        }
+        let _app = match gates.journeys {
+            Some(_) => Some(self.app.lock().await),
+            None => None,
+        };
+        let pipeline = NativePipeline::new(&scratch);
+        pipeline.set_target(
+            project.clone(),
+            PipelineTarget {
+                remote: quark_verify::forge_remote(&checkout, &head.repo).await,
+                checkout,
+                repo_name,
+                base: head.base.clone(),
+                tip: None,
+                gates: gates.clone(),
+                push_rebased: false,
+                on_rebased: None,
+            },
+        );
+        let started_at = now();
+        let verdict = pipeline
+            .verify(&Change {
+                project,
+                task: task.clone(),
+                pull_request: Some(head.url.clone()),
+                branch: head.branch.clone(),
+                head: head.sha.clone(),
+            })
+            .await
+            .map_err(core)?;
+        let mut e = evidence(&verdict, &gates, &scratch, started_at, now());
+        for a in e
+            .gates
+            .iter_mut()
+            .flat_map(|g| g.cases.iter_mut())
+            .flat_map(|c| c.artifacts.iter_mut())
+        {
+            a.id = format!("{ROUND_DIR}/{}", a.id);
+        }
+        write_atomic(&dir.join(EVIDENCE), &serde_json::to_vec_pretty(&e).unwrap())?;
+        Ok(Some(e))
+    }
+
     /// The forge reports `url` merged outside [`Self::merge`]: mark the task
     /// landed and record the merge, so the coordinator wakes for it as it
     /// does for its own merges. A cancelled or failed task lands too, as
@@ -189,6 +364,23 @@ impl NativeVerify {
         ws: &WorkspaceRef,
         task: &TaskId,
         url: &str,
+    ) -> Result<(), EngineError> {
+        self.merged_outside_with_left(supervisor, ws, task, url, &[])
+            .await
+    }
+
+    /// As [`Self::merged_outside`], but when `left` names messages the
+    /// worker had not answered or commits not in the merged head, the task
+    /// is not completed: its worker and branch stay, so a running turn can
+    /// finish and the leftovers can still be made, and the coordinator is
+    /// told what was left instead of the merge landing cleanly.
+    pub async fn merged_outside_with_left(
+        &self,
+        supervisor: &Supervisor,
+        ws: &WorkspaceRef,
+        task: &TaskId,
+        url: &str,
+        left: &[String],
     ) -> Result<(), EngineError> {
         let project = ProjectId::new(ws.project_id.clone());
         let Some((record, worker)) = supervisor
@@ -206,10 +398,48 @@ impl NativeVerify {
         {
             return Ok(());
         }
+        if !left.is_empty() {
+            if self
+                .merge
+                .record_outside(&project, Some(task), url)
+                .await
+                .map_err(core)?
+            {
+                self.merge_held(
+                    ws,
+                    task,
+                    url,
+                    &format!(
+                        "{url} merged with {} still left: {}",
+                        left.len(),
+                        left.join("; ")
+                    ),
+                )
+                .await?;
+            }
+            crate::clone_sync::after_merge(worker.assignment.repo.clone());
+            return Ok(());
+        }
         self.land_outside(supervisor, &project, &record, url)
             .await?;
         crate::clone_sync::after_merge(worker.assignment.repo.clone());
         Ok(())
+    }
+
+    /// Records that an automatic merge of `url` was held (or landed with
+    /// leftovers), waking the coordinator with `reason`.
+    pub async fn merge_held(
+        &self,
+        ws: &WorkspaceRef,
+        task: &TaskId,
+        url: &str,
+        reason: &str,
+    ) -> Result<(), EngineError> {
+        let project = ProjectId::new(ws.project_id.clone());
+        self.merge
+            .record_merge_held(&project, Some(task), url, reason)
+            .await
+            .map_err(core)
     }
 
     /// The forge reports `url` merged, a pull request the Project's
@@ -366,6 +596,22 @@ impl NativeVerify {
         self.merge.guard().answer(decision).await.map_err(core)
     }
 
+    /// Whether `repo`'s `base` branch may be merged into without a full
+    /// merge try: its newest checks pass, or a person overrode the
+    /// red-main guardrail. Only the guard's reading of the base branch
+    /// is spent; see [`GuardedMerge::base_clear`].
+    pub async fn base_clear(
+        &self,
+        project_id: &str,
+        repo: &str,
+        base: &str,
+    ) -> Result<bool, EngineError> {
+        self.merge
+            .base_clear(&ProjectId::new(project_id.to_string()), repo, base)
+            .await
+            .map_err(core)
+    }
+
     /// Standing approval is recorded per repo in the event log.
     pub async fn set_standing_approval(
         &self,
@@ -421,6 +667,41 @@ impl NativeVerify {
         serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|e| EngineError::Parse(format!("{}: {e}", path.display())))
+    }
+
+    /// Adds a gate that ran elsewhere to the evidence of `task`'s round, with
+    /// the files of its artifacts.
+    pub fn keep_evidence(
+        &self,
+        ws: &WorkspaceRef,
+        task: &TaskId,
+        head: &str,
+        mut gate: Gate,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> Result<Evidence, EngineError> {
+        let dir = task_dir(ws, task);
+        let mut e = match self.gate_evidence(ws, task) {
+            Ok(Some(e)) if e.head_sha.as_deref() == Some(head) => e,
+            _ => super::new_evidence(head),
+        };
+        let scratch = dir.join(ROUND_DIR);
+        for (id, bytes) in files {
+            if !safe_relative(&id) {
+                return Err(EngineError::Invalid(format!("no gate artifact {id:?}")));
+            }
+            let path = scratch.join(&id);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, bytes)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+        for a in gate.cases.iter_mut().flat_map(|c| c.artifacts.iter_mut()) {
+            a.id = format!("{ROUND_DIR}/{}", a.id);
+        }
+        super::add_gate(&mut e, gate);
+        write_atomic(&dir.join(EVIDENCE), &serde_json::to_vec_pretty(&e).unwrap())?;
+        Ok(e)
     }
 
     /// The file of an artifact `task`'s evidence lists.
@@ -485,6 +766,7 @@ fn core(e: CoreError) -> EngineError {
         CoreError::Invalid(m) | CoreError::Refused(m) | CoreError::Unsupported(m) => {
             EngineError::Invalid(m)
         }
+        CoreError::Unreachable(m) => EngineError::Unreachable(m),
         other => EngineError::Command(other.to_string()),
     }
 }

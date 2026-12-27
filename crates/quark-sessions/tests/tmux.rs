@@ -6,7 +6,7 @@ mod common;
 use common::{read_exit, read_until, short_dir, spec};
 use quark_core::session::{SessionBackend, TermSize};
 use quark_core::CoreError;
-use quark_sessions::tmux::server::Server;
+use quark_sessions::tmux::server::{Server, WindowSpec};
 use quark_sessions::tmux::TmuxBackend;
 
 fn tmux_installed() -> bool {
@@ -84,6 +84,59 @@ async fn drives_sessions_and_finds_them_after_a_restart() {
     server.kill().await;
 }
 
+/// A window started while a control client is attached keeps the default
+/// size, not the 80x24 tmux assumes for a client with no terminal. On tmux
+/// 3.2 `window-size latest` sizes a new window from the attached client;
+/// `start_window` resizes it to `default-size` after creating it.
+#[tokio::test]
+async fn a_window_started_beside_a_control_client_keeps_the_default_size() {
+    if !tmux_installed() {
+        eprintln!("tmux is not installed; skipping");
+        return;
+    }
+    let dir = short_dir();
+    let server = Server::new("tmux", dir.path().join("tmux").join("quark")).unwrap();
+    let first = WindowSpec {
+        name: "first".into(),
+        argv: vec!["sleep".into(), "600".into()],
+        ..WindowSpec::default()
+    };
+    server.start_window(&first).await.unwrap();
+
+    // A control client, as the hub's rescan leaves attached, held open for
+    // the whole test: the size bug only shows while it is attached.
+    let mut client = std::process::Command::new("tmux")
+        .arg("-u")
+        .arg("-S")
+        .arg(server.socket())
+        .args(["-C", "attach-session", "-f", "ignore-size", "-t", "$0"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        client.try_wait().unwrap().is_none(),
+        "control client exited"
+    );
+
+    let second = WindowSpec {
+        name: "second".into(),
+        argv: vec!["sleep".into(), "600".into()],
+        ..WindowSpec::default()
+    };
+    server.start_window(&second).await.unwrap();
+    let panes = server.list_panes().await.unwrap();
+    let second = panes
+        .iter()
+        .find(|p| p.target == "quark:second")
+        .expect("second window listed");
+    assert_eq!((second.cols, second.rows), (120, 36));
+    let _ = client.kill();
+    server.kill().await;
+}
+
 /// A pane that outlives its program (here `remain-on-exit`; also a missed
 /// SIGCHLD) is listed as ended, with its exit code, so the supervisor
 /// relaunches its worker.
@@ -128,4 +181,42 @@ async fn a_pane_whose_program_ended_is_not_alive() {
     let ended = ended.expect("the pane reads as ended");
     assert_eq!(ended.exit_code, Some(3));
     server.kill().await;
+}
+
+/// Closing the last window ends the server, which answers with errors while
+/// it goes. A listing then reads as no panes, and a new window starts. Many
+/// servers at once make the gap long enough to hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lists_and_starts_again_while_the_server_is_stopping() {
+    if !tmux_installed() {
+        eprintln!("tmux is not installed; skipping");
+        return;
+    }
+    let mut servers = tokio::task::JoinSet::new();
+    for _ in 0..16 {
+        servers.spawn(async {
+            let dir = short_dir();
+            let server = Server::new("tmux", dir.path().join("tmux").join("quark")).unwrap();
+            let only = WindowSpec {
+                name: "only".into(),
+                argv: vec!["sleep".into(), "600".into()],
+                ..WindowSpec::default()
+            };
+            for round in 0..20 {
+                let target = server
+                    .start_window(&only)
+                    .await
+                    .unwrap_or_else(|e| panic!("round {round}: {e}"));
+                server.run(&["kill-window", "-t", &target]).await.unwrap();
+                let panes = server.list_panes().await;
+                assert!(
+                    matches!(&panes, Ok(p) if p.is_empty()),
+                    "round {round}: {panes:?}"
+                );
+            }
+        });
+    }
+    while let Some(done) = servers.join_next().await {
+        done.unwrap();
+    }
 }

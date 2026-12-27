@@ -215,6 +215,7 @@ fn served(dir: &Path) -> Served {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
 
     let project = store
@@ -323,6 +324,7 @@ async fn a_description_is_tested_against_the_rules_on_main() {
         candidates: vec![],
         profile: None,
         fallback: None,
+        selected: None,
         classifier_consulted: false,
         classifier_model: None,
         confidence: None,
@@ -407,6 +409,7 @@ async fn a_description_is_tested_against_the_rules_on_main() {
             account: None,
         }),
         fallback: None,
+        selected: None,
         classifier_consulted: true,
         classifier_model: Some("jev-1.13.0".into()),
         confidence: Some(0.9),
@@ -871,6 +874,7 @@ async fn the_api_answers_the_classifier_in_effect_and_a_fallback_to_the_default_
             account: None,
         }),
         fallback: Some("classifier request timed out after 800ms".into()),
+        selected: None,
         classifier_consulted: false,
         classifier_model: None,
         confidence: None,

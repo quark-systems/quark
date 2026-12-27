@@ -21,7 +21,7 @@ describe("settings registry", () => {
   });
 
   it("filters by state and by what commits to the project repo", () => {
-    expect(visible("", "commits", {}).map((s) => s.id)).toEqual(["dispatch-rules", "holdout"]);
+    expect(visible("", "commits", {}).map((s) => s.id)).toEqual(["dispatch-rules", "holdout", "review-loop"]);
     expect(visible("", "changed", { hide: { changed: true } }).map((s) => s.id)).toEqual(["hide"]);
     expect(visible("", "attention", { gates: { attention: "bad yaml" } }).map((s) => s.id)).toEqual(["gates"]);
   });
@@ -30,7 +30,7 @@ describe("settings registry", () => {
     const s = suggest("merg", {});
     expect(s[0]).toMatchObject({ kind: "group", group: { id: "merging" } });
     const settings = s.filter((x) => x.kind === "setting").map((x) => x.kind === "setting" && x.setting.id);
-    expect(settings.slice(0, 2)).toEqual(["merge-when-green", "merge-targets"]);
+    expect(settings.slice(0, 3)).toEqual(["merge-when-green", "recheck-before-merge", "merge-targets"]);
   });
 
   it("suggests what needs attention before the usual ones when the box is empty", () => {
@@ -59,6 +59,9 @@ describe("settingStates", () => {
     const st = settingStates({ ...project, standing_approval: true, hidden: true }, { ...settings, compaction: { auto: true, at_percent: 50 } },
       { ...automation, away: { ...automation.away, digest_secs: 600 } }, null);
     expect(st["merge-when-green"].changed).toBe(true);
+    expect(st["recheck-before-merge"]).toBeUndefined();
+    const sameFiles = settingStates({ ...project, merge_recheck: "same_files" }, settings, automation, null);
+    expect(sameFiles["recheck-before-merge"].changed).toBe(true);
     expect(st.hide.changed).toBe(true);
     expect(st.compaction.changed).toBe(true);
     expect(st.away.changed).toBe(true);

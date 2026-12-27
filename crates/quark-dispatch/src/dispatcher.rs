@@ -17,7 +17,7 @@
 //! is resolved, and a placement never confirmed is checked against the
 //! host and spawned if the host does not have it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,7 +35,7 @@ use tokio::sync::Mutex;
 
 use crate::admission::{self, Admission, HostView, Limits};
 use crate::classify::{Classifier, DEFAULT_CHOICE};
-use crate::events::{Choice, Decider, DispatchEvent, Request, PREFIX};
+use crate::events::{Choice, Controls, Decider, DispatchEvent, Request, PREFIX};
 use crate::pools::{self, Accounts};
 use crate::quota::{ProviderFamilies, QuotaSource};
 use crate::resolve::{self, Resolution, Status};
@@ -119,6 +119,10 @@ impl Configs for FixedConfig {
     }
 }
 
+/// Says why no worker may start now, or `None` when they may. The reason
+/// should read the same each time: a waiting task records a new one only.
+pub type Hold = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// What the dispatcher is built from.
 pub struct Parts {
     pub log: Arc<dyn EventLog>,
@@ -133,7 +137,13 @@ pub struct Parts {
     pub spawner: Arc<dyn Spawner>,
     /// The red-main guard; `None` allows every dispatch.
     pub guard: Option<Arc<dyn MergeGuard>>,
+    /// Why nothing may start now, asked at each placement (quarkd's own
+    /// sandbox is almost out of memory); `None` never holds.
+    pub hold: Option<Hold>,
     pub pool: Option<Arc<dyn IdlePool>>,
+    /// This machine's overload signal (`/proc/pressure` on Linux);
+    /// `None` never holds new workers for pressure.
+    pub pressure: Option<Arc<dyn crate::machine_pressure::PressureSource>>,
 }
 
 /// Tunables.
@@ -187,6 +197,24 @@ pub struct Pending {
     seq: Seq,
 }
 
+/// Why a task waits while dispatch is paused.
+pub const PAUSED: &str = "Dispatch is paused";
+
+/// How long the dispatcher remembers tasks joining and leaving the queue.
+const DEPTH_KEPT: time::Duration = time::Duration::hours(24);
+
+/// What holds dispatch back, and how many tasks waited for a worker lately.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Queue {
+    /// Dispatch is paused for every Project.
+    pub paused: bool,
+    /// Every Project whose own controls were ever set.
+    pub projects: BTreeMap<ProjectId, Controls>,
+    /// The most tasks waiting in each step of the window asked for, oldest
+    /// first, each with the step's start.
+    pub backlog: Vec<(OffsetDateTime, u32)>,
+}
+
 /// What a [`Dispatcher::tick`] did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Tick {
@@ -223,9 +251,63 @@ struct State {
     /// When each unhealthy host was first seen unhealthy (not durable: the
     /// clock restarts after a crash).
     unhealthy_since: HashMap<HostId, OffsetDateTime>,
+    /// What holds dispatch back, per Project; the engine project's hold
+    /// for all of them.
+    controls: BTreeMap<ProjectId, Controls>,
+    /// Tasks joining (+1) and leaving (-1) the queue in the last
+    /// [`DEPTH_KEPT`], oldest first.
+    depth: VecDeque<(OffsetDateTime, ProjectId, i64)>,
 }
 
 impl State {
+    fn moved(&mut self, at: OffsetDateTime, project: ProjectId, by: i64) {
+        while self
+            .depth
+            .front()
+            .is_some_and(|(t, _, _)| *t < at - DEPTH_KEPT)
+        {
+            self.depth.pop_front();
+        }
+        self.depth.push_back((at, project, by));
+    }
+
+    /// The most tasks waiting in each of `steps` steps of `step` up to
+    /// `now`, counted back from how many wait now.
+    fn backlog(
+        &self,
+        project: Option<&ProjectId>,
+        now: OffsetDateTime,
+        step: time::Duration,
+        steps: u32,
+    ) -> Vec<(OffsetDateTime, u32)> {
+        let ours = |p: &ProjectId| project.is_none_or(|x| x == p);
+        let mut waiting = self.pending.values().filter(|p| ours(&p.project)).count() as i64;
+        let mut moves = self
+            .depth
+            .iter()
+            .rev()
+            .filter(|(_, p, _)| ours(p))
+            .peekable();
+        let mut out = Vec::with_capacity(steps as usize);
+        for i in 1..=steps {
+            let start = now - step * i;
+            let mut most = waiting;
+            while let Some((_, _, by)) = moves.next_if(|(t, _, _)| *t >= start) {
+                waiting -= by;
+                most = most.max(waiting);
+            }
+            out.push((start, most.max(0) as u32));
+        }
+        out.reverse();
+        out
+    }
+
+    fn paused(&self, project: &ProjectId) -> bool {
+        [&ProjectId::engine(), project]
+            .iter()
+            .any(|p| self.controls.get(p).is_some_and(|c| c.paused))
+    }
+
     fn apply(&mut self, e: &Event) {
         self.cursor = e.seq;
         let kind = e.kind.as_str();
@@ -281,6 +363,7 @@ impl State {
         };
         if let DispatchEvent::Requested { request } = ev {
             if self.known.insert(key.clone()) {
+                self.moved(e.ts, key.0.clone(), 1);
                 self.pending.insert(
                     key.clone(),
                     Pending {
@@ -321,6 +404,7 @@ impl State {
             | DispatchEvent::SpawnFailed { .. }
             | DispatchEvent::Withdrawn => {
                 self.pending.remove(&key);
+                self.moved(e.ts, key.0, -1);
             }
             _ => {}
         }
@@ -336,6 +420,9 @@ impl State {
             }
             Ok(DispatchEvent::Pruned { host, .. }) => {
                 self.pruned.insert(host);
+            }
+            Ok(DispatchEvent::Controls { controls }) => {
+                self.controls.insert(e.project.clone(), controls);
             }
             _ => {}
         }
@@ -376,6 +463,9 @@ pub struct Dispatcher {
     parts: Parts,
     settings: Settings,
     state: Mutex<State>,
+    /// Holds new placements while this machine is overloaded; recovery
+    /// and wakes never consult it.
+    pressure_gate: Arc<crate::machine_pressure::PressureGate>,
 }
 
 impl Dispatcher {
@@ -385,6 +475,7 @@ impl Dispatcher {
             parts,
             settings,
             state: Mutex::new(State::default()),
+            pressure_gate: Arc::new(crate::machine_pressure::PressureGate::default()),
         };
         d.refresh(&mut *d.state.lock().await).await?;
         Ok(d)
@@ -427,6 +518,97 @@ impl Dispatcher {
         let mut out: Vec<Pending> = s.pending.values().cloned().collect();
         out.sort_by_key(|p| p.seq);
         Ok(out)
+    }
+
+    /// What holds dispatch back, and the backlog of `project` (or of every
+    /// Project) over the last `steps` steps of `step`. Tasks that joined or
+    /// left over a day ago are not counted back.
+    pub async fn queue(
+        &self,
+        project: Option<&ProjectId>,
+        step: Duration,
+        steps: u32,
+    ) -> Result<Queue> {
+        let mut s = self.state.lock().await;
+        self.refresh(&mut s).await?;
+        let step = time::Duration::try_from(step)
+            .map_err(|e| CoreError::Invalid(format!("backlog step: {e}")))?;
+        let engine = ProjectId::engine();
+        Ok(Queue {
+            paused: s.paused(&engine),
+            projects: s
+                .controls
+                .iter()
+                .filter(|(p, _)| **p != engine && project.is_none_or(|x| x == *p))
+                .map(|(p, c)| (p.clone(), *c))
+                .collect(),
+            backlog: s.backlog(project, OffsetDateTime::now_utc(), step, steps),
+        })
+    }
+
+    /// The `max_workers` limit for `project` (or the engine-wide one set
+    /// for every Project), when one is set. Read by the supervisor so a
+    /// message or relaunch that restarts a finished task's worker
+    /// respects the same limit dispatch enforces on new tasks.
+    pub async fn max_workers(&self, project: &ProjectId) -> Option<u32> {
+        let mut s = self.state.lock().await;
+        self.refresh(&mut s).await.ok()?;
+        s.controls
+            .get(project)
+            .or_else(|| s.controls.get(&ProjectId::engine()))
+            .and_then(|c| c.max_workers)
+    }
+
+    /// Lift the machine-overload hold for [`crate::machine_pressure::OVERRIDE`].
+    /// Only new placements wait while overloaded; running workers,
+    /// recovery and user answers are never held. The gate re-arms on
+    /// the next reading above the entry lines.
+    pub fn start_anyway(&self) {
+        self.pressure_gate.start_anyway();
+    }
+
+    /// Whether new workers currently wait on machine overload, and
+    /// the reason if so (a fresh reading).
+    pub fn pressure_hold(&self) -> Option<String> {
+        self.parts
+            .pressure
+            .as_ref()
+            .and_then(|p| self.pressure_gate.check(p.read()))
+    }
+
+    /// The stored controls for `project`, or the default when none
+    /// were ever set. Used to keep a field a request omits.
+    pub async fn controls(&self, project: &ProjectId) -> Controls {
+        let mut s = self.state.lock().await;
+        let _ = self.refresh(&mut s).await;
+        s.controls.get(project).copied().unwrap_or_default()
+    }
+
+    /// The engine-wide machine limit, when one is set.
+    pub async fn machine_max_workers(&self) -> Option<u32> {
+        let mut s = self.state.lock().await;
+        self.refresh(&mut s).await.ok()?;
+        s.controls
+            .get(&ProjectId::engine())
+            .and_then(|c| c.machine_max_workers)
+    }
+
+    /// Set what holds dispatch back for `project`, or for every Project
+    /// when it is [`ProjectId::engine`]. Takes effect at the next
+    /// [`Dispatcher::tick`]; workers already running carry on.
+    pub async fn set_controls(&self, project: &ProjectId, controls: Controls) -> Result<()> {
+        if controls.max_workers == Some(0) || controls.machine_max_workers == Some(0) {
+            return Err(CoreError::Invalid(
+                "workers at once must be at least 1; pause dispatch to start none".into(),
+            ));
+        }
+        let mut s = self.state.lock().await;
+        self.refresh(&mut s).await?;
+        if s.controls.get(project).copied().unwrap_or_default() == controls {
+            return Ok(());
+        }
+        self.record(&mut s, project, None, DispatchEvent::Controls { controls })
+            .await
     }
 
     /// Record a task's request and resolve its agent. Returns where it
@@ -837,8 +1019,61 @@ impl Dispatcher {
             .map(|(k, p)| (p.seq, k.clone(), p.held.clone()))
             .collect();
         chosen.sort();
+        let mut limits = self.settings.limits.clone();
+        for (project, c) in &s.controls {
+            if c.max_workers.is_some() {
+                let mut own = limits.for_project(project);
+                own.max_workers = c.max_workers;
+                limits.projects.insert(project.clone(), own);
+            }
+            if *project == ProjectId::engine() && c.machine_max_workers.is_some() {
+                limits.machine_max_workers = c.machine_max_workers;
+            }
+        }
+        // One reading per pass: every waiting task sees the same hold,
+        // and the gate's hysteresis is not re-rolled per task. Only
+        // placements on this machine are held by it; a worker host
+        // takes its work as usual. Recovery and wakes never reach
+        // this loop, so they are never held.
+        let local_hosts: std::collections::HashSet<HostId> = views
+            .iter()
+            .filter(|v| v.host.runtime == quark_core::host::RuntimeKind::Local)
+            .map(|v| v.host.id.clone())
+            .collect();
+        let pressure = if local_hosts.is_empty() {
+            None
+        } else {
+            self.parts
+                .pressure
+                .as_ref()
+                .and_then(|p| self.pressure_gate.check(p.read()))
+        };
         for (_, key, held) in chosen {
             let (project, task) = &key;
+            // A person's pause, then what quarkd itself has no room
+            // for. Machine overload is applied after admission, to
+            // local placements only.
+            let hold = if s.paused(project) {
+                Some(PAUSED.to_string())
+            } else {
+                self.parts.hold.as_ref().and_then(|h| h())
+            };
+            if let Some(reason) = hold {
+                if held.as_deref() != Some(reason.as_str()) {
+                    self.record(
+                        &mut s,
+                        project,
+                        Some(task),
+                        DispatchEvent::Held {
+                            reason,
+                            refusals: Vec::new(),
+                        },
+                    )
+                    .await?;
+                }
+                out.held += 1;
+                continue;
+            }
             if let Some(guard) = &self.parts.guard {
                 if let quark_core::Permit::Deny { reason } =
                     guard.may_dispatch(project, task).await?
@@ -859,7 +1094,7 @@ impl Dispatcher {
                     continue;
                 }
             }
-            match admission::admit(project, &views, &self.settings.limits, now) {
+            match admission::admit(project, &views, &limits, now) {
                 Admission::Hold { reason, refusals } => {
                     if held.as_deref() != Some(reason.as_str()) {
                         self.record(
@@ -873,6 +1108,24 @@ impl Dispatcher {
                     out.held += 1;
                 }
                 Admission::Place { host, notes } => {
+                    if local_hosts.contains(&host) {
+                        if let Some(reason) = &pressure {
+                            if held.as_deref() != Some(reason.as_str()) {
+                                self.record(
+                                    &mut s,
+                                    project,
+                                    Some(task),
+                                    DispatchEvent::Held {
+                                        reason: reason.clone(),
+                                        refusals: Vec::new(),
+                                    },
+                                )
+                                .await?;
+                            }
+                            out.held += 1;
+                            continue;
+                        }
+                    }
                     self.record(
                         &mut s,
                         project,

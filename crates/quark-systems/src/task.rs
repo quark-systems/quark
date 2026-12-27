@@ -12,6 +12,9 @@ pub enum TaskKind {
     Ship,
     /// Produces a report, never a pull request.
     Scout,
+    /// Reads another task's pull request for the review loop. Left out of
+    /// task lists; a round names its review task.
+    Review,
 }
 
 /// Neutral task lifecycle state. Engine adapters map their own states onto
@@ -80,6 +83,7 @@ impl TaskKind {
         match self {
             TaskKind::Ship => "ship",
             TaskKind::Scout => "scout",
+            TaskKind::Review => "review",
         }
     }
 
@@ -87,6 +91,7 @@ impl TaskKind {
         match s {
             "ship" => Some(TaskKind::Ship),
             "scout" => Some(TaskKind::Scout),
+            "review" => Some(TaskKind::Review),
             _ => None,
         }
     }
@@ -135,8 +140,54 @@ pub struct Task {
     /// Absent while it is not parked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_at: Option<String>,
+    /// Non-fatal launch warnings for the current worker, such as a
+    /// harness that may stop to ask before work outside its worktree,
+    /// a prepare being retried, or OpenCode without Quark's tools. A
+    /// launch can carry more than one. Empty while the launch had none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<TaskWarning>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// What a task's launch warning is about: the worker started but may
+/// pause, a prepare is being retried before any worker started, or
+/// OpenCode started without Quark's tools.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WarningKind {
+    #[default]
+    Launch,
+    Retry,
+    #[serde(rename = "opencode_config")]
+    OpenCodeConfig,
+}
+
+impl WarningKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WarningKind::Launch => "launch",
+            WarningKind::Retry => "retry",
+            WarningKind::OpenCodeConfig => "opencode_config",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "launch" => Some(WarningKind::Launch),
+            "retry" => Some(WarningKind::Retry),
+            "opencode_config" => Some(WarningKind::OpenCodeConfig),
+            _ => None,
+        }
+    }
+}
+
+/// One non-fatal launch warning for the current worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TaskWarning {
+    pub reason: String,
+    #[serde(default)]
+    pub kind: WarningKind,
 }
 
 /// A steering message for a task's worker.
@@ -238,7 +289,8 @@ pub struct ClearedTasks {
 pub struct KeptTask {
     pub task_id: String,
     pub title: String,
-    /// `unlanded_work` or `engine_failed`.
+    /// `unlanded_work`, `host_unreachable` (its worker host did not wake to
+    /// check for work) or `engine_failed`.
     pub code: String,
     pub reason: String,
 }
@@ -313,33 +365,6 @@ pub struct TaskDiff {
     pub truncated: bool,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn task_state_round_trip() {
-        for s in [
-            TaskState::Queued,
-            TaskState::Running,
-            TaskState::NeedsDecision,
-            TaskState::Blocked,
-            TaskState::Paused,
-            TaskState::InReview,
-            TaskState::Done,
-            TaskState::Failed,
-            TaskState::Cancelled,
-            TaskState::Unknown,
-        ] {
-            assert_eq!(TaskState::parse(s.as_str()), s);
-            assert_eq!(
-                serde_json::to_string(&s).unwrap(),
-                format!("\"{}\"", s.as_str())
-            );
-        }
-    }
-}
-
 /// How and why a task's worker was dispatched: the issue it was started
 /// for, the brief it received, and the delivery contract it was given. Parts
 /// the daemon has no record of are absent.
@@ -391,4 +416,31 @@ pub enum TaskDelivery {
     Direct,
     /// The change stays local; no PR.
     LocalOnly,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_state_round_trip() {
+        for s in [
+            TaskState::Queued,
+            TaskState::Running,
+            TaskState::NeedsDecision,
+            TaskState::Blocked,
+            TaskState::Paused,
+            TaskState::InReview,
+            TaskState::Done,
+            TaskState::Failed,
+            TaskState::Cancelled,
+            TaskState::Unknown,
+        ] {
+            assert_eq!(TaskState::parse(s.as_str()), s);
+            assert_eq!(
+                serde_json::to_string(&s).unwrap(),
+                format!("\"{}\"", s.as_str())
+            );
+        }
+    }
 }

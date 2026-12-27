@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::{AgentConfig, DeliveryPolicy};
+use crate::{AgentConfig, DeliveryPolicy, MergeRecheck, ReviewLoopSettings, VerificationDriver};
 
 /// Every per-Project switch, read in one call.
 ///
@@ -16,6 +16,10 @@ pub struct ProjectSettings {
     /// Merge this Project's pull requests as soon as they are green, without
     /// asking.
     pub standing_approval: bool,
+    /// When a merge re-checks a finished pull request whose base moved on.
+    pub merge_recheck: MergeRecheck,
+    /// Files left out of the `same_files` comparison.
+    pub merge_recheck_exempt: Vec<String>,
     /// How changes reach a pull request. Chosen when the Project is created;
     /// the engine cannot change it afterwards yet, so it is read-only here.
     pub delivery: DeliveryPolicy,
@@ -38,6 +42,9 @@ pub struct VerificationSettings {
     pub revision: Option<String>,
     /// One per workspace source, in `project.yaml` order.
     pub sources: Vec<SourceVerification>,
+    /// The review loop, for every source that does not set its own.
+    #[serde(default)]
+    pub review_loop: ReviewLoopSettings,
     /// Why the gates could not be read, when `project.yaml` does not compile.
     pub error: Option<String>,
 }
@@ -51,6 +58,14 @@ pub struct SourceVerification {
     /// Playwright journeys, when declared.
     pub journeys: Option<GateJourneys>,
     pub holdout: HoldoutSettings,
+    /// The review loop as this source sets it in `project.yaml`; absent when
+    /// it follows the Project's.
+    #[serde(default)]
+    pub review_loop: Option<ReviewLoopSettings>,
+    /// The verification drivers `project.yaml` declares. With none, the
+    /// review loop looks for the repo's own `verify-*` skills.
+    #[serde(default)]
+    pub drivers: Vec<VerificationDriver>,
 }
 
 /// A repo check: a command that must exit 0.
@@ -114,13 +129,20 @@ pub struct MemorySummary {
 pub struct UpdateProjectSettings {
     /// Turn standing approval on or off.
     pub standing_approval: Option<bool>,
+    /// When a merge re-checks a finished pull request whose base moved on.
+    pub merge_recheck: Option<MergeRecheck>,
+    /// Files left out of the `same_files` comparison, replacing the list.
+    pub merge_recheck_exempt: Option<Vec<String>>,
     /// Turn holdout tests on or off per source. Written to `project.yaml`
     /// in one commit on the Project repo's `main`; the engine takes the new
     /// gates on the daemon's next refresh.
     #[serde(default)]
     pub holdout: Vec<HoldoutChange>,
-    /// `verification.revision` the change was made against; a holdout change
-    /// is refused when `main` has another.
+    /// Change the review loop. Written to `project.yaml` like `holdout`.
+    #[serde(default)]
+    pub review_loop: Option<ReviewLoopSettings>,
+    /// `verification.revision` the change was made against; a holdout or
+    /// review loop change is refused when `main` has another.
     pub revision: Option<String>,
     /// Change when the coordinator's conversation is compacted.
     #[serde(default)]

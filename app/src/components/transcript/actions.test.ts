@@ -76,6 +76,14 @@ describe("coordinatorAction", () => {
     expect(coordinatorAction(kiro("tool::quark-coordinator::fleet"))).toBeNull();
     expect(coordinatorAction(kiro("ask_user"))).toBeNull();
   });
+  it("reads propose_split results as a plan to review", () => {
+    const a = coordinatorAction({
+      key: 6, status: "ok",
+      call: { id: 6, role: "tool_call", text: "{}", tool_name: "mcp__quark-coordinator__propose_split", is_error: false, truncated: false, tool: { kind: "other", title: "propose_split" } },
+      result: { id: 7, role: "tool_result", text: "Split plan, revision 1 (last changed by coordinator). Each team takes:\n- Engine: 3 issues (2 open), 1 memories, 0 library files\n", is_error: false, truncated: false },
+    });
+    expect(a).toEqual({ kind: "split", teams: ["Engine"], issues: 3, memories: 1, files: 0, blocked: 0 });
+  });
   it("reads publish_artifact results as library cards", () => {
     const pub = (result: string, status: StepStatus = "ok"): Step => ({
       key: 4, status,

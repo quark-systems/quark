@@ -1,19 +1,19 @@
 {
-  "version": "v1.0.1",
-  "commit": "20778a6dbb01f13024642851bb592bf67c9fec05",
-  "published": "2026-11-20",
+  "version": "v1.1.0",
+  "commit": "16a64bfcacc70d0c151d3a4be810fe87632f34a5",
+  "published": "2026-12-11",
   "images": {
-    "ate-idp-server": "sha256:5d9302255998a3f376cbea8d8860488d20b6c030417c0c3ea7fba53a67f2c9f7",
-    "ateapi": "sha256:5d9f6da2e1446766a48908764891cc3c66cc6ff657279415c0d3839d5e9476ee",
-    "atecontroller": "sha256:b63519a821f4c702a689caf5b1ff549a8d6134ac3da94def30c71f914a70d614",
-    "atelet": "sha256:f6707957b470d8a8529e65a4ec3eb1ad5182a607b313b6b1628c7fe6c0e5a9e6",
-    "atenet": "sha256:ccfa3265be2f45d5ffa7d86ffbe32fa0976426eb1fe1bb28dffbce451c1ea5d7",
-    "ateworker-gvisor": "sha256:fd0c6a46d6c69d485856171e632906e774594bea9d00011a4d7038be3e084a2a",
-    "ateworker-microvm": "sha256:c424bf0ca945bf0b4328d40b2709030f56195e90d7a7599a92b74423769111ab",
-    "envoy-dataplane": "sha256:6f59332e4e45da4b1600cf1f0c2104c595d875b661be86b4b8c5b16603ad8191",
-    "kubernetes-secrets": "sha256:46a2872c624c6e3af98984f1097d2205f012ea6c471516ac5189ceb3adef96e5",
-    "objectstore-plugin": "sha256:311cc9cfb9ee8c344f3ebc3e4d5cafb88468840023b62d1c47c6338ed32b0352",
-    "podcertcontroller": "sha256:46aa01a624053c23080da41ea37937afc5b544cecf77088ab2196b4ffb734b4f"
+    "ate-idp-server": "sha256:5f97994eebd1aff72339589a0b968897bdd94da0273a495f13a5de8dcfcfdc6b",
+    "ateapi": "sha256:e080410ac721e9d6afd6ce4cc4eb2faef583c46182b2452d5e2724fa3160eb81",
+    "atecontroller": "sha256:2ce724f0f04be47eb7bd132fc225226004a9dcef57c43429e6fd060a9858cc5c",
+    "atelet": "sha256:aed639fdf2d89ea5fcbd43ee66892894042ac8e8ed9a49827eb5c7f80dc2b7d9",
+    "atenet": "sha256:1e52990f535f54ade5c7a67206471eaf0eb6d3f3789bb64996576e7782c7ab96",
+    "ateworker-gvisor": "sha256:f2743fde2cf0a479ea4e0e058c62e4a3ca6ac09b3054384c1b3ce34aced9f6ca",
+    "ateworker-microvm": "sha256:1b8424b56729560a33195862341bced4fb0c65b0579d87f9e25c2c63ec1e5364",
+    "envoy-dataplane": "sha256:c9adc883356672d16de1f87b34fbe7814026f4216071fb8de611c44155023f40",
+    "kubernetes-secrets": "sha256:00b12294089a5b0c660f64f4a4ea4ff771209658449ff2f58143fb61a63f6d6f",
+    "objectstore-plugin": "sha256:de4d9899e9db92e00c54d20df5af0e0dddff19ffc617ce5ba7355346b395cc23",
+    "podcertcontroller": "sha256:01871f613942b12b8a91a5887b10f00fa04e2c2dbefdc0a280458523b81d9573"
   },
   "gvisor": [
     {
@@ -39,6 +39,18 @@
       "release": "20261102.0",
       "arch": "aarch64",
       "sha256": "f702ae92ad7a0c4134be34ca23f52966dbb696db0c0f5b8ec439210ab2cd7c6a"
+    },
+    {
+      "name": "v9",
+      "release": "20261207.3",
+      "arch": "x86_64",
+      "sha256": "726ecf696617ed84779827efee8ba56c232c96b3954ed8e8dbbfca572c309b14"
+    },
+    {
+      "name": "v9",
+      "release": "20261207.3",
+      "arch": "aarch64",
+      "sha256": "b5eb766639dff6594dc1f86d995891f677c6dff0cf7bb09a4879dd6c03260d63"
     }
   ],
   "vendored": {

@@ -32,7 +32,10 @@ pub fn probe(state: &AppState, rt: &DaemonRuntime) -> Probe {
         harnesses: state.harnesses.clone(),
         home: state.layout.home.clone(),
         hosted: rt.hosted,
+        memory: rt.memory.clone(),
         github_connect_url: rt.github_connect_url.clone(),
+        places: rt.places.clone(),
+        pressure_hold: rt.pressure_hold.clone(),
     }
 }
 
@@ -62,14 +65,32 @@ pub async fn read(
     })
 }
 
+/// Dismiss the "Quark was killed / stopped unexpectedly" notice.
+/// It also ends by itself after a day.
+#[utoipa::path(
+    post,
+    path = "/v1/system-health:dismiss",
+    tag = "daemon",
+    responses((status = 200, body = SystemHealth))
+)]
+pub async fn dismiss(
+    State(state): State<AppState>,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
+) -> Json<SystemHealth> {
+    crate::startup_notice::clear_notice(&state.layout.home);
+    Json(probe(&state, &rt).read(false).await)
+}
+
 /// This module's endpoints, merged into the served document by
 /// [`super::ApiDoc`].
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(read))]
+#[openapi(paths(read, dismiss))]
 pub(super) struct Api;
 
 /// This module's routes, merged into the `/v1` router.
 pub(super) fn router() -> axum::Router<AppState> {
-    use axum::routing::get;
-    axum::Router::new().route("/v1/system-health", get(read))
+    use axum::routing::{get, post};
+    axum::Router::new()
+        .route("/v1/system-health", get(read))
+        .route("/v1/system-health:dismiss", post(dismiss))
 }

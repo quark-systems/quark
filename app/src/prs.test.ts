@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PullRequest } from "./api";
 import { applyEvent, initialState } from "./store";
-import { caseCounts, closedBelow, countByState, evidenceOutcome, filterPrs, formatBytes, formatMs, mergeBlocker, sortCases, sortChecks, stackedOn, stackOrder, traceViewerUrl } from "./prs";
+import { caseCounts, checkOutcome, closedBelow, countByState, evidenceOutcome, filterPrs, formatBytes, formatMs, mergeBlocker, mergeWaitSinceLabel, mergeWaitText, outOfDate, sortCases, sortChecks, stackedOn, stackOrder, traceViewerUrl } from "./prs";
 import { anchorOf } from "./components/diff/model";
 
 const pr = (over: Partial<PullRequest> = {}): PullRequest => ({
@@ -11,6 +11,26 @@ const pr = (over: Partial<PullRequest> = {}): PullRequest => ({
   opened_at: "2026-10-02T10:00:00Z", updated_at: "2026-10-02T10:00:00Z", ...over,
 });
 const ev = (seq: number, type: string, payload: unknown) => ({ seq, type, payload, project_id: "p1", ts: "" });
+
+describe("mergeWaitText", () => {
+  it("returns the reason text", () => {
+    expect(mergeWaitText(pr({ merge_wait: { kind: "unpushed_commits", text: "the worker has commits that are not pushed yet.", since: new Date(Date.now() - 12 * 60000).toISOString() } }))).toBe("the worker has commits that are not pushed yet.");
+  });
+  it("labels a recent wait as a duration and an older one as a clock time", () => {
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "unpushed_commits", text: "x", since: new Date(Date.now() - 12 * 60000).toISOString() } }))).toBe("Waiting for 12 min");
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "unpushed_commits", text: "x", since: new Date(Date.now() - 3 * 3600000).toISOString() } }))).toMatch(/^Since \d\d:\d\d(,.+)?$/);
+    // A refusal is never a duration, and a wait from another day carries the date.
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "refused", text: "x", since: new Date(Date.now() - 12 * 60000).toISOString() } }))).toMatch(/^Since \d\d:\d\d$/);
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "refused", text: "x", since: new Date(Date.now() - 2 * 86400000).toISOString() } }))).toMatch(/^Since \d\d:\d\d, \d+ [A-Z][a-z]+$/);
+  });
+  it("shows the text for an unknown kind", () => {
+    expect(mergeWaitText(pr({ merge_wait: { kind: "some_new_kind", text: "Automatic merging is waiting: something new." } }))).toBe("Automatic merging is waiting: something new.");
+  });
+  it("shows nothing without a wait or when not open", () => {
+    expect(mergeWaitText(pr())).toBeNull();
+    expect(mergeWaitText(pr({ state: "merged", merge_wait: { kind: "refused", text: "x" } }))).toBeNull();
+  });
+});
 
 describe("PR events", () => {
   it("upserts a full PR from pr.updated and counts activity", () => {
@@ -33,6 +53,11 @@ describe("PR events", () => {
     expect(s.pullRequests["pr-1"].reviews.map((r) => r.id)).toEqual(["r1"]);
     expect(s.prActivity["pr-1"]).toBe(4);
   });
+  it("drops a removed PR", () => {
+    let s = applyEvent(initialState, ev(1, "pr.updated", pr()));
+    s = applyEvent(s, ev(2, "pr.removed", { pull_request_id: "pr-1", url: pr().url }));
+    expect(s.pullRequests).toEqual({});
+  });
   it("ignores events without a PR id", () => {
     expect(applyEvent(initialState, ev(1, "review.updated", {}))).toBe(initialState);
   });
@@ -51,9 +76,22 @@ describe("PR helpers", () => {
   it("names what blocks a merge", () => {
     expect(mergeBlocker(pr())).toBeNull();
     expect(mergeBlocker(pr({ checks_state: "failing" }))).toEqual({ reason: "Checks are failing.", hard: true });
+    const cancelled = mergeBlocker(pr({ checks_state: "cancelled" }));
+    expect(cancelled?.hard).toBe(true);
+    expect(cancelled?.reason).toMatch(/cancelled before it finished/);
+    expect(cancelled?.reason).not.toMatch(/failing/i);
+    expect(checkOutcome({ name: "ci", status: "cancelled", conclusion: "cancelled" })).toEqual({ label: "cancelled", cls: "", glyph: "⊘" });
     expect(mergeBlocker(pr({ mergeable: "conflicting" }))?.reason).toMatch(/conflicts/);
     expect(mergeBlocker(pr({ state: "draft" }))?.hard).toBe(true);
     expect(mergeBlocker(pr({ review_decision: "changes_requested" }))?.hard).toBe(false);
+  });
+  it("asks twice to merge past the review loop, and lets a passed round through", () => {
+    const round = (state: "passed" | "failed" | "running", head_sha = "abc") =>
+      ({ id: "r", number: 2, head_sha, carried: false, state, stages: [], started_at: "2026-10-02T10:00:00Z" });
+    expect(mergeBlocker(pr({ state: "draft", rounds: [round("failed")] }))).toEqual({ reason: "Round 2 of the review loop failed.", hard: false });
+    expect(mergeBlocker(pr({ rounds: [round("passed")] }))).toBeNull();
+    expect(mergeBlocker(pr({ rounds: [{ ...round("failed"), accepted_by: "matt" }] }))).toBeNull();
+    expect(mergeBlocker(pr({ rounds: [round("passed", "old")] }))?.reason).toMatch(/latest push/);
   });
   it("finds the PR a stacked one sits on and orders a stack bottom first", () => {
     const bottom = pr({ id: "b20", number: 20, head_ref: "feat-a", base_ref: "main", opened_at: "2026-10-02T11:00:00Z" });
@@ -109,5 +147,18 @@ describe("evidence helpers", () => {
     expect(formatMs(30000)).toBe("30 s");
     expect(formatMs(95000)).toBe("1m 35s");
     expect(traceViewerUrl("http://127.0.0.1:7380/a b.zip")).toBe("https://trace.playwright.dev/?trace=http%3A%2F%2F127.0.0.1%3A7380%2Fa%20b.zip");
+  });
+});
+
+describe("PRs GitHub couldn't be read for", () => {
+  it("says how many may be out of date, and the reason most share", () => {
+    const locked = "the system keyring is locked";
+    expect(outOfDate([pr(), pr({ sync_error: null })])).toBeNull();
+    expect(outOfDate([pr({ sync_error: "o/r#1 does not exist", missing: true })])).toBeNull();
+    expect(outOfDate([pr({ sync_error: locked }), pr()])).toEqual({
+      title: "1 PR may be out of date.", reason: `Quark couldn't read GitHub: ${locked}`,
+    });
+    const many = outOfDate([pr({ sync_error: "HTTP 502" }), pr({ sync_error: locked }), pr({ sync_error: locked })]);
+    expect(many).toEqual({ title: "3 PRs may be out of date.", reason: `Quark couldn't read GitHub: ${locked}` });
   });
 });

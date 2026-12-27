@@ -6,6 +6,7 @@ mod artifacts;
 mod attachments;
 pub(crate) mod automation;
 mod beads;
+mod classifier_key;
 mod clear;
 mod cloud_account;
 mod collections;
@@ -14,6 +15,7 @@ mod dashboard;
 mod decision_beads;
 mod decision_records;
 mod decisions;
+mod devices;
 mod diagnostics;
 mod dispatch;
 mod error;
@@ -21,15 +23,19 @@ mod events;
 mod firstmate_import;
 mod harnesses;
 mod hosts;
+mod idempotency;
 mod issue_hooks;
 mod lifecycle;
+mod long_answer;
 mod memory;
+mod memory_curator;
 mod memory_triage;
 mod merge_targets;
 mod metrics;
 mod openapi;
 mod overview;
 mod owners;
+mod pairing;
 mod personas;
 mod preferences;
 mod project_export;
@@ -39,6 +45,8 @@ mod project_move;
 mod project_parents;
 mod project_repos;
 mod project_secrets;
+mod project_split;
+mod project_transfer;
 pub mod pull_requests;
 mod repositories;
 mod routes;
@@ -52,6 +60,23 @@ mod terminals;
 mod update;
 
 use std::sync::Arc;
+
+/// Refuses a change to a kept secret while this daemon keeps none, saying
+/// why. The code is from when the Keychain was the only store.
+fn ensure_secrets(rt: &crate::runtime::DaemonRuntime) -> Result<(), ApiError> {
+    if rt.capabilities.keychain {
+        return Ok(());
+    }
+    let why = rt
+        .capabilities
+        .secrets_off
+        .unwrap_or(quark_systems::SecretsOff::Disabled);
+    Err(ApiError::new(
+        axum::http::StatusCode::NOT_IMPLEMENTED,
+        "keychain_disabled",
+        why.to_string(),
+    ))
+}
 
 use crate::chat::CoordinatorInput;
 use crate::engine::EngineAdapter;
@@ -71,8 +96,10 @@ pub use decision_records::reconcile as reconcile_decision_records;
 pub use error::ApiError;
 pub use issue_hooks::spawn_poller as spawn_issue_poller;
 pub use issue_hooks::HOOK_PATH as ISSUE_HOOK_PATH;
+pub use memory_curator::spawn as spawn_memory_curator;
 pub use memory_triage::spawn as spawn_memory_triage;
 pub use openapi::ApiDoc;
+pub(crate) use project_move::at_work;
 pub use task_issues::spawn as spawn_task_issues;
 
 #[derive(Clone)]
@@ -103,6 +130,8 @@ pub struct AppState {
     pub coordinator: Option<Arc<quark_coordinator::Coordinator>>,
     /// Side chats with the coordinators; `None` serves 503 on their routes.
     pub side_chats: Option<Arc<crate::side_chats::SideChats>>,
+    /// Whether this quarkd has a push key of its own ([`crate::own_push`]).
+    pub pushes: bool,
 }
 
 /// One API module: its routes and its part of the OpenAPI document.
@@ -123,6 +152,10 @@ const MODULES: &[Module] = &[
         openapi: <project_secrets::Api as OpenApi>::openapi,
     },
     Module {
+        router: classifier_key::router,
+        openapi: <classifier_key::Api as OpenApi>::openapi,
+    },
+    Module {
         router: routes::router,
         openapi: <routes::Api as OpenApi>::openapi,
     },
@@ -139,6 +172,10 @@ const MODULES: &[Module] = &[
         openapi: <memory::Api as OpenApi>::openapi,
     },
     Module {
+        router: memory_curator::router,
+        openapi: <memory_curator::Api as OpenApi>::openapi,
+    },
+    Module {
         router: firstmate_import::router,
         openapi: <firstmate_import::Api as OpenApi>::openapi,
     },
@@ -153,6 +190,14 @@ const MODULES: &[Module] = &[
     Module {
         router: project_move::router,
         openapi: <project_move::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: project_split::router,
+        openapi: <project_split::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: project_transfer::router,
+        openapi: <project_transfer::Api as OpenApi>::openapi,
     },
     Module {
         router: project_links::router,
@@ -259,6 +304,10 @@ const MODULES: &[Module] = &[
         openapi: <collections::Api as OpenApi>::openapi,
     },
     Module {
+        router: devices::router,
+        openapi: <devices::Api as OpenApi>::openapi,
+    },
+    Module {
         router: preferences::router,
         openapi: <preferences::Api as OpenApi>::openapi,
     },
@@ -289,6 +338,10 @@ const MODULES: &[Module] = &[
     Module {
         router: owners::router,
         openapi: <owners::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: pairing::router,
+        openapi: <pairing::Api as OpenApi>::openapi,
     },
 ];
 
@@ -333,6 +386,10 @@ fn build_router(
         router = router.merge((m.router)());
     }
     router
+        .layer(axum::middleware::from_fn_with_state(
+            idempotency::Idempotency::new(state.store.clone()),
+            idempotency::layer,
+        ))
         .layer(axum::Extension(runtime))
         .layer(cors(extra_origins))
         .layer(TraceLayer::new_for_http())
@@ -379,7 +436,11 @@ fn cors(extra_origins: &[String]) -> CorsLayer {
             header::ACCEPT,
             header::AUTHORIZATION,
             header::HeaderName::from_static("x-quark-wake"),
+            idempotency::KEY_HEADER,
         ])
+        .expose_headers([header::HeaderName::from_static(
+            crate::remote_core::SOCKET_AUTH_HEADER,
+        )])
 }
 
 /// Runs a blocking store call off the async runtime.

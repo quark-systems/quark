@@ -351,7 +351,7 @@ html.theme-light .hljs-deletion { color: #82071e; background-color: #ffebe9; }
 /* Files held over a prompt box; the attachment chips take their own line above the text. */
 .draft-composer { flex-wrap: wrap; }
 .composer.dropping, .draft-composer.dropping { border-color: var(--accent); background: var(--accent-soft); }
-.composer textarea { width: 100%; resize: none; min-height: 22px; max-height: 200px; background: none; color: var(--fg); border: 0; padding: 2px 0; font: 14px/1.5 var(--sans); outline: none; }
+.composer > textarea { width: 100%; resize: none; min-height: 22px; max-height: 200px; background: none; color: var(--fg); border: 0; padding: 2px 0; font: 14px/1.5 var(--sans); outline: none; }
 .composer .btn.send { flex: none; width: 30px; height: 30px; padding: 0; display: grid; place-items: center; border-radius: var(--radius-m); background: var(--accent); color: var(--on-tone); border: 0; }
 .composer .btn.send:disabled { background: var(--bg-3); color: var(--fg-faint); cursor: default; }
 .composer .btn.send.stop { background: var(--fg); color: var(--bg); }
@@ -360,6 +360,10 @@ html.theme-light .hljs-deletion { color: #82071e; background-color: #ffebe9; }
 .slash-menu { flex: none; display: flex; flex-direction: column; margin: 8px 10px 0; padding: 4px; background: var(--surface-popover); border: 1px solid var(--line-2); border-radius: 10px; }
 .slash-item { display: grid; grid-template-columns: 7.5em auto 1fr; gap: 8px; align-items: baseline; padding: 5px 8px; border: 0; border-radius: 6px; background: none; color: var(--fg); font: 13px/1.4 var(--sans); text-align: left; cursor: pointer; }
 .slash-item:hover:not(:disabled) { background: var(--selection); }
+.mention-item { display: grid; grid-template-columns: 14px minmax(0, auto) minmax(0, 1fr); gap: 8px; align-items: center; width: 100%; padding: 5px 8px; border: 0; border-radius: 6px; background: none; color: var(--fg); font: 13px/1.4 var(--sans); text-align: left; cursor: pointer; }
+.mention-item:hover, .mention-item.on { background: var(--selection); }
+.mention-title, .mention-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mention-note { font-size: 12px; color: var(--fg-dim); }
 .slash-item .faint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .command-run { display: inline-flex; align-items: center; gap: 6px; }
 .command-error { color: var(--red); font-size: 12px; }
@@ -397,8 +401,6 @@ a.side-item { text-decoration: none; }
 .header .crumb { text-decoration: none; }
 .header h1 { min-width: 0; }
 .screen.scroll { overflow-y: auto; }
-.daemon-form { display: flex; gap: 6px; align-items: center; }
-.daemon-form input { background: var(--bg-2); color: var(--fg); border: 1px solid var(--line-2); border-radius: 4px; font: 11px var(--mono); padding: 1px 6px; width: 220px; }
 
 /* ---------- projects ---------- */
 .project-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; padding: 16px; }
@@ -588,6 +590,7 @@ body.resizing iframe, body.resizing .xterm { pointer-events: none; }
 .pr-row .meta { display: flex; gap: 6px; align-items: center; font: 11px var(--mono); color: var(--fg-faint); min-width: 0; white-space: nowrap; }
 .pr-row .meta > * { flex-shrink: 0; }
 .pr-row .meta > .ellipsis, .pr-row .meta > [data-testid=project-label] { flex-shrink: 1; }
+.pr-wait { font-size: 12px; color: var(--fg-dim); min-width: 0; }
 .pr-pills { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 6px; align-items: center; flex: 0 1 auto; min-width: 0; }
 .pr-pills .when { width: 56px; text-align: right; }
 .pr-glyph { width: 16px; text-align: center; font: 600 12px var(--mono); color: var(--fg-faint); flex: none; }

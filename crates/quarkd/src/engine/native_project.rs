@@ -46,6 +46,7 @@ use crate::coordinator_http::{
     codex_overrides, install, CoordinatorUrls, Tokens, Wiring, BOB_MODE, BOB_PROMPT,
     COORDINATOR_HARNESSES, KIRO_AGENT, PI_EXTENSION,
 };
+use crate::project_repo::github_repo;
 use crate::provision::Layout;
 use crate::sessions::{SessionError, Sessions, WindowSpec};
 
@@ -107,8 +108,8 @@ pub struct ProjectSetup {
     /// The home directory whose default Claude Code config the coordinator
     /// uses when its account names none ([`quark_harness::prepare_folder`]).
     agent_home: Option<PathBuf>,
-    /// `bd`, for the memories a Codex or Pi coordinator's prompt carries.
-    bd: PathBuf,
+    /// The memories a Codex or Pi coordinator's prompt carries.
+    memory: Option<Arc<dyn quark_worker::ProjectMemory>>,
     /// Coordinator starts take turns, so two never race for one window.
     starts: tokio::sync::Mutex<()>,
 }
@@ -127,7 +128,7 @@ impl ProjectSetup {
             base_url: base_url.into(),
             roots: SessionRoots::from_env(),
             agent_home: std::env::var_os("HOME").map(PathBuf::from),
-            bd: PathBuf::from("bd"),
+            memory: None,
             starts: tokio::sync::Mutex::new(()),
         }
     }
@@ -156,10 +157,10 @@ impl ProjectSetup {
         self
     }
 
-    /// The `bd` to prime Codex and Pi coordinators with, instead of `bd`
-    /// from `PATH`.
-    pub fn with_bd(mut self, bd: impl Into<PathBuf>) -> Self {
-        self.bd = bd.into();
+    /// Where the memories come from that a coordinator without a
+    /// session-start hook gets in its prompt.
+    pub fn with_memory(mut self, memory: Arc<dyn quark_worker::ProjectMemory>) -> Self {
+        self.memory = Some(memory);
         self
     }
 
@@ -311,7 +312,8 @@ impl ProjectSetup {
                 &env,
             )?,
             cwd: Some(ws.root.clone()),
-            env,
+            // The tmux server may be an earlier quarkd's, with its variables.
+            env: quark_gh::shim::inherited().into_iter().chain(env).collect(),
         };
         let target = self
             .sessions
@@ -375,6 +377,24 @@ impl ProjectSetup {
             .find(|t| t.split_once(':').is_some_and(|(_, w)| w == window)))
     }
 
+    /// The Project's memory for a prompt file; `None` when it has none or it
+    /// cannot be read now.
+    async fn prompt_memory(&self, project: &str) -> Option<String> {
+        let memory = self.memory.as_ref()?;
+        let pid = quark_core::ProjectId::from(project);
+        match memory.relevant(&pid, "", usize::MAX).await {
+            Ok(m) => Some(crate::coordinator_http::session_memory(
+                &m,
+                crate::coordinator_http::MAX_PROMPT_MEMORY_BYTES,
+            ))
+            .filter(|t| !t.is_empty()),
+            Err(e) => {
+                tracing::warn!(%project, error = %e, "the coordinator starts without its memories");
+                None
+            }
+        }
+    }
+
     /// Render the coordinator's layered prompt into the workspace.
     async fn write_prompt(
         &self,
@@ -388,7 +408,7 @@ impl ProjectSetup {
         let memories = match wiring {
             Wiring::Claude | Wiring::Bob => None,
             Wiring::Codex | Wiring::Pi | Wiring::Kiro | Wiring::Antigravity => {
-                crate::beads::prime_memories(&self.bd, &layout.home, &pid).await
+                self.prompt_memory(&pid).await
             }
         };
         tokio::task::spawn_blocking(move || {
@@ -465,6 +485,8 @@ fn launch_argv(
         prompt: None,
         prompt_file: None,
         cwd: Some(root.to_string_lossy().into_owned()),
+        worker_dir: None,
+        agent_session: None,
         env: env.iter().cloned().collect(),
     };
     if wiring == Wiring::Bob {
@@ -828,10 +850,26 @@ async fn upstream(url: &str) -> Option<String> {
     git(Some(dir), &["remote", "get-url", "origin"]).await.ok()
 }
 
-/// A clone already at `dest` must be of `source`.
+/// Whether two clone URLs are of one repo: the same text, or one GitHub repo
+/// over SSH or HTTPS. Elsewhere ports and case may tell repos apart.
+fn same_repo(a: &str, b: &str) -> bool {
+    a == b
+        || match (github_repo(a), github_repo(b)) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+            _ => false,
+        }
+}
+
+/// A clone already at `dest` must be of `source`. On a Cluster git is told
+/// to reach GitHub over HTTPS (`url.….insteadOf`), and then answers an SSH
+/// origin as an HTTPS one.
 async fn check_origin(dest: &Path, source: &SourceRepo) -> Result<(), EngineError> {
     let origin = git(Some(dest), &["remote", "get-url", "origin"]).await?;
-    if origin == source.url || upstream(&source.url).await.as_deref() == Some(origin.as_str()) {
+    if same_repo(&origin, &source.url)
+        || upstream(&source.url)
+            .await
+            .is_some_and(|u| same_repo(&origin, &u))
+    {
         Ok(())
     } else {
         Err(EngineError::Invalid(format!(
@@ -908,6 +946,64 @@ mod tests {
         setup.add_source(&command, &source).await.unwrap();
     }
 
+    /// Two Projects share a repo by its SSH URL, where git answers origins
+    /// over HTTPS, as on a Cluster.
+    #[tokio::test]
+    async fn a_clone_is_known_by_its_repo_not_its_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let quark = upstream(dir.path(), "quark");
+        let setup = setup(dir.path(), Sessions::disabled("no tmux in this test"));
+        let command = dir.path().join("command");
+        let cloned = command.join("repos/quark");
+        setup
+            .add_source(&command, &source("quark", &quark))
+            .await
+            .unwrap();
+        run(
+            &cloned,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:acme/quark.git",
+            ],
+        );
+        run(
+            &cloned,
+            &[
+                "config",
+                "url.https://github.com/.insteadOf",
+                "git@github.com:",
+            ],
+        );
+        let origin = git(Some(&cloned), &["remote", "get-url", "origin"]);
+        assert_eq!(origin.await.unwrap(), "https://github.com/acme/quark.git");
+        for url in [
+            "git@github.com:acme/quark.git",
+            "ssh://git@github.com/acme/quark",
+            "https://github.com/Acme/quark.git",
+        ] {
+            setup
+                .add_source(&command, &source("quark", url))
+                .await
+                .unwrap();
+        }
+        let other = source("quark", "git@github.com:else/quark.git");
+        let err = setup.add_source(&command, &other).await.unwrap_err();
+        assert!(matches!(err, EngineError::Invalid(_)), "{err}");
+
+        // Another server's ports and case may tell repos apart.
+        for (a, b) in [
+            (
+                "https://git.example:8443/a/b",
+                "https://git.example:9443/a/b",
+            ),
+            ("ssh://git@git.example/a/App", "ssh://git@git.example/a/app"),
+        ] {
+            assert!(!same_repo(a, b), "{a} {b}");
+        }
+    }
+
     fn source(name: &str, url: &str) -> SourceRepo {
         SourceRepo {
             name: name.into(),
@@ -926,7 +1022,6 @@ mod tests {
             ..Default::default()
         })
         .with_agent_home(dir.join("agent-home"))
-        .with_bd(dir.join("no-bd"))
     }
 
     fn agent(harness: &str) -> AgentConfig {
@@ -1356,41 +1451,42 @@ mod tests {
 
     #[test]
     fn codex_and_pi_prompts_carry_the_beads_memories() {
-        use std::os::unix::fs::PermissionsExt;
+        struct Fixed;
+        #[async_trait::async_trait]
+        impl quark_worker::ProjectMemory for Fixed {
+            async fn memories(
+                &self,
+                p: &quark_core::ProjectId,
+            ) -> quark_core::Result<std::collections::BTreeMap<String, String>> {
+                assert_eq!(p.as_str(), "p1");
+                Ok([("gates".to_string(), "Run the gates.".to_string())].into())
+            }
+        }
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(ws.join("project")).unwrap();
-        let bd = dir.path().join("fake-bd");
-        std::fs::write(
-            &bd,
-            "#!/bin/sh\n[ \"$*\" = \"prime --memories-only\" ] || exit 1\necho \"# Memories from $BEADS_DIR\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&bd, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let setup = setup(dir.path(), Sessions::disabled("no tmux in this test")).with_bd(&bd);
+        let setup = setup(dir.path(), Sessions::disabled("no tmux in this test"))
+            .with_memory(Arc::new(Fixed));
         let rt = tokio::runtime::Runtime::new().unwrap();
         let wref = WorkspaceRef {
             project_id: "p1".into(),
             root: ws.clone(),
         };
         let md = || std::fs::read_to_string(ws.join(".quark/coordinator.md")).unwrap();
-        let want = format!(
-            "# Memories from {}",
-            crate::beads::beads_dir(&dir.path().join("home"), "p1").display()
-        );
+        let want = "- `gates`: Run the gates.";
         for wiring in [Wiring::Codex, Wiring::Pi, Wiring::Kiro] {
             rt.block_on(setup.write_prompt(&wref, wiring)).unwrap();
-            assert!(md().contains(&want), "{wiring:?}: {}", md());
+            assert!(md().contains(want), "{wiring:?}: {}", md());
         }
         // Claude Code primes itself from its session-start hook.
         rt.block_on(setup.write_prompt(&wref, Wiring::Claude))
             .unwrap();
-        assert!(!md().contains("# Memories"));
+        assert!(!md().contains(want));
         // So does Bob, which reads the prompt as its coordinator mode's rules.
         let bob = rt.block_on(setup.write_prompt(&wref, Wiring::Bob)).unwrap();
         assert_eq!(bob, ws.join(BOB_PROMPT));
         assert_eq!(std::fs::read_to_string(&bob).unwrap(), md());
-        assert!(!md().contains("# Memories"));
+        assert!(!md().contains(want));
     }
 
     /// A Claude Code stand-in that records its arguments, then waits.

@@ -121,6 +121,9 @@ impl NativeCoordinator {
                 if let Err(e) = crate::group_brief::refresh(&store, &pid, &ws) {
                     tracing::warn!(project = %pid, error = %format!("{e:#}"), "group brief not written");
                 }
+                if let Err(e) = crate::memory_curator::write_charter(&store, &pid, &ws) {
+                    tracing::warn!(project = %pid, error = %format!("{e:#}"), "memory charter not written");
+                }
                 build_prompt(&layout, &pid, &ws)
             })
             .await?;
@@ -283,7 +286,13 @@ fn sources(workspace: &Path, persona: quark_core::PersonaPack, user_memory: Path
     Sources {
         persona,
         repos,
-        memory: vec![project_repo.join("memory"), user_memory],
+        memory: vec![
+            workspace
+                .join(crate::engine::native_project::STATE_DIR)
+                .join(crate::memory_curator::CHARTER_DIR),
+            project_repo.join("memory"),
+            user_memory,
+        ],
         skills: Vec::new(),
         group: Some(
             workspace

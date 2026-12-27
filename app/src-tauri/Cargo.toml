@@ -1,6 +1,6 @@
 [package]
 name = "quark-desktop"
-version = "0.5.0-beta.2"
+version = "0.5.0-beta.4"
 edition = "2021"
 license = "MIT"
 description = "Quark desktop app"
@@ -28,6 +28,22 @@ serde = { version = "1", features = ["derive"] }
 # Watches the shared connection list (connections.json) for other apps' writes.
 notify = "8"
 url = "2"
+
+# Same small-debug defaults as the workspace root: line tables for this
+# crate, none for dependencies, no incremental data. Release is unchanged.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+incremental = false
+
+[profile.test.package."*"]
+debug = false
 
 [profile.release]
 codegen-units = 1

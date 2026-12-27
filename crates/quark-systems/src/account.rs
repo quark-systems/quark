@@ -52,10 +52,13 @@ pub struct Account {
     /// The config directory the harness is pointed at (`CLAUDE_CONFIG_DIR`,
     /// `CODEX_HOME` and equivalents). Absent for a key account.
     pub config_dir: Option<String>,
-    /// True for an account that signs in with an API key kept in the
-    /// Keychain. The key is never returned.
+    /// True for an account that signs in with an API key Quark keeps. The
+    /// key is never returned.
     #[serde(default)]
     pub api_key: bool,
+    /// Which store has the API key, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_kept_in: Option<crate::SecretPlace>,
     /// The team a key account's key belongs to, when the harness needs one.
     #[serde(default)]
     pub team_id: Option<String>,
@@ -134,14 +137,20 @@ pub struct AccountOwner {
     pub name: String,
 }
 
-/// A credential Quark keeps in the Keychain, as the API shows it: never the
-/// secret, only enough to recognise it.
+/// A credential Quark keeps, as the API shows it: never the secret, only enough to recognise it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct KeptCredential {
     /// The secret's last four characters.
     pub hint: String,
     /// When it was set (RFC 3339).
     pub set_at: String,
+    /// Which store has it, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_in: Option<crate::SecretPlace>,
+    /// Its earlier value may still be in the system keyring, which couldn't
+    /// be reached; Quark deletes it once it can.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old_copy: bool,
 }
 
 /// Keep a credential: `PUT /v1/accounts/{id}/host-token`,

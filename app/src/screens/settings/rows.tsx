@@ -3,7 +3,7 @@
 // passes the tags (Changed, Needs attention, Commits to project repo).
 import React, { useEffect, useState } from "react";
 import {
-  api, ApiError, CompactionSettings, NotAvailable, Project, ProjectAutomation, ProjectCloudAccount, ProjectSettings, SourceVerification,
+  AgentConfig, api, ApiError, CompactionSettings, HarnessInfo, NotAvailable, Project, ProjectAutomation, ProjectCloudAccount, ProjectSettings, ReviewLoopSettings, ReviewSettings, SourceVerification, VerifySettings,
 } from "../../api";
 import { href } from "../../nav";
 import { addProject, useStore } from "../../store";
@@ -18,13 +18,15 @@ import { ProjectIconPicker } from "../../components/ProjectIconPicker";
 import { ProgramOffice } from "../../components/ProgramOffice";
 import { ProjectLifecycle } from "../../components/ProjectLifecycle";
 import { ProjectMoveSection } from "../../components/ProjectMove";
+import { ProjectSplitControl } from "../../components/ProjectSplit";
+import { ProjectTransferControl } from "../../components/ProjectTransfer";
 import { ProjectRepos } from "../../components/ProjectRepos";
 import { ProjectSecrets } from "../../components/ProjectSecrets";
 import { IssueTracking } from "../dashboard/IssueTracking";
 import { Dispatch } from "../Dispatch";
 import { AwayPolicy, TriggerRules } from "./automation";
 import { SettingDef } from "./registry";
-import { Badge, Button, ButtonLink, FieldHint, FormError, SettingRow, TextInput, Toggle } from "../../ui";
+import { Badge, Button, ButtonLink, Field, FieldHint, FormError, Select, SettingRow, TextInput, Toggle } from "../../ui";
 
 /** What every row can read and change. */
 export interface SettingsCtx {
@@ -126,7 +128,9 @@ const PARTS: Record<string, (p: RowProps) => Parts> = {
   },
   gates: ({ ctx }) => ({ children: <Gates ctx={ctx} /> }),
   holdout: ({ ctx }) => ({ children: <Holdout ctx={ctx} /> }),
+  "review-loop": ({ ctx }) => ({ children: <ReviewLoop ctx={ctx} /> }),
   "merge-when-green": ({ ctx }) => ({ control: <MergeWhenGreen project={ctx.project} /> }),
+  "recheck-before-merge": ({ ctx }) => ({ children: <RecheckBeforeMerge ctx={ctx} /> }),
   "merge-targets": ({ ctx }) => ({ children: <MergeTargets project={ctx.project} /> }),
 
   away: ({ ctx }) => ({
@@ -140,6 +144,9 @@ const PARTS: Record<string, (p: RowProps) => Parts> = {
 
   hide: ({ ctx }) => ({ control: <HideProject project={ctx.project} /> }),
   "where-it-runs": ({ ctx }) => ({ children: <ProjectMoveSection project={ctx.project} /> }),
+  split: ({ ctx }) => ({ control: <ProjectSplitControl project={ctx.project} /> }),
+  transfer: ({ ctx }) => ({ control: <ProjectTransferControl project={ctx.project} /> }),
+  merge: ({ ctx }) => ({ control: <ProjectTransferControl project={ctx.project} merge /> }),
   archive: ({ ctx }) => ({ children: <ProjectLifecycle project={ctx.project} /> }),
 };
 
@@ -246,6 +253,47 @@ function MergeWhenGreen({ project }: { project: Project }) {
   );
 }
 
+const RECHECK_CHOICES = [
+  { value: "always" as const, label: "Always", help: "Bring the pull request up to date with main and run its checks again before merging. Safest, and the most check rounds." },
+  { value: "same_files" as const, label: "Only when main changed the same files", help: "Merge on the checks the pull request already passed when main changed no file it changes. Files left out, such as CHANGELOG.md, do not count when they merge cleanly. Fewer check rounds; a file in common still gets checked again." },
+];
+
+function RecheckBeforeMerge({ ctx }: { ctx: SettingsCtx }) {
+  const s = ctx.settings;
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [exempt, setExempt] = useState("");
+  const mode = s?.merge_recheck ?? ctx.project.merge_recheck ?? "always";
+  const exemptList = s?.merge_recheck_exempt ?? ctx.project.merge_recheck_exempt ?? ["CHANGELOG.md"];
+  useEffect(() => { setExempt(exemptList.join(", ")); }, [exemptList.join(", ")]);
+  if (!s) return <Loading />;
+  const save = async (change: { merge_recheck?: typeof mode; merge_recheck_exempt?: string[] }) => {
+    setBusy(true); setErr(null);
+    try { ctx.setSettings(await api.updateProjectSettings(ctx.pid, change)); }
+    catch (e) { setErr(errText(e)); } finally { setBusy(false); }
+  };
+  const parsed = exempt.split(",").map((f) => f.trim()).filter(Boolean);
+  const exemptChanged = parsed.join() !== exemptList.join();
+  return (
+    <div className="flex flex-col gap-2" data-testid="recheck-before-merge">
+      {err && <FormError>{err}</FormError>}
+      <Field label="Re-check before a merge" hint={RECHECK_CHOICES.find((c) => c.value === mode)?.help}>
+        <Select value={mode} onValueChange={(v) => void save({ merge_recheck: v as typeof mode })} disabled={busy} aria-label="Re-check before a merge" testid="recheck-before-merge-select">
+          {RECHECK_CHOICES.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
+        </Select>
+      </Field>
+      {mode === "same_files" && (
+        <div className="flex flex-wrap items-center gap-2">
+          <TextInput value={exempt} onChange={(e) => setExempt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && exemptChanged) void save({ merge_recheck_exempt: parsed }); }}
+            aria-label="Files left out of the comparison" data-testid="recheck-before-merge-exempt" className="w-72" placeholder="CHANGELOG.md" />
+          <span className="font-sans text-s text-dim">Files left out of the comparison, separated by commas. They do not count as the same file when they merge cleanly.</span>
+          {exemptChanged && <Button disabled={busy} onClick={() => void save({ merge_recheck_exempt: parsed })} data-testid="recheck-before-merge-exempt-save">Save</Button>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** Each source's checks and journeys, read from project.yaml. The coordinator keeps them; a change is asked of it. */
 function Gates({ ctx }: { ctx: SettingsCtx }) {
   const s = ctx.settings;
@@ -290,8 +338,133 @@ function GateSource({ v }: { v: SourceVerification }) {
         ) : <span className="text-dim">none</span>}
         <span className="text-dim">Journeys</span>
         {v.journeys ? <span className="font-mono text-dim">{v.journeys.start} → {v.journeys.url}</span> : <span className="text-dim">none</span>}
+        {!!v.drivers?.length && <>
+          <span className="text-dim">Drivers</span>
+          <ul className="m-0 flex list-none flex-col gap-0.5 p-0">{v.drivers.map((d) => (
+            <li key={d.skill} className="break-words"><span className="font-mono text-fg">{d.surface ?? d.skill}</span>{d.surface && <span className="font-mono text-dim"> {d.skill}</span>}</li>
+          ))}</ul>
+        </>}
       </div>
     </div>
+  );
+}
+
+const LOOP_SWITCHES: { key: "enabled" | "post_to_pr" | "draft"; label: string; help: string }[] = [
+  { key: "enabled", label: "Run a round on each push", help: "Starts once the worker hands its pull request in. Merging without asking waits for a passed round." },
+  { key: "post_to_pr", label: "Post the report on the pull request", help: "A comment for each round, the review with its findings, and the quark/verify and quark/review statuses on its commit." },
+  { key: "draft", label: "Keep the pull request a draft until a round passes", help: "Quark marks it ready then." },
+];
+
+function ReviewLoop({ ctx }: { ctx: SettingsCtx }) {
+  const s = ctx.settings;
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<{ text: string; stale: boolean } | null>(null);
+  if (!s) return <Loading />;
+  const loop = s.verification.review_loop;
+  if (!loop) return <FieldHint>This Quark is too old for the review loop. Update it to turn this on.</FieldHint>;
+  if (!s.verification.revision) return <FieldHint>This project has no project.yaml to keep this in.</FieldHint>;
+  const set = async (change: Partial<ReviewLoopSettings>) => {
+    setBusy(true); setErr(null);
+    try {
+      ctx.setSettings(await api.updateProjectSettings(ctx.pid, { revision: s.verification.revision, review_loop: { ...loop, ...change } }));
+    } catch (e) {
+      setErr({ text: errText(e), stale: e instanceof ApiError && e.code === "settings_changed" });
+    } finally { setBusy(false); }
+  };
+  const own = s.verification.sources.filter((v) => v.review_loop);
+  return (
+    <>
+      {LOOP_SWITCHES.filter((w) => w.key === "enabled" || loop.enabled).map((w) => (
+        <StepToggle key={w.key} id={w.key} label={w.label} help={w.help} on={loop[w.key]} busy={busy} onChange={(on) => void set({ [w.key]: on })} />
+      ))}
+      {loop.enabled && loop.max_rounds != null && <MaxRounds value={loop.max_rounds} busy={busy} onChange={(max_rounds) => void set({ max_rounds })} />}
+      {loop.enabled && loop.review && <Reviewer review={loop.review} busy={busy} onChange={(review) => void set({ review })} />}
+      {loop.enabled && loop.verify && <Verifier verify={loop.verify} busy={busy} onChange={(verify) => void set({ verify })} />}
+      {own.map((v) => (
+        <FieldHint key={v.source}><span className="font-mono">{v.source}</span> sets its own in project.yaml: {v.review_loop!.enabled ? "on" : "off"}.</FieldHint>
+      ))}
+      {err && <FormError testid="settings-error">{err.text}
+        {err.stale && <> <Button kind="quiet" onClick={() => { setErr(null); void ctx.reload(); }}>Load again</Button></>}</FormError>}
+    </>
+  );
+}
+
+const ROUND_CHOICES = [1, 2, 3, 5, 10];
+
+function MaxRounds({ value, busy, onChange }: { value: number; busy: boolean; onChange: (n: number) => void }) {
+  const choices = ROUND_CHOICES.includes(value) ? ROUND_CHOICES : [...ROUND_CHOICES, value].sort((a, b) => a - b);
+  return (
+    <Field group label="Ask me after" hint="Until then each failed round goes back to the worker. You then choose between more rounds and accepting the change as it is.">
+      <Select value={String(value)} onValueChange={(v) => onChange(Number(v))} disabled={busy} aria-label="Ask me after">
+        {choices.map((n) => <option key={n} value={String(n)}>{n === 1 ? "Every failed round" : `${n} failed rounds in a row`}</option>)}
+      </Select>
+    </Field>
+  );
+}
+
+/** Values of the agent choice that name no agent. */
+const OTHER = ":other", ANY = ":any";
+
+/** One of the harnesses that can do the work, or `none`: the choices that leave it to Quark. */
+function AgentChoice({ label, hint, agent, none, value, busy, onChange }: {
+  label: string; hint: React.ReactNode; agent?: AgentConfig | null; none: { value: string; label: string }[]; value: string;
+  busy: boolean; onChange: (agent: AgentConfig | null, value: string) => void;
+}) {
+  const [harnesses, setHarnesses] = useState<HarnessInfo[]>([]);
+  useEffect(() => { api.harnesses().then(setHarnesses).catch(() => setHarnesses([])); }, []);
+  const chosen = agent?.harness;
+  const workers = harnesses.filter((h) => h.id === chosen || (h.roles.includes("worker") && h.install.installed));
+  return (
+    <Field group label={label} hint={hint}>
+      <Select value={chosen ?? value} onValueChange={(v) => onChange(none.some((n) => n.value === v) ? null : { harness: v }, v)} disabled={busy} aria-label={label}>
+        {none.map((n) => <option key={n.value} value={n.value}>{n.label}</option>)}
+        {chosen && !workers.some((h) => h.id === chosen) && <option value={chosen}>{chosen}</option>}
+        {workers.map((h) => <option key={h.id} value={h.id}>{h.name}{h.id === chosen && agent?.model ? ` (${agent.model})` : ""}</option>)}
+      </Select>
+    </Field>
+  );
+}
+
+function StepToggle({ id, label, help, on, busy, onChange }: { id: string; label: string; help: string; on: boolean; busy: boolean; onChange: (on: boolean) => void }) {
+  return (
+    <div className="flex items-start gap-2.5 font-sans text-control" data-testid={`review-loop-${id}`}>
+      <Toggle checked={on} disabled={busy} label={label} onCheckedChange={onChange} />
+      <div className="flex min-w-0 flex-col gap-0.5">
+        <span className="text-fg">{label}</span>
+        <span className="text-s text-dim">{help}</span>
+      </div>
+    </div>
+  );
+}
+
+function Reviewer({ review, busy, onChange }: { review: ReviewSettings; busy: boolean; onChange: (r: ReviewSettings) => void }) {
+  return (
+    <>
+      <StepToggle id="review" label="Have another agent review the change" help="Once its checks pass. A blocking finding fails the round. Every review uses tokens."
+        on={review.enabled} busy={busy} onChange={(enabled) => onChange({ ...review, enabled })} />
+      {review.enabled && (
+        <AgentChoice label="Reviewer" agent={review.reviewer} value={review.cross_model ? OTHER : ANY} busy={busy}
+          none={[{ value: OTHER, label: "A different agent than the author" }, { value: ANY, label: "Any of the project's agents" }]}
+          hint={review.rules
+            ? <>Follows <span className="font-mono">{review.rules}</span> in the project repo.</>
+            : <>Give it rules of your own with <span className="font-mono">verification.loop.review.rules</span> in project.yaml.</>}
+          onChange={(reviewer, v) => onChange({ ...review, reviewer, cross_model: reviewer ? review.cross_model : v === OTHER })} />
+      )}
+    </>
+  );
+}
+
+function Verifier({ verify, busy, onChange }: { verify: VerifySettings; busy: boolean; onChange: (v: VerifySettings) => void }) {
+  return (
+    <>
+      <StepToggle id="verify" label="Have an agent use the app" help="Once the review passes. It launches the app and tries what the change touches. A feature that does not work fails the round."
+        on={verify.enabled} busy={busy} onChange={(enabled) => onChange({ ...verify, enabled })} />
+      {verify.enabled && (
+        <AgentChoice label="Verifier" agent={verify.verifier} value={ANY} none={[{ value: ANY, label: "Any of the project's agents" }]} busy={busy}
+          hint={<>It needs a verification driver: a skill named <span className="font-mono">verify-…</span> under <span className="font-mono">.agents/skills</span> in the repo that says how to launch and use the app. A repo without one skips this step.</>}
+          onChange={(verifier) => onChange({ ...verify, verifier })} />
+      )}
+    </>
   );
 }
 

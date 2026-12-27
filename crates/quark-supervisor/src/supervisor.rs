@@ -1,6 +1,6 @@
 //! The supervisor: spawn, steer, control, watch and recover workers.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -14,7 +14,7 @@ use quark_core::worker::{Transport, WorkerEnvelope, WorkerMessage};
 use quark_core::worktree::{ReturnOutcome, WorktreeRequest};
 use quark_core::{
     replay, CoreError, EventLog, HostId, Isolation, NewEvent, ProjectId, Result, Seq, TaskEvent,
-    TaskId, WorktreeProvider,
+    TaskId, WorkerProtocol, WorktreeProvider,
 };
 use quark_eventlog::{TaskLedger, TaskRecord};
 use quark_harness::ManifestRegistry;
@@ -23,9 +23,10 @@ use quark_worker::{Recorder, StatusFile, WorkerIdentity};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::events::{Assignment, Cause, SupervisorEvent};
-use crate::fleet::{is_worker_message, Fleet, Generation, Worker};
+use crate::fleet::{is_worker_message, Fleet, Generation, SteerStatus, WarningKind, Worker};
 use crate::launch::{self, WorkerUrls};
 use crate::prompt::{self, Prompt};
+use crate::pull_requests::{self, Claimed, PullRequestLookup, TaskWork};
 use crate::ready;
 use crate::stall;
 
@@ -38,12 +39,24 @@ const MAX_DIALOG_KEYS: usize = 12;
 /// Longest [`Supervisor::steer_now`] waits for an interrupted worker's
 /// composer before typing the message anyway.
 pub const STEER_NOW_WAIT: Duration = Duration::from_secs(10);
+
+/// Between two interrupt keys, so an agent reads them as two presses.
+const KEY_GAP: Duration = Duration::from_millis(150);
+/// Longest a pass spends copying one file an `artifact` line names.
+const KEEP_ARTIFACT_WAIT: Duration = Duration::from_secs(60);
 /// Longest a new worker waits for the Project's memory before starting
 /// without it.
 const MEMORY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a host that gave no answer to a warm-up ask is left
+/// alone before being asked ahead again.
+pub const WARM_BACKOFF: Duration = Duration::from_secs(5 * 60);
+
 /// The worker signal an agent's start-up hook sends once its input is live.
 const READY: &str = "ready";
+/// How a message that answers a worker's question starts, up to the
+/// question's key.
+const ANSWER_PREFIX: &str = "Answer to [";
 
 fn is_signal(m: &quark_core::WorkerMessage, name: &str) -> bool {
     matches!(m, quark_core::WorkerMessage::Signal { signal } if signal == name)
@@ -53,6 +66,252 @@ fn is_signal(m: &quark_core::WorkerMessage, name: &str) -> bool {
 /// there ([`crate::hosts::NO_WORKTREE`]).
 fn lost_worktree(w: &Worker, code: Option<i32>) -> bool {
     w.assignment.host.is_some() && code == Some(crate::hosts::NO_WORKTREE)
+}
+
+/// Whether a worker ended because what it ran on went away, not because of
+/// anything it did: its session is gone without an exit code (the host
+/// crashed or restarted), or its worktree was not there.
+fn lost(w: &Worker, code: Option<i32>) -> bool {
+    code.is_none() || lost_worktree(w, code)
+}
+
+/// Whether a `done` summary says no pull request is meant: a report, an
+/// investigation, or local-only work, rather than a change left unpushed.
+/// Phrases match whole words only, so "no problems" or "no prior behaviour
+/// changed" do not count as saying no pull request is meant.
+fn says_no_pr_meant(summary: &str) -> bool {
+    let words: Vec<String> = summary
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    let phrases: &[&[&str]] = &[
+        &["no", "pull", "request"],
+        &["no", "pr"],
+        &["no", "push"],
+        &["none", "is", "meant"],
+        &["local", "only"],
+        &["local", "only"],
+        &["report", "only"],
+        &["no", "code", "change"],
+        &["nothing", "to", "push"],
+    ];
+    // "local-only" splits into the same words as "local only".
+    phrases.iter().any(|phrase| {
+        words
+            .windows(phrase.len())
+            .any(|w| w.iter().zip(phrase.iter()).all(|(a, b)| a == b))
+    })
+}
+
+/// Commits in `w`'s worktree that are on no remote: ahead of its
+/// upstream when it has one, else ahead of the merge base with the
+/// repository's default branch. `count` is `None` when git cannot say,
+/// or when a worker host's check could not be made (a sleeping host,
+/// an older relay, a lost link): the caller finishes the task and
+/// says the check was not made, rather than reading "could not ask"
+/// as "nothing there". A host is never woken only to ask. `missed`
+/// carries why, the first time for the generation, so the caller can
+/// say it in the task's done report.
+struct UnpushedCheck {
+    count: Option<u32>,
+    missed: Option<String>,
+}
+
+async fn unpushed_commits(sup: &Supervisor, w: &Worker) -> UnpushedCheck {
+    let Some(wt) = w.worktree.as_ref() else {
+        return UnpushedCheck {
+            count: None,
+            missed: None,
+        };
+    };
+    let Some(host) = &w.assignment.host else {
+        return UnpushedCheck {
+            count: quark_worktree::checks::unpushed_commits_in(&wt.path, Some(&wt.repo)).await,
+            missed: None,
+        };
+    };
+    let missed = |why: String| UnpushedCheck {
+        count: None,
+        missed: sup.check_missed(w, &why).then_some(why),
+    };
+    let Some(place) = sup.hosts.as_ref().and_then(|h| h.connected(host)) else {
+        return missed("worker host is not connected".into());
+    };
+    match place.unpushed_commits(wt).await {
+        Ok(crate::hosts::Unpushed::Known(n)) => UnpushedCheck {
+            count: Some(n),
+            missed: None,
+        },
+        Ok(crate::hosts::Unpushed::NotAsked) => missed("relay is too old to answer".into()),
+        Ok(crate::hosts::Unpushed::Unknown) => missed("git could not tell on the host".into()),
+        Err(e) => missed(format!("check did not run: {e}")),
+    }
+}
+
+/// A local-work answer kept from a worker host, with whether the
+/// worker's turn was over when it was asked (see
+/// [`Supervisor::turn_over`]).
+#[derive(Debug, Clone)]
+struct KeptLocalWork {
+    work: quark_worktree::checks::LocalWork,
+    stopped: bool,
+}
+
+/// Cache key for a host answer: the query changes what "past the head"
+/// means, so answers for different rebased-from sets or bases differ.
+fn local_work_key(
+    w: &Worker,
+    head_sha: &str,
+    query: &quark_worktree::checks::LocalWorkQuery,
+) -> (ProjectId, TaskId, String) {
+    (
+        w.project.clone(),
+        w.task.clone(),
+        format!(
+            "{head_sha}|{}|{}",
+            query.rebased_from.join(","),
+            query.base.as_deref().unwrap_or("")
+        ),
+    )
+}
+
+/// How a [`Supervisor::launch`] failed. A failed `prepare` on a worker
+/// host is its own case: the host is connected and the harness is not
+/// ready to start there, so callers that would otherwise retry on the
+/// next tick fail the task instead, while other errors (a host still
+/// waking, a write that may land) keep their existing treatment.
+enum LaunchError {
+    Failed(CoreError),
+    /// The worker's harness could not be set up on its worker host, with
+    /// the cause, scrubbed of the launch's environment values.
+    PrepareFailed(String),
+}
+
+impl From<CoreError> for LaunchError {
+    fn from(e: CoreError) -> Self {
+        LaunchError::Failed(e)
+    }
+}
+
+impl LaunchError {
+    fn into_core(self) -> CoreError {
+        match self {
+            LaunchError::Failed(e) => e,
+            LaunchError::PrepareFailed(reason) => CoreError::Backend(reason),
+        }
+    }
+
+    fn prepare_failed(&self) -> Option<&str> {
+        match self {
+            LaunchError::PrepareFailed(reason) => Some(reason),
+            LaunchError::Failed(_) => None,
+        }
+    }
+}
+
+/// Tries at a passing local prepare error before the task fails with
+/// the cause: a file busy for a moment passes, one that stays a
+/// directory or a disk that stays full does not.
+const MAX_PREPARE_RETRIES: u32 = 5;
+
+/// Whether a local `prepare_folder` failure may pass on its own (a file
+/// briefly busy or locked, a signal interrupting a write, a full disk
+/// since freed, a path blocked by a directory another process made), so
+/// a recovery or a wake should retry it instead of failing the task.
+/// Every other failure is a fact about the harness's config on this
+/// machine — a corrupt settings file, a bad login, a permission the
+/// person must grant — and starting anyway would land the agent on a
+/// prompt or without supervision.
+fn prepare_is_transient(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e.kind(),
+        ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+            | ErrorKind::TimedOut
+            | ErrorKind::ResourceBusy
+            | ErrorKind::StorageFull
+            | ErrorKind::IsADirectory
+            | ErrorKind::NotADirectory
+    )
+}
+
+/// `text` with the values of `env`'s secret references (`QUARK_SECRET_*`
+/// and `QUARK_HOST_SECRET_*`) replaced by `[redacted]`. At prepare time
+/// `env` is still unresolved: those values are `keychain:` references,
+/// not the secrets themselves (resolved only for the session, in
+/// `crate::secrets::resolve`), so only they can be worth hiding. Every
+/// other value — a path, an id, `true` — stays: redacting it would hide
+/// the cause, such as the path that could not be written.
+fn scrub_secrets(text: &str, env: &BTreeMap<String, String>) -> String {
+    let mut values: Vec<&str> = env
+        .iter()
+        .filter(|(k, _)| {
+            k.starts_with(crate::secrets::PREFIX) || k.starts_with(crate::secrets::HOST_PREFIX)
+        })
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.is_empty())
+        .collect();
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    let mut out = text.to_string();
+    for v in values {
+        out = out.replace(v, "[redacted]");
+    }
+    out
+}
+
+/// A worker's worktree on a worker host ([`Supervisor::worktrees_on`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostWorktree {
+    pub task: TaskId,
+    pub path: PathBuf,
+    /// When its worker's last turn ended, while it is not in one.
+    pub rested_at: Option<SystemTime>,
+    /// The harness its worker runs, or last ran.
+    pub harness: String,
+    /// When the task took the worktree.
+    pub taken_at: Option<SystemTime>,
+}
+
+/// How a generation ended, for [`Supervisor::recover_worker`]: its exit
+/// `code`, the screen it showed when it ended (`None` when the session
+/// was already gone and no screen could be read), and the previous
+/// generation's exit screen (`None` when there is none to compare
+/// against).
+struct ExitInfo {
+    code: Option<i32>,
+    screen: Option<String>,
+    previous_screen: Option<String>,
+}
+
+/// What the session check says about the previous conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumeState {
+    Resume,
+    Fresh,
+    Unknown,
+}
+
+impl ResumeState {
+    fn of(found: bool) -> Self {
+        if found {
+            Self::Resume
+        } else {
+            Self::Fresh
+        }
+    }
+}
+
+/// A decided launch: resume, or fresh — and whether fresh is because
+/// the session check could not tell after being asked again.
+struct ResumeDecision {
+    resume: bool,
+    unknown: bool,
+    /// A person opened its terminal (now, or while it waited), so the
+    /// note tells the worker to wait for their message.
+    opened: bool,
 }
 
 /// Tunables. [`Config::new`] has the defaults.
@@ -95,6 +354,20 @@ pub struct Config {
     /// Times in a row the supervisor relaunches a worker whose session
     /// ended unexpectedly before failing the task.
     pub max_recoveries: u32,
+    /// Times in a row a worker is relaunched after its worker host was lost
+    /// under it, before the task fails. Not the worker's fault, so far more
+    /// than [`Config::max_recoveries`]; bounded, since a worker may be what
+    /// brings its host down.
+    pub max_host_losses: u32,
+    /// A worker that exits non-zero within this of its launch is not
+    /// recovered: it never got going, and relaunching it lands on the
+    /// same start-up problem. The task fails with its last screen, so a
+    /// person can see what it stopped on instead of watching it loop.
+    pub fast_exit_after: Duration,
+    /// How long clearing a task waits for its sleeping worker host to wake
+    /// and connect. Shorter than the 60 s after which proxies in front of a
+    /// Quark Cloud drop a silent request.
+    pub reach_wait: Duration,
     /// How long a cancelled worker gets to exit before its session is
     /// killed.
     pub exit_grace: Duration,
@@ -112,6 +385,16 @@ pub struct Config {
     /// parked: stopped, its worktree kept, and woken with its conversation
     /// resumed when it is next sent a message. `None` never parks.
     pub park_after: Option<Duration>,
+    /// How long waking or recovering a worker waits, asking again on
+    /// later ticks, when the session check cannot tell whether its
+    /// conversation still exists, before starting a new conversation.
+    pub session_check_window: Duration,
+    /// How long between two asks while a session check cannot tell.
+    pub session_check_interval: Duration,
+    /// Most workers running at once in one Project. A message or relaunch
+    /// that would start a finished task's worker again is refused while
+    /// this many already run. `None` leaves the count to dispatch.
+    pub max_workers: Option<usize>,
     /// Variables the deployment gives every worker, read at each launch.
     pub deployment_env: crate::launch::DeploymentEnv,
 }
@@ -132,11 +415,17 @@ impl Config {
             stall_settle: Duration::from_secs(60),
             stall_retries: 4,
             max_recoveries: 2,
+            max_host_losses: 10,
+            fast_exit_after: Duration::from_secs(10),
+            reach_wait: Duration::from_secs(45),
             exit_grace: Duration::from_secs(3),
             agent_home: std::env::var_os("HOME").map(PathBuf::from),
             harness_defaults: None,
             consents: None,
             park_after: Some(PARK_AFTER),
+            session_check_window: Duration::from_secs(60),
+            session_check_interval: Duration::from_secs(10),
+            max_workers: None,
             deployment_env: Default::default(),
         }
     }
@@ -144,6 +433,26 @@ impl Config {
 
 /// How long a waiting worker idles before it is parked, by default.
 pub const PARK_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// Most session checks a "cannot tell" must be asked, spread over the
+/// window with no long break, before a new conversation is started.
+const MIN_SESSION_CHECKS: u32 = 3;
+
+/// The per-Project limit on workers running at once, read by
+/// [`Supervisor::check_restartable`] so a message or relaunch that would
+/// start a finished task's worker again respects the same limit dispatch
+/// enforces on new tasks. `None` means no limit is set for the Project.
+#[async_trait::async_trait]
+pub trait WorkerLimit: Send + Sync {
+    async fn max_workers(&self, project: &ProjectId) -> Option<usize>;
+
+    /// The most workers this machine runs at once, across every
+    /// Project; `None` is no machine limit. A relaunch of a finished
+    /// task's worker respects it like dispatch does.
+    async fn machine_max_workers(&self) -> Option<usize> {
+        None
+    }
+}
 
 /// Whether a harness has a conversation to continue in a directory, read
 /// from the harness's own session logs. With one, a worker the supervisor
@@ -161,6 +470,31 @@ pub trait Conversations: Send + Sync {
         env: &BTreeMap<String, String>,
         since: Option<SystemTime>,
     ) -> bool;
+
+    /// Whether a conversation with exactly `session` still exists, for a
+    /// harness that resumes by an id Quark chose (`launch.session_id`, such
+    /// as OpenCode's `ses_…`). The id names one worker's conversation, so
+    /// no worktree or time check applies, and a harness that cannot tell
+    /// says no: `--session` would create a fresh one under that id.
+    fn session_exists(&self, _manifest: &HarnessManifest, _session: &str) -> bool {
+        false
+    }
+
+    /// [`Self::session_exists`] with "cannot tell" kept apart from
+    /// "absent": waking and recovery ask again when it cannot be told,
+    /// and start fresh at once only on [`quark_harness::opencode::SessionState::Absent`].
+    fn session_state(
+        &self,
+        manifest: &HarnessManifest,
+        session: &str,
+    ) -> quark_harness::opencode::SessionState {
+        use quark_harness::opencode::SessionState;
+        if self.session_exists(manifest, session) {
+            SessionState::Present
+        } else {
+            SessionState::Absent
+        }
+    }
 }
 
 /// A new task for the supervisor.
@@ -226,6 +560,8 @@ pub struct Tick {
     pub resumed_spawns: usize,
     /// Done tasks' worktrees given back to the pool.
     pub released: usize,
+    /// Tasks whose worker was relaunched after an exit, in order.
+    pub recovered_tasks: Vec<TaskId>,
     /// Idle waiting workers stopped ([`Config::park_after`]).
     pub parked: usize,
     /// Parked workers started again because they were needed.
@@ -295,6 +631,17 @@ struct PromptSeen {
     asked: bool,
 }
 
+/// A harness permission request asked as the worker's decision, as the
+/// harness's plugin reported it. Lost on a crash: the decision stays open
+/// in the ledger and is answered by number, and a fresh request reports
+/// itself again.
+#[derive(Clone)]
+struct PermissionState {
+    request_id: String,
+    generation: String,
+    prompt: prompt::PermissionPrompt,
+}
+
 /// A prompt gone from the screen this long has been answered there (a
 /// redraw can hide it for a pass).
 const PROMPT_GONE: Duration = Duration::from_secs(4);
@@ -312,6 +659,15 @@ type Key = (ProjectId, TaskId);
 /// same log and session backend therefore picks up where a crashed one
 /// stopped: [`Supervisor::recover`] adopts the sessions that survived and
 /// [`Supervisor::tick`] relaunches the ones that did not.
+/// Called with the tasks a supervision pass recovered.
+pub type RecoveredHook = Arc<dyn Fn(&[TaskId]) + Send + Sync>;
+
+/// Called with a generation's status file after a steering message has
+/// been typed into its session and before its delivery is recorded, so a
+/// test can write a line into the gap the delivery's mark must cover.
+/// Production supervisors set none.
+pub type BeforeDeliveredHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
 pub struct Supervisor {
     log: Arc<dyn EventLog>,
     ledger: TaskLedger,
@@ -323,23 +679,64 @@ pub struct Supervisor {
     recorder: Arc<Recorder>,
     config: Config,
     conversations: Option<Arc<dyn Conversations>>,
+    launched: Option<Arc<dyn Launched>>,
     secrets: Option<Arc<dyn crate::Secrets>>,
     memory: Option<Arc<dyn quark_worker::ProjectMemory>>,
     artifacts: Option<Arc<dyn quark_worker::ArtifactSink>>,
     hosts: Option<Arc<dyn crate::hosts::WorkerHosts>>,
+    worker_limit: Mutex<Option<Arc<dyn WorkerLimit>>>,
+    lookup: Option<Arc<dyn PullRequestLookup>>,
     locks: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
+    /// Harness permission requests asked as decisions, by task and
+    /// request id: what the plugin reported, so an answer can be sent
+    /// back for that request.
+    permissions: Mutex<HashMap<(ProjectId, TaskId, String), PermissionState>>,
+    /// Permission requests already answered, whose `Ask` has not been
+    /// recorded yet: a reply in the same pass as the request must not
+    /// leave the question open behind it.
+    answered_permissions: Mutex<HashSet<(ProjectId, TaskId, String)>>,
     watches: Mutex<HashMap<Key, Watch>>,
     clock: Mutex<Clock>,
     /// When a done task's worktree was last offered back to the pool, so
     /// one kept for its work is retried every [`RETRY_KEPT`], not every tick.
     give_backs: Mutex<HashMap<Key, std::time::Instant>>,
+    /// Generations already asked once to push and open a pull request
+    /// before reporting done with unpushed commits.
+    unpushed_nudged: Mutex<HashSet<(ProjectId, TaskId, String)>>,
+    /// Generations whose unpushed check was not made on a worker host,
+    /// already said once.
+    unpushed_check_missed: Mutex<HashSet<(ProjectId, TaskId, String)>>,
+    /// The last local-work answer a worker host gave, by
+    /// `(project, task, head sha)`: a host that goes to sleep holds no
+    /// new commits while it is away, so a merge check that finds it
+    /// asleep uses the kept answer for the same head instead of
+    /// holding for good. In memory only: after a restart there is no
+    /// kept answer and the bounded host-unasked hold applies.
+    host_local_work: Mutex<HashMap<(ProjectId, TaskId, String), KeptLocalWork>>,
+    /// When a warm-up ask gave no answer for a host, until when not
+    /// to ask ahead for it again. The merge check itself still asks.
+    warm_backoff: Mutex<HashMap<HostId, std::time::Instant>>,
+    /// [`WARM_BACKOFF`], unless set otherwise.
+    warm_backoff_after: Duration,
     handling: tokio::sync::Mutex<Seq>,
+    /// Notified with the tasks a pass recovered, so the daemon can
+    /// name them (e.g. in a kill notice).
+    recovered_hook: Option<RecoveredHook>,
+    before_delivered: Option<BeforeDeliveredHook>,
 }
 
 /// How often a done task whose worktree was kept (it held work that had not
 /// landed) offers it back again: the work may have landed since, or the
 /// file that kept it gone.
 pub const RETRY_KEPT: Duration = Duration::from_secs(30 * 60);
+
+/// Notified once a launch's session has started, with the launch's
+/// pre-resolution environment (secret references, not values). Callers
+/// use it to record that the worker received what its environment named;
+/// it must never fail the launch.
+pub trait Launched: Send + Sync {
+    fn launched(&self, project: &ProjectId, env: &std::collections::BTreeMap<String, String>);
+}
 
 impl Supervisor {
     /// A supervisor recovered from `log`. Call [`Supervisor::recover`]
@@ -372,20 +769,228 @@ impl Supervisor {
             recorder,
             config,
             conversations: None,
+            launched: None,
             secrets: None,
             memory: None,
             artifacts: None,
             hosts: None,
+            worker_limit: Mutex::default(),
+            lookup: None,
             locks: Mutex::default(),
+            permissions: Mutex::default(),
+            answered_permissions: Mutex::default(),
             watches: Mutex::default(),
             clock: Mutex::default(),
             give_backs: Mutex::default(),
+            unpushed_nudged: Mutex::default(),
+            unpushed_check_missed: Mutex::default(),
+            host_local_work: Mutex::default(),
+            warm_backoff: Mutex::default(),
+            warm_backoff_after: WARM_BACKOFF,
             handling: tokio::sync::Mutex::new(handled),
+            recovered_hook: None,
+            before_delivered: None,
         })
     }
 
-    /// Where tasks assigned to a worker host launch.
-    /// Worker host `h`, woken and connected.
+    /// Say once, per generation, that a worker host's unpushed check was
+    /// not made: the task still finishes (a sleeping host or an older
+    /// relay must never block it for good), but the check is not read
+    /// as "nothing there". Whether this was the first time, so the
+    /// caller can say it in the task's done report too.
+    fn check_missed(&self, w: &Worker, why: &str) -> bool {
+        let key = (
+            w.project.clone(),
+            w.task.clone(),
+            w.current
+                .as_ref()
+                .map(|g| g.id.as_str().to_string())
+                .unwrap_or_default(),
+        );
+        if self.unpushed_check_missed.lock().unwrap().insert(key) {
+            tracing::warn!(task = %w.task, why, "unpushed-commits check was not made on its worker host; finishing without knowing");
+            return true;
+        }
+        false
+    }
+
+    /// Record, once, in the task's own report, that its unpushed check
+    /// was not made on its worker host: the coordinator reads the
+    /// task's tail, and a bare log line reaches nobody.
+    async fn note_check_missed(&self, env: &WorkerEnvelope, why: &str) {
+        let envelope = WorkerEnvelope {
+            task: env.task.clone(),
+            generation: env.generation.clone(),
+            via: Transport::File,
+            message: WorkerMessage::Report {
+                state: "working".into(),
+                note: format!(
+                    "Quark could not check for unpushed commits on this worker's host \
+                     ({why}), so this done was accepted without knowing whether commits \
+                     are unpushed."
+                ),
+                key: None,
+                pull_requests: Vec::new(),
+            },
+            file: None,
+        };
+        if let Err(e) = self.recorder.receive(envelope).await {
+            tracing::warn!(task = %env.task, error = %e, "could not record that the unpushed check was not made");
+        }
+    }
+
+    /// Forget kept local-work answers for `task`: a steer, a new
+    /// generation, or a released worktree may have changed the
+    /// worktree since they were asked, so they must not be trusted.
+    fn forget_host_local_work(&self, project: &ProjectId, task: &TaskId) {
+        self.host_local_work
+            .lock()
+            .unwrap()
+            .retain(|(p, t, _), _| p != project || t != task);
+    }
+
+    /// What a worker host's worktree holds past `head_sha`, asked of the
+    /// host while it is connected, without waking it. A kept answer is
+    /// used only when the host is not connected: a connected host that
+    /// cannot be asked (old relay, lost link, git could not say) is
+    /// `None`, so the bounded wait applies — the worker may have
+    /// committed since the kept answer was asked. A kept clean answer
+    /// is trusted only when the worker's turn was over when it was
+    /// asked; a kept answer with commits always holds. `None` is
+    /// never "nothing there".
+    pub async fn local_work_on_host(
+        &self,
+        w: &Worker,
+        head_sha: &str,
+        query: &quark_worktree::checks::LocalWorkQuery,
+    ) -> Result<Option<quark_worktree::checks::LocalWork>> {
+        let (Some(host), Some(wt)) = (&w.assignment.host, &w.worktree) else {
+            return Err(CoreError::Backend("worker is not on a worker host".into()));
+        };
+        let key = local_work_key(w, head_sha, query);
+        let Some(place) = self.hosts.as_ref().and_then(|h| h.connected(host)) else {
+            return Ok(
+                match self.host_local_work.lock().unwrap().get(&key).cloned() {
+                    Some(kept) if !kept.work.commits.is_empty() || kept.stopped => Some(kept.work),
+                    _ => None,
+                },
+            );
+        };
+        self.ask_host_local_work(&place, w, wt, head_sha, query)
+            .await
+    }
+
+    /// Ask a connected host about `head_sha` and keep the answer,
+    /// trusted only if the turn was over both before the ask and on
+    /// the worker as it is when storing: a steer arriving while the
+    /// host was asked clears kept answers first, and must not have
+    /// its old clean answer stored as trusted after it.
+    async fn ask_host_local_work(
+        &self,
+        place: &Arc<dyn crate::hosts::HostPlace>,
+        w: &Worker,
+        wt: &quark_core::worktree::Worktree,
+        head_sha: &str,
+        query: &quark_worktree::checks::LocalWorkQuery,
+    ) -> Result<Option<quark_worktree::checks::LocalWork>> {
+        let before = self.turn_over(w);
+        match place.local_work(wt, head_sha, query).await {
+            Ok(Some(work)) if !work.unknown => {
+                let after = self
+                    .worker(&w.project, &w.task)
+                    .map(|fresh| self.turn_over(&fresh))
+                    .unwrap_or(false);
+                self.host_local_work.lock().unwrap().insert(
+                    local_work_key(w, head_sha, query),
+                    KeptLocalWork {
+                        work: work.clone(),
+                        stopped: before && after,
+                    },
+                );
+                Ok(Some(work))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Ask a worker host about `head_sha` while it is connected and
+    /// the worker's turn is over, keeping a trusted answer for when
+    /// the host goes to sleep. Costs no call to the host when it is
+    /// not connected, the turn is still running, or a trusted answer
+    /// for this head is already kept. `Ok(None)` in all those cases.
+    pub async fn warm_host_local_work(
+        &self,
+        w: &Worker,
+        head_sha: &str,
+        query: &quark_worktree::checks::LocalWorkQuery,
+    ) -> Result<Option<quark_worktree::checks::LocalWork>> {
+        let (Some(host), Some(wt)) = (&w.assignment.host, &w.worktree) else {
+            return Err(CoreError::Backend("worker is not on a worker host".into()));
+        };
+        let Some(place) = self.hosts.as_ref().and_then(|h| h.connected(host)) else {
+            return Ok(None);
+        };
+        if !self.turn_over(w) {
+            return Ok(None);
+        }
+        let key = local_work_key(w, head_sha, query);
+        if let Some(kept) = self.host_local_work.lock().unwrap().get(&key).cloned() {
+            if kept.stopped {
+                return Ok(Some(kept.work));
+            }
+        }
+        if self
+            .warm_backoff
+            .lock()
+            .unwrap()
+            .get(host)
+            .is_some_and(|until| std::time::Instant::now() < *until)
+        {
+            return Ok(None);
+        }
+        match self
+            .ask_host_local_work(&place, w, wt, head_sha, query)
+            .await
+        {
+            Ok(Some(work)) => {
+                self.warm_backoff.lock().unwrap().remove(host);
+                Ok(Some(work))
+            }
+            Ok(None) => {
+                // The ask gave no answer (error, timeout, old relay,
+                // or git could not say): do not ask ahead for this
+                // host again for a while, so one hanging host does
+                // not hold up every refresh. The merge check asks
+                // regardless.
+                self.warm_backoff.lock().unwrap().insert(
+                    host.clone(),
+                    std::time::Instant::now() + self.warm_backoff_after,
+                );
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Ask ahead for a host again after this much no-answer time,
+    /// instead of [`WARM_BACKOFF`].
+    pub fn warm_backoff_after(mut self, after: Duration) -> Self {
+        self.warm_backoff_after = after;
+        self
+    }
+
+    /// Whether the worker's turn was over when asked: the task is done
+    /// or in review, no generation is inside a turn, and no steer is
+    /// still queued to start one.
+    fn turn_over(&self, w: &Worker) -> bool {
+        let state = self.state(&w.project, &w.task);
+        (state == TaskState::Done || state == TaskState::InReview)
+            && !w.current.as_ref().is_some_and(|g| g.in_turn)
+            && !w.steers.iter().any(|s| s.status() == SteerStatus::Queued)
+    }
+
+    /// Where tasks assigned to a worker host launch: worker host `h`,
+    /// woken and connected.
     async fn host_ready(&self, h: &HostId) -> Result<Arc<dyn crate::hosts::HostPlace>> {
         match &self.hosts {
             Some(w) => w.ready(h).await,
@@ -397,6 +1002,35 @@ impl Supervisor {
 
     pub fn with_hosts(mut self, hosts: Arc<dyn crate::hosts::WorkerHosts>) -> Self {
         self.hosts = Some(hosts);
+        self
+    }
+
+    /// The per-Project worker limit, set once dispatch exists. It can be
+    /// set after [`Supervisor::open`] because dispatch is built over the
+    /// supervisor, not the other way round.
+    pub fn with_worker_limit(&self, limit: Arc<dyn WorkerLimit>) {
+        *self.worker_limit.lock().unwrap() = Some(limit);
+    }
+
+    /// Notified, once per pass, with the tasks whose workers a pass
+    /// relaunched after an exit.
+    pub fn with_recovered_hook(mut self, hook: RecoveredHook) -> Self {
+        self.recovered_hook = Some(hook);
+        self
+    }
+
+    /// Called with a status file after a steering message is typed and
+    /// before its delivery is recorded. Tests use it to write a line into
+    /// that gap; a supervisor in production leaves it unset.
+    pub fn with_before_delivered_hook(mut self, hook: BeforeDeliveredHook) -> Self {
+        self.before_delivered = Some(hook);
+        self
+    }
+
+    /// Where pull requests workers give by number are looked up. Without it
+    /// a number records nothing.
+    pub fn with_pull_request_lookup(mut self, lookup: Arc<dyn PullRequestLookup>) -> Self {
+        self.lookup = Some(lookup);
         self
     }
 
@@ -437,16 +1071,30 @@ impl Supervisor {
         self.recorder = Arc::new(recorder);
     }
 
-    /// The memory section of a new worker's brief, if the Project has any.
-    /// A slow or failing read leaves it out rather than holding the launch.
-    async fn memory_section(&self, project: &ProjectId, task: &TaskId) -> Option<String> {
+    /// The memory section of a new worker's brief: the memories that bear
+    /// most on `brief`, if the Project has any. A slow or failing read
+    /// leaves it out rather than holding the launch.
+    async fn memory_section(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        brief: &str,
+    ) -> Option<String> {
         let memory = self.memory.as_ref()?;
-        match tokio::time::timeout(MEMORY_READ_TIMEOUT, memory.memories(project)).await {
-            Ok(Ok(m)) => {
-                let section = quark_worker::memory::brief_section(&m)?;
+        let read = async {
+            let count = memory.memories(project).await?.len();
+            let top = memory
+                .for_brief(project, brief, quark_worker::memory::BRIEF_MEMORIES)
+                .await?;
+            let charter = memory.charter(project).await;
+            Ok::<_, quark_core::CoreError>((count, top, charter))
+        };
+        match tokio::time::timeout(MEMORY_READ_TIMEOUT, read).await {
+            Ok(Ok((count, top, charter))) => {
+                let section = quark_worker::memory::brief_section(charter.as_deref(), &top, count)?;
                 let primed = quark_worker::memory::MemoryEvent::Primed {
                     role: "worker".into(),
-                    count: m.len(),
+                    count,
                     shown: quark_worker::memory::shown(&section),
                     bytes: section.len(),
                 };
@@ -475,6 +1123,12 @@ impl Supervisor {
                 None
             }
         }
+    }
+
+    /// Notified after each launch's session starts ([`Launched`]).
+    pub fn with_launched(mut self, launched: Arc<dyn Launched>) -> Self {
+        self.launched = Some(launched);
+        self
     }
 
     /// Where secret references in a worker's environment are read
@@ -551,13 +1205,29 @@ impl Supervisor {
     }
 
     /// The worktrees of workers on worker host `host` that are still at
-    /// work there (not parked or released), as `(task, worktree path)`.
-    pub fn worktrees_on(&self, host: &HostId) -> Vec<(TaskId, std::path::PathBuf)> {
+    /// work there (not released).
+    pub fn worktrees_on(&self, host: &HostId) -> Vec<HostWorktree> {
         self.fleet
             .all()
             .iter()
             .filter(|w| w.assignment.host.as_ref() == Some(host) && !w.is_released())
-            .filter_map(|w| Some((w.task.clone(), w.worktree.as_ref()?.path.clone())))
+            .filter_map(|w| {
+                Some(HostWorktree {
+                    task: w.task.clone(),
+                    path: w.worktree.as_ref()?.path.clone(),
+                    rested_at: w
+                        .current
+                        .as_ref()
+                        .filter(|g| !g.in_turn)
+                        .and_then(|g| g.last_turn_at),
+                    harness: w
+                        .current
+                        .as_ref()
+                        .map_or(&w.assignment.harness, |g| &g.harness)
+                        .to_string(),
+                    taken_at: w.worktree_at,
+                })
+            })
             .collect()
     }
 
@@ -574,6 +1244,12 @@ impl Supervisor {
 
     fn state(&self, project: &ProjectId, task: &TaskId) -> TaskState {
         self.ledger.states().state(project, task)
+    }
+
+    /// The task's real state, for callers deciding whether a worker can
+    /// still answer a message.
+    pub fn task_state(&self, project: &ProjectId, task: &TaskId) -> TaskState {
+        self.state(project, task)
     }
 
     async fn refresh(&self) -> Result<()> {
@@ -691,6 +1367,7 @@ impl Supervisor {
             }
             self.launch(project, task, Cause::Spawn, None, None, false)
                 .await
+                .map_err(LaunchError::into_core)
         }
         .await;
         if let Err(e) = &result {
@@ -716,7 +1393,8 @@ impl Supervisor {
         note: Option<&str>,
         over: Option<&Relaunch>,
         resume: bool,
-    ) -> Result<Generation> {
+    ) -> std::result::Result<Generation, LaunchError> {
+        self.forget_host_local_work(project, task);
         let w = self.worker(project, task)?;
         let a = &w.assignment;
         let (harness, model, effort) = next_agent(&w, over);
@@ -752,11 +1430,11 @@ impl Supervisor {
             {
                 quark_harness::catalog::Listing::Listed => {}
                 quark_harness::catalog::Listing::Unlisted(ids) => {
-                    return Err(CoreError::Invalid(format!(
+                    return Err(LaunchError::Failed(CoreError::Invalid(format!(
                         "{} does not list model {model} (it lists {}); it would start its default model instead",
                         manifest.name,
                         ids.join(", ")
-                    )));
+                    ))));
                 }
                 quark_harness::catalog::Listing::Unreadable(why) => {
                     tracing::warn!(%task, harness = %manifest.id, %model, %why, "model catalog unreadable; launching with the model unchecked");
@@ -771,6 +1449,15 @@ impl Supervisor {
             Some(h) => Some(self.host_ready(h).await?),
         };
         let generation = uuid::Uuid::new_v4().simple().to_string();
+        // 256 bits of token, in the environment only. Only its hash is
+        // recorded, so a restart can still check it without the log ever
+        // holding the token.
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let token_hash = quark_worker::hash_token(&token);
         let dir = place
             .as_ref()
             .map_or_else(|| self.config.state_dir.clone(), |p| p.state_dir())
@@ -779,13 +1466,55 @@ impl Supervisor {
             .join(&generation);
         if place.is_none() {
             std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
+            harden_dirs(&self.config.state_dir, &dir);
         }
         let urls = place.as_ref().map(|p| p.worker_urls());
         let steers: Vec<_> = w.undelivered().cloned().collect();
+        // A resumed worker goes on with the conversation it already has, so
+        // its id is carried over from the previous generation: a second
+        // resume, and anything reading the conversation by that id, needs
+        // it. A new conversation takes a fresh id. With no previous id
+        // there is nothing exact to resume, so start fresh.
+        let carried = w
+            .current
+            .as_ref()
+            .filter(|g| g.harness == harness)
+            .and_then(|g| g.agent_session.clone());
+        let mut resume = resume;
+        if resume && manifest.launch.session_id.is_some() && carried.is_none() {
+            tracing::warn!(%project, %task, harness = %manifest.id, "no conversation id to resume; starting a new conversation");
+            resume = false;
+        }
         // A resumed conversation already has its brief, memory included.
         let memory = match resume {
             true => None,
-            false => self.memory_section(project, task).await,
+            false => self.memory_section(project, task, &a.brief).await,
+        };
+        // A worker host's own environment is not known here: for OpenCode,
+        // ask the host in a session made exactly as the worker's, so the
+        // answer is what the worker inherits. Anything but a proven
+        // answer (probe not run, link lost, unclear) leaves both
+        // variables treated as the person's: the worker starts without
+        // Quark's tools, and never fails to start for it.
+        let (inherited, config_unknown) = match &place {
+            Some(p) if quark_harness::opencode::is_opencode(&manifest) => {
+                match p.opencode_config_set().await {
+                    Ok(Some(presence)) => (presence.inherited(), false),
+                    Ok(None) | Err(_) => (both_opencode_config(), true),
+                }
+            }
+            Some(_) => (BTreeSet::new(), false),
+            None => (
+                std::env::vars_os()
+                    .filter_map(|(name, _)| name.into_string().ok())
+                    .collect(),
+                false,
+            ),
+        };
+        let agent_session = match resume {
+            true if carried.is_some() => carried,
+            true => None,
+            false => manifest.launch.new_session_id(),
         };
         let mut plan = launch::plan(&launch::Inputs {
             manifest: &manifest,
@@ -801,52 +1530,143 @@ impl Supervisor {
             note,
             steers: &steers,
             extra_env: &env,
+            inherited: &inherited,
+            config_unknown,
+            agent_session: agent_session.as_deref(),
             deployment_env: &self.config.deployment_env.get(),
             urls: urls.as_ref().or(self.config.worker_urls.as_ref()),
+            token: Some(&token),
             resume,
         })?;
+        if let Some(warning) = &plan.warning {
+            tracing::warn!(%project, %task, harness = %manifest.id, "{warning}");
+        }
         if let Some(p) = &place {
             crate::hosts::host_env(&mut plan.env, &manifest, p.env(project));
         }
-        let brief_path = dir.join(launch::BRIEF_FILE);
-        match &place {
-            Some(p) => p.write_private(&brief_path, plan.brief.as_bytes()).await?,
-            None => std::fs::write(&brief_path, &plan.brief).map_err(|e| io(&brief_path, e))?,
+        let brief = (dir.join(launch::BRIEF_FILE), plan.brief.clone());
+        for (path, text) in std::iter::once(&brief).chain(&plan.files) {
+            match &place {
+                Some(p) => p.write_private(path, text.as_bytes()).await?,
+                None => write_file(path, text).map_err(|e| io(path, e))?,
+            }
         }
 
         // Claude Code opens a new worktree on its trust question, where the
         // brief's Enter means "No, exit". A brief is confirmed by the busy
         // hook only when that hook can reach quarkd; otherwise waiting for
         // it always times out.
-        let hooks_live = match &place {
+        // Non-fatal launch warnings, recorded on the task once the worker
+        // has started. A plan warning (OpenCode without Quark's tools) is
+        // recorded for local and worker-host launches alike; local
+        // launch_warnings follow it.
+        let mut warnings: Vec<(String, WarningKind)> = Vec::new();
+        if let Some(reason) = plan.warning.clone() {
+            warnings.push((reason, plan.warning_kind));
+        }
+        let reach = match &place {
             Some(p) => match p.prepare(&manifest, &worktree.path, &plan.env).await {
-                Ok(reach) => reach != Some(false),
+                Ok(reach) => reach,
+                // The host could not be reached at all: an ordinary
+                // launch error, retried on a later tick like any other
+                // unreachable host, never a reason to fail the task.
+                // Everything else means the host answered and the
+                // harness could not be set up there. An unprepared
+                // harness starts on its trust and onboarding screens,
+                // not on the brief, so start nothing: the caller fails
+                // the launch (or, from recovery or a wake, the task)
+                // with the cause, and a relaunch works once the host is
+                // healthy. `Ok(Some(false))` above still launches: the
+                // prepare succeeded, only its hooks may not reach quarkd.
+                Err(e @ CoreError::Unreachable(_)) => return Err(LaunchError::Failed(e)),
                 Err(e) => {
-                    tracing::warn!(%project, %task, error = %e, "could not prepare the worker's harness on its host");
-                    false
+                    return Err(LaunchError::PrepareFailed(format!(
+                        "could not prepare the worker's harness on its worker host: {}",
+                        scrub_secrets(&e.to_string(), &plan.env)
+                    )));
                 }
             },
             None => {
+                // Every `prepare_folder` step guards something the worker
+                // cannot do without: Claude Code's trust, onboarding and
+                // API-key answers, a Codex or Kiro placeholder login, or a
+                // harness's hooks and reporting tools (Bob, Kiro, agy). A
+                // failed prepare on this machine, as on a worker host, so
+                // starts on a prompt nobody sees, or without supervision —
+                // start nothing, and fail the launch with the cause. A
+                // passing error (a busy or locked file) is different: it
+                // is an ordinary launch error, retried on a later tick
+                // from recovery or a wake like any other, never a failure
+                // of the task.
                 if let Err(e) = quark_harness::prepare_folder(
                     &manifest,
                     &worktree.path,
                     &plan.env,
                     self.config.agent_home.as_deref(),
                 ) {
-                    tracing::warn!(%project, %task, error = %e, "could not pre-trust the worker's worktree");
+                    let cause = format!(
+                        "could not prepare the worker's harness: {}",
+                        scrub_secrets(&e.to_string(), &plan.env)
+                    );
+                    if prepare_is_transient(&e) {
+                        // A passing error retries on a later tick, but not
+                        // for ever: after MAX_PREPARE_RETRIES tries the
+                        // task fails with the cause. Until then the task
+                        // says it is trying again, and why.
+                        let tries = w.prepare_retries;
+                        if tries >= MAX_PREPARE_RETRIES {
+                            return Err(LaunchError::PrepareFailed(format!(
+                                "{cause} (after {MAX_PREPARE_RETRIES} tries)"
+                            )));
+                        }
+                        let attempt = tries + 1;
+                        if let Some(generation) = w.current.as_ref().map(|g| g.id.clone()) {
+                            self.record(
+                                project,
+                                task,
+                                SupervisorEvent::Warning {
+                                    generation,
+                                    reason: format!(
+                                        "Trying again: {cause} (try {attempt} of {MAX_PREPARE_RETRIES})"
+                                    ),
+                                    attempt: Some(attempt),
+                                    kind: WarningKind::Retry,
+                                },
+                            )
+                            .await?;
+                        }
+                        return Err(LaunchError::Failed(CoreError::Backend(cause)));
+                    }
+                    return Err(LaunchError::PrepareFailed(cause));
                 }
-                for warning in
-                    quark_harness::launch_warnings(&manifest, self.config.agent_home.as_deref())
-                {
+                let launch_warnings =
+                    quark_harness::launch_warnings(&manifest, self.config.agent_home.as_deref());
+                for warning in &launch_warnings {
                     tracing::warn!(%project, %task, harness = %manifest.id, "{warning}");
                 }
+                warnings.extend(
+                    launch_warnings
+                        .into_iter()
+                        .map(|w| (w, WarningKind::Launch)),
+                );
                 quark_harness::hooks_reach_quark(
                     &manifest,
                     &plan.env,
                     self.config.agent_home.as_deref(),
-                ) != Some(false)
+                )
             }
         };
+        let hooks_live = reach != Some(false);
+        if reach != Some(true) {
+            // Kiro exits on an agent it does not have: without Quark's (an
+            // older relay does not write it), the worker runs as Kiro's
+            // default one, with the status file.
+            quark_harness::launch::drop_kiro_agent(&mut plan.argv);
+        }
+        let watch_ready = !plan.type_brief
+            && plan.warning.is_none()
+            && plan.env.contains_key(launch::env::HOOK_URL)
+            && says_ready(&manifest);
         let mut policy = a.policy.clone();
         for p in [&worktree.path, &dir] {
             if !policy.writable.contains(p) {
@@ -856,6 +1676,8 @@ impl Supervisor {
         let plan_env = crate::secrets::resolve(plan.env, self.secrets.as_deref())
             .await
             .map_err(CoreError::Invalid)?;
+        // The pre-resolution environment, for the Launched hook below.
+        let launch_env = env.clone();
         let (argv, env) = match &place {
             // Isolation is this machine's; a worker host is the boundary.
             // The environment goes in a private file, not on tmux's command
@@ -903,10 +1725,16 @@ impl Supervisor {
                 if let Err(r) = p.remove(&file).await {
                     tracing::warn!(%project, %task, error = %r, "could not remove the worker's environment file on its host");
                 }
-                return Err(e);
+                return Err(LaunchError::Failed(e));
             }
-            (Err(e), None) => return Err(e),
+            (Err(e), None) => return Err(LaunchError::Failed(e)),
         };
+        // The worker started with this environment: let a caller record
+        // what it received (spawn, relaunch, wake and recovery all reach
+        // here). Best effort: a hook never fails a started launch.
+        if let Some(launched) = &self.launched {
+            launched.launched(project, &launch_env);
+        }
         self.record(
             project,
             task,
@@ -919,9 +1747,24 @@ impl Supervisor {
                 harness: manifest.id.clone(),
                 model,
                 effort,
+                agent_session,
+                token_hash: Some(token_hash),
             },
         )
         .await?;
+        for (reason, kind) in warnings {
+            self.record(
+                project,
+                task,
+                SupervisorEvent::Warning {
+                    generation: generation.clone(),
+                    reason,
+                    attempt: None,
+                    kind,
+                },
+            )
+            .await?;
+        }
         // A relaunch from an open decision keeps the task waiting on it:
         // the reference machine has no `Started` out of `NeedsDecision`, and
         // the new worker reads the answer when it is steered in. A parked
@@ -947,7 +1790,23 @@ impl Supervisor {
                 hooks_live.then_some(before_launch),
             )
             .await?;
-        } else if !manifest.launch.dialogs.is_empty() {
+        } else if watch_ready {
+            // Nothing waits for the signal: the agent is at work already.
+            let watch = ReadyWatch {
+                log: self.log.clone(),
+                sessions: self.sessions.clone(),
+                place: place.clone(),
+                task: task.clone(),
+                generation: generation.clone(),
+                session: info.id.clone(),
+                harness: manifest.id.clone(),
+                problem: dir
+                    .join(launch::WORKER_DIR)
+                    .join(quark_harness::opencode::PROBLEM_FILE),
+            };
+            tokio::spawn(watch.run(before_launch, self.config.ready_timeout));
+        }
+        if !plan.type_brief && !manifest.launch.dialogs.is_empty() {
             // A brief on the command line is never typed, so nothing waits
             // for the agent's start-up questions (agy's folder trust); answer
             // them in the background while the agent starts.
@@ -967,6 +1826,10 @@ impl Supervisor {
                 SupervisorEvent::Delivered {
                     id: s.id,
                     generation: generation.clone(),
+                    // In the brief of a new generation: its status file
+                    // starts empty with it, so there is no earlier file
+                    // state to guard against.
+                    mark: None,
                 },
             )
             .await?;
@@ -976,9 +1839,10 @@ impl Supervisor {
             .unwrap()
             .remove(&(project.clone(), task.clone()));
         tracing::info!(%project, %task, %generation, harness = %manifest.id, ?cause, resume, "worker launched");
-        self.worker(project, task)?
+        Ok(self
+            .worker(project, task)?
             .current
-            .ok_or_else(|| CoreError::Backend("launched generation not recorded".into()))
+            .ok_or_else(|| CoreError::Backend("launched generation not recorded".into()))?)
     }
 
     /// Type the brief into a `paste`/`stdin` harness once it is ready. A
@@ -1000,12 +1864,8 @@ impl Supervisor {
     ) -> Result<()> {
         let hooked = hooks_since.is_some() && self.config.worker_urls.is_some();
         let confirm = manifest.turn_signals.busy == "hooks" && hooked;
-        let says_ready = hooked
-            && manifest
-                .hooks
-                .as_ref()
-                .is_some_and(|h| h.events.values().any(|s| s == READY));
-        if says_ready {
+        let wait_for_ready = hooked && says_ready(manifest);
+        if wait_for_ready {
             let mut from = hooks_since.unwrap_or(Seq::ZERO);
             let wait = self.config.ready_timeout;
             if !self
@@ -1013,6 +1873,24 @@ impl Supervisor {
                 .await?
             {
                 tracing::warn!(%task, %generation, harness = %manifest.id, "no ready signal from the agent; going by its screen");
+            }
+        }
+        if manifest.launch.warm_up.is_some() {
+            // The agent is on its warm-up message: once its start-up
+            // questions are answered, that turn has to end before the brief,
+            // or the brief would join it.
+            self.wait_ready(session, manifest, self.config.ready_timeout)
+                .await;
+            if let Some(mut from) = hooks_since.filter(|_| hooked) {
+                let wait = self.config.ready_timeout;
+                if !self
+                    .heard(task, generation, &mut from, wait, |m| {
+                        is_signal(m, "turn_end")
+                    })
+                    .await?
+                {
+                    tracing::warn!(%task, %generation, harness = %manifest.id, "the warm-up turn did not end; going by the agent's screen");
+                }
             }
         }
         let mut after = if confirm {
@@ -1072,28 +1950,7 @@ impl Supervisor {
         wait: Duration,
         wanted: impl Fn(&quark_core::WorkerMessage) -> bool,
     ) -> Result<bool> {
-        let deadline = Instant::now() + wait;
-        loop {
-            loop {
-                let events = self.log.read(*after, BATCH).await?;
-                let Some(last) = events.last().map(|e| e.seq) else {
-                    break;
-                };
-                *after = last;
-                let heard = events
-                    .iter()
-                    .filter(|e| is_worker_message(e) && e.task.as_ref() == Some(task))
-                    .filter_map(|e| e.decode::<WorkerEnvelope>().ok())
-                    .any(|env| env.generation == generation && wanted(&env.message));
-                if heard {
-                    return Ok(true);
-                }
-            }
-            if Instant::now() >= deadline {
-                return Ok(false);
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
+        heard(self.log.as_ref(), task, generation, after, wait, wanted).await
     }
 
     /// Wait until the agent looks ready for input: an idle pattern has
@@ -1161,7 +2018,11 @@ impl Supervisor {
 
     /// Send `text` to the task's worker. The message is recorded first and
     /// delivered now if the worker is running, otherwise to the next
-    /// generation; either way it is never lost. Returns the message id.
+    /// generation. A finished task whose worktree is still there gets its
+    /// worker started again with the message (resumed when it can be,
+    /// fresh with its brief otherwise); a finished task that cannot be
+    /// started is refused at once, so a caller never sees "sent" for a
+    /// message no worker will read. Returns the message id.
     pub async fn steer(&self, project: &ProjectId, task: &TaskId, text: &str) -> Result<String> {
         if text.trim().is_empty() {
             return Err(CoreError::Invalid("message is empty".into()));
@@ -1169,7 +2030,13 @@ impl Supervisor {
         let key = (project.clone(), task.clone());
         let _guard = self.lock(&key).await;
         self.refresh().await?;
-        self.worker(project, task)?;
+        self.forget_host_local_work(project, task);
+        let w = self.worker(project, task)?;
+        if self.state(project, task).is_finished()
+            && w.current.as_ref().is_none_or(|g| g.exited.is_some())
+        {
+            return self.steer_finished(project, task, text).await;
+        }
         let id = uuid::Uuid::new_v4().simple().to_string();
         self.record(
             project,
@@ -1183,6 +2050,208 @@ impl Supervisor {
         self.deliver(project, task).await?;
         self.wake(project, task).await?;
         Ok(id)
+    }
+
+    /// Start a finished task's worker again for a message: resume its
+    /// conversation when it can be resumed, else start fresh in the same
+    /// worktree with its brief, the message and a note on the worktree.
+    /// Refuses, recording nothing, when the task was cancelled or its
+    /// work landed, its worktree is gone, or there is no room for a worker.
+    async fn steer_finished(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        text: &str,
+    ) -> Result<String> {
+        let state = self.state(project, task);
+        let record = self.ledger.states().get(project, task);
+        if state == TaskState::Cancelled {
+            return Err(CoreError::Refused(format!(
+                "task {task} is cancelled; start a new task for this work"
+            )));
+        }
+        if state == TaskState::Done && record.as_ref().is_some_and(|r| !r.pull_requests.is_empty())
+        {
+            return Err(CoreError::Refused(format!(
+                "task {task} is done and its work has landed; start a new task for this work"
+            )));
+        }
+        let w = self.worker(project, task)?;
+        self.check_restartable(project, task, &w).await?;
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        self.record(
+            project,
+            task,
+            SupervisorEvent::Steer {
+                id: id.clone(),
+                text: text.to_string(),
+            },
+        )
+        .await?;
+        self.restart_finished(project, task, &w, None).await?;
+        Ok(id)
+    }
+
+    /// Why a finished task cannot be started again, if it cannot: its
+    /// worktree was given back or is gone, or no worker slot is free.
+    async fn check_restartable(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        w: &Worker,
+    ) -> Result<()> {
+        if w.is_released() || w.worktree.is_none() {
+            return Err(CoreError::Refused(format!(
+                "task {task} has given its worktree back; start a new task for this work"
+            )));
+        }
+        if w.assignment.host.is_none() && w.worktree.as_ref().is_some_and(|wt| !wt.path.exists()) {
+            return Err(CoreError::Refused(format!(
+                "task {task}'s worktree is gone; start a new task for this work"
+            )));
+        }
+        if let Some(h) = &w.assignment.host {
+            match &self.hosts {
+                Some(hosts) if !hosts.may_restart(h) => {
+                    return Err(CoreError::Refused(format!(
+                        "no room on worker host {h} for task {task} yet; try again when a worker finishes"
+                    )));
+                }
+                None => {
+                    return Err(CoreError::Refused(format!(
+                        "worker host {h} is not connected, so task {task} cannot be started"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let limit = self.worker_limit.lock().unwrap().clone();
+        let max = match &limit {
+            Some(limit) => limit.max_workers(project).await,
+            None => self.config.max_workers,
+        };
+        if let Some(max) = max {
+            let running = self
+                .fleet
+                .all()
+                .iter()
+                .filter(|o| &o.project == project && &o.task != task)
+                .filter(|o| o.current.as_ref().is_some_and(|g| g.exited.is_none()))
+                .count();
+            if running >= max {
+                return Err(CoreError::Refused(format!(
+                    "no room for another worker in this Project ({running} of {max} running); stop a worker or raise the limit, then try again"
+                )));
+            }
+        }
+        if let Some(limit) = &limit {
+            if let Some(max) = limit.machine_max_workers().await {
+                // This machine only: workers on worker hosts do not
+                // count against the machine's cap.
+                let running = self
+                    .fleet
+                    .all()
+                    .iter()
+                    .filter(|o| &o.task != task)
+                    .filter(|o| o.assignment.host.is_none())
+                    .filter(|o| o.current.as_ref().is_some_and(|g| g.exited.is_none()))
+                    .count();
+                if running >= max {
+                    return Err(CoreError::Refused(format!(
+                        "no room for another worker on this machine ({running} of {max} running); stop a worker or raise the limit, then try again"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Launch a finished task's worker again in its worktree. The caller
+    /// holds the task's lock and has checked it is restartable.
+    async fn restart_finished(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        w: &Worker,
+        over: Option<&Relaunch>,
+    ) -> Result<Generation> {
+        if let Some(h) = &w.assignment.host {
+            self.host_ready(h).await?;
+        }
+        // A relaunch can arrive after `done` was recorded but before
+        // supervision stopped the session: never launch beside a live
+        // generation.
+        if let Some(g) = w.current.clone().filter(|g| g.exited.is_none()) {
+            self.stop(project, task, &g).await?;
+        }
+        let on_host = self.retake_host_worktree(project, task, w).await?;
+        self.bring_back_conversation(w).await;
+        // Resuming continues the previous generation's conversation, so
+        // it only fits the same harness and model: a replacement agent
+        // starts fresh, as a relaunch onto another agent always has.
+        let same_agent = over.is_none_or(|r| {
+            let current = w.current.as_ref();
+            r.harness
+                .as_ref()
+                .is_none_or(|h| current.is_some_and(|g| &g.harness == h))
+                && r.model
+                    .as_ref()
+                    .is_none_or(|m| current.is_some_and(|g| g.model.as_deref() == Some(m)))
+        });
+        let resume = same_agent && self.resumable(w).await?;
+        let note = match (resume, on_host) {
+            (true, _) => "This resumes your conversation in the same worktree. ".to_string(),
+            (false, false) => {
+                "This is a new session in the same worktree, which still has all of your work: \
+                 check `git status` and the log before carrying on. "
+                    .to_string()
+            }
+            (false, true) => {
+                "This is a new session. If your worker host restarted, your worktree was \
+                 restored from Quark's last checkpoint of it, taken every few minutes, so the \
+                 newest changes may be missing: check `git status` and the log before carrying on. "
+                    .to_string()
+            }
+        };
+        let mut note = Some(note.as_str()).filter(|n| !n.trim().is_empty());
+        if let Some(r) = over {
+            if !r.note.trim().is_empty() {
+                note = Some(&r.note);
+            }
+        }
+        self.launch(project, task, Cause::Relaunch, note, over, resume)
+            .await
+            .map_err(LaunchError::into_core)
+    }
+
+    /// Take back the message `id` while no worker has received it. One the
+    /// worker already has is refused, and so is the answer to a question:
+    /// the question is closed, so its worker must hear the answer.
+    pub async fn withdraw(&self, project: &ProjectId, task: &TaskId, id: &str) -> Result<()> {
+        let key = (project.clone(), task.clone());
+        let _guard = self.lock(&key).await;
+        self.refresh().await?;
+        let w = self.worker(project, task)?;
+        let steer = w
+            .steers
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| CoreError::NotFound(format!("message {id}")))?;
+        if steer.delivered_to.is_some() {
+            return Err(CoreError::Refused("the worker already has it".into()));
+        }
+        if steer.text.starts_with(ANSWER_PREFIX) {
+            return Err(CoreError::Refused(
+                "it answers a question that is now closed".into(),
+            ));
+        }
+        self.record(
+            project,
+            task,
+            SupervisorEvent::Withdrawn { id: id.to_string() },
+        )
+        .await?;
+        Ok(())
     }
 
     /// Stop the worker's current turn and send `text` as its next prompt.
@@ -1208,16 +2277,16 @@ impl Supervisor {
         let ready = {
             let _guard = self.lock(&key).await;
             self.refresh().await?;
+            self.forget_host_local_work(project, task);
             self.worker(project, task)?;
             match self.live(project, task) {
-                Ok(g) if !self.prompt_on_screen(&key, &g.id) => {
+                Ok(g)
+                    if !self.prompt_on_screen(&key, &g.id)
+                        && !self.has_open_permission(project, task) =>
+                {
                     match self.manifests.resolve(&g.harness) {
                         Some(m) => {
-                            for k in &m.keys.interrupt {
-                                self.sessions
-                                    .input(&g.session, &launch::key_bytes(k)?)
-                                    .await?;
-                            }
+                            self.press_interrupt(&g.session, m).await?;
                             Some((g.session.clone(), m))
                         }
                         None => None,
@@ -1242,9 +2311,15 @@ impl Supervisor {
         task: &TaskId,
         key: &str,
         answer: &str,
+        answered_by: &str,
     ) -> Result<String> {
         if prompt::is_prompt_key(key) {
             return self.answer_prompt(project, task, key, answer).await;
+        }
+        if prompt::is_permission_key(key) {
+            return self
+                .answer_permission(project, task, key, answer, answered_by)
+                .await;
         }
         self.refresh().await?;
         let record = self.ledger.states().get(project, task);
@@ -1267,7 +2342,7 @@ impl Supervisor {
         for e in events {
             self.transition(project, task, e).await?;
         }
-        self.steer(project, task, &format!("Answer to [{key}]: {answer}"))
+        self.steer(project, task, &format!("{ANSWER_PREFIX}{key}]: {answer}"))
             .await
     }
 
@@ -1278,11 +2353,28 @@ impl Supervisor {
         let Some(g) = w.current.clone().filter(|g| g.exited.is_none()) else {
             return Ok(0);
         };
-        if self.prompt_on_screen(&(project.clone(), task.clone()), &g.id) {
+        if w.undelivered().next().is_none() {
+            return Ok(0);
+        }
+        if self.prompt_on_screen(&(project.clone(), task.clone()), &g.id)
+            || self.has_open_permission(project, task)
+        {
             // Pasted text would answer the prompt; the message waits for it
             // to be answered.
             return Ok(0);
         }
+        // Record anything this worker wrote before this delivery first: a
+        // status-file line is sequenced when it is polled, not when it is
+        // written, so one written before the message but polled after it
+        // would otherwise look like the worker reacting to it.
+        let repo = w.worktree.as_ref().map(|t| t.repo.clone());
+        self.poll_status_file(
+            &(project.clone(), task.clone()),
+            &g,
+            w.assignment.host.clone(),
+            repo,
+        )
+        .await;
         let mut n = 0;
         for s in w.undelivered() {
             // The message is already recorded; a session that just died
@@ -1295,12 +2387,29 @@ impl Supervisor {
                 tracing::info!(%task, error = %e, "steering message waits for the next worker");
                 break;
             }
+            // The mark is taken after typing, before the record: a line
+            // already in the file then was there before the record, and
+            // the fleet will not take it for a reaction to this message,
+            // however late it is polled. A line written after typing but
+            // before this mark is likewise held until a later line past
+            // the mark (or a report through another transport) arrives.
+            if let Some(hook) = &self.before_delivered {
+                hook(&g.status_file());
+            }
+            let mark = self
+                .status_mark(
+                    &(project.clone(), task.clone()),
+                    &g,
+                    w.assignment.host.clone(),
+                )
+                .await;
             self.record(
                 project,
                 task,
                 SupervisorEvent::Delivered {
                     id: s.id.clone(),
                     generation: g.id.clone(),
+                    mark,
                 },
             )
             .await?;
@@ -1338,10 +2447,21 @@ impl Supervisor {
             .manifests
             .resolve(&g.harness)
             .ok_or_else(|| CoreError::NotFound(format!("harness {}", g.harness)))?;
-        for k in &manifest.keys.interrupt {
-            self.sessions
-                .input(&g.session, &launch::key_bytes(k)?)
-                .await?;
+        self.press_interrupt(&g.session, manifest).await?;
+        // Interrupting drops any permission request the harness was
+        // holding; its question closes with it.
+        let _ = self.close_permissions(project, task).await;
+        Ok(())
+    }
+
+    /// Press the harness's interrupt keys one at a time: two Escapes in one
+    /// read are Alt+Escape to an agent, which OpenCode ignores.
+    async fn press_interrupt(&self, session: &SessionId, m: &HarnessManifest) -> Result<()> {
+        for (i, k) in m.keys.interrupt.iter().enumerate() {
+            if i > 0 {
+                tokio::time::sleep(KEY_GAP).await;
+            }
+            self.sessions.input(session, &launch::key_bytes(k)?).await?;
         }
         Ok(())
     }
@@ -1378,7 +2498,9 @@ impl Supervisor {
 
     /// Stop the task: it is marked cancelled first (so it is not
     /// recovered), the worker is asked to exit, and its session is killed.
-    /// The worktree and everything in it are kept.
+    /// The worktree and everything in it are kept. When the worker's host is
+    /// out of reach (asleep, say), [`Supervisor::tick`] stops the worker
+    /// once it connects.
     pub async fn cancel(&self, project: &ProjectId, task: &TaskId) -> Result<()> {
         let key = (project.clone(), task.clone());
         let _guard = self.lock(&key).await;
@@ -1388,10 +2510,7 @@ impl Supervisor {
         if !self.state(project, task).is_finished() {
             self.transition(project, task, TaskEvent::Cancelled).await?;
         }
-        if let Some(g) = w.current.filter(|g| g.exited.is_none()) {
-            self.stop(project, task, &g).await?;
-        }
-        Ok(())
+        self.stop_or_later(project, task, &w).await
     }
 
     /// Mark the task failed for `reason` and stop its worker, as when its
@@ -1413,10 +2532,29 @@ impl Supervisor {
             },
         )
         .await?;
-        if let Some(g) = w.current.filter(|g| g.exited.is_none()) {
-            self.stop(project, task, &g).await?;
+        self.stop_or_later(project, task, &w).await
+    }
+
+    /// Stop the worker of a task just ended. One whose host is out of reach
+    /// is left for [`Supervisor::tick`] (cancelled) or for giving its
+    /// worktree back (done, cleared), which stop it once the host connects:
+    /// ending the task never waits for its host.
+    async fn stop_or_later(&self, project: &ProjectId, task: &TaskId, w: &Worker) -> Result<()> {
+        let Some(g) = w.current.as_ref().filter(|g| g.exited.is_none()) else {
+            return Ok(());
+        };
+        if let Some(h) = self.host_away(w) {
+            tracing::info!(%project, %task, host = %h, "ended a task on a worker host out of reach; its worker is stopped once the host connects");
+            return Ok(());
         }
-        Ok(())
+        self.stop(project, task, g).await
+    }
+
+    /// The task's worker host, when it is not connected right now.
+    fn host_away<'a>(&self, w: &'a Worker) -> Option<&'a HostId> {
+        let h = w.assignment.host.as_ref()?;
+        let hosts = self.hosts.as_ref()?;
+        hosts.connected(h).is_none().then_some(h)
     }
 
     /// Ask the generation's agent to exit, then kill its session, and
@@ -1456,6 +2594,9 @@ impl Supervisor {
             SupervisorEvent::Exited {
                 generation: g.id.clone(),
                 code,
+                // Stopped on purpose: no screen to compare a next
+                // generation against, and none is recovered anyway.
+                screen: None,
             },
         )
         .await
@@ -1511,11 +2652,23 @@ impl Supervisor {
         let w = self.worker(project, task)?;
         if w.is_released() {
             return Err(CoreError::Refused(format!(
-                "task {task} has given its worktree back"
+                "task {task} has given its worktree back; start a new task for this work"
             )));
         }
         if self.state(project, task) == TaskState::Done {
-            return Err(CoreError::Refused(format!("task {task} is done")));
+            // A finished task restarts only while its worktree is still
+            // there and its work has not landed; a merged task's worktree
+            // is given back, and a landed one is a new task's work.
+            let record = self.ledger.states().get(project, task);
+            if record.as_ref().is_some_and(|r| !r.pull_requests.is_empty()) {
+                return Err(CoreError::Refused(format!(
+                    "task {task} is done and its work has landed; start a new task for this work"
+                )));
+            }
+            self.check_restartable(project, task, &w).await?;
+            return self
+                .restart_finished(project, task, &w, Some(&relaunch))
+                .await;
         }
         // Refused here, not in the launch: by then the worker is stopped and
         // recovery brings it back on its old harness.
@@ -1526,7 +2679,11 @@ impl Supervisor {
             .ok_or_else(|| CoreError::NotFound(format!("harness {harness}")))?;
         let (model, effort) = self.fill_defaults(manifest, model, effort);
         launch::check_agent(manifest, model.as_deref(), effort.as_deref())?;
-        if let Some(g) = w.current.filter(|g| g.exited.is_none()) {
+        // Its host is woken first: stopping the worker needs it too.
+        if let Some(h) = self.host_away(&w) {
+            self.host_ready(h).await?;
+        }
+        if let Some(g) = w.current.clone().filter(|g| g.exited.is_none()) {
             self.stop(project, task, &g).await?;
         }
         if w.worktree.is_none() {
@@ -1535,9 +2692,13 @@ impl Supervisor {
                 .await
                 .and_then(|()| self.live(project, task));
         }
+        // Its host may have lost the worktree since, as it may have what the
+        // task failed on: it comes back from its last checkpoint.
+        self.retake_host_worktree(project, task, &w).await?;
         let note = Some(relaunch.note.as_str()).filter(|n| !n.trim().is_empty());
         self.launch(project, task, Cause::Relaunch, note, Some(&relaunch), false)
             .await
+            .map_err(LaunchError::into_core)
     }
 
     /// Mark the task's work landed (its pull request merged, its branch
@@ -1549,10 +2710,7 @@ impl Supervisor {
         self.refresh().await?;
         let w = self.worker(project, task)?;
         self.transition(project, task, TaskEvent::Completed).await?;
-        if let Some(g) = w.current.filter(|g| g.exited.is_none()) {
-            self.stop(project, task, &g).await?;
-        }
-        Ok(())
+        self.stop_or_later(project, task, &w).await
     }
 
     /// Record `url` as one of the task's pull requests, found by someone
@@ -1571,11 +2729,52 @@ impl Supervisor {
         let Some(record) = self.ledger.states().get(project, task) else {
             return Ok(false);
         };
-        if record.state.is_finished() || record.pull_requests.iter().any(|p| p == url) {
+        if record.state.is_finished()
+            || record.pull_requests.iter().any(|p| p == url)
+            || record.removed_pull_requests.contains(url)
+        {
             return Ok(false);
         }
         self.transition(project, task, TaskEvent::PullRequest { url: url.into() })
             .await?;
+        Ok(true)
+    }
+
+    /// Take `url` off the task's pull requests, for good: its worker naming
+    /// it again, or the forge sweep, does not bring it back. A task in review
+    /// with none left has nothing to land, so it completes, as a `done` that
+    /// names none does. `false` when there is no such task.
+    pub async fn remove_pull_request(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        url: &str,
+    ) -> Result<bool> {
+        let empty = {
+            let key = (project.clone(), task.clone());
+            let _guard = self.lock(&key).await;
+            self.refresh().await?;
+            let Some(record) = self.ledger.states().get(project, task) else {
+                return Ok(false);
+            };
+            if !record.removed_pull_requests.contains(url) {
+                self.transition(
+                    project,
+                    task,
+                    TaskEvent::PullRequestRemoved { url: url.into() },
+                )
+                .await?;
+            }
+            // Read again, so a retry after a failed completion completes.
+            self.ledger.states().get(project, task).is_some_and(|r| {
+                r.state == TaskState::InReview
+                    && r.pull_requests.is_empty()
+                    && r.pull_request.is_none()
+            })
+        };
+        if empty {
+            self.complete(project, task).await?;
+        }
         Ok(true)
     }
 
@@ -1607,17 +2806,73 @@ impl Supervisor {
         discard: bool,
     ) -> Result<ReturnOutcome> {
         let key = (project.clone(), task.clone());
+        // Waited for before the lock, so the task can be cancelled meanwhile.
+        self.refresh().await?;
+        let w = self.worker(project, task)?;
+        let holds = w.worktree.is_some() || w.current.as_ref().is_some_and(|g| g.exited.is_none());
+        if self.state(project, task).is_finished() && !w.is_released() && holds {
+            if let Some(h) = self.host_away(&w) {
+                let up = tokio::time::timeout(self.config.reach_wait, self.host_ready(h)).await;
+                if !matches!(up, Ok(Ok(_))) {
+                    if discard {
+                        return self.let_go(project, task, h).await;
+                    }
+                    return Err(CoreError::Unreachable(format!(
+                        "worker host {h} is not connected, so the worker's worktree could not be checked for work that has not landed"
+                    )));
+                }
+            }
+        }
         let _guard = self.lock(&key).await;
         self.give_back_locked(project, task, discard).await
     }
 
+    /// Let go of a finished task whose worker host cannot be reached: its
+    /// worktree counts as given back, though the clone stays on the host.
+    /// A session left there is stopped if the host connects again.
+    async fn let_go(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        host: &HostId,
+    ) -> Result<ReturnOutcome> {
+        let key = (project.clone(), task.clone());
+        let _guard = self.lock(&key).await;
+        self.refresh().await?;
+        let w = self.worker(project, task)?;
+        let state = self.state(project, task);
+        if !state.is_finished() {
+            return Err(CoreError::Refused(format!(
+                "task {task} is {}; cancel it or let it finish first",
+                state.as_str()
+            )));
+        }
+        if w.worktree.is_some() && !w.is_released() {
+            tracing::warn!(%project, %task, %host, "let go of a worker on a host out of reach; its clone stays there");
+            self.record(
+                project,
+                task,
+                SupervisorEvent::Released {
+                    outcome: ReturnOutcome::Returned,
+                },
+            )
+            .await?;
+        }
+        self.watches.lock().unwrap().remove(&key);
+        Ok(ReturnOutcome::Returned)
+    }
+
     /// Whether a done task's worktree should be offered back now: always the
-    /// first time, then once every [`RETRY_KEPT`].
-    fn give_back_due(&self, key: &Key, first: bool) -> bool {
+    /// first time, unless `later`, then once every [`RETRY_KEPT`].
+    fn give_back_due(&self, key: &Key, first: bool, later: bool) -> bool {
         let now = std::time::Instant::now();
         let mut tried = self.give_backs.lock().unwrap();
         match tried.get(key) {
-            Some(at) if !first && now.duration_since(*at) < RETRY_KEPT => false,
+            Some(at) if (!first || later) && now.duration_since(*at) < RETRY_KEPT => false,
+            None if later => {
+                tried.insert(key.clone(), now);
+                false
+            }
             _ => {
                 tried.insert(key.clone(), now);
                 true
@@ -1634,6 +2889,7 @@ impl Supervisor {
     ) -> Result<ReturnOutcome> {
         let key = (project.clone(), task.clone());
         self.refresh().await?;
+        self.forget_host_local_work(project, task);
         let w = self.worker(project, task)?;
         let state = self.state(project, task);
         if !state.is_finished() {
@@ -1722,7 +2978,10 @@ impl Supervisor {
     /// 2. Turn new worker messages into task transitions.
     /// 3. Finish spawns a crash interrupted.
     /// 4. Notice ended sessions: relaunch an active task's worker (up to
-    ///    [`Config::max_recoveries`] times in a row), else fail the task.
+    ///    [`Config::max_recoveries`] times in a row), else fail the task. A
+    ///    non-zero exit within [`Config::fast_exit_after`] of launch, or
+    ///    the same screen twice in a row, fails at once instead of
+    ///    relaunching into the same start-up problem.
     /// 5. Deliver steering messages that are still waiting.
     /// 6. Ask stalled workers to carry on ([`crate::stall`]).
     /// 7. Report workers that have shown no activity for
@@ -1789,8 +3048,16 @@ impl Supervisor {
         loop {
             timer.tick().await;
             match self.tick().await {
-                Ok(t) if t != Tick::default() => tracing::debug!(?t, "supervision pass"),
-                Ok(_) => {}
+                Ok(t) => {
+                    if !t.recovered_tasks.is_empty() {
+                        if let Some(hook) = &self.recovered_hook {
+                            hook(&t.recovered_tasks);
+                        }
+                    }
+                    if t != Tick::default() {
+                        tracing::debug!(?t, "supervision pass");
+                    }
+                }
                 Err(e) => tracing::warn!(error = %e, "supervision pass failed"),
             }
         }
@@ -1984,44 +3251,82 @@ impl Supervisor {
             })
             .collect();
         for (key, g, host, repo) in workers {
-            let mut status = {
-                let mut watches = self.watches.lock().unwrap();
-                let watch = watches
-                    .entry(key.clone())
-                    .and_modify(|w| {
-                        if w.generation != g.id {
-                            *w = Watch::new(&key.1, &g, repo.as_deref());
-                        }
-                    })
-                    .or_insert_with(|| Watch::new(&key.1, &g, repo.as_deref()));
-                watch.status.clone()
-            };
-            let before = status.offset();
-            // A worker on a worker host writes its status file there.
-            let polled = match host {
-                None => status.poll(&self.recorder).await,
-                Some(h) => {
-                    let Some(place) = self.hosts.as_ref().and_then(|w| w.connected(&h)) else {
-                        continue;
-                    };
-                    match place.read_from(status.path(), before).await {
-                        Ok(read) => status.poll_read(read, &self.recorder).await,
-                        Err(e) => Err(e),
+            self.poll_status_file(&key, &g, host, repo).await;
+        }
+    }
+
+    /// The status file as it stands now, for a delivery's mark: this
+    /// machine's file from the watch, a worker host's through its place.
+    /// `None` when it cannot be read, which leaves the delivery to the
+    /// sequence guard alone.
+    async fn status_mark(
+        &self,
+        key: &Key,
+        g: &Generation,
+        host: Option<HostId>,
+    ) -> Option<quark_core::worker::StatusMark> {
+        match host {
+            None => self
+                .watches
+                .lock()
+                .unwrap()
+                .get(key)
+                .filter(|w| w.generation == g.id)
+                .map(|w| w.status.mark())
+                .unwrap_or(None),
+            Some(h) => match self.hosts.as_ref().and_then(|w| w.connected(&h)) {
+                Some(place) => place.file_mark(&g.status_file()).await.ok().flatten(),
+                None => None,
+            },
+        }
+    }
+
+    /// Poll one worker's status file, recording every complete line past
+    /// its cursor and remembering the new offset.
+    async fn poll_status_file(
+        &self,
+        key: &Key,
+        g: &Generation,
+        host: Option<HostId>,
+        repo: Option<PathBuf>,
+    ) {
+        let mut status = {
+            let mut watches = self.watches.lock().unwrap();
+            let watch = watches
+                .entry(key.clone())
+                .and_modify(|w| {
+                    if w.generation != g.id {
+                        *w = Watch::new(&key.1, g, repo.as_deref());
                     }
+                })
+                .or_insert_with(|| Watch::new(&key.1, g, repo.as_deref()));
+            watch.status.clone()
+        };
+        let before = status.offset();
+        // A worker on a worker host writes its status file there.
+        let polled = match host {
+            None => status.poll(&self.recorder).await,
+            Some(h) => {
+                let Some(place) = self.hosts.as_ref().and_then(|w| w.connected(&h)) else {
+                    return;
+                };
+                match place.read_from_marked(status.path(), before).await {
+                    Ok(read) => status.poll_read(read, &self.recorder).await,
+                    Err(e) => Err(e),
                 }
-            };
-            match polled {
-                Ok(_) => {}
-                Err(e) => tracing::warn!(task = %key.1, error = %e, "reading status file"),
             }
-            if let Some(w) = self.watches.lock().unwrap().get_mut(&key) {
-                if w.generation == g.id {
-                    if status.offset() != before {
-                        w.active_at = Instant::now();
-                        w.stale_reported = false;
-                    }
-                    w.status = status;
+        };
+        match polled {
+            Ok(_) => {}
+            Err(e) => tracing::warn!(task = %key.1, error = %e, "reading status file"),
+        }
+        if let Some(w) = self.watches.lock().unwrap().get_mut(key) {
+            if w.generation == g.id {
+                if status.offset() != before {
+                    w.active_at = Instant::now();
+                    w.stale_reported = false;
                 }
+                w.status = status;
             }
         }
     }
@@ -2062,6 +3367,393 @@ impl Supervisor {
         Ok(n)
     }
 
+    /// Copies the file an `artifact` line names while the worktree is still
+    /// the task's: a `done` right after it can give the worktree back in
+    /// this same pass, before the line is published. A failure is only
+    /// logged; publishing reads the file again and reports what is wrong.
+    async fn keep_artifact(&self, w: &Worker, message: &quark_core::WorkerMessage) {
+        let quark_core::WorkerMessage::Artifact { path, .. } = message else {
+            return;
+        };
+        let (Some(sink), Some(wt)) = (&self.artifacts, &w.worktree) else {
+            return;
+        };
+        if w.is_released() {
+            return;
+        }
+        let host = w.assignment.host.as_ref();
+        let keep = sink.keep(&w.project, &w.task, host, &wt.path, path);
+        let err = match tokio::time::timeout(KEEP_ARTIFACT_WAIT, keep).await {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "timed out".into(),
+        };
+        tracing::warn!(task = %w.task, %path, error = %err, "artifact file not kept");
+    }
+
+    /// `message` with the pull requests it gives by number added, once the
+    /// forge confirms them: one from the task's own branch or commits, or
+    /// any that exists when a `done` presents it as its result
+    /// ([`pull_requests::claims_in`]). When none of a `done`'s holds up and
+    /// the task has no pull request yet, its branches are asked about
+    /// instead, so it does not finish with its pull request untracked.
+    async fn confirm_pull_requests(
+        &self,
+        w: &Worker,
+        record: &TaskRecord,
+        message: &WorkerMessage,
+    ) -> WorkerMessage {
+        let (Some(lookup), Some(wt)) = (&self.lookup, &w.worktree) else {
+            return message.clone();
+        };
+        let has_claim = |repo: &str| !pull_requests::claims_in(message, repo).1.is_empty();
+        // git is only asked about the repo when there may be a number.
+        let text = match message {
+            WorkerMessage::Report { note, .. } => note.contains(|c: char| c.is_ascii_digit()),
+            WorkerMessage::Done { .. } => true,
+            _ => false,
+        };
+        if !text || record.state.is_finished() {
+            return message.clone();
+        }
+        let Some(repo) = origin_web_url(&wt.repo).filter(|r| has_claim(r)) else {
+            return message.clone();
+        };
+        let (mut message, mut claims) = pull_requests::claims_in(message, &repo);
+        let done = matches!(message, WorkerMessage::Done { .. });
+        // Already the task's, or taken off it: nothing to look up.
+        let settled = |url: &String| {
+            record.pull_requests.contains(url) || record.removed_pull_requests.contains(url)
+        };
+        let all_new = !claims.iter().any(|c| settled(&c.url));
+        claims.retain(|c| !settled(&c.url));
+        claims.truncate(pull_requests::MAX_CLAIMS);
+        let taken: HashSet<String> = self
+            .ledger
+            .states()
+            .all()
+            .into_iter()
+            .filter(|r| r.project != w.project || r.task != w.task)
+            .flat_map(|r| r.pull_requests)
+            .collect();
+        let work = TaskWork {
+            repo,
+            branch: wt.branch.clone(),
+            worktree: w.assignment.host.is_none().then(|| wt.path.clone()),
+            since: w.worktree_at,
+        };
+        let until = tokio::time::Instant::now() + pull_requests::LOOKUP_WAIT;
+        let timed_out = || CoreError::Backend("timed out".into());
+        let mut found = Vec::new();
+        for c in &claims {
+            let said = tokio::time::timeout_at(until, lookup.claimed(&work, &c.url))
+                .await
+                .unwrap_or_else(|_| Err(timed_out()));
+            let ours = match said {
+                Ok(Claimed::Own) => c.leads || !taken.contains(&c.url),
+                Ok(Claimed::Other) => c.leads,
+                Ok(Claimed::Missing) => false,
+                Err(e) => {
+                    // The PR center closes it if it turns out not to exist;
+                    // dropped, the task would finish without it.
+                    tracing::warn!(task = %w.task, pr = %c.url, error = %e, "a pull request given by number was not looked up");
+                    c.leads
+                }
+            };
+            if ours {
+                found.push(c.url.clone());
+            }
+        }
+        if done
+            && all_new
+            && found.is_empty()
+            && record.pull_requests.is_empty()
+            && message.pull_requests().is_empty()
+        {
+            match tokio::time::timeout_at(until, lookup.by_branch(&work))
+                .await
+                .unwrap_or_else(|_| Err(timed_out()))
+            {
+                Ok(urls) => found.extend(urls.into_iter().filter(|u| !taken.contains(u))),
+                Err(e) => {
+                    tracing::warn!(task = %w.task, error = %e, "the task's branches were not looked up")
+                }
+            }
+        }
+        pull_requests::with_pull_requests(&mut message, found);
+        message
+    }
+
+    /// A harness permission request: ask it as the worker's question, in
+    /// the shape the app shows as buttons. The harness's words are shown
+    /// truncated and never acted on.
+    async fn permission_asked(&self, project: &ProjectId, env: &WorkerEnvelope) -> usize {
+        let WorkerMessage::PermissionAsked {
+            request_id,
+            action,
+            resources,
+            save,
+            ..
+        } = &env.message
+        else {
+            return 0;
+        };
+        let Some(record) = self.ledger.states().get(project, &env.task) else {
+            return 0;
+        };
+        if record.state.is_finished() {
+            return 0;
+        }
+        // Answered before this request was asked (its reply beat the
+        // synthetic `Ask` in the same pass): ask nothing.
+        if self.answered_permissions.lock().unwrap().remove(&(
+            project.clone(),
+            env.task.clone(),
+            request_id.clone(),
+        )) {
+            return 0;
+        }
+        let p = prompt::permission(request_id, !save.is_empty());
+        let map_key = (project.clone(), env.task.clone(), request_id.clone());
+        let first = {
+            let mut perms = self.permissions.lock().unwrap();
+            match perms.entry(map_key) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(PermissionState {
+                        request_id: request_id.clone(),
+                        generation: env.generation.clone(),
+                        prompt: p.clone(),
+                    });
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(_) => false,
+            }
+        };
+        if !first || record.open_decisions.contains(&p.key) {
+            return 0;
+        }
+        let envelope = WorkerIdentity::new(env.task.clone(), env.generation.clone())
+            .via_file()
+            .envelope(
+                Transport::Hook,
+                WorkerMessage::Ask {
+                    key: p.key.clone(),
+                    question: p.question(action, resources),
+                },
+            );
+        use quark_core::worker::WorkerProtocol as _;
+        match self.recorder.receive(envelope).await {
+            Ok(_) => 1,
+            Err(e) => {
+                tracing::warn!(task = %env.task, error = %e, "a permission request could not be asked");
+                0
+            }
+        }
+    }
+
+    /// The harness answered a permission request (in its terminal, or
+    /// through its plugin): close the decision, if one is open.
+    async fn permission_replied(&self, project: &ProjectId, env: &WorkerEnvelope) -> usize {
+        let WorkerMessage::PermissionReplied { request_id, .. } = &env.message else {
+            return 0;
+        };
+        self.recorder
+            .clear_permission_answer(&env.task, &env.generation, request_id);
+        self.permissions.lock().unwrap().remove(&(
+            project.clone(),
+            env.task.clone(),
+            request_id.clone(),
+        ));
+        let open = self
+            .ledger
+            .states()
+            .get(project, &env.task)
+            .is_some_and(|r| {
+                r.open_decisions
+                    .contains(&prompt::permission_key(request_id))
+            });
+        if !open {
+            // The `Ask` for this request has not been recorded yet (the
+            // reply arrived first): remember it, so asking it is skipped.
+            self.answered_permissions.lock().unwrap().insert((
+                project.clone(),
+                env.task.clone(),
+                request_id.clone(),
+            ));
+            return 0;
+        }
+        match self
+            .transition(
+                project,
+                &env.task,
+                TaskEvent::DecisionAnswered {
+                    key: prompt::permission_key(request_id),
+                },
+            )
+            .await
+        {
+            Ok(()) => 1,
+            Err(e) => {
+                tracing::info!(task = %env.task, error = %e, "a permission reply changes nothing");
+                0
+            }
+        }
+    }
+
+    /// Close every open permission decision on the task: the turn ended,
+    /// was interrupted, or the worker ended, so the harness dropped the
+    /// request. Returns how many were closed.
+    async fn close_permissions(&self, project: &ProjectId, task: &TaskId) -> usize {
+        let Some(keys): Option<Vec<String>> = self.ledger.states().get(project, task).map(|r| {
+            r.open_decisions
+                .iter()
+                .filter(|k| prompt::is_permission_key(k))
+                .cloned()
+                .collect()
+        }) else {
+            return 0;
+        };
+        {
+            let mut perms = self.permissions.lock().unwrap();
+            let mut answered = self.answered_permissions.lock().unwrap();
+            let dropped: Vec<_> = perms
+                .iter()
+                .filter(|((p, t, _), _)| p == project && t == task)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in dropped {
+                answered.insert(k.clone());
+                perms.remove(&k);
+            }
+        }
+        let mut n = 0;
+        for k in keys {
+            match self
+                .transition(project, task, TaskEvent::DecisionAnswered { key: k })
+                .await
+            {
+                Ok(()) => n += 1,
+                Err(e) => {
+                    tracing::info!(task = %task, error = %e, "a permission question changes nothing")
+                }
+            }
+        }
+        n
+    }
+
+    /// Whether a harness permission request is open on the task, so
+    /// steering would land in the harness's prompt instead of the agent.
+    fn has_open_permission(&self, project: &ProjectId, task: &TaskId) -> bool {
+        self.ledger.states().get(project, task).is_some_and(|r| {
+            r.open_decisions
+                .iter()
+                .any(|k| prompt::is_permission_key(k))
+        })
+    }
+
+    /// Answer a harness permission request: stash the decision for the
+    /// harness's plugin to pick up and reply to the harness with. The
+    /// decision closes when the harness's reply comes back, not here, so
+    /// a plugin that cannot reply leaves the question open for the
+    /// terminal instead of pretending it was answered.
+    async fn answer_permission(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        key: &str,
+        answer: &str,
+        answered_by: &str,
+    ) -> Result<String> {
+        let lock_key = (project.clone(), task.clone());
+        let _guard = self.lock(&lock_key).await;
+        self.refresh().await?;
+        let open = self
+            .ledger
+            .states()
+            .get(project, task)
+            .is_some_and(|r| r.open_decisions.contains(key));
+        if !open {
+            return Err(CoreError::NotFound(format!(
+                "open decision {key} on {task}"
+            )));
+        }
+        let g = self.live(project, task)?;
+        let request_id = key
+            .trim_start_matches(prompt::PERMISSION_KEY_PREFIX)
+            .to_string();
+        let state = self
+            .permissions
+            .lock()
+            .unwrap()
+            .get(&(project.clone(), task.clone(), request_id.clone()))
+            .filter(|s| s.generation == g.id)
+            .cloned();
+        let (request_id, prompt) = match state {
+            Some(s) => (s.request_id.clone(), s.prompt),
+            None => {
+                // Restarted since the request was raised: recover whether
+                // the harness offered `always` from the recorded request,
+                // so `2` cannot mean `always` for a request that never
+                // offered it. Without the record, offer no `always`.
+                let has_save = self.permission_has_save(task, &g.id, &request_id).await;
+                (
+                    request_id.clone(),
+                    prompt::permission(&request_id, has_save),
+                )
+            }
+        };
+        let decision = prompt.decision(answer).map_err(CoreError::Invalid)?;
+        if decision == "always" && answered_by == "coordinator" {
+            // `always` saves an approval for the project beyond this
+            // session: only the user may choose it.
+            return Err(CoreError::Refused(
+                "`always` saves an approval for the project beyond this session, so only \
+                 the user may choose it; put it to the user with ask_user instead of \
+                 answering it yourself"
+                    .into(),
+            ));
+        }
+        self.recorder
+            .set_permission_answer(task, &g.id, &request_id, decision);
+        Ok(format!(
+            "sent {decision:?} to OpenCode for request {request_id}; the question closes \
+             when OpenCode replies"
+        ))
+    }
+
+    /// Whether the recorded permission request `request_id` offered an
+    /// `always` answer (its `save` patterns were non-empty), from the
+    /// event log. `false` when no such request is found.
+    async fn permission_has_save(&self, task: &TaskId, generation: &str, request_id: &str) -> bool {
+        let mut after = Seq::ZERO;
+        loop {
+            let Ok(events) = self.log.read(after, BATCH).await else {
+                return false;
+            };
+            let Some(last) = events.last().map(|e| e.seq) else {
+                return false;
+            };
+            for e in &events {
+                if e.task.as_ref().map(|t| t.as_str()) != Some(task.as_str()) {
+                    continue;
+                }
+                let Ok(env) = e.decode::<WorkerEnvelope>() else {
+                    continue;
+                };
+                if env.generation == generation
+                    && matches!(
+                        &env.message,
+                        WorkerMessage::PermissionAsked { request_id: id, save, .. }
+                            if id == request_id
+                    )
+                {
+                    return matches!(&env.message, WorkerMessage::PermissionAsked { save, .. } if !save.is_empty());
+                }
+            }
+            after = last;
+        }
+    }
+
     /// One worker message to transitions; returns how many were recorded.
     /// A message from a replaced generation changes nothing. A transition
     /// the machine refuses (a replayed message after a crash, a `done`
@@ -2071,6 +3763,7 @@ impl Supervisor {
         let Some(w) = self.fleet.get(project, &env.task) else {
             return 0;
         };
+        self.keep_artifact(&w, &env.message).await;
         if w.current.as_ref().map(|g| g.id.as_str()) != Some(env.generation.as_str()) {
             return 0;
         }
@@ -2078,21 +3771,134 @@ impl Supervisor {
             watch.active_at = Instant::now();
             watch.stale_reported = false;
         }
+        // A permission request answered before its `Ask` was handled
+        // (its reply beat the synthetic message in the same pass) is
+        // not asked at all.
+        if let WorkerMessage::Ask { key, .. } = &env.message {
+            if prompt::is_permission_key(key)
+                && self.answered_permissions.lock().unwrap().remove(&(
+                    project.clone(),
+                    env.task.clone(),
+                    key.trim_start_matches(prompt::PERMISSION_KEY_PREFIX)
+                        .to_string(),
+                ))
+            {
+                return 0;
+            }
+        }
+        // A harness permission request is raised as the worker's question
+        // (and its reply closes it); a turn end drops any request left
+        // open, as an interrupt does.
+        match &env.message {
+            WorkerMessage::PermissionAsked { .. } => {
+                return self.permission_asked(project, env).await;
+            }
+            WorkerMessage::PermissionReplied { .. } => {
+                return self.permission_replied(project, env).await;
+            }
+            _ if is_signal(&env.message, "turn_end") => {
+                return self.close_permissions(project, &env.task).await;
+            }
+            _ => {}
+        }
         let Some(record) = self.ledger.states().get(project, &env.task) else {
             return 0;
         };
-        let events = crate::rules::message_transitions(
-            record.state,
-            &record.open_decisions,
-            &record.pull_requests,
-            &env.message,
-        );
+        let review = env.task.is_review();
+        let message = match review {
+            true => env.message.clone(),
+            false => self.confirm_pull_requests(&w, &record, &env.message).await,
+        };
+        // The forge may take seconds: the task may have been cancelled or
+        // relaunched meanwhile, and a stale `done` would undo that.
+        let current = self.fleet.get(project, &env.task).and_then(|w| w.current);
+        if current.as_ref().map(|g| g.id.as_str()) != Some(env.generation.as_str()) {
+            return 0;
+        }
+        let Some(record) = self.ledger.states().get(project, &env.task) else {
+            return 0;
+        };
+        // A `done` with commits on no remote and no pull request has not
+        // landed: ask once to push and open one (or say none is meant),
+        // instead of marking the task done and closing its issue as if
+        // the work had landed. A second `done` still unpushed fails the
+        // task plainly. Tasks that never meant to change code say so, and
+        // finish normally.
+        if !review
+            && !record.state.is_finished()
+            && matches!(&message, WorkerMessage::Done { .. })
+            && message.pull_requests().is_empty()
+            && record.pull_requests.is_empty()
+        {
+            if let WorkerMessage::Done { summary, .. } = &message {
+                if !says_no_pr_meant(summary) {
+                    let check = unpushed_commits(self, &w).await;
+                    if let Some(why) = &check.missed {
+                        self.note_check_missed(env, why).await;
+                    }
+                    if let Some(n) = check.count {
+                        if n > 0 {
+                            let gen = env.generation.clone();
+                            let nudged_key = (project.clone(), env.task.clone(), gen.clone());
+                            let first = !self.unpushed_nudged.lock().unwrap().contains(&nudged_key);
+                            if first {
+                                self.unpushed_nudged.lock().unwrap().insert(nudged_key);
+                                let _ = self
+                                    .steer(
+                                        project,
+                                        &env.task,
+                                        &format!(
+                                            "You reported done, but {n} commit{} on this branch \
+                                             are on no remote and no pull request is open. Push \
+                                             the branch and open a pull request, then report done \
+                                             again. If no pull request is meant, say so plainly \
+                                             (for example, that this was a report or an \
+                                             investigation with nothing to push) and report done again.",
+                                            if n == 1 { "" } else { "s" }
+                                        ),
+                                    )
+                                    .await;
+                                return 0;
+                            }
+                            return match self
+                                .transition(
+                                    project,
+                                    &env.task,
+                                    TaskEvent::Failed {
+                                        reason: format!(
+                                            "its work is not pushed: {n} commit{} are on no remote \
+                                             and no pull request was opened",
+                                            if n == 1 { "" } else { "s" }
+                                        ),
+                                    },
+                                )
+                                .await
+                            {
+                                Ok(()) => 1,
+                                Err(_) => 0,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        let events = if review {
+            crate::rules::review_transitions(record.state, &message)
+        } else {
+            crate::rules::message_transitions(
+                record.state,
+                &record.open_decisions,
+                &record.pull_requests,
+                &record.removed_pull_requests,
+                &message,
+            )
+        };
         let mut n = 0;
         for e in events {
             match self.transition(project, &env.task, e).await {
                 Ok(()) => n += 1,
                 Err(err) => {
-                    let prs = env.message.mentioned_pull_requests();
+                    let prs = message.mentioned_pull_requests();
                     if !prs.is_empty() {
                         let pr = prs.join(", ");
                         tracing::warn!(task = %env.task, %pr, error = %err, "a pull request the worker reported was not recorded");
@@ -2115,6 +3921,9 @@ impl Supervisor {
         let (project, task) = key;
         let w = self.worker(project, task)?;
         let state = self.state(project, task);
+        if state.is_finished() {
+            self.drop_resume_check(project, task, &w).await?;
+        }
         let active = matches!(
             state,
             TaskState::Running | TaskState::NeedsDecision | TaskState::Blocked | TaskState::Paused
@@ -2124,7 +3933,13 @@ impl Supervisor {
             // Done tasks are never relaunched, so their worktree goes back
             // to the pool. One with work that has not landed is kept, and
             // tried again every RETRY_KEPT; clearing the task asks at once.
-            if !self.give_back_due(key, w.released.is_none()) {
+            // A review's goes back only after that long: whoever asked for
+            // it reads the files it shows, then clears it. One on a worker
+            // host out of reach waits for the host, which is not woken for it.
+            if self.host_away(&w).is_some() {
+                return Ok(());
+            }
+            if !self.give_back_due(key, w.released.is_none(), task.is_review()) {
                 return Ok(());
             }
             if let ReturnOutcome::Returned = self.give_back_locked(project, task, false).await? {
@@ -2157,12 +3972,13 @@ impl Supervisor {
             let info = (g.backend == self.sessions.name())
                 .then(|| sessions.get(&g.session))
                 .flatten();
-            // Its host is out of reach: the session may well be running.
-            // A message for it wakes the host (it may be asleep) and is
-            // delivered once it connects.
-            if info.is_none() && self.sessions.unknown(&g.session) {
+            // Its host is out of reach: the session may well be running, and
+            // `info`, if any, is only what was last seen of it. A message for
+            // it wakes the host (it may be asleep) and is delivered once it
+            // connects.
+            if self.sessions.unknown(&g.session) {
                 if let (Some(h), Some(hosts)) = (&w.assignment.host, &self.hosts) {
-                    if w.undelivered().next().is_some() {
+                    if !state.is_finished() && w.undelivered().next().is_some() {
                         hosts.wake(h);
                     }
                 }
@@ -2170,6 +3986,25 @@ impl Supervisor {
             }
             if !info.is_some_and(|i| i.alive) {
                 let code = info.and_then(|i| i.exit_code);
+                // The previous generation's screen, taken before recording
+                // this exit below overwrites it in the fleet. Passed to
+                // `recover_worker` explicitly so it does not have to rely
+                // on this pre-record snapshot of `w`.
+                let previous_screen = w.last_exit_screen.clone();
+                // Read the last screen before the session is closed: it is
+                // what a fast exit stopped on, and `recover_worker` compares
+                // it with `previous_screen`. Trim and cap it here, so the
+                // event log and the fleet do not keep a full viewport.
+                let screen = match info {
+                    Some(_) => self
+                        .sessions
+                        .snapshot(&g.session)
+                        .await
+                        .ok()
+                        .map(|snap| truncate_screen(&ready::viewport(&snap)))
+                        .filter(|s| !s.is_empty()),
+                    None => None,
+                };
                 if info.is_some() {
                     // The program ended but its session is still listed (a
                     // tmux pane tmux has not closed). Close it, so the
@@ -2187,16 +4022,35 @@ impl Supervisor {
                     SupervisorEvent::Exited {
                         generation: g.id.clone(),
                         code,
+                        screen: screen.clone(),
                     },
                 )
                 .await?;
                 t.exited += 1;
+                // The worker ended while it was asking: its question
+                // closes, it does not wait for a new generation.
+                let _ = self.close_permissions(project, task).await;
                 if active {
-                    self.recover_worker(project, task, &w, code, t).await?;
-                } else if lost_worktree(&w, code) {
+                    self.recover_worker(
+                        project,
+                        task,
+                        &w,
+                        ExitInfo {
+                            code,
+                            screen,
+                            previous_screen,
+                        },
+                        t,
+                    )
+                    .await?;
+                } else if !state.is_finished() && lost(&w, code) {
                     self.park_lost(project, task, &g).await?;
                 }
                 return Ok(());
+            }
+            if state == TaskState::Cancelled || (state.is_finished() && w.is_released()) {
+                // Cancelled or cleared while its host was out of reach.
+                return self.stop(project, task, &g).await;
             }
             let snap = self.sessions.snapshot(&g.session).await.ok();
             if let Some(snap) = &snap {
@@ -2226,10 +4080,23 @@ impl Supervisor {
             }
         } else if active && !w.is_released() {
             // Ended earlier and not yet replaced (a crash between noticing
-            // and relaunching).
-            self.recover_worker(project, task, &w, g.exited.flatten(), t)
-                .await?;
-        } else if !w.is_released() && lost_worktree(&w, g.exited.flatten()) {
+            // and relaunching). The session is already gone, so there is no
+            // screen left to compare; the fast-exit check still applies.
+            // `w.last_exit_screen` is this generation's own screen here,
+            // not the previous generation's, so pass no previous screen.
+            self.recover_worker(
+                project,
+                task,
+                &w,
+                ExitInfo {
+                    code: g.exited.flatten(),
+                    screen: None,
+                    previous_screen: None,
+                },
+                t,
+            )
+            .await?;
+        } else if !w.is_released() && !state.is_finished() && lost(&w, g.exited.flatten()) {
             self.park_lost(project, task, &g).await?;
         }
         Ok(())
@@ -2240,26 +4107,86 @@ impl Supervisor {
         project: &ProjectId,
         task: &TaskId,
         w: &Worker,
-        code: Option<i32>,
+        exit: ExitInfo,
         t: &mut Tick,
     ) -> Result<()> {
-        let how = match code {
+        let how = match exit.code {
             Some(crate::hosts::NO_WORKTREE) if w.assignment.host.is_some() => {
                 "could not start: its worktree was missing on the worker host".to_string()
             }
             Some(c) => format!("ended with exit code {c}"),
             None => "ended".to_string(),
         };
-        if w.recoveries >= self.config.max_recoveries {
-            let reason = format!(
-                "the worker's session {how} and was restarted {} times already",
-                w.recoveries
-            );
+        // A missing worktree on a worker host is taken again before the
+        // relaunch, so it gets its recoveries like any other end. Every
+        // other non-zero end that never got going is stopped here instead:
+        // relaunched, it lands on the same start-up problem. Failing the
+        // task (rather than asking a decision) is what stops it, since a
+        // decision raised first would be unanswerable once the task has
+        // finished; the failure, with the last screen in it, is what a
+        // person or the coordinator sees.
+        if let Some(reason) = early_exit_reason(
+            &how,
+            exit.code,
+            exit.code == Some(crate::hosts::NO_WORKTREE) && w.assignment.host.is_some(),
+            w.current.as_ref().and_then(|g| g.started_at),
+            SystemTime::now(),
+            self.config.fast_exit_after,
+            exit.screen.as_deref(),
+            exit.previous_screen.as_deref(),
+        ) {
+            tracing::warn!(%project, %task, %reason, "a worker kept exiting before it got going; failing the task instead of recovering it");
             return self
                 .transition(project, task, TaskEvent::Failed { reason })
                 .await;
         }
-        let resume = self.resumable(w).await;
+        let host_lost = w.assignment.host.is_some() && lost(w, exit.code);
+        // Read again: recording this exit starts the count over after a long
+        // run, and `w` is from before that.
+        let host_losses = self.worker(project, task)?.host_losses;
+        let spent = match host_lost {
+            true => (host_losses >= self.config.max_host_losses).then(|| {
+                format!(
+                    "its worker host was lost {} times in a row while it worked; its work is in \
+                     its last checkpoint, and relaunching the task carries on from there",
+                    host_losses + 1
+                )
+            }),
+            false => (w.recoveries >= self.config.max_recoveries).then(|| {
+                format!(
+                    "the worker's session {how} and was restarted {} times already",
+                    w.recoveries
+                )
+            }),
+        };
+        if let Some(reason) = spent {
+            return self
+                .transition(project, task, TaskEvent::Failed { reason })
+                .await;
+        }
+        if let (true, Some(h), Some(hosts)) = (host_lost, &w.assignment.host, &self.hosts) {
+            if !hosts.may_restart(h) {
+                tracing::debug!(%project, %task, host = %h, "waiting for room on the worker host before starting its lost worker again");
+                return Ok(());
+            }
+        }
+        // First, so the conversation is looked for on a host that is there.
+        // While a "cannot tell" is being asked again, the worktree is
+        // already taken again; only the check itself repeats.
+        let waiting = w.resume_pending().is_some();
+        let mut on_host = waiting;
+        if !waiting {
+            on_host = self.retake_host_worktree(project, task, w).await?;
+            self.bring_back_conversation(w).await;
+        }
+        let Some(decision) = self.resume_decision(project, task, w, false).await? else {
+            return Ok(());
+        };
+        if waiting {
+            on_host = self.retake_host_worktree(project, task, w).await?;
+            self.bring_back_conversation(w).await;
+        }
+        let resume = decision.resume;
         let what = if resume {
             "the same conversation, resumed"
         } else {
@@ -2269,18 +4196,41 @@ impl Supervisor {
             "Your previous session {how}. This is {what} in the same worktree, which \
              still has all of your work: check `git status` and the log, then carry on."
         );
-        if self.retake_host_worktree(project, task, w).await? {
+        if on_host {
             note = format!(
                 "Your previous session {how}. This is {what}. If your worker host restarted, \
                  your worktree was restored from Quark's last checkpoint of it, taken every few \
-                 minutes, so the newest changes may be missing: check `git status` and the log, \
-                 then carry on."
+                 minutes, so the newest changes may be missing: run `git fetch`, compare with \
+                 what you pushed, check `git status` and the log, then carry on."
             );
         }
-        self.launch(project, task, Cause::Recover, Some(&note), None, resume)
-            .await?;
-        t.recovered += 1;
-        Ok(())
+        if decision.unknown {
+            note = format!(
+                "{note} Quark could not tell whether your previous conversation still exists, \
+                 so this is a new session; your worktree still has all of your work."
+            );
+        }
+        match self
+            .launch(project, task, Cause::Recover, Some(&note), None, resume)
+            .await
+        {
+            Ok(_) => {
+                t.recovered += 1;
+                t.recovered_tasks.push(task.clone());
+                Ok(())
+            }
+            // The host is connected but its harness will not prepare: a
+            // retry on the next tick would meet the same prepare, so the
+            // task fails with the cause. A later relaunch, once the host
+            // is healthy, starts it again; the worktree is kept.
+            Err(e) => {
+                let Some(reason) = e.prepare_failed().map(str::to_string) else {
+                    return Err(e.into_core());
+                };
+                self.transition(project, task, TaskEvent::Failed { reason })
+                    .await
+            }
+        }
     }
 
     /// A worker host can lose its clones with it (a crash, or a host
@@ -2312,12 +4262,12 @@ impl Supervisor {
         Ok(true)
     }
 
-    /// A worker of a task in review or waiting could not start because its
-    /// worktree was gone from its worker host: park it again, so it is
-    /// woken (and its worktree taken again) when it is needed, rather than
-    /// left ended with nothing to bring it back.
+    /// The worker of a task in review was lost with what it ran on (its host
+    /// crashed or restarted, or its worktree was gone from it): park it, so
+    /// it is woken (and its worktree taken again) when it is needed, rather
+    /// than left ended with nothing to bring it back.
     async fn park_lost(&self, project: &ProjectId, task: &TaskId, g: &Generation) -> Result<()> {
-        tracing::info!(%project, %task, generation = %g.id, "worker's worktree was missing on its host; parking it to be woken with the worktree restored");
+        tracing::info!(%project, %task, generation = %g.id, "worker lost with its host while it waited; parking it to be woken when it is needed");
         self.record(
             project,
             task,
@@ -2367,16 +4317,17 @@ impl Supervisor {
             }
             watch.active_at.elapsed()
         };
+        let (project, task) = key;
         if idle < after
             || w.undelivered().next().is_some()
             || w.unanswered().is_some()
             || w.health().is_some()
+            || self.has_open_permission(project, task)
             || prompt::detect(&ready::viewport(snap)).is_some()
-            || !self.resumable(w).await
+            || !self.resumable(w).await.unwrap_or(false)
         {
             return Ok(0);
         }
-        let (project, task) = key;
         tracing::info!(%project, %task, generation = %g.id, idle_secs = idle.as_secs(), "parking an idle worker");
         self.record(
             project,
@@ -2420,20 +4371,60 @@ impl Supervisor {
         }
         let state = self.state(project, task);
         let waiting = w.undelivered().next().is_some();
+        // A pending check a person opened keeps its worker needed on
+        // ticks, with no message waiting and the task in review.
+        let opened_pending = w.resume_pending().is_some_and(|p| p.opened);
         let needed = opened
+            || opened_pending
             || waiting
             || matches!(
                 state,
                 TaskState::Running | TaskState::Blocked | TaskState::Paused
             );
         if state.is_finished() || !needed {
+            // No longer needed (message withdrawn, task finished): drop
+            // the pending check so the next one starts a fresh window.
+            self.drop_resume_check(project, task, &w).await?;
             return Ok(false);
+        }
+        // Remember an opening in the pending check itself, so ticks
+        // after a restart still carry it.
+        if opened && w.resume_pending().is_some_and(|p| !p.opened) {
+            let generation = w.current.as_ref().unwrap().id.clone();
+            self.record(
+                project,
+                task,
+                SupervisorEvent::ResumeCheck {
+                    generation,
+                    opened: true,
+                },
+            )
+            .await?;
         }
         // A host asleep is woken first, so its conversation can be found,
         // and the task's worktree taken again: a replaced host has lost it.
-        let on_host = self.retake_host_worktree(project, task, &w).await?;
-        let resume = self.resumable(&w).await;
+        // While a "cannot tell" is being asked again, the worktree is
+        // already taken again; only the check itself repeats.
+        let retrying = w.resume_pending().is_some();
+        let mut on_host = retrying;
+        if !retrying {
+            on_host = self.retake_host_worktree(project, task, &w).await?;
+            self.bring_back_conversation(&w).await;
+        }
+        let Some(decision) = self.resume_decision(project, task, &w, opened).await? else {
+            return Ok(false);
+        };
+        if retrying {
+            on_host = self.retake_host_worktree(project, task, &w).await?;
+            self.bring_back_conversation(&w).await;
+        }
+        let resume = decision.resume;
         let mut note = String::from("You were stopped while you waited, to free resources. ");
+        if decision.unknown {
+            note.push_str(
+                "Quark could not tell whether your previous conversation still exists, so this is a new session. ",
+            );
+        }
         note.push_str(match (resume, on_host) {
             (true, _) => "This resumes your conversation in the same worktree. ",
             (false, false) => {
@@ -2446,54 +4437,253 @@ impl Supervisor {
                  newest changes may be missing: check `git status` and the log. "
             }
         });
-        note.push_str(match (opened, waiting) {
+        note.push_str(match (decision.opened, waiting) {
             (true, false) => {
                 "A person opened your terminal: wait for their message and do nothing until it \
                  comes."
             }
             _ => "Read what follows and carry on.",
         });
-        tracing::info!(%project, %task, resume, opened, "waking a parked worker");
-        self.launch(project, task, Cause::Wake, Some(&note), None, resume)
-            .await?;
-        Ok(true)
+        tracing::info!(%project, %task, resume, opened = decision.opened, "waking a parked worker");
+        match self
+            .launch(project, task, Cause::Wake, Some(&note), None, resume)
+            .await
+        {
+            Ok(_) => Ok(true),
+            // As in recovery: a prepare that fails now will fail on the
+            // next tick too, so fail the task with the cause instead of
+            // leaving it parked to be retried. A later relaunch works
+            // once the host is healthy.
+            Err(e) => {
+                let Some(reason) = e.prepare_failed().map(str::to_string) else {
+                    return Err(e.into_core());
+                };
+                self.transition(project, task, TaskEvent::Failed { reason })
+                    .await?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Put a stopped worker's conversation back on its worker host, if the
+    /// host lost it. Without it the worker starts a new session.
+    async fn bring_back_conversation(&self, w: &Worker) {
+        let (Some(h), Some(worktree)) = (&w.assignment.host, &w.worktree) else {
+            return;
+        };
+        let harness = w
+            .current
+            .as_ref()
+            .map_or(&w.assignment.harness, |g| &g.harness);
+        let (Some(m), Some(place)) = (
+            self.manifests.resolve(harness),
+            self.hosts.as_ref().and_then(|hs| hs.connected(h)),
+        ) else {
+            return;
+        };
+        if !m.launch.can_resume() {
+            return;
+        }
+        match place
+            .restore_conversation(m, &worktree.path, w.worktree_at)
+            .await
+        {
+            Ok(true) => {
+                tracing::info!(task = %w.task, host = %h, "put the worker's conversation back on its host")
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(task = %w.task, host = %h, error = %e, "could not put the worker's conversation back on its host")
+            }
+        }
     }
 
     /// Whether the worker's next generation can continue its conversation:
     /// its harness resumes, and has logged a conversation in the worktree
-    /// since this task took it. On a worker host the host is asked, while
-    /// it is connected.
-    async fn resumable(&self, w: &Worker) -> bool {
+    /// since this task took it. A worker host is asked; one that is not
+    /// connected is an error, to try again, rather than a worker started
+    /// without a conversation it has. A harness that resumes by an id
+    /// Quark chose (`launch.session_id`) instead needs the previous
+    /// generation's id and proof that id still exists: `--session`
+    /// creates a missing session, so resuming a gone one would silently
+    /// start a new conversation under the old id. On a worker host the
+    /// host's relay gives that proof from its own OpenCode database; an
+    /// older relay is not proof, so the worker starts fresh at once.
+    /// "Cannot tell" is kept apart: waking and recovery ask again over
+    /// about a minute before starting fresh, and `check_park` only
+    /// parks what this proves resumable.
+    async fn resume_state(&self, w: &Worker) -> Result<ResumeState> {
         let Some(worktree) = &w.worktree else {
-            return false;
+            return Ok(ResumeState::Fresh);
         };
         let harness = w
             .current
             .as_ref()
             .map_or(&w.assignment.harness, |g| &g.harness);
         let Some(m) = self.manifests.resolve(harness) else {
-            return false;
+            return Ok(ResumeState::Fresh);
         };
         if !m.launch.can_resume() {
-            return false;
+            return Ok(ResumeState::Fresh);
         }
-        match &w.assignment.host {
-            None => self
-                .conversations
+        if m.launch.session_id.is_some() {
+            let Some(id) = w
+                .current
                 .as_ref()
-                .is_some_and(|c| c.exists(m, &worktree.path, &w.assignment.env, w.worktree_at)),
+                .filter(|g| g.harness == *harness)
+                .and_then(|g| g.agent_session.as_deref())
+            else {
+                return Ok(ResumeState::Fresh);
+            };
+            let Some(h) = &w.assignment.host else {
+                return Ok(match self.conversations.as_ref() {
+                    Some(c) => match c.session_state(m, id) {
+                        quark_harness::opencode::SessionState::Present => ResumeState::Resume,
+                        quark_harness::opencode::SessionState::Absent => ResumeState::Fresh,
+                        quark_harness::opencode::SessionState::Unknown => ResumeState::Unknown,
+                    },
+                    None => ResumeState::Fresh,
+                });
+            };
+            let place = || self.hosts.as_ref().and_then(|hs| hs.connected(h));
+            let gone = || CoreError::Backend(format!("worker host {h} is not connected"));
+            let there = place().ok_or_else(gone)?;
+            return match there.opencode_session_exists(id).await {
+                Ok(Some(quark_harness::opencode::SessionState::Present)) => Ok(ResumeState::Resume),
+                Ok(Some(quark_harness::opencode::SessionState::Absent)) => Ok(ResumeState::Fresh),
+                Ok(Some(quark_harness::opencode::SessionState::Unknown)) => {
+                    Ok(ResumeState::Unknown)
+                }
+                // A relay too old to know the question: fresh at once.
+                Ok(None) => Ok(ResumeState::Fresh),
+                Err(_) if place().is_none() => Err(gone()),
+                Err(e) => {
+                    tracing::warn!(task = %w.task, host = %h, error = %e, "could not check the worker's OpenCode session on its host");
+                    Ok(ResumeState::Unknown)
+                }
+            };
+        }
+        Ok(match &w.assignment.host {
+            None => ResumeState::of(
+                self.conversations
+                    .as_ref()
+                    .is_some_and(|c| c.exists(m, &worktree.path, &w.assignment.env, w.worktree_at)),
+            ),
             Some(h) => {
-                let Some(place) = self.hosts.as_ref().and_then(|hs| hs.connected(h)) else {
-                    return false;
-                };
-                match place
+                let place = || self.hosts.as_ref().and_then(|hs| hs.connected(h));
+                let gone = || CoreError::Backend(format!("worker host {h} is not connected"));
+                let there = place().ok_or_else(gone)?;
+                match there
                     .has_conversation(m, &worktree.path, w.worktree_at)
                     .await
                 {
-                    Ok(found) => found,
+                    Ok(found) => ResumeState::of(found),
+                    Err(_) if place().is_none() => return Err(gone()),
                     Err(e) => {
                         tracing::warn!(task = %w.task, host = %h, error = %e, "could not look for the worker's conversation on its host");
-                        false
+                        ResumeState::Fresh
+                    }
+                }
+            }
+        })
+    }
+
+    /// [`Self::resume_state`] as a yes/no: only a proven resume parks.
+    async fn resumable(&self, w: &Worker) -> Result<bool> {
+        Ok(matches!(self.resume_state(w).await?, ResumeState::Resume))
+    }
+
+    /// Drop a pending check that is no longer needed, so the next
+    /// check starts a fresh window instead of inheriting a stale one.
+    async fn drop_resume_check(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        w: &Worker,
+    ) -> Result<()> {
+        if let Some(p) = w.resume_pending() {
+            self.record(
+                project,
+                task,
+                SupervisorEvent::ResumeCheckDropped {
+                    generation: p.generation.clone(),
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// The decision to launch with, or `None` to wait for a later tick:
+    /// a "cannot tell" is recorded and asked again over
+    /// [`Config::session_check_window`], on [`Config::session_check_interval`]
+    /// spacing, before a new conversation is started for it. Absent and
+    /// an old relay decide fresh at once; present decides resume at
+    /// once. The wait is a recorded [`SupervisorEvent::ResumeCheck`], so
+    /// a restart of quarkd in the middle keeps the same pending check
+    /// and starts no second worker. A fresh start needs several asks
+    /// spread over the window with no long break: if the last ask is
+    /// longer ago than the window (quarkd was down, or the need went
+    /// away and came back), the window starts again from this ask, so
+    /// one old "cannot tell" never decides fresh at once.
+    async fn resume_decision(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        w: &Worker,
+        opened: bool,
+    ) -> Result<Option<ResumeDecision>> {
+        let was_opened = w.resume_pending().is_some_and(|p| p.opened);
+        let opened = opened || was_opened;
+        let decide = |resume: bool, unknown: bool| ResumeDecision {
+            resume,
+            unknown,
+            opened,
+        };
+        match self.resume_state(w).await? {
+            ResumeState::Resume => Ok(Some(decide(true, false))),
+            ResumeState::Fresh => Ok(Some(decide(false, false))),
+            ResumeState::Unknown => {
+                let Some(generation) = w.current.as_ref().map(|g| g.id.clone()) else {
+                    return Ok(Some(decide(false, false)));
+                };
+                let now = SystemTime::now();
+                let since = |t: SystemTime| now.duration_since(t).unwrap_or_default();
+                match w.resume_pending() {
+                    Some(p) if since(p.last_at) > self.config.session_check_window => {
+                        // A long break: start the window again, fresh.
+                        self.drop_resume_check(project, task, w).await?;
+                        self.record(
+                            project,
+                            task,
+                            SupervisorEvent::ResumeCheck { generation, opened },
+                        )
+                        .await?;
+                        Ok(None)
+                    }
+                    Some(p)
+                        if p.checks >= MIN_SESSION_CHECKS
+                            && since(p.first_at) >= self.config.session_check_window =>
+                    {
+                        if !p.noted {
+                            self.record(
+                                project,
+                                task,
+                                SupervisorEvent::ResumeUnknown { generation },
+                            )
+                            .await?;
+                        }
+                        Ok(Some(decide(false, true)))
+                    }
+                    Some(p) if since(p.last_at) < self.config.session_check_interval => Ok(None),
+                    _ => {
+                        self.record(
+                            project,
+                            task,
+                            SupervisorEvent::ResumeCheck { generation, opened },
+                        )
+                        .await?;
+                        Ok(None)
                     }
                 }
             }
@@ -2576,13 +4766,15 @@ impl Supervisor {
         }
         if let Some(p) = ask.filter(|p| !open(&p.key)) {
             tracing::info!(%task, key = %p.key, "a prompt waits on the worker's screen; asking it");
-            let envelope = WorkerIdentity::new(task.clone(), &g.id).envelope(
-                Transport::Screen,
-                WorkerMessage::Ask {
-                    key: p.key.clone(),
-                    question: p.question(),
-                },
-            );
+            let envelope = WorkerIdentity::new(task.clone(), &g.id)
+                .via_file()
+                .envelope(
+                    Transport::Screen,
+                    WorkerMessage::Ask {
+                        key: p.key.clone(),
+                        question: p.question(),
+                    },
+                );
             use quark_core::worker::WorkerProtocol as _;
             self.recorder.receive(envelope).await?;
             n += 1;
@@ -2754,6 +4946,34 @@ impl Supervisor {
         };
         let screen = ready::viewport(snap);
         let raw = String::from_utf8_lossy(&snap.bytes);
+        // A refusal of the launch itself (an effort the model has no
+        // variant for) is never nudged: carrying on fails the same way.
+        // Block at once, with the line OpenCode printed as the reason. Only
+        // Only in the first minutes after launch: the refusal comes with
+        // the first turn, and the same words in a worker's later output
+        // (inspecting this manifest, say) are not one. A launch names a
+        // variant only with a model and an effort.
+        const FIRST_TURN: Duration = Duration::from_secs(3 * 60);
+        if state == TaskState::Running
+            && g.model.is_some()
+            && g.effort.is_some()
+            && g.started_at.is_some_and(|at| {
+                SystemTime::now()
+                    .duration_since(at)
+                    .is_ok_and(|elapsed| elapsed <= FIRST_TURN)
+            })
+        {
+            if let Some(line) = stall::error_line(&screen, &m.turn_signals.fatal_patterns) {
+                let reason = format!(
+                    "the worker's first turn was refused: {line}. The model has no variant \
+                     for the effort the dispatch rule named; change the rule's effort (or \
+                     its model) and relaunch."
+                );
+                tracing::warn!(project = %key.0, task = %key.1, %reason, "a worker's launch was refused");
+                self.unhealthy_locked(&key.0, &key.1, g, &reason).await?;
+                return Ok(1);
+            }
+        }
         let judged = ready::judge(m, snap, &raw);
         let seen = stall::Seen {
             screen: hash(&snap.bytes),
@@ -2863,8 +5083,11 @@ impl Watch {
     fn new(task: &TaskId, g: &Generation, repo: Option<&Path>) -> Self {
         Self {
             generation: g.id.clone(),
-            status: StatusFile::new(g.status_file(), WorkerIdentity::new(task.clone(), &g.id))
-                .with_repo(repo.and_then(origin_web_url)),
+            status: StatusFile::new(
+                g.status_file(),
+                WorkerIdentity::new(task.clone(), &g.id).via_file(),
+            )
+            .with_repo(repo.and_then(origin_web_url)),
             screen: 0,
             active_at: Instant::now(),
             stale_reported: false,
@@ -2944,6 +5167,73 @@ fn hash(bytes: &[u8]) -> u64 {
     h.finish()
 }
 
+/// The failure reason for an exit that must not be recovered, or `None`
+/// to recover as usual: a non-zero exit within `fast_exit_after` of the
+/// generation's launch (`started`), or the same screen as the previous
+/// generation's exit (`previous_screen`). A missing worktree on a worker
+/// host (`lost_worktree`) is taken again before a relaunch, so it is
+/// never early. `how` says how the session ended, as in
+/// [`Supervisor::recover_worker`].
+#[allow(clippy::too_many_arguments)]
+fn early_exit_reason(
+    how: &str,
+    code: Option<i32>,
+    lost_worktree: bool,
+    started: Option<SystemTime>,
+    now: SystemTime,
+    fast_exit_after: Duration,
+    screen: Option<&str>,
+    previous_screen: Option<&str>,
+) -> Option<String> {
+    let failed = code.is_some_and(|c| c != 0) && !lost_worktree;
+    let elapsed = started.and_then(|s| now.duration_since(s).ok());
+    let fast = failed && elapsed.is_some_and(|e| e <= fast_exit_after);
+    let same_screen =
+        failed && screen.is_some_and(|s| !s.trim().is_empty() && previous_screen == Some(s));
+    if !fast && !same_screen {
+        return None;
+    }
+    let mut reason = format!("the worker's session {how}");
+    if let Some(elapsed) = elapsed {
+        reason.push_str(&format!(" after {}s", elapsed.as_secs()));
+        // Only a fast exit is within the window; a same-screen failure
+        // can be slow, and must not claim otherwise.
+        if fast {
+            reason.push_str(&format!(
+                ", within {}s of its launch",
+                fast_exit_after.as_secs()
+            ));
+        }
+    }
+    if same_screen {
+        reason.push_str(" on the same screen as the previous generation");
+    }
+    reason.push_str("; not recovered, so it does not loop on the same start-up problem");
+    if let Some(screen) = screen.filter(|s| !s.trim().is_empty()) {
+        reason.push_str("\n\nLast screen:\n");
+        reason.push_str(&truncate_screen(screen));
+    }
+    Some(reason)
+}
+
+/// A captured exit screen, for the event log, the fleet and a failure
+/// reason: trimmed, and cut short on a character boundary so a tall
+/// terminal does not bury the reason in it. Applied when the screen is
+/// captured, so a stored screen is already bounded; applying it again
+/// to an already-truncated screen is a no-op.
+fn truncate_screen(screen: &str) -> String {
+    const MAX: usize = 2000;
+    let screen = screen.trim();
+    if screen.len() <= MAX {
+        return screen.to_string();
+    }
+    let mut end = MAX;
+    while !screen.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &screen[..end])
+}
+
 /// Whether a snapshot shows anything but escape sequences and blanks.
 fn visible(text: &str) -> bool {
     let mut in_escape = false;
@@ -2962,8 +5252,152 @@ fn visible(text: &str) -> bool {
     false
 }
 
+fn write_file(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+        harden_dirs(dir, dir);
+    }
+    std::fs::write(path, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Remove group and other access only (`mode & 0700`): a file that
+        // was runnable before the rewrite stays runnable.
+        if let Ok(m) = std::fs::symlink_metadata(path) {
+            if m.file_type().is_file() {
+                let _ = std::fs::set_permissions(
+                    path,
+                    std::fs::Permissions::from_mode(m.permissions().mode() & 0o700),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Tighten `dir` and the folders below `root` down to it to 0700, so
+/// worker files are readable by the user only. Best effort: an unusual
+/// file system that refuses mode changes keeps the worker going.
+#[cfg(unix)]
+fn harden_dirs(root: &Path, dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        // Never change a link's target: it may live outside `root`. Keep
+        // walking up only through real directories, stopping at `root`.
+        if std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_symlink()) {
+            break;
+        }
+        if d != root.parent().unwrap_or_else(|| Path::new("")) {
+            let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+        }
+        if d == root {
+            break;
+        }
+        cur = d.parent();
+    }
+}
+#[cfg(not(unix))]
+fn harden_dirs(_root: &Path, _dir: &Path) {}
+
+/// Both OpenCode configuration variables, as inherited when the host's
+/// probe did not prove which are set: [`launch::plan`] then wires nothing.
+fn both_opencode_config() -> BTreeSet<String> {
+    BTreeSet::from([
+        quark_harness::opencode::CONTENT_ENV.into(),
+        quark_harness::opencode::FILE_ENV.into(),
+    ])
+}
+
 fn io(path: &Path, e: std::io::Error) -> CoreError {
     CoreError::Backend(format!("{}: {e}", path.display()))
+}
+
+/// Whether the worker of `generation` sends a message `wanted` accepts
+/// within `wait`, reading `log` from `after` on.
+async fn heard(
+    log: &dyn EventLog,
+    task: &TaskId,
+    generation: &str,
+    after: &mut Seq,
+    wait: Duration,
+    wanted: impl Fn(&quark_core::WorkerMessage) -> bool,
+) -> Result<bool> {
+    let deadline = Instant::now() + wait;
+    loop {
+        loop {
+            let events = log.read(*after, BATCH).await?;
+            let Some(last) = events.last().map(|e| e.seq) else {
+                break;
+            };
+            *after = last;
+            let heard = events
+                .iter()
+                .filter(|e| is_worker_message(e) && e.task.as_ref() == Some(task))
+                .filter_map(|e| e.decode::<WorkerEnvelope>().ok())
+                .any(|env| env.generation == generation && wanted(&env.message));
+            if heard {
+                return Ok(true);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Whether `m`'s hooks say when the agent is up with Quark's tools.
+fn says_ready(m: &HarnessManifest) -> bool {
+    (m.hooks.as_ref()).is_some_and(|h| h.events.values().any(|s| s == READY))
+}
+
+/// Log that a worker nobody types a brief for never said it was ready: it
+/// runs, but without Quark's tools or turn signals.
+struct ReadyWatch {
+    log: Arc<dyn EventLog>,
+    sessions: Arc<dyn SessionBackend>,
+    place: Option<Arc<dyn crate::hosts::HostPlace>>,
+    task: TaskId,
+    generation: String,
+    session: SessionId,
+    harness: String,
+    /// Where the harness's plugin says what went wrong.
+    problem: PathBuf,
+}
+
+impl ReadyWatch {
+    async fn run(self, mut since: Seq, wait: Duration) {
+        let (task, generation) = (&self.task, &self.generation);
+        let ready = |m: &quark_core::WorkerMessage| is_signal(m, READY);
+        match heard(self.log.as_ref(), task, generation, &mut since, wait, ready).await {
+            Ok(false) => {}
+            Ok(true) | Err(_) => return,
+        }
+        // One that already ended is reported as ended.
+        if self.sessions.snapshot(&self.session).await.is_err() {
+            return;
+        }
+        let text = match &self.place {
+            Some(p) => p.read_from(&self.problem, 0).await.map(|(_, b)| b).ok(),
+            None => std::fs::read(&self.problem).ok(),
+        };
+        let reason = problem_line(text.as_deref().unwrap_or_default(), generation);
+        tracing::warn!(%task, harness = %self.harness, %reason, "the agent never said it has Quark's tools and turn signals; it can still report through its status file");
+    }
+}
+
+/// The first line of what a harness's plugin wrote, fit for the log: short,
+/// and without the worker's token (its generation, which its addresses end
+/// in).
+fn problem_line(text: &[u8], generation: &str) -> String {
+    let text = String::from_utf8_lossy(text).replace(generation, "...");
+    let line = text.lines().next().unwrap_or_default();
+    let line: String = line.chars().filter(|c| !c.is_control()).take(300).collect();
+    match line.trim() {
+        "" => "Quark's plugin did not load; the agent's own log says why".into(),
+        line => line.into(),
+    }
 }
 
 /// Answer the start-up questions `manifest` lists (`launch.dialogs`) on
@@ -3005,6 +5439,107 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scrub_secrets_redacts_only_secret_references() {
+        let env = BTreeMap::from([
+            ("QUARK_SECRET_API_KEY".into(), "keychain:quark/acc_1".into()),
+            (
+                "QUARK_HOST_SECRET_TOKEN".into(),
+                "keychain:quark/host".into(),
+            ),
+            (
+                "QUARK_HOOK_URL".into(),
+                "http://127.0.0.1:1/v1/worker".into(),
+            ),
+            ("WORKTREE".into(), "/srv/work/wt-1".into()),
+            ("FLAG".into(), "true".into()),
+        ]);
+        let out = scrub_secrets(
+            "could not write /srv/work/wt-1 (keychain:quark/acc_1, keychain:quark/host, http://127.0.0.1:1/v1/worker, true)",
+            &env,
+        );
+        assert!(!out.contains("keychain:quark/acc_1"), "{out}");
+        assert!(!out.contains("keychain:quark/host"), "{out}");
+        // Ordinary values stay, so the cause is still readable.
+        assert!(out.contains("/srv/work/wt-1"), "{out}");
+        assert!(out.contains("http://127.0.0.1:1/v1/worker"), "{out}");
+        assert!(out.contains("true"), "{out}");
+    }
+
+    #[test]
+    fn a_busy_prepare_is_transient_but_a_bad_config_is_not() {
+        use std::io::ErrorKind;
+        for kind in [
+            ErrorKind::WouldBlock,
+            ErrorKind::Interrupted,
+            ErrorKind::TimedOut,
+            ErrorKind::ResourceBusy,
+            ErrorKind::StorageFull,
+            ErrorKind::IsADirectory,
+            ErrorKind::NotADirectory,
+        ] {
+            assert!(
+                prepare_is_transient(&std::io::Error::from(kind)),
+                "{kind:?}"
+            );
+        }
+        // A corrupt settings file or a bad login will not fix itself.
+        for kind in [
+            ErrorKind::InvalidData,
+            ErrorKind::PermissionDenied,
+            ErrorKind::NotFound,
+            ErrorKind::Other,
+        ] {
+            assert!(
+                !prepare_is_transient(&std::io::Error::from(kind)),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("quark-write-private-{}", std::process::id()));
+        let path = dir.join("brief.md");
+        write_file(&path, "hi").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_keeps_the_run_bit_and_harden_dirs_skips_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("quark-write-exec-{}", std::process::id()));
+        let path = dir.join("tool.sh");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_file(&path, "new").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // A link in place of a directory must not tighten its target.
+        let outside = std::env::temp_dir().join(format!("quark-outside-{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.join("linked");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        harden_dirs(&link, &link);
+        assert_eq!(
+            std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
     fn path_safe_ids() {
         assert_eq!(path_safe("t-1_a.b"), "t-1_a.b");
         assert_eq!(path_safe("../x"), ".._x");
@@ -3013,9 +5548,165 @@ mod tests {
     }
 
     #[test]
+    fn a_problem_is_one_short_line_without_the_token() {
+        let line = |t: &str| problem_line(t.as_bytes(), "g1secret");
+        assert_eq!(
+            line("no connection (http://q/mcp/t1/g1secret \x1b[31mrefused)\nmore"),
+            "no connection (http://q/mcp/t1/... [31mrefused)"
+        );
+        assert_eq!(line(&"x".repeat(900)).len(), 300);
+        assert!(line("").contains("did not load"));
+    }
+
+    #[test]
     fn visible_ignores_escapes() {
         assert!(!visible("\x1bc\x1b[?1049h\x1b[H  \r\n"));
         assert!(visible("\x1b[1m>\x1b[0m"));
+    }
+
+    #[test]
+    fn a_fast_non_zero_exit_fails_with_its_last_screen() {
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let reason = early_exit_reason(
+            "ended with exit code 1",
+            Some(1),
+            false,
+            Some(started),
+            started + Duration::from_secs(2),
+            Duration::from_secs(10),
+            Some("Do you trust this folder?\n1. Yes"),
+            None,
+        )
+        .unwrap();
+        assert!(
+            reason.contains("after 2s, within 10s of its launch"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("Last screen:\nDo you trust this folder?"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_slow_exit_recovers() {
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        assert!(early_exit_reason(
+            "ended with exit code 1",
+            Some(1),
+            false,
+            Some(started),
+            started + Duration::from_secs(11),
+            Duration::from_secs(10),
+            Some("working"),
+            None,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn the_same_screen_twice_fails_even_when_slow() {
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let reason = early_exit_reason(
+            "ended with exit code 3",
+            Some(3),
+            false,
+            Some(started),
+            started + Duration::from_secs(60),
+            Duration::from_secs(10),
+            Some("fake agent ready"),
+            Some("fake agent ready"),
+        )
+        .unwrap();
+        assert!(
+            reason.contains("on the same screen as the previous generation"),
+            "{reason}"
+        );
+        // Slow, so the reason must not claim it was within the window.
+        assert!(reason.contains("after 60s"), "{reason}");
+        assert!(!reason.contains("within 10s"), "{reason}");
+    }
+
+    #[test]
+    fn truncate_screen_trims_and_caps_on_a_character_boundary() {
+        assert_eq!(truncate_screen("  ready\n\n"), "ready");
+        let long = "é".repeat(1500); // 3000 bytes
+        let capped = truncate_screen(&long);
+        assert_eq!(capped.len(), 2000 + "…".len());
+        assert!(capped.ends_with('…'), "{capped:?}");
+        // Re-applying it to a stored screen is a no-op.
+        assert_eq!(truncate_screen(&capped), capped);
+    }
+
+    #[test]
+    fn a_different_screen_recovers() {
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        assert!(early_exit_reason(
+            "ended with exit code 3",
+            Some(3),
+            false,
+            Some(started),
+            started + Duration::from_secs(60),
+            Duration::from_secs(10),
+            Some("a new error"),
+            Some("fake agent ready"),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn clean_unknown_and_lost_worktree_exits_recover() {
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let now = started + Duration::from_secs(1);
+        for (code, lost) in [(Some(0), false), (None, false), (Some(97), true)] {
+            assert!(
+                early_exit_reason(
+                    "ended",
+                    code,
+                    lost,
+                    Some(started),
+                    now,
+                    Duration::from_secs(10),
+                    Some("screen"),
+                    Some("screen"),
+                )
+                .is_none(),
+                "code {code:?} lost {lost} should recover"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blank_screen_is_not_the_same_screen() {
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        assert!(early_exit_reason(
+            "ended with exit code 3",
+            Some(3),
+            false,
+            Some(started),
+            started + Duration::from_secs(60),
+            Duration::from_secs(10),
+            Some("  \n"),
+            Some("  \n"),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn says_no_pr_meant_matches_whole_words_only() {
+        assert!(says_no_pr_meant("No PR needed; this was a report."));
+        assert!(says_no_pr_meant(
+            "no pull request is meant, only local work"
+        ));
+        assert!(says_no_pr_meant(
+            "Local-only investigation, nothing to push."
+        ));
+        assert!(!says_no_pr_meant("Fixed it; no problems remain."));
+        assert!(!says_no_pr_meant("No prior behaviour changed."));
+        assert!(!says_no_pr_meant("No process left running."));
+        assert!(!says_no_pr_meant(
+            "Pushed the fix and opened the pull request."
+        ));
     }
 
     #[test]

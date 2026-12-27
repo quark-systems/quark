@@ -18,6 +18,7 @@ use time::OffsetDateTime;
 pub struct ActivityTracker {
     last_activity: Mutex<Option<OffsetDateTime>>,
     in_flight_ops: AtomicUsize,
+    open_writes: AtomicUsize,
 }
 
 impl ActivityTracker {
@@ -51,6 +52,19 @@ impl ActivityTracker {
         }
     }
 
+    /// Count a person's request that changes something as open until the
+    /// returned guard is dropped.
+    pub fn begin_write(self: &Arc<Self>) -> WriteGuard {
+        self.open_writes.fetch_add(1, Ordering::SeqCst);
+        WriteGuard {
+            tracker: self.clone(),
+        }
+    }
+
+    pub fn open_writes(&self) -> usize {
+        self.open_writes.load(Ordering::SeqCst)
+    }
+
     pub fn has_in_flight(&self) -> bool {
         self.in_flight_ops.load(Ordering::SeqCst) > 0
     }
@@ -67,11 +81,24 @@ impl Drop for OpGuard {
     }
 }
 
+/// RAII guard for a person's open request.
+pub struct WriteGuard {
+    tracker: Arc<ActivityTracker>,
+}
+
+impl Drop for WriteGuard {
+    fn drop(&mut self) {
+        self.tracker.open_writes.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Runtime flags and handles attached to the `/v1` router as an `Extension`.
 #[derive(Clone)]
 pub struct DaemonRuntime {
     pub instance_id: String,
     pub hosted: bool,
+    /// How full this sandbox is; `None` on a person's own machine.
+    pub memory: Option<crate::memory_guard::MemoryGuard>,
     pub capabilities: Capabilities,
     pub github_connect_url: Option<String>,
     pub activity: Arc<ActivityTracker>,
@@ -80,6 +107,12 @@ pub struct DaemonRuntime {
     pub shells: Arc<crate::shells::Shells>,
     /// Connected worker hosts, where a host worker's files are read.
     pub places: Option<crate::worker_hosts::Places>,
+    /// Why new workers wait on this machine's overload, from the
+    /// dispatcher's own gate (with its hysteresis and Start anyway).
+    pub pressure_hold: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// Sign-in for devices that reach the hosted listener; `None` when there
+    /// is no such listener or something else checks its callers.
+    pub pairing: Option<Arc<crate::pairing::Pairing>>,
 }
 
 impl Default for DaemonRuntime {
@@ -87,12 +120,15 @@ impl Default for DaemonRuntime {
         Self {
             instance_id: uuid::Uuid::new_v4().to_string(),
             hosted: false,
+            memory: None,
             capabilities: Capabilities::default(),
             github_connect_url: None,
             activity: Arc::new(ActivityTracker::new()),
             supervisor: None,
             shells: crate::shells::Shells::new(None),
             places: None,
+            pressure_hold: None,
+            pairing: None,
         }
     }
 }

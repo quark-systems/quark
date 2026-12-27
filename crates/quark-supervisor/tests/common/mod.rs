@@ -36,11 +36,16 @@ while IFS= read -r line; do
   printf '%s\n' "$clean" >> "$dir/received"
   case "$clean" in
     /exit) exit 0 ;;
-    crash*) exit 3 ;;
+    # Clear first: the brief a spawn types and the note a recovery types
+    # are echoed on the screen, and would otherwise make two exits on the
+    # same agent state show different screens.
+    crash*) printf '\033[2J\033[H'; echo "fake agent ready"; echo "crashing on: $clean"; exit 3 ;;
     ask*) echo "needs-decision [key=k1]: which way?" >> "$QUARK_STATUS_FILE" ;;
     block*) echo "blocked: waiting on a token" >> "$QUARK_STATUS_FILE" ;;
     resume*) echo "working: back at it" >> "$QUARK_STATUS_FILE" ;;
     ship*) echo "done: PR https://github.com/o/r/pull/7 checks green" >> "$QUARK_STATUS_FILE" ;;
+    finish*) echo "done: finished" >> "$QUARK_STATUS_FILE" ;;
+    none*) echo "done: no pull request is meant; report only" >> "$QUARK_STATUS_FILE" ;;
     commit*) echo x > file.txt && git add file.txt && git commit -qm x ;;
     printenv*) printf 'SIDECAR_URL=%s\n' "${SIDECAR_URL:-}" >> "$dir/received" ;;
   esac
@@ -86,8 +91,69 @@ busy = "none"
 turn_end = "none"
 idle_patterns = ["fake agent ready"]
 stall_patterns = ["connection was interrupted"]
+fatal_patterns = ["Variant unavailable"]
 [keys]
 interrupt = ["{interrupt}"]
+exit = "/exit"
+"#,
+                agent = agent.display()
+            ))
+            .unwrap()
+        };
+        // Like OpenCode: Quark picks the conversation's id, and a resume
+        // is the same command with that id and the model.
+        let ses = quark_harness::parse(&format!(
+            r#"
+schema = 1
+id = "ses"
+name = "Fake session agent"
+[detect]
+bins = ["sh"]
+[launch]
+argv = ["sh", "{agent}", "--prompt={{prompt}}"]
+prompt_via = "argv"
+resume_argv = ["sh", "{agent}", "--prompt={{prompt}}"]
+optional = [["--model", "{{model}}"], ["--session", "{{agent_session}}"]]
+session_id = "ses_{{uuid}}"
+[turn_signals]
+busy = "none"
+turn_end = "none"
+idle_patterns = ["fake agent ready"]
+stall_patterns = ["connection was interrupted"]
+[keys]
+interrupt = ["C-c"]
+exit = "/exit"
+"#,
+            agent = agent.display()
+        ))
+        .unwrap();
+        // Like Claude Code and IBM Bob: `prepare_folder` writes their
+        // settings under `agent_home`, so a corrupt settings file fails
+        // the launch and a Bob settings file without the outside-workspace
+        // opt-in warns without failing it.
+        let prepared = |id: &str, install: &str| {
+            quark_harness::parse(&format!(
+                r#"
+schema = 1
+id = "{id}"
+name = "Prepared fake agent"
+efforts = ["low", "high"]
+[detect]
+bins = ["sh"]
+[launch]
+argv = ["sh", "{agent}"]
+prompt_via = "paste"
+resume = ["--continue"]
+[hooks]
+install = "{install}"
+events = {{ Stop = "turn_end" }}
+[turn_signals]
+busy = "none"
+turn_end = "none"
+idle_patterns = ["fake agent ready"]
+stall_patterns = ["connection was interrupted"]
+[keys]
+interrupt = ["C-c"]
 exit = "/exit"
 "#,
                 agent = agent.display()
@@ -102,6 +168,9 @@ exit = "/exit"
                 manifest("plain", "[]", "C-c"),
                 // Like Kiro: Escape interrupts a turn and leaves it running.
                 manifest("esc", r#"["low", "high"]"#, "Escape"),
+                ses,
+                prepared("claudeish", "claude-settings"),
+                prepared("bobish", "bob-settings"),
             ])),
             dir,
             repo,
@@ -262,6 +331,7 @@ impl WorktreeProvider for GitWorktrees {
                 "-b",
                 &r.branch,
                 path.to_str().unwrap(),
+                r.base.as_deref().unwrap_or("HEAD"),
             ],
         );
         let wt = Worktree {

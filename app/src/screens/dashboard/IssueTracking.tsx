@@ -5,6 +5,8 @@ import React, { useEffect, useState } from "react";
 import { api, IssueHook, IssueMigrationReport, IssueRelabelReport, IssueProviderKind, IssueTracking as Tracking, IssueTrackingStatus, JiraMappedStatus, NotAvailable, Project, ProjectCredentials } from "../../api";
 import { KeptToken } from "../../components/KeptToken";
 import { githubRepo } from "../../issues";
+import { secretsOffText } from "../../secrets";
+import { useCapabilities } from "../../store";
 import { ago, errText } from "../../util";
 import { Button, ControlRow, Disclosure, Field, FieldHint, FormActions, FormError, OptionCards, TextInput } from "../../ui";
 
@@ -330,9 +332,10 @@ function Webhook({ pid }: { pid: string }) {
   );
 }
 
-/** The token Quark signs in to Jira or Linear with, kept in the Keychain. */
+/** The token Quark signs in to Jira or Linear with. */
 function TrackerToken({ pid, kind }: { pid: string; kind: keyof typeof TOKENS }) {
   const t = TOKENS[kind];
+  const caps = useCapabilities();
   const [creds, setCreds] = useState<ProjectCredentials | null>(null);
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
@@ -343,9 +346,9 @@ function TrackerToken({ pid, kind }: { pid: string; kind: keyof typeof TOKENS })
   return (
     <div className="flex flex-col gap-1">
       <span className="font-sans text-control font-medium text-dim">{t.what}</span>
-      <KeptToken kept={creds[t.field]} what={t.what} testId={`issue-tracking-${kind}-token`} placeholder={t.placeholder}
+      {!caps.keychain ? <FieldHint>This Quark doesn't store tokens. {secretsOffText(caps.secrets_off)}</FieldHint> : <KeptToken kept={creds[t.field]} what={t.what} testId={`issue-tracking-${kind}-token`} placeholder={t.placeholder}
         onSave={async (v) => setCreds(await t.set(pid, v))}
-        onForget={async () => setCreds(await t.clear(pid))} />
+        onForget={async () => setCreds(await t.clear(pid))} />}
       <FieldHint>{t.hint}</FieldHint>
     </div>
   );

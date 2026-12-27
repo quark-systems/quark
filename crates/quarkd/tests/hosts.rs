@@ -44,10 +44,13 @@ fn task(id: &str, terminal: Option<&str>, worktree: Option<PathBuf>) -> EngineTa
         terminal: terminal.map(Into::into),
         worktree,
         worktree_at: None,
+        agent_session: None,
         host: None,
         unhealthy: None,
         unanswered_since: None,
         parked_at: None,
+        warnings: Vec::new(),
+        session_ended: false,
     }
 }
 
@@ -98,6 +101,7 @@ fn fixture() -> Fixture {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
     Fixture {
         _home: home,

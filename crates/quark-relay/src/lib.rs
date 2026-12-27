@@ -14,13 +14,18 @@
 //! the machine live in tmux and outlast any link.
 
 pub mod accept;
+pub mod bob;
 pub mod client;
 pub mod conversation;
 pub mod dial;
 pub mod frame;
+pub mod memory;
+pub mod opencode;
+pub mod opencode_session;
 pub mod prepare;
 mod runtime;
 pub mod server;
+pub mod worktree;
 
 pub use client::Link;
 pub use runtime::RelayRuntime;

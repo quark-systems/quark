@@ -61,6 +61,10 @@ pub enum ChecksState {
     Failing,
     /// None failed and at least one has not finished.
     Pending,
+    /// None failed or still running, but at least one check was
+    /// cancelled before it finished: it says nothing about the change,
+    /// and the pull request does not merge until it runs again.
+    Cancelled,
     /// No check has reported on the head.
     None,
 }
@@ -153,6 +157,9 @@ pub enum GateKind {
     /// Holdout tests from the Project repo, never shown to workers. Cases
     /// carry only a category and pass or fail.
     Holdout,
+    /// The review loop's Verify step: an agent used the running app through
+    /// the repo's verification driver. One case for each feature it tried.
+    Verify,
 }
 
 /// What a gate artifact is.
@@ -255,6 +262,9 @@ pub struct PullRequest {
     pub reviews: Vec<Review>,
     /// Verification gate results (ADR-15); absent until the gates report.
     pub evidence: Option<Evidence>,
+    /// The review loop's rounds, oldest first; empty where it is off.
+    #[serde(default)]
+    pub rounds: Vec<crate::ReviewRound>,
     /// When the forge reports the PR was opened, updated, merged and closed.
     pub opened_at: Option<String>,
     pub updated_at: Option<String>,
@@ -264,6 +274,69 @@ pub struct PullRequest {
     pub synced_at: Option<String>,
     /// Why the last forge read failed, until one succeeds.
     pub sync_error: Option<String>,
+    /// The forge says the repository has no pull request with this number.
+    /// Its `state` is `closed`, so it holds no task in review.
+    #[serde(default)]
+    pub missing: bool,
+    /// Why automatic merging is waiting on this pull request, when the
+    /// Project has standing approval on. Absent when nothing waits, and
+    /// from daemons that do not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_wait: Option<MergeWait>,
+}
+
+/// Why an automatic merge is waiting, in machine-readable form. The
+/// `text` says the same thing in plain words; an app that does not know
+/// a kind still shows the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeWaitKind {
+    /// A message the worker has not answered.
+    UnansweredMessage,
+    /// Commits the worker has not pushed.
+    UnpushedCommits,
+    /// Whether the worker has unanswered messages or unpushed commits
+    /// could not be checked.
+    CheckUnknown,
+    /// The worker's host could not be asked about unpushed commits.
+    HostUnasked,
+    /// The last try brought the pull request up to date and is checking
+    /// again before merging.
+    BroughtUpToDate,
+    /// The last try found the base branch failing.
+    MainFailing,
+    /// GitHub did not answer the last try.
+    GithubUnavailable,
+    /// Something else went wrong while merging the last try.
+    MergeError,
+    /// The last try was refused for good, for the reason in `text`.
+    Refused,
+    /// GitHub is limiting requests, so nothing is tried until `until`.
+    RateLimited,
+}
+
+/// Why automatic merging waits on a pull request, and since when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MergeWait {
+    pub kind: MergeWaitKind,
+    /// Plain words: what waits, and what the person can do.
+    pub text: String,
+    /// When this wait first appeared, RFC 3339.
+    pub since: Option<String>,
+    /// When trying resumes, RFC 3339; only for `rate_limited`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    /// The head the wait refers to, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+}
+
+/// Payload of `pr.removed`: a pull request taken out of the PR center.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PullRequestRemoved {
+    pub pull_request_id: String,
+    pub task_id: Option<String>,
+    pub url: String,
 }
 
 /// Payload of `check.updated`: one check that appeared or changed.

@@ -15,6 +15,7 @@ package main
 //	POST   /_clusters/<dp>/wake     start waking its core: 202, or 409 no_room when there's no room for it
 //	       (GET's wake_error_since: when its run of failed wakes began)
 //	POST   /_clusters/<dp>/upgrade  move its core and worker hosts to the newest image (each cold-boots next)
+//	PUT    /_clusters/<dp>/memory   {"gib": 32}, 0 for the template's: give its core that much (core_memory.go)
 //	ANY    /_clusters/<dp>/machines/...  its worker hosts (cluster_workers.go)
 //	ANY    /dp/<dp>/...     A person's request with a Quark Cloud user token for <dp> (Authorization, or
 //	       access_token on a WebSocket upgrade), or a browser's Quark Cloud session cookie, which is traded with
@@ -47,6 +48,7 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -71,6 +73,12 @@ var dataPlaneID = regexp.MustCompile(`^dp_[a-z0-9]{1,58}$`)
 
 func clusterRef(dp string) actorRef {
 	return actorRef{atespace: "dp-" + strings.TrimPrefix(dp, "dp_"), name: coreActor}
+}
+
+// dataPlaneOf is the data plane whose core ref is; false for any other actor.
+func dataPlaneOf(ref actorRef) (string, bool) {
+	id, ok := strings.CutPrefix(ref.atespace, "dp-")
+	return "dp_" + id, ok && ref.name == coreActor
 }
 
 // clusterKeyStore keeps each Cluster's 32-byte sealed-secrets key outside its actor.
@@ -113,11 +121,17 @@ type clusters struct {
 	roles        roleAssumer        // orgs' AWS roles (aws_roles.go); nil assumes none
 	own          ownAccount         // roles in this Quark Cluster's own account (aws_roles.go); zero allows none
 	workers      *clusterWorkers    // worker hosts (cluster_workers.go); nil runs none
+	nodes        *nodeHolds         // nodes that take no new wakes (nodes.go); nil holds none
+	capacity     *capacity          // what the worker autoscaler asks (capacity.go); nil: no autoscaler
 	egressSynced map[string]bool    // dp -> its egress policy was put since this gateway started
 	upgrading    map[string]bool    // dp -> an upgrade of it is running (upgrade)
 	// active records that someone is using a Cluster's app (activePath); nil records nothing. activeAt throttles it.
 	active   clusterActivity
 	activeAt map[string]time.Time
+	memory   coreMemoryStore // cores with memory of their own (core_memory.go); nil: all have the template's
+	maxGiB   int64           // the most an admin may give one
+	state    *stateCopies    // copies of cores' state in object storage (statecopy.go); nil: none are kept
+	pauses   clusterPauses   // Clusters being paused for a snapshot (keeper.go); nil: none are
 }
 
 // clusterActivity keeps when someone last used a Cluster's app, which the idle controller counts as activity
@@ -165,6 +179,10 @@ func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloud
 			r.Out.Host = r.In.Host
 			r.SetXForwarded()
 			r.Out.Header.Set("X-Forwarded-Prefix", r.In.Context().Value(prefixKey{}).(string))
+			// The core reads the token from Authorization (serveCluster sets it). In the URL it would end up in the
+			// access log of the router between here and the core.
+			r.Out.URL.RawQuery = withoutToken(r.Out.URL.RawQuery)
+			withoutSocketAuth(r.Out.Header)
 			// Quark Cloud's own session cookie stays with Quark Cloud.
 			var keep []string
 			for _, ck := range r.In.Cookies() {
@@ -179,6 +197,14 @@ func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloud
 		},
 		Transport: transport,
 		ModifyResponse: func(resp *http.Response) error {
+			resp.Header.Set(socketAuthHeader, "gateway")
+			if resp.Header.Get("Access-Control-Allow-Origin") != "" {
+				resp.Header.Add("Access-Control-Expose-Headers", socketAuthHeader)
+			}
+			// The core never saw the offer, and a browser refuses a socket that picks none of what it offered.
+			if resp.StatusCode == http.StatusSwitchingProtocols && resp.Request.Context().Value(socketProtocolKey{}) != nil {
+				resp.Header.Set("Sec-WebSocket-Protocol", socketProtocol)
+			}
 			// workspace-web answers 502 while quarkd isn't up: after a cold boot it waits for its settings.
 			if resp.StatusCode == http.StatusBadGateway {
 				dp := resp.Request.Context().Value(dataPlaneKey{}).(string)
@@ -199,6 +225,12 @@ func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloud
 				slog.Warn("cluster upstream", "err", err, "path", r.URL.Path)
 				g.forgetRunning(r.Context().Value(actorKey{}).(actorRef))
 			}
+			// A pause cuts what only reads (keeper.go drain waits for the rest): it can be asked again.
+			if dp, _ := r.Context().Value(dataPlaneKey{}).(string); (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+				c.pauses != nil && c.pauses.Pausing(r.Context(), dp) {
+				saving(w, r)
+				return
+			}
 			// Just resumed, its pod is up but Quark isn't listening yet: a page load keeps waiting.
 			if wantsPage(r) {
 				w.Header().Set("Retry-After", wakeRetry)
@@ -213,6 +245,7 @@ func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloud
 }
 
 type prefixKey struct{}
+type socketProtocolKey struct{} // set when the client offered socketProtocol
 type dataPlaneKey struct{}
 
 func clusterError(w http.ResponseWriter, status int, code, message string) {
@@ -233,6 +266,10 @@ func (c *clusters) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		c.assumeRole(w, r)
 	case r.URL.Path == fleetPath || r.URL.Path == fleetHistoryPath:
 		c.serveFleet(w, r)
+	case r.URL.Path == nodesPath || strings.HasPrefix(r.URL.Path, nodesPath+"/"):
+		c.serveNodes(w, r)
+	case c.capacity != nil && (r.URL.Path == capacityPath || strings.HasPrefix(r.URL.Path, capacityPath+"/")):
+		c.capacity.ServeHTTP(w, r)
 	case strings.HasPrefix(r.URL.Path, "/_clusters/"):
 		c.manage(w, r)
 	case strings.HasPrefix(r.URL.Path, "/dp/"):
@@ -277,6 +314,9 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 	}
 	if sub == "machines" || strings.HasPrefix(sub, "machines/") {
 		c.serveMachines(w, r, dp, strings.TrimPrefix(sub, "machines"))
+		return
+	} else if sub == "memory" {
+		c.setMemory(w, r, dp)
 		return
 	} else if sub == "suspend" || sub == "upgrade" || sub == "wake" {
 		if r.Method != http.MethodPost {
@@ -340,8 +380,25 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 				out["wake_error_since"] = since.UTC().Format(time.RFC3339)
 			}
 		}
-		if current, ok := c.onCurrentTemplate(r.Context(), ref, coreTemplate); ok {
-			out["current"] = current
+		if c.workers != nil {
+			if a, err := c.workers.actors.Actor(r.Context(), ref); err == nil {
+				if current, memory, ok := c.coreTemplateState(r.Context(), dp, a); ok {
+					out["current"] = current
+					if memory != nil {
+						out["memory"] = memory
+					}
+				}
+				if node := a.GetStatus().GetWorkerAssignment().GetNodeName(); node != "" {
+					out["node"] = node
+				}
+				if state == "crashed" { // the keeper is waiting to restart it, or about to
+					crash := a.GetStatus().GetCrash()
+					out["wake_error"] = crashProblem(crash.GetMessage())
+					if t := crash.GetCrashTime(); t != nil {
+						out["wake_error_since"] = t.AsTime().UTC().Format(time.RFC3339)
+					}
+				}
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(out)
@@ -357,33 +414,15 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 		if err := c.keys.DeleteKey(r.Context(), dp); err != nil {
 			slog.Warn("cluster key delete", "dp", dp, "err", err)
 		}
+		if c.state != nil {
+			if err := c.state.Forget(r.Context(), dp); err != nil {
+				slog.Error("state copy delete", "dp", dp, "err", err)
+			}
+		}
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		clusterError(w, http.StatusMethodNotAllowed, "method", "PUT, GET or DELETE")
 	}
-}
-
-// templateNamer says which template a persona's actors belong on (provision.go).
-type templateNamer interface {
-	TemplateName(persona string) (string, error)
-}
-
-// onCurrentTemplate says whether the actor runs its persona's current template, the newest image; ok is false when
-// that can't be told.
-func (c *clusters) onCurrentTemplate(ctx context.Context, ref actorRef, persona string) (current, ok bool) {
-	namer, isNamer := c.g.upgrader.(templateNamer)
-	if c.workers == nil || !isNamer {
-		return false, false
-	}
-	want, err := namer.TemplateName(persona)
-	if err != nil {
-		return false, false
-	}
-	a, err := c.workers.actors.Actor(ctx, ref)
-	if err != nil {
-		return false, false
-	}
-	return a.GetActorTemplate().GetName() == want, true
 }
 
 // suspend puts a Cluster to sleep: its worker hosts, then its core. Asleep already is fine; it wakes on its next use.
@@ -398,10 +437,12 @@ func (c *clusters) suspend(w http.ResponseWriter, r *http.Request, dp string) {
 		return
 	}
 	for _, ref := range refs {
+		suspend := c.workers.actors.Suspend
 		if ref.name != clusterRef(dp).name {
 			c.workers.drop(ref)
+			suspend = c.workers.actors.SuspendAsync
 		}
-		err := c.workers.actors.Suspend(r.Context(), ref)
+		err := suspend(r.Context(), ref)
 		if code := status.Code(err); err != nil && code != codes.FailedPrecondition && code != codes.NotFound {
 			clusterError(w, http.StatusBadGateway, "suspend_failed", err.Error())
 			return
@@ -420,6 +461,30 @@ func (c *clusters) wake(w http.ResponseWriter, r *http.Request, dp string) {
 		return
 	}
 	w.WriteHeader(http.StatusAccepted)
+}
+
+// isUpgrading: this gateway is upgrading the Cluster.
+func (c *clusters) isUpgrading(dp string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.upgrading[dp]
+}
+
+// beginUpgrade claims the Cluster for an upgrade here; false while one runs.
+func (c *clusters) beginUpgrade(dp string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.upgrading[dp] {
+		return false
+	}
+	c.upgrading[dp] = true
+	return true
+}
+
+func (c *clusters) endUpgrade(dp string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.upgrading, dp)
 }
 
 // upgradeTimeout bounds one actor's upgrade: a 24 GiB worker host's snapshot alone takes about 7 minutes.
@@ -448,23 +513,15 @@ func (c *clusters) upgrade(w http.ResponseWriter, r *http.Request, dp string) {
 		clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
 		return
 	}
-	c.mu.Lock()
-	if c.upgrading[dp] {
-		c.mu.Unlock()
+	if !c.beginUpgrade(dp) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-	c.upgrading[dp] = true
-	c.mu.Unlock()
 	core := refs[len(refs)-1]
 	order := append([]actorRef{core}, refs[:len(refs)-1]...)
 	base := context.WithoutCancel(r.Context())
 	go func() {
-		defer func() {
-			c.mu.Lock()
-			delete(c.upgrading, dp)
-			c.mu.Unlock()
-		}()
+		defer c.endUpgrade(dp)
 		for _, ref := range order {
 			persona := workerTemplate
 			if ref == core {
@@ -473,7 +530,7 @@ func (c *clusters) upgrade(w http.ResponseWriter, r *http.Request, dp string) {
 				c.workers.drop(ref)
 			}
 			ctx, cancel := context.WithTimeout(base, upgradeTimeout)
-			err := c.g.upgrader.Upgrade(ctx, ref, persona, opts, func(string) {})
+			err := c.moveToTemplate(ctx, dp, ref, persona, opts)
 			cancel()
 			if err != nil {
 				slog.Error("cluster upgrade", "dp", dp, "actor", ref.name, "err", err)
@@ -598,6 +655,11 @@ func (c *clusters) pushSettings(ctx context.Context, dp, code string) error {
 	if key == nil {
 		return errors.New("no secrets key for this Cluster")
 	}
+	if c.state != nil {
+		if err := c.state.BringBack(ctx, dp, clusterRef(dp)); err != nil {
+			return err
+		}
+	}
 	body := map[string]any{
 		"data_plane":             dp,
 		"control_plane":          c.cloudURL,
@@ -648,11 +710,70 @@ func clusterPath(p string) (dp, rest string, ok bool) {
 	return dp, "/" + rest, true
 }
 
+// withoutToken is a query string less its access_token, everything else as the client wrote it.
+func withoutToken(query string) string {
+	if query == "" {
+		return ""
+	}
+	var keep []string
+	for _, pair := range strings.Split(query, "&") {
+		name, _, _ := strings.Cut(pair, "=")
+		if n, err := url.QueryUnescape(name); err == nil && n == "access_token" {
+			continue
+		}
+		keep = append(keep, pair)
+	}
+	return strings.Join(keep, "&")
+}
+
+// A webview can't set headers on a WebSocket, but it can offer subprotocols: the app offers socketProtocol, which is
+// answered, and socketBearer+<token>, which goes no further than here. Unlike a URL, no access log has them.
+const (
+	socketProtocol = "quark.v1"
+	socketBearer   = "bearer."
+	// socketAuthHeader tells the app this gateway reads the token there. Cores say "core", which an older gateway
+	// passes on although it reads only the URL, so the app goes by "gateway" on a Cluster.
+	socketAuthHeader = "X-Quark-Socket-Auth"
+)
+
+func socketProtocols(h http.Header) []string {
+	var out []string
+	for _, v := range h.Values("Sec-WebSocket-Protocol") {
+		for _, p := range strings.Split(v, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+// withoutSocketAuth drops the app's own subprotocols from h, keeping any others.
+func withoutSocketAuth(h http.Header) {
+	var keep []string
+	for _, p := range socketProtocols(h) {
+		if p != socketProtocol && !strings.HasPrefix(p, socketBearer) {
+			keep = append(keep, p)
+		}
+	}
+	h.Del("Sec-WebSocket-Protocol")
+	if len(keep) > 0 {
+		h.Set("Sec-WebSocket-Protocol", strings.Join(keep, ", "))
+	}
+}
+
+// requestToken is the token on a request. Only a WebSocket may carry it outside Authorization: as a subprotocol, or
+// from apps older than that in its URL.
 func requestToken(r *http.Request) string {
 	if t, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
 		return strings.TrimSpace(t)
 	}
 	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		for _, p := range socketProtocols(r.Header) {
+			if t, ok := strings.CutPrefix(p, socketBearer); ok {
+				return t
+			}
+		}
 		return r.URL.Query().Get("access_token")
 	}
 	return ""
@@ -668,6 +789,16 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, r.URL.Path+"/", http.StatusMovedPermanently)
 		return
 	}
+	// The desktop app calls a Cluster from its own origin (tauri://localhost and the like). Its CORS preflight carries
+	// no token, so it is answered here, and so are this gateway's own errors (401, asleep, waking), which the app must
+	// read. The core's answers carry quarkd's own CORS headers.
+	if origin := appOrigin(r); origin != "" {
+		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+			appPreflight(w, origin)
+			return
+		}
+		appCORS(w, origin)
+	}
 	if rest == "/code" || strings.HasPrefix(rest, "/code/") { // a core runs no editor (workspace-entrypoint)
 		clusterError(w, http.StatusNotFound, "not_found", "no such path")
 		return
@@ -677,7 +808,9 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := requestToken(r)
-	if token == "" {
+	// The desktop app always sends its bearer token; from its origins the session cookie counts for nothing, so the
+	// core can let those origins in without letting in an ambient credential.
+	if token == "" && appOrigin(r) == "" {
 		if ck, err := r.Cookie(sessionCookie); err == nil && ck.Value != "" {
 			token, _ = c.sessions.token(r.Context(), ck.Value, dp)
 		}
@@ -694,11 +827,20 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		c.seen(w, r, dp)
 		return
 	}
+	arrived := time.Now()
+	if !c.hold(w, r, dp, rest) {
+		return
+	}
 	ref := clusterRef(dp)
 	// Asleep stays asleep for an open tab's own traffic (its polls and reconnects), so the idle controller can put a
 	// Cluster to sleep under it: only a page load or a request that asks (X-Quark-Wake: 1, the app's Resume) wakes it.
 	page := wantsPage(r)
-	ok, asleep, wk := c.g.check(r.Context(), ref, page || r.Header.Get(wakeHeader) == "1")
+	mayWake := page || r.Header.Get(wakeHeader) == "1"
+	ok, asleep, wk := c.g.check(r.Context(), ref, mayWake)
+	// The actor of a Cluster that another request is waking runs before quarkd in it answers, so running is not enough.
+	if wait := preferredWait(r); wait > 0 && mayWake && !page && !(ok && c.answers(r.Context(), dp, ref)) {
+		wk, ok = c.waitAwake(r.Context(), dp, ref, wait-time.Since(arrived), wk)
+	}
 	if asleep {
 		w.Header().Set(asleepHeader, "1")
 		w.Header().Set("Cache-Control", "no-store")
@@ -724,11 +866,163 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 	ctx := context.WithValue(r.Context(), actorKey{}, ref)
 	ctx = context.WithValue(ctx, dataPlaneKey{}, dp)
 	ctx = context.WithValue(ctx, prefixKey{}, "/dp/"+dp)
+	if slices.Contains(socketProtocols(r.Header), socketProtocol) {
+		ctx = context.WithValue(ctx, socketProtocolKey{}, true)
+	}
 	r2 := r.Clone(ctx)
 	r2.URL.Path = rest
 	r2.URL.RawPath = ""
 	r2.Header.Set("Authorization", "Bearer "+token)
+	// quarkd sets its own CORS headers; two Access-Control-Allow-Origin values would make the browser refuse both.
+	for _, h := range appCORSHeaders {
+		w.Header().Del(h)
+	}
 	c.proxy.ServeHTTP(w, r2)
+}
+
+// savingHeader is on a 503 for a request that went no further than here, because the Cluster is being paused for a
+// snapshot (keeper.go): the app sends it again by itself (app/src/api/client.ts).
+const savingHeader = "X-Quark-Saving"
+
+// holdFor is how long a request waits here for the end of a pause: well under the 60 s that CloudFront and browsers give
+// an answer. A pause takes seconds; past this the app does the waiting.
+var holdFor = 20 * time.Second
+
+const holdPoll = 250 * time.Millisecond
+
+// hold keeps a request here while its Cluster is being paused for a snapshot, so that it is neither lost nor answered
+// with an error, and is true when it may go on. The app's health check is answered at once: that is how it learns of the
+// pause.
+func (c *clusters) hold(w http.ResponseWriter, r *http.Request, dp, rest string) bool {
+	if c.pauses == nil {
+		return true
+	}
+	for until := time.Now().Add(holdFor); c.pauses.Pausing(r.Context(), dp); {
+		if rest == "/v1/health" || time.Now().After(until) {
+			saving(w, r)
+			return false
+		}
+		select {
+		case <-r.Context().Done():
+			return false
+		case <-time.After(holdPoll):
+		}
+	}
+	return true
+}
+
+func saving(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set(savingHeader, "1")
+	w.Header().Set("Retry-After", "1")
+	w.Header().Set("Cache-Control", "no-store")
+	if wantsPage(r) {
+		wakingPage(w, wake{})
+		return
+	}
+	clusterError(w, http.StatusServiceUnavailable, "saving", "Quark is saving a snapshot. This wasn't sent; try again in a moment.")
+}
+
+// maxWait is the longest a request asks to be held while its Cluster wakes: CloudFront drops one that is silent for 60 s.
+const maxWait = 50 * time.Second
+
+// wakePoll is how often a held request looks whether its Cluster is up yet.
+var wakePoll = 500 * time.Millisecond
+
+// preferredWait is how long the client asks to be held (RFC 7240 `Prefer: wait=<seconds>`), at most maxWait; 0 when it
+// doesn't ask.
+func preferredWait(r *http.Request) time.Duration {
+	for _, line := range r.Header.Values("Prefer") {
+		for _, p := range strings.FieldsFunc(line, func(c rune) bool { return c == ',' || c == ';' }) {
+			name, value, _ := strings.Cut(strings.TrimSpace(p), "=")
+			if !strings.EqualFold(strings.TrimSpace(name), "wait") {
+				continue
+			}
+			if n, err := strconv.Atoi(strings.Trim(strings.TrimSpace(value), `"`)); err == nil && n > 0 {
+				return time.Duration(min(n, int(maxWait/time.Second))) * time.Second
+			}
+		}
+	}
+	return 0
+}
+
+// waitAwake holds a request that asks to wake its Cluster (X-Quark-Wake: 1) and to wait for it (Prefer: wait), until
+// Quark there answers or the wait is over. A phone answering from its lock screen gets seconds from iOS, too few to poll
+// for the wake itself, so it hands over one request and this holds it. wk is the wake already under way.
+func (c *clusters) waitAwake(ctx context.Context, dp string, ref actorRef, wait time.Duration, wk wake) (wake, bool) {
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	for {
+		select {
+		case <-ctx.Done():
+			return wk, false
+		case <-time.After(wakePoll):
+		}
+		if c.pauses != nil && c.pauses.Pausing(ctx, dp) {
+			continue // the keeper resumes it
+		}
+		var ok bool
+		if ok, wk = c.g.awake(ctx, ref); ok && c.answers(ctx, dp, ref) {
+			return wk, true
+		}
+	}
+}
+
+// answers is whether quarkd in a Cluster is up: a resumed actor runs before it is, and a request sent then is lost to a
+// 502. A core that waits for its settings gets them, as a proxied 502 would see to.
+func (c *clusters) answers(ctx context.Context, dp string, ref actorRef) bool {
+	c.syncEgress(dp)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	u := url.URL{Scheme: "http", Host: upstreamHost(ref.atespace, ref.name, c.g.actorPort), Path: "/v1/health"}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return false
+	}
+	resp, err := c.proxy.Transport.RoundTrip(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode == http.StatusBadGateway {
+		go c.repush(dp)
+	}
+	// Any answer of quarkd's own will do: without a token that is a 401.
+	return resp.StatusCode < 500
+}
+
+// appOrigins are the desktop app's origins, as quarkd allows them (crates/quarkd/src/api/mod.rs APP_ORIGINS).
+var appOrigins = map[string]bool{
+	"tauri://localhost":      true,
+	"http://tauri.localhost": true,
+	"http://localhost:1420":  true,
+	"http://127.0.0.1:1420":  true,
+}
+
+var appCORSHeaders = []string{"Access-Control-Allow-Origin", "Access-Control-Expose-Headers", "Vary", socketAuthHeader}
+
+// appOrigin is the request's Origin when it is the desktop app's, else "".
+func appOrigin(r *http.Request) string {
+	if o := r.Header.Get("Origin"); appOrigins[o] {
+		return o
+	}
+	return ""
+}
+
+func appCORS(w http.ResponseWriter, origin string) {
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+	w.Header().Set("Access-Control-Expose-Headers", asleepHeader+", "+wakeHeaderErr+", "+savingHeader+", Retry-After, "+socketAuthHeader)
+	w.Header().Set(socketAuthHeader, "gateway")
+	w.Header().Set("Vary", "Origin")
+}
+
+// appPreflight answers the desktop app's CORS preflight with what quarkd allows.
+func appPreflight(w http.ResponseWriter, origin string) {
+	appCORS(w, origin)
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE")
+	w.Header().Set("Access-Control-Allow-Headers", "content-type, accept, authorization, idempotency-key, prefer, x-quark-wake")
+	w.Header().Set("Access-Control-Max-Age", "600")
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // seen answers activePath: it records the time (throttled) and never touches the actor.
@@ -769,7 +1063,14 @@ func (c *clusters) serveHook(w http.ResponseWriter, r *http.Request, dp, rest st
 	ctx, cancel := context.WithTimeout(r.Context(), hookWait)
 	defer cancel()
 	for {
-		ok, wk := c.g.awake(ctx, ref)
+		var ok, asleep bool
+		var wk wake
+		if c.pauses == nil || !c.pauses.Pausing(ctx, dp) { // else the keeper resumes it
+			ok, asleep, wk = c.g.check(ctx, ref, false) // a crashed core is the keeper's: webhooks don't restart it
+		}
+		if asleep {
+			ok, wk = c.g.awake(ctx, ref)
+		}
 		if ok {
 			break
 		}
@@ -810,12 +1111,24 @@ var errCoreStarting = errors.New("quark is starting")
 // than reloads) can say so.
 const wakeHeaderErr = "X-Quark-Wake-Error"
 
-// wakeProblem is a failed wake as people read it: a full Quark Cluster says so (it wakes once another runtime sleeps).
+// noRoomProblem is a full Quark Cluster as people read it. Where workers are autoscaled (autoscale.go) another machine
+// may be on its way.
+const noRoomProblem = "The Quark Cluster has no room for it right now: other runtimes are awake. It keeps trying, and wakes as soon as a machine is added, which takes a few minutes, or another runtime goes to sleep."
+
+// wakeProblem is a failed wake as people read it.
 func wakeProblem(err error) string {
 	if status.Code(err) == codes.ResourceExhausted {
-		return "The Quark Cluster has no room for it right now: other runtimes are awake. It keeps trying, and wakes as soon as one goes to sleep."
+		return noRoomProblem
 	}
 	return "The last try failed (" + shortErr(err) + "). Trying again."
+}
+
+// crashProblem is a crashed core as admins read it.
+func crashProblem(message string) string {
+	if message != "" {
+		message = " (" + shortErr(errors.New(message)) + ")"
+	}
+	return "It stopped unexpectedly" + message + ". Quark restarts it from its last snapshot, and waits longer each time it stops again."
 }
 
 // wakeFailure is the error of the last wake of ref when it failed within the last minute, else "", with when its

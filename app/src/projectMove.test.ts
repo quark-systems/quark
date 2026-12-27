@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { api } from "./api";
 import type { Connection } from "./connections";
 import { movedAsSplit, moveTargets, targetOf, unfinished } from "./projectMove";
 
@@ -7,7 +8,18 @@ const conn = (over: Partial<Connection>): Connection => ({
   cluster: "dp_1", last_used: "", ...over,
 });
 
+afterEach(() => vi.unstubAllGlobals());
+
 describe("moving a project", () => {
+  it("reads a move that took long: spaces first, then the report or the error", async () => {
+    const answer = (body: string) => vi.stubGlobal("fetch", vi.fn(async () =>
+      new Response(body, { status: 200, headers: { "content-type": "application/json" } })));
+    answer(`    ${JSON.stringify({ import: { targets: [] } })}`);
+    expect(await api.moveProject("p", "u", "t")).toEqual({ import: { targets: [] } });
+    answer(`    ${JSON.stringify({ error: { code: "bad_gateway", message: "the Cluster refused the import" } })}`);
+    await expect(api.moveProject("p", "u", "t")).rejects.toThrow("the Cluster refused the import");
+  });
+
   it("offers only signed-in Clusters, latest first", () => {
     const list = [
       conn({ id: "a", last_used: "2026-12-01" }),

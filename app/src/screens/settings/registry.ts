@@ -64,7 +64,9 @@ export const SETTINGS: SettingDef[] = [
   { id: "delivery", group: "merging", title: "Delivery", help: "Chosen when the project was created.", keywords: "gated direct pull request pr" },
   { id: "gates", group: "merging", title: "Verification gates", help: "What each source must pass before its pull request merges. The coordinator keeps them; ask it for a change.", keywords: "checks journeys tests ci verify project.yaml" },
   { id: "holdout", group: "merging", title: "Holdout tests", help: "Hidden tests under holdout/<source> that run before a pull request can merge.", keywords: "hidden tests verify holdout", commits: true },
+  { id: "review-loop", group: "merging", title: "Review loop", help: "On each push to a worker's pull request, Quark runs the verification gates, has another agent review the change and one use the app, reports on the pull request and sends failures back to the worker, or asks you when they keep coming. Every push uses machine time and tokens.", keywords: "review reviewer findings verify verifier driver use app fix rounds draft push report comment status automatic escalate ask decision", commits: true },
   { id: "merge-when-green", group: "merging", title: "Merge pull requests when checks pass", help: "The coordinator merges this project's pull requests as soon as they are green.", keywords: "auto merge automerge merging standing approval green" },
+  { id: "recheck-before-merge", group: "merging", title: "Re-check before a merge", help: "When main has moved on since a pull request was finished, whether Quark checks it again before merging it.", keywords: "recheck re-check merge main behind stale files changelog checks" },
   { id: "merge-targets", group: "merging", title: "Merge into the base branch", help: "Per repository: pull requests based on an integration or release branch merge there, not only into the default branch.", keywords: "merging branches release integration targets stacked" },
 
   { id: "away", group: "notifications", title: "What reaches you while away or quiet", help: "For each kind of event: wake the coordinator, tell you now, add it to the digest, or hold it for your return.", keywords: "notifications notify alerts afk quiet away posture policy digest interval" },
@@ -72,6 +74,9 @@ export const SETTINGS: SettingDef[] = [
 
   { id: "hide", group: "lifecycle", title: "Hide from lists", help: "Leaves it out of the left list, All projects, decisions, the PR center and the palette. It keeps running.", keywords: "visibility hidden" },
   { id: "where-it-runs", group: "lifecycle", title: "Where this project runs", help: "Local, or your Cluster on Quark Cloud. Moving it sends its settings, issues, memory and decisions there and freezes this copy. Sign-ins stay here.", keywords: "move migrate cloud cluster local transfer export" },
+  { id: "split", group: "lifecycle", title: "Split into teams", help: "Divide this project into teams that work under it. It stays where it runs; moving it is separate.", keywords: "split divide teams program office restructure refactor" },
+  { id: "transfer", group: "lifecycle", title: "Hand work to another project", help: "Give chosen issues, memories, decisions or library files to a project that exists.", keywords: "transfer hand over give issues memories project restructure refactor" },
+  { id: "merge", group: "lifecycle", title: "Merge into another project", help: "Give another project everything here, then archive this one.", keywords: "merge combine fold join project restructure refactor" },
   { id: "archive", group: "lifecycle", title: "Archive or delete", help: "Archive stops its coordinator and workers and keeps everything. Delete removes what Quark keeps for it.", keywords: "stop pause remove destroy delete archive" },
 ];
 

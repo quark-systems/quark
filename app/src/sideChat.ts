@@ -130,3 +130,42 @@ export function parseBriefMessage(text: string): BriefLine | null {
   }
   return out.ask ? out : null;
 }
+
+const BRIEF_HEAD = /^(?:Brief|Update) from side chat sc[_-][\w-]+ ".*"(?: about .*)? \[(?:Do this|For context|Remember|Needs a decision)\]$/gm;
+
+/** A coordinator message with briefs attached: what the person typed, the briefs after it, and the text those came as. */
+export function splitBriefs(text: string): { body: string; briefs: BriefLine[]; tail: string } {
+  const at = [...text.matchAll(BRIEF_HEAD)].map((m) => m.index);
+  const parts = at.map((from, i) => parseBriefMessage(text.slice(from, at[i + 1]).trimEnd()));
+  if (!parts.length || parts.some((p) => !p)) return { body: text, briefs: [], tail: "" };
+  return { body: text.slice(0, at[0]).trimEnd(), briefs: parts as BriefLine[], tail: text.slice(at[0]) };
+}
+
+/** The `@` word being typed at the caret: where it starts and what follows it, or null. Titles hold spaces, so the query may too. */
+export function mentionAt(text: string, caret: number): { start: number; query: string } | null {
+  const before = text.slice(0, caret);
+  const start = before.lastIndexOf("@");
+  if (start < 0 || (start > 0 && !/[\s(]/.test(before[start - 1]))) return null;
+  const query = before.slice(start + 1);
+  return /^\s|\n/.test(query) || query.length > 60 ? null : { start, query };
+}
+
+/** What attaching `c` to a message does, for the `@` list. */
+export function briefNote(c: Pick<SideChat, "brief_sent_at" | "answers_since_brief">, when: (at: string) => string): string {
+  if (!c.brief_sent_at) return "No brief yet · one is drafted when you attach it";
+  const n = c.answers_since_brief ?? 0;
+  return `Brief sent ${when(c.brief_sent_at)} · ${n ? `${n} new ${n === 1 ? "answer" : "answers"}, an update is drafted` : "up to date"}`;
+}
+
+/**
+ * The brief to attach from a side chat, when it needs no drafting: an unsent draft, or the last one
+ * sent, as long as the chat has not answered since it was drafted. Null when one has to be drafted.
+ */
+export function briefToAttach(d: { messages: SideChatMessage[]; briefs: SideChatBrief[] }): SideChatBrief | null {
+  const answered = d.messages.filter((m) => m.role === "assistant").at(-1)?.created_at ?? "";
+  const draft = d.briefs.filter((b) => b.state === "draft").at(-1);
+  if (draft && draft.created_at >= answered) return draft;
+  const sent = d.briefs.filter((b) => b.sent_at && (b.state === "queued" || b.state === "delivered"))
+    .sort((a, b) => a.created_at.localeCompare(b.created_at)).at(-1);
+  return sent && sent.created_at >= answered ? sent : null;
+}

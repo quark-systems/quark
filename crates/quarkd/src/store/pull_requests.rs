@@ -10,9 +10,10 @@ use std::collections::HashSet;
 use base64::Engine as _;
 use quark_systems::{
     Check, CheckStatus, CheckUpdated, ChecksState, CommentUpdated, DiffSide, EventType, Evidence,
-    Mergeability, PrComment, PrCommentKind, PrConversation, PrConversationEntry, PrEntryKind,
-    PrThread, PullRequest, PullRequestState, Review, ReviewDecision, ReviewState, ReviewUpdated,
-    TranscriptEntry, TranscriptRole,
+    MergeWait, MergeWaitKind, Mergeability, PrComment, PrCommentKind, PrConversation,
+    PrConversationEntry, PrEntryKind, PrThread, PullRequest, PullRequestRemoved, PullRequestState,
+    Review, ReviewDecision, ReviewState, ReviewUpdated, Task, TaskState, TranscriptEntry,
+    TranscriptRole,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::de::DeserializeOwned;
@@ -42,6 +43,22 @@ pub struct PrOwner {
     pub pull_request: PullRequest,
     /// The owning task's engine coordinates; `None` when no task owns it.
     pub task: Option<TaskTarget>,
+}
+
+/// What the store knows about telling the engine of a merge, from
+/// [`Store::merge_tell_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergeTellState {
+    /// Told already, in the `landed` state it is in now.
+    pub told: bool,
+    /// Told in the other `landed` state, when one was recorded.
+    pub other: Option<bool>,
+    /// The pull request had already merged when the hold rules arrived.
+    pub pre_feature: bool,
+    /// The task has another pull request the forge has read and still
+    /// shows open or in draft. A pull request never read from the forge
+    /// does not count; it may not exist at all.
+    pub has_open_sibling: bool,
 }
 
 /// A merged pull request the Project's coordinator opened itself and has
@@ -154,7 +171,10 @@ pub(super) const LANDED: &str = landed_sql!();
 /// a pull request it named mid-task can merge before the rest of its work
 /// is done; its `done` puts it in review, and it lands from there.
 pub(super) const TASK_LANDED: &str = concat!(
-    "(tasks.state NOT IN ('running', 'needs_decision') AND EXISTS (SELECT 1 FROM task_pull_requests tp JOIN pull_requests pr
+    "(tasks.state NOT IN ('running', 'needs_decision') AND NOT EXISTS (SELECT 1 FROM task_pull_requests tp JOIN pull_requests pr
+        ON pr.project_id = tasks.project_id AND pr.url = tp.url
+        WHERE tp.task_id = tasks.id AND pr.leftovers IS NOT NULL AND pr.leftovers <> '')
+      AND EXISTS (SELECT 1 FROM task_pull_requests tp JOIN pull_requests pr
         ON pr.project_id = tasks.project_id AND pr.url = tp.url
         WHERE tp.task_id = tasks.id AND ",
     landed_sql!(),
@@ -239,12 +259,13 @@ pub struct Retarget {
 const PR_COLUMNS: &str = "id, project_id, task_id, url, provider, repo, number, title, author, \
     state, head_ref, base_ref, head_sha, mergeable, checks_state, review_decision, additions, \
     deletions, changed_files, opened_at, updated_at, merged_at, closed_at, synced_at, sync_error, \
-    evidence, body";
+    evidence, body, missing";
 
 impl Store {
     /// Records a pull request row for every task that reports one, links it
     /// to its task, and returns the pull requests worth reading from the
-    /// forge: every one that is not merged or closed, or was never read.
+    /// forge: every one that is not merged or closed, was never read, or is
+    /// missing (its number may be given to a pull request later).
     pub fn ensure_pull_requests(&self) -> Result<Vec<PrSyncTarget>> {
         self.write(|tx, events| {
             let sources: Vec<(String, String, String)> = {
@@ -306,7 +327,7 @@ impl Store {
             }
             let mut stmt = tx.prepare(
                 "SELECT id, project_id, url, state, synced_at IS NULL FROM pull_requests
-                 WHERE state IN ('open', 'draft') OR synced_at IS NULL
+                 WHERE state IN ('open', 'draft') OR synced_at IS NULL OR missing = 1
                  ORDER BY created_at, id",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -335,7 +356,7 @@ impl Store {
                      base_ref = ?6, head_sha = ?7, mergeable = ?8, checks_state = ?9,
                      review_decision = ?10, additions = ?11, deletions = ?12,
                      changed_files = ?13, opened_at = ?14, updated_at = ?15, merged_at = ?16,
-                     closed_at = ?17, synced_at = ?18, sync_error = NULL, body = ?19,
+                     closed_at = ?17, synced_at = ?18, sync_error = NULL, missing = 0, body = ?19,
                      default_branch = COALESCE(?20, default_branch)
                  WHERE id = ?1",
                 params![
@@ -455,6 +476,47 @@ impl Store {
                 apply_comments(tx, events, &old, comments)?;
             }
 
+            // A wait belongs to one open head: it goes when the pull
+            // request merges or closes, or when its head moves. A
+            // brought-up-to-date wait is decided by the stored
+            // commits: at the new commit it keeps while checks are
+            // pending or none have started and goes once they end;
+            // still at the commit it was rebased from, it keeps;
+            // any other commit, it goes.
+            if pr.state.is_final() {
+                tx.execute(
+                    "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1",
+                    [id],
+                )?;
+            } else {
+                let wait: Option<(String, Option<String>, Option<String>)> = tx
+                    .query_row(
+                        "SELECT kind, head_sha, from_sha FROM pr_merge_waits WHERE pull_request_id = ?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let drop = match &wait {
+                    None => pr.head_sha != old.head_sha,
+                    Some((kind, stored, from)) if kind == "brought_up_to_date" => {
+                        if pr.head_sha.as_deref() == Some(stored.as_deref().unwrap_or("")) {
+                            !matches!(
+                                pr.checks_state(),
+                                ChecksState::Pending | ChecksState::None
+                            )
+                        } else {
+                            pr.head_sha.as_deref() != from.as_deref()
+                        }
+                    }
+                    Some(_) => pr.head_sha != old.head_sha,
+                };
+                if drop {
+                    tx.execute(
+                        "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1",
+                        [id],
+                    )?;
+                }
+            }
             let new = get_pr(tx, id)?;
             // A merge finishes the task that opened the pull request once
             // every other pull request it opened landed too (or was closed).
@@ -468,7 +530,11 @@ impl Store {
                             task_from_row,
                         )
                         .optional()?;
-                    if let Some(task) = task {
+                    // An InReview task waits for `finish_landed`: the PR
+                    // center marks leftovers (unanswered messages, unpushed
+                    // commits) between the sync and that call, and a task
+                    // with leftovers must not be finished here.
+                    if let Some(task) = task.filter(|t| t.state != TaskState::InReview) {
                         finish_task(tx, events, &task)?;
                     }
                 }
@@ -506,6 +572,133 @@ impl Store {
         })
     }
 
+    /// Records that the forge has no such pull request. The first time only
+    /// the reason is kept, since a forge can lag behind a pull request just
+    /// opened; when the next read says so too it is marked `missing` and
+    /// closed, so it stops holding its tasks in review. A later read that
+    /// finds it undoes this.
+    pub fn set_pr_missing(&self, id: &str, error: &str) -> Result<()> {
+        self.write(|tx, events| {
+            let changed = tx.execute(
+                "UPDATE pull_requests SET missing = 1, state = 'closed'
+                 WHERE id = ?1 AND sync_error = ?2 AND missing = 0 AND state <> 'merged'",
+                params![id, error],
+            )? + tx.execute(
+                "UPDATE pull_requests SET sync_error = ?2 WHERE id = ?1 AND sync_error IS NOT ?2",
+                params![id, error],
+            )?;
+            if changed > 0 {
+                emit_pr(tx, events, id)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A pull request with every task that names it, its owner included.
+    pub fn pull_request_tasks(&self, id: &str) -> Result<(PullRequest, Vec<TaskTarget>)> {
+        self.read(|c| {
+            let pr = get_pr(c, id)?;
+            let mut stmt = c.prepare(
+                "SELECT t.project_id, t.engine_id, p.workspace_path
+                 FROM tasks t JOIN projects p ON p.id = t.project_id
+                 WHERE t.id = ?1 OR (t.project_id = ?2 AND EXISTS (
+                     SELECT 1 FROM task_pull_requests tp WHERE tp.task_id = t.id AND tp.url = ?3))
+                 ORDER BY t.created_at, t.id",
+            )?;
+            let tasks = stmt
+                .query_map(params![pr.task_id, pr.project_id, pr.url], |r| {
+                    Ok(TaskTarget {
+                        project_id: r.get(0)?,
+                        engine_id: r.get(1)?,
+                        workspace_path: r.get(2)?,
+                    })
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok((pr, tasks))
+        })
+    }
+
+    /// The Project's pull request at `url`.
+    pub fn pull_request_by_url(&self, project_id: &str, url: &str) -> Result<PullRequest> {
+        self.read(|c| {
+            let id: String = c
+                .query_row(
+                    "SELECT id FROM pull_requests WHERE project_id = ?1 AND url = ?2",
+                    params![project_id, url],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(StoreError::NotFound)?;
+            get_pr(c, &id)
+        })
+    }
+
+    /// Takes a pull request out of the PR center and off every task that
+    /// names it, for good: those tasks naming it again does not bring it
+    /// back. Nothing changes on the forge. Emits `pr.removed`, and
+    /// `task.state_changed` for each task whose own link it was.
+    pub fn remove_pull_request(&self, id: &str) -> Result<()> {
+        self.write(|tx, events| {
+            let pr = get_pr(tx, id)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO removed_task_pull_requests (task_id, url, removed_at)
+                 SELECT t.id, ?2, ?4 FROM tasks t
+                 WHERE t.id = ?3 OR (t.project_id = ?1 AND EXISTS (
+                     SELECT 1 FROM task_pull_requests tp WHERE tp.task_id = t.id AND tp.url = ?2))",
+                params![pr.project_id, pr.url, pr.task_id, now_rfc3339()],
+            )?;
+            tx.execute(
+                "DELETE FROM task_pull_requests WHERE url = ?2
+                   AND task_id IN (SELECT id FROM tasks WHERE project_id = ?1)",
+                params![pr.project_id, pr.url],
+            )?;
+            tx.execute(
+                "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1",
+                [id],
+            )?;
+            tx.execute("DELETE FROM pull_requests WHERE id = ?1", [id])?;
+            let linked: Vec<Task> = {
+                let mut stmt = tx.prepare(&format!(
+                    "{TASK_SELECT} WHERE project_id = ?1 AND pull_request_url = ?2"
+                ))?;
+                let rows = stmt.query_map(params![pr.project_id, pr.url], task_from_row)?;
+                rows.collect::<std::result::Result<_, _>>()?
+            };
+            for mut task in linked {
+                task.pull_request_url = tx
+                    .query_row(
+                        "SELECT url FROM task_pull_requests WHERE task_id = ?1
+                         ORDER BY rowid DESC LIMIT 1",
+                        [&task.id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                tx.execute(
+                    "UPDATE tasks SET pull_request_url = ?2 WHERE id = ?1",
+                    params![task.id, task.pull_request_url],
+                )?;
+                append_event(
+                    tx,
+                    events,
+                    Some(&task.project_id),
+                    EventType::TaskStateChanged,
+                    serde_json::json!({ "task": task, "previous_state": task.state }),
+                )?;
+            }
+            append_event(
+                tx,
+                events,
+                Some(&pr.project_id),
+                EventType::PrRemoved,
+                serde_json::to_value(PullRequestRemoved {
+                    pull_request_id: pr.id.clone(),
+                    task_id: pr.task_id.clone(),
+                    url: pr.url.clone(),
+                })?,
+            )
+        })
+    }
+
     /// Records a pull request's gate evidence as the engine reports it.
     /// Artifact ids and URLs are assigned here. Emits `pr.updated` only when
     /// the evidence changed.
@@ -531,6 +724,255 @@ impl Store {
             )?;
             if changed > 0 {
                 emit_pr(tx, events, id)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Records why automatic merging waits on `id`. Emits `pr.updated`
+    /// only when the wait appears or changes. A wait on the same head
+    /// keeps its `since` while it stays in the same epoch (the same
+    /// kind, hold kinds among themselves, or a rate limit in between
+    /// a hold), so the report time counts from when the hold began.
+    /// Whether the coordinator was told of this head is kept apart
+    /// in `pr_merge_wait_reports`, so it survives the wait row going.
+    /// Returns the stored wait and whether the coordinator was
+    /// already told of this head.
+    pub fn set_merge_wait(
+        &self,
+        id: &str,
+        head_sha: Option<&str>,
+        from_sha: Option<&str>,
+        kind: MergeWaitKind,
+        text: &str,
+        until: Option<&str>,
+    ) -> Result<(MergeWait, bool)> {
+        let kind_name = enum_str(&kind)?;
+        self.write(|tx, events| {
+            #[allow(clippy::type_complexity)]
+            let existing: Option<(Option<String>, Option<String>, String, String, Option<String>, String)> = tx
+                .query_row(
+                    "SELECT head_sha, from_sha, kind, text, until, since FROM pr_merge_waits WHERE pull_request_id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()?;
+            let reported = head_sha.is_some_and(|h| {
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pr_merge_wait_reports WHERE pull_request_id = ?1 AND head_sha = ?2)",
+                    params![id, h],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                    != 0
+            });
+            let same_until = match (&existing, until) {
+                (Some((_, _, _, _, old_until, _)), Some(new_until)) => {
+                    old_until.as_deref() == Some(new_until) || until_close(old_until.as_deref(), new_until)
+                }
+                _ => existing.as_ref().is_some_and(|(_, _, _, _, u, _)| u.as_deref() == until),
+            };
+            let unchanged = matches!(&existing, Some((h, _, k, t, _, _))
+                if h.as_deref() == head_sha && k == &kind_name && t == text) && same_until;
+            if unchanged {
+                let (_, _, _, _, _, since) = existing.unwrap();
+                return Ok((
+                    MergeWait {
+                        kind,
+                        text: text.to_string(),
+                        since: Some(since),
+                        until: until.map(str::to_string),
+                        head_sha: head_sha.map(str::to_string),
+                    },
+                    reported,
+                ));
+            }
+            let keep_since = match &existing {
+                Some((h, _, old_kind, _, _, _)) if h.as_deref() == head_sha => {
+                    old_kind == &kind_name
+                        || (is_hold_kind(old_kind) && is_hold_kind(&kind_name))
+                        || (old_kind == "rate_limited" && is_hold_kind(&kind_name))
+                        || (is_hold_kind(old_kind) && kind_name == "rate_limited")
+                        || (old_kind == "brought_up_to_date" && kind_name == "brought_up_to_date")
+                }
+                _ => false,
+            };
+            let since = if keep_since {
+                existing.as_ref().unwrap().5.clone()
+            } else {
+                now_rfc3339()
+            };
+            tx.execute(
+                "INSERT INTO pr_merge_waits (pull_request_id, head_sha, from_sha, kind, text, since, until)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (pull_request_id) DO UPDATE SET head_sha = excluded.head_sha,
+                     from_sha = excluded.from_sha, kind = excluded.kind, text = excluded.text,
+                     since = excluded.since, until = excluded.until",
+                params![id, head_sha, from_sha, kind_name, text, since, until],
+            )?;
+            emit_pr(tx, events, id)?;
+            Ok((
+                MergeWait {
+                    kind,
+                    text: text.to_string(),
+                    since: Some(since),
+                    until: until.map(str::to_string),
+                    head_sha: head_sha.map(str::to_string),
+                },
+                reported,
+            ))
+        })
+    }
+
+    /// The current wait on `id`, if any.
+    pub fn get_merge_wait(&self, id: &str) -> Result<Option<MergeWait>> {
+        self.read(|c| {
+            #[allow(clippy::type_complexity)]
+            let row: Option<(String, String, Option<String>, Option<String>, Option<String>)> = c
+                .query_row(
+                    "SELECT kind, text, since, until, head_sha FROM pr_merge_waits WHERE pull_request_id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            Ok(row.map(|(kind, text, since, until, head_sha)| MergeWait {
+                kind: parse_enum(&kind).unwrap_or(MergeWaitKind::Refused),
+                text,
+                since,
+                until,
+                head_sha,
+            }))
+        })
+    }
+
+    /// Clears a pull request's automatic-merge wait. Emits `pr.updated`
+    /// only when one was recorded.
+    pub fn clear_merge_wait(&self, id: &str) -> Result<bool> {
+        self.write(|tx, events| {
+            let changed = tx.execute(
+                "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1",
+                [id],
+            )?;
+            if changed > 0 {
+                emit_pr(tx, events, id)?;
+            }
+            Ok(changed > 0)
+        })
+    }
+
+    /// Clears a wait only when it is a hold (unanswered message,
+    /// unpushed commits, a check that could not be made, or a host
+    /// that could not be asked). A last-try wait stays until a merge,
+    /// a new head, or a later try that ends differently.
+    pub fn clear_hold_merge_wait(&self, id: &str) -> Result<bool> {
+        self.write(|tx, events| {
+            let changed = tx.execute(
+                "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1 AND kind IN
+                    ('unanswered_message', 'unpushed_commits', 'check_unknown', 'host_unasked')",
+                [id],
+            )?;
+            if changed > 0 {
+                emit_pr(tx, events, id)?;
+            }
+            Ok(changed > 0)
+        })
+    }
+
+    /// Clears the waits of pull requests that are no longer in the
+    /// ready list, emitting `pr.updated` for each. A brought-up-to-
+    /// date wait survives while its checks run; it goes when the
+    /// checks end or the head moves.
+    pub fn clear_stale_merge_waits(&self, ready_ids: &[String]) -> Result<Vec<String>> {
+        self.write(|tx, events| {
+            let mut stmt = tx.prepare(
+                "SELECT w.pull_request_id, w.kind, pr.checks_state, pr.head_sha, w.head_sha, w.from_sha
+                 FROM pr_merge_waits w
+                 JOIN pull_requests pr ON pr.id = w.pull_request_id
+                 WHERE pr.state IN ('open', 'draft')",
+            )?;
+            #[allow(clippy::type_complexity)]
+            let rows: Vec<(String, String, String, Option<String>, Option<String>, Option<String>)> = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            drop(stmt);
+            let mut cleared = Vec::new();
+            for (id, kind, checks, head, stored, from) in rows {
+                if ready_ids.iter().any(|r| r == &id) {
+                    continue;
+                }
+                // A brought-up-to-date wait keeps only at the stored
+                // commits: the new commit while checks are pending or
+                // none have started, or the commit it was rebased from.
+                if kind == "brought_up_to_date"
+                    && ((head == stored && matches!(checks.as_str(), "pending" | "none"))
+                        || head == from)
+                {
+                    continue;
+                }
+                let changed = tx.execute(
+                    "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1",
+                    [&id],
+                )?;
+                if changed > 0 {
+                    emit_pr(tx, events, &id)?;
+                    cleared.push(id);
+                }
+            }
+            Ok(cleared)
+        })
+    }
+
+    /// Clears every automatic-merge wait in a Project, e.g. when its
+    /// standing approval is turned off. Emits `pr.updated` for each.
+    pub fn clear_merge_waits_for_project(&self, project_id: &str) -> Result<Vec<String>> {
+        self.write(|tx, events| {
+            let mut stmt = tx.prepare(
+                "SELECT w.pull_request_id FROM pr_merge_waits w
+                 JOIN pull_requests pr ON pr.id = w.pull_request_id WHERE pr.project_id = ?1",
+            )?;
+            let ids: Vec<String> = stmt
+                .query_map([project_id], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            drop(stmt);
+            for id in &ids {
+                tx.execute(
+                    "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1",
+                    [id],
+                )?;
+                emit_pr(tx, events, id)?;
+            }
+            Ok(ids)
+        })
+    }
+
+    /// Records that the coordinator was told of the wait on `id`,
+    /// for the head the wait names. Kept apart from the wait row,
+    /// so a restart and the wait going do not tell it again.
+    pub fn mark_merge_wait_reported(&self, id: &str) -> Result<()> {
+        self.write(|tx, _| {
+            let head: Option<String> = tx
+                .query_row(
+                    "SELECT head_sha FROM pr_merge_waits WHERE pull_request_id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(head) = head {
+                tx.execute(
+                    "INSERT OR IGNORE INTO pr_merge_wait_reports (pull_request_id, head_sha, reported_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![id, head, now_rfc3339()],
+                )?;
             }
             Ok(())
         })
@@ -605,8 +1047,11 @@ impl Store {
     /// the pull request and one for every other task that reported it (a
     /// review, a rebase, a retarget). The store marks all of those done
     /// when it lands, so the engine must hear of it for each, or their
-    /// workers are never stopped.
-    pub fn merged_with_task(&self) -> Result<Vec<PrOwner>> {
+    /// workers are never stopped. With each, whether everything its task
+    /// waits for has landed: when that turns true after the engine heard of
+    /// the merge (a stray pull request was removed or found missing), it
+    /// must hear again to finish the task.
+    pub fn merged_with_task(&self) -> Result<Vec<(String, PrOwner, bool)>> {
         let pairs: Vec<(String, String)> = self.read(|c| {
             let mut stmt = c.prepare(&format!(
                 "SELECT id, task FROM (
@@ -628,8 +1073,226 @@ impl Store {
         })?;
         pairs
             .iter()
-            .map(|(pr, task)| self.pull_request_for_task(pr, task))
+            .map(|(pr, task)| {
+                let landed = self.read(|c| {
+                    Ok(c.query_row(
+                        &format!(
+                            "SELECT EXISTS (SELECT 1 FROM tasks WHERE id = ?1 AND {TASK_LANDED})"
+                        ),
+                        [task],
+                        |r| r.get(0),
+                    )?)
+                })?;
+                Ok((
+                    task.to_string(),
+                    self.pull_request_for_task(pr, task)?,
+                    landed,
+                ))
+            })
             .collect()
+    }
+
+    /// What the store knows about telling the engine of pull request
+    /// `pr_id` merging for task `task_id`: whether it was told already
+    /// in the `landed` state it is in now, in the other state, or not at
+    /// all; whether the pull request merged before the hold rules; and
+    /// whether the task has another open pull request. The PR center
+    /// uses it to tell each merge once, and once more when the rest of
+    /// the task lands.
+    pub fn merge_tell_state(
+        &self,
+        pr_id: &str,
+        task_id: &str,
+        landed: bool,
+    ) -> Result<MergeTellState> {
+        self.read(|c| {
+            let (told, other, pre_feature) = c
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM merge_tells
+                        WHERE pull_request_id = ?1 AND task_id = ?2 AND landed = ?3),
+                            (SELECT landed FROM merge_tells
+                              WHERE pull_request_id = ?1 AND task_id = ?2 AND landed <> ?3
+                              LIMIT 1),
+                            pr.pre_feature_merged
+                     FROM pull_requests pr WHERE pr.id = ?1",
+                    params![pr_id, task_id, landed as i64],
+                    |r| {
+                        Ok((
+                            r.get::<_, bool>(0)?,
+                            r.get::<_, Option<i64>>(1)?,
+                            r.get::<_, bool>(2)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .unwrap_or((false, None, false));
+            let has_open_sibling = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM task_pull_requests tp
+                    JOIN pull_requests pr ON pr.url = tp.url
+                    WHERE tp.task_id = ?1 AND pr.id <> ?2 AND pr.synced_at IS NOT NULL
+                      AND pr.state IN ('open', 'draft'))",
+                params![task_id, pr_id],
+                |r| r.get(0),
+            )?;
+            Ok(MergeTellState {
+                told,
+                other: other.map(|v| v != 0),
+                pre_feature,
+                has_open_sibling,
+            })
+        })
+    }
+
+    /// Records that the engine was told of pull request `pr_id` merging
+    /// for task `task_id` in the `landed` state it was told in, so
+    /// [`Store::merge_tell_state`] reports it as told.
+    pub fn mark_merge_told_for_task(&self, pr_id: &str, task_id: &str, landed: bool) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "INSERT OR IGNORE INTO merge_tells (pull_request_id, task_id, landed, told_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![pr_id, task_id, landed as i64, now_rfc3339()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Whether the coordinator was told that pull request `pr_id`'s
+    /// worker host could not be asked about unpushed commits.
+    pub fn host_unasked_told(&self, pr_id: &str) -> Result<bool> {
+        self.read(|c| -> Result<bool> {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM host_unasked_tells WHERE pull_request_id = ?1)",
+                [pr_id],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+    }
+
+    /// Records that the coordinator was told pull request `pr_id`'s
+    /// worker host could not be asked, so a restart does not tell it
+    /// again.
+    pub fn mark_host_unasked_told(&self, pr_id: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "INSERT OR IGNORE INTO host_unasked_tells (pull_request_id, told_at)
+                 VALUES (?1, ?2)",
+                params![pr_id, now_rfc3339()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Whether the coordinator was told that pull request `pr_id`'s
+    /// leftovers could not be told about (the `Unknown` give-up), so
+    /// the leftovers are never looked at again. Kept apart from
+    /// `host_unasked_tells`: a host that could not be asked about an
+    /// open pull request says nothing about its leftovers once it
+    /// merges, which must still be looked at.
+    pub fn leftovers_unknown_told(&self, pr_id: &str) -> Result<bool> {
+        self.read(|c| -> Result<bool> {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM leftovers_unknown_tells WHERE pull_request_id = ?1)",
+                [pr_id],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+    }
+
+    /// Records that the coordinator was told pull request `pr_id`'s
+    /// leftovers could not be told about, so a restart does not look
+    /// at them again or report a second time.
+    pub fn mark_leftovers_unknown_told(&self, pr_id: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "INSERT OR IGNORE INTO leftovers_unknown_tells (pull_request_id, told_at)
+                 VALUES (?1, ?2)",
+                params![pr_id, now_rfc3339()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Whether task `task_id` has landed (see [`TASK_LANDED`]).
+    pub fn task_landed(&self, task_id: &str) -> Result<bool> {
+        self.read(|c| {
+            Ok(c.query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM tasks WHERE id = ?1 AND {TASK_LANDED})"),
+                [task_id],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// Records that Quark rebased `url` from `from_sha` to `to_sha` and
+    /// pushed it. Written before the push, so a crash between the two
+    /// cannot lose the fact that Quark did the rebase.
+    pub fn record_pr_rebase(&self, url: &str, from_sha: &str, to_sha: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "INSERT OR IGNORE INTO pr_rebases (pull_request_url, from_sha, to_sha, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![url, from_sha, to_sha, now_rfc3339()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Every head `url` was rebased from, walking the chain back from
+    /// `head_sha`: for A to B to C, a check against C gets [A, B].
+    pub fn rebased_from(&self, url: &str, head_sha: &str) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut out = Vec::new();
+            let mut current = head_sha.to_string();
+            loop {
+                let prev: Option<String> = c
+                    .query_row(
+                        "SELECT from_sha FROM pr_rebases WHERE pull_request_url = ?1 AND to_sha = ?2
+                         ORDER BY recorded_at DESC, rowid DESC LIMIT 1",
+                        params![url, current],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(prev) = prev else { break };
+                if out.contains(&prev) {
+                    break;
+                }
+                out.push(prev.clone());
+                current = prev;
+            }
+            out.reverse();
+            Ok(out)
+        })
+    }
+
+    /// The latest rebase of `url`, as `(from_sha, to_sha)`, when its new
+    /// head is still the pull request's head.
+    pub fn latest_rebase(&self, url: &str, head_sha: &str) -> Result<Option<(String, String)>> {
+        self.read(|c| {
+            let row = c
+                .query_row(
+                    "SELECT from_sha, to_sha FROM pr_rebases WHERE pull_request_url = ?1 AND to_sha = ?2
+                     ORDER BY recorded_at DESC, rowid DESC LIMIT 1",
+                    params![url, head_sha],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            Ok(row)
+        })
+    }
+
+    /// Forgets every telling of pull request `pr_id`, so clearing its
+    /// leftovers tells the engine again, cleanly.
+    pub fn forget_merge_tells(&self, pr_id: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "DELETE FROM merge_tells WHERE pull_request_id = ?1",
+                params![pr_id],
+            )?;
+            Ok(())
+        })
     }
 
     /// A pull request with where `task` lives in the engine.
@@ -703,8 +1366,11 @@ impl Store {
         let ids: Vec<String> = self.read(|c| {
             let mut stmt = c.prepare(
                 "SELECT id FROM pull_requests pr
-                 WHERE state = 'open' AND task_id IS NOT NULL AND sync_error IS NULL
+                 WHERE (state = 'open' OR (state = 'draft' AND EXISTS
+                            (SELECT 1 FROM review_rounds rr WHERE rr.pull_request_id = pr.id)))
+                   AND task_id IS NOT NULL AND sync_error IS NULL
                    AND (mergeable = 'conflicting' OR checks_state = 'failing'
+                        OR checks_state = 'cancelled'
                         OR EXISTS (SELECT 1 FROM reviews r
                             WHERE r.pull_request_id = pr.id
                               AND r.state IN ('changes_requested', 'commented')
@@ -991,6 +1657,66 @@ impl Store {
     }
 
     /// Records that the coordinator was told the pull request merged.
+    /// Every pull request recorded for the task, by URL, for checking
+    /// whether leftover commits landed through a follow-up pull request.
+    pub fn task_pull_requests(&self, task_id: &str) -> Result<Vec<PullRequest>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT pr.id FROM task_pull_requests tp JOIN pull_requests pr
+                   ON pr.url = tp.url
+                 WHERE tp.task_id = ?1 ORDER BY pr.created_at, pr.id",
+            )?;
+            let rows = stmt.query_map([task_id], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(get_pr(c, &row?)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Pull request ids carrying leftovers, for the PR center to clear
+    /// once the leftovers have been made.
+    pub fn leftovers_ids(&self) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id FROM pull_requests WHERE leftovers IS NOT NULL AND leftovers <> '' ORDER BY created_at, id",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            Ok(ids)
+        })
+    }
+
+    /// Clears a pull request's leftovers: the messages were answered and
+    /// the commits landed or were pushed, or the task was cancelled, so
+    /// its task may finish.
+    pub fn clear_merge_left(&self, id: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "UPDATE pull_requests SET leftovers = NULL WHERE id = ?1",
+                params![id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Records what a pull request that landed anyway left behind, so
+    /// [`TASK_LANDED`] does not finish its task. Cleared by
+    /// [`Store::clear_merge_left`] once the leftovers have been made.
+    pub fn mark_merge_left(&self, id: &str, left: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "UPDATE pull_requests SET leftovers = ?2 WHERE id = ?1",
+                params![id, left],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn mark_merge_told(&self, id: &str) -> Result<()> {
         self.write(|tx, _| {
             tx.execute(
@@ -1146,7 +1872,11 @@ pub fn artifact_path(id: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn emit_pr(tx: &Transaction, events: &mut Vec<quark_systems::Event>, id: &str) -> Result<()> {
+pub(super) fn emit_pr(
+    tx: &Transaction,
+    events: &mut Vec<quark_systems::Event>,
+    id: &str,
+) -> Result<()> {
     let pr = get_pr(tx, id)?;
     append_event(
         tx,
@@ -1235,6 +1965,33 @@ fn load_children(c: &Connection, pr: &mut PullRequest) -> Result<()> {
         })
     })?;
     pr.reviews = rows.collect::<std::result::Result<_, _>>()?;
+    pr.rounds = super::review_rounds::rounds_of(c, &pr.id)?;
+    // A wait is only shown for a Project with standing approval on.
+    let standing: bool = c
+        .query_row(
+            "SELECT standing_approval FROM projects WHERE id = ?1",
+            [&pr.project_id],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
+        )
+        .unwrap_or(false);
+    if standing {
+        pr.merge_wait = c
+            .query_row(
+                "SELECT kind, text, since, until, head_sha FROM pr_merge_waits WHERE pull_request_id = ?1",
+                [&pr.id],
+                |r| {
+                    Ok(MergeWait {
+                        kind: parse_enum(&r.get::<_, String>(0)?)
+                            .unwrap_or(MergeWaitKind::Refused),
+                        text: r.get(1)?,
+                        since: r.get(2)?,
+                        until: r.get(3)?,
+                        head_sha: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+    }
     Ok(())
 }
 
@@ -1472,12 +2229,15 @@ fn pr_from_row(r: &Row) -> rusqlite::Result<PullRequest> {
         checks: Vec::new(),
         reviews: Vec::new(),
         evidence: None,
+        rounds: Vec::new(),
         opened_at: r.get(19)?,
         updated_at: r.get(20)?,
         merged_at: r.get(21)?,
         closed_at: r.get(22)?,
         synced_at: r.get(23)?,
         sync_error: r.get(24)?,
+        missing: r.get(27)?,
+        merge_wait: None,
     })
     .map(|mut pr| {
         pr.evidence = r
@@ -1501,7 +2261,31 @@ fn enum_str<T: Serialize>(v: &T) -> Result<String> {
     }
 }
 
-fn parse_enum<T: DeserializeOwned>(s: &str) -> Option<T> {
+/// Hold kinds: waits before any merge try, as opposed to last-try waits.
+fn is_hold_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "unanswered_message" | "unpushed_commits" | "check_unknown" | "host_unasked"
+    )
+}
+
+/// Two `until` times a few seconds apart are the same limit: the
+/// computed time moves by a second from pass to pass and must not
+/// send an event each pass.
+fn until_close(old: Option<&str>, new: &str) -> bool {
+    use time::format_description::well_known::Rfc3339;
+    match (old, time::OffsetDateTime::parse(new, &Rfc3339).ok()) {
+        (Some(o), Some(n)) => {
+            let Some(o) = time::OffsetDateTime::parse(o, &Rfc3339).ok() else {
+                return false;
+            };
+            (n - o).whole_seconds().abs() <= 5
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn parse_enum<T: DeserializeOwned>(s: &str) -> Option<T> {
     serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
 }
 
@@ -1528,12 +2312,39 @@ mod tests {
                 terminal: None,
                 worktree: None,
                 worktree_at: None,
+                agent_session: None,
                 host: None,
                 unhealthy: None,
                 unanswered_since: None,
                 parked_at: None,
+                warnings: Vec::new(),
+                session_ended: false,
             }],
         }
+    }
+
+    #[test]
+    fn rebased_from_walks_the_chain_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quark.db");
+        let url = "https://github.com/o/r/pull/1";
+        {
+            let store = Store::open(&path).unwrap();
+            store.record_pr_rebase(url, "a", "b").unwrap();
+            store.record_pr_rebase(url, "b", "c").unwrap();
+            // A duplicate record changes nothing.
+            store.record_pr_rebase(url, "a", "b").unwrap();
+            assert_eq!(store.rebased_from(url, "c").unwrap(), vec!["a", "b"]);
+            assert_eq!(store.rebased_from(url, "b").unwrap(), vec!["a"]);
+            assert_eq!(store.rebased_from(url, "a").unwrap(), Vec::<String>::new());
+            assert_eq!(
+                store.latest_rebase(url, "c").unwrap(),
+                Some(("b".to_string(), "c".to_string()))
+            );
+        }
+        // Reopened from disk: the chain is still there.
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.rebased_from(url, "c").unwrap(), vec!["a", "b"]);
     }
 
     fn store_with_pr() -> (Store, String) {
@@ -1548,6 +2359,148 @@ mod tests {
             .apply_snapshot(&p.id, &pr_snapshot(TaskState::InReview))
             .unwrap();
         (store, p.id)
+    }
+
+    #[test]
+    fn a_merge_wait_survives_a_restart_unchanged_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quark.db");
+        let (id, since) = {
+            let store = Store::open(&path).unwrap();
+            let p = store
+                .create_project(CreateProject {
+                    name: "Quark".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            store
+                .update_project(
+                    &p.id,
+                    quark_systems::UpdateProject {
+                        standing_approval: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            store
+                .apply_snapshot(&p.id, &pr_snapshot(TaskState::InReview))
+                .unwrap();
+            let pr_id = store.ensure_pull_requests().unwrap()[0].id.clone();
+            let (wait, reported) = store
+                .set_merge_wait(
+                    &pr_id,
+                    Some("h1"),
+                    None,
+                    MergeWaitKind::UnpushedCommits,
+                    "Automatic merging is waiting: unpushed commits.",
+                    None,
+                )
+                .unwrap();
+            assert!(!reported);
+            let since = wait.since.clone().unwrap();
+            // The same wait again keeps its start and does not re-report.
+            let (again, _) = store
+                .set_merge_wait(
+                    &pr_id,
+                    Some("h1"),
+                    None,
+                    MergeWaitKind::UnpushedCommits,
+                    "Automatic merging is waiting: unpushed commits.",
+                    None,
+                )
+                .unwrap();
+            assert_eq!(again.since, Some(since.clone()));
+            (pr_id, since)
+        };
+        // Reopened from disk: the wait, with its start, is still there.
+        let store = Store::open(&path).unwrap();
+        let pr = store.get_pull_request(&id).unwrap();
+        assert_eq!(
+            pr.merge_wait.as_ref().unwrap().kind,
+            MergeWaitKind::UnpushedCommits
+        );
+        assert_eq!(pr.merge_wait.as_ref().unwrap().since, Some(since));
+        assert!(store.clear_merge_wait(&id).unwrap());
+        assert!(store.get_pull_request(&id).unwrap().merge_wait.is_none());
+        assert!(!store.clear_merge_wait(&id).unwrap());
+    }
+
+    #[test]
+    fn a_rate_limit_between_hold_reports_keeps_the_start_and_report() {
+        let (store, project_id) = store_with_pr();
+        store
+            .update_project(
+                &project_id,
+                quark_systems::UpdateProject {
+                    standing_approval: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let pr_id = store.ensure_pull_requests().unwrap()[0].id.clone();
+        let (wait, reported) = store
+            .set_merge_wait(
+                &pr_id,
+                Some("h1"),
+                None,
+                MergeWaitKind::UnansweredMessage,
+                "a message is unanswered",
+                None,
+            )
+            .unwrap();
+        assert!(!reported);
+        let since = wait.since.clone().unwrap();
+        store.mark_merge_wait_reported(&pr_id).unwrap();
+        // A rate limit overwrites the kind, then the hold returns.
+        let _ = store.set_merge_wait(
+            &pr_id,
+            Some("h1"),
+            None,
+            MergeWaitKind::RateLimited,
+            "GitHub is limiting requests",
+            Some("2027-01-01T00:00:00Z"),
+        );
+        let (wait, reported) = store
+            .set_merge_wait(
+                &pr_id,
+                Some("h1"),
+                None,
+                MergeWaitKind::UnansweredMessage,
+                "a second message is unanswered",
+                None,
+            )
+            .unwrap();
+        assert!(reported, "the coordinator was already told of this head");
+        assert_eq!(wait.since, Some(since));
+    }
+
+    #[test]
+    fn a_told_mark_survives_the_wait_row_going() {
+        let (store, _project_id) = store_with_pr();
+        let pr_id = store.ensure_pull_requests().unwrap()[0].id.clone();
+        let _ = store.set_merge_wait(
+            &pr_id,
+            Some("h1"),
+            None,
+            MergeWaitKind::UnansweredMessage,
+            "a message is unanswered",
+            None,
+        );
+        store.mark_merge_wait_reported(&pr_id).unwrap();
+        assert!(store.clear_merge_wait(&pr_id).unwrap());
+        // The checks ran again on the same commit: the wait returns,
+        // but the coordinator was already told of this head.
+        let (_, reported) = store
+            .set_merge_wait(
+                &pr_id,
+                Some("h1"),
+                None,
+                MergeWaitKind::UnansweredMessage,
+                "a message is unanswered",
+                None,
+            )
+            .unwrap();
+        assert!(reported);
     }
 
     fn inline(id: &str, review: &str, reply_to: Option<&str>, at: &str) -> PrComment {
@@ -1836,10 +2789,13 @@ mod tests {
             terminal: None,
             worktree: None,
             worktree_at: None,
+            agent_session: None,
             host: None,
             unhealthy: None,
             unanswered_since: None,
             parked_at: None,
+            warnings: Vec::new(),
+            session_ended: false,
         };
         FleetSnapshot { tasks: vec![et] }
     }
@@ -1859,6 +2815,8 @@ mod tests {
         let id = store.ensure_pull_requests().unwrap()[0].id.clone();
         let before = store.last_seq().unwrap();
         store.apply_forge_pr(&id, &merged_pr()).unwrap();
+        // InReview tasks finish through finish_landed, as in a refresh.
+        store.finish_landed().unwrap();
         let task = pr_task(&store, &project_id);
         assert_eq!(task.state, TaskState::Done);
         let events = state_events(&store, before);
@@ -2029,6 +2987,7 @@ mod tests {
         store
             .apply_forge_pr(&top, &merged("feat-b", "main"))
             .unwrap();
+        store.finish_landed().unwrap();
         assert_eq!(pr_task(&store, &project_id).state, TaskState::Done);
     }
 
@@ -2110,6 +3069,7 @@ mod tests {
                 },
             )
             .unwrap();
+        store.finish_landed().unwrap();
         assert_eq!(pr_task(&store, &project_id).state, TaskState::Done);
         assert!(store.stranded_untold().unwrap().is_empty());
     }
@@ -2186,6 +3146,7 @@ mod tests {
         store
             .apply_forge_pr(&top, &merged("feat-b", "integration/x"))
             .unwrap();
+        store.finish_landed().unwrap();
         assert_eq!(pr_task(&store, &project_id).state, TaskState::Done);
     }
 

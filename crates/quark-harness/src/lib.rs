@@ -17,6 +17,7 @@ pub mod consents;
 pub mod defaults;
 pub mod host;
 pub mod launch;
+pub mod opencode;
 pub mod prepare;
 
 use std::path::{Path, PathBuf};
@@ -29,7 +30,7 @@ use quark_core::{CoreError, HarnessRegistry, Result};
 pub use account::{auth_status, config_dir};
 pub use host::{probe_version, resolve_bin, tool_dirs, widen_path, HostEnv, Keychain};
 pub use launch::{argv, resume_argv, LaunchVars};
-pub use prepare::{hooks_reach_quark, install_claude_hooks, launch_warnings, prepare_folder};
+pub use prepare::{hooks_reach_quark, launch_warnings, prepare_folder};
 
 /// The built-in manifests as `(file name, TOML)`, in display order.
 pub const BUILTIN_SOURCES: &[(&str, &str)] = &[
@@ -317,6 +318,43 @@ mod tests {
         let (none, errors) = ManifestRegistry::load(&dir.path().join("missing"));
         assert_eq!(none.all().len(), IDS.len());
         assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn a_persons_older_manifest_without_dash_prompt_still_loads() {
+        // A manifest a person wrote before `dash_prompt` existed: a bare
+        // `{prompt}` and no choice. It must still load after an update,
+        // and a dash-leading brief goes out under the neutral `Task:`
+        // first line.
+        let dir = tempfile::tempdir().unwrap();
+        let omp = BUILTIN_SOURCES
+            .iter()
+            .find(|(f, _)| *f == "omp.toml")
+            .unwrap()
+            .1
+            .replace("id = \"omp\"", "id = \"old-omp\"")
+            .lines()
+            .filter(|l| !l.starts_with("dash_prompt"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.path().join("old-omp.toml"), omp).unwrap();
+        let (mut manifests, errors) = load_dir(dir.path());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(manifests.len(), 1);
+        assert_eq!(manifests.pop().unwrap().launch.dash_prompt, None);
+
+        let reg = ManifestRegistry::builtin();
+        let mut m = (**reg.get("omp").unwrap()).clone();
+        m.launch.dash_prompt = None;
+        let v = crate::launch::LaunchVars {
+            prompt: Some("- fix this".into()),
+            cwd: Some("/w/t1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::launch::argv(&m, &v).last().unwrap(),
+            "Task:\n- fix this"
+        );
     }
 
     #[tokio::test]

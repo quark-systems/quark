@@ -148,6 +148,8 @@ pub struct GitHub {
     pub client_id: String,
     pub client_secret: String,
     http: reqwest::Client,
+    /// `https://api.github.com/user`, replaced in tests.
+    user_url: String,
 }
 
 impl GitHub {
@@ -159,8 +161,84 @@ impl GitHub {
                 .user_agent("quark-control")
                 .timeout(std::time::Duration::from_secs(15))
                 .build()?,
+            user_url: "https://api.github.com/user".into(),
         })
     }
+
+    /// Whose token this is. GitHub sometimes refuses a token it has just issued
+    /// (a throttle, an outage), so a refusal that may pass is tried once more:
+    /// the person's code is already spent, and failing here sends them back to
+    /// the start.
+    async fn user(&self, token: &str) -> anyhow::Result<GitHubUser> {
+        let (e, may_pass) = match self.user_once(token).await {
+            Ok(user) => return Ok(user),
+            Err(refused) => refused,
+        };
+        if !may_pass {
+            return Err(e);
+        }
+        tracing::warn!(error = %format!("{e:#}"), "GitHub didn't say who signed in; trying once more");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        self.user_once(token).await.map_err(|(e, _)| e)
+    }
+
+    /// One try, with whether another may do better.
+    async fn user_once(&self, token: &str) -> Result<GitHubUser, (anyhow::Error, bool)> {
+        let res = self
+            .http
+            .get(&self.user_url)
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|e| (e.into(), true))?;
+        let status = res.status();
+        if status.is_success() {
+            return res.json().await.map_err(|e| (e.into(), true));
+        }
+        let headers = res.headers().clone();
+        let body = res.text().await.unwrap_or_default();
+        Err((
+            anyhow::anyhow!(refusal(status, &headers, &body)),
+            matches!(status.as_u16(), 403 | 429) || status.is_server_error(),
+        ))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubUser {
+    id: u64,
+    login: String,
+    name: Option<String>,
+}
+
+/// GitHub's refusal for the log: its own explanation and the headers that tell a
+/// throttle from a policy, never the token.
+fn refusal(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+) -> String {
+    let why = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["message"].as_str().map(String::from))
+        .unwrap_or_else(|| "no explanation".into());
+    let why: String = quark_redact::redact(&why).chars().take(300).collect();
+    let mut said = format!("GitHub answered {status} to who signed in: {why}");
+    for name in [
+        "retry-after",
+        "x-ratelimit-limit",
+        "x-ratelimit-remaining",
+        "x-ratelimit-reset",
+        "x-ratelimit-resource",
+        "x-github-sso",
+        "x-github-request-id",
+    ] {
+        if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            said.push_str(&format!("; {name}: {v}"));
+        }
+    }
+    said
 }
 
 #[async_trait]
@@ -202,22 +280,7 @@ impl IdentityProvider for GitHub {
             )
         })?;
 
-        #[derive(Deserialize)]
-        struct User {
-            id: u64,
-            login: String,
-            name: Option<String>,
-        }
-        let user: User = self
-            .http
-            .get("https://api.github.com/user")
-            .bearer_auth(&token)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let user = self.user(&token).await?;
         Ok(Identity {
             subject: user.id.to_string(),
             name: user
@@ -320,6 +383,76 @@ mod tests {
         assert_eq!(who.subject, "dev-matt");
         assert_eq!(who.login.as_deref(), Some("matt"));
         assert!(d.identify("gh-code", "").await.is_err());
+    }
+
+    /// A GitHub that answers `/user` with each of `answers` in turn, and how
+    /// often it was asked.
+    async fn github(
+        answers: Vec<(u16, &'static str)>,
+    ) -> (GitHub, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let app = axum::Router::new().route(
+            "/user",
+            axum::routing::get(move || {
+                let (status, body) = answers[count.fetch_add(1, Ordering::SeqCst)];
+                async move {
+                    (
+                        axum::http::StatusCode::from_u16(status).unwrap(),
+                        [
+                            ("x-github-request-id", "R1"),
+                            ("x-ratelimit-remaining", "0"),
+                        ],
+                        body,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let user_url = format!("http://{}/user", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut gh = GitHub::new("id".into(), "secret".into()).unwrap();
+        gh.http = reqwest::Client::builder().no_proxy().build().unwrap();
+        gh.user_url = user_url;
+        (gh, asked)
+    }
+
+    #[tokio::test]
+    async fn a_passing_refusal_is_tried_once_more() {
+        let (gh, asked) = github(vec![
+            (
+                403,
+                r#"{"message":"You have exceeded a secondary rate limit"}"#,
+            ),
+            (200, r#"{"id":42,"login":"octo","name":null}"#),
+        ])
+        .await;
+        let user = gh.user("ghu_x").await.unwrap();
+        assert_eq!((user.id, user.login.as_str()), (42, "octo"));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_lasting_refusal_says_why_without_the_token() {
+        let no = r#"{"message":"IP allow list enabled"}"#;
+        let (gh, asked) = github(vec![(403, no), (403, no)]).await;
+        let e = gh.user("ghu_x").await.unwrap_err().to_string();
+        assert!(
+            e.contains("403") && e.contains("IP allow list enabled"),
+            "{e}"
+        );
+        assert!(
+            e.contains("x-github-request-id: R1") && e.contains("x-ratelimit-remaining: 0"),
+            "{e}"
+        );
+        assert!(!e.contains("ghu_x"), "{e}");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // A bad token won't get better.
+        let (gh, asked) = github(vec![(401, r#"{"message":"Bad credentials"}"#)]).await;
+        assert!(gh.user("ghu_x").await.is_err());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

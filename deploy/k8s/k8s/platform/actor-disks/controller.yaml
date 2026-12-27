@@ -1,0 +1,165 @@
+# Disks for Substrate actors (its external volumes): workspace-gateway's image run as `workspace-gateway disks`
+# (services/workspace-gateway/disks.go) in front of an unmodified AWS EBS CSI driver. ate-api-server calls this one to
+# make, attach, detach and delete disks; node.yaml mounts them on the worker nodes.
+# It is not the cluster's own aws-ebs-csi-driver addon, which serves Kubernetes volumes: that one has Kubernetes sidecars,
+# knows nodes only by their CSINode, and may touch every volume in the account.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: actor-disks # Pod Identity role: infra/terraform/envs/eks-quark/actor_disks.tf
+automountServiceAccountToken: false
+---
+# Node names to instance ids.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: actor-disks
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: actor-disks
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: actor-disks
+subjects:
+  - kind: ServiceAccount
+    name: actor-disks
+    namespace: agent-system
+  - kind: ServiceAccount
+    name: actor-disks-node
+    namespace: agent-system
+---
+# The gateway registers actor-disks.agent-system.svc:10000 with Substrate (a CsiDriver). The servicedns signer names the
+# pod's certificate after the Services selecting it, so this Service must exist before the pod starts.
+apiVersion: v1
+kind: Service
+metadata:
+  name: actor-disks
+spec:
+  selector:
+    app: actor-disks
+  ports:
+    - name: csi
+      port: 10000
+      targetPort: csi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: actor-disks
+  labels:
+    app: actor-disks
+spec:
+  replicas: 1 # Substrate wants one, unless calls may go to any: the driver keeps attachments under way in memory
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: actor-disks
+  template:
+    metadata:
+      labels:
+        app: actor-disks
+    spec:
+      serviceAccountName: actor-disks
+      automountServiceAccountToken: true
+      priorityClassName: system-cluster-critical # without it nothing with a disk wakes
+      affinity:
+        nodeAffinity: # system nodes only, never the gVisor workers
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: ate.dev/sandboxClass
+                    operator: DoesNotExist
+      securityContext: # one user for both containers: only the socket's owner may use it
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: disks
+          image: WORKSPACE_GATEWAY_IMAGE
+          args: [disks]
+          env:
+            - name: DISKS_MODE
+              value: controller
+            - name: DISKS_PROVIDER
+              value: aws
+            - name: DISKS_ZONE # the workers' (karpenter.yaml): a disk can't leave its zone
+              value: EKS_WORKER_ZONE
+            - name: DISKS_CLUSTER
+              value: EKS_CLUSTER
+            - name: DISKS_KEEP_DELETED # a deleted actor's disk stays this long, tagged quark.dev/deleted-at
+              value: 168h
+            - name: AWS_REGION
+              value: EKS_REGION
+          ports:
+            - { name: csi, containerPort: 10000 }
+            - { name: health, containerPort: 9091 }
+          readinessProbe:
+            httpGet: { path: /readyz, port: health }
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: health }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          securityContext: &locked
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - { name: driver, mountPath: /driver }
+            - { name: servicedns, mountPath: /run/servicedns, readOnly: true }
+            - { name: podidentity, mountPath: /run/podidentity, readOnly: true }
+        - name: ebs-csi-driver
+          # v1.70.0
+          image: public.ecr.aws/ebs-csi-driver/aws-ebs-csi-driver@sha256:fb946821ebe26fdcd7fb9a6adc4e38b2c636957c42bdd2cb06723e77f834fce9
+          args:
+            - controller
+            - --endpoint=unix:/driver/csi.sock
+            - --batching=true
+            # The IAM policy goes by quark.dev/cluster; the rest are the deployment's own tags.
+            - --extra-tags=quark.dev/cluster=EKS_CLUSTER,EKS_TAGS_CSV
+          env:
+            - name: AWS_REGION
+              value: EKS_REGION
+            - name: CSI_NODE_NAME
+              valueFrom:
+                fieldRef: { fieldPath: spec.nodeName }
+          resources:
+            requests: { cpu: 10m, memory: 40Mi }
+            limits: { memory: 256Mi }
+          securityContext: *locked
+          volumeMounts:
+            - { name: driver, mountPath: /driver }
+      volumes:
+        - name: driver
+          emptyDir: {}
+        # Serve with the servicedns certificate ate-api-server verifies, and verify it against the podidentity bundle.
+        - name: servicedns
+          projected:
+            sources:
+              - podCertificate:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+        - name: podidentity
+          projected:
+            sources:
+              - clusterTrustBundle:
+                  signerName: podidentity.podcert.ate.dev/identity
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: live
+                  path: trust-bundle.pem

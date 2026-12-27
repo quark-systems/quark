@@ -13,7 +13,9 @@
 //!   acknowledging an inbound message needs the channels API, so it is
 //!   refused until that slice runs.
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use quark_coordinator::tools::Agent;
@@ -71,6 +73,7 @@ fn core(e: EngineError) -> CoreError {
         EngineError::WorkspaceNotFound(p) => {
             CoreError::NotFound(format!("no workspace at {}", p.display()))
         }
+        EngineError::Unreachable(m) => CoreError::Unreachable(m),
         other => CoreError::Backend(other.to_string()),
     }
 }
@@ -201,7 +204,18 @@ pub struct InputBrain {
     store: Arc<Store>,
     input: Arc<dyn CoordinatorInput>,
     compactor: Option<Arc<crate::compaction::Compactor>>,
+    memory: Option<Arc<crate::beads::WorkerMemory>>,
+    /// When each Project's wakes last named a memory.
+    named: std::sync::Mutex<HashMap<(String, String), Instant>>,
 }
+
+/// Most memories a wake names, and most characters of each.
+const WAKE_MEMORIES: usize = 5;
+const WAKE_MEMORY_CHARS: usize = 300;
+/// Longest a wake waits for them.
+const WAKE_MEMORY_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long a wake does not repeat a memory an earlier one named.
+const WAKE_MEMORY_REPEAT: Duration = Duration::from_secs(2 * 60 * 60);
 
 impl InputBrain {
     pub fn new(store: Arc<Store>, input: Arc<dyn CoordinatorInput>) -> Self {
@@ -209,7 +223,61 @@ impl InputBrain {
             store,
             input,
             compactor: None,
+            memory: None,
+            named: Default::default(),
         }
+    }
+
+    /// Name, in each wake, the memories that bear on it.
+    pub fn with_memory(mut self, memory: Arc<crate::beads::WorkerMemory>) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    /// The part of a wake that names what the Project knows about its
+    /// items; empty when nothing bears on them or memory is slow to read.
+    /// With the keys it names.
+    async fn known(&self, project: &ProjectId, turn: &Turn) -> (String, Vec<String>) {
+        let none = || (String::new(), Vec::new());
+        let Some(memory) = &self.memory else {
+            return none();
+        };
+        let about: Vec<&str> = turn.items.iter().map(|i| i.summary.as_str()).collect();
+        let about = about.join("\n");
+        let read = memory.telling(project.as_str(), &about, WAKE_MEMORIES);
+        let found = match tokio::time::timeout(WAKE_MEMORY_TIMEOUT, read).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(e)) => {
+                tracing::warn!(%project, error = %e, "a wake goes without the Project's memories");
+                return none();
+            }
+            Err(_) => return none(),
+        };
+        let mut named = self.named.lock().unwrap();
+        named.retain(|_, at| at.elapsed() < WAKE_MEMORY_REPEAT);
+        let new: Vec<_> = found
+            .into_iter()
+            .filter(|(k, _)| !named.contains_key(&(project.to_string(), k.clone())))
+            .collect();
+        if new.is_empty() {
+            return none();
+        }
+        let lines: Vec<String> = new
+            .iter()
+            .map(|(k, text)| {
+                let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut cut: String = line.chars().take(WAKE_MEMORY_CHARS).collect();
+                if cut.len() < line.len() {
+                    cut.push('…');
+                }
+                format!("    `{k}`: {cut}\n")
+            })
+            .collect();
+        let text = format!(
+            "- [memory] What the Project knows that may bear on this (`recall` reads one in full):\n{}",
+            lines.concat()
+        );
+        (text, new.into_iter().map(|(k, _)| k).collect())
     }
 
     /// Hold a wake while `compactor` compacts its coordinator.
@@ -223,7 +291,16 @@ impl InputBrain {
 impl Brain for InputBrain {
     async fn wake(&self, project: &ProjectId, turn: &Turn) -> Result<()> {
         let ws = workspace(&self.store, project).await?;
-        match self.input.send(&ws, &turn.briefing()).await {
+        let mut briefing = turn.briefing();
+        let (known, keys) = self.known(project, turn).await;
+        briefing.push_str(&known);
+        let sent = self.input.send(&ws, &briefing).await;
+        if sent.is_ok() {
+            let now = Instant::now();
+            let keys = keys.into_iter().map(|k| ((project.to_string(), k), now));
+            self.named.lock().unwrap().extend(keys);
+        }
+        match sent {
             Ok(Delivery::Confirmed) => Ok(()),
             // Typed and submitted into a coordinator that was between turns
             // ([`Brain::ready`]), yet its log did not show it: its harness
@@ -290,6 +367,7 @@ pub struct EngineHands {
     side_chats: Option<Arc<crate::side_chats::SideChats>>,
     issues: Option<crate::issues::Issues>,
     health: Option<crate::system_health::Probe>,
+    memory: Option<Arc<crate::beads::WorkerMemory>>,
 }
 
 impl EngineHands {
@@ -301,7 +379,79 @@ impl EngineHands {
             side_chats: None,
             issues: None,
             health: None,
+            memory: None,
         }
+    }
+
+    /// What `recall` reads.
+    pub fn with_memory(mut self, memory: Arc<crate::beads::WorkerMemory>) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    /// The memories that already say something close to `text`, to tell the
+    /// coordinator when it proposes a new one. Empty when there are none or
+    /// they cannot be read now.
+    async fn close_to(&self, project: &str, text: &str, but: &[String]) -> String {
+        let Some(memory) = &self.memory else {
+            return String::new();
+        };
+        let read = memory.telling(project, text, 3 + but.len());
+        let Ok(Ok(found)) = tokio::time::timeout(WAKE_MEMORY_TIMEOUT, read).await else {
+            return String::new();
+        };
+        let near: Vec<String> = found
+            .into_iter()
+            .filter(|(k, _)| !but.contains(k) && !k.starts_with(crate::beads::RULE_KEY_PREFIX))
+            .take(3)
+            .map(|(k, _)| format!("`{k}`"))
+            .collect();
+        if near.is_empty() {
+            return String::new();
+        }
+        format!(
+            " The Project already has {} on this. If the new one takes the place of any, vet it with `endorse` and `replaces`; if one already says it, drop this.",
+            near.join(", ")
+        )
+    }
+
+    /// Works out what splitting `project` as `spec` says would do.
+    async fn preview_split(
+        &self,
+        project: &quark_systems::Project,
+        spec: &quark_systems::SplitSpec,
+    ) -> Result<quark_systems::BundleManifest> {
+        let issues = self
+            .issues
+            .as_ref()
+            .ok_or_else(|| CoreError::Invalid("issues are not available in this daemon".into()))?;
+        crate::project_export::preview_teams(&issues.sources(), project, spec)
+            .await
+            .map(|p| p.manifest)
+            .map_err(|e| match e {
+                crate::project_export::ExportError::Invalid(why) => CoreError::Invalid(why),
+                e => CoreError::Backend(e.to_string()),
+            })
+    }
+
+    /// Works out what handing over `spec` from `project` would do, and the
+    /// name of the Project that takes it.
+    async fn preview_transfer(
+        &self,
+        project: &quark_systems::Project,
+        spec: &quark_systems::TransferSpec,
+    ) -> Result<quark_systems::TransferPreview> {
+        let issues = self
+            .issues
+            .as_ref()
+            .ok_or_else(|| CoreError::Invalid("issues are not available in this daemon".into()))?;
+        crate::project_transfer::work_out(&issues.sources(), project, spec)
+            .await
+            .map(|out| out.preview)
+            .map_err(|e| match e {
+                crate::project_export::ExportError::Invalid(why) => CoreError::Invalid(why),
+                e => CoreError::Backend(e.to_string()),
+            })
     }
 
     /// Answer `system_health`, and note trouble on `start_task`, through
@@ -503,11 +653,82 @@ const MAX_ARTIFACT_LINES: usize = 60;
 /// Most bytes of an artifact `read_artifact` shows.
 const MAX_ARTIFACT_TEXT: usize = 64 * 1024;
 
-/// Who made an artifact or version, as the coordinator reads it.
-fn maker(by: &str) -> String {
+/// The coordinator, as artifacts name it.
+const COORDINATOR: &str = "coordinator";
+
+/// Project `pid`'s library, one line per artifact, for `me` (see [`maker`]).
+pub(crate) async fn library_list(
+    store: &Arc<Store>,
+    pid: &str,
+    q: Option<String>,
+    kind: Option<&str>,
+    me: &str,
+) -> Result<String> {
+    let filter = crate::store::ArtifactFilter {
+        kind: kind.and_then(quark_systems::LibraryKind::parse),
+        q,
+        ..Default::default()
+    };
+    let (store, pid) = (store.clone(), pid.to_string());
+    let list = blocking(move || store.list_artifacts(&pid, &filter)).await?;
+    Ok(artifact_lines(&list, me))
+}
+
+/// One artifact of Project `pid`, or of its parent (read-only), as text for
+/// `me`: the current version, or `version`.
+pub(crate) async fn library_read(
+    store: &Arc<Store>,
+    pid: &str,
+    id: &str,
+    version: Option<i64>,
+    me: &str,
+) -> Result<String> {
+    let (store, pid, id) = (store.clone(), pid.to_string(), id.trim().to_string());
+    let (project, artifact, versions, comments) =
+        blocking_refused(format!("there is no artifact {id}"), move || {
+            let (owner, a) = match store.get_artifact(&pid, &id) {
+                Ok(a) => (pid, a),
+                Err(StoreError::NotFound) => {
+                    let parent = store
+                        .get_project(&pid)?
+                        .parent_id
+                        .ok_or(StoreError::NotFound)?;
+                    let a = store.get_artifact(&parent, &id)?;
+                    (parent, a)
+                }
+                Err(e) => return Err(e),
+            };
+            let v = store.artifact_versions(&a.id)?;
+            let c = store.artifact_comments(&a.id)?;
+            Ok((store.get_project(&owner)?, a, v, c))
+        })
+        .await?;
+    let n = version.unwrap_or(artifact.current_version);
+    let v = versions
+        .iter()
+        .find(|v| v.n == n)
+        .cloned()
+        .ok_or_else(|| CoreError::NotFound(format!("{} has no version {n}", artifact.slug)))?;
+    let read = {
+        let v = v.clone();
+        tokio::task::spawn_blocking(move || crate::artifacts::read_version(&project, &v))
+            .await
+            .map_err(|e| CoreError::Backend(e.to_string()))??
+    };
+    Ok(artifact_text(
+        &artifact, &versions, &v, &read, &comments, me,
+    ))
+}
+
+/// Who made an artifact or version, as `me` reads it: `coordinator`, or a
+/// worker's `task:<id>`.
+fn maker(by: &str, me: &str) -> String {
+    if by == me {
+        return "you".into();
+    }
     match by.strip_prefix("task:") {
         Some(t) => format!("task {t}'s worker"),
-        None if by == "coordinator" => "you".into(),
+        None if by == "coordinator" => "the coordinator".into(),
         None if by == "user" => "the user".into(),
         None => by.to_string(),
     }
@@ -532,9 +753,142 @@ fn team_of(store: &Store, pid: &str, team: &str) -> crate::store::Result<quark_s
         })
 }
 
+fn split_target(t: &quark_coordinator::tools::PlannedTeam) -> quark_systems::SplitTarget {
+    quark_systems::SplitTarget {
+        name: t.name.trim().to_string(),
+        goal: t.goal.clone(),
+        repos: t.repos.clone(),
+        issues: t.issues.clone(),
+        labels: t.labels.clone(),
+        memories: t.memories.clone(),
+        artifacts: t.artifacts.clone(),
+        instructions: t.instructions.clone(),
+        ..Default::default()
+    }
+}
+
+/// The team as `propose_split` takes it, so a plan can be read, changed and
+/// written back whole.
+fn planned_team(t: &quark_systems::SplitTarget) -> quark_coordinator::tools::PlannedTeam {
+    quark_coordinator::tools::PlannedTeam {
+        name: t.name.clone(),
+        goal: t.goal.clone(),
+        repos: t.repos.clone(),
+        issues: t.issues.clone(),
+        labels: t.labels.clone(),
+        memories: t.memories.clone(),
+        artifacts: t.artifacts.clone(),
+        instructions: t.instructions.clone(),
+    }
+}
+
+/// The plan as Quark keeps it: the Project by id, decisions by id.
+fn transfer_spec(
+    store: &Store,
+    pid: &str,
+    plan: &quark_coordinator::tools::PlannedTransfer,
+) -> Result<quark_systems::TransferSpec> {
+    let to = crate::cross_links::find(store, plan.to.trim())
+        .map_err(|e| CoreError::Invalid(e.to_string()))?;
+    let log = store
+        .list_project_decisions(Some(pid), None)
+        .map_err(|e| CoreError::Backend(e.to_string()))?;
+    let decisions = plan.decisions.iter().map(|d| {
+        let n = d
+            .trim()
+            .trim_start_matches(['D', 'd'])
+            .trim_start_matches('-');
+        log.iter()
+            .find(|x| x.id == *d || (x.number > 0 && n.parse() == Ok(x.number)))
+            .map(|x| x.id.clone())
+            .ok_or_else(|| CoreError::Invalid(format!("no decision {d:?} in the Project")))
+    });
+    Ok(quark_systems::TransferSpec {
+        to: to.id,
+        merge: plan.merge,
+        issues: plan.issues.clone(),
+        labels: plan.labels.clone(),
+        memories: plan.memories.clone(),
+        decisions: decisions.collect::<Result<_>>()?,
+        artifacts: plan.artifacts.clone(),
+    })
+}
+
+/// The plan as `propose_transfer` takes it, so it can be read, changed and
+/// written back whole.
+fn planned_transfer(s: &quark_systems::TransferSpec) -> quark_coordinator::tools::PlannedTransfer {
+    quark_coordinator::tools::PlannedTransfer {
+        to: s.to.clone(),
+        merge: s.merge,
+        issues: s.issues.clone(),
+        labels: s.labels.clone(),
+        memories: s.memories.clone(),
+        decisions: s.decisions.clone(),
+        artifacts: s.artifacts.clone(),
+    }
+}
+
 /// What `group` shows: the parent and the teams beside this Project, or
 /// the teams under it, with the parent's open decisions and library.
-fn group_text(store: &Store, pid: &str) -> crate::store::Result<String> {
+/// The first line of a program office's message to a team ends with this.
+const FROM_OFFICE: &str = ", your program office:";
+
+/// How a program office's messages to a team stand, from the headings each
+/// has received: when the office last wrote to the team and whether a status
+/// report came since. `None` when neither has written.
+fn exchange(
+    team_id: &str,
+    team_got: &BTreeMap<String, OffsetDateTime>,
+    office_got: &BTreeMap<String, OffsetDateTime>,
+    now: OffsetDateTime,
+) -> Option<Exchange> {
+    let last = |got: &BTreeMap<String, OffsetDateTime>, start: &str, end: &str| {
+        got.iter()
+            .filter(|(head, _)| head.starts_with(start) && head.ends_with(end))
+            .map(|(_, at)| *at)
+            .max()
+    };
+    let asked = last(team_got, "From ", FROM_OFFICE);
+    let told = last(office_got, "Status from ", &format!("({team_id}):"));
+    let ago = |at: OffsetDateTime| {
+        let m = (now - at).whole_minutes().max(0);
+        match m {
+            0 => "just now".to_string(),
+            1..=59 => format!("{m}m ago"),
+            60..=1439 => format!("{}h ago", m / 60),
+            _ => format!("{}d ago", m / 1440),
+        }
+    };
+    let (text, unanswered) = match (asked, told) {
+        (None, None) => return None,
+        (Some(a), Some(t)) if t < a => (
+            format!(
+                "you messaged it {}, no status report since (last one {})",
+                ago(a),
+                ago(t)
+            ),
+            true,
+        ),
+        (Some(a), None) => (
+            format!("you messaged it {}, no status report since", ago(a)),
+            true,
+        ),
+        (_, Some(t)) => (format!("last status report {}", ago(t)), false),
+    };
+    Some(Exchange { text, unanswered })
+}
+
+struct Exchange {
+    text: String,
+    unanswered: bool,
+}
+
+/// `exchanges` is how each team's messages stand, by team id.
+fn group_text(
+    store: &Store,
+    pid: &str,
+    exchanges: &HashMap<String, Exchange>,
+) -> crate::store::Result<String> {
     let me = store.get_project(pid)?;
     let line = |p: &quark_systems::Project| match &p.goal {
         Some(g) if !g.trim().is_empty() => format!("- {} ({}): {}", p.name, p.id, g.trim()),
@@ -552,6 +906,12 @@ fn group_text(store: &Store, pid: &str) -> crate::store::Result<String> {
             .collect();
         if !teams.is_empty() {
             out.push_str(&format!("\nTeams beside this one:\n{}\n", teams.join("\n")));
+            let waits = crate::link_prompt::waits(store, pid)?;
+            out.push_str(&if waits.is_empty() {
+                "\nNone of your issues is linked to wait for another Project's.\n".to_string()
+            } else {
+                format!("\nYour issues that wait: {}.\n", waits.join(", "))
+            });
         }
         let open = store
             .list_project_decisions(Some(parent_id), Some(quark_systems::DecisionState::Open))?;
@@ -566,10 +926,11 @@ fn group_text(store: &Store, pid: &str) -> crate::store::Result<String> {
         let library = store.list_artifacts(parent_id, &Default::default())?;
         out.push_str(&format!(
             "\nThe parent's library (read one with read_artifact):\n{}\n",
-            artifact_lines(&library)
+            artifact_lines(&library, COORDINATOR)
         ));
     }
     let mut teams = Vec::new();
+    let mut unanswered = false;
     for p in store.project_children(pid)? {
         if p.archived_at.is_some() {
             continue;
@@ -577,6 +938,7 @@ fn group_text(store: &Store, pid: &str) -> crate::store::Result<String> {
         let working = store
             .list_tasks(&p.id)?
             .iter()
+            .filter(|t| t.kind != Some(quark_systems::TaskKind::Review))
             .filter(|t| {
                 matches!(
                     t.state,
@@ -591,8 +953,21 @@ fn group_text(store: &Store, pid: &str) -> crate::store::Result<String> {
         let open = store
             .list_project_decisions(Some(&p.id), Some(quark_systems::DecisionState::Open))?
             .len();
+        let messages = match exchanges.get(&p.id) {
+            Some(x) => {
+                unanswered |= x.unanswered;
+                format!("; {}", x.text)
+            }
+            None => String::new(),
+        };
+        let waits = crate::link_prompt::waits(store, &p.id)?;
+        let waits = if waits.is_empty() {
+            String::new()
+        } else {
+            format!("; waits: {}", waits.join(", "))
+        };
         teams.push(format!(
-            "{} [{working} tasks under way, {open} open decisions]",
+            "{} [{working} tasks under way, {open} open decisions{messages}{waits}]",
             line(&p)
         ));
     }
@@ -602,13 +977,18 @@ fn group_text(store: &Store, pid: &str) -> crate::store::Result<String> {
             teams.join("\n")
         ));
     }
+    if unanswered {
+        out.push_str(
+            "\nA message wakes a team's coordinator at once. One that has sent no report a few minutes later has most likely read it and moved on, so do not wait for it: send the message again if you still need the answer.\n",
+        );
+    }
     if out.is_empty() {
         return Ok("This Project has no group: no parent and no teams under it.".into());
     }
     Ok(out.trim_end().to_string())
 }
 
-fn artifact_lines(list: &[quark_systems::Artifact]) -> String {
+fn artifact_lines(list: &[quark_systems::Artifact], me: &str) -> String {
     if list.is_empty() {
         return "The library has no artifacts.".into();
     }
@@ -622,7 +1002,7 @@ fn artifact_lines(list: &[quark_systems::Artifact]) -> String {
             a.current_version,
             if a.pinned { ", pinned" } else { "" },
             a.title,
-            maker(&a.created_by)
+            maker(&a.created_by, me)
         ));
         if let Some(s) = &a.summary {
             out.push_str(&format!(": {s}"));
@@ -645,6 +1025,7 @@ fn artifact_text(
     v: &quark_systems::ArtifactVersion,
     body: &[u8],
     comments: &[quark_systems::ArtifactComment],
+    me: &str,
 ) -> String {
     let mut out = format!(
         "{} \"{}\" ({}, {}), version {} of {}, file library/{}/{}.\nVersions:\n",
@@ -661,7 +1042,7 @@ fn artifact_text(
         out.push_str(&format!(
             "- v{} by {}, {}{}\n",
             x.n,
-            maker(&x.created_by),
+            maker(&x.created_by, me),
             x.created_at.get(..10).unwrap_or(&x.created_at),
             x.note
                 .as_deref()
@@ -669,7 +1050,7 @@ fn artifact_text(
                 .unwrap_or_default()
         ));
     }
-    out.push_str(&comment_lines(comments));
+    out.push_str(&comment_lines(comments, me));
     match std::str::from_utf8(body) {
         Ok(text) if body.len() <= MAX_ARTIFACT_TEXT => {
             out.push_str(&format!("\n--- {} ---\n{text}", v.path));
@@ -698,7 +1079,7 @@ fn artifact_text(
 
 /// An artifact's unresolved comments, for whoever revises it. Comment
 /// threads are left out: Quark answers those itself.
-pub(crate) fn comment_lines(comments: &[quark_systems::ArtifactComment]) -> String {
+fn comment_lines(comments: &[quark_systems::ArtifactComment], me: &str) -> String {
     let open: Vec<_> = comments
         .iter()
         .filter(|c| c.state != quark_systems::CommentState::Resolved && !c.is_thread())
@@ -716,13 +1097,16 @@ pub(crate) fn comment_lines(comments: &[quark_systems::ArtifactComment]) -> Stri
         out.push_str(&format!(
             "- {} by {}, v{}{on}: {}\n",
             c.id,
-            maker(&c.author),
+            maker(&c.author, me),
             c.version,
             c.body.replace('\n', " ")
         ));
     }
     out
 }
+
+/// How the reason to forget a memory starts when a doc says it now.
+pub const MOVED_TO_DOCS: &str = "Moved to the docs: ";
 
 /// A coordinator's proposal to revise or forget the memory `key`.
 fn change_proposal(change: MemoryChange, key: &str, text: &str, why: &str) -> Result<NewProposal> {
@@ -743,6 +1127,7 @@ fn change_proposal(change: MemoryChange, key: &str, text: &str, why: &str) -> Re
         change,
         target: Some(key.to_string()),
         reason: Some(why.to_string()),
+        replaces: Vec::new(),
     })
 }
 
@@ -911,7 +1296,7 @@ impl Hands for EngineHands {
                         .send_message_now(&ws, task.as_str(), text)
                         .await
                         .map_err(core)?;
-                    return Ok(format!("Interrupted {task} and sent it the message."));
+                    return Ok(format!("Sent to {task}."));
                 }
                 self.engine
                     .send_message(&ws, task.as_str(), text)
@@ -1079,8 +1464,40 @@ impl Hands for EngineHands {
             ToolCall::TellUser { .. } => Err(CoreError::Invalid(
                 quark_coordinator::tools::TELL_USER_RETIRED.into(),
             )),
-            ToolCall::Remember { fact } => {
+            ToolCall::Recall { key, query } => {
+                let memory = self.memory.as_ref().ok_or_else(|| {
+                    CoreError::Invalid("memories are not available in this daemon".into())
+                })?;
+                let given = |s: &Option<String>| {
+                    s.as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+                let (key, query) = (given(key), given(query));
+                let pid = ProjectId::new(ws.project_id.clone());
+                let answer = quark_worker::memory::recall(
+                    memory.as_ref(),
+                    &pid,
+                    key.as_deref(),
+                    query.as_deref(),
+                )
+                .await?;
+                if !answer.read.is_empty() {
+                    quark_worker::ProjectMemory::was_read(
+                        memory.as_ref(),
+                        &pid,
+                        None,
+                        &answer.read,
+                    )
+                    .await;
+                }
+                Ok(answer.text)
+            }
+            ToolCall::Remember { fact, replaces } => {
                 crate::memory::validate_text(fact).map_err(CoreError::Invalid)?;
+                let replaces: Vec<String> = replaces.iter().map(|k| k.trim().into()).collect();
+                let near = self.close_to(&ws.project_id, fact, &replaces).await;
                 let proposal = NewProposal {
                     task_event_id: None,
                     task_id: None,
@@ -1090,10 +1507,14 @@ impl Hands for EngineHands {
                     change: MemoryChange::Add,
                     target: None,
                     reason: None,
+                    replaces,
                 };
                 let (store, pid) = (self.store.clone(), ws.project_id.clone());
-                blocking(move || store.propose_memory(&pid, proposal)).await?;
-                Ok("Proposed for Project memory; the user reviews it.".into())
+                let made = blocking(move || store.propose_memory(&pid, proposal)).await?;
+                let id = made.map_or(String::new(), |m| format!(" as {}", m.id));
+                Ok(format!(
+                    "Proposed for Project memory{id}; the user reviews it.{near}"
+                ))
             }
             ToolCall::ReviseMemory { key, text, why } => {
                 crate::memory::validate_text(text).map_err(CoreError::Invalid)?;
@@ -1105,8 +1526,12 @@ impl Hands for EngineHands {
                     key.trim()
                 ))
             }
-            ToolCall::ForgetMemory { key, why } => {
-                let proposal = change_proposal(MemoryChange::Forget, key, why, why)?;
+            ToolCall::ForgetMemory { key, why, moved_to } => {
+                let why = match moved_to {
+                    Some(doc) => format!("{MOVED_TO_DOCS}{}. {why}", doc.trim()),
+                    None => why.clone(),
+                };
+                let proposal = change_proposal(MemoryChange::Forget, key, &why, &why)?;
                 let (store, pid) = (self.store.clone(), ws.project_id.clone());
                 blocking(move || store.propose_memory(&pid, proposal)).await?;
                 Ok(format!(
@@ -1123,6 +1548,22 @@ impl Hands for EngineHands {
                 }
                 list.reverse();
                 Ok(proposal_lines(&list, all))
+            }
+            ToolCall::RemovePullRequest { url, .. } => {
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let at = url.trim().to_string();
+                let pr =
+                    blocking_refused(format!("this Project tracks no pull request {at}"), {
+                        let at = at.clone();
+                        move || store.pull_request_by_url(&pid, &at)
+                    })
+                    .await?;
+                crate::pr_center::remove(&self.store, self.engine.as_ref(), &pr.id)
+                    .await
+                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+                Ok(format!(
+                    "Removed {at} from the Project's pull requests and its tasks. A task in review whose other pull requests all landed is done within a minute."
+                ))
             }
             ToolCall::WithdrawMemory { id, reason } => {
                 let reason = reason.trim();
@@ -1144,6 +1585,7 @@ impl Hands for EngineHands {
                 id,
                 verdict,
                 text,
+                replaces,
                 issue,
                 reason,
             } => {
@@ -1158,6 +1600,7 @@ impl Hands for EngineHands {
                         }
                         MemoryVerdict::Endorse {
                             text: text.as_ref().map(|t| t.trim().to_string()),
+                            replaces: replaces.iter().map(|k| k.trim().into()).collect(),
                         }
                     }
                     ("file", Some(i)) => MemoryVerdict::File { issue: i.clone() },
@@ -1183,6 +1626,7 @@ impl Hands for EngineHands {
                 agent,
                 rule,
                 issue,
+                skill,
                 ..
             } => {
                 let task = NewTask {
@@ -1191,7 +1635,26 @@ impl Hands for EngineHands {
                     repo: repo.clone(),
                     agent: agent.as_ref().map(agent_config),
                     rule: rule.clone(),
+                    skill: skill.clone(),
                 };
+                if let Some(issue) = issue {
+                    let (store, pid, i) =
+                        (self.store.clone(), ws.project_id.clone(), issue.clone());
+                    blocking_refused(format!("there is no issue {issue}"), move || {
+                        if let Some(team) = store.issue_leaving(&pid, &i)? {
+                            return Err(StoreError::Conflict(format!(
+                                "{i} is moving to the team {team} in the split under way; its coordinator starts the work."
+                            )));
+                        }
+                        match store.issue_transferring(&pid, &i)? {
+                            Some(to) => Err(StoreError::Conflict(format!(
+                                "{i} is moving to {to} in the transfer under way; its coordinator starts the work."
+                            ))),
+                            None => Ok(()),
+                        }
+                    })
+                    .await?;
+                }
                 let start = match self.engine.start_task(&ws, &task).await {
                     Ok(s) => s,
                     Err(e) => {
@@ -1305,63 +1768,39 @@ impl Hands for EngineHands {
                 Ok(crate::artifacts::published_line(&changed))
             }
             ToolCall::Artifacts { q, kind } => {
-                let filter = crate::store::ArtifactFilter {
-                    kind: kind.as_deref().and_then(quark_systems::LibraryKind::parse),
-                    q: q.clone(),
-                    ..Default::default()
-                };
-                let (store, pid) = (self.store.clone(), ws.project_id.clone());
-                let list = blocking(move || store.list_artifacts(&pid, &filter)).await?;
-                Ok(artifact_lines(&list))
+                library_list(
+                    &self.store,
+                    &ws.project_id,
+                    q.clone(),
+                    kind.as_deref(),
+                    COORDINATOR,
+                )
+                .await
             }
             ToolCall::ReadArtifact { id, version } => {
-                let (store, pid, id, version) = (
-                    self.store.clone(),
-                    ws.project_id.clone(),
-                    id.trim().to_string(),
-                    *version,
-                );
-                let (project, artifact, versions, comments) =
-                    blocking_refused(format!("there is no artifact {id}"), move || {
-                        // This Project's own, else its parent's (read-only).
-                        let (owner, a) = match store.get_artifact(&pid, &id) {
-                            Ok(a) => (pid, a),
-                            Err(StoreError::NotFound) => {
-                                let parent = store
-                                    .get_project(&pid)?
-                                    .parent_id
-                                    .ok_or(StoreError::NotFound)?;
-                                let a = store.get_artifact(&parent, &id)?;
-                                (parent, a)
-                            }
-                            Err(e) => return Err(e),
-                        };
-                        let v = store.artifact_versions(&a.id)?;
-                        let c = store.artifact_comments(&a.id)?;
-                        Ok((store.get_project(&owner)?, a, v, c))
-                    })
-                    .await?;
-                let n = version.unwrap_or(artifact.current_version);
-                let v = versions.iter().find(|v| v.n == n).cloned().ok_or_else(|| {
-                    CoreError::NotFound(format!("{} has no version {n}", artifact.slug))
-                })?;
-                let read = {
-                    let v = v.clone();
-                    tokio::task::spawn_blocking(move || {
-                        crate::artifacts::read_version(&project, &v)
-                    })
-                    .await
-                    .map_err(|e| CoreError::Backend(e.to_string()))??
-                };
-                Ok(artifact_text(&artifact, &versions, &v, &read, &comments))
+                library_read(&self.store, &ws.project_id, id, *version, COORDINATOR).await
             }
             ToolCall::Group {} => {
                 let (store, pid) = (self.store.clone(), ws.project_id.clone());
-                blocking(move || group_text(&store, &pid)).await
+                let mut exchanges = HashMap::new();
+                if let Some(channels) = &self.channels {
+                    let (s, p) = (store.clone(), pid.clone());
+                    let teams = blocking(move || s.project_children(p.as_str())).await?;
+                    let mine = channels.headed(&ProjectId::new(pid.clone())).await;
+                    let now = OffsetDateTime::now_utc();
+                    for team in teams {
+                        let theirs = channels.headed(&ProjectId::new(team.id.clone())).await;
+                        if let Some(x) = exchange(&team.id, &theirs, &mine, now) {
+                            exchanges.insert(team.id, x);
+                        }
+                    }
+                }
+                blocking(move || group_text(&store, pid.as_str(), &exchanges)).await
             }
             ToolCall::ReportStatus { text } => {
-                let (store, pid) = (self.store.clone(), ws.project_id.clone());
-                let (me, parent) = blocking_refused("no parent".into(), move || {
+                let (store, pid, said) =
+                    (self.store.clone(), ws.project_id.clone(), text.clone());
+                let (me, parent, unlinked) = blocking_refused("no parent".into(), move || {
                     let me = store.get_project(&pid)?;
                     let parent = match &me.parent_id {
                         Some(p) => store.get_project(p)?,
@@ -1371,7 +1810,8 @@ impl Hands for EngineHands {
                             ))
                         }
                     };
-                    Ok((me, parent))
+                    let unlinked = crate::link_prompt::for_status(&store, &pid, &said)?;
+                    Ok((me, parent, unlinked))
                 })
                 .await?;
                 let channels = self.channels.as_ref().ok_or_else(|| {
@@ -1384,7 +1824,7 @@ impl Hands for EngineHands {
                 channels
                     .receive(&ProjectId::new(parent.id.clone()), note)
                     .await?;
-                Ok(format!("Told {}'s coordinator.", parent.name))
+                Ok(format!("Told {}'s coordinator.{unlinked}", parent.name))
             }
             ToolCall::GroupMemory { key } => {
                 let (store, pid) = (self.store.clone(), ws.project_id.clone());
@@ -1394,7 +1834,7 @@ impl Hands for EngineHands {
                         Some(p) => store.get_project(&p),
                         None if !store.project_children(&pid)?.is_empty() => Ok(me),
                         None => Err(StoreError::Conflict(
-                            "This Project has no group, so no group memory; its own is in `bd memories`."
+                            "This Project has no group, so no group memory; `recall` reads its own."
                                 .into(),
                         )),
                     }
@@ -1437,10 +1877,138 @@ impl Hands for EngineHands {
                 })?;
                 let note = quark_triggers::Inbound::note(
                     me.name.clone(),
-                    format!("From {}, your program office:\n{}", me.name, text.trim()),
+                    format!("From {}{FROM_OFFICE}\n{}", me.name, text.trim()),
                 );
                 channels.receive(&ProjectId::new(team.id.clone()), note).await?;
                 Ok(format!("Sent to {}'s coordinator.", team.name))
+            }
+            ToolCall::SplitPlan {} => {
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let (project, split) =
+                    blocking(move || Ok((store.get_project(&pid)?, store.project_split(&pid)?)))
+                        .await?;
+                let Some(split) = split else {
+                    return Ok(
+                        "There is no plan to split this Project. Write one with `propose_split` when the user asks."
+                            .into(),
+                    );
+                };
+                if let Some(done) = crate::split_brief::done(&split) {
+                    return Ok(done);
+                }
+                // Readable even when it no longer fits, or it could not be mended.
+                let what = match self.preview_split(&project, &split.spec).await {
+                    Ok(preview) => crate::split_brief::text(&split, &preview),
+                    Err(CoreError::Invalid(why)) => format!(
+                        "Split plan, revision {} (last changed by {}). It no longer fits the Project and cannot be applied until you revise it: {why}",
+                        split.revision, split.updated_by
+                    ),
+                    Err(e) => return Err(e),
+                };
+                let teams: Vec<_> = split.spec.targets.iter().map(planned_team).collect();
+                let teams = serde_json::to_string(&teams)
+                    .map_err(|e| CoreError::Invalid(e.to_string()))?;
+                Ok(format!(
+                    "{what}\n\nThe whole plan, as `propose_split` takes it. To revise it, send all of `teams` with your changes and revision {}; what you leave out is dropped:\n{teams}",
+                    split.revision
+                ))
+            }
+            ToolCall::ProposeSplit {
+                teams,
+                path,
+                revision,
+            } => {
+                let teams = match path {
+                    Some(path) => {
+                        let (root, file) = (ws.root.clone(), path.clone());
+                        let (_, body) = tokio::task::spawn_blocking(move || {
+                            crate::artifacts::read_inside(&root, &file)
+                        })
+                        .await
+                        .map_err(|e| CoreError::Backend(e.to_string()))??;
+                        quark_coordinator::tools::teams_in(&body)
+                            .map_err(|e| CoreError::Invalid(format!("{path}: {e}")))?
+                    }
+                    None => teams.clone(),
+                };
+                let spec = quark_systems::SplitSpec {
+                    targets: teams.iter().map(split_target).collect(),
+                    parent: None,
+                };
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let (project, now) =
+                    blocking(move || Ok((store.get_project(&pid)?, store.project_split(&pid)?)))
+                        .await?;
+                if let Some(done) = now.as_ref().and_then(crate::split_brief::done) {
+                    return Err(CoreError::Refused(done));
+                }
+                let preview = self.preview_split(&project, &spec).await?;
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let base = revision.unwrap_or(0);
+                let split = blocking_refused("this Project is gone".into(), move || {
+                    store.save_project_split(&pid, base, &spec, COORDINATOR)
+                })
+                .await?;
+                Ok(crate::split_brief::text(&split, &preview))
+            }
+            ToolCall::TransferPlan {} => {
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let (project, plan, to) = blocking(move || {
+                    let plan = store.project_transfer(&pid)?;
+                    let to = plan.as_ref().map(|t| {
+                        store
+                            .get_project(&t.spec.to)
+                            .map_or_else(|_| t.spec.to.clone(), |p| p.name)
+                    });
+                    Ok((store.get_project(&pid)?, plan, to.unwrap_or_default()))
+                })
+                .await?;
+                let Some(plan) = plan else {
+                    return Ok(
+                        "There is no plan to hand work to another Project. Write one with `propose_transfer` when the user asks."
+                            .into(),
+                    );
+                };
+                if let Some(done) = crate::transfer_brief::done(&plan, &to) {
+                    return Ok(done);
+                }
+                // Readable even when it no longer fits, or it could not be mended.
+                let what = match self.preview_transfer(&project, &plan.spec).await {
+                    Ok(preview) => crate::transfer_brief::text(&plan, &preview),
+                    Err(CoreError::Invalid(why)) => format!(
+                        "Transfer plan, revision {} (last changed by {}). It no longer fits and cannot be applied until you revise it: {why}",
+                        plan.revision, plan.updated_by
+                    ),
+                    Err(e) => return Err(e),
+                };
+                let whole = serde_json::to_string(&planned_transfer(&plan.spec))
+                    .map_err(|e| CoreError::Invalid(e.to_string()))?;
+                Ok(format!(
+                    "{what}\n\nThe whole plan, as `propose_transfer` takes it. To revise it, send all of `plan` with your changes and revision {}; what you leave out is dropped:\n{whole}",
+                    plan.revision
+                ))
+            }
+            ToolCall::ProposeTransfer { plan, revision } => {
+                let (store, pid, plan) =
+                    (self.store.clone(), ws.project_id.clone(), plan.clone());
+                let (project, now) =
+                    blocking(move || Ok((store.get_project(&pid)?, store.project_transfer(&pid)?)))
+                        .await?;
+                if now.is_some_and(|t| t.state == quark_systems::SplitState::Applying) {
+                    return Err(CoreError::Refused(
+                        "The last transfer is being applied. The user finishes or undoes it first."
+                            .into(),
+                    ));
+                }
+                let spec = transfer_spec(&self.store, &ws.project_id, &plan)?;
+                let preview = self.preview_transfer(&project, &spec).await?;
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let base = revision.unwrap_or(0);
+                let plan = blocking_refused("this Project is gone".into(), move || {
+                    store.save_project_transfer(&pid, base, &spec, COORDINATOR)
+                })
+                .await?;
+                Ok(crate::transfer_brief::text(&plan, &preview))
             }
             ToolCall::Handoff {
                 team,
@@ -1588,10 +2156,13 @@ mod tests {
             terminal: None,
             worktree: None,
             worktree_at: None,
+            agent_session: None,
             host: None,
             unhealthy: None,
             unanswered_since: None,
             parked_at: None,
+            warnings: Vec::new(),
+            session_ended: false,
         }
     }
 
@@ -1805,6 +2376,7 @@ mod tests {
                 &p,
                 &ToolCall::Remember {
                     fact: "Run cargo nextest, not cargo test.".into(),
+                    replaces: Vec::new(),
                 },
             )
             .await
@@ -1813,6 +2385,149 @@ mod tests {
         assert_eq!(proposals.len(), 1);
         assert_eq!(proposals[0].source, MemorySource::Coordinator);
         assert!(engine.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_coordinator_plans_a_split_it_cannot_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, pid) = crate::artifacts::tests::project_with_repo(dir.path());
+        let (engine, p) = (Arc::new(StubEngine::new()), ProjectId::new(pid));
+        let home = tempfile::tempdir().unwrap();
+        // Without bd there are no issues, and the rest of a plan still works.
+        let beads = crate::beads::Beads::new(Some("/nowhere/bd".into()), String::new());
+        let hands = EngineHands::new(store.clone(), engine.clone()).with_issues(
+            crate::issues::Issues::new(Arc::new(beads), store.clone(), home.path().into()),
+        );
+        let run = |name: &str, args: serde_json::Value| {
+            let call = ToolCall::parse(name, &args).unwrap();
+            let (hands, p) = (&hands, &p);
+            async move { hands.run(p, &call).await }
+        };
+        let none = run("split_plan", serde_json::json!({})).await.unwrap();
+        assert!(none.contains("no plan"), "{none}");
+        let plan = serde_json::json!({"teams": [{"name": "Engine"}, {"name": "Lake"}]});
+        let said = run("propose_split", plan.clone()).await.unwrap();
+        assert!(said.contains("revision 1"), "{said}");
+        assert!(said.contains("Only the user can apply"), "{said}");
+        let read = run("split_plan", serde_json::json!({})).await.unwrap();
+        assert!(read.starts_with(&said), "{read}");
+        // A person's change comes back whole, ready to revise.
+        let spec: quark_systems::SplitSpec = serde_json::from_value(serde_json::json!({
+            "targets": [
+                {"name": "Engine", "goal": "Serve reads.", "labels": ["engine"], "repos": [],
+                 "instructions": "Keep it fast."},
+                {"name": "Lake"}
+            ]
+        }))
+        .unwrap();
+        store
+            .save_project_split(p.as_str(), 1, &spec, "Dana")
+            .unwrap();
+        let read = run("split_plan", serde_json::json!({})).await.unwrap();
+        let teams: serde_json::Value = serde_json::from_str(read.lines().last().unwrap()).unwrap();
+        let again = serde_json::json!({"revision": 2, "teams": teams});
+        run("propose_split", again).await.unwrap();
+        let kept = store.project_split(p.as_str()).unwrap().unwrap();
+        assert_eq!((kept.revision, &kept.spec), (3, &spec));
+        // The same teams from a file, for lists too long to send.
+        let ws = store.get_project(p.as_str()).unwrap().workspace_path;
+        let ws = std::path::PathBuf::from(ws.unwrap());
+        std::fs::write(ws.join("split.json"), teams.to_string()).unwrap();
+        let file = |path: &str| serde_json::json!({"revision": 3, "path": path});
+        run("propose_split", file("split.json")).await.unwrap();
+        let from_file = store.project_split(p.as_str()).unwrap().unwrap();
+        assert_eq!((from_file.revision, from_file.spec), (4, kept.spec));
+        std::fs::write(ws.join("split.json"), r#"[{"nam": "Lake"}]"#).unwrap();
+        let err = run("propose_split", file("split.json")).await.unwrap_err();
+        assert!(err.to_string().contains("split.json"), "{err}");
+        let err = run("propose_split", file("/etc/hosts")).await.unwrap_err();
+        assert!(err.to_string().contains("outside"), "{err}");
+        // A plan the Project outgrew can still be read and mended.
+        let gone: quark_systems::SplitSpec = serde_json::from_value(serde_json::json!({
+            "targets": [{"name": "Engine", "issues": ["x-9"]}]
+        }))
+        .unwrap();
+        store
+            .save_project_split(p.as_str(), 4, &gone, "Dana")
+            .unwrap();
+        let read = run("split_plan", serde_json::json!({})).await.unwrap();
+        assert!(read.contains("no longer fits"), "{read}");
+        assert!(read.contains("revision 5"), "{read}");
+        assert!(
+            read.ends_with(r#"[{"name":"Engine","issues":["x-9"]}]"#),
+            "{read}"
+        );
+        // Naming what is not there, and writing over a plan unread.
+        let bad =
+            serde_json::json!({"revision": 5, "teams": [{"name": "Lake", "issues": ["x-1"]}]});
+        let err = run("propose_split", bad).await.unwrap_err();
+        assert!(err.to_string().contains("x-1"), "{err}");
+        let err = run("propose_split", plan).await.unwrap_err();
+        assert!(err.to_string().contains("read it again"), "{err}");
+
+        store
+            .start_split(p.as_str(), 5, &Default::default())
+            .unwrap();
+        store.finish_split(p.as_str()).unwrap();
+        let edit = serde_json::json!({"revision": 5, "teams": [{"name": "Lake"}]});
+        assert!(run("propose_split", edit).await.is_err());
+        let read = run("split_plan", serde_json::json!({})).await.unwrap();
+        assert!(read.contains("was split"), "{read}");
+    }
+
+    #[tokio::test]
+    async fn the_coordinator_plans_a_transfer_it_cannot_apply() {
+        let (store, engine, p) = setup();
+        let home = tempfile::tempdir().unwrap();
+        let beads = crate::beads::Beads::new(Some("/nowhere/bd".into()), String::new());
+        let hands = EngineHands::new(store.clone(), engine.clone()).with_issues(
+            crate::issues::Issues::new(Arc::new(beads), store.clone(), home.path().into()),
+        );
+        let run = |name: &str, args: serde_json::Value| {
+            let call = ToolCall::parse(name, &args).unwrap();
+            let (hands, p) = (&hands, &p);
+            async move { hands.run(p, &call).await }
+        };
+        let none = run("transfer_plan", serde_json::json!({})).await.unwrap();
+        assert!(none.contains("no plan"), "{none}");
+        let input = serde_json::from_value(serde_json::json!({"name": "Lake"})).unwrap();
+        let lake = store.create_project(input).unwrap().id;
+        let merge = serde_json::json!({"plan": {"to": "lake", "merge": true}});
+        let said = run("propose_transfer", merge.clone()).await.unwrap();
+        assert!(said.contains("Merge into Lake, revision 1"), "{said}");
+        assert!(said.contains("Only the user can apply"), "{said}");
+        let kept = store.project_transfer(p.as_str()).unwrap().unwrap();
+        assert_eq!((kept.spec.to, kept.spec.merge), (lake.clone(), true));
+
+        // It reads back whole, and an unread change is refused.
+        let read = run("transfer_plan", serde_json::json!({})).await.unwrap();
+        assert!(read.starts_with(&said), "{read}");
+        let plan: serde_json::Value = serde_json::from_str(read.lines().last().unwrap()).unwrap();
+        let again = serde_json::json!({"revision": 1, "plan": plan});
+        run("propose_transfer", again).await.unwrap();
+        let err = run("propose_transfer", merge).await.unwrap_err();
+        assert!(err.to_string().contains("read it again"), "{err}");
+        for (plan, why) in [
+            (serde_json::json!({"to": "Nobody", "merge": true}), "Nobody"),
+            (
+                serde_json::json!({"to": "Lake", "decisions": ["D-9"]}),
+                "D-9",
+            ),
+            (serde_json::json!({"to": "Lake", "issues": ["x-1"]}), "x-1"),
+            (serde_json::json!({"to": "Lake"}), "hand over"),
+        ] {
+            let edit = serde_json::json!({"revision": 2, "plan": plan});
+            let err = run("propose_transfer", edit).await.unwrap_err();
+            assert!(err.to_string().contains(why), "{why}: {err}");
+        }
+
+        store
+            .start_transfer(p.as_str(), 2, &Default::default())
+            .unwrap();
+        let read = run("transfer_plan", serde_json::json!({})).await.unwrap();
+        assert!(read.contains("being applied"), "{read}");
+        let edit = serde_json::json!({"revision": 2, "plan": {"to": lake, "merge": true}});
+        assert!(run("propose_transfer", edit).await.is_err());
     }
 
     #[tokio::test]
@@ -1944,6 +2659,7 @@ mod tests {
                     change: MemoryChange::Add,
                     target: None,
                     reason: None,
+                    replaces: Vec::new(),
                 },
             )
             .unwrap()
@@ -1968,6 +2684,7 @@ mod tests {
                     text: None,
                     issue: Some("qk-3".into()),
                     reason: "It is a follow-up.".into(),
+                    replaces: Vec::new(),
                 },
             )
             .await
@@ -1983,6 +2700,7 @@ mod tests {
                 &p,
                 &ToolCall::Remember {
                     fact: "The box is up.".into(),
+                    replaces: Vec::new(),
                 },
             )
             .await
@@ -2000,6 +2718,7 @@ mod tests {
                     text: None,
                     issue: None,
                     reason: "Snapshot state.".into(),
+                    replaces: Vec::new(),
                 },
             )
             .await
@@ -2165,7 +2884,13 @@ mod tests {
         let hands = EngineHands::new(store.clone(), engine.clone());
         for fact in ["Keep it small.", "The box is up."] {
             hands
-                .run(&p, &ToolCall::Remember { fact: fact.into() })
+                .run(
+                    &p,
+                    &ToolCall::Remember {
+                        fact: fact.into(),
+                        replaces: Vec::new(),
+                    },
+                )
                 .await
                 .unwrap();
         }
@@ -2247,6 +2972,7 @@ mod tests {
                 &ToolCall::ForgetMemory {
                     key: "old-stack".into(),
                     why: "The stack was deleted.".into(),
+                    moved_to: None,
                 },
             )
             .await
@@ -2257,6 +2983,7 @@ mod tests {
                 &ToolCall::ForgetMemory {
                     key: "--all".into(),
                     why: "x".into(),
+                    moved_to: None,
                 },
             )
             .await;
@@ -2287,6 +3014,7 @@ mod tests {
             rule: None,
             user_named: false,
             issue: Some("qk-7".into()),
+            skill: None,
         };
         let out = hands.run(&p, &start).await.unwrap();
         assert!(
@@ -2363,6 +3091,7 @@ mod tests {
             rule: None,
             user_named: true,
             issue: None,
+            skill: None,
         };
         let out = hands.run(&p, &named).await.unwrap();
         assert_eq!(out, "Started stub-2 on claude fable.");
@@ -2480,6 +3209,40 @@ mod tests {
         let inbox = channels.inbox(&team).await;
         assert_eq!(inbox.len(), 1);
         assert!(inbox[0].body.contains("From Tempo, your program office"));
+
+        // The office sees that nothing came back, until something does.
+        let group = hands.run(&office_p, &ToolCall::Group {}).await.unwrap();
+        assert!(
+            group.contains("you messaged it just now, no status report since (last one just now)")
+                && group.contains("send the message again"),
+            "{group}"
+        );
+        hands
+            .run(
+                &team,
+                &ToolCall::ReportStatus {
+                    text: "Took the gateway.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let group = hands.run(&office_p, &ToolCall::Group {}).await.unwrap();
+        assert!(group.contains("; last status report just now]"), "{group}");
+        assert!(!group.contains("send the message again"), "{group}");
+
+        // Handling the notes changes nothing.
+        for project in [&office_p, &team] {
+            for m in channels.inbox(project).await {
+                channels
+                    .ack(project, &m.channel, &m.id, "user")
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            hands.run(&office_p, &ToolCall::Group {}).await.unwrap(),
+            group
+        );
     }
 
     #[tokio::test]
@@ -2556,6 +3319,92 @@ mod tests {
         fn last_typed(&self, _: &str) -> Option<OffsetDateTime> {
             *self.1.lock().unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn memory_that_bears_on_the_work_reaches_the_coordinator() {
+        let (store, engine, p) = setup();
+        let home = tempfile::tempdir().unwrap();
+        let bd = crate::memory_book::tests::fake_bd(
+            home.path(),
+            p.as_str(),
+            &[
+                (
+                    "gateway-lock",
+                    "Two gateway processes on one stack fight over the Glue lock.",
+                ),
+                ("icons", "Icons squeezed to dots need flex none."),
+                (
+                    "quark-rule-merge",
+                    "Merge your own pull requests once CI is green.",
+                ),
+            ],
+        );
+        let memory = Arc::new(
+            crate::beads::WorkerMemory::new(Some(bd), home.path().into()).with_store(store.clone()),
+        );
+
+        // A wake names what bears on its items, and not again soon after.
+        let typed = Arc::new(Typed::default());
+        let brain = InputBrain::new(store.clone(), typed.clone()).with_memory(memory.clone());
+        let turn = Turn {
+            id: format!("{p}#1"),
+            items: vec![quark_coordinator::WakeItem {
+                source: quark_core::Seq(1),
+                task: None,
+                need: quark_coordinator::Need::Inbound,
+                summary: "the gateway cannot take the Glue lock".into(),
+                key: "k".into(),
+            }],
+            attempt: 1,
+        };
+        brain.wake(&p, &turn).await.unwrap();
+        brain.wake(&p, &turn).await.unwrap();
+        let sent = typed.0.lock().unwrap().clone();
+        let extra = sent[0].strip_prefix(&turn.briefing()).unwrap();
+        assert!(extra.starts_with("- [memory] "), "{extra}");
+        assert!(
+            extra.contains("\n    `gateway-lock`: Two gateway"),
+            "{extra}"
+        );
+        assert!(
+            !extra.contains("icons") && !extra.contains("merge"),
+            "{extra}"
+        );
+        assert_eq!(sent[1], turn.briefing());
+
+        let hands = EngineHands::new(store.clone(), engine).with_memory(memory);
+        let recall = |key: Option<&str>, query: Option<&str>| ToolCall::Recall {
+            key: key.map(Into::into),
+            query: query.map(Into::into),
+        };
+        let out = hands
+            .run(&p, &recall(None, Some("lock gateway")))
+            .await
+            .unwrap();
+        assert!(out.starts_with("## gateway-lock\n"), "{out}");
+        hands
+            .run(&p, &recall(Some("gateway-lock"), None))
+            .await
+            .unwrap();
+        let book = store.memory_book(p.as_str()).unwrap();
+        let reads = |k: &str| book.iter().find(|e| e.key == k).unwrap().reads;
+        assert_eq!((reads("gateway-lock"), reads("icons")), (2, 0));
+
+        // A new fact close to one the Project has says so.
+        let fact = |replaces: Vec<String>| ToolCall::Remember {
+            fact: "The gateway now queues for the Glue lock instead of failing.".into(),
+            replaces,
+        };
+        let out = hands.run(&p, &fact(vec![])).await.unwrap();
+        assert!(out.contains("already has `gateway-lock`"), "{out}");
+        let out = hands
+            .run(&p, &fact(vec!["gateway-lock".into()]))
+            .await
+            .unwrap();
+        assert!(!out.contains("already has"), "{out}");
+        let made = store.list_memory_proposals(p.as_str(), None).unwrap();
+        assert_eq!(made[1].replaces, ["gateway-lock"]);
     }
 
     #[tokio::test]

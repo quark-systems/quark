@@ -98,61 +98,12 @@ struct NeedsYouView: View {
         } else {
             let items = s.status?.attention ?? []
             if family == .systemSmall {
-                small(items)
+                NeedsYouCount(waiting: items.count, first: items.first)
+                    .widgetURL(items.first.map { DeskLink($0).barURL } ?? DeskLink.home.barURL)
             } else {
-                list(items, max: family == .systemLarge ? 7 : 3)
+                NeedsYouList(items, waiting: items.count, most: family == .systemLarge ? 7 : 3, now: s.date) { DeskLink($0).barURL }
             }
         }
-    }
-
-    private func small(_ items: [AttentionItem]) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Header(title: "Needs you")
-            Spacer(minLength: 0)
-            Text("\(items.count)")
-                .font(.system(size: 40, weight: .semibold).monospacedDigit())
-                .foregroundStyle(items.isEmpty ? Color.secondary : Tone.needsYou.color)
-            Text(items.first?.title ?? "Nothing needs you")
-                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .widgetURL(items.first.map { DeskLink($0).barURL } ?? DeskLink.home.barURL)
-    }
-
-    private func list(_ items: [AttentionItem], max: Int) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Header(title: "Needs you")
-                Spacer()
-                if !items.isEmpty {
-                    Text("\(items.count)").font(.headline.monospacedDigit()).foregroundStyle(Tone.needsYou.color)
-                }
-            }
-            if items.isEmpty {
-                Spacer()
-                Text("Nothing needs you").font(.callout).foregroundStyle(.secondary)
-                Spacer()
-            } else {
-                ForEach(items.prefix(max)) { item in
-                    Link(destination: DeskLink(item).barURL) {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: item.kind.symbol).foregroundStyle(Tone.needsYou.color)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(item.title).font(.callout).lineLimit(1)
-                                Text([item.projectName, item.kind.label, item.sinceDate.map { ago($0, now: s.date) }]
-                                    .compactMap { $0 }.joined(separator: " · "))
-                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                        }
-                    }
-                }
-                Spacer(minLength: 0)
-                if items.count > max {
-                    Text("and \(items.count - max) more").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -177,41 +128,8 @@ struct ProjectsView: View {
         if let error = s.error {
             Unreachable(error: error)
         } else {
-            let projects = s.status?.projects ?? []
-            let max = family == .systemLarge ? 8 : 3
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Header(title: "Projects")
-                    Spacer()
-                    if let counts = s.status?.counts, !counts.summary.isEmpty {
-                        Text(counts.summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                }
-                if projects.isEmpty {
-                    Spacer()
-                    Text("No projects yet").font(.callout).foregroundStyle(.secondary)
-                    Spacer()
-                } else {
-                    ForEach(projects.prefix(max)) { p in
-                        Link(destination: DeskLink.project(p.id).barURL) {
-                            HStack(spacing: 8) {
-                                Circle().fill(p.tone.color).frame(width: 8, height: 8)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(p.name).font(.callout.weight(.medium)).lineLimit(1)
-                                    Text(p.line(now: s.date)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                }
-                                Spacer(minLength: 0)
-                                if p.attention > 0 {
-                                    Text("\(p.attention)").font(.caption.weight(.semibold).monospacedDigit())
-                                        .foregroundStyle(Tone.needsYou.color)
-                                }
-                            }
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            ProjectsGlance((s.status?.projects ?? []).map(\.row), summary: s.status?.counts.summary,
+                           most: family == .systemLarge ? 8 : 3, now: s.date) { DeskLink.project($0.id).barURL }
         }
     }
 }
@@ -238,7 +156,7 @@ struct QuotaView: View {
             Unreachable(error: error)
         } else {
             VStack(alignment: .leading, spacing: 6) {
-                Header(title: "Quota")
+                GlanceHeader("Quota")
                 if s.accounts.isEmpty {
                     Spacer()
                     Text("No quota reported").font(.callout).foregroundStyle(.secondary)
@@ -297,7 +215,7 @@ struct HostsView: View {
             Unreachable(error: error)
         } else {
             VStack(alignment: .leading, spacing: 6) {
-                Header(title: "Hosts")
+                GlanceHeader("Hosts")
                 if s.hosts.isEmpty {
                     Spacer()
                     Text("No hosts reported").font(.callout).foregroundStyle(.secondary)
@@ -344,24 +262,12 @@ struct HostsView: View {
 
 // MARK: Parts
 
-struct Header: View {
-    let title: String
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "atom").font(.caption)
-            Text(title).font(.caption.weight(.semibold))
-        }
-        .foregroundStyle(.secondary)
-    }
-}
-
 struct Unreachable: View {
     let error: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Header(title: "Quark")
+            GlanceHeader("Quark")
             Spacer()
             Text(error).font(.callout).foregroundStyle(.secondary)
             Spacer()

@@ -52,21 +52,57 @@ variable "worker_instance_types" {
 }
 
 variable "worker_warm_nodes" {
-  description = "gVisor worker nodes kept running while idle (the WorkerPool's replicas): 1 keeps the first wake fast, 0 costs nothing when nobody works."
+  description = "gVisor worker nodes kept running while idle (the fewest worker-autoscaler keeps): 1 keeps the first wake fast, 0 costs nothing when nobody works."
   type        = number
   default     = 1
 }
 
 variable "worker_max_nodes" {
-  description = "Most gVisor worker nodes Karpenter may run at once (a cost ceiling)."
+  description = "Most gVisor worker nodes at once (a cost ceiling): worker-autoscaler adds one when a runtime or worker host finds no room, and removes one that has been empty for 10 minutes."
   type        = number
   default     = 3
+}
+
+variable "cluster_worker_hosts" {
+  description = "General worker hosts each person's runtime may wake (the gateway's CLUSTER_WORKER_HOSTS, 0 to 8). Each is a 24 GiB sandbox; a runtime's core reads the count when it boots fresh."
+  type        = number
+  default     = 1
+  validation {
+    condition     = var.cluster_worker_hosts >= 0 && var.cluster_worker_hosts <= 8 && floor(var.cluster_worker_hosts) == var.cluster_worker_hosts
+    error_message = "cluster_worker_hosts is a whole number from 0 to 8."
+  }
+}
+
+variable "cluster_snapshot_every" {
+  description = "How often the gateway snapshots each running runtime core (CLUSTER_SNAPSHOT_EVERY, a Go duration such as 4h); 0 turns scheduled snapshots off. A snapshot pauses the core briefly."
+  type        = string
+  default     = "4h"
+  validation {
+    condition     = can(regex("^(0|([0-9]+(h|m|s))+)$", var.cluster_snapshot_every))
+    error_message = "cluster_snapshot_every is 0 or a duration such as 4h or 90m."
+  }
 }
 
 variable "worker_disk_gib" {
   description = "Root volume for gVisor workers; holds /var/lib/ate (live durableDirs + node-local snapshots), sized for ~19 actors x (20 GiB live + 20 GiB snapshot) + headroom."
   type        = number
   default     = 800
+}
+
+variable "worker_host_disk_gib" {
+  description = "An EBS disk (gp3) of this many GiB for each new worker host, which keeps clones, builds and conversations through a crash; 0 keeps them on the node, saved only when the host sleeps. A disk is billed while its host sleeps too, and can't be resized. Puts every gVisor worker node in worker_zone."
+  type        = number
+  default     = 0
+  validation {
+    condition     = var.worker_host_disk_gib == 0 || (var.worker_host_disk_gib >= 20 && var.worker_host_disk_gib <= 1000 && floor(var.worker_host_disk_gib) == var.worker_host_disk_gib)
+    error_message = "worker_host_disk_gib is 0, or a whole number from 20 to 1000."
+  }
+}
+
+variable "worker_zone" {
+  description = "Availability zone of the gVisor worker nodes with worker_host_disk_gib (empty: the VPC's first). Disks can't move to another zone: don't change it once worker hosts have them."
+  type        = string
+  default     = ""
 }
 
 variable "worker_dirty_bytes" {
@@ -78,7 +114,7 @@ variable "worker_dirty_bytes" {
 variable "substrate_image_tag" {
   description = "Substrate release whose images are mirrored into ECR (ATE_IMAGE_TAG)."
   type        = string
-  default     = "v1.0.1"
+  default     = "v1.1.0"
 }
 
 variable "rds_instance_class" {

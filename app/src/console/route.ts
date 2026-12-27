@@ -2,6 +2,7 @@
 // /console/agents, /console/connections, /console/usage, /console/updates (everyone), /console/settings and /console/account, with the org in ?org=.
 // The instance admin's pages (the Quark Cloud Platform scope, for deployment admins only) are under /console/instance:
 // Overview, /fleet, /alarms and /access (who may sign in to this Quark Cloud; /console/sign-in is its old address).
+// /console/instance/fleet/<id> is one runtime's map.
 // Plain history navigation, so a page can be linked and reloaded. Addresses from before the
 // redesign still open the page that took their place: /console/tools is Agents, /console/you is
 // Your account, and a runtime's old page (/console/projects/<id>, /console/clusters/<id>) is under
@@ -23,13 +24,18 @@ export interface Route { page: Page; org: string | null; runtime: string | null 
 
 const OLD: Record<string, Page> = { clusters: "projects", tools: "agents", you: "account", "sign-in": "instance-access" };
 
+const ID = /^[A-Za-z0-9_-]+$/;
+
 export function readRoute(loc: { pathname: string; search: string } = location): Route {
-  const [first = "", id] = loc.pathname.replace(/^\/console\/?/, "").split("/");
+  const [first = "", id, rest] = loc.pathname.replace(/^\/console\/?/, "").split("/");
   const org = new URLSearchParams(loc.search).get("org");
-  if (first === "instance") return { page: INSTANCE_PATH[id ?? ""] ?? "instance", org, runtime: null };
+  if (first === "instance") {
+    const page = INSTANCE_PATH[id ?? ""] ?? "instance";
+    return { page, org, runtime: page === "instance-fleet" && rest && ID.test(rest) ? rest : null };
+  }
   const named: string = OLD[first] ?? first;
   const page: Page = (PAGES as string[]).includes(named) || (INSTANCE_PAGES as string[]).includes(named) ? (named as Page) : "home";
-  const runtime = (page === "projects" || page === "usage") && id && /^[A-Za-z0-9_-]+$/.test(id) ? id : null;
+  const runtime = (page === "projects" || page === "usage") && id && ID.test(id) ? id : null;
   return { page: runtime ? "usage" : page, org, runtime };
 }
 
@@ -45,9 +51,15 @@ export function runtimeHref(id: string, org: string | null): string {
   return org ? `${path}?org=${encodeURIComponent(org)}` : path;
 }
 
+/** One runtime's map, for the instance admin. */
+export function fleetRuntimeHref(id: string, org: string | null): string {
+  const path = `/console/instance/fleet/${encodeURIComponent(id)}`;
+  return org ? `${path}?org=${encodeURIComponent(org)}` : path;
+}
+
 /** The address a route is known by now, so an old link is rewritten once it has been read. */
 export function routeHref(r: Route): string {
-  return r.runtime ? runtimeHref(r.runtime, r.org) : pageHref(r.page, r.org);
+  return r.runtime ? (r.page === "instance-fleet" ? fleetRuntimeHref : runtimeHref)(r.runtime, r.org) : pageHref(r.page, r.org);
 }
 
 /** Where someone lands when they ask for a page their role doesn't have: Home. */

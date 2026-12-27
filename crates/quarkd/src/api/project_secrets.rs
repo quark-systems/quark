@@ -7,11 +7,11 @@ use std::sync::Arc;
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::Json;
-use quark_systems::ErrorBody;
+use quark_systems::{ErrorBody, SecretPlace, SecretStorage};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use super::{db, ApiError, AppState};
+use super::{db, ensure_secrets, ApiError, AppState};
 use crate::project_secrets::{
     self as ps, env_problem, header_problem, host_problem, Refused, Rules, HOSTS_MAX, VALUE_MAX,
 };
@@ -33,13 +33,31 @@ pub struct ProjectSecret {
     pub hint: String,
     /// When the value was last set.
     pub since: String,
-    /// Not tracked yet: always null.
+    /// When a worker last received this value, or null when Quark has
+    /// no record (no launch since recording started, or the value was
+    /// replaced). Null does not prove the secret was never used.
     pub last_used: Option<String>,
+    /// Which store has the value; none at the edge, or when the store has
+    /// lost it.
+    pub kept_in: Option<SecretPlace>,
+    /// Its earlier value may still be in the system keyring, which couldn't
+    /// be reached; Quark deletes it once it can.
+    pub old_copy: bool,
 }
 
-impl From<ProjectSecretRow> for ProjectSecret {
-    fn from(r: ProjectSecretRow) -> Self {
+impl ProjectSecret {
+    fn new(r: ProjectSecretRow, state: &AppState) -> Self {
+        let kept = (r.mode == "value")
+            .then(|| {
+                let credentials = state.accounts.credentials();
+                credentials
+                    .secrets()
+                    .kept(&ps::service(&r.project_id, &r.id))
+            })
+            .flatten();
         Self {
+            kept_in: kept.map(|k| k.place),
+            old_copy: kept.is_some_and(|k| k.old_copy),
             id: r.id,
             name: r.name,
             env: r.env,
@@ -49,7 +67,7 @@ impl From<ProjectSecretRow> for ProjectSecret {
             mode: r.mode,
             hint: r.hint,
             since: r.set_at,
-            last_used: None,
+            last_used: r.last_used,
         }
     }
 }
@@ -62,6 +80,14 @@ pub struct ProjectSecrets {
     /// `cloud`: at a Quark Cluster's edge; `local`: workers get the value.
     #[serde(rename = "where")]
     pub where_: String,
+    /// Where this daemon keeps values now, or why it keeps none.
+    pub storage: SecretStorage,
+}
+
+/// The secret store didn't do it: nothing the request got wrong.
+fn store_failed(e: String) -> ApiError {
+    tracing::warn!(error = %e, "the secret store failed");
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "secret_store", e)
 }
 
 /// A secret to add, or a change to one (no value keeps it).
@@ -79,17 +105,6 @@ pub struct SetProjectSecret {
     pub mode: String,
     #[serde(default)]
     pub value: Option<String>,
-}
-
-fn ensure_keychain(rt: &DaemonRuntime) -> Result<(), ApiError> {
-    if !rt.capabilities.keychain {
-        return Err(ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "keychain_disabled",
-            "local Keychain storage is disabled in this environment",
-        ));
-    }
-    Ok(())
 }
 
 /// The org's rules and whether this runtime has an edge.
@@ -121,7 +136,11 @@ async fn list(state: &AppState, id: &str) -> Result<ProjectSecrets, ApiError> {
     .await?;
     let (rules, edge) = rules().await?;
     Ok(ProjectSecrets {
-        secrets: rows.into_iter().map(Into::into).collect(),
+        storage: state.accounts.credentials().secrets().storage().await,
+        secrets: rows
+            .into_iter()
+            .map(|r| ProjectSecret::new(r, state))
+            .collect(),
         rules,
         where_: if edge { "cloud" } else { "local" }.into(),
     })
@@ -302,10 +321,14 @@ async fn save(
     }
     if input.mode == "value" {
         if let Some(v) = &input.value {
-            credentials.keep(&service, v).await?;
+            credentials
+                .secrets()
+                .set(&service, v)
+                .await
+                .map_err(store_failed)?;
         }
     } else if old.as_ref().is_some_and(|o| o.mode == "value") {
-        if let Err(e) = credentials.forget(&service).await {
+        if let Err(e) = credentials.secrets().delete(&service).await {
             tracing::warn!(%project, secret = %id, error = %e, "could not forget a secret's old value");
         }
     }
@@ -315,6 +338,14 @@ async fn save(
             chars[chars.len().saturating_sub(4)..].iter().collect()
         }
         None => old.as_ref().map(|o| o.hint.clone()).unwrap_or_default(),
+    };
+    // A new value was never given to a worker: clear the old value's
+    // stamp, so the row doesn't claim the new value was already used.
+    // An edit without a value keeps it.
+    let (set_at, last_used) = match (&input.value, &old) {
+        (Some(_), _) => (crate::now_rfc3339(), None),
+        (None, Some(o)) => (o.set_at.clone(), o.last_used.clone()),
+        (None, None) => (crate::now_rfc3339(), None),
     };
     let row = ProjectSecretRow {
         id: id.to_string(),
@@ -326,19 +357,24 @@ async fn save(
         prefix: input.prefix,
         mode: input.mode,
         hint,
-        set_at: if input.value.is_some() {
-            crate::now_rfc3339()
-        } else {
-            old.map(|o| o.set_at).unwrap_or_else(crate::now_rfc3339)
-        },
+        set_at,
+        last_used,
     };
     let kept = row.clone();
-    db(state, move |s| s.put_project_secret(&kept)).await?;
+    let replacing = input.value.is_some();
+    if replacing {
+        // A new value: its stamp starts empty (see above).
+        db(state, move |s| s.put_project_secret(&kept)).await?;
+    } else {
+        // No new value: keep whatever stamp the database holds now, in
+        // case a worker received the secret while this edit ran.
+        db(state, move |s| s.put_project_secret_keep_last_used(&kept)).await?;
+    }
     if row.mode == "edge" {
         ps::ensure_host(project);
     }
     tracing::info!(%project, secret = %row.id, env = %row.env, mode = %row.mode, "kept a project secret");
-    Ok(row.into())
+    Ok(ProjectSecret::new(row, state))
 }
 
 /// Add a secret to the Project.
@@ -362,7 +398,7 @@ pub async fn add_secret(
     Path(id): Path<String>,
     Json(input): Json<SetProjectSecret>,
 ) -> Result<Json<ProjectSecret>, ApiError> {
-    ensure_keychain(&rt)?;
+    ensure_secrets(&rt)?;
     let pid = id.clone();
     let others = db(&state, move |s| {
         s.get_project(&pid)?;
@@ -395,7 +431,7 @@ pub async fn change_secret(
     Path((id, secret)): Path<(String, String)>,
     Json(input): Json<SetProjectSecret>,
 ) -> Result<Json<ProjectSecret>, ApiError> {
-    ensure_keychain(&rt)?;
+    ensure_secrets(&rt)?;
     if !ps::id_ok(&secret) {
         return Err(ApiError::not_found());
     }
@@ -424,7 +460,7 @@ pub async fn remove_secret(
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path((id, secret)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    ensure_keychain(&rt)?;
+    ensure_secrets(&rt)?;
     if !ps::id_ok(&secret) {
         return Err(ApiError::not_found());
     }
@@ -445,8 +481,10 @@ pub async fn remove_secret(
         state
             .accounts
             .credentials()
-            .forget(&ps::service(&id, &secret))
-            .await?;
+            .secrets()
+            .delete(&ps::service(&id, &secret))
+            .await
+            .map_err(store_failed)?;
     }
     let (pid, sid) = (id.clone(), secret.clone());
     db(&state, move |s| s.delete_project_secret(&pid, &sid)).await?;
@@ -502,6 +540,7 @@ mod tests {
             mode: mode.into(),
             hint: "abcd".into(),
             set_at: String::new(),
+            last_used: None,
         }
     }
 

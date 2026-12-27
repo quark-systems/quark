@@ -87,6 +87,7 @@ fn setup() -> Setup {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
     let failover = Failover::new(store.clone(), engine.clone(), accounts, harnesses);
     // Default accounts keep their logs under the fake home; added accounts
@@ -157,10 +158,13 @@ impl Setup {
                 terminal: None,
                 worktree: Some(self.worktree.clone()),
                 worktree_at: None,
+                agent_session: None,
                 host: None,
                 unhealthy: None,
                 unanswered_since: None,
                 parked_at: None,
+                warnings: Vec::new(),
+                session_ended: false,
             }],
         });
     }
@@ -634,10 +638,13 @@ async fn a_limit_the_worker_passed_and_a_finished_task_are_left_alone() {
             terminal: None,
             worktree: Some(s.worktree.clone()),
             worktree_at: None,
+            agent_session: None,
             host: None,
             unhealthy: None,
             unanswered_since: None,
             parked_at: None,
+            warnings: Vec::new(),
+            session_ended: false,
         }],
     });
     s.claude_session(&s.home().join(".claude"), "s1", &[claude_rate_limit()]);

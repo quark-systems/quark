@@ -98,6 +98,7 @@ pub enum TranscriptFormat {
     ClaudeJsonl,
     CodexRollout,
     PiSession,
+    OpencodeDb,
 }
 
 /// Where a harness writes its session log.
@@ -567,7 +568,7 @@ impl HarnessRegistry {
                         confidence: signals.confidence(),
                         source: signals.summary,
                     },
-                    transcript: h.transcript(&self.env, &account).is_some(),
+                    transcript: crate::transcripts::Reader::for_harness(h.id()).is_some(),
                     account_env: h.account_env().map(Into::into),
                     key_env: h.key_env().map(Into::into),
                     host_token_env: h.host_token_env().map(Into::into),

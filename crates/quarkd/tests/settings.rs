@@ -78,6 +78,7 @@ async fn settings_read_every_switch_and_change_holdout_and_standing_approval() {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
 
     let project = store
@@ -120,6 +121,10 @@ async fn settings_read_every_switch_and_change_holdout_and_standing_approval() {
     let (status, s) = call(&app, "GET", &uri, None).await;
     assert_eq!(status, 200, "{s}");
     assert_eq!(s["standing_approval"], false);
+    // A Project created before the setting existed starts on `always`,
+    // with CHANGELOG.md left out.
+    assert_eq!(s["merge_recheck"], "always");
+    assert_eq!(s["merge_recheck_exempt"], json!(["CHANGELOG.md"]));
     assert_eq!(s["delivery"], "gated");
     assert_eq!(s["agent_config"]["pool"], "max");
     assert_eq!(s["dispatch"]["rules"], 1);
@@ -132,9 +137,35 @@ async fn settings_read_every_switch_and_change_holdout_and_standing_approval() {
         s["verification"]["sources"],
         json!([{
             "source": "app", "checks": [], "journeys": null,
-            "holdout": {"enabled": true, "categories": ["smoke"], "timeout_s": null}
+            "holdout": {"enabled": true, "categories": ["smoke"], "timeout_s": null},
+            "review_loop": null, "drivers": []
         }])
     );
+    // The review loop is off until someone turns it on.
+    let default_review = json!({"enabled": true, "reviewer": null, "cross_model": true,
+        "block_on": ["blocking"], "rules": null});
+    let default_loop = json!({"enabled": false, "post_to_pr": true, "draft": true, "max_rounds": 3,
+        "review": default_review, "verify": {"enabled": true, "verifier": null}});
+    assert_eq!(s["verification"]["review_loop"], default_loop);
+
+    let on = json!({"enabled": true, "post_to_pr": true, "draft": false, "max_rounds": 5,
+        "verify": {"enabled": false, "verifier": null},
+        "review": {"enabled": true, "cross_model": false, "block_on": ["blocking"], "rules": null,
+            "reviewer": {"harness": "codex", "model": null, "effort": null, "pool": null}}});
+    let change = json!({"revision": revision, "review_loop": on});
+    let (status, s) = call(&app, "PATCH", &uri, Some(change.clone())).await;
+    assert_eq!(status, 200, "{s}");
+    assert_eq!(s["verification"]["review_loop"], on);
+    // Made against a file that has changed since.
+    let (status, e) = call(&app, "PATCH", &uri, Some(change)).await;
+    assert_eq!(
+        (status.as_u16(), &e["error"]["code"]),
+        (409, &json!("settings_changed"))
+    );
+    let back = json!({"review_loop": default_loop});
+    let (status, s) = call(&app, "PATCH", &uri, Some(back)).await;
+    assert_eq!(status, 200, "{s}");
+    let revision = s["verification"]["revision"].as_str().unwrap().to_string();
 
     // Holdout off: one commit of project.yaml, and the gates compiled from
     // main no longer run the app's holdout tests.
@@ -182,6 +213,27 @@ async fn settings_read_every_switch_and_change_holdout_and_standing_approval() {
     )));
     assert!(store.get_project(&project.id).unwrap().standing_approval);
 
+    // The re-check setting round-trips through the settings read.
+    let (status, s) = call(
+        &app,
+        "PATCH",
+        &uri,
+        Some(json!({"merge_recheck": "same_files", "merge_recheck_exempt": ["CHANGELOG.md", "docs/CHANGELOG.md"]})),
+    )
+    .await;
+    assert_eq!(status, 200, "{s}");
+    assert_eq!(s["merge_recheck"], "same_files");
+    assert_eq!(
+        s["merge_recheck_exempt"],
+        json!(["CHANGELOG.md", "docs/CHANGELOG.md"])
+    );
+    let stored = store.get_project(&project.id).unwrap();
+    assert_eq!(stored.merge_recheck, quark_systems::MergeRecheck::SameFiles);
+    assert_eq!(
+        stored.merge_recheck_exempt,
+        vec!["CHANGELOG.md", "docs/CHANGELOG.md"]
+    );
+
     let (status, _) = call(&app, "GET", "/v1/projects/prj_missing/settings", None).await;
     assert_eq!(status, 404);
 }
@@ -215,6 +267,7 @@ async fn compaction_is_set_in_settings_and_shown_with_the_coordinator_context() 
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
     let project = store
         .create_project(CreateProject {
@@ -319,6 +372,7 @@ async fn the_coordinators_agent_is_changed_through_a_switch() {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
     let project = store
         .create_project(CreateProject {

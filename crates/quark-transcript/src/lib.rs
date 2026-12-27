@@ -22,17 +22,21 @@
 //!   the folder's newest conversation named in `cache/last_conversations.json`.
 //!
 //! IBM Bob keeps no log file: its conversation is rows of its database,
-//! read by the daemon and parsed one row at a time ([`parse_bob_message`]).
+//! read through [`bob_db`] and parsed one row at a time ([`parse_bob_message`]).
+//! OpenCode keeps a database too, read a session at a time ([`opencode`]).
 
 pub mod antigravity;
 mod bob;
+pub mod bob_db;
 mod claude;
 mod codex;
 mod kiro;
 mod locate;
+pub mod opencode;
 mod pi;
 mod rate_limit;
 mod reader;
+pub mod sqlite;
 mod tool;
 mod usage;
 

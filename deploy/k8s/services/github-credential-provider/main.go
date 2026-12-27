@@ -131,7 +131,7 @@ func requireURISAN(want string) func(tls.ConnectionState) error {
 }
 
 func main() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+	slog.SetDefault(slog.New(slog.NewJSONHandler(redactedLog(os.Stdout), nil)))
 	ctx := context.Background()
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(env("AWS_REGION", "us-east-1")))
 	if err != nil {

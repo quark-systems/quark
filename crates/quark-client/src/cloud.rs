@@ -96,14 +96,30 @@ fn id_segment(id: &str) -> Result<&str, String> {
     }
 }
 
-/// A console path: `/v1/me`, or `/v1/orgs/` followed by id segments.
-fn console_path(path: &str) -> Result<(), String> {
+/// A console path: `/v1/me`, or `/v1/me/` or `/v1/orgs/` followed by id
+/// segments (the person's own sign-ins, such as `/v1/me/agents/claude`,
+/// and their orgs). About reads Quark Cloud's build and releases too:
+/// `GET /healthz` and `GET /v1/releases`, with at most a `limit=<n>` query.
+fn console_path(method: &str, path: &str) -> Result<(), String> {
+    let refuse = || format!("{path} is not a console path");
     if path == "/v1/me" {
         return Ok(());
     }
+    if method == "GET" {
+        if path == "/healthz" || path == "/v1/releases" {
+            return Ok(());
+        }
+        if let Some(n) = path.strip_prefix("/v1/releases?limit=") {
+            return match !n.is_empty() && n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()) {
+                true => Ok(()),
+                false => Err(refuse()),
+            };
+        }
+    }
     let rest = path
         .strip_prefix("/v1/orgs/")
-        .ok_or_else(|| format!("{path} is not a console path"))?;
+        .or_else(|| path.strip_prefix("/v1/me/"))
+        .ok_or_else(refuse)?;
     rest.split('/')
         .try_for_each(|seg| id_segment(seg).map(|_| ()))
 }
@@ -463,7 +479,7 @@ impl Cloud {
         body: Option<Value>,
     ) -> Result<Value, String> {
         let control = control_url(control)?;
-        console_path(path)?;
+        console_path(method, path)?;
         let method = match method {
             "GET" => reqwest::Method::GET,
             "POST" => reqwest::Method::POST,
@@ -698,14 +714,49 @@ pub fn device_name(app: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn console_paths_are_the_org_api_only() {
-        assert!(super::console_path("/v1/me").is_ok());
-        assert!(super::console_path("/v1/orgs/org_1/members").is_ok());
-        assert!(super::console_path("/v1/orgs/org_1/invitations/inv_2").is_ok());
-        assert!(super::console_path("/v1/orgs/org_1/../tokens").is_err());
-        assert!(super::console_path("/v1/tokens").is_err());
-        assert!(super::console_path("/v1/orgs/").is_err());
-        assert!(super::console_path("/v1/orgs/a?b=1").is_err());
+    fn console_paths_are_the_org_and_me_api_only() {
+        assert!(super::console_path("PUT", "/v1/me").is_ok());
+        assert!(super::console_path("PUT", "/v1/orgs/org_1/members").is_ok());
+        assert!(super::console_path("PUT", "/v1/orgs/org_1/invitations/inv_2").is_ok());
+        assert!(super::console_path("PUT", "/v1/me/agents").is_ok());
+        assert!(super::console_path("PUT", "/v1/me/agents/codex/chatgpt/finish").is_ok());
+        assert!(super::console_path("PUT", "/v1/me/sessions/ses_1").is_ok());
+        assert!(super::console_path("PUT", "/v1/me/../tokens").is_err());
+        assert!(super::console_path("PUT", "/v1/me/").is_err());
+        assert!(super::console_path("PUT", "/v1/orgs/org_1/../tokens").is_err());
+        assert!(super::console_path("PUT", "/v1/tokens").is_err());
+        assert!(super::console_path("PUT", "/v1/orgs/").is_err());
+        assert!(super::console_path("PUT", "/v1/orgs/a?b=1").is_err());
+        assert!(super::console_path("GET", "/healthz").is_ok());
+        assert!(super::console_path("GET", "/v1/releases?limit=10").is_ok());
+        assert!(super::console_path("DELETE", "/v1/releases").is_err());
+        assert!(super::console_path("GET", "/v1/releases?limit=1&x=2").is_err());
+    }
+
+    /// Every call the desktop app's Quark Cloud client (app/src/cloud.ts)
+    /// makes must pass the relay's guard: a new route there fails here.
+    #[test]
+    fn every_desktop_cloud_call_is_relayed() {
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/cloud.ts"),
+        )
+        .unwrap();
+        let call = regex::Regex::new(r#"call<[^(]*>\(\s*"([A-Z]+)",\s*[`"]([^`"]+)[`"]"#).unwrap();
+        let expr = regex::Regex::new(r"\$\{[^}]*\}").unwrap();
+        let mut seen = 0;
+        for c in call.captures_iter(&src) {
+            let path = c[2].replace("${org(o)}", "/v1/orgs/org_1");
+            let path = path.replace("?limit=${limit}", "?limit=10");
+            let path = expr.replace_all(&path, "id_1");
+            assert!(
+                super::console_path(&c[1], &path).is_ok(),
+                "{} {} (app/src/cloud.ts) is refused by the desktop relay",
+                &c[1],
+                &c[2]
+            );
+            seen += 1;
+        }
+        assert!(seen >= 15, "found only {seen} calls in app/src/cloud.ts");
     }
 
     use super::*;

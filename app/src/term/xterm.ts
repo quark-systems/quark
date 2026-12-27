@@ -5,9 +5,21 @@ import { FitAddon } from "@xterm/addon-fit";
 // betas before 0.20.0-beta.333 reuse the shared glyph atlas wiped by a GPU process restart. Move
 // back to a stable release once 6.1 ships.
 import { WebglAddon } from "@xterm/addon-webgl";
-import "@xterm/xterm/css/xterm.css";
 import { AdapterCallbacks, AdapterOptions, TermAdapter, minimumContrast, terminalTheme } from "./types";
 import { cssColor, isLight, SCHEME_EVENT } from "../theme";
+
+// The spinner fallback (see types.ts): register it here, in the on-demand part,
+// and wait for it in open() before xterm measures its cells, so a late load
+// never shifts them. The asset is bundled with this part.
+const spinnerFace = typeof FontFace !== "undefined" && typeof document !== "undefined"
+  ? new FontFace("Quark Spinner", `url(${new URL("./spinner.ttf", import.meta.url).href})`)
+  : null;
+if (spinnerFace && document.fonts) document.fonts.add(spinnerFace);
+
+async function spinnerFontReady(): Promise<void> {
+  if (!spinnerFace || !document.fonts) return;
+  try { await spinnerFace.load(); } catch { /* a missing fallback only costs the spinner glyphs */ }
+}
 
 // Open terminals repaint when the light/dark scheme changes.
 const live = new Set<Terminal>();
@@ -39,6 +51,7 @@ export function createXterm(o: AdapterOptions, cb: AdapterCallbacks): TermAdapte
     get kind() { return kind; },
     async open(host) {
       el = host;
+      await spinnerFontReady();
       term.open(host);
       if (o.renderer !== "dom") {
         try {

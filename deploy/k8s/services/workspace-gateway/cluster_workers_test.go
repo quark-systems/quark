@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	ateapi "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type fakeWorkerActors struct {
@@ -24,6 +26,9 @@ type fakeWorkerActors struct {
 	// hold, when set, makes a suspend wait for it; suspendErr is its context's error then.
 	hold       chan struct{}
 	suspendErr error
+	async      []actorRef // those of suspended that didn't wait for the upload
+	snapshots  map[actorRef][]*ateapi.Snapshot
+	crashedFor time.Duration // how long ago the CRASHED ones crashed
 }
 
 // suspendedCount waits a moment for a suspend, which runs apart from its request.
@@ -49,8 +54,12 @@ func (f *fakeWorkerActors) Actor(_ context.Context, ref actorRef) (*ateapi.Actor
 	if !ok {
 		return nil, status.Error(codes.NotFound, "no actor")
 	}
-	return &ateapi.Actor{Metadata: &ateapi.ResourceMetadata{Atespace: ref.atespace, Name: ref.name, Uid: "uid-" + ref.name},
-		Status: &ateapi.ActorStatus{State: st}}, nil
+	a := &ateapi.Actor{Metadata: &ateapi.ResourceMetadata{Atespace: ref.atespace, Name: ref.name, Uid: "uid-" + ref.name},
+		Status: &ateapi.ActorStatus{State: st, Snapshots: f.snapshots[ref]}}
+	if st == ateapi.ActorState_ACTOR_STATE_CRASHED {
+		a.Status.Crash = &ateapi.ActorCrash{CrashTime: timestamppb.New(time.Now().Add(-f.crashedFor))}
+	}
+	return a, nil
 }
 
 func (f *fakeWorkerActors) Suspend(ctx context.Context, ref actorRef) error {
@@ -63,6 +72,13 @@ func (f *fakeWorkerActors) Suspend(ctx context.Context, ref actorRef) error {
 	f.suspendErr = ctx.Err()
 	f.actors[ref] = ateapi.ActorState_ACTOR_STATE_SUSPENDED
 	return nil
+}
+
+func (f *fakeWorkerActors) SuspendAsync(ctx context.Context, ref actorRef) error {
+	f.mu.Lock()
+	f.async = append(f.async, ref)
+	f.mu.Unlock()
+	return f.Suspend(ctx, ref)
 }
 
 func (f *fakeWorkerActors) Revert(_ context.Context, atespace, actor string) error {
@@ -186,6 +202,19 @@ func TestClusterMachineLifecycle(t *testing.T) {
 	}
 }
 
+// While every machine is full the core is told so in the words it waits on, not that the host is broken.
+func TestClusterMachineWaitsForRoom(t *testing.T) {
+	f, _, _ := newWorkerFixture(t)
+	f.prov.provErr = fmt.Errorf("resume actor: %w", status.Error(codes.ResourceExhausted, "no worker has room for the actor"))
+	if w := f.do("PUT", "/_clusters/dp_abc/machines/w1", "svc-token", ""); w.Code != 503 || !strings.Contains(w.Body.String(), noMachineRoom) {
+		t.Fatalf("no room: %d %s", w.Code, w.Body)
+	}
+	f.prov.provErr = status.Error(codes.Internal, "broken")
+	if w := f.do("PUT", "/_clusters/dp_abc/machines/w1", "svc-token", ""); w.Code != 502 {
+		t.Fatalf("broken: %d %s", w.Code, w.Body)
+	}
+}
+
 func TestClusterMachineLinkJoinsWorkerAndCore(t *testing.T) {
 	f, _, p := newWorkerFixture(t)
 	p.refuse = 1 // the worker's relay isn't listening yet at the first try
@@ -222,6 +251,19 @@ func TestClusterMachineLinkJoinsWorkerAndCore(t *testing.T) {
 	_ = worker.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if _, err := worker.Read(buf); err == nil {
 		t.Fatal("link still open after suspend")
+	}
+}
+
+// The core's own snapshot cuts its connections, a wake it waits for among them.
+func TestClusterMachineWakeOutlivesItsRequest(t *testing.T) {
+	f, _, _ := newWorkerFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := httptest.NewRequest("PUT", "/_clusters/dp_abc/machines/w1", nil).WithContext(ctx)
+	r.Header.Set("Authorization", "Bearer svc-token")
+	f.c.ServeHTTP(httptest.NewRecorder(), r)
+	if len(f.prov.provCtx) != 1 || f.prov.provCtx[0] != nil {
+		t.Fatalf("the wake went with its request: %v", f.prov.provCtx)
 	}
 }
 
@@ -269,6 +311,9 @@ func TestClusterSleepsAndUpgradesWithItsWorkerHosts(t *testing.T) {
 	}
 	if got := actors.suspended; len(got) != 2 || got[0] != w1 || got[1] != core {
 		t.Fatalf("suspended %v, want the worker host then the core", got)
+	}
+	if got := actors.async; len(got) != 1 || got[0] != w1 {
+		t.Fatalf("suspended asynchronously %v, want the worker host only", got)
 	}
 	// No upgrader: this Quark Cluster can't upgrade.
 	if w := f.do("POST", "/_clusters/dp_abc/upgrade", "svc-token", ""); w.Code != 501 {
@@ -358,6 +403,27 @@ func TestAWorkerHostIsRevertedForItsCore(t *testing.T) {
 	}
 	if w := f.do("POST", "/_clusters/dp_abc/machines/w9/revert", "svc-token", ""); w.Code != 404 {
 		t.Fatalf("revert of no such machine: %d", w.Code)
+	}
+	// Its newest save is on its node only: a revert would throw that away.
+	w3 := actorRef{"dp-abc", "w-w3"}
+	actors.actors[w3] = ateapi.ActorState_ACTOR_STATE_CRASHED
+	actors.snapshots = map[actorRef][]*ateapi.Snapshot{w3: {savedOn("", 7, true), savedOn("node-1", 8, false)}}
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w3/revert", "svc-token", ""); w.Code != 409 ||
+		actors.actors[w3] != ateapi.ActorState_ACTOR_STATE_CRASHED {
+		t.Fatalf("revert while its save uploads: %d %s", w.Code, w.Body)
+	}
+	// Nor may the core's next step, a fresh host, throw it away; but it is not waited for for ever.
+	if w := f.do("DELETE", "/_clusters/dp_abc/machines/w3", "svc-token", ""); w.Code != 409 {
+		t.Fatalf("delete while its save uploads: %d %s", w.Code, w.Body)
+	}
+	actors.crashedFor = crashedSaveWait + time.Minute
+	if w := f.do("DELETE", "/_clusters/dp_abc/machines/w3", "svc-token", ""); w.Code != 204 {
+		t.Fatalf("delete of a save that never uploads: %d %s", w.Code, w.Body)
+	}
+	actors.crashedFor = 0
+	actors.snapshots[w3][1] = savedOn("node-1", 8, true)
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w3/revert", "svc-token", ""); w.Code != 204 {
+		t.Fatalf("revert once uploaded: %d %s", w.Code, w.Body)
 	}
 	if w := f.do("POST", "/_clusters/dp_abc/machines/w1/revert", "", ""); w.Code != 401 {
 		t.Fatalf("revert without the token: %d", w.Code)

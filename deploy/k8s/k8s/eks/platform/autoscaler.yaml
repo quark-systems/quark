@@ -1,0 +1,148 @@
+# worker-autoscaler: sizes the worker pool (workerpool.yaml) between Terraform's worker_warm_nodes and
+# worker_max_nodes, and Karpenter follows the pool with nodes. workspace-gateway's image run as
+# `workspace-gateway autoscale` (services/workspace-gateway/autoscale.go).
+# It is a service of its own because the gateway, which knows who waits for room, holds Substrate `owner` and so has
+# no way to the kube API. This one has no Substrate rights: it reads who waits from the gateway and has it retire a
+# worker, over the cluster listener with a token that opens nothing else there (capacity.go).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: worker-autoscaler
+  namespace: agent-system
+automountServiceAccountToken: false
+---
+# Only the pool's size, and its pods' deletion cost (Kubernetes has no narrower verb than patch for an annotation).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: worker-autoscaler
+  namespace: ate-workspaces
+rules:
+  - apiGroups: [ate.dev]
+    resources: [workerpools/scale]
+    resourceNames: [workspace]
+    verbs: [get, patch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: worker-autoscaler
+  namespace: ate-workspaces
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: worker-autoscaler
+subjects:
+  - kind: ServiceAccount
+    name: worker-autoscaler
+    namespace: agent-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-autoscaler
+  namespace: agent-system
+  labels:
+    app: worker-autoscaler
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # one at a time decides
+  selector:
+    matchLabels:
+      app: worker-autoscaler
+  template:
+    metadata:
+      labels:
+        app: worker-autoscaler
+    spec:
+      serviceAccountName: worker-autoscaler
+      automountServiceAccountToken: true
+      affinity:
+        nodeAffinity: # system nodes only, never the gVisor workers
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: ate.dev/sandboxClass
+                    operator: DoesNotExist
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: autoscale
+          image: WORKSPACE_GATEWAY_IMAGE
+          args: [autoscale]
+          env:
+            - name: AUTOSCALE_MIN # Terraform worker_warm_nodes
+              value: "EKS_WORKER_MIN"
+            - name: AUTOSCALE_MAX # Terraform worker_max_nodes
+              value: "EKS_WORKER_MAX"
+            - name: AUTOSCALE_IDLE # how long a worker is empty before it goes
+              value: 10m
+            - name: CAPACITY_API_URL
+              value: http://workspace-gateway-clusters.agent-system.svc.cluster.local:8090
+            - name: CAPACITY_API_TOKEN
+              valueFrom:
+                secretKeyRef: { name: worker-autoscaler, key: token }
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+---
+# Ingress: none. Egress: the gateway's cluster listener, and the kube API's ClusterIP (vpc-cni matches the ClusterIP
+# itself, as in k8s/platform/network-policy/ate-workspaces.yaml), which eks.py fills in. No AWS, no internet.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: worker-autoscaler
+  namespace: agent-system
+spec:
+  podSelector:
+    matchLabels:
+      app: worker-autoscaler
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: workspace-gateway
+      ports:
+        - { port: 8090, protocol: TCP }
+    - to:
+        - ipBlock:
+            cidr: EKS_KUBE_API_IP/32
+      ports:
+        - { port: 443, protocol: TCP }
+---
+# The gateway's side of it: the cluster listener also takes worker-autoscaler.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: workspace-gateway-autoscaler
+  namespace: agent-system
+spec:
+  podSelector:
+    matchLabels:
+      app: workspace-gateway
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: worker-autoscaler
+      ports:
+        - { port: 8090, protocol: TCP }

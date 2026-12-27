@@ -1,4 +1,4 @@
-// The left list: All projects, then each project with its coordinator pinned on top and its
+// The left list: which connection the window shows, All projects, then each project with its coordinator pinned on top and its
 // workers under it, then Accounts and Hosts in the footer (plans/ui-shell-design.md). The app menu
 // (Appearance, Updates, Setup) is the gear in its head.
 import React, { useMemo, useState } from "react";
@@ -7,14 +7,19 @@ import { api } from "../api";
 import { setCollections, useCapabilities, useStore } from "../store";
 import { ProductMark, CountBadge, Icon, Menu, MenuGroup, ProjectMark, Row, TextInput } from "../ui";
 import { useLabels } from "../persona";
-import { leftListGroups, ProjectGroup, visibleProjects } from "./groups";
+import { leftListGroups, ProjectGroup, topLevel, visibleProjects } from "./groups";
+import { setTeamsFolded, useTeamsFolded } from "./teamsFolded";
 import { useShowHidden } from "./reveal";
 import { RemoveCollection } from "./RemoveCollection";
-import { CollectionSection, collectionSections, dropped, moved } from "./collections";
+import { CollectionSection, collectionSections, dropped, moved, movedAmong } from "./collections";
 import { useGroupByCollection } from "./grouping";
 import { NextAttention } from "./NextAttention";
+import { useInbox } from "../components/inbox/AgentInbox";
 import "./shell.css";
 import { BeadText } from "../ui/BeadText";
+import { ConnectionSwitcher } from "./ConnectionSwitcher";
+import { useDown } from "./connectionStatus";
+import { canSwitch } from "../connections";
 import { AppMenu } from "./AppMenu";
 import { cloudControl, consoleUrl } from "../cloud";
 import { openExternal } from "../links";
@@ -29,6 +34,10 @@ export function LeftList({ mod }: { mod: string }) {
   const openPrs = useStore((s) => Object.values(s.pullRequests).filter((p) => p.state === "open" || p.state === "draft").length);
   const collections = useStore((s) => s.collections);
   const caps = useCapabilities();
+  // Nothing answered yet, or this connection is down: having no projects to list is not having none.
+  const loaded = useStore((s) => !!s.health);
+  const waiting = useInbox().filter((i) => i.lane === "needs").length;
+  const down = useDown();
   const byCollection = useGroupByCollection();
   const grouped = byCollection && collections.length > 0;
   const sections = useMemo(() => collectionSections(collections, groups), [collections, groups]);
@@ -54,12 +63,15 @@ export function LeftList({ mod }: { mod: string }) {
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M12 5v14M5 12h14" /></svg>
         </a>
       </div>
-      <NextAttention mod={mod} />
+      {canSwitch() && <ConnectionSwitcher mod={mod} />}
+      {!down && <NextAttention mod={mod} />}
       <div className="ll-top">
-        <Row href={href({ name: "projects" })} current={route.name === "projects" || route.name === "prs" || (route.name === "inbox" && !route.id)} title="All projects"
+        <Row href={href({ name: "projects" })} current={route.name === "projects" || route.name === "prs" || route.name === "decisionlog"} title="All projects"
           trail={openPrs ? <span className="ll-trail" data-testid="ll-open-prs">{openPrs} PR{openPrs === 1 ? "" : "s"}</span> : undefined}
           lead={<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /></svg>} />
-      <Row href={href({ name: "libraries" })} current={route.name === "libraries"} title="Library" testid="nav-libraries"
+        <Row href={href({ name: "inbox" })} current={route.name === "inbox" && !route.id} title="Inbox" testid="ll-inbox"
+          trail={<CountBadge n={waiting} tone="needs-you" label={`${waiting} need you`} />} lead={<Icon name="inbox" />} />
+        <Row href={href({ name: "libraries" })} current={route.name === "libraries"} title="Library" testid="nav-libraries"
           lead={<Icon name="library" />} />
       </div>
       <div className="ll-projects">
@@ -68,8 +80,8 @@ export function LeftList({ mod }: { mod: string }) {
               <CollectionRows key={s.id ?? "ungrouped"} section={s} route={route}
                 reorder={{ move: moveCollection, count: collections.length }} />
             ))
-          : groups.map((g) => <ProjectSection key={g.project.id} g={g} route={route} />)}
-        {!groups.length && <div className="ll-empty">No projects yet. <a href={href({ name: "new" })}>Create one</a>.</div>}
+          : topLevel(groups).map((g) => <ProjectSection key={g.project.id} g={g} route={route} />)}
+        {!groups.length && loaded && <div className="ll-empty">No projects yet. <a href={href({ name: "new" })}>Create one</a>.</div>}
       </div>
       <div className="ll-foot">
         <Row href={href({ name: "accounts" })} current={route.name === "accounts"} testid="nav-accounts" title={cloudControl() ? "Your agents" : "Accounts"}
@@ -88,19 +100,43 @@ export function LeftList({ mod }: { mod: string }) {
   );
 }
 
-function ProjectSection({ g, route }: { g: ProjectGroup; route: Route }) {
+/** A project's row, and for a program office its teams under it. `under` is set on those teams' rows. */
+function ProjectSection({ g, route, under }: { g: ProjectGroup; route: Route; under?: boolean }) {
   const l = useLabels(g.project.id);
   const coordCurrent = route.name === "project" && route.id === g.project.id;
+  const folded = useTeamsFolded(g.project.id);
+  const office = g.teams.length > 0;
+  // Folded, the office's count stands for its teams' too, so nothing that waits on you is out of sight.
+  const waiting = g.waiting + (folded ? g.teams.reduce((n, t) => n + t.waiting, 0) : 0);
+  const role = office ? "Program office" : g.office && !under ? `Team of ${g.office}` : null;
+  const sub = office && folded ? `Program office · ${g.teams.length} team${g.teams.length === 1 ? "" : "s"}`
+    : role ? (g.coordSub === "Nothing waiting" ? role : `${role} · ${g.coordSub}`)
+    : g.coordSub;
   return (
     <section className="ll-project" aria-label={g.project.name} data-testid="ll-project">
       {/* The project row is the coordinator's: there is one coordinator per project and its
           row went to the same place, so naming it on a row of its own cost a row per project.
           What it has to say stays, as the line under the project's name. */}
+      <div className="ll-project-row">
       <Row href={href({ name: "project", id: g.project.id })} current={coordCurrent} testid="ll-coordinator"
         lead={<ProjectMark project={g.project.id} />}
         title={<span title={`${g.project.name} — ${l.Role("coordinator")}`}>{g.project.name}</span>}
-        sub={g.coordSub}
-        trail={<CountBadge n={g.waiting} tone="needs-you" label={`${g.waiting} waiting on you`} />} />
+        sub={sub}
+        trail={<CountBadge n={waiting} tone="needs-you" label={`${waiting} waiting on you`} />} />
+      {office && (
+        <button type="button" className="ll-teams-toggle" aria-expanded={!folded} aria-label={`${g.project.name}'s teams`}
+          title={folded ? `Show ${g.teams.length} team${g.teams.length === 1 ? "" : "s"}` : "Hide teams"}
+          onClick={() => setTeamsFolded(g.project.id, !folded)} data-testid="ll-teams-toggle">
+          <svg className={"ll-chevron" + (folded ? " folded" : "")} width="10" height="10" viewBox="0 0 24 24"
+            fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+        </button>
+      )}
+      </div>
+      {office && !folded && (
+        <div className="ll-teams" role="group" aria-label={`Teams of ${g.project.name}`} data-testid="ll-teams">
+          {g.teams.map((t) => <ProjectSection key={t.project.id} g={t} route={route} under />)}
+        </div>
+      )}
     </section>
   );
 }
@@ -202,7 +238,7 @@ function CollectionRows({ section, route, reorder }: { section: CollectionSectio
           onKeyDown={(e) => {
             if (!sortable || !e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
             e.preventDefault();
-            void save(moved(section.members, g.project.id, e.key === "ArrowUp" ? -1 : 1));
+            void save(movedAmong(section.members, section.groups.map((x) => x.project.id), g.project.id, e.key === "ArrowUp" ? -1 : 1));
           }}>
           <ProjectSection g={g} route={route} />
         </div>

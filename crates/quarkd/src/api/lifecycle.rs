@@ -128,7 +128,22 @@ pub async fn delete_project(
     // Terminals are optional; without them there is nothing to forget.
     let _ = state.sessions.sync(&project.id, Vec::new()).await;
     let _ = state.sessions.set_coordinator(&project.id, None).await;
-    db(&state, move |s| s.delete_project(&id)).await?;
+    let secrets = db(&state, move |s| {
+        let secrets = s.project_secrets(&id)?;
+        s.delete_project(&id)?;
+        for x in secrets.iter().filter(|x| x.mode == "value") {
+            s.delete_project_secret(&id, &x.id)?;
+        }
+        Ok(secrets)
+    })
+    .await?;
+    for s in secrets.iter().filter(|s| s.mode == "value") {
+        let service = crate::project_secrets::service(&project.id, &s.id);
+        let store = state.accounts.credentials().secrets();
+        if let Err(e) = store.delete(&service).await {
+            tracing::warn!(project = %project.id, secret = %s.id, error = %e, "could not forget a project secret's value");
+        }
+    }
     state
         .accounts
         .credentials()

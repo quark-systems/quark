@@ -17,6 +17,8 @@ selection = "free_form"
 argv = ["muse", "{prompt}"]
 optional = [["--model", "{model}"], ["--reasoning-effort", "{effort}"]]
 prompt_via = "argv"
+dash_prompt = "Task:"
+# Not confirmed: no public documentation or package for Muse Code's parser was found, so `--` is not assumed.
 
 [account]
 config_dir = ".config/muse"

@@ -23,12 +23,13 @@ pub mod rules;
 pub use forge::{FakeForge, Forge, GhForge, MergeMethod, PullHead, PullState};
 pub use guard::{EpisodeChange, GuardDecision, NativeGuard, Override, Target};
 pub use merge::{
-    BaseClosed, GuardedMerge, LandRequest, Landing, Merged, Outcome, StandingApproval, Stranded,
-    COORDINATOR_CHANGE,
+    default_recheck_exempt, BaseClosed, GuardedMerge, LandRequest, Landing, MergeHeld,
+    MergeRecheck, Merged, Outcome, RefusalCause, StandingApproval, Stranded, COORDINATOR_CHANGE,
 };
 pub use pipeline::{
-    check_log, journeys_log_prefix, logs_dir, CheckGate, GatesConfig, HoldoutGate, JourneysGate,
-    NativePipeline, PipelineTarget, RepoGates, GATES_SCHEMA, LEGACY_GATES_SCHEMA,
+    check_log, forge_remote, journeys_log_prefix, logs_dir, CheckGate, GatesConfig, HoldoutGate,
+    JourneysGate, NativePipeline, PipelineTarget, RebasedRecorder, RepoGates, GATES_SCHEMA,
+    LEGACY_GATES_SCHEMA,
 };
 
 /// Event kinds this crate owns (prefix `verify`).
@@ -51,7 +52,28 @@ pub mod kinds {
     /// closed without merging: its base is gone, and only a person or the
     /// coordinator knows whether to rebase, retarget or close it.
     pub const BASE_CLOSED: &str = "verify.base_closed";
+    /// An automatic (standing approval) merge was held, or landed with
+    /// unanswered messages or unpushed commits left. Payload:
+    /// [`crate::MergeHeld`].
+    pub const MERGE_HELD: &str = "verify.merge_held";
+    /// A round of the review loop ended. Payload: [`crate::Round`].
+    pub const ROUND: &str = "verify.round";
     /// Standing approval was set for a repo. Payload:
     /// [`crate::StandingApproval`].
     pub const STANDING_APPROVAL: &str = "verify.standing_approval";
+}
+
+/// Payload of a [`kinds::ROUND`] event: one round of the review loop.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Round {
+    pub pull_request: String,
+    pub head: String,
+    /// Counts from 1 on each pull request.
+    pub number: u32,
+    pub passed: bool,
+    /// The head has the change an earlier round passed; nothing ran.
+    pub carried: bool,
+    /// Each stage that ran as `name: state`, in order.
+    pub stages: Vec<String>,
+    pub report: Option<String>,
 }

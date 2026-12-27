@@ -166,6 +166,8 @@ const RULES: &[Rule] = &[
     // (api/accounts.rs `ensure_may_change`).
     rule(W, "/v1/accounts*", Action::Steer),
     rule(W, "/v1/projects/{id}/github-token", Action::Admin),
+    // Holding a Project's own workers back is steering it, not changing its rules.
+    rule(W, "/v1/projects/{id}/dispatch/queue", Action::Steer),
     rule(W, "/v1/projects/{id}/dispatch*", Action::Admin),
     rule(W, "/v1/dispatch/defaults", Action::Admin),
     rule(W, "/v1/harness-defaults", Action::Admin),
@@ -201,9 +203,18 @@ const RULES: &[Rule] = &[
     rule(POST, "/v1/projects/{id}:move", Action::Steer),
     rule(POST, "/v1/projects/{id}:unmove", Action::Steer),
     rule(POST, "/v1/projects/{id}:return", Action::Steer),
+    rule(POST, "/v1/projects/{id}:split", Action::Steer),
+    rule(POST, "/v1/projects/{id}:unsplit", Action::Steer),
     rule(POST, "/v1/projects/{id}:archive", Action::Steer),
     rule(POST, "/v1/projects/{id}:unarchive", Action::Steer),
     rule(W, "/v1/projects/{id}/parent", Action::Steer),
+    // The plan to split a Project; changes nothing until a person applies it.
+    rule(W, "/v1/projects/{id}/split", Action::Steer),
+    // Likewise the plan to hand work to another Project; applying it also
+    // checks the caller owns that one (api/project_transfer.rs).
+    rule(W, "/v1/projects/{id}/transfer", Action::Steer),
+    rule(POST, "/v1/projects/{id}:transfer", Action::Steer),
+    rule(POST, "/v1/projects/{id}:untransfer", Action::Steer),
     rule(W, "/v1/projects", Action::Admin),
     rule(W, "/v1/projects/{id}", Action::Admin),
     // Answering for the team.
@@ -215,10 +226,12 @@ const RULES: &[Rule] = &[
     ),
     // Landing work.
     rule(POST, "/v1/pull-requests/{id}", Action::Merge),
+    // Taking a stray one off a task; nothing changes on the forge.
+    rule(&["DELETE"], "/v1/pull-requests/{id}", Action::Steer),
     // Doing the work.
     rule(W, "/v1/pull-requests/{id}/comments", Action::Steer),
     rule(W, "/v1/tasks/{id}", Action::Steer),
-    rule(W, "/v1/tasks/{id}/messages", Action::Steer),
+    rule(W, "/v1/tasks/{id}/messages*", Action::Steer),
     rule(W, "/v1/projects/{id}/tasks:clear", Action::Steer),
     rule(W, "/v1/coordinators/{id}", Action::Steer),
     rule(W, "/v1/coordinators/{id}/messages*", Action::Steer),
@@ -232,6 +245,7 @@ const RULES: &[Rule] = &[
     rule(W, "/v1/projects/{id}/issue-drafts", Action::Steer),
     // An issue waiting on another Project's (quark#614).
     rule(W, "/v1/projects/{id}/links", Action::Steer),
+    rule(W, "/v1/projects/{id}/links/outside", Action::Steer),
     rule(W, "/v1/issue-drafts/*", Action::Steer),
     rule(W, "/v1/projects/{id}/beads:sync", Action::Steer),
     rule(W, "/v1/projects/{id}/beads/memories/{key}", Action::Steer),
@@ -381,9 +395,29 @@ impl Auth {
     }
 }
 
+/// The WebSocket subprotocol a client offers next to its token, and the one
+/// answered: a browser refuses a socket whose server picks none it offered.
+pub(crate) const SOCKET_PROTOCOL: &str = "quark.v1";
+/// Prefix of the subprotocol that carries the token.
+pub(crate) const SOCKET_BEARER: &str = "bearer.";
+/// On every answer: a socket's token may come as a subprotocol, so the
+/// client keeps it out of the URL. A Quark Cluster's gateway replaces `core`
+/// with `gateway`: behind one that doesn't, `core` must not be relied on.
+pub(crate) const SOCKET_AUTH_HEADER: &str = "x-quark-socket-auth";
+
+/// The subprotocols a WebSocket upgrade offers.
+pub(crate) fn socket_protocols(req: &Request) -> impl Iterator<Item = &str> {
+    req.headers()
+        .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+}
+
 /// The token on a request: the `Authorization` header, or for a WebSocket
-/// upgrade (which a webview can't add headers to) an `access_token` query
-/// parameter.
+/// upgrade (which a webview can't add headers to) a `bearer.<token>`
+/// subprotocol. Apps from before that put it in the URL as `access_token`.
 fn token_of(req: &Request) -> Option<String> {
     if let Some(t) = req
         .headers()
@@ -400,6 +434,9 @@ fn token_of(req: &Request) -> Option<String> {
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
     if !upgrade {
         return None;
+    }
+    if let Some(t) = socket_protocols(req).find_map(|p| p.strip_prefix(SOCKET_BEARER)) {
+        return Some(t.to_string());
     }
     url::form_urlencoded::parse(req.uri().query()?.as_bytes())
         .find(|(k, _)| k == "access_token")
@@ -455,8 +492,16 @@ pub async fn require(State(auth): State<Arc<Auth>>, mut req: Request, next: Next
             "not allowed for your role",
         );
     }
+    let by_protocol = socket_protocols(&req).any(|p| p == SOCKET_PROTOCOL);
     req.extensions_mut().insert(claims);
-    next.run(req).await
+    let mut r = next.run(req).await;
+    if by_protocol && r.status() == StatusCode::SWITCHING_PROTOCOLS {
+        r.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            header::HeaderValue::from_static(SOCKET_PROTOCOL),
+        );
+    }
+    r
 }
 
 /// The public API: the app's routes, each behind [`require`], plus
@@ -472,6 +517,11 @@ pub fn public_router(api: axum::Router, auth: Arc<Auth>, info: CoreInfo) -> axum
         }),
     )
     .layer(axum::middleware::from_fn_with_state(auth, require))
+    .layer(axum::middleware::map_response(|mut r: Response| async {
+        r.headers_mut()
+            .insert(SOCKET_AUTH_HEADER, header::HeaderValue::from_static("core"));
+        r
+    }))
 }
 
 /// A hosted core's app (a Quark Cluster in a Kubernetes actor): the web app
@@ -603,6 +653,7 @@ impl Core {
         projects: &[ProjectSummary],
         refused: &[RefusedSignIn],
         quota: &[SignInQuota],
+        fleet: Option<&crate::fleet_report::FleetReport>,
     ) -> anyhow::Result<()> {
         let token = self.issuer.core(
             &self.cfg.data_plane,
@@ -626,6 +677,7 @@ impl Core {
                 "projects": projects,
                 "refused_sign_ins": refused,
                 "sign_in_quota": quota,
+                "fleet": fleet,
             }))
             .send()
             .await?
@@ -633,24 +685,40 @@ impl Core {
         Ok(())
     }
 
-    /// Heartbeat every minute until dropped.
+    /// Heartbeat every minute until dropped. `places` holds the worker hosts
+    /// to report; `None` when the runtime has none.
     pub fn spawn_heartbeats(
         self: Arc<Self>,
         store: Arc<crate::store::Store>,
+        places: Option<crate::worker_hosts::Places>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             loop {
-                let s = store.clone();
-                let (projects, refused, quota) = tokio::task::spawn_blocking(move || {
+                let (s, places) = (store.clone(), places.clone().unwrap_or_default());
+                let (projects, refused, quota, fleet) = tokio::task::spawn_blocking(move || {
+                    // Read once for all three: it is every Project's tasks.
+                    let read = projects_and_tasks(&s);
+                    let (summaries, refused, fleet) = match &read {
+                        Ok((projects, tasks)) => (
+                            project_summaries(&s, projects, tasks).unwrap_or_default(),
+                            refused_sign_ins(&s, tasks).unwrap_or_default(),
+                            Some(crate::fleet_report::report(&s, &places, tasks)),
+                        ),
+                        Err(_) => Default::default(),
+                    };
                     (
-                        project_summaries(&s).unwrap_or_default(),
-                        refused_sign_ins(&s).unwrap_or_default(),
+                        summaries,
+                        refused,
                         sign_in_quota(&s).unwrap_or_default(),
+                        fleet,
                     )
                 })
                 .await
                 .unwrap_or_default();
-                if let Err(e) = self.heartbeat(0, &projects, &refused, &quota).await {
+                if let Err(e) = self
+                    .heartbeat(0, &projects, &refused, &quota, fleet.as_ref())
+                    .await
+                {
                     tracing::warn!(error = %format!("{e:#}"), "control plane heartbeat failed");
                 }
                 tokio::time::sleep(HEARTBEAT_EVERY).await;
@@ -672,12 +740,11 @@ pub struct RefusedSignIn {
 /// The owner's sign-ins whose agents refused them, from the tasks a refused
 /// sign-in blocked. Quark Cloud shows such a sign-in as broken until it is
 /// saved again after `since`.
-fn refused_sign_ins(s: &crate::store::Store) -> anyhow::Result<Vec<RefusedSignIn>> {
-    let mut tasks = Vec::new();
-    for p in s.list_projects()? {
-        tasks.extend(s.list_tasks(&p.id)?);
-    }
-    Ok(refused_of(&s.account_rows()?, &tasks))
+fn refused_sign_ins(
+    s: &crate::store::Store,
+    tasks: &[quark_systems::Task],
+) -> anyhow::Result<Vec<RefusedSignIn>> {
+    Ok(refused_of(&s.account_rows()?, tasks))
 }
 
 fn refused_of(
@@ -953,19 +1020,30 @@ mod repository_name_tests {
     }
 }
 
-/// Every Project with what is happening in it, as `GET /v1/status` folds it.
-fn project_summaries(s: &crate::store::Store) -> anyhow::Result<Vec<ProjectSummary>> {
+/// Every Project, and every Project's tasks.
+fn projects_and_tasks(
+    s: &crate::store::Store,
+) -> anyhow::Result<(Vec<quark_systems::Project>, Vec<quark_systems::Task>)> {
     let projects = s.list_projects()?;
     let mut tasks = Vec::new();
     for p in &projects {
         tasks.extend(s.list_tasks(&p.id)?);
     }
+    Ok((projects, tasks))
+}
+
+/// Every Project with what is happening in it, as `GET /v1/status` folds it.
+fn project_summaries(
+    s: &crate::store::Store,
+    projects: &[quark_systems::Project],
+    tasks: &[quark_systems::Task],
+) -> anyhow::Result<Vec<ProjectSummary>> {
     let mut decisions = s.list_decisions(Some(quark_systems::DecisionState::Open))?;
     decisions.extend(s.list_decisions(Some(quark_systems::DecisionState::Answered))?);
     let prs = s.list_pull_requests(None, None)?;
     let view = crate::status::fold(
-        &projects,
-        &tasks,
+        projects,
+        tasks,
         &decisions,
         &prs,
         time::OffsetDateTime::now_utc(),
@@ -1212,6 +1290,55 @@ impl Core {
             return Ok(Default::default());
         }
         Ok(res.error_for_status()?.json().await?)
+    }
+
+    /// The owner's devices that take notifications ([`crate::push`]). None
+    /// from an older Quark Cloud, or one without a push key.
+    pub async fn devices(&self) -> anyhow::Result<Vec<crate::push::Device>> {
+        #[derive(serde::Deserialize)]
+        struct Devices {
+            devices: Vec<crate::push::Device>,
+        }
+        let res = self
+            .http
+            .get(format!(
+                "{}/v1/data-planes/{}/devices",
+                self.cfg.reach(),
+                self.cfg.data_plane
+            ))
+            .bearer_auth(self.core_token()?)
+            .send()
+            .await?;
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        let d: Devices = res.error_for_status()?.json().await?;
+        Ok(d.devices)
+    }
+
+    /// Hands sealed notifications to Quark Cloud, which says what became of
+    /// each, in order.
+    pub async fn push(
+        &self,
+        messages: &[quark_apns::Message],
+    ) -> anyhow::Result<Vec<quark_apns::Sent>> {
+        #[derive(serde::Deserialize)]
+        struct Results {
+            results: Vec<quark_apns::Sent>,
+        }
+        let res = self
+            .http
+            .post(format!(
+                "{}/v1/data-planes/{}/push",
+                self.cfg.reach(),
+                self.cfg.data_plane
+            ))
+            .bearer_auth(self.core_token()?)
+            .json(&json!({ "messages": messages }))
+            .send()
+            .await?;
+        let r: Results = res.error_for_status()?.json().await?;
+        Ok(r.results)
     }
 
     /// Hands a sign-in the owner kept in this runtime to their account on
@@ -1571,9 +1698,8 @@ async fn keep_github(
         // token; `gh auth login` refuses to run while GH_TOKEN is set.
         return Ok(());
     }
-    run(
+    run_gh(
         &[
-            "gh",
             "auth",
             "login",
             "--hostname",
@@ -1588,12 +1714,9 @@ async fn keep_github(
     .await
     .context("gh auth login")?;
     if !*git_set_up {
-        run(
-            &["gh", "auth", "setup-git", "--hostname", "github.com"],
-            None,
-        )
-        .await
-        .context("gh auth setup-git")?;
+        run_gh(&["auth", "setup-git", "--hostname", "github.com"], None)
+            .await
+            .context("gh auth setup-git")?;
         for from in ["git@github.com:", "ssh://git@github.com/"] {
             let pattern = format!("^{}$", from.replace('.', "\\."));
             run(
@@ -1631,6 +1754,20 @@ async fn keep_github(
     Ok(())
 }
 
+/// Longest one of the commands here may take.
+const RUN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Run `gh`, the secret (if any) on its stdin, never its arguments.
+async fn run_gh(args: &[&str], stdin: Option<&str>) -> anyhow::Result<()> {
+    let out = quark_gh::Gh::default()
+        .run_with(args, stdin.map(str::as_bytes), usize::MAX, RUN_TIMEOUT)
+        .await?;
+    if !out.ok {
+        anyhow::bail!("{}", out.error());
+    }
+    Ok(())
+}
+
 /// Run a command, the secret (if any) on its stdin, never its arguments.
 async fn run(argv: &[&str], stdin: Option<&str>) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
@@ -1649,7 +1786,7 @@ async fn run(argv: &[&str], stdin: Option<&str>) -> anyhow::Result<()> {
         pipe.write_all(s.as_bytes()).await?;
         drop(pipe);
     }
-    let out = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await??;
+    let out = tokio::time::timeout(RUN_TIMEOUT, child.wait_with_output()).await??;
     if !out.status.success() {
         anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -1854,6 +1991,9 @@ mod tests {
             ("POST", "/v1/projects/p1/import", Steer),
             ("POST", "/v1/projects/p1:move", Steer),
             ("POST", "/v1/projects/p1:return", Steer),
+            ("PUT", "/v1/projects/p1/transfer", Steer),
+            ("POST", "/v1/projects/p1:transfer", Steer),
+            ("POST", "/v1/projects/p1:untransfer", Steer),
             ("POST", "/v1/projects/p1:archive", Steer),
             ("DELETE", "/v1/projects/p1", Admin),
             ("POST", "/v1/projects/p1/export", View),
@@ -1880,6 +2020,9 @@ mod tests {
             ("POST", "/v1/pull-requests/pr1/comments", Steer),
             ("POST", "/v1/tasks/t1", Steer),
             ("POST", "/v1/tasks/t1/messages", Steer),
+            ("DELETE", "/v1/tasks/t1/messages/m1", Steer),
+            ("PUT", "/v1/projects/p1/dispatch/queue", Steer),
+            ("PUT", "/v1/dispatch/queue", Admin),
             ("POST", "/v1/projects/p1/tasks:clear", Steer),
             ("POST", "/v1/coordinators/c1", Steer),
             ("POST", "/v1/coordinators/c1/messages", Steer),
@@ -1896,6 +2039,7 @@ mod tests {
             ("POST", "/v1/projects/p1/issue-drafts", Steer),
             ("POST", "/v1/projects/p1/links", Steer),
             ("DELETE", "/v1/projects/p1/links", Steer),
+            ("DELETE", "/v1/projects/p1/links/outside", Steer),
             ("PUT", "/v1/issue-drafts/i1", Steer),
             ("POST", "/v1/projects/p1/beads:sync", Steer),
             ("DELETE", "/v1/projects/p1/beads/memories/k", Steer),

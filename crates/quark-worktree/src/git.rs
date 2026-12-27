@@ -10,6 +10,7 @@ use tokio::process::Command;
 /// Output of one git command.
 pub(crate) struct Out {
     pub ok: bool,
+    pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -20,20 +21,70 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let out = Command::new("git")
-        .arg("-C")
+    run_env(dir, args, &[]).await
+}
+
+/// Run `git -C <dir> <args>` with extra environment, e.g. `GIT_INDEX_FILE`
+/// pointing at a throwaway index so a trial merge touches neither the
+/// checkout's index nor its working tree.
+pub(crate) async fn run_env<I, S>(dir: &Path, args: I, env: &[(&str, String)]) -> Result<Out>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let raw = run_raw(dir, args, env).await?;
+    Ok(Out {
+        ok: raw.code == Some(0),
+        code: raw.code,
+        stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
+        stderr: raw.stderr,
+    })
+}
+
+/// Output of one git command, stdout kept as bytes (for file contents).
+pub(crate) struct RawOut {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+/// Like [`run_env`], but with byte stdout: blob contents, merged text and
+/// NUL-separated listings must not go through a lossy string conversion.
+pub(crate) async fn run_env_bytes<I, S>(
+    dir: &Path,
+    args: I,
+    env: &[(&str, String)],
+) -> Result<RawOut>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_raw(dir, args, env).await
+}
+
+async fn run_raw<I, S>(dir: &Path, args: I, env: &[(&str, String)]) -> Result<RawOut>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    for (k, v) in env {
+        cmd.env(k, v.clone());
+    }
+    let out = cmd
         .output()
         .await
         .map_err(|e| CoreError::Backend(format!("running git: {e}")))?;
-    Ok(Out {
-        ok: out.status.success(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+    Ok(RawOut {
+        code: out.status.code(),
+        stdout: out.stdout,
         stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
     })
 }

@@ -16,6 +16,8 @@ discovery = "the /model dialog in Gemini CLI"
 argv = ["gemini", "-y", "{prompt}"]
 optional = [["--model", "{model}"]]
 prompt_via = "argv"
+dash_prompt = "Task:"
+# Not confirmed: Gemini CLI 0.74.1 (yargs bundle) passes `-- "- fix this"` and `-- "--"` to auth, but `-- "--help"` still shows help, so `--` is not safe for every dash-leading brief. A neutral first line is used instead.
 
 [launch.env]
 GEMINI_CLI_TRUST_WORKSPACE = "true"

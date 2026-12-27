@@ -10,27 +10,37 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
 
 - **All projects**: the app's home: what needs you across every project, open PRs, and one card per project.
   _Avoid_: dashboard, home screen, projects list.
-- **Left list**: the column on the left: projects, each with its coordinator pinned on top and its workers under it, then Accounts and Hosts in its footer. The app menu (a gear) sits in its head.
+- **Left list**: the column on the left: projects, each a row that opens its coordinator, with a program office's teams under it (they fold away), then Accounts and Hosts in its footer. The app menu (a gear) sits in its head.
   _Avoid_: sidebar, nav, tree.
+- **Inbox**: everything waiting on you across every project, what is running, and what just failed or finished, in three lanes. Decisions, prompts and memories are answered on their cards. **Decisions** is the log of every decision, open and answered.
+  _Avoid_: notifications, attention queue, triage.
+- **While you were away**: what happened since you last looked, on All projects when you come back: how much and when, then what needs you, what failed and what got done. **Mark as read** puts it away.
+  _Avoid_: recap (in copy), digest, morning report.
 - **Agents**: a project's home tab: its coordinator in the middle, always, and the project panel on the right. A worker opens here too, as a tab in the project panel.
   _Avoid_: conversation (as the tab's name), chat tab.
 - **Project panel**: the right-hand side of the Agents tab. Its tabs are Work (the project's workers by state), Needs you, PRs and Activity (the project's whole run as one timeline: what people said, what the coordinator thought and did, workers, PRs, decisions, memories and issues, with what waits on you answered in place), then one tab per worker or artifact you opened. An open worker can expand to the full width.
   _Avoid_: sidebar, side panel, inspector.
 - **Work pane**: a worker's views beside its terminal when it is expanded to the full width: Transcript, Changes, PR, Brief, Why this agent. In the project panel the same views, and Terminal, are tabs over the worker.
   _Avoid_: inspector, drawer, details panel.
-- **Dock**: the coordinator box at the bottom of every screen that is not the coordinator's own conversation. It carries what you are looking at as its context.
+- **Dock**: the box at the bottom of every screen but the Agents tab. It asks about what you are looking at: Enter starts a **side chat** about it, answered over the screen; ⌘↩ or **Send to coordinator** sends the coordinator a message about it instead, which waits for its turn to end.
   _Avoid_: chat bar, omnibox, prompt bar.
-- **Setup**: the page listing what this Mac still needs before Quark can run a project (tools, sign-ins), with a button for each fix Quark can make itself. It opens on its own the first time something is missing; the app menu reaches it after that.
-  _Avoid_: onboarding, wizard, doctor (in copy).
+- **Setup**: the page listing what Quark still needs before it can run a project (tools, sign-ins), with a button for each fix Quark can make itself. It opens on its own the first time something is missing; the app menu reaches it after that.
+  _Avoid_: onboarding, wizard, doctor (in copy), naming the machine (this Mac): Quark may run anywhere.
 - **System health**: whether Quark can do work right now: the light in the status bar (Healthy, a count of problems, or Workers can't start), the list of problems it opens, and a banner over the screen while something stops new workers, waits on you, or is being repaired. Each problem says what it means for your workers first; host names are only in its detail. The coordinator reads the same list.
+- **Couldn't check GitHub just now**: GitHub could not be asked — a rate limit, a server error or no network — so the sign-in is unknown, not missing. No Sign in button, and new workers can still start; Quark looks again soon. Only a real sign-out ("not signed in") asks you to sign in.
   _Avoid_: status page, incidents, outage, doctor (in copy), disconnected (for a worker host being repaired).
-- **App menu**: the gear in the left list's head, for what belongs to the whole app rather than one project: Appearance, Group by collection, Show hidden projects, Updates and Setup.
+- **App menu**: the gear in the left list's head, for what belongs to the whole app rather than one project: Appearance, Group by collection, Show hidden projects, Connections, Updates and Setup.
   _Avoid_: preferences, app settings (Settings is a project's).
 - **Appearance**: System, Light or Dark. System follows the computer's setting and is the default.
   _Avoid_: theme, color scheme, dark mode (as a setting's name).
+- **Connection**: one Quark this app can show: This computer (always there), one through Quark Cloud, or another address. A window shows one connection at a time; the button at the top of the left list says which and switches it.
+  _Avoid_: remote, server, daemon (in copy), This Mac.
+- **Code** (to sign in): the eight letters, like `BCDF-GHJK`, that sign one device in to your own Quark, once. Say "Sign in with a code", not "pair", except in the command `quarkd pair`.
+- **Connections**: the screen that adds, renames, checks, signs in or out of, and removes connections, and picks which one Quark opens on.
+  _Avoid_: connection manager, remote panel.
 - **Quark Cloud**: the shared service you sign in to (by its address) to reach your team's Quark Cluster. It holds sign-in, orgs and roles, never a team's code or secrets. Desktop app only.
   _Avoid_: control plane, remote server, backend.
-- **Quark Cluster**: one team's own Quark on its servers instead of this computer: a coordinator host and its worker hosts, with the team's projects and secrets. The status bar shows its name while you are connected.
+- **Quark Cluster**: one team's own Quark on its servers instead of this computer: a coordinator host and its worker hosts, with the team's projects and secrets. The top of the left list shows its connection's name while the window is on it.
   _Avoid_: data plane, remote, backend.
 - **Coordinator host**: the Quark Cluster's always-on host. It runs the coordinators and hands each worker to a worker host. Listed under Hosts.
   _Avoid_: core, server, hub.
@@ -55,6 +65,12 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: parent, group, umbrella, portfolio.
 - **Team**: a project under a program office. Its coordinator reads the office's plan and shared memory and asks the office what crosses teams.
   _Avoid_: child, sub-project, second mate.
+- **Split**: dividing a project into teams where it runs; it stays as their program office and keeps what no team takes. The coordinator writes the plan and only a person applies it. Moving a project is separate.
+  _Avoid_: refactor, restructure, export.
+- **Hand over**: giving chosen issues, memories, library files and copies of decisions to another project that exists. The coordinator writes the plan and only a person applies it.
+  _Avoid_: transfer (in the app's words), export, move (that is where a project runs).
+- **Merge** (of projects): one project gives another everything it has and is archived.
+  _Avoid_: join, combine, fold.
 - **Import**: bringing projects, their work and memory over from another tool (firstmate first). Always previewed before anything is written; the other tool's folder is only read.
   _Avoid_: migrate, convert, sync.
 - **Archived project**: a project whose coordinator and workers are stopped and which is hidden from the left list and All projects, with everything kept. Unarchive brings it back. Deleting a project removes it from Quark for good; its repositories are never touched.
@@ -70,22 +86,28 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
 - **PR**: a pull request a worker opened.
   _Avoid_: pull (alone), merge request, change request.
 - **Stacked PR**: a PR based on another open PR's branch, not the default branch. A worker can open several PRs for one task; a stack merges from the bottom up, and the task is done once every PR landed.
-- **Check**: one CI result on a PR. Checks are green, red or running.
-  _Avoid_: build, job, pipeline (in copy).
+- **Check**: one CI result on a PR. Checks are green, red, running or cancelled. A cancelled check stopped before it finished: it says nothing about the change, is not a failure, and can be run again.
+  _Avoid_: build, job, pipeline (in copy), failed (for a cancelled check).
 - **Clear**: take a done or failed worker off the board and the left list: its terminal is closed and its working copy given back, and its history is kept. A working copy holding work that has not landed is kept; that worker stays and says why, and **Discard work and clear** throws away its uncommitted changes on purpose (its commits stay on its branch).
   _Avoid_: dismiss, delete, remove, archive (for workers).
 - **Changes**: what a worker changed in its working copy, file by file.
   _Avoid_: diff (as a tab name), patch.
 
-- **Worker host**: a machine other than this Mac that workers can run on (a cloud machine or an SSH host), listed under Hosts.
+- **Worker host**: a machine other than Quark's own that workers can run on (a cloud machine or an SSH host), listed under Hosts.
   _Avoid_: remote, node, server, box, sandbox.
-- **Host token**: the token an account's workers sign in with on a worker host, where the account's login on this Mac does not reach. Set on Accounts; for Claude Code it comes from `claude setup-token`.
+- **Host token**: the token an account's workers sign in with on a worker host, where the account's login on this computer does not reach. Set on Accounts; for Claude Code it comes from `claude setup-token`.
   _Avoid_: setup token (except when naming the command), OAuth token, credential.
 - **GitHub token**: the token a project's workers on worker hosts clone, push and open PRs with, set in the project's Settings and used by no other project. Only its last four characters are shown.
   _Avoid_: PAT, access token, credential.
+- **Secret**: a value Quark keeps for one project and gives its workers under a variable name. Copy says where each one is: **your Keychain** (a Mac), **the system keyring** or **a sealed file** on Quark's machine (Linux), or **the Quark Cluster's secret store**.
+  _Avoid_: credential, vault, local storage, encrypted storage; "Keychain" on Linux.
 
 - **Dispatch** (app menu, under Projects): the app-wide dispatch rules every project follows until you save rules for it; then they are the project's own until **Reset to defaults**. Until you save app-wide rules, Quark's recommended tiers apply: Trivial, Standard, Complex, Scout, and the default for any other task. **Copy from…** fills the editor with another project's rules or the app-wide ones.
   _Avoid_: default rules, global rules, template, inherited rules.
+- **Queue** (a tab of Dispatch): the tasks waiting for a worker and why, who is running on which account, and how many waited over the last hours. **Pause** starts no new worker, for one project or all; running workers carry on. **Workers at once** is the most a project runs at the same time.
+  _Avoid_: backlog (that is issues), pipeline, scheduler, concurrency.
+- **Cost** (a worker's tab): what each message to the worker cost, step by step to the total, split into Output, New input, Cache writes and Cache reads. A model without a known price says so and is left out of the sum.
+  _Avoid_: billing, invoice, waterfall (in copy).
 - **Harness defaults** (Dispatch, app-wide): the model and effort each harness's workers start with when no rule candidate, coordinator pick or relaunch names one. Without one the worker's header says **harness default** until the harness reports its model.
 
 ## Asking and answering
@@ -94,8 +116,29 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: hold, gate, ask, blocker, prompt, needs-decision.
 - **Standing rule**: a decision you turned into a rule, so the coordinator decides matching cases itself and logs each one.
   _Avoid_: policy, standing approval, auto-approve, yolo.
-- **Memory**: what the project learned and every agent reads.
+- **Review loop**: Quark judging each push to a worker's pull request and sending failures back to the worker, until a push passes. Off until you turn it on in the project's Settings.
+  _Avoid_: verification loop, auto-review, CI (that is the repository's own).
+- **Round**: one pass of the review loop on one push, numbered from 1 on each pull request. It passed, failed or could not run. You can accept a change whose round failed; the round stays failed.
+  _Avoid_: run, iteration, attempt.
+- **Reviewer**: another agent that reads the change in a round. It changes nothing and is on no list of workers; its round links to it.
+  _Avoid_: critic, judge, second opinion.
+- **Finding**: one thing a reviewer found. A blocking one fails the round; a suggestion is only posted.
+  _Avoid_: issue (that is tracked work), comment, violation.
+- **Verification driver**: a skill in a repository that says how to launch its app and use it, so an agent can try what a change touches.
+  _Avoid_: test script, harness (that is an agent's program), journey (those run without an agent).
+- **Verifier**: the agent that uses the app in a round, through a verification driver. Like a reviewer it is on no list of workers.
+  _Avoid_: tester, QA, validator.
+- **Memory**: what the project learned and agents are told when it bears on their work. Each has a kind (rule, how it works, gotcha, snapshot), a topic and a strength that fades with age, except a rule's.
   _Avoid_: learnings, notes, knowledge base.
+- **Charter**: the few rules and facts every coordinator and worker of a project is told first. At most 8 KB; a team reads its program office's before its own.
+  _Avoid_: core memory, system prompt, preamble.
+- **Curator**: what looks after a project's memory at night: it proposes what to replace, merge, retire, confirm or move to the docs, and a charter. Nothing changes until you accept.
+  _Avoid_: cleaner, dreaming, garbage collection.
+- **Archive**: the memories agents no longer get, each with why and what took its place. Any of them can be restored.
+  _Avoid_: trash, deleted, history.
+- **Atlas**: the project's memories as dots, those that say similar things near each other.
+- **River**: what the project learned over time, by topic.
+- **Lineage**: what one memory took the place of, oldest first.
 - **Library**: a project's tab of artifacts, as a grid of cards, pinned first.
   _Avoid_: files, documents (as the tab's name), assets, canvas.
 - **Artifact**: a document, page, diagram, image, data or other file that the coordinator, a worker or you put in the library for people to read. It opens beside the coordinator; Expand shows it at full width. Its types: Document, Page (an interactive HTML page, shown sandboxed), Diagram, Image, Data, File.
@@ -105,9 +148,11 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
 - **Comment**: what you write on a version of an artifact, on words you selected, an element you pinned, or the whole thing. Press **Comment** and Quark answers it at once, making the change itself as a new version; you never pick who answers.
   _Avoid_: annotation, note (for the comment itself), feedback.
 - **Comment thread**: a comment and Quark's replies, in the artifact's margin level with its spot. Its states: Working, Queued (another thread is rewriting that spot), Done (with the version it made, or Answered), Needs you, Failed, Resolved (folded). You **Reply**, **Resolve**, **Undo** (a new version without its change), **Stop** or **Reopen**.
-- **Side chat**: a separate conversation with the coordinator about one thing (a decision, issue, worker, pull request or artifact) or nothing in particular. It never enters or interrupts the coordinator's own conversation. It reads and suggests; anything it wants done is a suggestion you press. Start one with **Discuss** on the object, `/side` in the coordinator's box, or New side chat in the **Chats** panel tab. Its tab opens beside the coordinator.
+- **Side chat**: a separate conversation with the coordinator about one thing (a decision, issue, worker, pull request or artifact) or nothing in particular. It never enters or interrupts the coordinator's own conversation. It reads and suggests; anything it wants done is a suggestion you press. Start one with **Discuss** on the object, `/side` in the coordinator's box, the **dock**, a **Quick ask**, or New side chat in the **Chats** panel tab. Its tab opens beside the coordinator.
   _Avoid_: thread, fork, DM, sidebar, branch.
-- **Brief**: what a side chat hands the coordinator: an Ask, the facts behind it (Because), what is still open, and its sources, never the transcript. You edit it before it goes. **Do this** waits for the coordinator's next turn; **For context** goes to its inbox; **Remember** proposes a memory; **Needs a decision** opens a decision. **Send update** sends only what changed. What the coordinator does about it shows on the brief's **trail**.
+- **Quick ask**: ⌘⇧K on any screen: a question about what you are looking at, answered in a side chat over the screen. **Open in Chats** moves it beside the coordinator; it stays in the Chats tab either way.
+  _Avoid_: spotlight, ask AI, popup chat.
+- **Brief**: what a side chat hands the coordinator: an Ask, the facts behind it (Because), what is still open, and its sources, never the transcript. You edit it before it goes. **Do this** waits for the coordinator's next turn; **For context** goes to its inbox; **Remember** proposes a memory; **Needs a decision** opens a decision. **Send update** sends only what changed. What the coordinator does about it shows on the brief's **trail**. `@` in the coordinator's box attaches a side chat's latest brief to your own message; one that has none, or has answered since, drafts one for you to check first.
   _Avoid_: summary, handoff (that is a coordinator's), digest.
 - **Catch up**: ask the coordinator what happened since your last message, then go through open decisions one at a time. A button on Since you looked, or `/catchup`.
   _Avoid_: recap, digest (as the button), ahoy (outside the nautical persona).

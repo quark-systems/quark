@@ -13,18 +13,18 @@ macOS is the main target. Linux runs the daemon and the app's web build; the des
 | Node 22 | builds the app | |
 | git | repos and worktrees | |
 | tmux 3.2 or newer | coordinator terminals | `--tmux` or `QUARKD_TMUX` picks the binary |
-| GitHub CLI (`gh`) | cloning, the PR center, merges | run `gh auth login` first |
-| Claude Code, Codex or Pi | the coordinator, and workers | signed in; Claude Code is the default; other harnesses are optional for workers |
+| GitHub CLI (`gh`) | cloning, the PR center, merges | run `gh auth login` first; on a Linux machine without a desktop, [sign in without the keyring](external-tools.md#gh-on-a-linux-machine-nobody-signs-in-to) |
+| Claude Code, Codex, Pi, Kiro, Antigravity CLI or IBM Bob | the coordinator, and workers | signed in; Claude Code is the default; other harnesses are optional for workers |
 | `bd` and `dolt` ([Beads](https://github.com/gastownhall/beads)) | issues, decisions and memory | quarkd sets up one Beads database per Project under `~/.quark/beads/` |
 
 Optional:
 
 - treehouse 3.1.2+ only to run the worktree pool on treehouse instead of quarkd's own (`QUARK_WORKTREE_POOL=treehouse`; `selfhost/treehouse.sh` installs it).
-- Any other harness you want workers to use (Codex, Cursor, Gemini, OpenCode, Pi, Kiro and more), installed and signed in. The app detects what is installed.
+- Any other harness you want workers to use (Antigravity CLI, IBM Bob, Cursor Agent, Gemini CLI, Grok Build, Kimi Code, Muse, OpenCode, Rovo Dev and more), installed and signed in. The app detects what is installed.
 
 ## Check this Mac
 
-`cargo run -p quarkd -- doctor` lists what Quark needs (git, tmux 3.2+, gh signed in, a coordinator harness signed in, Beads and Dolt) and, only when `QUARK_WORKTREE_POOL=treehouse` asks for it, treehouse, with the command that fixes each, and exits 1 while something required is missing. The app's **Setup** page (left list footer) shows the same checks from `GET /v1/setup`, opens on its own the first time something is missing, and can run the installs that need no prompt (Homebrew, npm) when you press their button. Sign-ins stay in your terminal.
+`cargo run -p quarkd -- doctor` lists what Quark needs (git, tmux 3.2+, gh signed in, a coordinator harness signed in, Beads and Dolt) and, only when `QUARK_WORKTREE_POOL=treehouse` asks for it, treehouse, with the command that fixes each, and exits 1 while something required is missing. The app's **Setup** page (in the app menu) shows the same checks from `GET /v1/setup`, opens on its own the first time something is missing, and can run the installs that need no prompt (Homebrew, npm) when you press their button. Sign-ins stay in your terminal.
 
 ## Build and run the daemon
 
@@ -56,6 +56,62 @@ Run it with the quarkd that runs the home: one too old for the home (its format,
 
 `quarkd triage --project <id> | --beads-dir <dir> [--sync] [--dry-run]` files those findings (warnings and worse by default) as beads: a new one becomes a bug labelled `diagnostics` with `external_ref diag:<fingerprint>`, one seen again gets a comment, and one that came back after it was closed is reopened. `--sync` runs `bd dolt pull` before and `bd dolt push` after, for a database shared between Macs. A Quark trigger runs it daily: an `every` rule whose command is `["quarkd", "triage", "--project", "<id>", "--sync"]`. The daemon runs its own executable for a command named `quarkd`, so the rule keeps filing with the current quarkd after an update (see [triggers](../engine/triggers.md#triggers)).
 
+## Running quarkd as a systemd user service (Linux)
+
+On Linux with systemd, run quarkd as a user service so it survives a
+terminal closing:
+
+```ini
+# ~/.config/systemd/user/quarkd.service
+[Unit]
+Description=Quark daemon (quarkd)
+After=network-online.target
+
+[Service]
+ExecStart=/home/you/.local/bin/quarkd --engine native
+Environment=PATH=/home/you/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=2
+KillMode=process
+# Record how the service ended before a restart, so the next start
+# can say whether it was killed for memory. systemd resets Result
+# when the service starts again, so this file is the only record
+# that survives; without it Quark says only that it stopped
+# unexpectedly.
+ExecStopPost=/bin/sh -c 'echo "$SERVICE_RESULT" > "${QUARK_HOME:-$HOME/.quark}/last-stop-result"'
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now quarkd.service
+```
+
+The `ExecStopPost` line writes systemd's `$SERVICE_RESULT`
+(`oom-kill`, `exit-code`, ...) to the home's `last-stop-result`
+before a restart. `systemctl show` cannot be trusted for this:
+the Result is reset when the service starts again, so a memory
+kill reads as `success` from inside the new run. Without the line
+Quark says only that it stopped unexpectedly.
+
+`KillMode=process` stops a restart killing the PTY supervisor quarkd
+starts, and quarkd puts `quark-ptyd` and every worker session in its own
+transient systemd scope, so a memory kill takes one worker, not all of
+them (see [Supervision](../engine/supervision.md#memory-pressure-one-workers-cgroup)).
+
+Do not add `OOMScoreAdjust` to the unit, and do not set
+`ManagedOOMPreference`: a user manager cannot lower a process's OOM
+score (checked on systemd 249: the value stays 0), systemd-oomd picks
+whole cgroups by pressure rather than by the kernel OOM score, and
+children inherit the score, so it would protect a worker's build as
+much as quarkd. The scopes are what keep a memory kill to one worker.
+Keep `DBUS_SESSION_BUS_ADDRESS=disabled:` on the
+service when `gh` would otherwise wait on a locked keyring: scope
+creation still works through `$XDG_RUNTIME_DIR/systemd/private`, and
+workers get no session bus they did not have.
+
 ## Run the app
 
 ```sh
@@ -66,7 +122,7 @@ npm run dev             # or the web build on http://127.0.0.1:1420
 npx tauri build         # release bundle for this platform
 ```
 
-The app finds the daemon at `http://127.0.0.1:7380`. Change it with `?daemon=<url>` in the web build, `QUARK_DAEMON` for the desktop app, or by clicking the address in the status bar.
+The app finds the daemon at `http://127.0.0.1:7380`. Change it with `?daemon=<url>` in the web build, `QUARK_DAEMON` for the desktop app, or in the app under Connections (Add connection, Another address).
 
 `npm run mock` serves demo data on port 7380 instead of quarkd, which is handy for UI work with no agents running.
 
@@ -75,7 +131,7 @@ The app finds the daemon at `http://127.0.0.1:7380`. Change it with `?daemon=<ur
 1. Click **New project**.
 2. Give it a name and a goal, add one or more GitHub repositories, and choose the default agent (harness, model, effort).
 3. Create it. quarkd clones the repos, seeds the Project's workspace and Project repo, and starts the coordinator; the card shows each step.
-4. Open the Project's **Conversation** tab and tell the coordinator what you want. It starts workers, and they appear under the Project in the left list and on the **Work** tab.
+4. Open the Project's **Agents** tab and tell the coordinator what you want. It starts workers, and they appear in the Project panel beside the coordinator.
 5. Answer questions in **Decisions**, review and merge in the PR center. Turn on standing approval in Settings to let green PRs merge on their own.
 
 To describe a Project in files instead (gates, instructions, a kickoff message), see [Self-hosting](../../selfhost/README.md) and `selfhost/project-init.sh`.

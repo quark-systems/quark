@@ -1,0 +1,40 @@
+name: Browser
+
+# The desktop app's browser suite (app/e2e, Playwright against the demo
+# daemon). Main only: pull requests do not pay for it, so run the touched
+# specs locally before opening one (see AGENTS.md). Its own file, not a
+# job in ci.yml: a job skipped on a pull request would report `skipped`,
+# which Quark reads as green, and would seem to fix a browser failure
+# on main it never ran.
+on:
+  push:
+    branches: [main]
+    paths: ["app/**", ".github/workflows/browser.yml"]
+  workflow_dispatch:
+
+# Main only, and not piled up: one running, the newest waiting, older
+# waiting runs dropped. A hand run gets a group of its own.
+concurrency:
+  group: browser-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run e2e

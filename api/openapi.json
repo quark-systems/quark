@@ -6,7 +6,7 @@
     "license": {
       "name": "MIT"
     },
-    "version": "0.5.0-beta.2"
+    "version": "0.5.0-beta.4"
   },
   "paths": {
     "/v1/accounts": {
@@ -877,6 +877,123 @@
         }
       }
     },
+    "/v1/classifier-key": {
+      "get": {
+        "tags": [
+          "dispatch"
+        ],
+        "summary": "The classifier key's status, without its value.",
+        "operationId": "get_key",
+        "parameters": [
+          {
+            "name": "service",
+            "in": "query",
+            "description": "The credential's service; `quark/classifier` when absent",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClassifierKeyStatus"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "dispatch"
+        ],
+        "summary": "Save, or replace, the classifier key for `service`, bound to the\nprovider and server given. The value is never returned or logged.",
+        "operationId": "put_key",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetClassifierKey"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClassifierKeyStatus"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "`keychain_disabled`: this daemon keeps no secrets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "dispatch"
+        ],
+        "summary": "Remove the classifier key for `service` (its binding rides in the\nsame value). Always allowed, like removing a project secret.",
+        "operationId": "delete_key",
+        "parameters": [
+          {
+            "name": "service",
+            "in": "query",
+            "description": "The credential's service; `quark/classifier` when absent",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/collections": {
       "get": {
         "tags": [
@@ -1229,7 +1346,7 @@
           "coordinators"
         ],
         "summary": "Send a message to a Project's coordinator.",
-        "description": "The coordinator id is the Project id. The daemon records the message\n(its `message_id`), then types it into the coordinator's live session and\nadds it to the transcript where it was sent: a `coordinator.message`\n`user` entry carrying the `message_id`. The harness's own copy of it is\nnot shown again. The reply arrives as later `coordinator.message` events.\n\nWith `queue`, a message sent while the coordinator is working waits as\n`queued` (202 with `state: queued`) until its turn ends; it can be\nedited, cancelled or sent at once until then. `coordinator.outbox`\nevents follow it.",
+        "description": "The coordinator id is the Project id. The daemon records the message\n(its `message_id`), then types it into the coordinator's live session and\nadds it to the transcript where it was sent: a `coordinator.message`\n`user` entry carrying the `message_id`. The harness's own copy of it is\nnot shown again. The reply arrives as later `coordinator.message` events.\n\nWith `queue`, a message sent while the coordinator is working waits as\n`queued` (202 with `state: queued`) until its turn ends; it can be\nedited, cancelled or sent at once until then. `coordinator.outbox`\nevents follow it.\n\n`briefs` adds side chat briefs after the text; the text may be empty\nthen. A draft among them is recorded as sent once the message goes, and\nstays a draft when it does not.",
         "operationId": "send_coordinator_message",
         "parameters": [
           {
@@ -1239,6 +1356,18 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Any text made up for this message. Sent again with the same key, it is not repeated: the first answer comes back",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           }
         ],
@@ -1995,6 +2124,18 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Any text made up for this answer. Sent again with the same key, it gets the first response instead of a conflict",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
           }
         ],
         "requestBody": {
@@ -2037,7 +2178,7 @@
             }
           },
           "409": {
-            "description": "`already_answered`, or `workspace_missing`",
+            "description": "`already_answered`, `stale_answer` (the pull request it is about has changed) or `workspace_missing`",
             "content": {
               "application/json": {
                 "schema": {
@@ -2048,6 +2189,95 @@
           },
           "502": {
             "description": "The engine refused or failed the call",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/devices": {
+      "get": {
+        "tags": [
+          "daemon"
+        ],
+        "summary": "The devices this quarkd notifies.",
+        "operationId": "list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotifiedDevices"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "daemon"
+        ],
+        "summary": "Notify this device from now on, or at its new token. Safe to repeat.",
+        "operationId": "register",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterDevice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegisteredDevice"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/devices/{id}": {
+      "delete": {
+        "tags": [
+          "daemon"
+        ],
+        "summary": "Send a device no more notifications, until its app registers again.",
+        "operationId": "forget",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The device's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -2188,6 +2418,127 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/DispatchDefaults"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/dispatch/queue": {
+      "get": {
+        "tags": [
+          "dispatch"
+        ],
+        "summary": "What holds dispatch back, and how many tasks waited for a worker lately.",
+        "description": "The waiting tasks themselves are the Projects' tasks in state `queued`,\neach with why it waits in `state_note`.",
+        "operationId": "get_queue",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "query",
+            "description": "Only this Project's controls and backlog.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DispatchQueue"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The engine keeps no queue (`unsupported`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "dispatch"
+        ],
+        "summary": "Pause or resume dispatch for every Project.",
+        "description": "While paused, no new worker starts; running workers carry on and waiting\ntasks keep their place. `max_workers` is per Project and refused here.",
+        "operationId": "put_queue",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueControls"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DispatchQueue"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The engine keeps no queue (`unsupported`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/dispatch/queue:start-anyway": {
+      "post": {
+        "tags": [
+          "dispatch"
+        ],
+        "summary": "Start new workers despite machine overload, for a while.",
+        "description": "Running workers are never held; this lifts only the overload hold\non new placements. The hold returns when pressure crosses the\nentry lines again.",
+        "operationId": "start_anyway",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DispatchQueue"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The engine keeps no queue (`unsupported`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -2707,6 +3058,26 @@
               "format": "int64",
               "minimum": 0
             }
+          },
+          {
+            "name": "moved",
+            "in": "query",
+            "description": "The bundle is a move: a Project already here but archived (an earlier\nmove here was undone) takes the bundle's state and runs again.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "projects",
+            "in": "query",
+            "description": "How many Projects the bundle holds, so one that would not fit in a\nQuark Cluster's memory is refused before it is sent; default 1.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
           }
         ],
         "requestBody": {
@@ -2756,6 +3127,65 @@
           },
           "413": {
             "description": "Larger than 4 GiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "`low_memory`: it would not fit in this Quark Cluster's memory",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/imports/room": {
+      "get": {
+        "tags": [
+          "imports"
+        ],
+        "summary": "Whether an import would fit.",
+        "description": "A move asks the target before it exports, and again before it sends the\nbundle. Only a Quark Cluster ever says no: its memory is limited.",
+        "operationId": "room",
+        "parameters": [
+          {
+            "name": "projects",
+            "in": "query",
+            "description": "How many Projects would come; default 1.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "bytes",
+            "in": "query",
+            "description": "The bundle's size in bytes, when known.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "It fits"
+          },
+          "507": {
+            "description": "`low_memory`: it would not fit in this Quark Cluster's memory",
             "content": {
               "application/json": {
                 "schema": {
@@ -3068,6 +3498,174 @@
         }
       }
     },
+    "/v1/paired-devices": {
+      "get": {
+        "tags": [
+          "paired-devices"
+        ],
+        "summary": "Every device signed in to this Quark, the latest used first.",
+        "operationId": "list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PairedDevice"
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Devices don't sign in to this Quark with a code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/paired-devices/codes": {
+      "post": {
+        "tags": [
+          "paired-devices"
+        ],
+        "summary": "A new code, good once for ten minutes, for one more device to sign in.",
+        "operationId": "new_code",
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceCode"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Devices don't sign in to this Quark with a code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/paired-devices/pair": {
+      "post": {
+        "tags": [
+          "paired-devices"
+        ],
+        "summary": "Sign this device in with a code. The one call that needs no sign-in.",
+        "description": "The answer holds the device's token, except for a `browser`, which gets\nit as a cookie its page can't read.",
+        "operationId": "pair",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PairDevice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceSignIn"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`wrong_code`: the code is unknown, used or out of time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Devices don't sign in to this Quark with a code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many wrong codes lately",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/paired-devices/{id}": {
+      "delete": {
+        "tags": [
+          "paired-devices"
+        ],
+        "summary": "End a device's sign-in, by its id or `current` for the one asking. What\nit holds open closes, and its next call is refused.",
+        "operationId": "end",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Device id, or `current`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Ended"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Devices don't sign in to this Quark with a code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/personas": {
       "get": {
         "tags": [
@@ -3255,6 +3853,16 @@
           },
           "409": {
             "description": "No agent is set up to run the Project's work (`no_agent`): install a harness and sign in to an account first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "`low_memory`: a Quark Cluster without the memory for one more Project",
             "content": {
               "application/json": {
                 "schema": {
@@ -4601,6 +5209,82 @@
             }
           }
         }
+      },
+      "patch": {
+        "tags": [
+          "beads"
+        ],
+        "summary": "Correct what Quark takes one of the Project's memories to be: its kind,\nwhich decides how fast it fades, and its topic.",
+        "operationId": "update_memory",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "description": "Memory key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateMemoryDetails"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BeadsMemory"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`no_beads`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/projects/{id}/beads/sync-rules": {
@@ -5089,6 +5773,76 @@
         }
       }
     },
+    "/v1/projects/{id}/dispatch/queue": {
+      "put": {
+        "tags": [
+          "dispatch"
+        ],
+        "summary": "Pause or resume one Project's dispatch, and set how many workers it runs\nat once.",
+        "description": "Both are replaced. A lower limit stops no running worker: new ones wait\nuntil the Project is under it.",
+        "operationId": "put_project_queue",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueControls"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DispatchQueue"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The engine keeps no queue (`unsupported`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/dispatch:reset": {
       "post": {
         "tags": [
@@ -5237,6 +5991,15 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "description": "Export the program office this Project is or belongs to, with all its\nteams, each keeping its id.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -5282,6 +6045,15 @@
             "name": "dry_run",
             "in": "query",
             "description": "Answer with the manifest only (counts, no file hashes) and send no\nbundle.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "description": "Export the program office this Project is or belongs to, with all its\nteams, each keeping its id.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -5370,7 +6142,7 @@
             }
           },
           "400": {
-            "description": "Not one word, or the Keychain refused it",
+            "description": "Not one word, or the secret store refused it",
             "content": {
               "application/json": {
                 "schema": {
@@ -5394,7 +6166,7 @@
         "tags": [
           "projects"
         ],
-        "summary": "Forget the Project's GitHub token, from the Keychain too.",
+        "summary": "Forget the Project's GitHub token, from where it is kept too.",
         "operationId": "clear_github_token",
         "parameters": [
           {
@@ -5517,6 +6289,26 @@
               "format": "int64",
               "minimum": 0
             }
+          },
+          {
+            "name": "moved",
+            "in": "query",
+            "description": "The bundle is a move: a Project already here but archived (an earlier\nmove here was undone) takes the bundle's state and runs again.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "projects",
+            "in": "query",
+            "description": "How many Projects the bundle holds, so one that would not fit in a\nQuark Cluster's memory is refused before it is sent; default 1.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
           }
         ],
         "requestBody": {
@@ -5566,6 +6358,16 @@
           },
           "413": {
             "description": "Larger than 4 GiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "`low_memory`: it would not fit in this Quark Cluster's memory",
             "content": {
               "application/json": {
                 "schema": {
@@ -6613,7 +7415,7 @@
             }
           },
           "400": {
-            "description": "Not one word, or the Keychain refused it",
+            "description": "Not one word, or the secret store refused it",
             "content": {
               "application/json": {
                 "schema": {
@@ -6637,7 +7439,7 @@
         "tags": [
           "projects"
         ],
-        "summary": "Forget the Project's Jira token, from the Keychain too.",
+        "summary": "Forget the Project's Jira token, from where it is kept too.",
         "operationId": "clear_jira_token",
         "parameters": [
           {
@@ -6711,7 +7513,7 @@
             }
           },
           "400": {
-            "description": "Not one word, or the Keychain refused it",
+            "description": "Not one word, or the secret store refused it",
             "content": {
               "application/json": {
                 "schema": {
@@ -6735,7 +7537,7 @@
         "tags": [
           "projects"
         ],
-        "summary": "Forget the Project's Linear API key, from the Keychain too.",
+        "summary": "Forget the Project's Linear API key, from where it is kept too.",
         "operationId": "clear_linear_token",
         "parameters": [
           {
@@ -6928,6 +7730,49 @@
         }
       }
     },
+    "/v1/projects/{id}/links/outside": {
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Remove the open links that stop a move: those between this Project, or\nits program office and all its teams, and any other Project. Each issue\nthat was waiting gets a comment naming what it waited for. Answers the\nlinks it removed.",
+        "operationId": "remove_outside",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ProjectLink"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/memory": {
       "get": {
         "tags": [
@@ -6970,6 +7815,160 @@
           },
           "500": {
             "description": "`project_repo_failed`: the repo could not be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/memory/archive": {
+      "get": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "The memories the Project no longer uses, the latest first: replaced by a\nnewer one, merged, expired, moved to the docs or forgotten. Nothing is\never removed from here.",
+        "operationId": "memory_archive",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ArchivedMemory"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/memory/archive/{key}/restore": {
+      "post": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "Put an archived memory back in force, as it was.",
+        "operationId": "restore_memory",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "description": "Memory key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`no_beads`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/memory/charter": {
+      "put": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "Write the Project's charter: what every session is told first.",
+        "operationId": "write_charter",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WriteMemoryCharter"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryCurator"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Longer than 8 KB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -7029,6 +8028,255 @@
           },
           "500": {
             "description": "`project_repo_failed`: the repo could not be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/memory/curator": {
+      "get": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "The curator of the Project's memory: its settings, the charter, what it\nproposes and what was decided of late.",
+        "operationId": "get_curator",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryCurator"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "Turn the curator's own runs, or archiving without asking, on or off.",
+        "operationId": "update_curator",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateMemoryCurator"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryCurator"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/memory/curator/decide": {
+      "post": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "Accept or decline what the curator proposes, several at once.",
+        "description": "Accepting archives what is replaced, merged or expired (each can be put\nback from the archive), marks a checked memory as fresh, writes the\ncharter, or asks the coordinator for a pull request to the docs. When\none cannot be carried out, those before it stand and the answer says why.",
+        "operationId": "decide",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecideCuration"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryCurator"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`conflict`: already decided; `memory_changed`: a memory it names, or the charter, is gone or changed since",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/memory/curator/run": {
+      "post": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "Run the curator now. It answers at once with `running`; a\n`beads.changed` event follows when it is done.",
+        "operationId": "run_curator",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryCurator"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`no_beads`, or `running` already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/memory/map": {
+      "get": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "Where the Project's memories stand on a map of what they say, for the\napp's Atlas.",
+        "operationId": "memory_map",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryMap"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`no_beads`",
             "content": {
               "application/json": {
                 "schema": {
@@ -8303,7 +9551,7 @@
           "projects"
         ],
         "summary": "Change Project settings.",
-        "description": "`holdout` turns a source's holdout tests on or off in `project.yaml`, in\none commit on the Project repo's `main` (comments in the file are not\nkept); the engine takes the new gates on the daemon's next refresh.\n`standing_approval` is applied to the engine as `PATCH /v1/projects/{id}`\napplies it. `compaction` takes effect when the coordinator's next turn\nends. Holdout changes are made first, so a refused one changes nothing.\nAnswers the settings as they are now.",
+        "description": "`holdout` turns a source's holdout tests on or off in `project.yaml`, in\none commit on the Project repo's `main` (comments in the file are not\nkept); the engine takes the new gates on the daemon's next refresh.\n`review_loop` sets the Project's `verification.loop` in the same commit.\n`standing_approval` is applied to the engine as `PATCH /v1/projects/{id}`\napplies it. `compaction` takes effect when the coordinator's next turn\nends. Changes to `project.yaml` are made first, so a refused one changes nothing.\nAnswers the settings as they are now.",
         "operationId": "patch",
         "parameters": [
           {
@@ -8612,6 +9860,147 @@
         }
       }
     },
+    "/v1/projects/{id}/split": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The plan to split the Project into teams.",
+        "operationId": "get_split",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSplit"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Project, or no plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Write the plan to split the Project, or change it.",
+        "description": "Each target becomes a team with the repos, issues (by id or label),\nmemories and library artifacts it names; the Project keeps the rest and\nbecomes their program office. `revision` is the plan this changes, 0 for\na first one. The plan is checked against the Project before it is saved.",
+        "operationId": "save_split",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveProjectSplit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSplit"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A team names something the Project does not have, two teams take the same item, or this Project cannot be split",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The plan changed since `revision`, or is applied (`already_split`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Discard the plan to split the Project.",
+        "description": "For an applied split this keeps the teams and forgets how to undo it, so\na new plan can be written. One being applied stays.",
+        "operationId": "discard_split",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/split-plan": {
       "get": {
         "tags": [
@@ -8662,6 +10051,107 @@
           },
           "404": {
             "description": "No Project, or no plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/split/preview": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "What the plan would do now: each team's counts, the dependencies that\nbecome links between Projects, what the Project keeps (`left_behind`),\nwhat stands in the way (`checks`), and where every issue, memory and\nlibrary file goes (`items`).",
+        "operationId": "preview_split",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SplitPreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The plan no longer fits the Project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Project, or no plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/split/undo": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "What undoing the split would leave behind: work the teams did since, and\nworkers that must finish first.",
+        "operationId": "preview_undo",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UndoSplitPreview"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`not_split`, or a team `moved`",
             "content": {
               "application/json": {
                 "schema": {
@@ -8817,6 +10307,257 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/transfer": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The plan to hand work from the Project to another, or the last one\napplied.",
+        "operationId": "get_transfer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectTransfer"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Project, or no plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Write the plan to hand work from the Project to another, or to merge it\ninto one, or change it.",
+        "description": "`revision` is the plan this changes, 0 for a first one. The plan is\nchecked against both Projects before it is saved. One written over an\napplied transfer gives up undoing that one.",
+        "operationId": "save_transfer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveProjectTransfer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectTransfer"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "It names something the Project does not have, or one of the Projects cannot take part",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The other Project is someone else's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The plan changed since `revision`, or is being applied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Discard the plan, or forget how to undo an applied one. One being\napplied stays.",
+        "operationId": "discard_transfer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/transfer/preview": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "What the plan would do now: what goes and what stays (`items`), the\ndependencies that become links between the Projects (`links`), the links\nthat become ordinary dependencies (`joined`), and what stands in the way\nor changes on the way (`checks`).",
+        "operationId": "preview_transfer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferPreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The plan no longer fits the Projects",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Project, or no plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/transfer/undo": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "What undoing the transfer finds: what must finish first, and what has\nchanged since and comes back as it is now.",
+        "operationId": "preview_undo",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UndoTransferPreview"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`not_transferred`, or a Project `moved`",
             "content": {
               "application/json": {
                 "schema": {
@@ -9025,7 +10766,7 @@
           "projects"
         ],
         "summary": "Move a Project to another Quark.",
-        "description": "Refused while workers are still at work (they must reach review or be\ncancelled first) or when preflight blocks the export. Sends the bundle\nto `to`'s `/v1/projects/{id}/import` with `token` as a bearer token.\nWith `split` the Project moves as several (teams and their program\noffice, say): the split bundle goes to `to`'s `/v1/imports/project`.\nWhen the target reports every Project imported, the Project here is\nfrozen and the move recorded; when the target is still setting one up,\nnothing here changes and moving again finishes it.",
+        "description": "Refused for a Project in a group (a team, or a program office with teams):\nwhat a group shares only works inside one Quark, so none of it moves\nalone. With `group` the office and all its teams move together, each\nkeeping its id, and freeze here once every one is imported. Refused while\nworkers are still at work (they must reach review or be cancelled first) or when preflight blocks the export. Sends the bundle\nto `to`'s `/v1/projects/{id}/import` with `token` as a bearer token.\nWith `split` the Project moves as several (teams and their program\noffice, say): the split bundle goes to `to`'s `/v1/imports/project`.\nWhen the target reports every Project imported, the Project here is\nfrozen and the move recorded; when the target is still setting one up,\nnothing here changes and moving again finishes it.",
         "operationId": "move_project",
         "parameters": [
           {
@@ -9078,7 +10819,7 @@
             }
           },
           "409": {
-            "description": "`moved` already, `workers_running`, `preflight` blocked, or still provisioning",
+            "description": "`moved` already, `in_group` (it has a program office or teams), `workers_running`, `preflight` blocked, or still provisioning",
             "content": {
               "application/json": {
                 "schema": {
@@ -9089,6 +10830,16 @@
           },
           "502": {
             "description": "The target refused or could not be reached; nothing here changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "`low_memory`: it would not fit in the target's memory; nothing here changed",
             "content": {
               "application/json": {
                 "schema": {
@@ -9218,6 +10969,180 @@
                 }
               }
             }
+          },
+          "507": {
+            "description": "`low_memory`: it would not fit in this Quark Cluster's memory",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}:split": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Apply the plan: make its teams, and make the Project their program\noffice.",
+        "description": "Each team gets what the plan gives it and becomes a team of this\nProject. Here, the issues it took are closed as moved, its memories\nforgotten and its library files removed; dependencies across Projects\nbecome links. Answers with state `applying` when a team is not set up in\ntime or this Quark could not make it; apply again to finish.",
+        "operationId": "apply_split",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplySplit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SplitReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The plan no longer fits the Project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Project, or no plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The plan changed since `revision` or is applied, `split_blocked`, `moved` or `split_running`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "`low_memory`: the teams would not fit in this Quark Cluster's memory",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}:transfer": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Apply the plan: hand the work over, or merge the Project.",
+        "description": "Issues are closed here as moved, never deleted, and open there with\ntheir history; memories and library files leave; answered decisions are\ncopied. A merge also archives this Project. One that stopped part way\nstays `applying`; apply it again to finish.",
+        "operationId": "apply_transfer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplyTransfer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectTransfer"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The plan no longer fits the Projects",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "One of the Projects is someone else's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Project, or no plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The plan changed since `revision` or is applied, `transfer_blocked`, `undo_stopped`, `moved` or `split_running`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         }
       }
@@ -9333,6 +11258,128 @@
         }
       }
     },
+    "/v1/projects/{id}:unsplit": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Undo an applied split, or one that stopped part way.",
+        "description": "The teams are archived, never deleted, and what they took is back in\nthis Project as it was. Work done in a team since stays there, so undoing\nis refused when there is any, unless `discard_work` is set. The plan\nstays, open to changes.",
+        "operationId": "undo_split",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UndoSplit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSplit"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`not_split`, `work_since`, `workers_running`, `moved` or `split_running`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}:untransfer": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Undo an applied transfer, or one that stopped part way.",
+        "description": "What was handed over comes back as it is now, with the work done on it\nsince. Refused while a worker is on one of its issues. A merged Project\nis unarchived; the repos it brought stay with the other Project too. The\nplan stays, open to changes.",
+        "operationId": "undo_transfer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectTransfer"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "One of the Projects is someone else's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`not_transferred`, `undo_blocked`, `moved` or `split_running`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/pull-requests": {
       "get": {
         "tags": [
@@ -9405,6 +11452,49 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "pull-requests"
+        ],
+        "summary": "Remove a pull request from the PR center and from its tasks.",
+        "description": "For a stray entry: one that does not exist, or that a worker only\nmentioned. Nothing changes on the forge, and the tasks it is taken off\nnever pick it up again. A task in review that has no other pull request\nis marked done; one whose others all landed is done on the next refresh.\nEmits `pr.removed`.",
+        "operationId": "remove",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Pull request id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The engine failed the call",
             "content": {
               "application/json": {
                 "schema": {
@@ -10591,6 +12681,18 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Any text made up for this message. Sent again with the same key, it is not repeated: the first answer comes back",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
           }
         ],
         "requestBody": {
@@ -10692,6 +12794,26 @@
             }
           }
         ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SystemHealth"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/system-health:dismiss": {
+      "post": {
+        "tags": [
+          "daemon"
+        ],
+        "summary": "Dismiss the \"Quark was killed / stopped unexpectedly\" notice.\nIt also ends by itself after a day.",
+        "operationId": "dismiss",
         "responses": {
           "200": {
             "content": {
@@ -10824,6 +12946,47 @@
           },
           "409": {
             "description": "The task has no readable working tree",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tasks/{id}/cost": {
+      "get": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "What a task's workers cost, turn by turn, by model and kind of token.",
+        "description": "Read from the agents' own session logs, so a turn shows once it has\nended (or its log has gone quiet for two minutes). `steps` is empty when\nnone was read, or the agent records no usage.",
+        "operationId": "task_cost",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Task id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskCost"
+                }
+              }
+            }
+          },
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -11059,7 +13222,7 @@
           "tasks"
         ],
         "summary": "Steer a task's worker.",
-        "description": "The message is durably recorded for the worker before this returns; the\nworker reads it on its next turn.",
+        "description": "The message is durably recorded for the worker before this returns; the\nworker reads it on its next turn. A finished task whose worktree is\nstill there gets its worker started again with the message; a\ncancelled, landed or cleared task, or one with no room for a worker,\nis refused (400) with what to do instead, and nothing is recorded.",
         "operationId": "send_task_message",
         "parameters": [
           {
@@ -11069,6 +13232,18 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Any text made up for this message. Sent again with the same key, it is not repeated: the first answer comes back",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           }
         ],
@@ -11105,6 +13280,70 @@
             }
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The engine refused or failed the call",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tasks/{id}/messages/{message}": {
+      "delete": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Take back a message no worker has received yet.",
+        "description": "One already typed into the worker's session cannot be taken back, nor\ncan the answer to a worker's question.",
+        "operationId": "withdraw_task_message",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Task id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "message",
+            "in": "path",
+            "description": "`TaskMessage.id`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The worker will not get the message"
+          },
+          "400": {
+            "description": "The worker already has it, or it answers a question",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -11190,6 +13429,46 @@
         }
       }
     },
+    "/v1/tasks/{id}/transcript/status": {
+      "get": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Whether a worker's transcript can be read, for one that is empty or\nstands still.",
+        "operationId": "task_transcript_status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Task id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TranscriptStatus"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/tasks/{id}:cancel": {
       "post": {
         "tags": [
@@ -11250,7 +13529,7 @@
           "tasks"
         ],
         "summary": "Clear a finished task's worker.",
-        "description": "Stops its session if its agent never exited, gives its worktree back and\ntakes it off the board: `GET /v1/projects/{id}/tasks` leaves it out\nunless `include_cleared`. Its activity log and events are kept. Clearing\na cleared task again asks for its worktree back again, which frees one an\nearlier clear could not. With `discard`, work that has not landed is\nthrown away instead of keeping the worker; commits stay on its branch. A\nmerged task's pre-squash commits do not keep its worktree.",
+        "description": "Stops its session if its agent never exited, gives its worktree back and\ntakes it off the board: `GET /v1/projects/{id}/tasks` leaves it out\nunless `include_cleared`. Its activity log and events are kept. Clearing\na cleared task again asks for its worktree back again, which frees one an\nearlier clear could not. With `discard`, work that has not landed is\nthrown away instead of keeping the worker; commits stay on its branch. A\nworker on a sleeping worker host wakes it first. If the host does not\nconnect, the task is kept (`host_unreachable`) unless `discard`, which\ntakes it off the board and leaves its files on the host. A\nmerged task's pre-squash commits do not keep its worktree.",
         "operationId": "clear_task",
         "parameters": [
           {
@@ -11287,7 +13566,7 @@
             }
           },
           "409": {
-            "description": "The task is still working (`conflict`), or its worktree holds work that has not landed and `discard` is not set (`unlanded_work`)",
+            "description": "The task is still working (`conflict`), or its worktree holds work that has not landed and `discard` is not set (`unlanded_work`), or its worker host did not wake to check (`host_unreachable`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -12002,7 +14281,7 @@
           },
           "api_key": {
             "type": "boolean",
-            "description": "True for an account that signs in with an API key kept in the\nKeychain. The key is never returned."
+            "description": "True for an account that signs in with an API key Quark keeps. The\nkey is never returned."
           },
           "availability": {
             "$ref": "#/components/schemas/AccountAvailability",
@@ -12057,6 +14336,17 @@
               "null"
             ],
             "description": "Who the agent's own sign-in says this is, e.g. the email of a\nClaude or Codex login, when Quark can read it from the login."
+          },
+          "key_kept_in": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretPlace",
+                "description": "Which store has the API key, when known."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "label": {
             "type": "string"
@@ -12746,6 +15036,7 @@
           "pr_closed",
           "checks_failed",
           "checks_passed",
+          "checks_cancelled",
           "memory_proposed",
           "memory_decided",
           "issue_created",
@@ -13005,6 +15296,95 @@
             "propertyNames": {
               "type": "string"
             }
+          }
+        }
+      },
+      "ApplySplit": {
+        "type": "object",
+        "description": "`POST /v1/projects/{id}:split`: apply the plan.",
+        "required": [
+          "revision"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The plan's revision, as reviewed."
+          },
+          "wait_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Seconds each team may take to be set up; default 120.",
+            "minimum": 0
+          }
+        }
+      },
+      "ApplyTransfer": {
+        "type": "object",
+        "description": "`POST /v1/projects/{id}:transfer`: apply the plan.",
+        "required": [
+          "revision"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The plan's revision, as reviewed."
+          }
+        }
+      },
+      "ArchivedMemory": {
+        "type": "object",
+        "description": "A memory no session gets any more, kept with its text.",
+        "required": [
+          "key",
+          "value",
+          "kind",
+          "reason",
+          "valid_from",
+          "valid_to",
+          "reads"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MemoryKind"
+          },
+          "reads": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "reason": {
+            "$ref": "#/components/schemas/MemoryArchiveReason"
+          },
+          "superseded_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The memory that took its place, if one did."
+          },
+          "topic": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "valid_from": {
+            "type": "string"
+          },
+          "valid_to": {
+            "type": "string",
+            "description": "When it was archived (RFC 3339 UTC)."
+          },
+          "value": {
+            "type": "string"
           }
         }
       },
@@ -13322,6 +15702,38 @@
           }
         }
       },
+      "AttachedBrief": {
+        "type": "object",
+        "description": "A side chat's brief carried by a message to the coordinator. A draft\ngoes as the person edited it here; one sent before goes as it was sent.",
+        "required": [
+          "chat_id",
+          "brief_id"
+        ],
+        "properties": {
+          "ask": {
+            "type": "string",
+            "description": "A draft's text as edited; left empty, the draft's own."
+          },
+          "because": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "brief_id": {
+            "type": "string"
+          },
+          "chat_id": {
+            "type": "string"
+          },
+          "still_open": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "Attachment": {
         "type": "object",
         "required": [
@@ -13508,6 +15920,25 @@
           }
         }
       },
+      "BacklogPoint": {
+        "type": "object",
+        "description": "How many tasks waited for a worker during one step of time.",
+        "required": [
+          "at",
+          "waiting"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "The step's start (RFC 3339 UTC)."
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
       "BeadsChanged": {
         "type": "object",
         "description": "A `beads.changed` event: something in the database changed, from Quark,\nan agent or a sync. Clients read the issues again.",
@@ -13550,6 +15981,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "details": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MemoryDetails",
+                "description": "How it ages and how it is used; absent from an older daemon."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "evidence": {
@@ -13744,9 +16186,13 @@
             "type": "string",
             "description": "The Beads dependency type, such as `blocks`."
           },
+          "resolved": {
+            "type": "boolean",
+            "description": "The blocker had closed when the bundle was written."
+          },
           "target": {
             "type": "string",
-            "description": "The target directory holding `issue`."
+            "description": "The target directory holding `issue`; empty when it stays in the\nProject, which only a split where it lives lists."
           }
         }
       },
@@ -13773,7 +16219,7 @@
           },
           "format": {
             "type": "string",
-            "description": "Always [`BUNDLE_FORMAT`] for this version."
+            "description": "[`BUNDLE_FORMAT`], or [`GROUP_FORMAT`] for a group of Projects."
           },
           "left_behind": {
             "$ref": "#/components/schemas/BundleCounts",
@@ -13835,6 +16281,10 @@
           "counts"
         ],
         "properties": {
+          "archived": {
+            "type": "boolean",
+            "description": "In a group's bundle, whether the Project was archived; it arrives\narchived too."
+          },
           "counts": {
             "$ref": "#/components/schemas/BundleCounts"
           },
@@ -13855,6 +16305,13 @@
           "name": {
             "type": "string",
             "description": "The new Project's name."
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "In a group's bundle, the id the Project keeps, or the one a split\nwhere it lives gives the team."
           },
           "project_repo_head": {
             "type": [
@@ -13886,11 +16343,15 @@
           },
           "keychain": {
             "type": "boolean",
-            "description": "Whether API keys and tokens can be stored in the local Keychain."
+            "description": "Whether this daemon stores API keys, tokens and Projects' secrets;\n`secrets` says where. Named for the first store, the macOS Keychain."
           },
           "local_paths": {
             "type": "boolean",
             "description": "Whether Project folders are on the same machine as this daemon's\nloopback clients, so a desktop app there may open them in local\napps (Finder, VSCodium) and offer local folder pickers. False on a\nhosted workspace and on a Quark Cluster core."
+          },
+          "pairing": {
+            "type": "boolean",
+            "description": "Whether devices that reach this daemon over a network sign in with a\ncode (`/v1/paired-devices`)."
           },
           "sandbox": {
             "type": "boolean",
@@ -13898,7 +16359,18 @@
           },
           "secrets": {
             "$ref": "#/components/schemas/SecretsKind",
-            "description": "Where API keys and tokens are kept: the macOS Keychain, a managed\nsecret store (a Quark Cluster's Secrets Manager), or nowhere."
+            "description": "Where API keys and tokens are kept: the macOS Keychain, this Linux\nmachine, a managed secret store (a Quark Cluster's Secrets Manager),\nor nowhere."
+          },
+          "secrets_off": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretsOff",
+                "description": "Why nothing is kept, when `secrets` is `none`."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "shells": {
             "type": "boolean",
@@ -14072,6 +16544,7 @@
           "passing",
           "failing",
           "pending",
+          "cancelled",
           "none"
         ]
       },
@@ -14090,6 +16563,62 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "ClassifierBinding": {
+        "type": "object",
+        "description": "The provider and server a saved classifier key was saved for.",
+        "required": [
+          "provider",
+          "url"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "ClassifierKeyStatus": {
+        "type": "object",
+        "description": "Whether a classifier key is saved, without its value.",
+        "required": [
+          "service",
+          "saved",
+          "storage"
+        ],
+        "properties": {
+          "binding": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ClassifierBinding"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kept_in": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretPlace"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "saved": {
+            "type": "boolean"
+          },
+          "service": {
+            "type": "string"
+          },
+          "storage": {
+            "$ref": "#/components/schemas/SecretStorage"
           }
         }
       },
@@ -14533,6 +17062,13 @@
           "text"
         ],
         "properties": {
+          "briefs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AttachedBrief"
+            },
+            "description": "Side chat briefs the message carries (`@` in the app's message box).\nEach is added after the text, never the side chat's transcript, and a\ndraft among them counts as sent once the message goes."
+          },
           "queue": {
             "type": "boolean",
             "description": "Hold the message while the coordinator is busy: it waits as\n`queued`, editable and cancellable, and is typed in when the current\nturn ends. Without it the message is typed in at once."
@@ -14735,6 +17271,73 @@
           }
         }
       },
+      "CostPart": {
+        "type": "object",
+        "description": "One kind of token.",
+        "required": [
+          "tokens"
+        ],
+        "properties": {
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Absent when the price is unknown, or the harness gives one figure\nfor the whole call."
+          }
+        }
+      },
+      "CostStep": {
+        "type": "object",
+        "description": "One turn's cost.",
+        "required": [
+          "id",
+          "at",
+          "trigger",
+          "models"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "When it started (RFC 3339), or was read when the log does not say."
+          },
+          "id": {
+            "type": "string"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelCost"
+            },
+            "description": "Each model it used, most expensive first."
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The message that started it, for `message`."
+          },
+          "trigger": {
+            "$ref": "#/components/schemas/CostTrigger"
+          }
+        }
+      },
+      "CostTrigger": {
+        "type": "string",
+        "description": "What started a turn.",
+        "enum": [
+          "brief",
+          "message",
+          "other"
+        ]
+      },
       "CreateAccount": {
         "type": "object",
         "description": "Add an account for a harness.",
@@ -14880,6 +17483,90 @@
           }
         }
       },
+      "CurationAction": {
+        "type": "string",
+        "description": "What the curator proposes to do with memories.",
+        "enum": [
+          "supersede",
+          "merge",
+          "expire",
+          "verify",
+          "graduate",
+          "charter"
+        ]
+      },
+      "CurationItem": {
+        "type": "object",
+        "description": "One change the curator proposes.",
+        "required": [
+          "id",
+          "action",
+          "keys",
+          "why",
+          "state",
+          "created_at"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/CurationAction"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "decided_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`curator` when automatic archiving applied it."
+          },
+          "id": {
+            "type": "string"
+          },
+          "keep": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The memory that stays, for a supersede or merge."
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The memories it is about, by key."
+          },
+          "state": {
+            "$ref": "#/components/schemas/CurationState"
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The merged memory's text, or the charter."
+          },
+          "why": {
+            "type": "string"
+          }
+        }
+      },
+      "CurationState": {
+        "type": "string",
+        "enum": [
+          "proposed",
+          "accepted",
+          "declined",
+          "lapsed"
+        ]
+      },
       "DayCount": {
         "type": "object",
         "required": [
@@ -14901,6 +17588,24 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          }
+        }
+      },
+      "DecideCuration": {
+        "type": "object",
+        "description": "Decide some of what the curator proposes.",
+        "properties": {
+          "accept": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "decline": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -15133,6 +17838,77 @@
           "gated",
           "direct"
         ]
+      },
+      "DeviceCode": {
+        "type": "object",
+        "description": "A code one more device can sign in with, once.",
+        "required": [
+          "code",
+          "expires_at"
+        ],
+        "properties": {
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the device reaches this daemon, when this daemon knows."
+          },
+          "code": {
+            "type": "string",
+            "description": "Eight letters, as people read them: `BCDF-GHJK`."
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the Quark app opens to sign in, with the address and the code.\nPresent with `address`."
+          },
+          "qr": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/QrCode",
+                "description": "`link` as a QR code."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "DeviceKind": {
+        "type": "string",
+        "enum": [
+          "phone",
+          "tablet",
+          "desktop",
+          "cli",
+          "browser"
+        ]
+      },
+      "DeviceSignIn": {
+        "type": "object",
+        "description": "A device's new sign-in.",
+        "required": [
+          "device"
+        ],
+        "properties": {
+          "device": {
+            "$ref": "#/components/schemas/PairedDevice"
+          },
+          "token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Sent as `Authorization: Bearer` from now on, and never shown again.\nAbsent for a browser, which gets it as a cookie."
+          }
+        }
       },
       "Diagnostics": {
         "type": "object",
@@ -15566,6 +18342,51 @@
           }
         }
       },
+      "DispatchQueue": {
+        "type": "object",
+        "description": "What holds dispatch back, and how many tasks waited for a worker lately.",
+        "required": [
+          "paused",
+          "projects",
+          "backlog"
+        ],
+        "properties": {
+          "backlog": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BacklogPoint"
+            },
+            "description": "The most tasks waiting for a worker in each step of the last 6\nhours, oldest first."
+          },
+          "machine_max_workers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The most workers this machine runs at once, across every\nProject; absent is no machine limit.",
+            "minimum": 0
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "Dispatch is paused for every Project."
+          },
+          "pressure_hold": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why new workers wait on machine overload, if they do."
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectQueue"
+            },
+            "description": "Every Project with controls of its own."
+          }
+        }
+      },
       "DispatchRecord": {
         "type": "object",
         "description": "Why a task got its agent (ADR-11): one record per spawn of the task's\nworker. Records are history: they are kept after the task ends, for later\nscoring, and never change once recorded.",
@@ -15677,6 +18498,13 @@
               "null"
             ],
             "description": "Why the status is not `clear`."
+          },
+          "selected": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How the chosen candidate was picked, e.g. which earlier candidates\nwere passed over and why."
           },
           "status": {
             "$ref": "#/components/schemas/DispatchStatus"
@@ -16141,6 +18969,14 @@
           }
         }
       },
+      "DriverScope": {
+        "type": "string",
+        "description": "Which features a verification tries.",
+        "enum": [
+          "touched",
+          "all"
+        ]
+      },
       "EditOutboxMessage": {
         "type": "object",
         "description": "New text for a queued message.",
@@ -16241,6 +19077,7 @@
           "decision.acted",
           "rule.updated",
           "pr.updated",
+          "pr.removed",
           "check.updated",
           "review.updated",
           "comment.updated",
@@ -16511,6 +19348,14 @@
             "description": "What it is, with numbers and ids masked."
           }
         }
+      },
+      "FindingSeverity": {
+        "type": "string",
+        "description": "How much a finding matters.",
+        "enum": [
+          "blocking",
+          "suggestion"
+        ]
       },
       "FirstmateImportReport": {
         "type": "object",
@@ -16791,7 +19636,8 @@
         "enum": [
           "checks",
           "journeys",
-          "holdout"
+          "holdout",
+          "verify"
         ]
       },
       "GateMetrics": {
@@ -17046,7 +19892,7 @@
           },
           "transcript": {
             "type": "boolean",
-            "description": "True when chat output can be read from the harness session log."
+            "description": "True when Quark can read what the harness's agents say, from its\nsession log or its database."
           }
         }
       },
@@ -18706,7 +21552,7 @@
       },
       "KeptCredential": {
         "type": "object",
-        "description": "A credential Quark keeps in the Keychain, as the API shows it: never the\nsecret, only enough to recognise it.",
+        "description": "A credential Quark keeps, as the API shows it: never the secret, only enough to recognise it.",
         "required": [
           "hint",
           "set_at"
@@ -18715,6 +21561,21 @@
           "hint": {
             "type": "string",
             "description": "The secret's last four characters."
+          },
+          "kept_in": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretPlace",
+                "description": "Which store has it, when known."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "old_copy": {
+            "type": "boolean",
+            "description": "Its earlier value may still be in the system keyring, which couldn't\nbe reached; Quark deletes it once it can."
           },
           "set_at": {
             "type": "string",
@@ -18734,7 +21595,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "`unlanded_work` or `engine_failed`."
+            "description": "`unlanded_work`, `host_unreachable` (its worker host did not wake to\ncheck for work) or `engine_failed`."
           },
           "reason": {
             "type": "string"
@@ -18746,6 +21607,16 @@
             "type": "string"
           }
         }
+      },
+      "KeyringState": {
+        "type": "string",
+        "description": "The system keyring as Quark finds it, never asking for it to be unlocked.",
+        "enum": [
+          "unlocked",
+          "locked",
+          "absent",
+          "failing"
+        ]
       },
       "KindSize": {
         "type": "object",
@@ -18869,6 +21740,17 @@
           }
         }
       },
+      "MemoryArchiveReason": {
+        "type": "string",
+        "description": "How a memory left the ones in force.",
+        "enum": [
+          "superseded",
+          "merged",
+          "expired",
+          "moved_to_docs",
+          "forgotten"
+        ]
+      },
       "MemoryChange": {
         "type": "string",
         "description": "What a proposal would do to Project memory.",
@@ -18877,6 +21759,27 @@
           "revise",
           "forget"
         ]
+      },
+      "MemoryCharter": {
+        "type": "object",
+        "description": "What every session of a Project is told first.",
+        "required": [
+          "text",
+          "updated_at",
+          "updated_by"
+        ],
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "Markdown."
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "updated_by": {
+            "type": "string"
+          }
+        }
       },
       "MemoryCommit": {
         "type": "object",
@@ -18909,6 +21812,124 @@
           },
           "subject": {
             "type": "string"
+          }
+        }
+      },
+      "MemoryCurator": {
+        "type": "object",
+        "description": "The curator of a Project's memory.",
+        "required": [
+          "enabled",
+          "auto_archive",
+          "running",
+          "items"
+        ],
+        "properties": {
+          "auto_archive": {
+            "type": "boolean",
+            "description": "Whether it archives what is replaced or expired without asking."
+          },
+          "charter": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MemoryCharter"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether it runs by itself, at night and after many new memories."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CurationItem"
+            },
+            "description": "What waits for the user, then the latest decided."
+          },
+          "last_note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the last run did, in a sentence."
+          },
+          "last_run": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "running": {
+            "type": "boolean"
+          }
+        }
+      },
+      "MemoryDetails": {
+        "type": "object",
+        "description": "What Quark knows about a memory beside its text.",
+        "required": [
+          "kind",
+          "strength",
+          "valid_from",
+          "reads",
+          "used_in",
+          "replaced"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/MemoryKind"
+          },
+          "last_read": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reads": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How often a session read it in full.",
+            "minimum": 0
+          },
+          "replaced": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The archived memories it took the place of."
+          },
+          "strength": {
+            "type": "number",
+            "format": "double",
+            "description": "0 to 1: how much it still counts, fading with age by its kind and\nless the more it is read."
+          },
+          "topic": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "used_in": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The latest tasks that read it, newest last."
+          },
+          "valid_from": {
+            "type": "string",
+            "description": "Since when it is known to be true (RFC 3339 UTC)."
+          },
+          "verified_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it was last checked against the code."
           }
         }
       },
@@ -19024,6 +22045,59 @@
           }
         }
       },
+      "MemoryKind": {
+        "type": "string",
+        "description": "What a memory is, which decides how fast it fades.",
+        "enum": [
+          "rule",
+          "fact",
+          "gotcha",
+          "snapshot"
+        ]
+      },
+      "MemoryMap": {
+        "type": "object",
+        "description": "Where the memories in force stand on a map of what they say. Both ways\nrun from 0 to 1.",
+        "required": [
+          "points",
+          "topics"
+        ],
+        "properties": {
+          "points": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemoryPoint"
+            }
+          },
+          "topics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemoryTopicPlace"
+            }
+          }
+        }
+      },
+      "MemoryPoint": {
+        "type": "object",
+        "required": [
+          "key",
+          "x",
+          "y"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "x": {
+            "type": "number",
+            "format": "double"
+          },
+          "y": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
       "MemoryProposal": {
         "type": "object",
         "description": "A learning from a finished task, waiting for review before it becomes\nProject memory.",
@@ -19090,6 +22164,13 @@
               "null"
             ],
             "description": "Why the coordinator proposed the change."
+          },
+          "replaces": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The Beads memories it takes the place of: accepting it moves them to\nthe archive, naming this one as what replaced them."
           },
           "source": {
             "$ref": "#/components/schemas/MemorySource"
@@ -19160,6 +22241,34 @@
           }
         }
       },
+      "MemoryTopicPlace": {
+        "type": "object",
+        "description": "The middle of a topic's memories.",
+        "required": [
+          "topic",
+          "memories",
+          "x",
+          "y"
+        ],
+        "properties": {
+          "memories": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "topic": {
+            "type": "string"
+          },
+          "x": {
+            "type": "number",
+            "format": "double"
+          },
+          "y": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
       "MergeMethod": {
         "type": "string",
         "description": "How to merge a pull request.",
@@ -19186,6 +22295,14 @@
           }
         }
       },
+      "MergeRecheck": {
+        "type": "string",
+        "description": "When a merge re-checks a finished pull request whose base has moved on.",
+        "enum": [
+          "always",
+          "same_files"
+        ]
+      },
       "MergeTargets": {
         "type": "object",
         "description": "Which of a Project's repos merge pull requests into branches other than\ntheir default branch (quark#373).\n\nOff (the default), a pull request merges only into its repository's\ndefault branch; one based elsewhere is refused. On for a repo, a pull\nrequest merges into whatever branch it is based on, through the same\nguarded merge (rebased onto that branch, its gates re-run, the guardrail\nkeeping that branch green), and counts as landed there. A pull request\nbased on another pull request's branch is still a stack and merges from\nthe bottom up.",
@@ -19200,6 +22317,60 @@
           }
         }
       },
+      "MergeWait": {
+        "type": "object",
+        "description": "Why automatic merging waits on a pull request, and since when.",
+        "required": [
+          "kind",
+          "text"
+        ],
+        "properties": {
+          "head_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The head the wait refers to, when known."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MergeWaitKind"
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When this wait first appeared, RFC 3339."
+          },
+          "text": {
+            "type": "string",
+            "description": "Plain words: what waits, and what the person can do."
+          },
+          "until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When trying resumes, RFC 3339; only for `rate_limited`."
+          }
+        }
+      },
+      "MergeWaitKind": {
+        "type": "string",
+        "description": "Why an automatic merge is waiting, in machine-readable form. The\n`text` says the same thing in plain words; an app that does not know\na kind still shows the text.",
+        "enum": [
+          "unanswered_message",
+          "unpushed_commits",
+          "check_unknown",
+          "host_unasked",
+          "brought_up_to_date",
+          "main_failing",
+          "github_unavailable",
+          "merge_error",
+          "refused",
+          "rate_limited"
+        ]
+      },
       "Mergeability": {
         "type": "string",
         "description": "Whether the forge can merge the head into the base without conflicts.",
@@ -19208,6 +22379,50 @@
           "conflicting",
           "unknown"
         ]
+      },
+      "ModelCost": {
+        "type": "object",
+        "description": "What one model used and cost in a turn.",
+        "required": [
+          "model",
+          "calls",
+          "fresh",
+          "cache_write",
+          "cache_read",
+          "output"
+        ],
+        "properties": {
+          "cache_read": {
+            "$ref": "#/components/schemas/CostPart"
+          },
+          "cache_write": {
+            "$ref": "#/components/schemas/CostPart"
+          },
+          "calls": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "fresh": {
+            "$ref": "#/components/schemas/CostPart",
+            "description": "Input tokens neither read from the prompt cache nor written to it."
+          },
+          "model": {
+            "type": "string",
+            "description": "As the harness reported it; empty when it did not say."
+          },
+          "output": {
+            "$ref": "#/components/schemas/CostPart"
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "US dollars; absent when the model has no known price."
+          }
+        }
       },
       "ModelSelection": {
         "type": "string",
@@ -19266,6 +22481,10 @@
           "token"
         ],
         "properties": {
+          "group": {
+            "type": "boolean",
+            "description": "Move the program office this Project is or belongs to, with all its\nteams. Without it a Project in a group is refused."
+          },
           "split": {
             "oneOf": [
               {
@@ -19649,6 +22868,45 @@
           "return"
         ]
       },
+      "NotifiedDevice": {
+        "type": "object",
+        "description": "A device this quarkd notifies.",
+        "required": [
+          "id",
+          "name",
+          "registered_at",
+          "seen_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "registered_at": {
+            "type": "string"
+          },
+          "seen_at": {
+            "type": "string",
+            "description": "When its app last registered."
+          }
+        }
+      },
+      "NotifiedDevices": {
+        "type": "object",
+        "required": [
+          "devices"
+        ],
+        "properties": {
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NotifiedDevice"
+            }
+          }
+        }
+      },
       "Offer": {
         "type": "object",
         "description": "An update this quarkd may install.",
@@ -19863,6 +23121,61 @@
             "description": "The roles agents may pass to AWS services with it. Credentials kept\nfrom before a change are asked for again ([`crate::cloud_credentials`])."
           },
           "provider": {
+            "type": "string"
+          }
+        }
+      },
+      "PairDevice": {
+        "type": "object",
+        "description": "A device signing in with a code.",
+        "required": [
+          "code",
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "The code, however it was typed."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DeviceKind"
+          },
+          "name": {
+            "type": "string",
+            "description": "What the person calls the device, up to 80 characters."
+          }
+        }
+      },
+      "PairedDevice": {
+        "type": "object",
+        "description": "A device signed in to this daemon with a code (`/v1/paired-devices`).",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "paired_at",
+          "last_seen_at"
+        ],
+        "properties": {
+          "current": {
+            "type": "boolean",
+            "description": "Whether it is the one asking."
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DeviceKind"
+          },
+          "last_seen_at": {
+            "type": "string",
+            "description": "When it last called, to about a minute."
+          },
+          "name": {
+            "type": "string"
+          },
+          "paired_at": {
             "type": "string"
           }
         }
@@ -20275,7 +23588,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "What kind of finding: `repo_resolved`, `repo_local`,\n`memory_host_bound`, `workers_running`, `coordinator_switched`,\n`dispatch_rebuilt` or `no_agent`."
+            "description": "What kind of finding: `repo_resolved`, `repo_local`,\n`memory_host_bound`, `workers_running`, `issue_in_work`,\n`access_stays`, `linked_outside`, `coordinator_switched`, `dispatch_rebuilt` or\n`no_agent`. For a transfer also `issue_id_taken`, `decision_open`,\n`has_teams`, `memory_renamed`, `file_renamed`, `repos_added` and\n`settings_stay`."
           },
           "level": {
             "$ref": "#/components/schemas/CheckLevel"
@@ -20372,6 +23685,17 @@
           },
           "id": {
             "type": "string"
+          },
+          "merge_recheck": {
+            "$ref": "#/components/schemas/MergeRecheck",
+            "description": "When a merge re-checks a finished pull request whose base has moved\non. `always` (the default) rebases and re-checks; `same_files`\nmerges on the checks the head already passed when main changed no\nfile the pull request changes."
+          },
+          "merge_recheck_exempt": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Files left out of the `same_files` comparison: a change to one of\nthese alone, merging cleanly, does not count as main changing the\nsame file. Defaults to `CHANGELOG.md`."
           },
           "merge_targets": {
             "$ref": "#/components/schemas/MergeTargets",
@@ -20791,6 +24115,9 @@
           "project_id": {
             "type": "string"
           },
+          "review_loop": {
+            "$ref": "#/components/schemas/ReviewLoopMetrics"
+          },
           "spend": {
             "$ref": "#/components/schemas/SpendMetrics",
             "description": "Tokens and their cost, from every worker and coordinator turn in\nthe window."
@@ -20825,6 +24152,13 @@
             "type": "integer",
             "format": "int64",
             "description": "How many times this Project has moved from here."
+          },
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The program office's id, when the Project moved with its group.\nUndoing the move or moving back takes the whole group."
           },
           "moved_at": {
             "type": "string"
@@ -20957,6 +24291,31 @@
           }
         }
       },
+      "ProjectQueue": {
+        "type": "object",
+        "description": "One Project's dispatch controls.",
+        "required": [
+          "project_id",
+          "paused"
+        ],
+        "properties": {
+          "max_workers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The most workers it runs at once; absent leaves it to the hosts.",
+            "minimum": 0
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        }
+      },
       "ProjectSecret": {
         "type": "object",
         "description": "One of a Project's secrets, without its value.",
@@ -20969,7 +24328,8 @@
           "prefix",
           "mode",
           "hint",
-          "since"
+          "since",
+          "old_copy"
         ],
         "properties": {
           "env": {
@@ -20991,12 +24351,23 @@
           "id": {
             "type": "string"
           },
+          "kept_in": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretPlace",
+                "description": "Which store has the value; none at the edge, or when the store has\nlost it."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "last_used": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Not tracked yet: always null."
+            "description": "When a worker last received this value, or null when Quark has\nno record (no launch since recording started, or the value was\nreplaced). Null does not prove the secret was never used."
           },
           "mode": {
             "type": "string",
@@ -21004,6 +24375,10 @@
           },
           "name": {
             "type": "string"
+          },
+          "old_copy": {
+            "type": "boolean",
+            "description": "Its earlier value may still be in the system keyring, which couldn't\nbe reached; Quark deletes it once it can."
           },
           "prefix": {
             "type": "string"
@@ -21020,7 +24395,8 @@
         "required": [
           "secrets",
           "rules",
-          "where"
+          "where",
+          "storage"
         ],
         "properties": {
           "rules": {
@@ -21031,6 +24407,10 @@
             "items": {
               "$ref": "#/components/schemas/ProjectSecret"
             }
+          },
+          "storage": {
+            "$ref": "#/components/schemas/SecretStorage",
+            "description": "Where this daemon keeps values now, or why it keeps none."
           },
           "where": {
             "type": "string",
@@ -21044,6 +24424,8 @@
         "required": [
           "project_id",
           "standing_approval",
+          "merge_recheck",
+          "merge_recheck_exempt",
           "delivery",
           "compaction",
           "verification",
@@ -21076,6 +24458,17 @@
           "memory": {
             "$ref": "#/components/schemas/MemorySummary"
           },
+          "merge_recheck": {
+            "$ref": "#/components/schemas/MergeRecheck",
+            "description": "When a merge re-checks a finished pull request whose base moved on."
+          },
+          "merge_recheck_exempt": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Files left out of the `same_files` comparison."
+          },
           "project_id": {
             "type": "string"
           },
@@ -21085,6 +24478,52 @@
           },
           "verification": {
             "$ref": "#/components/schemas/VerificationSettings"
+          }
+        }
+      },
+      "ProjectSplit": {
+        "type": "object",
+        "description": "`GET /v1/projects/{id}/split`: the plan to split a Project into teams\nwhere it lives. The Project itself becomes the program office and keeps\nwhat no team takes.",
+        "required": [
+          "project_id",
+          "revision",
+          "state",
+          "spec",
+          "updated_by",
+          "updated_at"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Goes up on every change."
+          },
+          "running": {
+            "type": "boolean",
+            "description": "It is being applied or undone right now. `applying` without it means\nthe split stopped part way."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/SplitSpec"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SplitState"
+          },
+          "teams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MovedTarget"
+            },
+            "description": "The teams it made, once it is being applied."
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "updated_by": {
+            "type": "string",
+            "description": "Who changed it last: `coordinator`, or a person."
           }
         }
       },
@@ -21169,6 +24608,45 @@
               "$ref": "#/components/schemas/WorkerSummary"
             },
             "description": "Listed workers: unfinished ones, and failed ones from the last three\ndays, most recent activity first."
+          }
+        }
+      },
+      "ProjectTransfer": {
+        "type": "object",
+        "description": "`GET /v1/projects/{id}/transfer`: the plan to hand work from this\nProject to another, or the last one applied.",
+        "required": [
+          "project_id",
+          "revision",
+          "state",
+          "spec",
+          "updated_by",
+          "updated_at"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Goes up on every change."
+          },
+          "running": {
+            "type": "boolean",
+            "description": "It is being applied or undone right now. `applying` without it means\nthe transfer stopped part way."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/TransferSpec"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SplitState"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "updated_by": {
+            "type": "string",
+            "description": "Who changed it last: `coordinator`, or a person."
           }
         }
       },
@@ -21383,6 +24861,17 @@
           "id": {
             "type": "string"
           },
+          "merge_wait": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MergeWait",
+                "description": "Why automatic merging is waiting on this pull request, when the\nProject has standing approval on. Absent when nothing waits, and\nfrom daemons that do not report it."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "mergeable": {
             "$ref": "#/components/schemas/Mergeability"
           },
@@ -21391,6 +24880,10 @@
               "string",
               "null"
             ]
+          },
+          "missing": {
+            "type": "boolean",
+            "description": "The forge says the repository has no pull request with this number.\nIts `state` is `closed`, so it holds no task in review."
           },
           "number": {
             "type": "integer",
@@ -21423,6 +24916,13 @@
             "items": {
               "$ref": "#/components/schemas/Review"
             }
+          },
+          "rounds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReviewRound"
+            },
+            "description": "The review loop's rounds, oldest first; empty where it is off."
           },
           "state": {
             "$ref": "#/components/schemas/PullRequestState"
@@ -21560,6 +25060,28 @@
           }
         }
       },
+      "PullRequestRemoved": {
+        "type": "object",
+        "description": "Payload of `pr.removed`: a pull request taken out of the PR center.",
+        "required": [
+          "pull_request_id",
+          "url"
+        ],
+        "properties": {
+          "pull_request_id": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
       "PullRequestState": {
         "type": "string",
         "description": "Where a pull request is in its life.",
@@ -21648,6 +25170,24 @@
           }
         }
       },
+      "QrCode": {
+        "type": "object",
+        "description": "A QR code to draw: an SVG path of its dark squares, on a `size` by `size`\ngrid with no quiet zone around it.",
+        "required": [
+          "size",
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
       "QuarkDiskUse": {
         "type": "object",
         "required": [
@@ -21676,6 +25216,37 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "QueueControls": {
+        "type": "object",
+        "description": "Hold dispatch back, or let it go on.",
+        "required": [
+          "paused"
+        ],
+        "properties": {
+          "machine_max_workers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The most workers this machine runs at once, across every\nProject, at least 1. Absent leaves the stored limit\nunchanged; `null` clears it. Only allowed for every Project\ntogether.",
+            "minimum": 0
+          },
+          "max_workers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The most workers the Project runs at once, at least 1.\nAbsent leaves the stored limit unchanged; `null` clears it.\nNot allowed for every Project together.",
+            "minimum": 0
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "No new worker starts while this is on; running workers carry on."
           }
         }
       },
@@ -21791,6 +25362,51 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "RegisterDevice": {
+        "type": "object",
+        "description": "A phone asking for notifications. No `Debug`: the token stays out of logs.",
+        "required": [
+          "push_token",
+          "public_key"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "What to call the device."
+          },
+          "public_key": {
+            "type": "string",
+            "description": "The device's X25519 public key, base64url: what is sent is sealed to it."
+          },
+          "push_token": {
+            "type": "string",
+            "description": "Apple's device token, in hex."
+          },
+          "sandbox": {
+            "type": "boolean",
+            "description": "It is one of Apple's sandbox, as a build run from Xcode gets."
+          }
+        }
+      },
+      "RegisteredDevice": {
+        "type": "object",
+        "required": [
+          "notifications"
+        ],
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Absent when this quarkd sends no notifications."
+          },
+          "notifications": {
+            "type": "boolean",
+            "description": "Whether this quarkd sends notifications."
           }
         }
       },
@@ -22062,6 +25678,245 @@
           "none"
         ]
       },
+      "ReviewFinding": {
+        "type": "object",
+        "description": "One thing a reviewer found.",
+        "required": [
+          "severity",
+          "message"
+        ],
+        "properties": {
+          "line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string"
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` for the change as a whole."
+          },
+          "severity": {
+            "$ref": "#/components/schemas/FindingSeverity"
+          }
+        }
+      },
+      "ReviewLoopMetrics": {
+        "type": "object",
+        "description": "How many rounds the review loop took, over the pull requests whose first\npassed round was in the window.",
+        "required": [
+          "pull_requests",
+          "first_time_green"
+        ],
+        "properties": {
+          "first_time_green": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Pull requests that passed their first round.",
+            "minimum": 0
+          },
+          "first_time_green_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`first_time_green` over `pull_requests`, 0 to 1."
+          },
+          "pull_requests": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rounds_per_pull_request": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Mean rounds up to and with the first that passed."
+          }
+        }
+      },
+      "ReviewLoopSettings": {
+        "type": "object",
+        "description": "How the review loop runs. Kept in the Project repo's `project.yaml` under\n`verification.loop`; a source's own `verification.loop` overrides it.",
+        "required": [
+          "enabled",
+          "post_to_pr",
+          "draft"
+        ],
+        "properties": {
+          "draft": {
+            "type": "boolean",
+            "description": "Keep a pull request a draft until a round passes."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Off until someone turns it on: each round costs machine time."
+          },
+          "max_rounds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Failed rounds in a row before a person decides, instead of the worker\ngetting the findings again; at least 1. With 1, every failed round is\ntheirs to decide.",
+            "minimum": 1
+          },
+          "post_to_pr": {
+            "type": "boolean",
+            "description": "Post each round's report and commit status on the pull request."
+          },
+          "review": {
+            "$ref": "#/components/schemas/ReviewSettings",
+            "description": "The step where another agent reads the change."
+          },
+          "verify": {
+            "$ref": "#/components/schemas/VerifySettings",
+            "description": "The step where an agent uses the running app."
+          }
+        }
+      },
+      "ReviewRound": {
+        "type": "object",
+        "description": "One round of the review loop: a verdict on one head of a pull request.",
+        "required": [
+          "id",
+          "number",
+          "head_sha",
+          "carried",
+          "state",
+          "stages",
+          "started_at"
+        ],
+        "properties": {
+          "accepted_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who accepted the change although this round failed; the loop then\nholds it back no more."
+          },
+          "carried": {
+            "type": "boolean",
+            "description": "Nothing ran: this head has the change an earlier round judged (it was\nonly rebased), so that verdict holds."
+          },
+          "completed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it could not run."
+          },
+          "head_sha": {
+            "type": "string",
+            "description": "The commit it judged."
+          },
+          "id": {
+            "type": "string"
+          },
+          "number": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Counts from 1 on each pull request.",
+            "minimum": 0
+          },
+          "report_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The report on the pull request."
+          },
+          "review": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoundReview",
+                "description": "Its review, from the moment the reviewer starts."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoundStage"
+            }
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/RoundState"
+          },
+          "verifications": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoundVerification"
+            },
+            "description": "What agents found using the running app, one entry for each driver,\nfrom the moment it starts."
+          }
+        }
+      },
+      "ReviewSettings": {
+        "type": "object",
+        "description": "How a round's review runs: `verification.loop.review` in `project.yaml`.",
+        "properties": {
+          "block_on": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FindingSeverity"
+            },
+            "description": "The findings that fail a round. The others are only posted.",
+            "default": [
+              "blocking"
+            ]
+          },
+          "cross_model": {
+            "type": "boolean",
+            "description": "Without a `reviewer`, prefer another agent than the one that wrote\nthe change, then another model.",
+            "default": true
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "reviewer": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentConfig",
+                "description": "The agent that reviews; one of the Project's own when absent."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "rules": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A file in the Project repo with what reviewers must look for here.",
+            "default": null
+          }
+        }
+      },
       "ReviewState": {
         "type": "string",
         "description": "What a review said.",
@@ -22092,6 +25947,150 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "RoundReview": {
+        "type": "object",
+        "description": "A round's review by another agent.",
+        "required": [
+          "findings"
+        ],
+        "properties": {
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReviewFinding"
+            }
+          },
+          "harness": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The reviewer's task, whose worker can be opened."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The review on the pull request."
+          }
+        }
+      },
+      "RoundStage": {
+        "type": "object",
+        "description": "One step's result.",
+        "required": [
+          "kind",
+          "state"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/RoundStageKind"
+          },
+          "state": {
+            "$ref": "#/components/schemas/GateState"
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What it found, in a line. For holdout tests, only each category and\nwhether it passed."
+          }
+        }
+      },
+      "RoundStageKind": {
+        "type": "string",
+        "description": "A step of a round, in the order they run.",
+        "enum": [
+          "checks",
+          "journeys",
+          "holdout",
+          "review",
+          "verify"
+        ]
+      },
+      "RoundState": {
+        "type": "string",
+        "description": "Where a round stands.",
+        "enum": [
+          "running",
+          "passed",
+          "failed",
+          "error"
+        ]
+      },
+      "RoundVerification": {
+        "type": "object",
+        "description": "One driver's part of a round's Verify step.",
+        "required": [
+          "skill",
+          "features"
+        ],
+        "properties": {
+          "features": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VerifiedFeature"
+            }
+          },
+          "harness": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Absent while it waits for a host."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "skill": {
+            "type": "string",
+            "description": "The driver's skill directory in the repo."
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The verifier's summary; absent while it runs."
+          },
+          "surface": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The verifier's task; read it with `GET /v1/tasks/{id}`."
           }
         }
       },
@@ -22133,13 +26132,131 @@
           }
         }
       },
+      "SaveProjectSplit": {
+        "type": "object",
+        "description": "`PUT /v1/projects/{id}/split`: write the plan, or change it.",
+        "required": [
+          "spec"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The revision this changes; 0, the default, for a first plan."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/SplitSpec"
+          }
+        }
+      },
+      "SaveProjectTransfer": {
+        "type": "object",
+        "description": "`PUT /v1/projects/{id}/transfer`: write the plan, or change it.",
+        "required": [
+          "spec"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The revision this changes; 0, the default, for a first plan."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/TransferSpec"
+          }
+        }
+      },
+      "SecretPlace": {
+        "type": "string",
+        "description": "Which store has a secret.",
+        "enum": [
+          "keychain",
+          "keyring",
+          "file",
+          "managed"
+        ]
+      },
+      "SecretStorage": {
+        "type": "object",
+        "description": "Where a daemon keeps secrets now.",
+        "properties": {
+          "file": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "On Linux, the sealed file's path."
+          },
+          "in_keyring": {
+            "type": "integer",
+            "description": "How many secrets of this Quark are in the system keyring.",
+            "minimum": 0
+          },
+          "keyring": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KeyringState",
+                "description": "On Linux, the system keyring's state."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "off": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretsOff",
+                "description": "Why storage is off."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "old_copies": {
+            "type": "integer",
+            "description": "How many replaced or removed values may still be in the system\nkeyring, because it couldn't be reached. Quark deletes them once it can.",
+            "minimum": 0
+          },
+          "place": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretPlace",
+                "description": "Where a value saved now goes; none when storage is off."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why some saved secrets can't be read now, and what to do."
+          }
+        }
+      },
       "SecretsKind": {
         "type": "string",
         "description": "Where a daemon keeps API keys and tokens ([`Capabilities::secrets`]).",
         "enum": [
           "keychain",
+          "local",
           "managed",
           "none"
+        ]
+      },
+      "SecretsOff": {
+        "type": "string",
+        "description": "Why a daemon keeps no secrets.",
+        "enum": [
+          "disabled",
+          "hosted_unchecked",
+          "hosted_macos",
+          "unsupported"
         ]
       },
       "SendArtifactComment": {
@@ -22216,6 +26333,32 @@
           "api_key": {
             "type": "string",
             "description": "Never returned or logged."
+          }
+        }
+      },
+      "SetClassifierKey": {
+        "type": "object",
+        "description": "A classifier key to save. `url` is the server as written in the\nclassifier block; absent means the provider's own.",
+        "required": [
+          "service",
+          "provider",
+          "value"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "service": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value": {
+            "type": "string"
           }
         }
       },
@@ -22511,8 +26654,20 @@
               }
             ]
           },
+          "answers_since_brief": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Answers since that brief was drafted: what an update would tell. Counts every\nanswer when no brief was sent."
+          },
           "archived": {
             "type": "boolean"
+          },
+          "brief_sent_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the coordinator was last sent a brief from it, if ever."
           },
           "created_at": {
             "type": "string"
@@ -22879,6 +27034,13 @@
             },
             "description": "Repo checks, in order."
           },
+          "drivers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VerificationDriver"
+            },
+            "description": "The verification drivers `project.yaml` declares. With none, the\nreview loop looks for the repo's own `verify-*` skills."
+          },
           "holdout": {
             "$ref": "#/components/schemas/HoldoutSettings"
           },
@@ -22887,6 +27049,17 @@
               {
                 "$ref": "#/components/schemas/GateJourneys",
                 "description": "Playwright journeys, when declared."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "review_loop": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReviewLoopSettings",
+                "description": "The review loop as this source sets it in `project.yaml`; absent when\nit follows the Project's."
               },
               {
                 "type": "null"
@@ -22915,6 +27088,13 @@
             },
             "description": "Every model used, most expensive first."
           },
+          "by_task": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaskSpend"
+            },
+            "description": "The workers that spent the most in the window, most expensive first,\nat most 20."
+          },
           "coordinator": {
             "$ref": "#/components/schemas/TokenSpend"
           },
@@ -22936,6 +27116,77 @@
             "$ref": "#/components/schemas/TokenSpend"
           }
         }
+      },
+      "SplitItem": {
+        "type": "object",
+        "description": "One thing a split or transfer hands over, or leaves where it is.",
+        "required": [
+          "kind",
+          "id",
+          "title"
+        ],
+        "properties": {
+          "arrives_as": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "In a transfer: its key or slug in the other Project, when the one it\nhas here is taken there."
+          },
+          "closed": {
+            "type": "boolean",
+            "description": "The issue is closed, or the decision answered."
+          },
+          "id": {
+            "type": "string",
+            "description": "The issue's id, the memory's key or the artifact's id."
+          },
+          "in_work": {
+            "type": "boolean",
+            "description": "The issue has a worker on it, or a pull request that is not landed,\nso it cannot change Projects."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SplitItemKind"
+          },
+          "known_there": {
+            "type": "boolean",
+            "description": "In a transfer: the other Project remembers the same already."
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "An issue's labels, by which a target may take it."
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The directory of the target that takes it; absent when it stays."
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task working on it, once the board shows one."
+          },
+          "title": {
+            "type": "string",
+            "description": "The issue's or artifact's title, or how the memory starts."
+          }
+        }
+      },
+      "SplitItemKind": {
+        "type": "string",
+        "enum": [
+          "issue",
+          "memory",
+          "artifact",
+          "decision"
+        ]
       },
       "SplitPlan": {
         "type": "object",
@@ -22974,6 +27225,47 @@
           }
         }
       },
+      "SplitPreview": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/BundleManifest"
+          },
+          {
+            "type": "object",
+            "required": [
+              "items"
+            ],
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/SplitItem"
+                },
+                "description": "Every issue, memory and library file of the Project."
+              }
+            }
+          }
+        ],
+        "description": "`GET /v1/projects/{id}/split/preview`: what the plan would do now, and\nwhere each item goes."
+      },
+      "SplitReport": {
+        "type": "object",
+        "description": "What applying a split did.",
+        "required": [
+          "split",
+          "import"
+        ],
+        "properties": {
+          "import": {
+            "$ref": "#/components/schemas/ProjectImportReport",
+            "description": "How each team was made."
+          },
+          "split": {
+            "$ref": "#/components/schemas/ProjectSplit",
+            "description": "`applied`, or `applying` while a team is still being set up (apply\nagain to finish)."
+          }
+        }
+      },
       "SplitSpec": {
         "type": "object",
         "description": "How to split a Project into several (quark#614): what each new Project\ntakes. Each issue, memory, decision and artifact goes to at most one\ntarget. What no target takes stays in the source Project, unless a\ntarget has `rest` set and takes it.",
@@ -22995,6 +27287,15 @@
             }
           }
         }
+      },
+      "SplitState": {
+        "type": "string",
+        "description": "Where a split or transfer plan stands.",
+        "enum": [
+          "proposed",
+          "applying",
+          "applied"
+        ]
       },
       "SplitTarget": {
         "type": "object",
@@ -23505,6 +27806,13 @@
           },
           "updated_at": {
             "type": "string"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaskWarning"
+            },
+            "description": "Non-fatal launch warnings for the current worker, such as a\nharness that may stop to ask before work outside its worktree,\na prepare being retried, or OpenCode without Quark's tools. A\nlaunch can carry more than one. Empty while the launch had none."
           }
         }
       },
@@ -23615,6 +27923,22 @@
           }
         }
       },
+      "TaskCost": {
+        "type": "object",
+        "description": "What a task's workers cost, turn by turn.\n\nA turn runs from one prompt (the brief, a message, a wake) to the next.\nAgents record what each model call used but not what each tool cost, so a\nturn is the smallest step there is; work a harness hands to its own\nsub-agents is counted only where it logs it in the same session.",
+        "required": [
+          "steps"
+        ],
+        "properties": {
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CostStep"
+            },
+            "description": "Oldest first."
+          }
+        }
+      },
       "TaskDelivery": {
         "type": "string",
         "description": "How a task's changes reach a pull request.",
@@ -23704,7 +28028,8 @@
         "description": "What a task delivers.",
         "enum": [
           "ship",
-          "scout"
+          "scout",
+          "review"
         ]
       },
       "TaskMessage": {
@@ -23838,6 +28163,26 @@
           }
         }
       },
+      "TaskSpend": {
+        "type": "object",
+        "description": "One task's workers' tokens and cost.",
+        "required": [
+          "task_id",
+          "title",
+          "spend"
+        ],
+        "properties": {
+          "spend": {
+            "$ref": "#/components/schemas/TokenSpend"
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
       "TaskState": {
         "type": "string",
         "description": "Neutral task lifecycle state. Engine adapters map their own states onto\nthese; anything they cannot classify is `unknown`.",
@@ -23853,6 +28198,48 @@
           "cancelled",
           "unknown"
         ]
+      },
+      "TaskWarning": {
+        "type": "object",
+        "description": "One non-fatal launch warning for the current worker.",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/WarningKind"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "TeamWork": {
+        "type": "object",
+        "description": "What a team has done since a split made it.",
+        "required": [
+          "project_id",
+          "name",
+          "tasks",
+          "issues"
+        ],
+        "properties": {
+          "issues": {
+            "type": "integer",
+            "description": "Issues new or changed since.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "tasks": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
       },
       "TelemetryEvent": {
         "type": "object",
@@ -24398,6 +28785,15 @@
           }
         }
       },
+      "TranscriptAvailability": {
+        "type": "string",
+        "description": "Whether a worker's transcript can be read.",
+        "enum": [
+          "available",
+          "unsupported",
+          "unreadable"
+        ]
+      },
       "TranscriptEntry": {
         "type": "object",
         "description": "One entry of a coordinator or worker transcript, parsed from the harness's\nown session log. Payload of `coordinator.message` and `worker.transcript`.",
@@ -24510,8 +28906,93 @@
           "tool_call",
           "tool_result",
           "compaction",
-          "compaction_summary"
+          "compaction_summary",
+          "notice"
         ]
+      },
+      "TranscriptStatus": {
+        "type": "object",
+        "description": "Why a worker's transcript may be empty or stand still.",
+        "required": [
+          "availability"
+        ],
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/TranscriptAvailability"
+          }
+        }
+      },
+      "TransferPreview": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SplitPreview"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "joined": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ProjectLink"
+                },
+                "description": "Links between the two Projects that become ordinary dependencies."
+              }
+            }
+          }
+        ],
+        "description": "`GET /v1/projects/{id}/transfer/preview`: what the plan would do now.\n`targets` has one entry, the Project that takes the work."
+      },
+      "TransferSpec": {
+        "type": "object",
+        "description": "What a transfer hands to another Project. Nothing named goes to more\nthan one place: what is not chosen stays.",
+        "required": [
+          "to"
+        ],
+        "properties": {
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Library artifacts by id or slug."
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Answered decisions by id. The other Project gets a copy; the log\nhere stays as it is."
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Issues by id."
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Issues carrying any of these labels."
+          },
+          "memories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Memories by key."
+          },
+          "merge": {
+            "type": "boolean",
+            "description": "Merge: hand over everything, with the repos the other Project does\nnot have, and archive this Project. The lists below stay empty."
+          },
+          "to": {
+            "type": "string",
+            "description": "The id of the Project that takes it."
+          }
+        }
       },
       "TriggerRule": {
         "type": "object",
@@ -24572,6 +29053,72 @@
           },
           "reason": {
             "type": "string"
+          }
+        }
+      },
+      "UndoSplit": {
+        "type": "object",
+        "description": "`POST /v1/projects/{id}:unsplit`: undo an applied split.",
+        "properties": {
+          "discard_work": {
+            "type": "boolean",
+            "description": "Undo it although teams have done work since, which stays in the\narchived teams."
+          }
+        }
+      },
+      "UndoSplitPreview": {
+        "type": "object",
+        "description": "`GET /v1/projects/{id}/split/undo`: what undoing the split would leave\nbehind.",
+        "required": [
+          "since",
+          "at_work"
+        ],
+        "properties": {
+          "at_work": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Titles of tasks whose workers must finish or be cancelled first."
+          },
+          "since": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TeamWork"
+            },
+            "description": "Teams that have done work since; it stays in them, archived."
+          }
+        }
+      },
+      "UndoTransferPreview": {
+        "type": "object",
+        "description": "`GET /v1/projects/{id}/transfer/undo`: what undoing the transfer finds.\nWork done on it since comes back with it.",
+        "required": [
+          "blocked",
+          "changed",
+          "repos_stay"
+        ],
+        "properties": {
+          "blocked": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Why it cannot be undone yet, such as an issue with a worker on it."
+          },
+          "changed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Issues changed since, which come back as they are now."
+          },
+          "repos_stay": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Repos a merge gave the other Project, which keeps them."
           }
         }
       },
@@ -24699,6 +29246,47 @@
           }
         }
       },
+      "UpdateMemoryCurator": {
+        "type": "object",
+        "description": "Change the curator's settings; an absent field stays.",
+        "properties": {
+          "auto_archive": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "UpdateMemoryDetails": {
+        "type": "object",
+        "description": "Correct what Quark thinks a memory is.",
+        "properties": {
+          "kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MemoryKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "topic": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Empty clears it."
+          }
+        }
+      },
       "UpdatePreferences": {
         "type": "object",
         "description": "Partial update; absent fields are left unchanged.",
@@ -24741,6 +29329,27 @@
               "null"
             ],
             "description": "The colour that glyph is drawn in; an empty string clears it."
+          },
+          "merge_recheck": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MergeRecheck",
+                "description": "When merges re-check a finished pull request whose base moved on."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "merge_recheck_exempt": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Files left out of the `same_files` comparison, replacing the list."
           },
           "merge_targets": {
             "oneOf": [
@@ -24796,12 +29405,44 @@
             },
             "description": "Turn holdout tests on or off per source. Written to `project.yaml`\nin one commit on the Project repo's `main`; the engine takes the new\ngates on the daemon's next refresh."
           },
+          "merge_recheck": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MergeRecheck",
+                "description": "When a merge re-checks a finished pull request whose base moved on."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "merge_recheck_exempt": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Files left out of the `same_files` comparison, replacing the list."
+          },
+          "review_loop": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReviewLoopSettings",
+                "description": "Change the review loop. Written to `project.yaml` like `holdout`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "revision": {
             "type": [
               "string",
               "null"
             ],
-            "description": "`verification.revision` the change was made against; a holdout change\nis refused when `main` has another."
+            "description": "`verification.revision` the change was made against; a holdout or\nreview loop change is refused when `main` has another."
           },
           "standing_approval": {
             "type": [
@@ -25101,6 +29742,39 @@
           }
         }
       },
+      "VerificationDriver": {
+        "type": "object",
+        "description": "How to launch and use a repo's app the way a person does: a skill in the\nrepo. Declared under a source's `verification.drivers`, or found as\n`.agents/skills/verify-*` in the repo.",
+        "required": [
+          "skill"
+        ],
+        "properties": {
+          "scope": {
+            "$ref": "#/components/schemas/DriverScope"
+          },
+          "skill": {
+            "type": "string",
+            "description": "The skill's directory in the repo."
+          },
+          "surface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What it drives, such as `web`, `cli` or `k8s-service`."
+          },
+          "timeout_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Most seconds one verification takes.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "VerificationSettings": {
         "type": "object",
         "description": "The verification gates `project.yaml` on the Project repo's `main`\ndeclares, per workspace source.",
@@ -25114,6 +29788,10 @@
               "null"
             ],
             "description": "Why the gates could not be read, when `project.yaml` does not compile."
+          },
+          "review_loop": {
+            "$ref": "#/components/schemas/ReviewLoopSettings",
+            "description": "The review loop, for every source that does not set its own."
           },
           "revision": {
             "type": [
@@ -25130,6 +29808,60 @@
             "description": "One per workspace source, in `project.yaml` order."
           }
         }
+      },
+      "VerifiedFeature": {
+        "type": "object",
+        "description": "A feature a verifier tried.",
+        "required": [
+          "name",
+          "state"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/GateState",
+            "description": "`passed`, `failed`, or `skipped` when it could not be tried."
+          }
+        }
+      },
+      "VerifySettings": {
+        "type": "object",
+        "description": "How a round's Verify step runs: `verification.loop.verify` in\n`project.yaml`. It needs a [`VerificationDriver`]; a repo without one\nskips it.",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "verifier": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentConfig",
+                "description": "The agent that verifies; one of the Project's own when absent."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        }
+      },
+      "WarningKind": {
+        "type": "string",
+        "description": "What a task's launch warning is about: the worker started but may\npause, a prepare is being retried before any worker started, or\nOpenCode started without Quark's tools.",
+        "enum": [
+          "launch",
+          "retry",
+          "opencode_config"
+        ]
       },
       "WorkerSummary": {
         "type": "object",
@@ -25249,6 +29981,18 @@
           }
         }
       },
+      "WriteMemoryCharter": {
+        "type": "object",
+        "description": "Write the charter; empty removes it.",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        }
+      },
       "WriteSyncRule": {
         "type": "object",
         "description": "A sync rule as written by `PUT .../beads/sync-rules`; an omitted id makes\na new rule, and an omitted label is `repo:<repo name>`.",
@@ -25333,6 +30077,9 @@
     },
     {
       "name": "hosts"
+    },
+    {
+      "name": "paired-devices"
     },
     {
       "name": "terminals"

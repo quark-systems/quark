@@ -36,6 +36,10 @@ pub struct ExportQuery {
     /// bundle.
     #[serde(default)]
     pub dry_run: bool,
+    /// Export the program office this Project is or belongs to, with all its
+    /// teams, each keeping its id.
+    #[serde(default)]
+    pub group: bool,
 }
 
 impl From<ExportError> for ApiError {
@@ -126,8 +130,17 @@ async fn run(
         beads: &state.beads,
         home: &state.layout.home,
     };
-    let spec = spec.unwrap_or_else(|| project_export::whole(&project));
-    let mut manifest = project_export::export_split(&src, &project, &spec, root.path()).await?;
+    let mut manifest = match spec {
+        Some(_) if q.group => {
+            return Err(ApiError::invalid("a split takes one Project, not a group"))
+        }
+        Some(spec) => project_export::export_split(&src, &project, &spec, root.path()).await?,
+        None if q.group => {
+            let (office, teams) = super::project_move::group_of(&state, &project).await?;
+            project_export::export_group(&src, &office, &teams, root.path()).await?
+        }
+        None => project_export::export(&src, &project, root.path()).await?,
+    };
     if q.dry_run {
         for t in &mut manifest.targets {
             t.files.clear();

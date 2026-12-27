@@ -3,7 +3,7 @@
 //!
 //! Each side chat is its own harness session, run one turn at a time in
 //! the harness's non-interactive mode (`claude -p`, `codex exec`,
-//! `kiro-cli chat --no-interactive`) and resumed by the harness's own
+//! `kiro-cli chat --no-interactive --v3`) and resumed by the harness's own
 //! session id, in a directory of its own under `<home>/side-chats/`. Its
 //! first turn is seeded, not forked: Project memory, the fleet, open
 //! decisions, the coordinator's recent conversation and the anchor's
@@ -26,8 +26,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use quark_systems::{
-    AgentConfig, BriefIntent, BriefState, DecisionBrief, DecisionOption, DecisionState,
-    OutboxState, SendBrief, SideChat, SideChatAnchor, SideChatBrief, SideChatDetail,
+    AgentConfig, AttachedBrief, BriefIntent, BriefState, DecisionBrief, DecisionOption,
+    DecisionState, OutboxState, SendBrief, SideChat, SideChatAnchor, SideChatBrief, SideChatDetail,
     SideChatMessage, SideChatRole, SideChatSource, SideChatState, SideChatSuggestion,
     TranscriptRole, SIDE_CHAT_ACTIONS, SIDE_CHAT_ANCHORS,
 };
@@ -240,6 +240,10 @@ pub fn command_line(req: &AskRequest) -> (Vec<String>, Option<String>) {
                 bin,
                 "chat".into(),
                 "--no-interactive".into(),
+                // A headless run that names no engine uses V2 unless the
+                // person's settings say otherwise, and V2 cannot load a V3
+                // agent: "Mode 'quark-side-chat' not found".
+                "--v3".into(),
                 // Read-only shell commands come from the agent's rules
                 // ([`kiro_agent`]), written into the chat's directory.
                 "--agent".into(),
@@ -817,6 +821,22 @@ pub fn brief_message(chat: &SideChat, b: &SideChatBrief) -> String {
     out
 }
 
+/// Whether a coordinator message is one brief and nothing else: no typed text
+/// before it, no other brief after it.
+fn is_brief(text: &str) -> bool {
+    let head =
+        |l: &str| l.starts_with("Brief from side chat ") || l.starts_with("Update from side chat ");
+    head(text) && text.lines().filter(|l| head(l)).count() == 1
+}
+
+/// `v` trimmed, without blank lines.
+fn clean(v: Vec<String>) -> Vec<String> {
+    v.into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SideChatError {
     #[error("{0}")]
@@ -876,7 +896,7 @@ pub struct SideChats {
     harnesses: Option<Arc<HarnessRegistry>>,
     accounts: Option<Arc<Accounts>>,
     pub(crate) home: PathBuf,
-    bd: PathBuf,
+    memory: crate::beads::WorkerMemory,
     pub(crate) beads: Option<Arc<crate::beads::Beads>>,
     triggers: Option<Arc<quark_triggers::Engine>>,
     asker: Arc<dyn Asker>,
@@ -890,14 +910,17 @@ pub struct SideChats {
 
 impl SideChats {
     pub fn new(store: Arc<Store>, home: PathBuf, asker: Arc<dyn Asker>) -> Self {
+        let memory = crate::beads::WorkerMemory::new(
+            std::env::var_os("QUARK_BD").map(PathBuf::from),
+            home.clone(),
+        )
+        .with_store(store.clone());
         Self {
             store,
             harnesses: None,
             accounts: None,
             home,
-            bd: std::env::var_os("QUARK_BD")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("bd")),
+            memory,
             beads: None,
             triggers: None,
             asker,
@@ -1126,6 +1149,35 @@ impl SideChats {
         self.run(&chat, &session, prompt, SYSTEM).await
     }
 
+    /// One answer to `prompt`, from a session of its own that can read the
+    /// Project's workspace and change nothing, kept in no chat.
+    pub(crate) async fn judge(
+        &self,
+        project_id: &str,
+        prompt: String,
+        system: &str,
+    ) -> Res<String> {
+        let pick = self.pick(project_id, None, None).await?;
+        let (s, pid) = (self.store.clone(), project_id.to_string());
+        let workspace = blocking(move || s.get_project(&pid))
+            .await?
+            .workspace_path
+            .map(PathBuf::from);
+        let req = AskRequest {
+            harness: pick.harness,
+            bin: pick.bin,
+            model: pick.model,
+            cwd: self.home.join("curator").join(project_id),
+            workspace,
+            prompt,
+            system: system.to_string(),
+            session: None,
+            env: pick.env,
+        };
+        let reply = self.asker.ask(req).await;
+        Ok(reply.map_err(SideChatError::Failed)?.text)
+    }
+
     /// Runs `prompt` in the chat's session, recording which session it was.
     pub(crate) async fn run(
         &self,
@@ -1134,7 +1186,13 @@ impl SideChats {
         prompt: String,
         system: &str,
     ) -> Res<String> {
-        let pick = self.pick(chat, session).await?;
+        let pick = self
+            .pick(
+                &chat.project_id,
+                session.harness.as_deref(),
+                session.model.as_deref(),
+            )
+            .await?;
         let (s, pid) = (self.store.clone(), chat.project_id.clone());
         let workspace = blocking(move || s.get_project(&pid))
             .await?
@@ -1183,31 +1241,34 @@ impl SideChats {
 
     /// The harness to answer with: the chat's own, else the coordinator's
     /// when it can, else the first installed of [`HARNESSES`].
-    async fn pick(&self, chat: &SideChat, session: &crate::store::SideChatSession) -> Res<Pick> {
+    async fn pick(
+        &self,
+        project_id: &str,
+        harness: Option<&str>,
+        model: Option<&str>,
+    ) -> Res<Pick> {
         let Some(reg) = &self.harnesses else {
             // Tests run without harnesses: the asker answers.
-            let harness = session
-                .harness
-                .clone()
-                .unwrap_or_else(|| "claude-code".into());
+            let harness = harness.unwrap_or("claude-code").to_string();
             return Ok(Pick {
-                model: session.model.clone().or_else(|| default_model(&harness)),
+                model: model
+                    .map(str::to_string)
+                    .or_else(|| default_model(&harness)),
                 harness,
                 bin: PathBuf::from("claude"),
                 env: Vec::new(),
             });
         };
-        let (s, pid) = (self.store.clone(), chat.project_id.clone());
+        let (s, pid) = (self.store.clone(), project_id.to_string());
         let agent = blocking(move || s.get_project(&pid)).await?.agent_config;
         let coord = agent
             .as_ref()
             .and_then(|a| reg.resolve(&a.harness))
             .map(|h| h.id().to_string());
         let mut order: Vec<String> = Vec::new();
-        for id in session
-            .harness
+        for id in harness
             .iter()
-            .cloned()
+            .map(|h| h.to_string())
             .chain(coord.clone())
             .chain(HARNESSES.iter().map(|h| h.to_string()))
         {
@@ -1220,13 +1281,12 @@ impl SideChats {
             let Some(bin) = h.detect(reg.env()).await.path else {
                 continue;
             };
-            let model = session
-                .model
-                .clone()
-                .filter(|_| session.harness.as_deref().is_none_or(|x| x == id))
+            let model = model
+                .map(str::to_string)
+                .filter(|_| harness.is_none_or(|x| x == id))
                 .or_else(|| default_model(&id));
             let env = self
-                .env(&chat.project_id, &id, coord.as_deref(), agent.as_ref())
+                .env(project_id, &id, coord.as_deref(), agent.as_ref())
                 .await;
             return Ok(Pick {
                 harness: id,
@@ -1347,11 +1407,28 @@ impl SideChats {
                 }
             }
         }
-        if let Some(m) = crate::beads::prime_memories(&self.bd, &self.home, &pid).await {
-            out.push_str(&format!(
-                "\n## Project memory and standing rules\n{}\n",
-                m.trim()
-            ));
+        let memories = quark_worker::ProjectMemory::relevant(
+            &self.memory,
+            &quark_core::ProjectId::from(pid.as_str()),
+            "",
+            usize::MAX,
+        )
+        .await;
+        match memories {
+            Ok(m) if !m.is_empty() => {
+                let text = crate::coordinator_http::memory_in_full(
+                    &m,
+                    crate::coordinator_http::MAX_PROMPT_MEMORY_BYTES,
+                );
+                out.push_str(&format!(
+                    "\n## Project memory and standing rules\n{}\n",
+                    text.trim()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(project = %pid, error = %e, "a side chat starts without the Project's memories")
+            }
         }
         if let Some(a) = &chat.anchor {
             out.push_str(&format!(
@@ -1500,12 +1577,6 @@ impl SideChats {
         if ask.is_empty() {
             return Err(SideChatError::Invalid("the brief's ask is empty".into()));
         }
-        let clean = |v: Vec<String>| -> Vec<String> {
-            v.into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        };
         let options: Vec<DecisionOption> = input
             .options
             .into_iter()
@@ -1603,6 +1674,7 @@ impl SideChats {
                     change: quark_systems::MemoryChange::Add,
                     target: None,
                     reason: Some(format!("From side chat \"{}\"", chat.title)),
+                    replaces: Vec::new(),
                 };
                 let (s, p) = (self.store.clone(), pid.clone());
                 blocking(move || s.propose_memory(&p, proposal)).await?;
@@ -1664,6 +1736,81 @@ impl SideChats {
         .await
     }
 
+    /// The briefs a message to `pid`'s coordinator carries, as the text to
+    /// add after it, and the drafts among them as edited. Nothing is
+    /// recorded yet: [`SideChats::attached`] does that once the message went.
+    pub async fn attach(
+        &self,
+        pid: &str,
+        briefs: &[AttachedBrief],
+    ) -> Res<(String, Vec<SideChatBrief>)> {
+        let (s, pid, briefs) = (self.store.clone(), pid.to_string(), briefs.to_vec());
+        blocking(move || {
+            let mut texts = Vec::new();
+            let mut drafts = Vec::new();
+            for a in briefs {
+                let chat = s.side_chat(&a.chat_id)?;
+                let mut b = s.side_chat_brief(&a.brief_id)?;
+                if chat.project_id != pid || b.chat_id != chat.id {
+                    return Err(StoreError::NotFound);
+                }
+                if b.state == BriefState::Withdrawn {
+                    return Err(StoreError::Invalid(format!(
+                        "the brief from \"{}\" was withdrawn; attach the side chat again",
+                        chat.title
+                    )));
+                }
+                let draft = b.state == BriefState::Draft;
+                if draft && !a.ask.trim().is_empty() {
+                    b.ask = a.ask.trim().to_string();
+                    b.because = clean(a.because);
+                    b.still_open = clean(a.still_open);
+                }
+                // The message says what to do; the brief is what it rests on.
+                b.intent = BriefIntent::Context;
+                texts.push(brief_message(&chat, &b));
+                if draft {
+                    drafts.push(b);
+                }
+            }
+            Ok((texts.join("\n\n"), drafts))
+        })
+        .await
+    }
+
+    /// Records drafts as sent with the coordinator message `outbox_id`.
+    pub async fn attached(&self, drafts: Vec<SideChatBrief>, outbox_id: &str) -> Res<()> {
+        let (s, oid) = (self.store.clone(), outbox_id.to_string());
+        blocking(move || {
+            for b in drafts {
+                let body = BriefBody {
+                    because: b.because,
+                    still_open: b.still_open,
+                    options: Vec::new(),
+                    sources: b.sources,
+                };
+                s.send_side_chat_brief(
+                    &b.id,
+                    BriefIntent::Context,
+                    &b.ask,
+                    &body,
+                    BriefState::Queued,
+                    Some(&oid),
+                    None,
+                )?;
+                s.add_side_chat_message(
+                    &b.chat_id,
+                    SideChatRole::Status,
+                    "Attached to your message to the coordinator",
+                    &MessageExtra::default(),
+                    Some(&b.id),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Withdraws a brief still queued for the coordinator.
     pub async fn withdraw_brief(&self, chat_id: &str, brief_id: &str) -> Res<SideChatBrief> {
         let (s, cid, bid) = (
@@ -1679,6 +1826,13 @@ impl SideChats {
             match (b.state, &b.outbox_id) {
                 (BriefState::Draft, _) => {}
                 (BriefState::Queued, Some(oid)) => {
+                    // One attached to the person's own message goes or stays with it.
+                    if !is_brief(&s.outbox_message(oid)?.text) {
+                        return Err(StoreError::Invalid(
+                            "this brief is part of a message you sent; cancel that message instead"
+                                .into(),
+                        ));
+                    }
                     s.cancel_outbox_message(oid)?;
                 }
                 _ => {
@@ -1844,6 +1998,15 @@ pub fn chat_dir(home: &Path, id: &str) -> PathBuf {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_message_of_one_brief_is_withdrawn_with_it() {
+        let one = "Brief from side chat sc_1 \"A\" [For context]\nAsk: x";
+        let two = "Update from side chat sc_2 \"B\" [For context]\nAsk: y";
+        assert!(is_brief(one) && is_brief(two));
+        assert!(!is_brief(&format!("Start\n\n{one}")));
+        assert!(!is_brief(&format!("{one}\n\n{two}")));
+    }
+
     fn req(harness: &str, session: Option<&str>) -> AskRequest {
         AskRequest {
             harness: harness.into(),
@@ -1999,6 +2162,8 @@ mod tests {
         assert!(argv
             .windows(2)
             .any(|w| w[0] == "--agent" && w[1] == KIRO_AGENT));
+        // Only V3 loads that agent, and Kiro's headless default is V2.
+        assert!(argv.iter().any(|a| a == "--v3"), "{argv:?}");
         let agent = kiro_agent();
         let rules = agent["permissions"]["rules"].as_array().unwrap();
         let rule = |cap: &str, effect: &str| {

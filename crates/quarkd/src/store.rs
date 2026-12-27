@@ -31,9 +31,15 @@ mod collections;
 mod coordinator;
 mod credentials;
 mod decisions;
+mod driver_asks;
+pub mod pairing;
+pub use driver_asks::{CREATE as DRIVER_CREATE, MAINTAIN as DRIVER_MAINTAIN};
+mod devices;
 mod failover;
 mod issue_tracking;
 mod memory;
+mod memory_book;
+mod memory_curator;
 mod migrations;
 mod outbox;
 mod owners;
@@ -42,17 +48,24 @@ mod project_links;
 pub use project_links::LinkKey;
 mod project_moves;
 mod project_secrets;
+pub(crate) mod project_splits;
+pub(crate) mod project_transfers;
 mod pull_requests;
+mod request_answers;
+mod review_escalations;
+mod review_rounds;
 mod screen_prompts;
 mod side_chats;
 mod switches;
 mod task_issues;
 pub use issue_tracking::DecisionRecord;
+pub use memory_book::BookEntry;
+pub use memory_curator::NewCuration;
 pub use switches::SwitchRow;
 pub use task_issues::TaskIssueLink;
 
 pub use accounts::{default_account_id, AccountRow, AccountState, KEYCHAIN_PREFIX, TOKEN_ACCOUNT};
-pub use artifacts::{ArtifactFilter, PendingArtifact, ARTIFACT_VERB};
+pub use artifacts::{ArtifactFilter, PendingArtifact, ARTIFACT_REFUSED_KIND, ARTIFACT_VERB};
 pub use coordinator::{
     child_decision_key, child_of_decision_key, coordinator_decision_id, coordinator_decision_key,
 };
@@ -63,9 +76,11 @@ pub use memory::{NewProposal, PendingLearning};
 pub use owners::ProjectOwner;
 pub use project_secrets::ProjectSecretRow;
 pub use pull_requests::{
-    artifact_id, artifact_path, BaseClosed, CoordinatorMerge, PrOwner, PrSyncTarget, Retarget,
-    StrandedMerge,
+    artifact_id, artifact_path, BaseClosed, CoordinatorMerge, MergeTellState, PrOwner,
+    PrSyncTarget, Retarget, StrandedMerge,
 };
+pub use request_answers::RequestAnswer;
+pub use review_escalations::{escalated_pull_request, Dispute, DISPUTED};
 pub use screen_prompts::{coordinator_prompt_key, CoordinatorPrompt};
 pub use side_chats::{
     one_line as side_chat_one_line, BriefBody, MessageExtra, SideChatSession, COMMENT_ANCHOR,
@@ -274,12 +289,16 @@ impl Store {
                 let (seq, project_id, ty, ts, payload) = row?;
                 let event_type = EventType::parse(&ty)
                     .ok_or_else(|| StoreError::Invalid(format!("unknown event type {ty}")))?;
+                let mut payload = serde_json::from_str(&payload)?;
+                if event_type == EventType::CoordinatorOutbox {
+                    outbox::restore_text(c, &mut payload)?;
+                }
                 out.push(Event {
                     seq,
                     project_id,
                     event_type,
                     ts,
-                    payload: serde_json::from_str(&payload)?,
+                    payload,
                 });
             }
             Ok(out)
@@ -536,6 +555,8 @@ impl Store {
                 delivery: input.delivery,
                 project_repo_path: None,
                 standing_approval: false,
+                merge_recheck: Default::default(),
+                merge_recheck_exempt: quark_systems::default_merge_recheck_exempt(),
                 merge_targets: Default::default(),
                 archived_at: None,
                 hidden: false,
@@ -714,6 +735,16 @@ impl Store {
             if let Some(on) = input.standing_approval {
                 project.standing_approval = on;
             }
+            if let Some(mode) = input.merge_recheck {
+                project.merge_recheck = mode;
+            }
+            if let Some(exempt) = input.merge_recheck_exempt {
+                project.merge_recheck_exempt = exempt
+                    .into_iter()
+                    .map(|f| f.trim().to_string())
+                    .filter(|f| !f.is_empty())
+                    .collect();
+            }
             if let Some(on) = input.hidden {
                 project.hidden = on;
             }
@@ -824,6 +855,20 @@ impl Store {
         })
     }
 
+    /// Every task of a Project by its engine's own id: its id here and its
+    /// title.
+    pub fn tasks_by_engine_id(
+        &self,
+        project_id: &str,
+    ) -> Result<HashMap<String, (String, String)>> {
+        self.read(|c| {
+            let mut stmt =
+                c.prepare("SELECT engine_id, id, title FROM tasks WHERE project_id = ?1")?;
+            let rows = stmt.query_map([project_id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
     /// Where to reach a task in its engine: the owning Project, the engine's
     /// own task id and the Project's workspace, if one is attached.
     pub fn task_target(&self, id: &str) -> Result<TaskTarget> {
@@ -900,15 +945,21 @@ impl Store {
                             cleared_at: None,
                             host: None,
                             parked_at,
+                            // A finished task has no worker to warn about.
+                            warnings: if et.state.is_finished() {
+                                Vec::new()
+                            } else {
+                                et.warnings.clone()
+                            },
                             created_at: now.clone(),
                             updated_at: now,
                         };
                         tx.execute(
                             "INSERT INTO tasks (id, project_id, engine_id, title, kind, state,
                                  state_note, harness, pull_request_url, created_at, updated_at,
-                                 worktree_path, account_id, worktree_at_ms, parked_at)
+                                 worktree_path, account_id, worktree_at_ms, parked_at, warnings)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                                 ?15)",
+                                 ?15, ?16)",
                             params![
                                 task.id,
                                 task.project_id,
@@ -924,7 +975,8 @@ impl Store {
                                 worktree,
                                 task.account_id,
                                 worktree_at,
-                                task.parked_at
+                                task.parked_at,
+                                serde_json::to_string(&task.warnings).unwrap_or_default(),
                             ],
                         )?;
                         record_task_pull_requests(tx, &task.id, et)?;
@@ -938,6 +990,7 @@ impl Store {
                     }
                     Some(old) => {
                         record_task_pull_requests(tx, &old.id, et)?;
+                        let pull_request_url = kept_pull_request_url(tx, &old.id, et)?;
                         let (state, state_note) = if landed.contains(&old.id) {
                             merged_state(old)
                         } else {
@@ -946,14 +999,25 @@ impl Store {
                         // A cleared task the engine picked up again is
                         // shown again.
                         let cleared_at = old.cleared_at.clone().filter(|_| state.is_finished());
+                        // What is stored for a finished task: no warning.
+                        // The comparison must use the same values the
+                        // update writes, or a finished task whose engine
+                        // still reports a warning differs on every
+                        // snapshot and is rewritten for ever.
+                        let warnings = if state.is_finished() {
+                            Vec::new()
+                        } else {
+                            et.warnings.clone()
+                        };
                         let changed = old.title != et.title
                             || old.kind != et.kind
                             || old.state != state
                             || old.state_note != state_note
                             || old.harness != et.harness
-                            || old.pull_request_url != et.pull_request_url
+                            || old.pull_request_url != pull_request_url
                             || old.cleared_at != cleared_at
-                            || old.parked_at != parked_at;
+                            || old.parked_at != parked_at
+                            || old.warnings != warnings;
                         // The worktree is not part of the API's task, so a
                         // move alone updates the row without an event.
                         tx.execute(
@@ -981,16 +1045,17 @@ impl Store {
                             state,
                             state_note,
                             harness: et.harness.clone(),
-                            pull_request_url: et.pull_request_url.clone(),
+                            pull_request_url: pull_request_url.clone(),
                             cleared_at,
                             parked_at,
+                            warnings,
                             updated_at: now,
                             ..old.clone()
                         };
                         tx.execute(
                             "UPDATE tasks SET title = ?2, kind = ?3, state = ?4, state_note = ?5,
                                  harness = ?6, pull_request_url = ?7, updated_at = ?8,
-                                 cleared_at = ?9, parked_at = ?10
+                                 cleared_at = ?9, parked_at = ?10, warnings = ?11
                              WHERE id = ?1",
                             params![
                                 task.id,
@@ -1002,7 +1067,8 @@ impl Store {
                                 task.pull_request_url,
                                 task.updated_at,
                                 task.cleared_at,
-                                task.parked_at
+                                task.parked_at,
+                                serde_json::to_string(&task.warnings).unwrap_or_default(),
                             ],
                         )?;
                         append_event(
@@ -1243,7 +1309,6 @@ impl Store {
         })
     }
 
-    /// The task's working tree on this machine, if the engine reported one.
     /// The worker host a task runs on, `None` for this machine.
     pub fn task_host(&self, id: &str) -> Result<Option<String>> {
         self.read(|c| {
@@ -1253,6 +1318,8 @@ impl Store {
         })
     }
 
+    /// The task's working tree on its host ([`Store::task_host`]), if the
+    /// engine reported one.
     pub fn task_worktree(&self, id: &str) -> Result<Option<String>> {
         self.read(|c| {
             c.query_row("SELECT worktree_path FROM tasks WHERE id = ?1", [id], |r| {
@@ -1693,6 +1760,57 @@ impl Store {
         })
     }
 
+    /// Whether `source`'s conversation could not be read when last tried.
+    pub fn transcript_unreadable(&self, source: &TranscriptSource) -> Result<bool> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT unreadable FROM transcript_index WHERE source = ?1",
+                [source.key()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+        })
+    }
+
+    /// Records whether `source`'s conversation can be read. What was read of
+    /// it stays, and so does its cursor.
+    pub fn set_transcript_unreadable(
+        &self,
+        project_id: &str,
+        source: &TranscriptSource,
+        unreadable: bool,
+    ) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                r#"INSERT INTO transcript_index
+                       (source, project_id, path, "offset", updated_at, unreadable)
+                   VALUES (?1, ?2, '', 0, ?3, ?4)
+                   ON CONFLICT (source) DO UPDATE SET unreadable = excluded.unreadable"#,
+                params![source.key(), project_id, now_rfc3339(), unreadable],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// When `source`'s log was last read further.
+    pub fn transcript_read_at(
+        &self,
+        source: &TranscriptSource,
+    ) -> Result<Option<time::OffsetDateTime>> {
+        let at: Option<String> = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT updated_at FROM transcript_index WHERE source = ?1",
+                [source.key()],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })?;
+        Ok(at.and_then(|t| {
+            time::OffsetDateTime::parse(&t, &time::format_description::well_known::Rfc3339).ok()
+        }))
+    }
+
     /// Transcript entries already projected for `source`, oldest first, at
     /// most `limit`: those with event `seq > after`, or with no `after` the
     /// newest `limit` (what a chat shows when it opens).
@@ -2124,17 +2242,48 @@ fn landed_tasks(tx: &Transaction, project_id: &str) -> Result<HashSet<String>> {
 }
 
 /// Keeps every pull request the engine reports for a task, so one it
-/// reported before its newest is still tracked.
+/// reported before its newest is still tracked. One taken off the task
+/// ([`Store::remove_pull_request`]) stays off.
 fn record_task_pull_requests(tx: &Transaction, task_id: &str, et: &EngineTask) -> Result<()> {
     let now = now_rfc3339();
     for url in et.pull_request_urls.iter().chain(&et.pull_request_url) {
         tx.execute(
             "INSERT OR IGNORE INTO task_pull_requests (task_id, url, created_at)
-             VALUES (?1, ?2, ?3)",
+             SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM removed_task_pull_requests
+                 WHERE task_id = ?1 AND url = ?2)",
             params![task_id, url, now],
         )?;
     }
     Ok(())
+}
+
+/// The task's main pull request as the engine reports it. When that one was
+/// taken off the task (a snapshot read before the removal), the newest it
+/// still has.
+fn kept_pull_request_url(
+    tx: &Transaction,
+    task_id: &str,
+    et: &EngineTask,
+) -> Result<Option<String>> {
+    let Some(url) = &et.pull_request_url else {
+        return Ok(None);
+    };
+    let removed: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM removed_task_pull_requests
+             WHERE task_id = ?1 AND url = ?2)",
+        params![task_id, url],
+        |r| r.get(0),
+    )?;
+    if !removed {
+        return Ok(Some(url.clone()));
+    }
+    Ok(tx
+        .query_row(
+            "SELECT url FROM task_pull_requests WHERE task_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            [task_id],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 /// The state and note a task has once its pull request merged. A task that
@@ -2185,8 +2334,16 @@ fn append_event(
     events: &mut Vec<Event>,
     project_id: Option<&str>,
     event_type: EventType,
-    payload: serde_json::Value,
+    mut payload: serde_json::Value,
 ) -> Result<()> {
+    // Agents print keys and people paste them: a transcript is kept without.
+    // What else is stored loses them in `append_subject_event`.
+    if matches!(
+        event_type,
+        EventType::CoordinatorMessage | EventType::WorkerTranscript
+    ) {
+        quark_redact::redact_json(&mut payload);
+    }
     append_subject_event(tx, events, project_id, event_type, payload, None)
 }
 
@@ -2200,6 +2357,12 @@ fn append_subject_event(
     subject: Option<(&str, usize)>,
 ) -> Result<()> {
     let ts = now_rfc3339();
+    // Stored without secrets; the clients connected now get it as it is, so
+    // a queued message can still be edited. Terminal output is raw bytes.
+    let mut stored = payload.clone();
+    if event_type != EventType::WorkerOutput {
+        quark_redact::redact_json(&mut stored);
+    }
     tx.execute(
         "INSERT INTO events (project_id, type, ts, payload, subject, size)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -2207,7 +2370,7 @@ fn append_subject_event(
             project_id,
             event_type.as_str(),
             ts,
-            payload.to_string(),
+            stored.to_string(),
             subject.map(|s| s.0),
             subject.map(|s| s.1 as i64)
         ],
@@ -2253,6 +2416,21 @@ struct ProjectSpec {
     delivery: Option<DeliveryPolicy>,
     #[serde(default, skip_serializing_if = "is_default")]
     merge_targets: MergeTargets,
+    #[serde(default, skip_serializing_if = "is_default")]
+    merge_recheck: quark_systems::MergeRecheck,
+    #[serde(
+        default = "default_merge_recheck_exempt_spec",
+        skip_serializing_if = "is_default_exempt"
+    )]
+    merge_recheck_exempt: Vec<String>,
+}
+
+fn default_merge_recheck_exempt_spec() -> Vec<String> {
+    quark_systems::default_merge_recheck_exempt()
+}
+
+fn is_default_exempt(v: &[String]) -> bool {
+    *v == default_merge_recheck_exempt_spec()
 }
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
@@ -2266,6 +2444,8 @@ fn spec_json(p: &Project) -> Result<String> {
         dispatch_preset: p.dispatch_preset,
         delivery: p.delivery,
         merge_targets: p.merge_targets.clone(),
+        merge_recheck: p.merge_recheck,
+        merge_recheck_exempt: p.merge_recheck_exempt.clone(),
     })?)
 }
 
@@ -2318,6 +2498,8 @@ fn project_from_row(r: &Row) -> rusqlite::Result<Project> {
         merge_targets: spec.merge_targets,
         project_repo_path: r.get(9)?,
         standing_approval: r.get(10)?,
+        merge_recheck: spec.merge_recheck,
+        merge_recheck_exempt: spec.merge_recheck_exempt,
         archived_at: r.get(11)?,
         hidden: r.get(12)?,
         icon: r.get(13)?,
@@ -2328,10 +2510,10 @@ fn project_from_row(r: &Row) -> rusqlite::Result<Project> {
 
 const TASK_COLUMNS: &str = "id, project_id, title, kind, state, state_note, harness, \
                             pull_request_url, created_at, updated_at, account_id, failovers, \
-                            COALESCE(model_seen, model), branch, cleared_at, host, parked_at";
+                            COALESCE(model_seen, model), branch, cleared_at, host, parked_at, warnings";
 const TASK_SELECT: &str = "SELECT id, project_id, title, kind, state, state_note, harness, \
                            pull_request_url, created_at, updated_at, account_id, failovers, \
-                           COALESCE(model_seen, model), branch, cleared_at, host, parked_at \
+                           COALESCE(model_seen, model), branch, cleared_at, host, parked_at, warnings \
                            FROM tasks";
 
 fn task_from_row(r: &Row) -> rusqlite::Result<Task> {
@@ -2361,6 +2543,10 @@ fn task_from_row_at(r: &Row, i: usize) -> rusqlite::Result<Task> {
         cleared_at: r.get(i + 14)?,
         host: r.get(i + 15)?,
         parked_at: r.get(i + 16)?,
+        warnings: serde_json::from_str::<Vec<quark_systems::TaskWarning>>(
+            &r.get::<_, Option<String>>(i + 17)?.unwrap_or_default(),
+        )
+        .unwrap_or_default(),
     })
 }
 
@@ -2613,9 +2799,18 @@ fn mark_answered(tx: &Transaction, events: &mut Vec<Event>, decision: &Decision)
     Ok(())
 }
 
+/// A copy of `value` with secrets redacted in all its text.
+fn without_secrets<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> Result<T> {
+    let mut json = serde_json::to_value(value)?;
+    quark_redact::redact_json(&mut json);
+    Ok(serde_json::from_value(json)?)
+}
+
 /// Inserts `d` under the Project's next number, which it sets on `d`; a
 /// question still with the coordinator gets its number when it opens.
 fn insert_decision(tx: &Transaction, engine_id: &str, d: &mut Decision) -> Result<()> {
+    d.question = quark_redact::redact_prose(&d.question).into_owned();
+    d.brief = without_secrets(&d.brief)?;
     d.number = match d.state {
         DecisionState::WithCoordinator => 0,
         _ => next_number(tx, &d.project_id)?,
@@ -2668,10 +2863,13 @@ mod tests {
             pull_request_urls: Vec::new(),
             worktree: None,
             worktree_at: None,
+            agent_session: None,
             host: None,
             unhealthy: None,
             unanswered_since: None,
             parked_at: None,
+            warnings: Vec::new(),
+            session_ended: false,
             terminal: None,
         }
     }
@@ -2704,6 +2902,45 @@ mod tests {
         let t = &store.list_tasks(&p.id).unwrap()[0];
         assert_eq!(t.host.as_deref(), Some("nyc-1"));
         assert_eq!(serde_json::to_value(t).unwrap()["host"], "nyc-1");
+    }
+
+    #[test]
+    fn a_failed_task_keeps_no_launch_warning() {
+        let store = Store::open_in_memory().unwrap();
+        let p = project(&store);
+        let warned = |state: TaskState| FleetSnapshot {
+            tasks: vec![EngineTask {
+                warnings: vec![quark_systems::TaskWarning {
+                    reason: "Trying again: could not prepare the worker's harness (try 5 of 5)"
+                        .into(),
+                    kind: quark_systems::WarningKind::Retry,
+                }],
+                ..engine_task("a", state)
+            }],
+        };
+        store
+            .apply_snapshot(&p.id, &warned(TaskState::Running))
+            .unwrap();
+        let t = &store.list_tasks(&p.id).unwrap()[0];
+        assert_eq!(t.warnings[0].kind, quark_systems::WarningKind::Retry);
+        // The engine reports no warning for a finished task; the stored
+        // one goes with it.
+        store
+            .apply_snapshot(&p.id, &warned(TaskState::Failed))
+            .unwrap();
+        let t = &store.list_tasks(&p.id).unwrap()[0];
+        assert_eq!(t.state, TaskState::Failed);
+        assert!(t.warnings.is_empty());
+        // The engine still reports the warning, but the stored row has
+        // none: applying the same snapshot again changes nothing and
+        // announces nothing.
+        let before = store.events_after(0, 100).unwrap().len();
+        store
+            .apply_snapshot(&p.id, &warned(TaskState::Failed))
+            .unwrap();
+        assert_eq!(store.events_after(0, 100).unwrap().len(), before);
+        let t = &store.list_tasks(&p.id).unwrap()[0];
+        assert!(t.warnings.is_empty());
     }
 
     #[test]
@@ -3319,6 +3556,92 @@ mod tests {
         assert_eq!(stored.chosen.account.as_deref(), Some("acc_2"));
         assert!(store.record_dispatch(&record, "s1.1.1").unwrap().is_none());
         assert_eq!(store.list_dispatch("tsk_1").unwrap(), vec![stored]);
+    }
+
+    #[test]
+    fn transcripts_are_kept_without_secrets() {
+        let store = Store::open_in_memory().unwrap();
+        let p = project(&store);
+        let source = TranscriptSource::Coordinator {
+            project_id: p.id.clone(),
+        };
+        let entry: TranscriptEntry = serde_json::from_value(serde_json::json!({
+            "role": "assistant",
+            "text": "the token: String is ghp_abcdefghijklmnopqrstuvwxyz0123",
+            "is_error": false,
+            "truncated": false,
+            "ts": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        store
+            .apply_transcript(&p.id, &source, "/log", 1, &[entry])
+            .unwrap();
+        let kept: String = store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT json_extract(payload, '$.entry.text') FROM events WHERE type = ?1",
+                    [EventType::CoordinatorMessage.as_str()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(kept, "the token: String is [redacted]");
+    }
+
+    #[test]
+    fn side_chats_questions_and_sent_messages_are_kept_without_secrets() {
+        const KEY: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123";
+        let store = Store::open_in_memory().unwrap();
+        let p = project(&store);
+        let ask = format!("Use {KEY}?");
+        let brief = DecisionBrief::default();
+        let d = store
+            .ask_from_coordinator(&p.id, "k", &ask, brief.clone(), None)
+            .unwrap();
+        assert_eq!(d.question, "Use [redacted]?");
+        // Asked again, it is the same question and not a new one.
+        let again = store
+            .ask_from_coordinator(&p.id, "k", &ask, brief, None)
+            .unwrap();
+        assert_eq!(again.id, d.id);
+
+        let m = store
+            .new_outbox_message(&p.id, &ask, quark_systems::OutboxState::Sending)
+            .unwrap();
+        // Not delivered yet, so it is still whole, also for an app that
+        // reconnects: it may edit the text and send it back.
+        let replayed = |store: &Store| {
+            let events = store.events_after(0, 1000).unwrap();
+            let e = events
+                .iter()
+                .rfind(|e| e.event_type == EventType::CoordinatorOutbox)
+                .unwrap();
+            e.payload["text"].as_str().unwrap().to_string()
+        };
+        assert_eq!(store.outbox_message(&m.id).unwrap().text, ask);
+        assert_eq!(replayed(&store), ask);
+        let entry: TranscriptEntry = serde_json::from_value(serde_json::json!({
+            "role": "user", "text": ask, "is_error": false, "truncated": false, "ts": null
+        }))
+        .unwrap();
+        let source = TranscriptSource::Coordinator {
+            project_id: p.id.clone(),
+        };
+        store
+            .apply_transcript(&p.id, &source, "/log", 1, &[entry])
+            .unwrap();
+        assert_eq!(store.outbox_message(&m.id).unwrap().text, "Use [redacted]?");
+        assert_eq!(replayed(&store), "Use [redacted]?");
+        let leaked: i64 = store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM events WHERE instr(payload, ?1)",
+                    [KEY],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(leaked, 0);
     }
 
     #[test]

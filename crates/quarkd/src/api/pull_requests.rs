@@ -421,6 +421,34 @@ pub async fn close(
     Ok(Json(closed))
 }
 
+/// Remove a pull request from the PR center and from its tasks.
+///
+/// For a stray entry: one that does not exist, or that a worker only
+/// mentioned. Nothing changes on the forge, and the tasks it is taken off
+/// never pick it up again. A task in review that has no other pull request
+/// is marked done; one whose others all landed is done on the next refresh.
+/// Emits `pr.removed`.
+#[utoipa::path(
+    delete,
+    path = "/v1/pull-requests/{id}",
+    tag = "pull-requests",
+    params(("id" = String, Path, description = "Pull request id")),
+    responses(
+        (status = 204, description = "Removed"),
+        (status = 404, body = ErrorBody),
+        (status = 502, description = "The engine failed the call", body = ErrorBody)
+    )
+)]
+pub async fn remove(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    pr_center::remove(&state.store, state.engine.as_ref(), &id)
+        .await
+        .map_err(pr_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Largest file served from a pull request, in bytes.
 pub const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
 
@@ -650,6 +678,7 @@ pub async fn artifact(
         comment,
         merge,
         close,
+        remove,
         artifact
     ),
     components(schemas(
@@ -662,6 +691,7 @@ pub async fn artifact(
         quark_systems::CheckUpdated,
         quark_systems::ReviewUpdated,
         quark_systems::CommentUpdated,
+        quark_systems::PullRequestRemoved,
         quark_systems::PrCommentKind,
         quark_systems::PrEntryKind,
         quark_systems::DiffSide,
@@ -680,7 +710,10 @@ pub(super) fn router() -> axum::Router<AppState> {
     axum::Router::new()
         .route("/v1/pull-requests", get(list))
         // POST serves the custom method `/v1/pull-requests/{id}:merge`.
-        .route("/v1/pull-requests/{id}", get(self::get).post(action))
+        .route(
+            "/v1/pull-requests/{id}",
+            get(self::get).post(action).delete(remove),
+        )
         .route("/v1/pull-requests/{id}/diff", get(diff))
         .route("/v1/pull-requests/{id}/conflicts", get(conflicts))
         .route("/v1/pull-requests/{id}/files", get(file))

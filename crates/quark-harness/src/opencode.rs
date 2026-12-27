@@ -1,0 +1,516 @@
+//! Quark's tools and turn signals for an OpenCode worker.
+//!
+//! OpenCode takes neither an MCP server nor a plugin on its command line. It
+//! does read one more configuration from a variable, on top of the person's
+//! own files (checked with OpenCode 2.6.7: `opencode debug config
+//! --standalone` lists them all). So a launch gets a configuration of its
+//! own in the environment, and nothing is written to the worktree or the
+//! person's config folders. It adds three things:
+//!
+//! - quarkd's worker MCP server, as `quark`. Its address holds the worker's
+//!   token, so the configuration names the variable it is in;
+//! - an `allow` rule for each of that server's tools, and no other rule: the
+//!   person's rules decide everything else;
+//! - the plugin `opencode_worker.ts`, which signals turns.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use quark_core::harness::HarnessManifest;
+use serde_json::json;
+
+use crate::prepare::WORKER_TOOLS;
+
+/// The `[hooks] install` value of OpenCode.
+const OPENCODE: &str = "opencode-plugin";
+const PLUGIN: &str = include_str!("opencode_worker.ts");
+/// OpenCode loads a folder, by the `server.ts` in it.
+const PLUGIN_FILE: &str = "server.ts";
+const CONFIG_FILE: &str = "opencode.json";
+
+/// The configuration itself. OpenCode reads it after the person's and the
+/// project's files.
+pub const CONTENT_ENV: &str = "OPENCODE_CONFIG_CONTENT";
+/// The path of a configuration file. OpenCode reads it between the
+/// person's files and the project's, so a project can override it.
+pub const FILE_ENV: &str = "OPENCODE_CONFIG";
+
+/// Whether OpenCode is the harness `m` is for.
+pub fn is_opencode(m: &HarnessManifest) -> bool {
+    m.hooks.as_ref().is_some_and(|h| h.install == OPENCODE)
+}
+
+/// Whether each of the two variables carrying an OpenCode configuration
+/// is set in the environment a worker's session starts with. Only the
+/// whether, never a value: a value can hold API keys.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConfigPresence {
+    pub content: bool,
+    pub file: bool,
+}
+
+impl ConfigPresence {
+    /// The variable names [`wire`] must treat as taken.
+    pub fn inherited(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        if self.content {
+            names.insert(CONTENT_ENV.into());
+        }
+        if self.file {
+            names.insert(FILE_ENV.into());
+        }
+        names
+    }
+}
+
+/// A `sh` script printing, for a session, whether each configuration
+/// variable is set there: `content=1` or `0`, `file=1` or `0`. Run in a
+/// session made exactly as a worker's, so what it reports is what the
+/// worker inherits — a relay process's environment can differ from a
+/// tmux session's. `${VAR+x}` is the presence test, as on this machine:
+/// set to empty still counts as set.
+pub fn config_probe_script() -> &'static str {
+    "printf 'content=%s\\n' \"$([ -n \"${OPENCODE_CONFIG_CONTENT+x}\" ] && echo 1 || echo 0)\"; \
+     printf 'file=%s\\n' \"$([ -n \"${OPENCODE_CONFIG+x}\" ] && echo 1 || echo 0)\""
+}
+
+/// The [`ConfigPresence`] of `probe`'s output, `None` when it does not
+/// say both. No value is ever read from it.
+pub fn parse_config_probe(output: &str) -> Option<ConfigPresence> {
+    let mut got = ConfigPresence::default();
+    let mut seen = [false, false];
+    for line in output.lines() {
+        // A tmux screen's first line carries repaint escapes before it.
+        for (slot, name) in [(0, "content"), (1, "file")] {
+            if let Some(v) = line.split(&format!("{name}=")).nth(1) {
+                match v.split_whitespace().next().unwrap_or("") {
+                    "1" => {
+                        if slot == 0 {
+                            got.content = true
+                        } else {
+                            got.file = true
+                        }
+                        seen[slot] = true;
+                    }
+                    "0" => seen[slot] = true,
+                    _ => return None,
+                }
+            }
+        }
+    }
+    seen.into_iter().all(|s| s).then_some(got)
+}
+
+/// The file Quark's plugin says in, inside the worker's tools folder, why
+/// OpenCode has no Quark tools.
+pub const PROBLEM_FILE: &str = "problem";
+
+/// Whether OpenCode's database holds a session with exactly an id, as far
+/// as it could be told. [`Unknown`](Self::Unknown) means the database
+/// could not be read (locked, a different schema, a malformed id), so a
+/// caller must not resume on a guess: a resume of a gone id would silently
+/// create a new conversation under the old id.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    Present,
+    Absent,
+    #[default]
+    Unknown,
+}
+
+/// Whether `id` is the shape of an OpenCode session id Quark gives a
+/// worker: `ses_` then letters, digits, `-` or `_`. Anything else (a path,
+/// a query, whitespace, another harness's id) is not looked up.
+pub fn well_formed_session_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("ses_") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.len() <= 128
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Whether OpenCode's database at `db` holds a session with exactly `id`
+/// (OpenCode 2.6.7: the `session_v2` table, keyed by id). Read-only, never
+/// writing beside the database: `mode=ro`, or `immutable=1` when the WAL
+/// file is gone (every committed page is then in the main file). A
+/// `busy_timeout` of two seconds bounds a locked database. A missing
+/// database is [`SessionState::Absent`]; a database that cannot be read is
+/// [`SessionState::Unknown`], never a guess either way. The check is by
+/// id alone: Quark chose the id, so no other worker's or the user's
+/// session can carry it.
+pub fn session_state(db: &Path, id: &str) -> SessionState {
+    if !well_formed_session_id(id) {
+        return SessionState::Unknown;
+    }
+    if !db.exists() {
+        return SessionState::Absent;
+    }
+    if !db.is_file() {
+        return SessionState::Unknown;
+    }
+    use rusqlite::{params, Connection, OpenFlags};
+    let run = |immutable: bool| -> Result<bool, rusqlite::Error> {
+        let uri = format!(
+            "file:{}?{}",
+            percent_encode(db),
+            if immutable { "immutable=1" } else { "mode=ro" }
+        );
+        let con = Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        con.busy_timeout(std::time::Duration::from_secs(2))?;
+        let mut stmt = con.prepare("SELECT 1 FROM session_v2 WHERE id = ?1 LIMIT 1")?;
+        let found = stmt.exists(params![id])?;
+        drop(stmt);
+        Ok(found)
+    };
+    match run(false) {
+        Ok(true) => SessionState::Present,
+        Ok(false) => SessionState::Absent,
+        Err(_) => {
+            let wal = db.with_file_name(format!(
+                "{}-wal",
+                db.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            // As in `quark_transcript::bob_db::read_only`: without the WAL
+            // file a read-only open would have to create `-shm`, and the
+            // main file already holds every committed page.
+            if !wal.exists() && is_wal(db) {
+                match run(true) {
+                    Ok(true) => SessionState::Present,
+                    Ok(false) => SessionState::Absent,
+                    Err(_) => SessionState::Unknown,
+                }
+            } else {
+                SessionState::Unknown
+            }
+        }
+    }
+}
+
+/// [`session_state`], as a yes/no for a caller that only ever starts
+/// fresh on anything but a proven [`SessionState::Present`].
+pub fn session_exists(db: &Path, id: &str) -> bool {
+    session_state(db, id) == SessionState::Present
+}
+
+fn percent_encode(p: &Path) -> String {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    abs.to_string_lossy()
+        .bytes()
+        .map(|b| match b {
+            b'?' | b'#' | b'%' | 0x80.. => format!("%{b:02X}"),
+            _ => (b as char).to_string(),
+        })
+        .collect()
+}
+
+fn is_wal(db: &Path) -> bool {
+    use std::io::Read;
+    let mut header = [0u8; 20];
+    std::fs::File::open(db)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .is_ok()
+        && &header[..16] == b"SQLite format 3\0"
+        && header[18] == 2
+        && header[19] == 2
+}
+
+/// What a launch adds: variables, and files to write before it starts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Wiring {
+    pub env: BTreeMap<String, String>,
+    pub files: Vec<(PathBuf, String)>,
+}
+
+/// The wiring for a worker of `m` whose tools folder is `dir`, or `None`
+/// when `m` is not OpenCode. `env` is the launch's environment and
+/// `inherited` names the variables it is added to: a variable the person
+/// uses is theirs, so the other one carries Quark's configuration. With both
+/// in use the worker starts without it, and the error says so.
+pub fn wire(
+    m: &HarnessManifest,
+    dir: &Path,
+    env: &BTreeMap<String, String>,
+    inherited: &BTreeSet<String>,
+) -> Option<Result<Wiring, String>> {
+    m.hooks.as_ref().filter(|h| h.install == OPENCODE)?;
+    let taken = |name: &str| {
+        inherited.contains(name)
+            || env.contains_key(name)
+            || env.contains_key(&format!("QUARK_SECRET_{name}"))
+    };
+    let mut files = vec![(dir.join(PLUGIN_FILE), PLUGIN.to_string())];
+    let (name, value) = if !taken(CONTENT_ENV) {
+        (CONTENT_ENV, config(dir, CONTENT_ENV))
+    } else if !taken(FILE_ENV) {
+        let file = dir.join(CONFIG_FILE);
+        files.push((file.clone(), config(dir, FILE_ENV)));
+        (FILE_ENV, file.to_string_lossy().into_owned())
+    } else {
+        return Some(Err(format!(
+            "Both {CONTENT_ENV} and {FILE_ENV} are set, so this worker has no Quark tools or \
+             turn signals. Quark may not notice when it is busy or done. Unset one of them in \
+             the environment Quark runs in, restart Quark, then start the worker again."
+        )));
+    };
+    Some(Ok(Wiring {
+        env: BTreeMap::from([(name.to_string(), value)]),
+        files,
+    }))
+}
+
+/// Quark's configuration, carried by `variable`.
+fn config(dir: &Path, variable: &str) -> String {
+    let allow: Vec<_> = WORKER_TOOLS
+        .iter()
+        .map(|t| json!({"action": format!("quark_{t}"), "resource": "*", "effect": "allow"}))
+        .collect();
+    json!({
+        "mcp": {"servers": {"quark": {
+            "type": "remote",
+            "url": "{env:QUARK_MCP_URL}",
+            "headers": {"Authorization": "{env:QUARK_WORKER_AUTHORIZATION}"},
+            "oauth": false,
+            // Tools of their own for the model, not functions for a script.
+            "codemode": false,
+        }}},
+        "permissions": allow,
+        "plugins": [{"package": dir, "options": {"variable": variable}}],
+    })
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ManifestRegistry;
+    use serde_json::Value;
+
+    const DIR: &str = "/state/p/t1/g1/tools";
+
+    fn wired(env: &[(&str, &str)], inherited: &[&str]) -> Result<Wiring, String> {
+        let reg = ManifestRegistry::builtin();
+        let env = env.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        let inherited = inherited.iter().map(|k| k.to_string()).collect();
+        let m = reg.get("opencode").unwrap();
+        wire(m, Path::new(DIR), &env.collect(), &inherited).expect("OpenCode is wired")
+    }
+
+    fn check_config(text: &str) {
+        let c: Value = serde_json::from_str(text).unwrap();
+        // Only these keys: nothing here sets a model, a provider or an agent.
+        let keys: Vec<&String> = c.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["mcp", "permissions", "plugins"]);
+        let servers = c["mcp"]["servers"].as_object().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers["quark"]["url"], "{env:QUARK_MCP_URL}");
+        assert_eq!(servers["quark"]["codemode"], false);
+        assert_eq!(c["plugins"][0]["package"], DIR);
+        // Each rule allows one of Quark's tools by its whole name, so a
+        // person's server called `quark_x` gains nothing.
+        let rules = c["permissions"].as_array().unwrap();
+        assert_eq!(rules.len(), WORKER_TOOLS.len());
+        for (rule, tool) in rules.iter().zip(WORKER_TOOLS) {
+            assert_eq!(rule["action"], format!("quark_{tool}"));
+            assert_eq!(rule["effect"], "allow");
+        }
+    }
+
+    #[test]
+    fn a_launch_gets_a_configuration_of_its_own() {
+        let w = wired(&[("QUARK_MCP_URL", "http://q/mcp/t1/secret")], &[]).unwrap();
+        assert_eq!(w.env.keys().collect::<Vec<_>>(), [CONTENT_ENV]);
+        check_config(&w.env[CONTENT_ENV]);
+        assert_eq!(w.files.len(), 1);
+        assert_eq!(w.files[0].0, Path::new(DIR).join("server.ts"));
+        assert!(w.files[0].1.contains("QUARK_HOOK_URL"));
+        // The worker's token is in no file and no configuration.
+        assert!(!format!("{w:?}").contains("secret"));
+    }
+
+    #[test]
+    fn a_variable_the_person_uses_is_left_alone() {
+        let theirs = [(CONTENT_ENV, r#"{"model":"a/b"}"#)];
+        let secret = [("QUARK_SECRET_OPENCODE_CONFIG_CONTENT", "keychain:x")];
+        for w in [
+            wired(&[], &[CONTENT_ENV]),
+            wired(&theirs, &[]),
+            wired(&secret, &[]),
+        ] {
+            let w = w.unwrap();
+            assert_eq!(w.env.keys().collect::<Vec<_>>(), [FILE_ENV]);
+            let file = w
+                .files
+                .iter()
+                .find(|(p, _)| w.env[FILE_ENV] == *p.to_string_lossy());
+            check_config(&file.expect("the file is written").1);
+        }
+        // Using only the file variable does not get in the way.
+        let w = wired(&[(FILE_ENV, "/home/u/oc.json")], &[]).unwrap();
+        assert_eq!(w.env.keys().collect::<Vec<_>>(), [CONTENT_ENV]);
+
+        let err = wired(&theirs, &[FILE_ENV]).unwrap_err();
+        assert!(
+            err.contains("Both OPENCODE_CONFIG_CONTENT and OPENCODE_CONFIG are set"),
+            "{err}"
+        );
+        assert!(err.contains("may not notice"), "{err}");
+        assert!(!err.contains("a/b"), "{err}");
+    }
+
+    fn make_db(dir: &Path, wal: bool) -> PathBuf {
+        let db = dir.join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        if wal {
+            con.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        }
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL); \
+             INSERT INTO session_v2 VALUES ('ses_known', '/w/t1');",
+        )
+        .unwrap();
+        drop(con);
+        db
+    }
+
+    #[test]
+    fn session_exists_reads_the_database_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = make_db(dir.path(), true);
+        assert!(session_exists(&db, "ses_known"));
+        assert!(!session_exists(&db, "ses_other"));
+        assert!(!session_exists(&db, "ses_known ")); // exact id only
+                                                     // Reading did not change the file's contents or leave a lock behind.
+        assert!(session_exists(&db, "ses_known"));
+        // A missing database and an unrelated file are "not there".
+        assert!(!session_exists(&dir.path().join("absent.db"), "ses_known"));
+        let plain = dir.path().join("plain.db");
+        std::fs::write(&plain, b"not a database").unwrap();
+        assert!(!session_exists(&plain, "ses_known"));
+        // Without the WAL file, an immutable read still finds the row.
+        let _ = std::fs::remove_file(dir.path().join("opencode.db-wal"));
+        assert!(session_exists(&db, "ses_known"));
+        // A non-ASCII home (e.g. `josé`) must open too: its bytes are
+        // percent-encoded, not turned into mojibake.
+        let accented = dir.path().join("josé");
+        std::fs::create_dir_all(&accented).unwrap();
+        let accented_db = make_db(&accented, false);
+        assert!(session_exists(&accented_db, "ses_known"));
+    }
+
+    #[test]
+    fn session_state_tells_present_absent_and_unknown_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = make_db(dir.path(), false);
+        assert_eq!(session_state(&db, "ses_known"), SessionState::Present);
+        assert_eq!(session_state(&db, "ses_other"), SessionState::Absent);
+        // A missing database holds no session.
+        assert_eq!(
+            session_state(&dir.path().join("absent.db"), "ses_known"),
+            SessionState::Absent
+        );
+        // A file that is not a database cannot be told, not "absent".
+        let plain = dir.path().join("plain.db");
+        std::fs::write(&plain, b"not a database").unwrap();
+        assert_eq!(session_state(&plain, "ses_known"), SessionState::Unknown);
+        // A malformed id is not looked up at all.
+        for id in [
+            "", "ses", "ses_", "other_1", "ses_1/2", "ses_1?x", "ses_1 ", "ses_ü",
+        ] {
+            assert_eq!(session_state(&db, id), SessionState::Unknown, "{id:?}");
+        }
+        assert!(well_formed_session_id("ses_1"));
+        assert!(well_formed_session_id(
+            "ses_0123456789abcdef0123456789abcdef"
+        ));
+    }
+
+    #[test]
+    fn a_locked_database_is_unknown_not_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = make_db(dir.path(), false);
+        let holder = rusqlite::Connection::open(&db).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        // The read waits out its busy timeout, then cannot tell.
+        assert_eq!(session_state(&db, "ses_known"), SessionState::Unknown);
+        drop(holder);
+        assert_eq!(session_state(&db, "ses_known"), SessionState::Present);
+    }
+
+    #[test]
+    fn a_probe_reports_only_whether_each_variable_is_set() {
+        assert_eq!(
+            parse_config_probe("content=1\nfile=0\n"),
+            Some(ConfigPresence {
+                content: true,
+                file: false
+            })
+        );
+        assert_eq!(
+            parse_config_probe("content=0\nfile=1\n"),
+            Some(ConfigPresence {
+                content: false,
+                file: true
+            })
+        );
+        assert_eq!(
+            parse_config_probe("content=0\nfile=0\n"),
+            Some(ConfigPresence::default())
+        );
+        // A value, not a yes/no, or a half answer, tells nothing.
+        assert_eq!(
+            parse_config_probe("content={\"key\":\"x\"}\nfile=0\n"),
+            None
+        );
+        assert_eq!(parse_config_probe("content=1\n"), None);
+        assert_eq!(parse_config_probe(""), None);
+        // The script tests presence, never the value.
+        let script = config_probe_script();
+        assert!(script.contains("${OPENCODE_CONFIG_CONTENT+x}"));
+        assert!(script.contains("${OPENCODE_CONFIG+x}"));
+        assert!(!script.contains("echo \"$OPENCODE"));
+        // Presence names the variables `wire` leaves alone.
+        assert_eq!(
+            ConfigPresence {
+                content: true,
+                file: false
+            }
+            .inherited(),
+            BTreeSet::from([CONTENT_ENV.into()])
+        );
+        assert_eq!(
+            ConfigPresence {
+                content: true,
+                file: true
+            }
+            .inherited(),
+            BTreeSet::from([CONTENT_ENV.into(), FILE_ENV.into()])
+        );
+        // The probe's answers wire the same as the same names inherited.
+        assert_eq!(
+            wired(&[], &[CONTENT_ENV])
+                .unwrap()
+                .env
+                .keys()
+                .collect::<Vec<_>>(),
+            [FILE_ENV]
+        );
+        assert!(wired(&[], &[CONTENT_ENV, FILE_ENV]).is_err());
+    }
+
+    #[test]
+    fn only_opencode_is_wired() {
+        let reg = ManifestRegistry::builtin();
+        for m in crate::builtin().iter().filter(|m| m.id != "opencode") {
+            let m = reg.get(&m.id).unwrap();
+            let got = wire(m, Path::new(DIR), &BTreeMap::new(), &BTreeSet::new());
+            assert!(got.is_none(), "{}", m.id);
+        }
+    }
+}

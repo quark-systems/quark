@@ -7,11 +7,15 @@ use std::sync::Arc;
 
 use common::{eventually, git, received, Env};
 use quark_core::session::{SessionBackend, SessionSpec};
+use quark_core::worker::{Transport, WorkerMessage};
 use quark_core::worktree::ReturnOutcome;
-use quark_core::{CoreError, NewEvent, ProjectId, TaskEvent, TaskId, WorkerProtocol};
+use quark_core::{CoreError, NewEvent, ProjectId, Seq, TaskEvent, TaskId, WorkerProtocol};
 use quark_sessions::pty::PtySupervisor;
-use quark_supervisor::{Cause, Conversations, Nudge, Relaunch, SteerStatus, SupervisorEvent};
+use quark_supervisor::{
+    Cause, Conversations, Nudge, Relaunch, SteerStatus, Supervisor, SupervisorEvent,
+};
 use quark_systems::TaskState;
+use quark_worker::WorkerIdentity;
 
 fn ids(task: &str) -> (ProjectId, TaskId) {
     (ProjectId::from("p"), TaskId::from(task))
@@ -55,7 +59,7 @@ async fn spawn_steer_decide_and_ship() {
     assert_eq!(ask.status(), SteerStatus::Answered);
     assert!(ask.delivered_at.is_some() && ask.answered_at >= ask.delivered_at);
 
-    sup.answer(&p, &t, "k1", "left").await.unwrap();
+    sup.answer(&p, &t, "k1", "left", "user").await.unwrap();
     assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
     eventually("the answer", async || {
         received(&env, "t1", &g.id)
@@ -271,6 +275,349 @@ async fn lost_sessions_resume_their_conversation() {
     assert!(!received(&env, "t1", &new.id).contains(&"Fix the parser.".to_string()));
 }
 
+/// The ids a harness's database still holds, shared so a test can drop one
+/// (a deleted session) between recoveries. `unknown` makes the check
+/// "cannot tell" (a locked database) until cleared.
+struct ById {
+    known: Arc<std::sync::Mutex<Vec<String>>>,
+    unknown: Arc<std::sync::Mutex<bool>>,
+}
+
+impl ById {
+    fn new() -> Self {
+        Self {
+            known: Arc::new(std::sync::Mutex::new(Vec::new())),
+            unknown: Arc::new(std::sync::Mutex::new(false)),
+        }
+    }
+    fn keep(&self, id: &str) {
+        self.known.lock().unwrap().push(id.to_string());
+    }
+    fn cannot_tell(&self, yes: bool) {
+        *self.unknown.lock().unwrap() = yes;
+    }
+    fn shared(&self) -> ById {
+        ById {
+            known: self.known.clone(),
+            unknown: self.unknown.clone(),
+        }
+    }
+}
+
+impl Conversations for ById {
+    fn exists(
+        &self,
+        _: &quark_core::harness::HarnessManifest,
+        _: &std::path::Path,
+        _: &std::collections::BTreeMap<String, String>,
+        _: Option<std::time::SystemTime>,
+    ) -> bool {
+        false
+    }
+    fn session_state(
+        &self,
+        _: &quark_core::harness::HarnessManifest,
+        session: &str,
+    ) -> quark_harness::opencode::SessionState {
+        use quark_harness::opencode::SessionState;
+        if *self.unknown.lock().unwrap() {
+            SessionState::Unknown
+        } else if self.known.lock().unwrap().iter().any(|x| x == session) {
+            SessionState::Present
+        } else {
+            SessionState::Absent
+        }
+    }
+}
+
+fn ses_request(env: &Env, task: &str) -> quark_supervisor::SpawnRequest {
+    let mut req = env.request(task);
+    req.assignment.harness = "ses".into();
+    req.assignment.model = Some("genesis/glimmer".into());
+    req.assignment.effort = None;
+    req
+}
+
+/// A worker that resumes by an id Quark chose keeps that id, and its model,
+/// generation after generation; the note is sent once, as a new message.
+#[tokio::test]
+async fn resume_by_session_id_carries_the_id_twice() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let first = {
+        let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+        sup.spawn(ses_request(&env, "t1"))
+            .await
+            .unwrap()
+            .current
+            .unwrap()
+    };
+    let id = first.agent_session.clone().expect("a session id");
+    assert!(id.starts_with("ses_"));
+    assert_eq!(first.model.as_deref(), Some("genesis/glimmer"));
+
+    let known = ById::new();
+    known.keep(&id);
+    for _ in 0..2 {
+        let sup = env
+            .supervisor(Arc::new(PtySupervisor::new()))
+            .await
+            .with_conversations(Arc::new(known.shared()));
+        sup.recover().await.unwrap();
+        assert_eq!(sup.tick().await.unwrap().recovered, 1);
+        let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+        assert_eq!(new.cause, Cause::Recover);
+        assert_eq!(new.agent_session.as_deref(), Some(id.as_str()));
+        assert_eq!(new.model.as_deref(), Some("genesis/glimmer"));
+        eventually("the resumed worker", async || {
+            received(&env, "t1", &new.id).iter().any(|l| {
+                l.starts_with(&format!(
+                    "args: --model genesis/glimmer --session {id} --prompt=Your previous session ended. This is the same conversation, resumed"
+                ))
+            })
+        })
+        .await;
+        let got = received(&env, "t1", &new.id);
+        assert!(!got.contains(&"Fix the parser.".to_string()), "{got:?}");
+        assert!(
+            !got.iter().any(|l| l.contains("--continue")),
+            "never --continue: {got:?}"
+        );
+        assert_eq!(
+            got.iter()
+                .filter(|l| l.contains("same conversation, resumed"))
+                .count(),
+            1,
+            "the note arrives once: {got:?}"
+        );
+    }
+}
+
+/// A session that is gone starts a new conversation, under a new id.
+#[tokio::test]
+async fn a_gone_session_starts_fresh_instead_of_creating_it() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let first = {
+        let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+        sup.spawn(ses_request(&env, "t1"))
+            .await
+            .unwrap()
+            .current
+            .unwrap()
+    };
+    let id = first.agent_session.clone().unwrap();
+    let known = ById::new();
+    // The id is not in the database: the session was deleted.
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_conversations(Arc::new(known));
+    sup.recover().await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().recovered, 1);
+    let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_ne!(new.agent_session.as_deref(), Some(id.as_str()));
+    assert!(new.agent_session.is_some());
+    eventually("the fresh worker", async || {
+        let got = received(&env, "t1", &new.id);
+        got.iter().any(|l| l.contains("This is a new session"))
+            && got
+                .iter()
+                .any(|l| l.contains(&format!("--session {}", new.agent_session.clone().unwrap())))
+            && got.iter().any(|l| l.contains("Fix the parser."))
+    })
+    .await;
+}
+
+/// A session check window short enough to wait out. Ticks further apart than it start it again, so it must stay well
+/// above how long a tick takes on a busy machine.
+const SHORT_WINDOW_MS: u64 = 1500;
+
+async fn past_short_window() {
+    tokio::time::sleep(std::time::Duration::from_millis(SHORT_WINDOW_MS + 100)).await;
+}
+
+fn retry_config(env: &Env, window_ms: u64) -> quark_supervisor::Config {
+    let mut c = env.config();
+    c.session_check_window = std::time::Duration::from_millis(window_ms);
+    c.session_check_interval = std::time::Duration::from_millis(0);
+    c
+}
+
+async fn resume_unknown_count(env: &Env) -> usize {
+    env.log()
+        .read(Seq::ZERO, 1000)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind.as_str() == "supervisor.resume_unknown")
+        .count()
+}
+
+/// A session check that cannot tell (a locked database) is asked again
+/// on later ticks, and a readable database then resumes the same id.
+#[tokio::test]
+async fn a_cannot_tell_session_check_that_clears_resumes_the_same_id() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let (p, t) = ids("t1");
+    let first = {
+        let sup = env.supervisor(pty.clone()).await;
+        sup.spawn(ses_request(&env, "t1"))
+            .await
+            .unwrap()
+            .current
+            .unwrap()
+    };
+    let id = first.agent_session.clone().unwrap();
+    let known = ById::new();
+    known.cannot_tell(true);
+    let sup = env
+        .supervisor_with(pty.clone(), retry_config(&env, 60_000))
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    sup.recover().await.unwrap();
+    pty.kill(&first.session).await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().recovered, 0);
+    assert_eq!(sup.task(&p, &t).unwrap().1.current.unwrap().id, first.id);
+    assert!(sup.task(&p, &t).unwrap().1.resume_pending().is_some());
+    // Other tasks go on while this one is retried: a new spawn works.
+    let other = env.supervisor(pty.clone()).await;
+    other.spawn(env.request("t2")).await.unwrap();
+    known.cannot_tell(false);
+    known.keep(&id);
+    assert_eq!(sup.tick().await.unwrap().recovered, 1);
+    let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(new.cause, Cause::Recover);
+    assert_eq!(new.agent_session.as_deref(), Some(id.as_str()));
+    assert!(sup.task(&p, &t).unwrap().1.resume_pending().is_none());
+    assert_eq!(resume_unknown_count(&env).await, 0);
+}
+
+/// A session check that cannot tell for good starts fresh after the
+/// limit, and the task's log says so in plain words, once.
+#[tokio::test]
+async fn a_cannot_tell_session_check_for_good_starts_fresh_and_says_so() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let (p, t) = ids("t1");
+    let first = {
+        let sup = env.supervisor(pty.clone()).await;
+        sup.spawn(ses_request(&env, "t1"))
+            .await
+            .unwrap()
+            .current
+            .unwrap()
+    };
+    let id = first.agent_session.clone().unwrap();
+    let known = ById::new();
+    known.cannot_tell(true);
+    let sup = env
+        .supervisor_with(pty.clone(), retry_config(&env, SHORT_WINDOW_MS))
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    sup.recover().await.unwrap();
+    pty.kill(&first.session).await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().recovered, 0);
+    past_short_window().await;
+    // Several asks, spread over the window, before fresh.
+    for _ in 0..40 {
+        if sup.tick().await.unwrap().recovered == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+    let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_ne!(new.agent_session.as_deref(), Some(id.as_str()));
+    eventually("the fresh worker", async || {
+        received(&env, "t1", &new.id)
+            .iter()
+            .any(|l| l.contains("could not tell whether your previous conversation still exists"))
+    })
+    .await;
+    assert_eq!(resume_unknown_count(&env).await, 1);
+    // A further tick does not record it again or start another worker.
+    assert_eq!(sup.tick().await.unwrap().recovered, 0);
+    assert_eq!(resume_unknown_count(&env).await, 1);
+    assert_eq!(sup.task(&p, &t).unwrap().1.current.unwrap().id, new.id);
+}
+
+/// A restart of quarkd in the middle of the retries neither starts a
+/// second worker nor loses the pending check.
+#[tokio::test]
+async fn a_restart_in_the_middle_of_session_check_retries_keeps_the_check() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let (p, t) = ids("t1");
+    let first = {
+        let sup = env.supervisor(pty.clone()).await;
+        sup.spawn(ses_request(&env, "t1"))
+            .await
+            .unwrap()
+            .current
+            .unwrap()
+    };
+    let id = first.agent_session.clone().unwrap();
+    let known = ById::new();
+    known.cannot_tell(true);
+    let sup = env
+        .supervisor_with(pty.clone(), retry_config(&env, 60_000))
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    sup.recover().await.unwrap();
+    pty.kill(&first.session).await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().recovered, 0);
+    // A fresh supervisor over the same log: the pending check is there.
+    let sup2 = env
+        .supervisor_with(pty.clone(), retry_config(&env, 60_000))
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    sup2.recover().await.unwrap();
+    assert_eq!(sup2.tick().await.unwrap().recovered, 0);
+    assert_eq!(sup2.task(&p, &t).unwrap().1.current.unwrap().id, first.id);
+    known.cannot_tell(false);
+    known.keep(&id);
+    assert_eq!(sup2.tick().await.unwrap().recovered, 1);
+    let new = sup2.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(new.agent_session.as_deref(), Some(id.as_str()));
+    assert_eq!(sup2.tick().await.unwrap().recovered, 0);
+}
+
+/// An explicit relaunch on another model keeps its current behaviour: a
+/// new conversation, not a resume on the old model.
+#[tokio::test]
+async fn relaunch_on_another_model_starts_a_new_conversation() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let new = sup
+        .relaunch(
+            &p,
+            &t,
+            Relaunch {
+                model: Some("other/model".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(new.cause, Cause::Relaunch);
+    assert_eq!(new.model.as_deref(), Some("other/model"));
+    assert_ne!(new.agent_session, first.agent_session);
+    eventually("the relaunched worker", async || {
+        let got = received(&env, "t1", &new.id);
+        got.iter()
+            .any(|l| l.starts_with("args: --model other/model --session "))
+    })
+    .await;
+}
+
 /// A reused worktree slot: the only conversation in it was logged by the
 /// task that held the slot before, at `at`.
 struct Earlier {
@@ -327,6 +674,10 @@ async fn crashing_worker_is_recovered_then_failed() {
     let env = Env::new();
     let mut config = env.config();
     config.max_recoveries = 1;
+    // This test is about the recovery count, not the fast-exit guard:
+    // a window too short for any exit to count as fast. (A long window
+    // would do the opposite: every exit would be within it.)
+    config.fast_exit_after = std::time::Duration::from_millis(1);
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
         .await;
@@ -357,6 +708,68 @@ async fn crashing_worker_is_recovered_then_failed() {
     let w = sup.task(&p, &t).unwrap().1;
     assert_eq!(w.current.unwrap().exited, Some(Some(3)));
     // Failed tasks stay down.
+    assert_eq!(sup.tick().await.unwrap().recovered, 0);
+}
+
+#[tokio::test]
+async fn a_fast_exit_fails_without_recovering() {
+    let env = Env::new();
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+
+    sup.steer(&p, &t, "crash").await.unwrap();
+    eventually("failure", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Failed
+    })
+    .await;
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_eq!(w.current.unwrap().exited, Some(Some(3)));
+    // Never recovered: the exit came within fast_exit_after of launch.
+    assert_eq!(w.recoveries, 0);
+    assert_eq!(sup.tick().await.unwrap().recovered, 0);
+    // The last screen was captured before the session was closed.
+    assert!(
+        w.last_exit_screen
+            .as_deref()
+            .is_some_and(|s| s.contains("fake agent ready")),
+        "{:?}",
+        w.last_exit_screen
+    );
+}
+
+#[tokio::test]
+async fn the_same_screen_twice_stops_recovering() {
+    let env = Env::new();
+    let mut config = env.config();
+    // No exit is ever "fast" here: only the repeated screen can stop it.
+    config.fast_exit_after = std::time::Duration::from_millis(1);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+
+    sup.steer(&p, &t, "crash").await.unwrap();
+    eventually("one recovery", async || {
+        sup.tick().await.unwrap();
+        let w = sup.task(&p, &t).unwrap().1;
+        w.recoveries == 1 && w.current.unwrap().exited.is_none()
+    })
+    .await;
+
+    // The relaunched worker dies on the same screen (the same steer,
+    // so the fake agent prints the same crash line): stop, do not loop.
+    sup.steer(&p, &t, "crash").await.unwrap();
+    eventually("failure", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Failed
+    })
+    .await;
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_eq!(w.recoveries, 1);
+    assert_eq!(w.current.unwrap().exited, Some(Some(3)));
     assert_eq!(sup.tick().await.unwrap().recovered, 0);
 }
 
@@ -425,7 +838,7 @@ async fn cancel_withdraws_questions_and_an_old_answer_never_relaunches() {
     );
 
     assert!(matches!(
-        sup.answer(&p, &t, "k1", "left").await,
+        sup.answer(&p, &t, "k1", "left", "user").await,
         Err(CoreError::Refused(_))
     ));
     let t1 = sup.tick().await.unwrap();
@@ -458,6 +871,41 @@ async fn a_pull_request_found_elsewhere_is_recorded_once_and_keeps_the_state() {
         .record_pull_request(&p, &t, "https://github.com/o/r/pull/10")
         .await
         .unwrap());
+}
+
+#[tokio::test]
+async fn a_removed_pull_request_stays_off_the_task_and_no_longer_holds_it() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let url = "https://github.com/o/r/pull/226";
+    assert!(!sup.remove_pull_request(&p, &t, url).await.unwrap());
+    sup.spawn(env.request("t1")).await.unwrap();
+    assert!(sup.record_pull_request(&p, &t, url).await.unwrap());
+
+    // Mid-task: it is dropped, and finding it again changes nothing.
+    assert!(sup.remove_pull_request(&p, &t, url).await.unwrap());
+    let (record, _) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    assert!(record.pull_requests.is_empty());
+    assert_eq!(record.pull_request, None);
+    assert!(!sup.record_pull_request(&p, &t, url).await.unwrap());
+
+    // In review on one pull request; without it there is nothing to land.
+    sup.steer(&p, &t, "ship").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    let (record, _) = sup.task(&p, &t).unwrap();
+    let shipped = record.pull_request.unwrap();
+    assert_eq!(record.pull_requests, vec![shipped.clone()]);
+    assert!(sup.remove_pull_request(&p, &t, &shipped).await.unwrap());
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Done);
+    // Again, on a finished task: a no-op.
+    assert!(sup.remove_pull_request(&p, &t, &shipped).await.unwrap());
 }
 
 #[tokio::test]
@@ -563,6 +1011,23 @@ async fn a_merged_task_gives_back_its_pre_squash_worktree_by_itself() {
     assert!(!path.exists());
     assert!(sup.task(&p, &t).unwrap().1.is_released());
     assert_eq!(sup.tick().await.unwrap(), Default::default());
+}
+
+#[tokio::test]
+async fn a_finished_reviews_worktree_waits_until_it_is_cleared() {
+    let env = Env::new();
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let (p, t) = ids("review.t1.1");
+    let w = sup.spawn(env.request("review.t1.1")).await.unwrap();
+    let path = w.worktree.unwrap().path;
+    sup.complete(&p, &t).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(sup.tick().await.unwrap().released, 0);
+    }
+    // The files it shows are still there to be read.
+    assert!(path.exists());
+    sup.discard_teardown(&p, &t).await.unwrap();
+    assert!(!path.exists());
 }
 
 #[tokio::test]
@@ -892,6 +1357,69 @@ exit = "/exit"
     .await;
 }
 
+/// Notes its first message, then takes more as they are typed.
+const WARM_UP_AGENT: &str = r#"#!/bin/sh
+dir=$(dirname "$QUARK_STATUS_FILE")
+echo "$1" >> "$dir/received"
+echo "ready for work"
+while IFS= read -r line; do
+  printf '%s\n' "$line" | tr -d '\033\r' | sed 's/\[20[01]~//g' >> "$dir/received"
+done
+"#;
+
+/// An agent that has Quark's tools only from its second turn (agy) gets its
+/// brief once the first is over.
+#[tokio::test]
+async fn a_warm_up_turn_ends_before_the_brief_is_typed() {
+    let mut env = Env::new();
+    paste_agent(&mut env, WARM_UP_AGENT, "none");
+    let mut m = (**env.manifests.get("fake").unwrap()).clone();
+    m.launch.argv.push("{prompt}".into());
+    m.launch.prompt_via = "argv".into();
+    m.launch.warm_up = Some("say ready".into());
+    env.manifests = Arc::new(quark_harness::ManifestRegistry::with([m]));
+    let mut config = env.config();
+    config.worker_urls = Some(quark_supervisor::WorkerUrls {
+        base: "http://127.0.0.1:9/worker".into(),
+    });
+    config.ready_timeout = std::time::Duration::from_secs(20);
+    let sup = Arc::new(
+        env.supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await,
+    );
+    let spawned = tokio::spawn({
+        let (sup, req) = (sup.clone(), env.request("t1"));
+        async move { sup.spawn(req).await }
+    });
+    let (p, t) = ids("t1");
+    let generation = || Some(sup.task(&p, &t)?.1.current?.id);
+    eventually("the warm-up message", async || {
+        generation().is_some_and(|g| received(&env, "t1", &g) == ["say ready"])
+    })
+    .await;
+    let g = generation().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    assert_eq!(received(&env, "t1", &g), ["say ready"]);
+
+    let turn_end = quark_core::worker::WorkerEnvelope {
+        task: t.clone(),
+        generation: g.clone(),
+        via: quark_core::worker::Transport::Hook,
+        message: quark_core::WorkerMessage::Signal {
+            signal: "turn_end".into(),
+        },
+        file: None,
+    };
+    sup.recorder().receive(turn_end).await.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    spawned.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn a_model_the_catalog_does_not_list_is_refused() {
     let mut env = Env::new();
@@ -1002,6 +1530,585 @@ exit = "/exit"
     ))
     .unwrap();
     env.manifests = Arc::new(quark_harness::ManifestRegistry::with([manifest]));
+}
+
+/// Like OpenCode: takes its brief and its conversation's id on the command
+/// line and Quark's configuration in the environment.
+const OPENCODE_AGENT: &str = r#"#!/bin/sh
+dir=$(dirname "$QUARK_STATUS_FILE")
+echo "$OPENCODE_CONFIG_CONTENT" > "$dir/config"
+echo "$OPENCODE_CONFIG" > "$dir/config-file"
+printf '%s\n' "$@" > "$dir/args"
+echo "working: on it" >> "$QUARK_STATUS_FILE"
+while IFS= read -r line; do
+  printf '%s\n' "$line" | tr -d '\033\r' | sed 's/\[20[01]~//g' >> "$dir/received"
+done
+"#;
+
+fn opencode_agent(env: &mut Env) -> quark_supervisor::Config {
+    let agent = env.dir.path().join("agent.sh");
+    std::fs::write(&agent, OPENCODE_AGENT).unwrap();
+    let mut m = (**quark_harness::ManifestRegistry::builtin()
+        .get("opencode")
+        .unwrap())
+    .clone();
+    m.launch
+        .argv
+        .splice(..1, ["sh".to_string(), agent.display().to_string()]);
+    env.manifests = Arc::new(quark_harness::ManifestRegistry::with([m]));
+    let mut config = env.config();
+    // Nothing answers here: the agent never gets Quark's tools.
+    config.worker_urls = Some(quark_supervisor::WorkerUrls {
+        base: "http://127.0.0.1:9/worker".into(),
+    });
+    config.ready_timeout = std::time::Duration::from_millis(500);
+    config
+}
+
+/// An OpenCode worker whose plugin and tools never load keeps running and
+/// reports through its status file.
+#[tokio::test]
+async fn an_opencode_worker_without_its_tools_reports_through_the_status_file() {
+    let mut env = Env::new();
+    let config = opencode_agent(&mut env);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await;
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "opencode".into();
+    req.assignment.effort = None;
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(g.dir.join("tools/server.ts").exists());
+    eventually("the report in the status file", async || {
+        sup.tick().await.unwrap();
+        let events = env.log().read(quark_core::Seq::ZERO, 1000).await.unwrap();
+        events.iter().any(|e| {
+            e.decode::<quark_core::worker::WorkerEnvelope>()
+                .is_ok_and(|m| m.via == quark_core::worker::Transport::File)
+        })
+    })
+    .await;
+    let now = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!((&now.id, now.exited), (&g.id, None), "still the same agent");
+
+    // Quark knows the agent's conversation, and the agent got that id.
+    let session = g.agent_session.expect("an id for the conversation");
+    let args = std::fs::read_to_string(g.dir.join("args")).unwrap();
+    assert!(args.contains(&format!("--session\n{session}\n")), "{args}");
+    let config = std::fs::read_to_string(g.dir.join("config")).unwrap();
+    assert!(config.contains("{env:QUARK_MCP_URL}") && !config.contains("127.0.0.1"));
+    // Nothing for git to pick up.
+    let worktree = sup.task(&p, &t).unwrap().1.worktree.unwrap().path;
+    assert_eq!(git(&worktree, &["status", "--porcelain"]), "");
+}
+
+/// On a worker host, OpenCode's configuration goes where the host's
+/// session would not lose the person's: in `OPENCODE_CONFIG_CONTENT`
+/// when neither variable is set there, in a file named by
+/// `OPENCODE_CONFIG` when only the content one is, and in the content
+/// variable when only the file one is. With both set, or the probe
+/// unclear (an older relay, a lost link), the worker starts without
+/// Quark's tools and still reports through its status file.
+#[tokio::test]
+async fn an_opencode_worker_on_a_worker_host_keeps_the_hosts_configuration() {
+    for (markers, want) in [
+        (vec![], "content"),
+        (vec!["opencode-config-content"], "file"),
+        (vec!["opencode-config-file"], "content"),
+        (
+            vec!["opencode-config-content", "opencode-config-file"],
+            "neither",
+        ),
+        (vec!["opencode-config-unknown"], "neither"),
+        (vec!["opencode-config-lost"], "neither"),
+    ] {
+        let mut env = Env::new();
+        let config = opencode_agent(&mut env);
+        let there = env.dir.path().join("there");
+        std::fs::create_dir_all(&there).unwrap();
+        for m in &markers {
+            std::fs::write(there.join(m), "").unwrap();
+        }
+        let sup = env
+            .supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await
+            .with_hosts(Arc::new(HereAsThere {
+                root: there.clone(),
+                reads: Arc::default(),
+            }));
+        let mut req = env.request("t1");
+        req.assignment.harness = "opencode".into();
+        req.assignment.effort = None;
+        req.assignment.host = Some(quark_core::HostId::from("m1"));
+        let g = sup.spawn(req).await.unwrap().current.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let read = |name: &str| std::fs::read_to_string(g.dir.join(name)).unwrap_or_default();
+        match want {
+            "content" => {
+                assert!(
+                    read("config").contains("{env:QUARK_MCP_URL}"),
+                    "{markers:?}"
+                );
+                assert_eq!(read("config-file").trim(), "");
+            }
+            "file" => {
+                assert_eq!(read("config").trim(), "");
+                let file = read("config-file");
+                assert!(
+                    file.trim().ends_with("tools/opencode.json"),
+                    "{markers:?}: {file}"
+                );
+                let written = std::fs::read_to_string(g.dir.join("tools/opencode.json")).unwrap();
+                assert!(written.contains("{env:QUARK_MCP_URL}"), "{markers:?}");
+            }
+            _ => {
+                assert_eq!(read("config").trim(), "");
+                assert_eq!(read("config-file").trim(), "");
+                assert!(!g.dir.join("tools/opencode.json").exists(), "{markers:?}");
+                assert!(!g.dir.join("tools/server.ts").exists(), "{markers:?}");
+            }
+        }
+        // Never the value a host's variable holds: nothing here was
+        // told one, and the worker still started.
+        assert!(std::fs::read_to_string(g.dir.join("status"))
+            .unwrap()
+            .contains("working"));
+    }
+}
+
+#[tokio::test]
+async fn an_opencode_worker_host_warning_is_recorded_and_clears_on_a_good_launch() {
+    for markers in [
+        vec!["opencode-config-content", "opencode-config-file"],
+        vec!["opencode-config-unknown"],
+        vec!["opencode-config-lost"],
+    ] {
+        let mut env = Env::new();
+        let config = opencode_agent(&mut env);
+        let there = env.dir.path().join("there");
+        std::fs::create_dir_all(&there).unwrap();
+        for m in &markers {
+            std::fs::write(there.join(m), "").unwrap();
+        }
+        let sup = env
+            .supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await
+            .with_hosts(Arc::new(HereAsThere {
+                root: there.clone(),
+                reads: Arc::default(),
+            }));
+        let mut req = env.request("t1");
+        req.assignment.harness = "opencode".into();
+        req.assignment.effort = None;
+        req.assignment.host = Some(quark_core::HostId::from("m1"));
+        let g = sup.spawn(req).await.unwrap().current.unwrap();
+        let (p, t) = ids("t1");
+        let worker = sup.task(&p, &t).unwrap().1;
+        let warnings = worker
+            .warnings()
+            .into_iter()
+            .map(|w| (w.kind, w.reason.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(warnings.len(), 1, "{markers:?}");
+        assert_eq!(
+            warnings[0].0,
+            quark_supervisor::WarningKind::OpenCodeConfig,
+            "{markers:?}"
+        );
+        assert!(
+            warnings[0].1.contains("OPENCODE_CONFIG_CONTENT"),
+            "{:?}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].1.contains("OPENCODE_CONFIG"),
+            "{:?}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].1.contains("may not notice"),
+            "{:?}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].1.contains("no Quark tools"),
+            "{:?}",
+            warnings[0]
+        );
+        // A later launch that gets Quark's tools clears it.
+        for m in &markers {
+            std::fs::remove_file(there.join(m)).unwrap();
+        }
+        sup.relaunch(&p, &t, quark_supervisor::Relaunch::default())
+            .await
+            .unwrap();
+        let next = sup.task(&p, &t).unwrap().1;
+        assert_ne!(next.current.as_ref().unwrap().id, g.id);
+        assert!(next.warnings().is_empty(), "{markers:?}");
+    }
+}
+
+/// The plugin's signals drive an OpenCode worker's state, and a message sent
+/// while it works and one sent while it is idle each arrive once.
+#[tokio::test]
+async fn an_opencode_workers_turn_signals_show_it_busy_and_idle() {
+    let mut env = Env::new();
+    let config = opencode_agent(&mut env);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await;
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "opencode".into();
+    req.assignment.effort = None;
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    let signal = async |name: &str| {
+        let message = quark_core::WorkerMessage::Signal {
+            signal: name.into(),
+        };
+        let envelope = quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: quark_core::worker::Transport::Hook,
+            message,
+            file: None,
+        };
+        sup.recorder().receive(envelope).await.unwrap();
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1
+    };
+    let status = |w: &quark_supervisor::Worker, n: usize| w.steers[n].status();
+    assert!(signal("busy").await.current.unwrap().in_turn);
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    // Read in the middle of the turn, which goes on.
+    let w = signal("busy").await;
+    assert_eq!(status(&w, 0), quark_supervisor::SteerStatus::Read);
+    assert!(w.current.unwrap().in_turn);
+    let w = signal("turn_end").await;
+    assert_eq!(status(&w, 0), quark_supervisor::SteerStatus::Answered);
+    assert!(!w.current.unwrap().in_turn);
+
+    sup.steer(&p, &t, "while idle").await.unwrap();
+    let w = signal("busy").await;
+    assert_eq!(status(&w, 1), quark_supervisor::SteerStatus::Read);
+    assert!(w.current.unwrap().in_turn);
+    assert!(!signal("turn_end").await.current.unwrap().in_turn);
+    eventually("both messages, each once", async || {
+        received(&env, "t1", &g.id) == ["while busy", "while idle"]
+    })
+    .await;
+}
+
+/// Logs what each read of its terminal returned, in hex, one read a line.
+/// It looks every 50 ms, as an interface does between redraws.
+const READS_AGENT: &str = r#"#!/bin/sh
+dir=$(dirname "$QUARK_STATUS_FILE")
+stty raw -echo
+echo "ready for work"
+while :; do
+  dd bs=4096 count=1 2>/dev/null | od -An -v -tx1 | tr -d ' \n' >> "$dir/received"
+  echo >> "$dir/received"
+  sleep 0.05
+done
+"#;
+
+/// OpenCode takes two Escapes to interrupt, and reads two that arrive
+/// together as one Alt+Escape.
+#[tokio::test]
+async fn interrupt_keys_arrive_one_at_a_time() {
+    let mut env = Env::new();
+    paste_agent(&mut env, READS_AGENT, "none");
+    let mut m = (**env.manifests.get("fake").unwrap()).clone();
+    m.keys.interrupt = vec!["Escape".into(), "Escape".into()];
+    env.manifests = Arc::new(quark_harness::ManifestRegistry::with([m]));
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    // The brief is a paste followed by Enter.
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .concat()
+            .ends_with("1b5b3230317e0d")
+    })
+    .await;
+    sup.interrupt(&p, &t).await.unwrap();
+    eventually("both Escapes, each in a read of its own", async || {
+        received(&env, "t1", &g.id).ends_with(&["1b".to_string(), "1b".to_string()])
+    })
+    .await;
+}
+
+/// A status-file line written before a steer, but polled only after it
+/// was delivered, is not the worker reacting to the steer: the steer
+/// stays Read until the turn ends.
+#[tokio::test]
+async fn a_status_line_written_before_a_steer_does_not_answer_it() {
+    let mut env = Env::new();
+    let config = opencode_agent(&mut env);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await;
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "opencode".into();
+    req.assignment.effort = None;
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    // The agent's startup line is on disk, but no tick has polled it yet.
+    eventually("the startup line in the status file", async || {
+        std::fs::read_to_string(g.dir.join("status")).is_ok_and(|s| s.contains("working: on it"))
+    })
+    .await;
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    let signal = async |name: &str| {
+        let envelope = quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: quark_core::worker::Transport::Hook,
+            message: quark_core::WorkerMessage::Signal {
+                signal: name.into(),
+            },
+            file: None,
+        };
+        sup.recorder().receive(envelope).await.unwrap();
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1
+    };
+    let w = signal("busy").await;
+    assert_eq!(w.steers[0].status(), quark_supervisor::SteerStatus::Read);
+    assert!(w.current.unwrap().in_turn);
+    let w = signal("turn_end").await;
+    assert_eq!(
+        w.steers[0].status(),
+        quark_supervisor::SteerStatus::Answered
+    );
+    assert!(!w.current.unwrap().in_turn);
+}
+
+fn append_status(path: &std::path::Path, line: &str) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(f, "{line}").unwrap();
+}
+
+/// A line written into the gap between typing a steer and recording its
+/// delivery was there before the message was typed: it never answers it.
+/// A line past the delivery's mark does.
+#[tokio::test]
+async fn a_status_line_written_between_typing_and_the_record_does_not_answer() {
+    let env = Env::new();
+    let once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_before_delivered_hook({
+            let once = once.clone();
+            std::sync::Arc::new(move |path: &std::path::Path| {
+                if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    append_status(path, "working: written in the gap");
+                }
+            })
+        });
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Delivered,
+        "the gap line predates the message"
+    );
+    append_status(&g.dir.join("status"), "working: after the message");
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Answered,
+        "a line past the mark answers"
+    );
+}
+
+/// The mark survives a quarkd restart: a gap line still unpolled when the
+/// supervisor is rebuilt from the log does not answer the message.
+#[tokio::test]
+async fn a_gap_line_does_not_answer_after_a_restart() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_before_delivered_hook(std::sync::Arc::new(|path: &std::path::Path| {
+            append_status(path, "working: written in the gap");
+        }));
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    drop(sup);
+    let sup = env.supervisor(pty.clone()).await;
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Delivered
+    );
+    append_status(&g.dir.join("status"), "working: after the restart");
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Answered
+    );
+}
+
+/// Several messages in a row: a gap line at the first delivery answers
+/// neither, and one line past both marks answers both.
+#[tokio::test]
+async fn a_gap_line_answers_neither_of_several_messages_in_a_row() {
+    let env = Env::new();
+    let once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_before_delivered_hook({
+            let once = once.clone();
+            std::sync::Arc::new(move |path: &std::path::Path| {
+                if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    append_status(path, "working: written in the gap");
+                }
+            })
+        });
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "first").await.unwrap();
+    sup.steer(&p, &t, "second").await.unwrap();
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_eq!(w.steers.len(), 2);
+    assert!(w
+        .steers
+        .iter()
+        .all(|s| s.status() == quark_supervisor::SteerStatus::Delivered));
+    append_status(&g.dir.join("status"), "working: after both");
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    assert!(w
+        .steers
+        .iter()
+        .all(|s| s.status() == quark_supervisor::SteerStatus::Answered));
+}
+
+/// The status file replaced between typing and the record: the delivery's
+/// mark names the new file, so its line at or below the mark does not
+/// answer, and a line past it does.
+#[tokio::test]
+async fn a_replaced_status_file_in_the_gap_does_not_answer() {
+    let env = Env::new();
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_before_delivered_hook(std::sync::Arc::new(|path: &std::path::Path| {
+            let tmp = path.with_extension("new");
+            std::fs::write(&tmp, "working: in the replaced file\n").unwrap();
+            std::fs::rename(&tmp, path).unwrap();
+        }));
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    // A long line first, so the pre-delivery poll leaves a cursor past
+    // the new file's length and the next poll re-reads it from the start.
+    append_status(
+        &g.dir.join("status"),
+        "working: a long line that the poll before delivery consumes",
+    );
+    sup.tick().await.unwrap();
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Delivered
+    );
+    append_status(
+        &g.dir.join("status"),
+        "working: past the mark in the new file",
+    );
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Answered
+    );
+}
+
+/// The status file cut in place between typing and the record: the same
+/// file, shorter than the delivery's mark, so its line does not answer;
+/// the message answers once the file grows past the mark again.
+#[tokio::test]
+async fn a_cut_status_file_in_the_gap_does_not_answer_until_past_the_mark() {
+    let env = Env::new();
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_before_delivered_hook(std::sync::Arc::new(|path: &std::path::Path| {
+            std::fs::write(path, "working: in the cut file\n").unwrap();
+        }));
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    append_status(
+        &g.dir.join("status"),
+        "working: a long line that the poll before delivery consumes",
+    );
+    sup.tick().await.unwrap();
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Delivered
+    );
+    append_status(&g.dir.join("status"), "working: past the mark again");
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Answered
+    );
+}
+
+/// On a worker host, a gap line does not answer either: the delivery's
+/// mark is read through the host, as are the lines.
+#[tokio::test]
+async fn a_gap_line_on_a_worker_host_does_not_answer() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    std::fs::create_dir_all(&there).unwrap();
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }))
+        .with_before_delivered_hook(std::sync::Arc::new(|path: &std::path::Path| {
+            append_status(path, "working: written in the gap");
+        }));
+    let (p, t) = ids("t1");
+    let g = sup
+        .spawn(host_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Delivered
+    );
+    append_status(&g.dir.join("status"), "working: after the message");
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Answered
+    );
 }
 
 /// Shows a still loading screen for longer than `ready_quiet`, throwing
@@ -1187,6 +2294,7 @@ async fn a_steer_the_worker_ignores_stays_delivered() {
         generation: g.id.clone(),
         via: quark_core::worker::Transport::Hook,
         message: quark_core::WorkerMessage::Signal { signal: s.into() },
+        file: None,
     };
     let protocol = sup.recorder();
     protocol.receive(signal("busy")).await.unwrap();
@@ -1292,10 +2400,15 @@ async fn a_permission_prompt_on_screen_is_asked_and_answered_there() {
         sup.task(&p, &t).unwrap().1.steers[0].status(),
         SteerStatus::Queued
     );
+    // One still waiting can be taken back; the worker never gets it.
+    let second = sup.steer(&p, &t, "never mind").await.unwrap();
+    sup.withdraw(&p, &t, &second).await.unwrap();
+    assert_eq!(sup.task(&p, &t).unwrap().1.steers.len(), 1);
+    assert!(sup.withdraw(&p, &t, &second).await.is_err());
 
     // An answer that names no choice is refused; one that does is pressed.
-    assert!(sup.answer(&p, &t, &key, "maybe").await.is_err());
-    let said = sup.answer(&p, &t, &key, "1").await.unwrap();
+    assert!(sup.answer(&p, &t, &key, "maybe", "user").await.is_err());
+    let said = sup.answer(&p, &t, &key, "1", "user").await.unwrap();
     assert!(said.contains("1. Yes, allow once"), "{said}");
     assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
     // Still drawn until the agent redraws: not asked again.
@@ -1321,6 +2434,279 @@ async fn a_permission_prompt_on_screen_is_asked_and_answered_there() {
         sup.tick().await.unwrap();
         let (record, w) = sup.task(&p, &t).unwrap();
         record.state == TaskState::Running && w.steers[0].status() != SteerStatus::Queued
+    })
+    .await;
+    let first = sup.task(&p, &t).unwrap().1.steers[0].id.clone();
+    assert!(sup.withdraw(&p, &t, &first).await.is_err());
+    assert!(!received(&env, "t1", &g.id)
+        .iter()
+        .any(|l| l == "never mind"));
+}
+
+/// What a harness plugin reports when the harness asks for permission.
+fn asked(id: &str, save: bool) -> WorkerMessage {
+    WorkerMessage::PermissionAsked {
+        request_id: id.into(),
+        session_id: "ses_1".into(),
+        action: "read".into(),
+        resources: vec!["*.env".into()],
+        save: save.then(|| "*.env".to_string()).into_iter().collect(),
+    }
+}
+
+fn replied(id: &str, reply: &str) -> WorkerMessage {
+    WorkerMessage::PermissionReplied {
+        request_id: id.into(),
+        session_id: "ses_1".into(),
+        reply: reply.into(),
+    }
+}
+
+async fn say(sup: &Supervisor, gen: &str, message: WorkerMessage) {
+    sup.recorder()
+        .receive(WorkerIdentity::new("t1", gen).envelope(Transport::Hook, message))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_opencode_permission_request_is_asked_and_answered_through_the_plugin() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+
+    say(&sup, &g.id, asked("per_1", true)).await;
+    eventually("the request asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
+    })
+    .await;
+    let record = sup.task(&p, &t).unwrap().0;
+    assert!(record.open_decisions.contains("opencode-perm-per_1"));
+
+    // A steer waits while the request is open.
+    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        SteerStatus::Queued
+    );
+
+    // An answer that names no choice is refused; `once` waits for the
+    // harness to reply before the question closes.
+    assert!(sup
+        .answer(&p, &t, "opencode-perm-per_1", "maybe", "user")
+        .await
+        .is_err());
+    sup.answer(&p, &t, "opencode-perm-per_1", "1", "user")
+        .await
+        .unwrap();
+    assert_eq!(
+        sup.recorder()
+            .permission_answer(&t, &g.id, "per_1")
+            .as_deref(),
+        Some("once")
+    );
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::NeedsDecision);
+    say(&sup, &g.id, replied("per_1", "once")).await;
+    eventually("the reply closes it and the steer goes", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::Running && w.steers[0].status() != SteerStatus::Queued
+    })
+    .await;
+    assert!(sup
+        .recorder()
+        .permission_answer(&t, &g.id, "per_1")
+        .is_none());
+
+    // Without `save` patterns there is no `always`; `2` rejects.
+    say(&sup, &g.id, asked("per_2", false)).await;
+    eventually("the second request asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
+    })
+    .await;
+    assert!(sup
+        .answer(&p, &t, "opencode-perm-per_2", "3", "user")
+        .await
+        .is_err());
+    sup.answer(&p, &t, "opencode-perm-per_2", "2", "user")
+        .await
+        .unwrap();
+    assert_eq!(
+        sup.recorder()
+            .permission_answer(&t, &g.id, "per_2")
+            .as_deref(),
+        Some("reject")
+    );
+    say(&sup, &g.id, replied("per_2", "reject")).await;
+
+    // With `save` patterns, `always` is the person's choice alone.
+    say(&sup, &g.id, asked("per_3", true)).await;
+    eventually("the third request asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
+    })
+    .await;
+    sup.answer(&p, &t, "opencode-perm-per_3", "always", "user")
+        .await
+        .unwrap();
+    assert_eq!(
+        sup.recorder()
+            .permission_answer(&t, &g.id, "per_3")
+            .as_deref(),
+        Some("always")
+    );
+    say(&sup, &g.id, replied("per_3", "always")).await;
+    eventually("the third reply closes it", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Running
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_coordinator_may_not_choose_always_for_a_permission() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    say(&sup, &g.id, asked("per_1", true)).await;
+    eventually("the request asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
+    })
+    .await;
+    // `always` outlasts the session: the coordinator must put it to the
+    // user, and the question stays open.
+    let err = sup
+        .answer(&p, &t, "opencode-perm-per_1", "always", "coordinator")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("ask_user"), "{err}");
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::NeedsDecision);
+    assert!(sup
+        .recorder()
+        .permission_answer(&t, &g.id, "per_1")
+        .is_none());
+    // `once` from the coordinator is fine.
+    sup.answer(&p, &t, "opencode-perm-per_1", "once", "coordinator")
+        .await
+        .unwrap();
+    assert_eq!(
+        sup.recorder()
+            .permission_answer(&t, &g.id, "per_1")
+            .as_deref(),
+        Some("once")
+    );
+}
+
+#[tokio::test]
+async fn a_permission_answered_in_the_terminal_closes_its_question() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+
+    // Two requests in a row, both answered in the terminal: the first
+    // reply closes only the first.
+    say(&sup, &g.id, asked("per_1", false)).await;
+    eventually("the first request asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
+    })
+    .await;
+    say(&sup, &g.id, asked("per_2", false)).await;
+    say(&sup, &g.id, replied("per_1", "reject")).await;
+    eventually("only the first closes", async || {
+        sup.tick().await.unwrap();
+        let record = sup.task(&p, &t).unwrap().0;
+        record.state == TaskState::NeedsDecision
+            && !record.open_decisions.contains("opencode-perm-per_1")
+            && record.open_decisions.contains("opencode-perm-per_2")
+    })
+    .await;
+    say(&sup, &g.id, replied("per_2", "once")).await;
+    eventually("the second closes", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Running
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_reply_before_the_question_is_asked_leaves_it_closed() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    // The harness answers in the terminal before any tick has asked
+    // the question: the request and its reply are both unhandled.
+    say(&sup, &g.id, asked("per_1", false)).await;
+    say(&sup, &g.id, replied("per_1", "once")).await;
+    sup.tick().await.unwrap();
+    let (record, _) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    assert!(record.open_decisions.is_empty());
+}
+
+#[tokio::test]
+async fn a_worker_ending_while_asking_closes_its_permission_question() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    say(&sup, &g.id, asked("per_1", false)).await;
+    eventually("the request asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
+    })
+    .await;
+    pty.input(&g.session, b"/exit\r").await.unwrap();
+    eventually("the question closed when the worker ended", async || {
+        sup.tick().await.unwrap();
+        !sup.task(&p, &t)
+            .unwrap()
+            .0
+            .open_decisions
+            .contains("opencode-perm-per_1")
     })
     .await;
 }
@@ -1386,7 +2772,52 @@ async fn a_worker_stalled_on_a_connection_error_is_asked_to_carry_on_then_escala
     .await;
 }
 
-/// A worker host that is this machine under another directory.
+#[tokio::test]
+async fn a_refused_first_turn_blocks_at_once_instead_of_stalling() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let mut request = env.request("t1");
+    request.assignment.model = Some("genesis/glimmer".into());
+    let g = sup.spawn(request).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+
+    // The model has no variant for the rule's effort: OpenCode prints the
+    // refusal and sits at its prompt. No nudge is typed; the task blocks.
+    show(
+        &pty,
+        &g.session,
+        "Variant unavailable for genesis/glimmer: low\n",
+    )
+    .await;
+    eventually("the task blocked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Blocked
+    })
+    .await;
+    let (_, w) = sup.task(&p, &t).unwrap();
+    let reason = &w.health().unwrap().reason;
+    assert!(
+        reason.contains("Variant unavailable for genesis/glimmer: low"),
+        "{reason}"
+    );
+    assert!(reason.contains("no variant"), "{reason}");
+    assert!(
+        !received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l.contains("stopped on a connection error")),
+        "a fatal refusal is not nudged"
+    );
+}
+
+/// A worker host that is this machine under another directory. While it has a
+/// file `asleep` it is not connected, until someone waits for it.
 struct HereAsThere {
     root: std::path::PathBuf,
     /// Status file reads made through the host.
@@ -1398,7 +2829,7 @@ impl quark_supervisor::WorkerHosts for HereAsThere {
     fn wake(&self, _: &quark_core::HostId) {}
 
     fn connected(&self, host: &quark_core::HostId) -> Option<Arc<dyn quark_supervisor::HostPlace>> {
-        (host.as_str() == "m1").then(|| {
+        (host.as_str() == "m1" && !self.root.join("asleep").exists()).then(|| {
             Arc::new(HereAsThere {
                 root: self.root.clone(),
                 reads: self.reads.clone(),
@@ -1410,6 +2841,7 @@ impl quark_supervisor::WorkerHosts for HereAsThere {
         &self,
         host: &quark_core::HostId,
     ) -> quark_core::Result<Arc<dyn quark_supervisor::HostPlace>> {
+        let _ = std::fs::remove_file(self.root.join("asleep"));
         match host.as_str() {
             "m1" => Ok(Arc::new(HereAsThere {
                 root: self.root.clone(),
@@ -1465,19 +2897,165 @@ impl quark_supervisor::HostPlace for HereAsThere {
         Ok((start, bytes[start as usize..].to_vec()))
     }
 
+    async fn read_from_marked(
+        &self,
+        path: &std::path::Path,
+        offset: u64,
+    ) -> quark_core::Result<(u64, Vec<u8>, Option<String>)> {
+        use std::os::unix::fs::MetadataExt;
+        let (start, bytes) = self.read_from(path, offset).await?;
+        let identity = std::fs::metadata(path)
+            .ok()
+            .map(|md| format!("{}:{}", md.dev(), md.ino()));
+        Ok((start, bytes, identity))
+    }
+
+    async fn file_mark(
+        &self,
+        path: &std::path::Path,
+    ) -> quark_core::Result<Option<quark_core::worker::StatusMark>> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(std::fs::metadata(path)
+            .ok()
+            .map(|md| quark_core::worker::StatusMark {
+                identity: format!("{}:{}", md.dev(), md.ino()),
+                len: md.len(),
+            }))
+    }
+
     async fn remove(&self, path: &std::path::Path) -> quark_core::Result<()> {
         let _ = std::fs::remove_file(path);
         Ok(())
     }
 
-    /// Every worker there has logged its conversation.
+    /// Every worker there has logged its conversation, until the host loses
+    /// them (`conversations-lost`).
     async fn has_conversation(
         &self,
         _: &quark_core::HarnessManifest,
         _: &std::path::Path,
         _: Option<std::time::SystemTime>,
     ) -> quark_core::Result<bool> {
-        Ok(true)
+        Ok(!self.root.join("conversations-lost").exists())
+    }
+
+    async fn restore_conversation(
+        &self,
+        _: &quark_core::HarnessManifest,
+        _: &std::path::Path,
+        _: Option<std::time::SystemTime>,
+    ) -> quark_core::Result<bool> {
+        Ok(std::fs::remove_file(self.root.join("conversations-lost")).is_ok())
+    }
+
+    /// The host's OpenCode database, as marker files: `opencode-sessions`
+    /// lists the ids it holds, `session-unknown` cannot tell, `session-old`
+    /// is a relay too old to know the question, and `session-lost` ends
+    /// the link mid-check.
+    async fn opencode_session_exists(
+        &self,
+        session: &str,
+    ) -> quark_core::Result<Option<quark_harness::opencode::SessionState>> {
+        use quark_harness::opencode::SessionState;
+        if self.root.join("session-old").exists() {
+            return Ok(None);
+        }
+        if self.root.join("session-lost").exists() {
+            return Err(quark_core::CoreError::Backend(
+                "the relay link ended before the command finished".into(),
+            ));
+        }
+        if self.root.join("session-unknown").exists() {
+            return Ok(Some(SessionState::Unknown));
+        }
+        let known = std::fs::read_to_string(self.root.join("opencode-sessions"))
+            .unwrap_or_default()
+            .lines()
+            .any(|id| id == session);
+        Ok(Some(if known {
+            SessionState::Present
+        } else {
+            SessionState::Absent
+        }))
+    }
+
+    /// The host's OpenCode configuration variables, as marker files:
+    /// `opencode-config-content` / `opencode-config-file` are set,
+    /// `opencode-config-unknown` cannot tell, `opencode-config-lost`
+    /// ends the link mid-probe.
+    async fn opencode_config_set(
+        &self,
+    ) -> quark_core::Result<Option<quark_harness::opencode::ConfigPresence>> {
+        use quark_harness::opencode::ConfigPresence;
+        if self.root.join("opencode-config-lost").exists() {
+            return Err(quark_core::CoreError::Backend(
+                "the relay link ended before the probe finished".into(),
+            ));
+        }
+        if self.root.join("opencode-config-unknown").exists() {
+            return Ok(None);
+        }
+        Ok(Some(ConfigPresence {
+            content: self.root.join("opencode-config-content").exists(),
+            file: self.root.join("opencode-config-file").exists(),
+        }))
+    }
+
+    /// The host's unpushed check, as marker files: `unpushed-old` is a
+    /// relay too old to know the question, `unpushed-lost` ends the
+    /// link mid-check, `unpushed-unknown` cannot tell; otherwise the
+    /// worktree's real git count, as the relay would read it.
+    async fn unpushed_commits(
+        &self,
+        worktree: &quark_core::worktree::Worktree,
+    ) -> quark_core::Result<quark_supervisor::Unpushed> {
+        use quark_supervisor::Unpushed;
+        if self.root.join("unpushed-old").exists() {
+            return Ok(Unpushed::NotAsked);
+        }
+        if self.root.join("unpushed-lost").exists() {
+            return Err(quark_core::CoreError::Backend(
+                "the relay link ended before the command finished".into(),
+            ));
+        }
+        if self.root.join("unpushed-timeout").exists() {
+            return Err(quark_core::CoreError::Backend(
+                "no answer from the relay in 90s; the command's outcome is unknown".into(),
+            ));
+        }
+        if self.root.join("unpushed-unknown").exists() {
+            return Ok(Unpushed::Unknown);
+        }
+        Ok(
+            match quark_worktree::checks::unpushed_commits_in(&worktree.path, Some(&worktree.repo))
+                .await
+            {
+                Some(n) => Unpushed::Known(n),
+                None => Unpushed::Unknown,
+            },
+        )
+    }
+
+    async fn local_work(
+        &self,
+        worktree: &quark_core::worktree::Worktree,
+        head_sha: &str,
+        query: &quark_worktree::checks::LocalWorkQuery,
+    ) -> quark_core::Result<Option<quark_worktree::checks::LocalWork>> {
+        if self.root.join("localwork-slow").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        if self.root.join("localwork-old").exists() {
+            return Ok(None);
+        }
+        if self.root.join("localwork-lost").exists() {
+            return Err(quark_core::CoreError::Backend(
+                "the relay link ended before the command finished".into(),
+            ));
+        }
+        Ok(Some(
+            quark_worktree::checks::local_work_with(&worktree.path, head_sha, query).await,
+        ))
     }
 
     async fn prepare(
@@ -1486,7 +3064,24 @@ impl quark_supervisor::HostPlace for HereAsThere {
         _: &std::path::Path,
         _: &std::collections::BTreeMap<String, String>,
     ) -> quark_core::Result<Option<bool>> {
-        Ok(None)
+        // Marker files under the host's root, as `conversations-lost` is:
+        // `prepare-unreachable` makes the prepare fail as if the link
+        // dropped, `prepare-error` (its text is the error) fails it as
+        // if the host answered, and `prepare-hooks-off` makes it succeed
+        // with hooks not reaching quarkd.
+        if self.root.join("prepare-unreachable").exists() {
+            return Err(quark_core::CoreError::Unreachable(
+                "worker host m1 is not connected".into(),
+            ));
+        }
+        if let Ok(text) = std::fs::read_to_string(self.root.join("prepare-error")) {
+            return Err(quark_core::CoreError::Backend(text));
+        }
+        Ok(self
+            .root
+            .join("prepare-hooks-off")
+            .exists()
+            .then_some(false))
     }
 }
 
@@ -1539,6 +3134,538 @@ async fn a_worker_on_a_worker_host_keeps_its_files_and_environment_there() {
     let mut req = env.request("t2");
     req.assignment.host = Some(quark_core::HostId::from("gone"));
     assert!(sup.spawn(req).await.is_err());
+}
+
+#[tokio::test]
+async fn a_failed_prepare_fails_the_spawn_without_starting_a_session() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    std::fs::create_dir_all(&there).unwrap();
+    // The error echoes a secret reference and an ordinary value from
+    // the launch's environment: the reference must not reach the
+    // failure reason, the ordinary value (the path that could not be
+    // written) must stay, so the cause is still readable.
+    std::fs::write(
+        there.join("prepare-error"),
+        "harness config unreadable: keychain:quark/acc_1 at /srv/work/wt-1",
+    )
+    .unwrap();
+    struct FakeSecrets;
+    #[async_trait::async_trait]
+    impl quark_supervisor::Secrets for FakeSecrets {
+        async fn get(&self, _: &str) -> std::result::Result<String, String> {
+            Ok("sk-test".into())
+        }
+    }
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_secrets(Arc::new(FakeSecrets))
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    req.assignment
+        .env
+        .insert("QUARK_SECRET_API_KEY".into(), "keychain:quark/acc_1".into());
+    req.assignment
+        .env
+        .insert("WORKTREE".into(), "/srv/work/wt-1".into());
+    let err = sup.spawn(req).await.unwrap_err().to_string();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Failed);
+    let reason = &err;
+    assert!(
+        reason.contains("could not prepare the worker's harness on its worker host"),
+        "{reason}"
+    );
+    assert!(reason.contains("harness config unreadable"), "{reason}");
+    assert!(!reason.contains("keychain:quark/acc_1"), "{reason}");
+    assert!(reason.contains("/srv/work/wt-1"), "{reason}");
+    // Nothing was started, and the worktree is kept for a relaunch.
+    assert!(worker.current.is_none());
+    assert!(worker.worktree.is_some());
+    assert!(pty.list().await.unwrap().is_empty());
+    // A later tick does not retry it.
+    sup.tick().await.unwrap();
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Failed);
+    assert!(pty.list().await.unwrap().is_empty());
+    // Once the host prepares again, a relaunch starts the worker.
+    std::fs::remove_file(there.join("prepare-error")).unwrap();
+    sup.relaunch(&p, &t, Relaunch::default()).await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    let g = worker.current.unwrap();
+    assert_eq!(g.cause, Cause::Relaunch);
+    eventually("the brief after the relaunch", async || {
+        std::fs::read_to_string(g.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_prepare_on_recovery_fails_the_task_once() {
+    let env = Env::new();
+    let mut config = env.config();
+    // About the prepare, not the fast-exit guard.
+    config.fast_exit_after = std::time::Duration::from_millis(1);
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor_with(pty.clone(), config)
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    pty.kill(&g.session).await.unwrap();
+    std::fs::write(there.join("prepare-error"), "the host's harness is broken").unwrap();
+    sup.tick().await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Failed);
+    assert_eq!(worker.current.unwrap().id, g.id, "no new generation");
+    // The recorded failure carries the cause.
+    let events = env.log().read(Seq::ZERO, 1000).await.unwrap();
+    let failed = events
+        .iter()
+        .filter_map(|ev| ev.decode::<TaskEvent>().ok())
+        .find_map(|e| match e {
+            TaskEvent::Failed { reason } => Some(reason),
+            _ => None,
+        })
+        .expect("a recorded failure");
+    assert!(
+        failed.contains("could not prepare the worker's harness on its worker host"),
+        "{failed}"
+    );
+    assert!(failed.contains("the host's harness is broken"), "{failed}");
+    // A relaunch while the host is still broken reports the same cause,
+    // and leaves the task failed rather than starting anything.
+    let err = sup
+        .relaunch(&p, &t, Relaunch::default())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("could not prepare the worker's harness on its worker host"),
+        "{err}"
+    );
+    assert!(err.contains("the host's harness is broken"), "{err}");
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Failed);
+    // Further ticks do not retry the prepare.
+    for _ in 0..3 {
+        assert_eq!(sup.tick().await.unwrap().recovered, 0);
+    }
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Failed);
+    // Once the host is healthy, a relaunch starts the worker normally.
+    std::fs::remove_file(there.join("prepare-error")).unwrap();
+    sup.relaunch(&p, &t, Relaunch::default()).await.unwrap();
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
+}
+
+#[tokio::test]
+async fn a_failed_local_prepare_fails_the_spawn_without_starting_a_session() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let home = env.dir.path().join("agent-home");
+    std::fs::create_dir_all(&home).unwrap();
+    // Claude Code's state file is not JSON: `prepare_folder` cannot
+    // record the folder as trusted, so the agent would land on its
+    // trust prompt. The launch must fail, not start anyway.
+    std::fs::write(home.join(".claude.json"), "not json").unwrap();
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "claudeish".into();
+    let err = sup.spawn(req).await.unwrap_err().to_string();
+    assert!(
+        err.contains("could not prepare the worker's harness"),
+        "{err}"
+    );
+    assert!(!err.contains("on its worker host"), "{err}");
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Failed);
+    assert!(worker.current.is_none());
+    assert!(worker.worktree.is_some());
+    assert!(pty.list().await.unwrap().is_empty());
+    // A later tick does not retry it.
+    sup.tick().await.unwrap();
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Failed);
+    // Once the state file is readable again, a relaunch starts normally.
+    std::fs::write(home.join(".claude.json"), "{}").unwrap();
+    sup.relaunch(&p, &t, Relaunch::default()).await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    assert_eq!(worker.current.unwrap().cause, Cause::Relaunch);
+    eventually("the brief after the relaunch", async || {
+        let g = sup.task(&p, &t).unwrap().1.current.unwrap();
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_local_prepare_recovery_with_a_busy_path_is_retried_not_failed() {
+    let env = Env::new();
+    let mut config = env.config();
+    // About the prepare, not the fast-exit guard.
+    config.fast_exit_after = std::time::Duration::from_millis(1);
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor_with(pty.clone(), config).await;
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "claudeish".into();
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    pty.kill(&g.session).await.unwrap();
+    // A directory where Claude Code's state file belongs: the prepare
+    // cannot write it right now, but that may pass. Recovery must not
+    // lose the worker over it.
+    let home = env.dir.path().join("agent-home");
+    std::fs::remove_file(home.join(".claude.json")).unwrap();
+    std::fs::create_dir(home.join(".claude.json")).unwrap();
+    sup.tick().await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    let current = worker.current.as_ref().unwrap();
+    assert_eq!(current.id, g.id, "no new generation");
+    assert!(current.exited.is_some());
+    // Once the path is clear, the next tick recovers it.
+    std::fs::remove_dir(home.join(".claude.json")).unwrap();
+    eventually("recovered once the path is clear", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.current.unwrap().id != g.id
+    })
+    .await;
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.unwrap().cause,
+        Cause::Recover
+    );
+}
+
+#[tokio::test]
+async fn a_prepare_that_never_passes_fails_the_task_after_its_tries() {
+    let env = Env::new();
+    let mut config = env.config();
+    // About the prepare, not the fast-exit guard.
+    config.fast_exit_after = std::time::Duration::from_millis(1);
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor_with(pty.clone(), config).await;
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "claudeish".into();
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    pty.kill(&g.session).await.unwrap();
+    // A directory where Claude Code's state file belongs, and it stays:
+    // the task says it is trying again, then fails with the cause.
+    let home = env.dir.path().join("agent-home");
+    std::fs::remove_file(home.join(".claude.json")).unwrap();
+    std::fs::create_dir(home.join(".claude.json")).unwrap();
+    for _ in 0..5 {
+        sup.tick().await.unwrap();
+        assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
+        assert_eq!(sup.task(&p, &t).unwrap().1.current.unwrap().id, g.id);
+    }
+    let events = env.log().read(Seq::ZERO, 1000).await.unwrap();
+    let retrying = events
+        .iter()
+        .filter_map(|ev| ev.decode::<SupervisorEvent>().ok())
+        .find_map(|e| match e {
+            SupervisorEvent::Warning {
+                reason, attempt, ..
+            } if attempt.is_some() => Some((reason, attempt)),
+            _ => None,
+        })
+        .expect("a retrying warning");
+    assert!(retrying.0.contains("Trying again"), "{:?}", retrying);
+    assert!(
+        retrying
+            .0
+            .contains("could not prepare the worker's harness"),
+        "{:?}",
+        retrying
+    );
+    assert_eq!(retrying.1, Some(1));
+    sup.tick().await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Failed);
+    assert_eq!(worker.current.unwrap().id, g.id, "no new generation");
+    let failed = env
+        .log()
+        .read(Seq::ZERO, 1000)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|ev| ev.decode::<TaskEvent>().ok())
+        .find_map(|e| match e {
+            TaskEvent::Failed { reason } => Some(reason),
+            _ => None,
+        })
+        .expect("a recorded failure");
+    assert!(
+        failed.contains("could not prepare the worker's harness"),
+        "{failed}"
+    );
+    assert!(failed.contains("after 5 tries"), "{failed}");
+}
+
+#[tokio::test]
+async fn a_bob_launch_warning_is_recorded_on_the_task() {
+    let env = Env::new();
+    let home = env.dir.path().join("agent-home");
+    let settings = home.join(".bob/settings/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    // No outside-workspace opt-in: Bob will stop to ask before writing
+    // its status file. That only loses convenience, so the worker
+    // starts — and the warning is on the task, not only in the log.
+    std::fs::write(&settings, r#"{"approval":{}}"#).unwrap();
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let mut req = env.request("t1");
+    req.assignment.harness = "bobish".into();
+    let w = sup.spawn(req).await.unwrap();
+    let g = w.current.clone().unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    let events = env.log().read(Seq::ZERO, 1000).await.unwrap();
+    let warning = events
+        .iter()
+        .filter_map(|ev| ev.decode::<SupervisorEvent>().ok())
+        .find_map(|e| match e {
+            SupervisorEvent::Warning {
+                generation, reason, ..
+            } if generation == g.id => Some(reason),
+            _ => None,
+        })
+        .expect("a recorded launch warning");
+    assert!(warning.contains("outside the worktree"), "{warning}");
+    assert!(
+        warning.contains("add an approval.permissionOptions entry"),
+        "{warning}"
+    );
+}
+
+#[tokio::test]
+async fn a_prepare_with_hooks_not_reaching_quarkd_still_launches() {
+    let env = Env::new();
+    let there = env.dir.path().join("there");
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("prepare-hooks-off"), "").unwrap();
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    assert_eq!(g.cause, Cause::Spawn);
+    eventually("the brief", async || {
+        std::fs::read_to_string(g.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_prepare_on_wake_fails_the_task_once() {
+    let env = Env::new();
+    let there = env.dir.path().join("there");
+    let sup = parking(&env, false).await.with_hosts(Arc::new(HereAsThere {
+        root: there.clone(),
+        reads: Arc::default(),
+    }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    std::fs::write(there.join("prepare-error"), "the host's harness is broken").unwrap();
+    // The steer wakes it, and the wake fails the task with the cause.
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Failed);
+    assert_eq!(worker.current.unwrap().id, first.id, "no new generation");
+    let events = env.log().read(Seq::ZERO, 1000).await.unwrap();
+    let failed = events
+        .iter()
+        .filter_map(|ev| ev.decode::<TaskEvent>().ok())
+        .find_map(|e| match e {
+            TaskEvent::Failed { reason } => Some(reason),
+            _ => None,
+        })
+        .expect("a recorded failure");
+    assert!(failed.contains("the host's harness is broken"), "{failed}");
+    // Further ticks do not retry the wake.
+    for _ in 0..3 {
+        sup.tick().await.unwrap();
+    }
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Failed);
+    assert_eq!(sup.task(&p, &t).unwrap().1.current.unwrap().id, first.id);
+    // Once the host prepares again, a relaunch starts the worker.
+    std::fs::remove_file(there.join("prepare-error")).unwrap();
+    sup.relaunch(&p, &t, Relaunch::default()).await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    assert_ne!(worker.current.unwrap().id, first.id);
+}
+
+#[tokio::test]
+async fn an_unreachable_prepare_on_recovery_is_retried_not_failed() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.fast_exit_after = std::time::Duration::from_millis(1);
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor_with(pty.clone(), config)
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    pty.kill(&g.session).await.unwrap();
+    std::fs::write(there.join("prepare-unreachable"), "").unwrap();
+    sup.tick().await.unwrap();
+    // The link dropped during prepare: no session, but the task is
+    // not failed — the host may answer again.
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    assert_eq!(worker.current.as_ref().unwrap().id, g.id);
+    assert!(worker.current.as_ref().unwrap().exited.is_some());
+    std::fs::remove_file(there.join("prepare-unreachable")).unwrap();
+    eventually("recovered once the host answers", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.current.unwrap().id != g.id
+    })
+    .await;
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    assert_eq!(worker.current.unwrap().cause, Cause::Recover);
+}
+
+#[tokio::test]
+async fn an_unreachable_prepare_on_wake_is_retried_not_failed() {
+    let env = Env::new();
+    let there = env.dir.path().join("there");
+    let sup = parking(&env, false).await.with_hosts(Arc::new(HereAsThere {
+        root: there.clone(),
+        reads: Arc::default(),
+    }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    std::fs::write(there.join("prepare-unreachable"), "").unwrap();
+    let err = sup.steer(&p, &t, "fix it").await.unwrap_err();
+    assert!(matches!(err, CoreError::Unreachable(_)), "{err}");
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::InReview);
+    assert!(worker.parked_since().is_some(), "still parked");
+    assert_eq!(worker.current.unwrap().id, first.id);
+    // Once the host answers, the next steer wakes it.
+    std::fs::remove_file(there.join("prepare-unreachable")).unwrap();
+    sup.steer(&p, &t, "fix it again").await.unwrap();
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::InReview);
+    let woken = worker.current.unwrap();
+    assert_ne!(woken.id, first.id);
+    assert_eq!(woken.cause, Cause::Wake);
+    assert!(woken.exited.is_none());
+}
+
+/// Keeps the files `artifact` lines name.
+#[derive(Default)]
+struct Keeper(std::sync::Mutex<Vec<(String, String)>>);
+
+#[async_trait::async_trait]
+impl quark_worker::ArtifactSink for Keeper {
+    async fn publish(
+        &self,
+        _: &ProjectId,
+        _: &TaskId,
+        _: quark_worker::ArtifactRequest,
+    ) -> quark_core::Result<String> {
+        unreachable!("only the MCP tool publishes through the sink")
+    }
+
+    async fn keep(
+        &self,
+        _: &ProjectId,
+        _: &TaskId,
+        _: Option<&quark_core::HostId>,
+        worktree: &std::path::Path,
+        path: &str,
+    ) -> quark_core::Result<()> {
+        let text = std::fs::read_to_string(worktree.join(path))
+            .map_err(|e| CoreError::Invalid(e.to_string()))?;
+        self.0.lock().unwrap().push((path.to_string(), text));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_artifact_line_keeps_its_file_before_done_gives_the_worktree_back() {
+    let env = Env::new();
+    // Ignored files do not hold a worktree back.
+    std::fs::write(env.repo.join(".git/info/exclude"), "out/\n").unwrap();
+    let keeper = Arc::new(Keeper::default());
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_artifacts(keeper.clone());
+    let (p, t) = ids("t1");
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    let (path, g) = (w.worktree.unwrap().path, w.current.unwrap());
+    std::fs::create_dir(path.join("out")).unwrap();
+    std::fs::write(path.join("out/plan.md"), "# Plan\n").unwrap();
+    std::fs::write(
+        g.dir.join("status"),
+        "artifact [path=out/plan.md]: The plan\ndone: wrote the plan\n",
+    )
+    .unwrap();
+    // One pass reads both lines and gives the worktree back.
+    assert_eq!(sup.tick().await.unwrap().released, 1);
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Done);
+    assert!(!path.exists());
+    assert_eq!(
+        *keeper.0.lock().unwrap(),
+        [("out/plan.md".to_string(), "# Plan\n".to_string())]
+    );
 }
 
 /// A supervisor that parks a waiting worker as soon as its screen settles.
@@ -1602,6 +3729,371 @@ async fn a_worker_waiting_in_review_is_parked_then_woken_by_a_message() {
     assert!(!received(&env, "t1", &woken.id).contains(&"Fix the parser.".to_string()));
 }
 
+/// A worker that resumes by session id is parked too: the id is still
+/// in the database, so waking it continues the same conversation.
+#[tokio::test]
+async fn a_session_id_worker_is_parked_then_woken_on_the_same_id() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let id = first.agent_session.clone().unwrap();
+    known.keep(&id);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    assert!(sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .unwrap()
+        .exited
+        .is_some());
+
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
+    assert_eq!(woken.model.as_deref(), Some("genesis/glimmer"));
+    eventually("the woken worker", async || {
+        received(&env, "t1", &woken.id).iter().any(|l| {
+            l.starts_with(&format!(
+                "args: --model genesis/glimmer --session {id} --prompt=You were stopped while you waited"
+            ))
+        })
+    })
+    .await;
+}
+
+/// Waking a parked worker whose session check cannot tell waits and
+/// asks again, keeping the waiting message undelivered until it wakes
+/// on the same id.
+#[tokio::test]
+async fn a_parked_worker_waits_for_a_cannot_tell_check_then_wakes_on_the_same_id() {
+    let env = Env::new();
+    let mut config = retry_config(&env, 60_000);
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let id = first.agent_session.clone().unwrap();
+    known.keep(&id);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    known.cannot_tell(true);
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().woken, 0);
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
+    known.cannot_tell(false);
+    assert_eq!(sup.tick().await.unwrap().woken, 1);
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
+    eventually("the waiting message, once", async || {
+        received(&env, "t1", &woken.id)
+            .iter()
+            .filter(|l| *l == "- fix the failing check")
+            .count()
+            == 1
+    })
+    .await;
+    assert_eq!(resume_unknown_count(&env).await, 0);
+}
+
+/// Waking a parked worker whose session check cannot tell for good
+/// starts fresh after the limit and says so once.
+#[tokio::test]
+async fn a_parked_worker_whose_check_cannot_tell_for_good_wakes_fresh() {
+    let env = Env::new();
+    let mut config = retry_config(&env, SHORT_WINDOW_MS);
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let id = first.agent_session.clone().unwrap();
+    known.keep(&id);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    known.cannot_tell(true);
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().woken, 0);
+    past_short_window().await;
+    for _ in 0..40 {
+        if sup.tick().await.unwrap().woken == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    assert_ne!(woken.agent_session.as_deref(), Some(id.as_str()));
+    eventually("the fresh wake", async || {
+        let got = received(&env, "t1", &woken.id);
+        got.iter()
+            .any(|l| l.contains("could not tell whether your previous conversation still exists"))
+            && got.iter().any(|l| l == "- fix the failing check")
+    })
+    .await;
+    assert_eq!(resume_unknown_count(&env).await, 1);
+}
+
+/// Opening a paused worker's terminal while its session check cannot
+/// tell records the opening in the pending check, so ticks carry it
+/// through with no further click: readable again resumes the same id,
+/// with the "wait for their message" note.
+#[tokio::test]
+async fn opening_a_paused_worker_while_locked_resumes_when_readable() {
+    let env = Env::new();
+    let mut config = retry_config(&env, 60_000);
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let id = first.agent_session.clone().unwrap();
+    known.keep(&id);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    known.cannot_tell(true);
+    assert!(!sup.wake_now(&p, &t).await.unwrap());
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
+    assert!(sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .resume_pending()
+        .is_some_and(|p| p.opened));
+    // No message waiting and the task in review: the tick still carries it.
+    known.cannot_tell(false);
+    assert_eq!(sup.tick().await.unwrap().woken, 1);
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
+    eventually("the opened worker", async || {
+        received(&env, "t1", &woken.id).iter().any(|l| {
+            l.contains("You were stopped while you waited")
+                && l.contains("A person opened your terminal: wait for their message")
+        })
+    })
+    .await;
+    assert_eq!(resume_unknown_count(&env).await, 0);
+}
+
+/// Opening a paused worker while locked for good starts fresh once,
+/// after the limit, still with the "wait for their message" note.
+#[tokio::test]
+async fn opening_a_paused_worker_while_locked_for_good_wakes_fresh_once() {
+    let env = Env::new();
+    let mut config = retry_config(&env, SHORT_WINDOW_MS);
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let id = first.agent_session.clone().unwrap();
+    known.keep(&id);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    known.cannot_tell(true);
+    assert!(!sup.wake_now(&p, &t).await.unwrap());
+    past_short_window().await;
+    for _ in 0..40 {
+        if sup.tick().await.unwrap().woken == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    assert_ne!(woken.agent_session.as_deref(), Some(id.as_str()));
+    eventually("the fresh opened worker", async || {
+        received(&env, "t1", &woken.id)
+            .iter()
+            .any(|l| l.contains("A person opened your terminal: wait for their message"))
+    })
+    .await;
+    assert_eq!(resume_unknown_count(&env).await, 1);
+}
+
+/// A pending check whose last ask is longer ago than the window
+/// (quarkd down, scaled here) starts the window again: several asks
+/// before fresh, never one stale "cannot tell".
+#[tokio::test]
+async fn a_stale_pending_check_starts_its_window_again() {
+    let env = Env::new();
+    let mut config = retry_config(&env, SHORT_WINDOW_MS);
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let id = first.agent_session.clone().unwrap();
+    known.keep(&id);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    known.cannot_tell(true);
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().woken, 0);
+    // Steer itself asks once, then the tick again.
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.resume_pending().unwrap().checks,
+        2
+    );
+    // Longer than the window since the last ask: the next tick restarts
+    // the window instead of starting fresh.
+    past_short_window().await;
+    assert_eq!(sup.tick().await.unwrap().woken, 0);
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.resume_pending().unwrap().checks,
+        1
+    );
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
+    // Several asks over a fresh window, then fresh.
+    past_short_window().await;
+    for _ in 0..40 {
+        if sup.tick().await.unwrap().woken == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_ne!(woken.agent_session.as_deref(), Some(id.as_str()));
+    assert_eq!(resume_unknown_count(&env).await, 1);
+}
+
+/// A pending check whose message is withdrawn is dropped; a new
+/// message later starts a full window again.
+#[tokio::test]
+async fn a_withdrawn_message_drops_the_pending_check() {
+    let env = Env::new();
+    let mut config = retry_config(&env, SHORT_WINDOW_MS);
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let id = first.agent_session.clone().unwrap();
+    known.keep(&id);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    known.cannot_tell(true);
+    let steer_id = sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().woken, 0);
+    assert!(sup.task(&p, &t).unwrap().1.resume_pending().is_some());
+    sup.withdraw(&p, &t, &steer_id).await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().woken, 0);
+    assert!(sup.task(&p, &t).unwrap().1.resume_pending().is_none());
+    // A new message much later gets a full window again, not the stale one.
+    past_short_window().await;
+    sup.steer(&p, &t, "try again").await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().woken, 0);
+    // Steer itself asks once, then the tick again: a fresh window, still
+    // parked, not fresh.
+    assert!(sup.task(&p, &t).unwrap().1.resume_pending().is_some());
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
+    known.cannot_tell(false);
+    assert_eq!(sup.tick().await.unwrap().woken, 1);
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
+    assert_eq!(resume_unknown_count(&env).await, 0);
+}
+
 #[tokio::test]
 async fn a_parked_worker_wakes_when_its_decision_is_answered() {
     let env = Env::new();
@@ -1616,7 +4108,7 @@ async fn a_parked_worker_wakes_when_its_decision_is_answered() {
     })
     .await;
 
-    sup.answer(&p, &t, "k1", "left").await.unwrap();
+    sup.answer(&p, &t, "k1", "left", "user").await.unwrap();
     let (record, w) = sup.task(&p, &t).unwrap();
     assert_eq!(record.state, TaskState::Running);
     let woken = w.current.unwrap();
@@ -1683,6 +4175,290 @@ async fn a_worker_on_a_worker_host_is_parked_and_resumed_there() {
     .await;
 }
 
+/// A session-id worker on a worker host resumes after a crash when the
+/// host's OpenCode database still holds its id.
+#[tokio::test]
+async fn a_session_id_worker_on_a_worker_host_resumes_after_a_crash() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = ses_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    let id = first.agent_session.clone().unwrap();
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("opencode-sessions"), format!("{id}\n")).unwrap();
+    pty.kill(&first.session).await.unwrap();
+    eventually("recovered", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.current.unwrap().id != first.id
+    })
+    .await;
+    let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(new.cause, Cause::Recover);
+    assert_eq!(new.agent_session.as_deref(), Some(id.as_str()));
+    eventually("resumed there", async || {
+        std::fs::read_to_string(new.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.starts_with(&format!(
+                "args: --model genesis/glimmer --session {id} --prompt=Your previous session ended. This is the same conversation, resumed"
+            )))
+    })
+    .await;
+}
+
+/// Without proof the id is still there — gone, or an older relay — a
+/// session-id worker on a worker host starts a new conversation under a
+/// new id at once, never the old one. "Cannot tell" (a locked database,
+/// a link lost mid-check) is retried first; see the tests below.
+#[tokio::test]
+async fn a_session_id_worker_on_a_worker_host_starts_fresh_without_proof() {
+    for marker in ["opencode-sessions", "session-old"] {
+        let env = Env::new();
+        let pty = Arc::new(PtySupervisor::new());
+        let there = env.dir.path().join("there");
+        let sup = env
+            .supervisor(pty.clone())
+            .await
+            .with_hosts(Arc::new(HereAsThere {
+                root: there.clone(),
+                reads: Arc::default(),
+            }));
+        let (p, t) = ids("t1");
+        let mut req = ses_request(&env, "t1");
+        req.assignment.host = Some(quark_core::HostId::from("m1"));
+        let first = sup.spawn(req).await.unwrap().current.unwrap();
+        let id = first.agent_session.clone().unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        // `opencode-sessions` holds some other id, not this one's.
+        std::fs::write(there.join(marker), "ses_other\n").unwrap();
+        pty.kill(&first.session).await.unwrap();
+        eventually("recovered", async || {
+            sup.tick().await.unwrap();
+            sup.task(&p, &t).unwrap().1.current.unwrap().id != first.id
+        })
+        .await;
+        let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+        assert_eq!(new.cause, Cause::Recover, "{marker}");
+        let new_id = new.agent_session.clone().unwrap();
+        assert_ne!(new_id, id, "{marker}");
+        assert!(new_id.starts_with("ses_"), "{marker}");
+        eventually("a new conversation there", async || {
+            std::fs::read_to_string(new.dir.join("received"))
+                .unwrap_or_default()
+                .lines()
+                .any(|l| l.contains(&format!("--session {new_id}")))
+        })
+        .await;
+    }
+}
+
+/// On a worker host, a "cannot tell" that clears resumes the same id.
+#[tokio::test]
+async fn a_session_id_worker_on_a_worker_host_waits_for_a_cannot_tell_check() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor_with(pty.clone(), retry_config(&env, 60_000))
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = ses_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    let id = first.agent_session.clone().unwrap();
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("session-unknown"), "").unwrap();
+    pty.kill(&first.session).await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().recovered, 0);
+    assert_eq!(sup.task(&p, &t).unwrap().1.current.unwrap().id, first.id);
+    std::fs::remove_file(there.join("session-unknown")).unwrap();
+    std::fs::write(there.join("opencode-sessions"), format!("{id}\n")).unwrap();
+    assert_eq!(sup.tick().await.unwrap().recovered, 1);
+    let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(new.cause, Cause::Recover);
+    assert_eq!(new.agent_session.as_deref(), Some(id.as_str()));
+    assert_eq!(resume_unknown_count(&env).await, 0);
+}
+
+/// On a worker host, a "cannot tell" that does not clear — a locked
+/// database or a link lost mid-check — starts fresh after the limit
+/// and says so once.
+#[tokio::test]
+async fn a_session_id_worker_on_a_worker_host_starts_fresh_after_a_cannot_tell_window() {
+    for marker in ["session-unknown", "session-lost"] {
+        let env = Env::new();
+        let pty = Arc::new(PtySupervisor::new());
+        let there = env.dir.path().join("there");
+        let sup = env
+            .supervisor_with(pty.clone(), retry_config(&env, SHORT_WINDOW_MS))
+            .await
+            .with_hosts(Arc::new(HereAsThere {
+                root: there.clone(),
+                reads: Arc::default(),
+            }));
+        let (p, t) = ids("t1");
+        let mut req = ses_request(&env, "t1");
+        req.assignment.host = Some(quark_core::HostId::from("m1"));
+        let first = sup.spawn(req).await.unwrap().current.unwrap();
+        let id = first.agent_session.clone().unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        std::fs::write(there.join(marker), "").unwrap();
+        pty.kill(&first.session).await.unwrap();
+        assert_eq!(sup.tick().await.unwrap().recovered, 0, "{marker}");
+        past_short_window().await;
+        for _ in 0..40 {
+            if sup.tick().await.unwrap().recovered == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        }
+        let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+        assert_ne!(new.agent_session.as_deref(), Some(id.as_str()), "{marker}");
+        eventually("the fresh worker", async || {
+            std::fs::read_to_string(new.dir.join("received"))
+                .unwrap_or_default()
+                .contains("could not tell whether your previous conversation still exists")
+        })
+        .await;
+        assert_eq!(resume_unknown_count(&env).await, 1, "{marker}");
+    }
+}
+
+/// A session-id worker on a worker host is parked only when the host
+/// proves its id is still there, and wakes on the same id.
+#[tokio::test]
+async fn a_session_id_worker_on_a_worker_host_is_parked_when_proven() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = ses_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    let id = first.agent_session.clone().unwrap();
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("opencode-sessions"), format!("{id}\n")).unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
+    eventually("woken on the same id", async || {
+        std::fs::read_to_string(woken.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.starts_with(&format!(
+                "args: --model genesis/glimmer --session {id} --prompt=You were stopped while you waited"
+            )))
+    })
+    .await;
+}
+
+/// Without proof, a session-id worker on a worker host is never parked:
+/// it would wake without its conversation.
+#[tokio::test]
+async fn a_session_id_worker_on_a_worker_host_is_not_parked_without_proof() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = ses_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("session-unknown"), "").unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    for _ in 0..3 {
+        assert_eq!(sup.tick().await.unwrap().parked, 0);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let w = sup.task(&p, &t).unwrap().1;
+    assert!(w.parked_since().is_none());
+    assert_eq!(w.current.unwrap().id, g.id);
+}
+
+/// Waking a parked worker on a worker host whose check cannot tell
+/// waits and asks again, then wakes on the same id.
+#[tokio::test]
+async fn a_parked_worker_on_a_worker_host_waits_for_a_cannot_tell_check() {
+    let env = Env::new();
+    let mut config = retry_config(&env, 60_000);
+    config.park_after = Some(std::time::Duration::ZERO);
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = ses_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    let id = first.agent_session.clone().unwrap();
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("opencode-sessions"), format!("{id}\n")).unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    std::fs::write(there.join("session-unknown"), "").unwrap();
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().woken, 0);
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
+    std::fs::remove_file(there.join("session-unknown")).unwrap();
+    assert_eq!(sup.tick().await.unwrap().woken, 1);
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
+    assert_eq!(resume_unknown_count(&env).await, 0);
+}
+
 #[tokio::test]
 async fn a_parked_worker_whose_host_lost_its_worktree_wakes_in_it_restored() {
     let env = Env::new();
@@ -1703,6 +4479,7 @@ async fn a_parked_worker_whose_host_lost_its_worktree_wakes_in_it_restored() {
     .await;
     // The host is replaced while the worker is parked: its clone is gone.
     std::fs::remove_dir_all(&wt).unwrap();
+    std::fs::write(there.join("conversations-lost"), "").unwrap();
     sup.steer(&p, &t, "fix the conflict").await.unwrap();
     assert!(
         wt.is_dir(),
@@ -1713,6 +4490,7 @@ async fn a_parked_worker_whose_host_lost_its_worktree_wakes_in_it_restored() {
     eventually("woken in its worktree", async || {
         let got = std::fs::read_to_string(woken.dir.join("received")).unwrap_or_default();
         got.lines().any(|l| l == "- fix the conflict")
+            && got.lines().any(|l| l == "args: --continue")
     })
     .await;
     for _ in 0..3 {
@@ -1721,6 +4499,83 @@ async fn a_parked_worker_whose_host_lost_its_worktree_wakes_in_it_restored() {
     let (record, w) = sup.task(&p, &t).unwrap();
     assert_eq!(record.state, TaskState::InReview);
     assert!(w.current.unwrap().exited.is_none(), "still running");
+}
+
+#[tokio::test]
+async fn losing_its_host_again_and_again_does_not_fail_a_worker() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let lost = env.dir.path().join("there/conversations-lost");
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: env.dir.path().join("there"),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let wt = sup.spawn(req).await.unwrap().worktree.unwrap().path;
+    // More often than a worker that ends by itself is started again.
+    for n in 1..=4 {
+        let g = sup.task(&p, &t).unwrap().1.current.unwrap();
+        pty.kill(&g.session).await.unwrap();
+        std::fs::remove_dir_all(&wt).unwrap();
+        std::fs::write(&lost, "").unwrap();
+        std::fs::write(lost.with_file_name("asleep"), "").unwrap();
+        eventually("relaunched", async || {
+            sup.tick().await.unwrap();
+            sup.task(&p, &t).unwrap().1.current.unwrap().id != g.id
+        })
+        .await;
+        let (record, w) = sup.task(&p, &t).unwrap();
+        assert_eq!(record.state, TaskState::Running);
+        assert_eq!((w.host_losses, w.recoveries), (n, 0));
+        assert!(wt.is_dir(), "its worktree is taken again");
+        assert!(!lost.exists(), "its conversation is put back");
+        let g = w.current.unwrap();
+        eventually("resumed", async || {
+            std::fs::read_to_string(g.dir.join("received"))
+                .unwrap_or_default()
+                .lines()
+                .any(|l| l == "args: --continue")
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_worker_in_review_lost_with_its_host_is_woken_by_a_message() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: env.dir.path().join("there"),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    pty.kill(&first.session).await.unwrap();
+    eventually("parked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    sup.steer(&p, &t, "fix the conflict").await.unwrap();
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_ne!(woken.id, first.id);
+    assert_eq!(woken.cause, Cause::Wake);
 }
 
 #[tokio::test]
@@ -1745,6 +4600,1064 @@ async fn opening_a_parked_workers_terminal_wakes_it_to_wait() {
         received(&env, "t1", &woken.id)
             .iter()
             .any(|l| l.contains("A person opened your terminal: wait for their message"))
+    })
+    .await;
+}
+
+/// A forge slow enough that the task is cancelled while it is asked.
+#[derive(Default)]
+struct CancelsMeanwhile(std::sync::OnceLock<std::sync::Weak<quark_supervisor::Supervisor>>);
+
+#[async_trait::async_trait]
+impl quark_supervisor::PullRequestLookup for CancelsMeanwhile {
+    async fn claimed(
+        &self,
+        _: &quark_supervisor::TaskWork,
+        _: &str,
+    ) -> quark_core::Result<quark_supervisor::Claimed> {
+        let (p, t) = ids("t1");
+        let sup = self.0.get().unwrap().upgrade().unwrap();
+        sup.cancel(&p, &t).await?;
+        Ok(quark_supervisor::Claimed::Missing)
+    }
+
+    async fn by_branch(&self, _: &quark_supervisor::TaskWork) -> quark_core::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn a_task_cancelled_while_its_pull_request_is_looked_up_stays_cancelled() {
+    let env = Env::new();
+    let origin = "https://github.com/o/r";
+    git(&env.repo, &["remote", "add", "origin", origin]);
+    let lookup = Arc::new(CancelsMeanwhile::default());
+    let sup = Arc::new(
+        env.supervisor(Arc::new(PtySupervisor::new()))
+            .await
+            .with_pull_request_lookup(lookup.clone()),
+    );
+    lookup.0.set(Arc::downgrade(&sup)).unwrap();
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    std::fs::write(g.dir.join("status"), "done: PR #100\n").unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Cancelled);
+}
+
+/// A worker host that is out of reach until it is woken, if it ever is, and
+/// its sessions as a backend that serves several hosts reports them: listed
+/// as last seen, and [`SessionBackend::unknown`].
+struct Sleepy {
+    there: HereAsThere,
+    pty: Arc<PtySupervisor>,
+    up: std::sync::atomic::AtomicBool,
+    wakes: std::sync::atomic::AtomicBool,
+}
+
+impl Sleepy {
+    fn is_up(&self) -> bool {
+        self.up.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn set(&self, up: bool, wakes: bool) {
+        self.up.store(up, std::sync::atomic::Ordering::SeqCst);
+        self.wakes.store(wakes, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn reach(&self) -> quark_core::Result<&PtySupervisor> {
+        match self.is_up() {
+            true => Ok(&self.pty),
+            false => Err(CoreError::Backend("worker host m1 is not connected".into())),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl quark_supervisor::WorkerHosts for Sleepy {
+    fn wake(&self, _: &quark_core::HostId) {
+        if self.wakes.load(std::sync::atomic::Ordering::SeqCst) {
+            self.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn connected(&self, host: &quark_core::HostId) -> Option<Arc<dyn quark_supervisor::HostPlace>> {
+        self.is_up().then(|| self.there.connected(host)).flatten()
+    }
+
+    async fn ready(
+        &self,
+        host: &quark_core::HostId,
+    ) -> quark_core::Result<Arc<dyn quark_supervisor::HostPlace>> {
+        self.wake(host);
+        self.reach()?;
+        self.there.ready(host).await
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionBackend for Sleepy {
+    fn name(&self) -> &'static str {
+        self.pty.name()
+    }
+
+    async fn create(
+        &self,
+        spec: &SessionSpec,
+    ) -> quark_core::Result<quark_core::session::SessionInfo> {
+        self.reach()?.create(spec).await
+    }
+
+    async fn attach(
+        &self,
+        id: &quark_core::session::SessionId,
+    ) -> quark_core::Result<Box<dyn quark_core::session::OutputStream>> {
+        self.reach()?.attach(id).await
+    }
+
+    async fn input(
+        &self,
+        id: &quark_core::session::SessionId,
+        bytes: &[u8],
+    ) -> quark_core::Result<()> {
+        self.reach()?.input(id, bytes).await
+    }
+
+    async fn resize(
+        &self,
+        id: &quark_core::session::SessionId,
+        size: quark_core::session::TermSize,
+    ) -> quark_core::Result<()> {
+        self.reach()?.resize(id, size).await
+    }
+
+    async fn snapshot(
+        &self,
+        id: &quark_core::session::SessionId,
+    ) -> quark_core::Result<quark_core::session::Snapshot> {
+        self.reach()?.snapshot(id).await
+    }
+
+    async fn kill(&self, id: &quark_core::session::SessionId) -> quark_core::Result<()> {
+        self.reach()?.kill(id).await
+    }
+
+    fn unknown(&self, _: &quark_core::session::SessionId) -> bool {
+        !self.is_up()
+    }
+
+    async fn list(&self) -> quark_core::Result<Vec<quark_core::session::SessionInfo>> {
+        self.pty.list().await
+    }
+}
+
+/// A supervisor with worker t1 on host m1, which has just gone to sleep.
+async fn asleep(env: &Env) -> (quark_supervisor::Supervisor, Arc<Sleepy>) {
+    let host = Arc::new(Sleepy {
+        there: HereAsThere {
+            root: env.dir.path().join("there"),
+            reads: Arc::default(),
+        },
+        pty: Arc::new(PtySupervisor::new()),
+        up: true.into(),
+        wakes: true.into(),
+    });
+    let sup = env.supervisor(host.clone()).await.with_hosts(host.clone());
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    sup.spawn(req).await.unwrap();
+    host.set(false, false);
+    (sup, host)
+}
+
+#[tokio::test]
+async fn a_worker_on_a_sleeping_host_is_cancelled_at_once_and_stopped_when_it_wakes() {
+    let env = Env::new();
+    let (sup, host) = asleep(&env).await;
+    let (p, t) = ids("t1");
+    sup.cancel(&p, &t).await.unwrap();
+    // Again, as a person would who still sees it.
+    sup.cancel(&p, &t).await.unwrap();
+    sup.tick().await.unwrap();
+    let (record, w) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Cancelled);
+    assert!(w.current.unwrap().exited.is_none(), "not stopped yet");
+
+    host.set(true, true);
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    assert!(w.current.unwrap().exited.is_some());
+    assert!(w.worktree.unwrap().path.exists(), "its worktree is kept");
+    assert!(host.pty.list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn clearing_a_worker_on_a_sleeping_host_wakes_it_and_checks_its_work() {
+    let env = Env::new();
+    let (sup, host) = asleep(&env).await;
+    let (p, t) = ids("t1");
+    let wt = sup.task(&p, &t).unwrap().1.worktree.unwrap().path;
+    std::fs::write(wt.join("unsaved.txt"), "work").unwrap();
+    sup.cancel(&p, &t).await.unwrap();
+
+    // It does not wake: nothing is given back unchecked.
+    assert!(matches!(
+        sup.teardown(&p, &t).await,
+        Err(CoreError::Unreachable(_))
+    ));
+    assert!(!sup.task(&p, &t).unwrap().1.is_released());
+
+    // It wakes: the work there keeps the worktree.
+    host.set(false, true);
+    assert!(matches!(
+        sup.teardown(&p, &t).await.unwrap(),
+        ReturnOutcome::Kept { work } if work.uncommitted
+    ));
+    assert!(wt.join("unsaved.txt").exists());
+
+    // Asleep again, with the work saved elsewhere: given back.
+    std::fs::remove_file(wt.join("unsaved.txt")).unwrap();
+    host.set(false, true);
+    assert_eq!(sup.teardown(&p, &t).await.unwrap(), ReturnOutcome::Returned);
+    assert!(!wt.exists());
+}
+
+#[tokio::test]
+async fn discarding_a_worker_on_a_host_that_never_wakes_lets_go_of_it() {
+    let env = Env::new();
+    let (sup, host) = asleep(&env).await;
+    let (p, t) = ids("t1");
+    sup.cancel(&p, &t).await.unwrap();
+    assert_eq!(
+        sup.discard_teardown(&p, &t).await.unwrap(),
+        ReturnOutcome::Returned
+    );
+    assert!(sup.task(&p, &t).unwrap().1.is_released());
+    // Back after all: the agent left there is stopped.
+    host.set(true, true);
+    sup.tick().await.unwrap();
+    assert!(host.pty.list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_message_wakes_the_sleeping_host_of_its_worker() {
+    let env = Env::new();
+    let (sup, host) = asleep(&env).await;
+    let (p, t) = ids("t1");
+    let _ = sup.steer(&p, &t, "carry on").await;
+    host.set(false, true);
+    sup.tick().await.unwrap();
+    assert!(host.is_up(), "the message woke it");
+    eventually("the message delivered", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.undelivered().next().is_none()
+    })
+    .await;
+}
+
+/// Finish `task` with `trigger` (a `finish*` or `none*` line), then end its
+/// session, leaving the task done with the generation exited.
+async fn finish_and_end(
+    _env: &Env,
+    sup: &quark_supervisor::Supervisor,
+    pty: &PtySupervisor,
+    task: &str,
+    trigger: &str,
+) {
+    let (p, t) = ids(task);
+    sup.steer(&p, &t, trigger).await.unwrap();
+    eventually("done", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Done
+    })
+    .await;
+    let g = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
+    let _ = pty.kill(&g.session).await;
+    eventually("exited", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .unwrap()
+            .exited
+            .is_some()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_message_to_a_finished_worker_restarts_it_resumed() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    sup.steer(&p, &t, "none meant").await.unwrap();
+    // The first supervisor is dropped so the restart runs with a
+    // conversation probe that finds one.
+    drop(sup);
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_conversations(Arc::new(Logged));
+    finish_and_end(&env, &sup, &pty, "t1", "none meant again").await;
+    let before = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
+    sup.steer(&p, &t, "one more thing").await.unwrap();
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    let new = worker.current.clone().unwrap();
+    assert_ne!(new.id, before.id);
+    assert_eq!(new.cause, Cause::Relaunch);
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
+    eventually("the resumed worker", async || {
+        let got = received(&env, "t1", &new.id);
+        got.contains(&"args: --continue".to_string()) && got.iter().any(|l| l == "- one more thing")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_message_to_a_finished_worker_starts_fresh_without_a_conversation() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    finish_and_end(&env, &sup, &pty, "t1", "none meant").await;
+    let before = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
+    sup.steer(&p, &t, "start again").await.unwrap();
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    let new = worker.current.clone().unwrap();
+    assert_ne!(new.id, before.id);
+    eventually("the fresh worker", async || {
+        let got = received(&env, "t1", &new.id);
+        got.iter().any(|l| l.contains("same worktree"))
+            && got.iter().any(|l| l == "Fix the parser.")
+            && got.iter().any(|l| l == "- start again")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_message_to_a_finished_worker_whose_worktree_is_gone_is_refused() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    // No commit: the worktree lands and is given back on the next tick.
+    finish_and_end(&env, &sup, &pty, "t1", "finish it").await;
+    let before = sup.task(&p, &t).unwrap().1.steers.len();
+    let err = sup.steer(&p, &t, "one more thing").await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Refused(ref m) if m.contains("worktree")),
+        "{err}"
+    );
+    assert_eq!(sup.task(&p, &t).unwrap().1.steers.len(), before);
+}
+
+#[tokio::test]
+async fn a_message_to_a_finished_worker_at_the_worker_limit_is_refused() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let mut config = env.config();
+    config.max_workers = Some(1);
+    let sup = env.supervisor_with(pty.clone(), config).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    finish_and_end(&env, &sup, &pty, "t1", "none meant").await;
+    sup.spawn(env.request("t2")).await.unwrap();
+    let err = sup.steer(&p, &t, "one more thing").await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Refused(ref m) if m.contains("no room")),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn relaunch_restarts_a_finished_task() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    finish_and_end(&env, &sup, &pty, "t1", "none meant").await;
+    let before = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
+    let new = sup
+        .relaunch(&p, &t, quark_supervisor::Relaunch::default())
+        .await
+        .unwrap();
+    assert_ne!(new.id, before.id);
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
+}
+
+#[tokio::test]
+async fn done_with_unpushed_commits_is_asked_to_push_once_then_fails() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    sup.steer(&p, &t, "finish it").await.unwrap();
+    eventually("asked to push", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l.contains("on no remote"))
+    })
+    .await;
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
+    sup.steer(&p, &t, "finish it again").await.unwrap();
+    eventually("failed plainly", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Failed
+    })
+    .await;
+    let (record, _) = sup.task(&p, &t).unwrap();
+    assert_eq!(
+        record.state,
+        TaskState::Failed,
+        "a task that stays unpushed is not marked done"
+    );
+}
+
+/// A supervisor with one worker host, `m1`, rooted at `there`.
+async fn host_supervisor(
+    env: &Env,
+    pty: &Arc<PtySupervisor>,
+    there: std::path::PathBuf,
+) -> Supervisor {
+    env.supervisor(pty.clone())
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there,
+            reads: Arc::default(),
+        }))
+}
+
+fn host_request(env: &Env, task: &str) -> quark_supervisor::SpawnRequest {
+    let mut req = env.request(task);
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    req
+}
+
+#[tokio::test]
+async fn done_on_a_worker_host_with_unpushed_commits_is_asked_then_fails() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = host_supervisor(&env, &pty, there).await;
+    let (p, t) = ids("t1");
+    let g = sup
+        .spawn(host_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    sup.steer(&p, &t, "finish it").await.unwrap();
+    eventually("asked to push", async || {
+        sup.tick().await.unwrap();
+        std::fs::read_to_string(g.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+            .iter()
+            .any(|l| l.contains("on no remote"))
+    })
+    .await;
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
+    sup.steer(&p, &t, "finish it again").await.unwrap();
+    eventually("failed plainly", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Failed
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn done_on_a_worker_host_finishes_once_the_commit_is_pushed() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = host_supervisor(&env, &pty, there).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
+    let wt = w.worktree.clone().unwrap();
+    let g = w.current.clone().unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    sup.steer(&p, &t, "finish it").await.unwrap();
+    eventually("asked to push", async || {
+        sup.tick().await.unwrap();
+        std::fs::read_to_string(g.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+            .iter()
+            .any(|l| l.contains("on no remote"))
+    })
+    .await;
+    // The worker pushes: a bare remote, then the branch with upstream.
+    let bare = env.dir.path().join("remote.git");
+    git(
+        env.dir.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(
+        &env.repo,
+        &["remote", "add", "origin", bare.to_str().unwrap()],
+    );
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+    git(&wt.path, &["push", "-q", "-u", "origin", "quark/t1"]);
+    sup.steer(&p, &t, "finish it again").await.unwrap();
+    eventually("done", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Done
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn done_on_a_worker_host_finishes_when_the_check_cannot_be_made() {
+    for marker in [
+        "unpushed-old",
+        "unpushed-lost",
+        "unpushed-timeout",
+        "unpushed-unknown",
+    ] {
+        let env = Env::new();
+        let pty = Arc::new(PtySupervisor::new());
+        let there = env.dir.path().join("there");
+        std::fs::create_dir_all(&there).unwrap();
+        std::fs::write(there.join(marker), "").unwrap();
+        let sup = host_supervisor(&env, &pty, there).await;
+        let (p, t) = ids("t1");
+        sup.spawn(host_request(&env, "t1")).await.unwrap();
+        sup.steer(&p, &t, "commit it").await.unwrap();
+        sup.steer(&p, &t, "finish it").await.unwrap();
+        eventually("done despite the unmade check", async || {
+            sup.tick().await.unwrap();
+            sup.task(&p, &t).unwrap().0.state == TaskState::Done
+        })
+        .await;
+        // The done report says the check was not made, once.
+        let said = env
+            .log()
+            .read(quark_core::Seq::ZERO, 1000)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| e.decode::<quark_core::worker::WorkerEnvelope>().ok())
+            .filter(|e| {
+                matches!(&e.message, quark_core::worker::WorkerMessage::Report { note, .. }
+                    if note.contains("could not check for unpushed commits"))
+            })
+            .count();
+        assert_eq!(said, 1, "marker {marker}");
+    }
+}
+
+#[tokio::test]
+async fn local_work_on_a_worker_host_asks_the_host_and_errors_when_it_cannot() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = host_supervisor(&env, &pty, there.clone()).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
+    let wt = w.worktree.clone().unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    eventually("a commit", async || {
+        sup.tick().await.unwrap();
+        git(&wt.path, &["rev-list", "--count", "main..HEAD"]).trim() == "1"
+    })
+    .await;
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    let head = git(&env.repo, &["rev-parse", "main"]).trim().to_string();
+    let work = sup
+        .local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.commits, vec!["x".to_string()], "{work:?}");
+    // Connected but unaskable is None, never the kept answer: the
+    // worker may have committed since it was asked.
+    std::fs::write(there.join("localwork-old"), "").unwrap();
+    assert_eq!(
+        sup.local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    std::fs::remove_file(there.join("localwork-old")).unwrap();
+    std::fs::write(there.join("localwork-lost"), "").unwrap();
+    assert_eq!(
+        sup.local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    std::fs::remove_file(there.join("localwork-lost")).unwrap();
+    // Asleep, a kept answer with commits still holds; another head
+    // has none.
+    std::fs::write(there.join("asleep"), "").unwrap();
+    let work = sup
+        .local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.commits, vec!["x".to_string()]);
+    let other = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_eq!(
+        sup.local_work_on_host(
+            &worker,
+            &other,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    // A kept clean answer asked while the worker was still running
+    // is not trusted while asleep: it may have committed since.
+    std::fs::remove_file(there.join("asleep")).unwrap();
+    let clean = sup
+        .local_work_on_host(
+            &worker,
+            &other,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(clean.commits.is_empty(), "{clean:?}");
+    std::fs::write(there.join("asleep"), "").unwrap();
+    assert_eq!(
+        sup.local_work_on_host(
+            &worker,
+            &other,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    // In review, the turn is over: a clean answer asked then is
+    // trusted while asleep.
+    std::fs::remove_file(there.join("asleep")).unwrap();
+    sup.steer(&p, &t, "ship").await.unwrap();
+    eventually("in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    let clean = sup
+        .local_work_on_host(
+            &worker,
+            &other,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(clean.commits.is_empty(), "{clean:?}");
+    std::fs::write(there.join("asleep"), "").unwrap();
+    let clean = sup
+        .local_work_on_host(
+            &worker,
+            &other,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(clean.commits.is_empty(), "{clean:?}");
+    // A steer drops kept answers.
+    std::fs::remove_file(there.join("asleep")).unwrap();
+    sup.steer(&p, &t, "check again").await.unwrap();
+    std::fs::write(there.join("asleep"), "").unwrap();
+    assert_eq!(
+        sup.local_work_on_host(
+            &worker,
+            &other,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn warm_asks_only_after_the_turn_and_trusts_it_while_asleep() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = host_supervisor(&env, &pty, there.clone()).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
+    let wt = w.worktree.clone().unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    eventually("a commit", async || {
+        sup.tick().await.unwrap();
+        git(&wt.path, &["rev-list", "--count", "main..HEAD"]).trim() == "1"
+    })
+    .await;
+    let head = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
+    // During the turn (still Running): no ask, nothing kept.
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(
+        sup.warm_host_local_work(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    // Push, so the done check sees nothing unpushed.
+    let bare = env.dir.path().join("remote.git");
+    git(
+        env.dir.path(),
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
+    git(
+        &env.repo,
+        &["remote", "add", "origin", bare.to_str().unwrap()],
+    );
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+    git(&wt.path, &["push", "-q", "-u", "origin", "quark/t1"]);
+    // Done: the turn is over, so the refresh asks and keeps a
+    // trusted clean answer for this head.
+    sup.steer(&p, &t, "finish it").await.unwrap();
+    eventually("done", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Done
+    })
+    .await;
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    let work = sup
+        .warm_host_local_work(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(work.commits.is_empty(), "{work:?}");
+    // Asleep: the trusted answer still stands.
+    std::fs::write(there.join("asleep"), "").unwrap();
+    let work = sup
+        .local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(work.commits.is_empty(), "{work:?}");
+    // A second refresh while asleep asks nothing and keeps it.
+    assert_eq!(
+        sup.warm_host_local_work(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    let work = sup
+        .local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(work.commits.is_empty(), "{work:?}");
+}
+
+#[tokio::test]
+async fn a_steer_drops_the_answer_and_the_refresh_asks_again() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = host_supervisor(&env, &pty, there.clone()).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
+    let wt = w.worktree.clone().unwrap();
+    let head = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
+    sup.steer(&p, &t, "ship").await.unwrap();
+    eventually("in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    assert!(sup
+        .warm_host_local_work(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap()
+        .is_some());
+    // A steer drops the kept answer: asleep, nothing is trusted.
+    sup.steer(&p, &t, "check again").await.unwrap();
+    std::fs::write(there.join("asleep"), "").unwrap();
+    assert_eq!(
+        sup.local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    // Awake and the turn ended: the refresh asks again.
+    std::fs::remove_file(there.join("asleep")).unwrap();
+    sup.steer(&p, &t, "/exit").await.unwrap();
+    eventually("the generation ended, so the turn is over", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some())
+    })
+    .await;
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    assert!(sup
+        .warm_host_local_work(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap()
+        .is_some());
+    std::fs::write(there.join("asleep"), "").unwrap();
+    let work = sup
+        .local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(work.commits.is_empty(), "{work:?}");
+}
+
+#[tokio::test]
+async fn a_host_that_never_answers_is_not_asked_ahead_again_for_a_while() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("localwork-lost"), "").unwrap();
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .warm_backoff_after(std::time::Duration::from_millis(200))
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
+    let wt = w.worktree.clone().unwrap();
+    let head = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
+    sup.steer(&p, &t, "ship").await.unwrap();
+    eventually("in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    // Asked ahead once, and the host gave no answer.
+    assert_eq!(
+        sup.warm_host_local_work(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    // The host answers now, but the backoff holds the next ask
+    // ahead, so the next pass does not wait for it.
+    std::fs::remove_file(there.join("localwork-lost")).unwrap();
+    assert_eq!(
+        sup.warm_host_local_work(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    // The merge check itself still asks.
+    let work = sup
+        .local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(work.commits.is_empty(), "{work:?}");
+    // After the backoff, asking ahead works again.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert!(sup
+        .warm_host_local_work(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn a_steer_during_the_ask_is_not_stored_as_trusted() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("localwork-slow"), "").unwrap();
+    let sup = host_supervisor(&env, &pty, there.clone()).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
+    let wt = w.worktree.clone().unwrap();
+    let head = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
+    sup.steer(&p, &t, "ship").await.unwrap();
+    eventually("in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    let (_, worker) = sup.task(&p, &t).unwrap();
+    // The ask takes 300 ms on the slow host; steer inside it.
+    let query = quark_worktree::checks::LocalWorkQuery::default();
+    let warm = sup.warm_host_local_work(&worker, &head, &query);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    sup.steer(&p, &t, "one more thing").await.unwrap();
+    assert!(warm.await.unwrap().is_some());
+    // Asleep, the answer stored during the steer is not trusted.
+    std::fs::write(there.join("asleep"), "").unwrap();
+    assert_eq!(
+        sup.local_work_on_host(
+            &worker,
+            &head,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn done_with_no_pull_request_meant_finishes_normally() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    sup.steer(&p, &t, "none meant").await.unwrap();
+    eventually("done", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Done
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_message_to_a_merged_task_is_refused() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.complete(&p, &t).await.unwrap();
+    let err = sup
+        .steer(&p, &t, "a late review comment")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Refused(ref m) if m.contains("landed")),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn relaunch_of_a_done_task_onto_another_harness_starts_fresh() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    finish_and_end(&env, &sup, &pty, "t1", "none meant").await;
+    let new = sup
+        .relaunch(
+            &p,
+            &t,
+            quark_supervisor::Relaunch {
+                harness: Some("plain".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(new.harness, "plain");
+    eventually("the fresh worker", async || {
+        let got = received(&env, "t1", &new.id);
+        got.iter().any(|l| l == "Fix the parser.") && !got.iter().any(|l| l.contains("--continue"))
     })
     .await;
 }

@@ -17,7 +17,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt;
-use quark_systems::{TaskKind, TaskState};
+use quark_systems::{MemoryChange, MemoryEvidence, MemorySource, TaskKind, TaskState};
 use quarkd::api::{self, AppState};
 use quarkd::beads::Beads;
 use quarkd::chat::RecordingInput;
@@ -25,7 +25,7 @@ use quarkd::engine::{EngineTask, FleetSnapshot, Hold, StatusEntry, StubEngine, S
 use quarkd::harness::HarnessRegistry;
 use quarkd::projector::Projector;
 use quarkd::provision::Layout;
-use quarkd::store::Store;
+use quarkd::store::{NewProposal, Store};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -42,16 +42,7 @@ struct Harness {
 impl Drop for Harness {
     /// Server mode leaves a Dolt sql-server running for the database.
     fn drop(&mut self) {
-        let beads = self.home.path().join("beads");
-        let Ok(dirs) = std::fs::read_dir(beads) else {
-            return;
-        };
-        for dir in dirs.flatten() {
-            let _ = std::process::Command::new(bd())
-                .args(["dolt", "stop"])
-                .current_dir(dir.path())
-                .output();
-        }
+        common::stop_dolt_for_home(self.home.path(), &bd());
     }
 }
 
@@ -76,10 +67,11 @@ fn harness() -> Harness {
 
 /// With `auto_setup` off, a new Project has no database until `:setup`.
 fn harness_with(auto_setup: bool) -> Harness {
+    common::sweep_dead_test_homes();
     let store = Arc::new(Store::open_in_memory().unwrap());
     let engine = Arc::new(StubEngine::new());
     let chat = Arc::new(RecordingInput::new());
-    let home = tempfile::tempdir().unwrap();
+    let home = common::test_home();
     let harnesses = Arc::new(HarnessRegistry::new(
         quarkd::harness::builtin(),
         common::agent_host(home.path()),
@@ -106,6 +98,7 @@ fn harness_with(auto_setup: bool) -> Harness {
         compaction: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
         beads: Arc::new({
             let b = Beads::new(Some(bd().into()), "http://127.0.0.1:7380".into());
             if auto_setup {
@@ -508,10 +501,13 @@ fn task(state: TaskState) -> FleetSnapshot {
             pull_request_urls: Vec::new(),
             worktree: None,
             worktree_at: None,
+            agent_session: None,
             host: None,
             unhealthy: None,
             unanswered_since: None,
             parked_at: None,
+            warnings: Vec::new(),
+            session_ended: false,
             terminal: None,
         }],
     }
@@ -562,7 +558,7 @@ async fn an_accepted_learning_becomes_a_beads_memory_or_user_memory() {
     assert_eq!(accepted["entry"]["beads_key"], key);
     assert_eq!(accepted["entry"]["path"], format!("beads:{key}"));
     let told = told(&h).await;
-    assert!(told.contains(&format!("bd recall {key}")), "{told}");
+    assert!(told.contains(&format!("Beads as `{key}`")), "{told}");
 
     let (_, mems) = call(
         &h.app,
@@ -599,11 +595,234 @@ async fn an_accepted_learning_becomes_a_beads_memory_or_user_memory() {
     .await;
     assert_eq!(mems.as_array().unwrap().len(), 1);
 
+    // A newer fact takes its place: accepting it archives the old one.
+    let newer = h
+        .store
+        .propose_memory(
+            &pid,
+            NewProposal {
+                task_event_id: None,
+                task_id: None,
+                text: "tmux 3.6 reports pane exits itself".into(),
+                evidence: MemoryEvidence::default(),
+                source: MemorySource::Coordinator,
+                change: MemoryChange::Add,
+                target: None,
+                reason: None,
+                replaces: vec![key.into()],
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let (status, accepted) =
+        call(&h.app, "POST", &format!("{uri}/{}:accept", newer.id), None).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    let new_key = "tmux-3-6-reports-pane-exits";
+    assert_eq!(accepted["entry"]["beads_key"], new_key);
+    let list = format!("/v1/projects/{pid}/beads/memories");
+    let archive = format!("/v1/projects/{pid}/memory/archive");
+    let (_, mems) = call(&h.app, "GET", &list, None).await;
+    assert_eq!(mems.as_array().unwrap().len(), 1, "{mems}");
+    assert_eq!(mems[0]["key"], new_key);
+    assert_eq!(mems[0]["details"]["replaced"], json!([key]));
+    let (_, old) = call(&h.app, "GET", &archive, None).await;
+    assert_eq!(old[0]["key"], key);
+    assert_eq!(old[0]["reason"], "superseded");
+    assert_eq!(old[0]["superseded_by"], new_key);
+
+    let one = format!("{list}/{new_key}");
+    let (status, set) = call(
+        &h.app,
+        "PATCH",
+        &one,
+        Some(json!({"kind": "gotcha", "topic": "tmux"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    assert_eq!(set["details"]["kind"], "gotcha");
+    assert_eq!(set["details"]["topic"], "tmux");
+    let (status, _) = call(&h.app, "PATCH", &format!("{list}/none"), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = call(&h.app, "POST", &format!("{archive}/{key}/restore"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, mems) = call(&h.app, "GET", &list, None).await;
+    assert_eq!(mems.as_array().unwrap().len(), 2, "{mems}");
+
     let forget = format!("/v1/projects/{pid}/beads/memories/{key}");
     let (status, _) = call(&h.app, "DELETE", &forget, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, old) = call(&h.app, "GET", &archive, None).await;
+    assert_eq!(old[0]["reason"], "forgotten");
     let (status, _) = call(&h.app, "DELETE", &forget, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A curator's judge that gives one answer.
+struct Judge(std::sync::Mutex<Vec<String>>, String);
+
+#[async_trait::async_trait]
+impl quarkd::side_chats::Asker for Judge {
+    async fn ask(
+        &self,
+        req: quarkd::side_chats::AskRequest,
+    ) -> Result<quarkd::side_chats::AskReply, String> {
+        self.0.lock().unwrap().push(req.prompt);
+        Ok(quarkd::side_chats::AskReply {
+            text: self.1.clone(),
+            session: None,
+        })
+    }
+}
+
+/// Runs the curator and waits for what it proposes.
+async fn curate(app: &Router, pid: &str) -> Value {
+    let uri = format!("/v1/projects/{pid}/memory/curator");
+    let (status, s) = call(app, "POST", &format!("{uri}/run"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{s}");
+    for _ in 0..200 {
+        let (_, s) = call(app, "GET", &uri, None).await;
+        if s["running"] == false {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the curator did not finish");
+}
+
+#[tokio::test]
+async fn the_curator_proposes_and_only_the_user_changes_memory() {
+    if !installed() {
+        eprintln!("skipped: bd and dolt are not both installed");
+        return;
+    }
+    let mut h = harness();
+    let answer = json!({
+        "items": [
+            {"action": "merge", "keys": ["port-b"], "keep": "port-a",
+             "text": "The API listens on 4111 and the console on 4112.", "why": "One port each."},
+            {"action": "expire", "keys": ["pool"], "why": "The pool was resized."},
+            {"action": "graduate", "keys": ["gates"], "why": "AGENTS.md, for everyone"},
+        ],
+        "charter": {"text": "Run the gates before a pull request.", "why": "There is none yet."},
+        "topics": {"port-a": "ports", "gates": "ci"}
+    });
+    let judge = Arc::new(Judge(Default::default(), answer.to_string()));
+    h.state.side_chats = Some(Arc::new(quarkd::side_chats::SideChats::new(
+        h.store.clone(),
+        h.home.path().into(),
+        judge.clone(),
+    )));
+    h.app = api::router(h.state.clone()).layer(axum::Extension(Arc::new(
+        quarkd::runtime::DaemonRuntime::default(),
+    )));
+    let pid = ready_project(&h).await;
+    set_up(&h, &pid).await;
+    for (k, v) in [
+        ("port-a", "The API listens on port 4111."),
+        ("port-b", "The console listens on port 4112."),
+        ("pool", "As of October the pool has eight slots."),
+        ("gates", "Run the gates before a pull request."),
+    ] {
+        h.state
+            .beads
+            .put_memory(&h.store, h.home.path(), &pid, k, v)
+            .await
+            .unwrap();
+    }
+    let list = format!("/v1/projects/{pid}/beads/memories");
+    let s = curate(&h.app, &pid).await;
+    assert!(judge.0.lock().unwrap()[0].contains("[port-b]"));
+    let items = s["items"].as_array().unwrap().clone();
+    let actions: Vec<_> = items
+        .iter()
+        .map(|i| i["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, ["merge", "expire", "graduate", "charter"], "{s}");
+    // Looking changed no memory, only filled in topics.
+    let (_, mems) = call(&h.app, "GET", &list, None).await;
+    assert_eq!(mems.as_array().unwrap().len(), 4);
+    assert_eq!(mems[0]["details"]["topic"], "ci", "{mems}");
+    let map = format!("/v1/projects/{pid}/memory/map");
+    let (_, map) = call(&h.app, "GET", &map, None).await;
+    assert_eq!(map["points"].as_array().unwrap().len(), 4, "{map}");
+    assert_eq!(map["topics"][0]["topic"], "ci");
+
+    let decide = format!("/v1/projects/{pid}/memory/curator/decide");
+    let id = |i: usize| items[i]["id"].clone();
+    let (status, s) = call(
+        &h.app,
+        "POST",
+        &decide,
+        Some(json!({"accept": [id(0), id(2), id(3)], "decline": [id(1)]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{s}");
+    assert_eq!(s["charter"]["text"], "Run the gates before a pull request.");
+    let (_, mems) = call(&h.app, "GET", &list, None).await;
+    let keys: Vec<_> = mems
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["key"].as_str().unwrap())
+        .collect();
+    // Declined stays, and one bound for the docs stays until they say it.
+    assert_eq!(keys, ["gates", "pool", "port-a"]);
+    assert_eq!(
+        mems[2]["value"],
+        "The API listens on 4111 and the console on 4112."
+    );
+    let (_, old) = call(
+        &h.app,
+        "GET",
+        &format!("/v1/projects/{pid}/memory/archive"),
+        None,
+    )
+    .await;
+    assert_eq!(old[0]["key"], "port-b");
+    assert_eq!(old[0]["reason"], "merged");
+    assert_eq!(old[0]["superseded_by"], "port-a");
+    assert!(told(&h).await.contains("moved_to"));
+    let (status, _) = call(&h.app, "POST", &decide, Some(json!({"accept": [id(0)]}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // The next run does not ask what was declined, nor name what is gone.
+    let s = curate(&h.app, &pid).await;
+    let open: Vec<_> = s["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["state"] == "proposed")
+        .map(|i| i["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(open, ["graduate"], "{s}");
+
+    // One corrected since the curator read it is not decided on its old text.
+    let stale = s["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["state"] == "proposed")
+        .unwrap()["id"]
+        .clone();
+    let fixed = "Run the gates before every push.";
+    h.state
+        .beads
+        .put_memory(&h.store, h.home.path(), &pid, "gates", fixed)
+        .await
+        .unwrap();
+    let (status, e) = call(&h.app, "POST", &decide, Some(json!({"accept": [stale]}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{e}");
+    assert_eq!(e["error"]["code"], "memory_changed", "{e}");
+
+    // A new memory never takes the key, and so the text, of an archived one.
+    let key = h
+        .state
+        .beads
+        .remember(&h.store, h.home.path(), &pid, "Port B")
+        .await
+        .unwrap();
+    assert_eq!(key, "port-b-2");
 }
 
 /// `bd --json` in the Project's database.

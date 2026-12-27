@@ -12,7 +12,7 @@ test("catalogue: every shared part with when to use it, searchable, reached from
   await expect(page).toHaveURL(/#\/catalogue$/);
 
   const entries = page.getByTestId("catalogue-entry");
-  await expect(entries).toHaveCount(94);
+  await expect(entries).toHaveCount(103);
   await expect(page.getByRole("heading", { name: "StatusDot" })).toBeVisible();
   await expect(page.getByRole("img", { name: "Needs you" }).first()).toBeVisible();
   await page.getByLabel("Search components").fill("shortcut");
@@ -212,7 +212,7 @@ test("worker view: a tab in the project panel beside the coordinator, expanding 
   const panel = page.getByTestId("project-panel");
   await expect(panel.getByTestId("panel-worker-tab")).toContainText("OpenAPI check in CI");
   const view = panel.getByTestId("worker-view");
-  await expect(view.getByRole("tab")).toHaveText(["Terminal", "Transcript", "Changes", "PR", "Brief", "Why this agent"]);
+  await expect(view.getByRole("tab")).toHaveText(["Terminal", "Transcript", "Changes", "PR", "Brief", "Cost", "Why this agent"]);
   await expect(view.getByTestId("terminal")).toBeVisible();
   await expect(view.getByTestId("worker-composer")).toBeVisible();
   await expect(page.getByTestId("dock")).toHaveCount(0);
@@ -226,7 +226,7 @@ test("worker view: a tab in the project panel beside the coordinator, expanding 
   await expect(page.locator(".worker-center").getByTestId("terminal")).toBeVisible();
   await expect(page.locator(".worker-center").getByTestId("worker-composer")).toBeVisible();
   const pane = page.getByRole("complementary", { name: "Work" });
-  await expect(pane.getByRole("tab")).toHaveText(["Transcript", "Changes", "PR", "Brief", "Why this agent"]);
+  await expect(pane.getByRole("tab")).toHaveText(["Transcript", "Changes", "PR", "Brief", "Cost", "Why this agent"]);
   await pane.getByRole("tab", { name: "PR", exact: true }).click();
   await expect(pane.getByTestId("worker-pr")).toContainText("#2");
 
@@ -296,4 +296,22 @@ test("coordinator commands: shown as a card the moment you ask, from a button or
   await box.press("Enter");
   await expect(box).toHaveValue("");
   await expect(chat.locator(".tx-user").filter({ hasText: "plan the release" }).first()).toBeVisible({ timeout: 300 });
+});
+
+test("an open conversation follows a Cluster that was restored to an earlier point, without a reload", async ({ page, request }) => {
+  const mock = "http://127.0.0.1:7392/mock";
+  await open(page, "#/p/quark");
+  const chat = page.getByTestId("coordinator-chat");
+  await expect(chat.locator(".tx-user").first()).toBeVisible();
+  // The app sees events that the restored Cluster no longer has.
+  for (let i = 0; i < 40; i++) await request.post(`${mock}/notice`, { data: { project_id: "quark", kind: "now", text: `Before the restore ${i}` } });
+  const box = chat.getByLabel("Message the coordinator");
+  await box.fill("half a thought");
+  await request.post(`${mock}/restore`, { data: { events: 40 } });
+  // What happens there next shows here by itself.
+  await request.post(`${mock}/coordinators/quark/working`, { data: { working: true, command: "echo after-the-restore" } });
+  await expect(chat).toContainText("echo after-the-restore", { timeout: 15_000 });
+  await request.post(`${mock}/coordinators/quark/working`, { data: { working: false } });
+  await expect(box).toHaveValue("half a thought");
+  await box.fill("");
 });

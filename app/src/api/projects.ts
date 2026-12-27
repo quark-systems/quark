@@ -17,7 +17,7 @@ export interface MoveCounts {
 }
 /** A move's preview: what goes, what stays, and what preflight found. */
 export interface MovePreview {
-  targets: { name: string; counts: MoveCounts }[];
+  targets: { name: string; project_id?: string; archived?: boolean; counts: MoveCounts }[];
   left_behind?: MoveCounts;
   checks?: PreflightCheck[];
 }
@@ -26,20 +26,13 @@ export interface ProjectMove {
   project_id: string; moved_to: string; moved_at: string; generation: number; returned_at?: string | null;
   /** For a move as several projects (teams and their program office): the projects it made there. */
   targets?: { project_id: string; name: string }[];
+  /** The program office's id, when it moved with its whole group. */
+  group?: string | null;
 }
 export interface MoveReport {
   import: { targets: { name?: string; outcome: "imported" | "present" | "pending" | "not_imported"; detail?: string | null; checks?: PreflightCheck[] }[] };
   moved?: ProjectMove | null;
 }
-/** One project a split makes: its name, goal and what it takes (by id, label, key or path). */
-export interface SplitTarget {
-  name: string; goal?: string | null; repos?: string[] | null; issues?: string[]; labels?: string[];
-  memories?: string[]; artifacts?: string[]; instructions?: string | null;
-}
-/** How a project splits: its targets, and the one the others belong to (the program office). */
-export interface SplitSpec { targets: SplitTarget[]; parent?: string | null }
-/** The split a project's plan makes (its workspace's export/teams/), as a move takes it. */
-export interface SplitPlan { dir: string; spec: SplitSpec; shared_memories: number; shared_artifacts: number; lenient: string[] }
 export type DispatchPreset = "defaults" | "single" | "light_trivial";
 export type DeliveryPolicy = "gated" | "direct";
 export type ProjectStatus = "provisioning" | "ready" | "failed";
@@ -62,6 +55,10 @@ export interface Project {
   agent_config?: AgentConfig | null; dispatch_preset?: DispatchPreset | null; delivery?: DeliveryPolicy | null;
   /** PR center: merge this Project's green PRs without asking (the engine's yolo posture). */
   standing_approval?: boolean | null;
+  /** When a merge re-checks a finished PR whose base moved on; absent is `always`. */
+  merge_recheck?: MergeRecheck | null;
+  /** Files left out of the `same_files` comparison; absent is `CHANGELOG.md`. */
+  merge_recheck_exempt?: string[] | null;
   /** Repos whose PRs may merge into branches other than their default (quark#373); absent on older daemons. */
   merge_targets?: MergeTargets | null;
   /** When it was archived: its agents are stopped and it is hidden until unarchived. */
@@ -78,6 +75,8 @@ export interface Project {
 
 /** Repos, by forge path (`owner/repo`), whose PRs may merge into any branch, not only the default (quark#373). */
 export interface MergeTargets { any_branch?: string[] }
+/** When a merge re-checks a finished PR whose base moved on. */
+export type MergeRecheck = "always" | "same_files";
 /** One of a project's repos as its merge settings show it. */
 export interface RepoMergeTarget {
   name: string;
@@ -91,6 +90,11 @@ export interface CreateProject {
   name: string; goal?: string | null; workspace_path?: string | null;
   repos?: RepoSource[]; agent_config?: AgentConfig; dispatch_preset?: DispatchPreset; delivery?: DeliveryPolicy;
 }
+/** Where a daemon keeps secrets; `local`: the system keyring or a sealed file on its Linux machine. */
+export type SecretsKind = "keychain" | "local" | "managed" | "none";
+export type SecretsOff = "disabled" | "hosted_unchecked" | "hosted_macos" | "unsupported";
+/** Which store has a secret. */
+export type SecretPlace = "keychain" | "keyring" | "file" | "managed";
 export interface Capabilities {
   keychain: boolean;
   sandbox: boolean;
@@ -103,7 +107,11 @@ export interface Capabilities {
   /** Whether Project folders are on the daemon's own machine, so local apps may open them. */
   local_paths?: boolean;
   /** Where keys and tokens are kept. */
-  secrets?: "keychain" | "managed" | "none";
+  secrets?: SecretsKind;
+  /** Why none are kept, when `secrets` is `none`. */
+  secrets_off?: SecretsOff | null;
+  /** Whether devices sign in to it with a code (`/v1/paired-devices`). */
+  pairing?: boolean;
 }
 
 export interface Health {
@@ -126,6 +134,13 @@ export interface Health {
   capabilities?: Capabilities;
 }
 
+/** A move that failed after its answer began carries the error in a 200 (quarkd's api/long_answer.rs). */
+function finished<T>(r: T): T {
+  const e = (r as { error?: { code?: string; message?: string } }).error;
+  if (e?.message) throw new ApiError(502, e.code ?? null, e.message);
+  return r;
+}
+
 export const projectsApi = {
   /** Saves a file pasted or dropped into a prompt box where the Project's agents can read it. */
   attach: (pid: string, file: Blob, name: string) =>
@@ -143,24 +158,20 @@ export const projectsApi = {
   /** Sets a failed project up again. Answers the project, now `provisioning`. */
   provision: (id: string) => req<Project>("POST", `/v1/projects/${enc(id)}:provision`),
   /** What moving the project would take, and what preflight found; writes nothing. */
-  movePreview: (id: string, split?: SplitSpec | null) => split
-    ? req<MovePreview>("POST", `/v1/projects/${enc(id)}/export?dry_run=true`, split)
-    : req<MovePreview>("GET", `/v1/projects/${enc(id)}/export?dry_run=true`),
-  /** The split the project's plan makes; null when it has no plan. */
-  splitPlan: (id: string) => req<SplitPlan>("GET", `/v1/projects/${enc(id)}/split-plan`)
-    .catch((e) => { if (e instanceof ApiError && e.status === 404) return null; throw e; }),
+  movePreview: (id: string) =>
+    req<MovePreview>("GET", `/v1/projects/${enc(id)}/export?dry_run=true&group=true`),
   /** The project's latest move; null when it never moved. */
   projectMove: (id: string) => req<ProjectMove>("GET", `/v1/projects/${enc(id)}/move`)
     .catch((e) => { if (e instanceof ApiError && e.status === 404) return null; throw e; }),
-  /** Moves the project to another Quark (`to`, with a short-lived `token` for it) and freezes it here. */
-  moveProject: (id: string, to: string, token: string, split?: SplitSpec | null) =>
-    req<MoveReport>("POST", `/v1/projects/${enc(id)}:move`, split ? { to, token, split } : { to, token }),
+  /** Moves the project to another Quark (`to`, with a short-lived `token` for it) and freezes it here. A project in a group moves with its program office and all its teams. */
+  moveProject: (id: string, to: string, token: string) =>
+    req<MoveReport>("POST", `/v1/projects/${enc(id)}:move`, { to, token, group: true }).then(finished),
   /** Undoes a move: archives the copy there and brings the project back here. */
   unmoveProject: (id: string, token: string) =>
     req<ProjectMove>("POST", `/v1/projects/${enc(id)}:unmove`, { token }),
   /** Move back: archives the copy there, brings its latest state here and runs the project here again. */
   returnProject: (id: string, token: string) =>
-    req<{ import: MoveReport["import"]; moved: ProjectMove }>("POST", `/v1/projects/${enc(id)}:return`, { token }),
+    req<{ import: MoveReport["import"]; moved: ProjectMove }>("POST", `/v1/projects/${enc(id)}:return`, { token }).then(finished),
   /** Puts the project under a parent (a program office), or takes it out with null. */
   setProjectParent: (id: string, parentId: string | null) =>
     req<Project>("PUT", `/v1/projects/${enc(id)}/parent`, { parent_id: parentId }),
@@ -172,6 +183,8 @@ export const projectsApi = {
   /** Stops an issue here waiting for one in another project. */
   removeProjectLink: (id: string, l: { issue_id: string; depends_on_project: string; depends_on_issue: string }) =>
     req<void>("DELETE", `/v1/projects/${enc(id)}/links?issue_id=${enc(l.issue_id)}&depends_on_project=${enc(l.depends_on_project)}&depends_on_issue=${enc(l.depends_on_issue)}`),
+  /** Removes the open links to projects outside this one's group, with a comment on each waiting issue. */
+  removeOutsideLinks: (id: string) => req<ProjectLink[]>("DELETE", `/v1/projects/${enc(id)}/links/outside`),
   /** The projects under this one, oldest first. */
   projectChildren: (id: string) => req<Project[]>("GET", `/v1/projects/${enc(id)}/children`),
   archiveProject: (id: string) => req<Project>("POST", `/v1/projects/${enc(id)}:archive`),

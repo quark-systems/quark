@@ -61,6 +61,7 @@ fn harness() -> Harness {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
     Harness {
         home,
@@ -148,10 +149,13 @@ fn task(state: TaskState) -> FleetSnapshot {
             pull_request_urls: Vec::new(),
             worktree: None,
             worktree_at: None,
+            agent_session: None,
             host: None,
             unhealthy: None,
             unanswered_since: None,
             parked_at: None,
+            warnings: Vec::new(),
+            session_ended: false,
             terminal: None,
         }],
     }

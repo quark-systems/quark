@@ -6,14 +6,14 @@
 //! makes, so it uses whatever account `gh` is logged in to. [`FakeForge`]
 //! answers from memory for tests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use quark_core::{CoreError, Result};
+use quark_gh::Gh;
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 
 use crate::health::{CheckRun, CommitStatus};
 
@@ -33,7 +33,8 @@ pub trait Forge: Send + Sync {
     /// contains `base`.
     async fn behind_by(&self, repo: &str, base: &str, head: &str) -> Result<u64>;
 
-    /// Pull request `number`'s head and state.
+    /// Pull request `number`'s head and state; [`CoreError::NotFound`] when
+    /// the repo has no pull request with that number.
     async fn pull_request(&self, repo: &str, number: u64) -> Result<PullHead>;
 
     /// Merge pull request `number` only if its head is still `sha`; the
@@ -151,20 +152,14 @@ pub fn parse_pull_url(url: &str) -> Result<(String, u64)> {
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// GitHub through `gh api`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct GhForge {
-    gh: String,
-}
-
-impl Default for GhForge {
-    fn default() -> Self {
-        Self { gh: "gh".into() }
-    }
+    gh: Gh,
 }
 
 impl GhForge {
     pub fn new(gh: impl Into<String>) -> Self {
-        Self { gh: gh.into() }
+        Self { gh: Gh::new(gh) }
     }
 
     async fn api<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -173,19 +168,20 @@ impl GhForge {
     }
 
     /// Run `gh` with `args`: its stdout, or its first stderr line as the
-    /// error, prefixed with `gh api <path>`.
+    /// error, prefixed with `gh api <path>`. Goes first instead of
+    /// during a rate-limit hold: these reads guard a merge, and a
+    /// refused read answers at once rather than stalling the engine's
+    /// turn for up to an hour.
     async fn gh(&self, args: &[&str], path: &str) -> Result<Vec<u8>> {
-        let mut cmd = Command::new(&self.gh);
-        cmd.args(args).kill_on_drop(true);
-        let out = tokio::time::timeout(GH_TIMEOUT, cmd.output())
+        let out = self
+            .gh
+            .run_now(args, GH_TIMEOUT)
             .await
-            .map_err(|_| CoreError::Backend(format!("gh api {path}: timed out")))?
-            .map_err(|e| CoreError::Backend(format!("gh: {e}")))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
+            .map_err(|e| CoreError::Backend(format!("gh api {path}: {e}")))?;
+        if !out.ok {
             return Err(CoreError::Backend(format!(
                 "gh api {path}: {}",
-                err.lines().next().unwrap_or("failed")
+                out.error().lines().next().unwrap_or("failed")
             )));
         }
         Ok(out.stdout)
@@ -266,6 +262,9 @@ impl Forge for GhForge {
     }
 
     async fn checks(&self, repo: &str, sha: &str) -> Result<(Vec<CheckRun>, Vec<CommitStatus>)> {
+        // Always fresh: a merge decision reads checks right before it
+        // merges. A cached answer can miss a check that appears later
+        // or a rerun, and an empty or one-check list is not "finished".
         check_repo(repo)?;
         check_sha(sha)?;
         let runs: RunsJson = self
@@ -294,7 +293,17 @@ impl Forge for GhForge {
 
     async fn pull_request(&self, repo: &str, number: u64) -> Result<PullHead> {
         check_repo(repo)?;
-        let p: PullJson = self.api(&format!("repos/{repo}/pulls/{number}")).await?;
+        let read = self.api(&format!("repos/{repo}/pulls/{number}")).await;
+        let p: PullJson = match read {
+            // GitHub also answers 404 for a repo this account cannot read;
+            // only when the repo itself reads is the pull request missing.
+            Err(e)
+                if e.to_string().contains("HTTP 404") && self.merge_methods(repo).await.is_ok() =>
+            {
+                return Err(CoreError::NotFound(format!("pull request {repo}#{number}")))
+            }
+            read => read?,
+        };
         check_sha(&p.head.sha)?;
         Ok(PullHead {
             sha: p.head.sha,
@@ -369,6 +378,8 @@ pub struct FakeForge {
     checks: Mutex<HashMap<String, Checks>>,
     behind: Mutex<HashMap<(String, String), u64>>,
     pulls: Mutex<HashMap<(String, u64), PullHead>>,
+    /// Pull requests the forge says do not exist.
+    no_pulls: Mutex<HashSet<(String, u64)>>,
     merges: Mutex<Vec<(String, u64, String, MergeMethod)>>,
     reads: Mutex<usize>,
     failing: Mutex<usize>,
@@ -409,6 +420,11 @@ impl FakeForge {
             .lock()
             .unwrap()
             .insert((repo.into(), number), pull);
+    }
+
+    /// Answer that `repo` has no pull request `number`.
+    pub fn set_no_pull(&self, repo: &str, number: u64) {
+        self.no_pulls.lock().unwrap().insert((repo.into(), number));
     }
 
     /// Allow only `methods` on `repo`.
@@ -505,6 +521,10 @@ impl Forge for FakeForge {
 
     async fn pull_request(&self, repo: &str, number: u64) -> Result<PullHead> {
         self.read()?;
+        let key = (repo.to_string(), number);
+        if self.no_pulls.lock().unwrap().contains(&key) {
+            return Err(CoreError::NotFound(format!("pull request {repo}#{number}")));
+        }
         self.pulls
             .lock()
             .unwrap()
@@ -553,6 +573,33 @@ impl Forge for FakeForge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checks_are_read_fresh_every_time() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = dir.path().join("gh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$2\" in\n\
+                 *check-runs*) echo '{{\"check_runs\":[{{\"id\":1,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\"}}]}}';;\n\
+                 *status) echo '{{\"statuses\":[]}}';;\nesac\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let forge = GhForge::new(script.display().to_string());
+        let sha = "a".repeat(40);
+        let first = forge.checks("acme/app", &sha).await.unwrap();
+        let second = forge.checks("acme/app", &sha).await.unwrap();
+        assert_eq!(first, second);
+        // No cache: a merge decision never trusts a stored answer.
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 4);
+    }
 
     #[test]
     fn validates_inputs() {

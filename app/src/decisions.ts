@@ -102,7 +102,7 @@ export function ruleDraft(d: Decision, answer: string): string {
   return a ? `For questions like "${firstLine(d.question)}": ${a}.` : "";
 }
 
-function firstLine(s: string): string {
+export function firstLine(s: string): string {
   return s.split("\n")[0].trim();
 }
 

@@ -17,9 +17,9 @@ use quark_core::verify::{Change, MainHealth, Permit, Verdict};
 use quark_core::{EventLog, HostId, MergeGuard, NewEvent, ProjectId, Result, TaskId};
 use quark_dispatch::classify::{Answer, Classification};
 use quark_dispatch::{
-    DispatchConfig, DispatchEvent, Dispatcher, FixedConfig, FixedQuota, Given, IdlePool, Parts,
-    PoolAccount, Profile, ProviderFamilies, QuotaSnapshot, Request, Settings, Spawner, Stage,
-    StaticAccounts,
+    Controls, DispatchConfig, DispatchEvent, Dispatcher, FixedConfig, FixedQuota, Given, IdlePool,
+    Parts, PoolAccount, Profile, ProviderFamilies, QuotaSnapshot, Request, Settings, Spawner,
+    Stage, StaticAccounts,
 };
 use quark_supervisor::SpawnRequest;
 use time::OffsetDateTime;
@@ -177,12 +177,22 @@ fn accounts() -> StaticAccounts {
     )]))
 }
 
+struct FakePressure(Arc<Mutex<Option<quark_dispatch::PressureSample>>>);
+
+impl quark_dispatch::PressureSource for FakePressure {
+    fn read(&self) -> Option<quark_dispatch::PressureSample> {
+        *self.0.lock().unwrap()
+    }
+}
+
 struct Rig {
     log: MemoryEventLog,
     hosts: Arc<MemoryHosts>,
     fake: FakeHosts,
     guard: Arc<Guard>,
+    hold: Option<quark_dispatch::Hold>,
     pool: Arc<Pool>,
+    pressure: Arc<Mutex<Option<quark_dispatch::PressureSample>>>,
 }
 
 impl Rig {
@@ -198,7 +208,9 @@ impl Rig {
             log,
             hosts,
             guard: Arc::default(),
+            hold: None,
             pool: Arc::default(),
+            pressure: Arc::default(),
         }
     }
 
@@ -229,7 +241,9 @@ impl Rig {
                 hosts: self.hosts.clone(),
                 spawner: Arc::new(self.fake.clone()),
                 guard: Some(self.guard.clone()),
+                hold: self.hold.clone(),
                 pool: Some(self.pool.clone()),
+                pressure: Some(Arc::new(FakePressure(self.pressure.clone()))),
             },
             Settings {
                 unhealthy_after,
@@ -572,6 +586,35 @@ async fn with_no_classifier_and_no_rules_the_default_applies() {
 }
 
 #[tokio::test]
+async fn low_memory_holds_new_work_until_there_is_room() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let full = Arc::new(AtomicBool::new(true));
+    let mut rig = Rig::new().await;
+    let asked = full.clone();
+    rig.hold = Some(Arc::new(move || {
+        asked.load(Ordering::SeqCst).then(|| "no memory".into())
+    }));
+    let d = rig
+        .dispatcher(answer("rule_1", 0.9), Duration::from_secs(600))
+        .await;
+    d.submit("p".into(), "t1".into(), request("one"))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let t = d.tick().await.unwrap();
+        assert_eq!((t.spawned, t.held), (0, 1));
+    }
+    let held = rig.kinds().iter().filter(|k| *k == "dispatch.held").count();
+    assert_eq!(held, 1, "the same reason is recorded once");
+    assert_eq!(
+        d.pending().await.unwrap()[0].held.as_deref(),
+        Some("no memory")
+    );
+    full.store(false, Ordering::SeqCst);
+    assert_eq!(d.tick().await.unwrap().spawned, 1);
+}
+
+#[tokio::test]
 async fn red_main_holds_new_work() {
     let rig = Rig::new().await;
     let d = rig
@@ -713,6 +756,8 @@ async fn a_parked_worker_frees_its_slot_until_it_wakes() {
             harness: "claude".into(),
             model: None,
             effort: None,
+            agent_session: None,
+            token_hash: None,
         }))
         .await
         .unwrap();
@@ -816,4 +861,159 @@ fn an_escalated_rule_lists_its_candidates_with_their_verdicts() {
     assert!(!escalation_reason(&r, Some(&config)).contains("candidates, in its order"));
     // Rules that cannot be read are said so.
     assert!(escalation_reason(&r, None).contains("could not be read"));
+}
+
+#[tokio::test]
+async fn a_paused_or_full_project_waits_and_the_backlog_is_counted_back() {
+    let rig = Rig::new().await;
+    rig.hosts.register(host("ssh-box", 4)).await.unwrap();
+    rig.sample("mac", 50).await;
+    let d = rig
+        .dispatcher(answer("rule_1", 0.9), Duration::from_secs(600))
+        .await;
+    let paused = Controls {
+        paused: true,
+        ..Controls::default()
+    };
+    let (p, engine) = (ProjectId::from("p"), ProjectId::engine());
+    d.set_controls(&engine, paused).await.unwrap();
+    for t in ["t1", "t2", "t3"] {
+        d.submit("p".into(), t.into(), request(t)).await.unwrap();
+    }
+    let t = d.tick().await.unwrap();
+    assert_eq!((t.spawned, t.held), (0, 3));
+    let held = d.pending().await.unwrap()[0].held.clone();
+    assert_eq!(held.as_deref(), Some(quark_dispatch::dispatcher::PAUSED));
+
+    // Resumed, but this Project runs one worker at a time.
+    d.set_controls(&engine, Controls::default()).await.unwrap();
+    let one = Controls {
+        paused: false,
+        max_workers: Some(1),
+        ..Controls::default()
+    };
+    d.set_controls(&p, one).await.unwrap();
+    let t = d.tick().await.unwrap();
+    assert_eq!((t.spawned, t.held), (1, 2));
+    let held = d.pending().await.unwrap()[0].held.clone().unwrap();
+    assert!(held.contains("already runs 1 of its 1 workers"), "{held}");
+    let none = Controls {
+        paused: false,
+        max_workers: Some(0),
+        ..Controls::default()
+    };
+    assert!(d.set_controls(&p, none).await.is_err());
+
+    // A new dispatcher on the same log remembers the controls. Three waited
+    // at once in the last step, though two do now; none did before.
+    let d = rig
+        .dispatcher(answer("rule_1", 0.9), Duration::from_secs(600))
+        .await;
+    let step = Duration::from_secs(300);
+    let q = d.queue(Some(&p), step, 3).await.unwrap();
+    assert!(!q.paused);
+    assert_eq!(q.projects, BTreeMap::from([(p, one)]));
+    let waiting: Vec<u32> = q.backlog.iter().map(|b| b.1).collect();
+    assert_eq!(waiting, [0, 0, 3]);
+    let other = d.queue(Some(&"q".into()), step, 3).await.unwrap();
+    assert!(other.projects.is_empty() && other.backlog.iter().all(|b| b.1 == 0));
+}
+
+#[tokio::test]
+async fn machine_overload_holds_new_workers_and_start_anyway_lifts_it() {
+    let rig = Rig::new().await;
+    rig.hosts.register(host("b", 4)).await.unwrap();
+    rig.sample("mac", 50).await;
+    rig.sample("b", 50).await;
+    let d = rig
+        .dispatcher(answer("rule_1", 0.9), Duration::from_secs(600))
+        .await;
+    d.submit("p".into(), "t1".into(), request("t1"))
+        .await
+        .unwrap();
+    let t = d.tick().await.unwrap();
+    assert_eq!((t.spawned, t.held), (1, 0));
+    d.submit("p".into(), "t2".into(), request("t2"))
+        .await
+        .unwrap();
+    *rig.pressure.lock().unwrap() = Some(quark_dispatch::PressureSample {
+        memory_avg10: 30.0,
+        memory_avg60: 20.0,
+        io_avg10: 0.0,
+        io_avg60: 0.0,
+        available_fraction: Some(0.5),
+    });
+    let t = d.tick().await.unwrap();
+    assert_eq!((t.spawned, t.held), (0, 1));
+    let held = d.pending().await.unwrap()[0].held.clone().unwrap();
+    assert!(held.contains("this machine is overloaded"), "{held}");
+    assert!(held.contains("start by themselves"), "{held}");
+    d.start_anyway();
+    let t = d.tick().await.unwrap();
+    assert_eq!(t.spawned, 1);
+}
+
+#[tokio::test]
+async fn the_machine_limit_holds_across_projects() {
+    let rig = Rig::new().await;
+    rig.sample("mac", 50).await;
+    let d = rig
+        .dispatcher(answer("rule_1", 0.9), Duration::from_secs(600))
+        .await;
+    d.set_controls(
+        &ProjectId::engine(),
+        Controls {
+            machine_max_workers: Some(1),
+            ..Controls::default()
+        },
+    )
+    .await
+    .unwrap();
+    d.submit("p".into(), "t1".into(), request("t1"))
+        .await
+        .unwrap();
+    d.submit("q".into(), "t2".into(), request("t2"))
+        .await
+        .unwrap();
+    let t = d.tick().await.unwrap();
+    assert_eq!((t.spawned, t.held), (1, 1));
+    let held = d.pending().await.unwrap()[0].held.clone().unwrap();
+    assert!(
+        held.contains("this machine already runs 1 of its 1"),
+        "{held}"
+    );
+}
+
+#[tokio::test]
+async fn a_held_task_starts_by_itself_when_the_pressure_ends() {
+    let rig = Rig::new().await;
+    rig.hosts.register(host("b", 4)).await.unwrap();
+    rig.sample("mac", 50).await;
+    rig.sample("b", 50).await;
+    let d = rig
+        .dispatcher(answer("rule_1", 0.9), Duration::from_secs(600))
+        .await;
+    d.submit("p".into(), "t1".into(), request("t1"))
+        .await
+        .unwrap();
+    *rig.pressure.lock().unwrap() = Some(quark_dispatch::PressureSample {
+        memory_avg10: 30.0,
+        memory_avg60: 20.0,
+        io_avg10: 0.0,
+        io_avg60: 0.0,
+        available_fraction: Some(0.5),
+    });
+    let t = d.tick().await.unwrap();
+    assert_eq!((t.spawned, t.held), (0, 1));
+    // Pressure ends; no new request, no user action: the next pass
+    // starts the task on its own.
+    *rig.pressure.lock().unwrap() = Some(quark_dispatch::PressureSample {
+        memory_avg10: 1.0,
+        memory_avg60: 1.0,
+        io_avg10: 1.0,
+        io_avg60: 1.0,
+        available_fraction: Some(0.6),
+    });
+    let t = d.tick().await.unwrap();
+    assert_eq!(t.spawned, 1);
 }

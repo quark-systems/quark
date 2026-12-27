@@ -54,6 +54,7 @@ fn test_state(
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     }
 }
 
@@ -87,6 +88,7 @@ async fn hosted_listener_serves_app_blocks_cross_origin_and_hides_internal_route
     );
     let instance_id = quarkd::config::load_or_create_instance_id(home.path()).unwrap();
     let runtime = Arc::new(DaemonRuntime {
+        memory: None,
         instance_id: instance_id.clone(),
         hosted: true,
         capabilities: Capabilities {
@@ -99,12 +101,16 @@ async fn hosted_listener_serves_app_blocks_cross_origin_and_hides_internal_route
             shells: true,
             local_paths: false,
             secrets: quark_systems::SecretsKind::None,
+            secrets_off: Some(quark_systems::SecretsOff::Disabled),
+            pairing: false,
         },
         github_connect_url: Some("/settings/github".into()),
         activity: Arc::new(ActivityTracker::new()),
         supervisor: None,
         shells: quarkd::shells::Shells::new(None),
         places: None,
+        pressure_hold: None,
+        pairing: None,
     });
     let api_router = api::router_with_runtime(state, runtime, &[]);
     let hosted = quarkd::guard::hosted_router(api_router, Some(web.path().to_path_buf()));
@@ -219,7 +225,7 @@ async fn hosted_listener_serves_app_blocks_cross_origin_and_hides_internal_route
         .unwrap();
     assert_eq!(res.status(), StatusCode::CREATED);
 
-    // 6. Q9 & Q10: Keychain endpoints return 501; sandbox returns origin: null.
+    // 6. Q9 & Q10: with no secret store, setting a key returns 501; sandbox returns origin: null.
     let res = hosted
         .clone()
         .oneshot(
@@ -326,6 +332,7 @@ async fn idle_probe_reports_busy_waiting_activity_and_next_due() {
         Projector::new(store.clone(), engine.clone()).with_session_roots(Default::default());
     let activity_tracker = Arc::new(ActivityTracker::new());
     let runtime = Arc::new(DaemonRuntime {
+        memory: None,
         instance_id: "inst-1".into(),
         hosted: true,
         capabilities: Capabilities::default(),
@@ -334,6 +341,8 @@ async fn idle_probe_reports_busy_waiting_activity_and_next_due() {
         supervisor: None,
         shells: quarkd::shells::Shells::new(None),
         places: None,
+        pressure_hold: None,
+        pairing: None,
     });
 
     let now = OffsetDateTime::from_unix_timestamp(1_700_000_100).unwrap();
@@ -537,6 +546,7 @@ async fn project_shells_run_in_ptyd_and_stream_without_the_event_log() {
         .unwrap();
     let backend = Arc::new(quark_core::fake::FakeSessions::new());
     let runtime = Arc::new(DaemonRuntime {
+        memory: None,
         shells: quarkd::shells::Shells::new(Some(backend.clone())),
         ..DaemonRuntime::default()
     });
@@ -698,16 +708,19 @@ async fn hosted_listener_requires_a_valid_id_token_when_an_issuer_is_set() {
     )
     .unwrap();
     // The API echoes whether the token header got through.
-    let app = auth.apply(axum::Router::new().route(
-        "/v1/health",
-        axum::routing::get(|h: axum::http::HeaderMap| async move {
-            if h.contains_key("authorization") {
-                "leaked"
-            } else {
-                "ok"
-            }
-        }),
-    ));
+    let app = auth.apply(
+        axum::Router::new().route(
+            "/v1/health",
+            axum::routing::get(|h: axum::http::HeaderMap| async move {
+                if h.contains_key("authorization") {
+                    "leaked"
+                } else {
+                    "ok"
+                }
+            }),
+        ),
+        None,
+    );
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let call = |token: Option<String>| {
         let app = app.clone();
@@ -750,12 +763,214 @@ async fn hosted_listener_requires_a_valid_id_token_when_an_issuer_is_set() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+/// A minimal hosted router over `web`, so a test can rebuild the folder
+/// under it and ask for the page again.
+fn web_router(web: &std::path::Path) -> axum::Router {
+    quarkd::guard::hosted_router(
+        axum::Router::new().route("/v1/health", axum::routing::get(|| async { "ok" })),
+        Some(web.to_path_buf()),
+    )
+}
+
+async fn get(app: &axum::Router, uri: &str) -> (StatusCode, axum::http::HeaderMap, String) {
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("host", "ws.quark.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    (status, headers, body)
+}
+
+fn write_build(web: &std::path::Path, hash: &str) {
+    std::fs::create_dir_all(web.join("assets")).unwrap();
+    std::fs::write(
+        web.join("index.html"),
+        format!(
+            "<!doctype html><html><head><title>Quark</title>\
+             <script type=\"module\" src=\"./assets/index-{hash}.js\"></script></head>\
+             <body><div id=\"root\"></div></body></html>"
+        ),
+    )
+    .unwrap();
+    std::fs::write(web.join(format!("assets/index-{hash}.js")), "// app").unwrap();
+}
+
 #[tokio::test]
-async fn a_trusted_gateway_or_no_setting_lets_requests_through() {
+async fn hosted_page_follows_a_rebuild_without_a_restart() {
+    let web = tempfile::tempdir().unwrap();
+    write_build(web.path(), "AAAAAAAA");
+    let app = web_router(web.path());
+
+    let (status, headers, body) = get(&app, "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("/assets/index-AAAAAAAA.js"), "{body}");
+    assert!(body.contains(r#"<meta name="quark-hosted" content="1" />"#));
+    assert_eq!(headers["cache-control"], "no-store");
+
+    // Rebuild in place: new page, new hashed file, old file gone.
+    std::fs::remove_file(web.path().join("assets/index-AAAAAAAA.js")).unwrap();
+    write_build(web.path(), "BBBBBBBB");
+
+    let (status, _, body) = get(&app, "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("/assets/index-BBBBBBBB.js"), "{body}");
+    assert!(!body.contains("AAAAAAAA"), "{body}");
+
+    let (status, headers, _) = get(&app, "/assets/index-BBBBBBBB.js").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+
+    // The page's own reload path: a SPA route serves the same fresh page.
+    let (status, _, body) = get(&app, "/some/route").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("BBBBBBBB"), "{body}");
+}
+
+#[tokio::test]
+async fn hosted_page_is_temporary_while_the_folder_is_missing_or_half_filled() {
+    let web = tempfile::tempdir().unwrap();
+    write_build(web.path(), "AAAAAAAA");
+    let app = web_router(web.path());
+    assert_eq!(get(&app, "/").await.0, StatusCode::OK);
+
+    // A build deletes the folder before it fills it.
+    std::fs::remove_dir_all(web.path().join("assets")).unwrap();
+    std::fs::remove_file(web.path().join("index.html")).unwrap();
+    let (status, headers, body) = get(&app, "/").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["retry-after"], "1");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(body.contains("web_app_unavailable"), "{body}");
+    assert!(!body.contains(web.path().to_str().unwrap()), "{body}");
+
+    // Half filled: the new page is there, its file is not yet.
+    std::fs::write(
+        web.path().join("index.html"),
+        "<!doctype html><html><head>\
+         <script type=\"module\" src=\"./assets/index-CCCCCCCC.js\"></script></head></html>",
+    )
+    .unwrap();
+    assert_eq!(get(&app, "/").await.0, StatusCode::SERVICE_UNAVAILABLE);
+
+    // The build lands: the same router serves the new page, no restart.
+    std::fs::create_dir_all(web.path().join("assets")).unwrap();
+    std::fs::write(web.path().join("assets/index-CCCCCCCC.js"), "// app").unwrap();
+    let (status, _, body) = get(&app, "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("CCCCCCCC"), "{body}");
+}
+
+#[tokio::test]
+async fn hosted_files_keep_their_safeguards() {
+    let web = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    write_build(web.path(), "AAAAAAAA");
+    std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.txt"),
+        web.path().join("leak.txt"),
+    )
+    .unwrap();
+    std::fs::write(web.path().join("plain.txt"), "plain").unwrap();
+    let app = web_router(web.path());
+
+    // Traversal and a symlink out of the folder are 404, naming no folders.
+    for uri in ["/../secret.txt", "/%2e%2e/secret.txt", "/leak.txt"] {
+        let (status, _, body) = get(&app, uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        assert!(!body.contains("secret"), "{uri}: {body}");
+        assert!(!body.contains(outside.path().to_str().unwrap()), "{uri}");
+    }
+
+    // A plain (unhashed) file is revalidated, never cached for good.
+    let (status, headers, _) = get(&app, "/plain.txt").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "no-cache");
+}
+
+#[tokio::test]
+async fn only_hashed_assets_are_cached_for_a_year() {
+    let web = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(web.path().join("assets")).unwrap();
+    std::fs::write(
+        web.path().join("index.html"),
+        "<!doctype html><html><head><title>Quark</title></head><body></body></html>",
+    )
+    .unwrap();
+    for (name, body) in [
+        ("assets/index-jI6zjTN8.css", "css"),
+        ("assets/index-Cn_GoIJC.js", "js"),
+        ("assets/my-chunk-name-8f3a2B9c.js", "js"),
+        ("assets/index-Ab1-XY_2.js", "js"),
+        ("assets/apple-touch-icon.png", "png"),
+        ("apple-touch-icon.png", "png"),
+        ("favicon.svg", "svg"),
+        ("assets/favicon.svg", "svg"),
+    ] {
+        std::fs::write(web.path().join(name), body).unwrap();
+    }
+    let app = web_router(web.path());
+    let immutable = "public, max-age=31536000, immutable";
+    for uri in [
+        "/assets/index-jI6zjTN8.css",
+        "/assets/index-Cn_GoIJC.js",
+        "/assets/my-chunk-name-8f3a2B9c.js",
+        "/assets/index-Ab1-XY_2.js",
+    ] {
+        let (status, headers, _) = get(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(headers["cache-control"], immutable, "{uri}");
+    }
+    for uri in [
+        "/assets/apple-touch-icon.png",
+        "/apple-touch-icon.png",
+        "/favicon.svg",
+        "/assets/favicon.svg",
+    ] {
+        let (status, headers, _) = get(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(headers["cache-control"], "no-cache", "{uri}");
+    }
+
+    // An error answer for a hashed name is not cached for a year either:
+    // a range past the end of the file is 416.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/index-jI6zjTN8.css")
+                .header("host", "ws.quark.example")
+                .header("range", "bytes=999-")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(res.headers()["cache-control"], "no-cache");
+}
+
+#[tokio::test]
+async fn a_trusted_gateway_or_the_unsafe_override_lets_requests_through() {
     use quarkd::hosted_auth::HostedAuth;
-    for auth in [HostedAuth::TrustGateway, HostedAuth::Unset] {
-        let app = auth
-            .apply(axum::Router::new().route("/v1/health", axum::routing::get(|| async { "ok" })));
+    for auth in [HostedAuth::TrustGateway, HostedAuth::Open] {
+        let app = auth.apply(
+            axum::Router::new().route("/v1/health", axum::routing::get(|| async { "ok" })),
+            None,
+        );
         let res = app
             .oneshot(Request::get("/v1/health").body(Body::empty()).unwrap())
             .await

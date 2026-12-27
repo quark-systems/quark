@@ -1,5 +1,6 @@
 import { enc, req } from "./client";
 import { HarnessAuth } from "./harnesses";
+import type { SecretPlace } from "./projects";
 
 // Accounts and pools per harness, with per-account quota (quark#23, ADR-11).
 export type QuotaState = "pending" | "known" | "unavailable" | "error" | "unsupported";
@@ -28,8 +29,10 @@ export interface ProviderQuota {
 export interface Account {
   /** `acc_...`, or `default-<harness>` for a harness's default account. */
   id: string; harness: string; label: string; config_dir?: string | null;
-  /** Signs in with an API key kept in the Keychain (an added key account, or a default one given a key); the key is never returned. */
+  /** Signs in with an API key Quark keeps (an added key account, or a default one given a key); the key is never returned. */
   api_key?: boolean;
+  /** Which store has the key; absent when unknown (an older Quark). */
+  key_kept_in?: SecretPlace | null;
   /** A key account's team. */
   team_id?: string | null;
   /** The harness's usual login; listed but cannot be removed. */
@@ -59,8 +62,14 @@ export interface Account {
   /** Who the agent's own login says this is (e.g. a Claude or Codex login's email), when Quark can read it. */
   identity?: string | null;
 }
-/** A token kept in the Keychain: never the token, only its last four characters and when it was set. */
-export interface KeptCredential { hint: string; set_at: string }
+/** A token Quark keeps: never the token, only its last four characters and when it was set. */
+export interface KeptCredential {
+  hint: string; set_at: string;
+  /** Which store has it; absent when unknown (an older Quark). */
+  kept_in?: SecretPlace | null;
+  /** Its earlier value may still be in the system keyring; Quark deletes it once it can. */
+  old_copy?: boolean;
+}
 /** What is kept for a project: the GitHub token its workers on worker hosts clone, push and open PRs with. */
 export interface ProjectCredentials { github_token?: KeptCredential | null; jira_token?: KeptCredential | null; linear_token?: KeptCredential | null }
 export type AccountAvailability = "enabled" | "draining" | "disabled";
@@ -95,7 +104,7 @@ export interface AccountChangePlan {
 }
 export interface AccountChangeApplied { project_id: string; project_name: string; commit?: string | null; coordinator: boolean }
 export interface AccountChangeOutcome { account?: Account | null; removed: boolean; changed: AccountChangeApplied[] }
-/** A config directory, or for a key harness an API key (kept in the Keychain) and its team. */
+/** A config directory, or for a key harness an API key (kept by Quark) and its team. */
 export interface CreateAccount {
   harness: string; label?: string | null; config_dir?: string; api_key?: string | null; team_id?: string | null; pools?: string[];
   /** A sign-in token (from `HarnessInfo.host_token_command`) for a token account; leave `config_dir` empty. */
@@ -129,7 +138,7 @@ export const accountsApi = {
   enableAccount: (id: string) => req<Account>("POST", `/v1/accounts/${enc(id)}/enable`),
   /** Reads quota letting macOS prompt for the login's Keychain item; answers once the prompt is. */
   keychainGrant: (id: string) => req<Account>("POST", `/v1/accounts/${enc(id)}/keychain-grant`),
-  /** Keeps an API key in the Keychain for a default account to sign in with, wherever quarkd runs. */
+  /** Keeps an API key for a default account to sign in with, wherever quarkd runs. */
   setAccountKey: (id: string, apiKey: string) => req<Account>("PUT", `/v1/accounts/${enc(id)}/key`, { api_key: apiKey }),
   /** Forgets a default account's kept key; it signs in from quarkd's environment again. */
   clearAccountKey: (id: string) => req<Account>("DELETE", `/v1/accounts/${enc(id)}/key`),

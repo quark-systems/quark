@@ -12,12 +12,13 @@
 //! target reported `pending` is finished by importing again.
 
 use std::path::Path as FsPath;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::Json;
+use axum::response::Response;
 use futures_util::StreamExt;
 use quark_auth::Claims;
 use quark_systems::{
@@ -30,7 +31,10 @@ use tokio::io::AsyncWriteExt;
 use utoipa::{IntoParams, OpenApi};
 
 use super::{db, ApiError, AppState};
+use crate::memory_guard::Claim;
 use crate::project_import::{self, ImportError, Loaded};
+use crate::runtime::DaemonRuntime;
+use crate::store::LinkKey;
 
 /// The largest bundle accepted: 4 GiB.
 pub const MAX_BUNDLE_BYTES: u64 = 4 << 30;
@@ -38,7 +42,7 @@ const DEFAULT_WAIT: u64 = 120;
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(import, import_into),
+    paths(import, import_into, room),
     components(schemas(ProjectImportReport, ImportedTarget))
 )]
 pub struct Api;
@@ -46,6 +50,7 @@ pub struct Api;
 pub fn router() -> axum::Router<AppState> {
     axum::Router::new()
         .route("/v1/imports/project", axum::routing::post(import))
+        .route("/v1/imports/room", axum::routing::get(room))
         .route("/v1/projects/{id}/import", axum::routing::post(import_into))
 }
 
@@ -60,6 +65,19 @@ pub struct ImportQuery {
     /// reported `pending`, and importing the same bundle again finishes it.
     #[serde(default)]
     pub wait_secs: Option<u64>,
+    /// The bundle is a move: a Project already here but archived (an earlier
+    /// move here was undone) takes the bundle's state and runs again.
+    #[serde(default)]
+    pub moved: bool,
+    /// How many Projects the bundle holds, so one that would not fit in a
+    /// Quark Cluster's memory is refused before it is sent; default 1.
+    #[serde(default)]
+    pub projects: Option<u64>,
+    /// Set by a split where the Project lives: repos in local folders work
+    /// for the teams too.
+    #[serde(skip)]
+    #[param(ignore)]
+    pub in_place: bool,
 }
 
 impl From<ImportError> for ApiError {
@@ -91,18 +109,19 @@ impl From<ImportError> for ApiError {
         (status = 200, body = ProjectImportReport),
         (status = 400, description = "Not a bundle, or one that does not match its manifest", body = ErrorBody),
         (status = 409, description = "A Project with the bundle's id belongs to someone else", body = ErrorBody),
-        (status = 413, description = "Larger than 4 GiB", body = ErrorBody)
+        (status = 413, description = "Larger than 4 GiB", body = ErrorBody),
+        (status = 507, description = "`low_memory`: it would not fit in this Quark Cluster's memory", body = ErrorBody)
     )
 )]
 pub async fn import(
     State(state): State<AppState>,
     claims: Option<axum::Extension<Claims>>,
+    axum::Extension(rt): axum::Extension<Arc<DaemonRuntime>>,
     Query(q): Query<ImportQuery>,
     body: Body,
-) -> Result<Json<ProjectImportReport>, ApiError> {
-    run(&state, claims.as_deref(), &q, None, body)
-        .await
-        .map(Json)
+) -> Result<Response, ApiError> {
+    let room = claim_room(&rt, &q, &body)?;
+    run(state, claims.as_deref(), q, None, room, body).await
 }
 
 /// Import a one-target bundle as Project `id`.
@@ -120,44 +139,127 @@ pub async fn import(
         (status = 200, body = ProjectImportReport),
         (status = 400, description = "Not a bundle of this Project", body = ErrorBody),
         (status = 409, description = "The Project belongs to someone else", body = ErrorBody),
-        (status = 413, description = "Larger than 4 GiB", body = ErrorBody)
+        (status = 413, description = "Larger than 4 GiB", body = ErrorBody),
+        (status = 507, description = "`low_memory`: it would not fit in this Quark Cluster's memory", body = ErrorBody)
     )
 )]
 pub async fn import_into(
     State(state): State<AppState>,
     claims: Option<axum::Extension<Claims>>,
+    axum::Extension(rt): axum::Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
     Query(q): Query<ImportQuery>,
     body: Body,
-) -> Result<Json<ProjectImportReport>, ApiError> {
-    run(&state, claims.as_deref(), &q, Some(id), body)
-        .await
-        .map(Json)
+) -> Result<Response, ApiError> {
+    let room = claim_room(&rt, &q, &body)?;
+    run(state, claims.as_deref(), q, Some(id), room, body).await
 }
 
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct RoomQuery {
+    /// How many Projects would come; default 1.
+    #[serde(default)]
+    pub projects: Option<u64>,
+    /// The bundle's size in bytes, when known.
+    #[serde(default)]
+    pub bytes: Option<u64>,
+}
+
+/// Whether an import would fit.
+///
+/// A move asks the target before it exports, and again before it sends the
+/// bundle. Only a Quark Cluster ever says no: its memory is limited.
+#[utoipa::path(
+    get,
+    path = "/v1/imports/room",
+    tag = "imports",
+    params(RoomQuery),
+    responses(
+        (status = 204, description = "It fits"),
+        (status = 507, description = "`low_memory`: it would not fit in this Quark Cluster's memory", body = ErrorBody)
+    )
+)]
+pub async fn room(
+    axum::Extension(rt): axum::Extension<Arc<DaemonRuntime>>,
+    Query(q): Query<RoomQuery>,
+) -> Result<StatusCode, ApiError> {
+    if let Some(m) = &rt.memory {
+        m.room_for(q.projects.unwrap_or(1), q.bytes.unwrap_or(0))?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Refuses a bundle that would not fit, before its body is read (a hosted
+/// Quark's temporary files are in memory too), and keeps the room for one
+/// that does. An estimate, from what the caller says it sends:
+/// [`import_bundle`] checks what the bundle really holds.
+fn claim_room(rt: &DaemonRuntime, q: &ImportQuery, body: &Body) -> Result<Option<Claim>, ApiError> {
+    let Some(m) = &rt.memory else { return Ok(None) };
+    m.claim(q.projects.unwrap_or(1), size_of(body)).map(Some)
+}
+
+/// The body's size as its sender gave it; 0 when it did not.
+fn size_of(body: &Body) -> u64 {
+    axum::body::HttpBody::size_hint(body).exact().unwrap_or(0)
+}
+
+/// Takes the bundle in, then imports it as a task of its own: a group takes
+/// minutes, longer than what stands in front of a Cluster keeps a silent
+/// connection, and must not stop half way when the caller leaves.
 async fn run(
-    state: &AppState,
+    state: AppState,
     claims: Option<&Claims>,
-    q: &ImportQuery,
+    q: ImportQuery,
     want_id: Option<String>,
+    mut room: Option<Claim>,
     body: Body,
-) -> Result<ProjectImportReport, ApiError> {
+) -> Result<Response, ApiError> {
+    /// One import at a time, so asking again waits for the one still going
+    /// on and then finds what it made.
+    static IMPORTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     let work = tempfile::tempdir().map_err(internal)?;
     let bundle = work.path().join("bundle.tar.gz");
-    receive(body, &bundle).await?;
+    let projects = q.projects.unwrap_or(1);
+    let size = receive(body, &bundle, room.as_mut().map(|r| (r, projects))).await?;
     let owner = super::owners::caller_as_owner(claims);
-    import_bundle(state, &owner, q, want_id, false, work.path(), &bundle).await
+    Ok(super::long_answer::answer(async move {
+        let _one = IMPORTING.lock().await;
+        if let Some(room) = &mut room {
+            // What was free may have gone to the import it waited for. That
+            // one may have made these Projects too, so only the bundle counts
+            // until it is unpacked and says which they are.
+            room.change(0, size)?;
+        }
+        import_bundle(
+            &state,
+            &owner,
+            &q,
+            want_id,
+            false,
+            room,
+            work.path(),
+            &bundle,
+        )
+        .await
+    })
+    .await)
 }
 
 /// Imports the bundle at `bundle`, unpacking it under `work`. With
 /// `refresh`, a Project already here takes the bundle's Project repo and
-/// decision answers too (Move back); otherwise those are only added.
+/// decision answers too (Move back); otherwise those are only added. `room`
+/// is the import's claim on a hosted Quark's memory, held until it is done;
+/// a bundle whose Projects don't fit is refused before any is made.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn import_bundle(
     state: &AppState,
     owner: &Option<crate::store::ProjectOwner>,
     q: &ImportQuery,
     want_id: Option<String>,
     refresh: bool,
+    mut room: Option<Claim>,
     work: &FsPath,
     bundle: &FsPath,
 ) -> Result<ProjectImportReport, ApiError> {
@@ -180,6 +282,29 @@ pub(crate) async fn import_bundle(
             ));
         }
     }
+    if refresh {
+        // Only a Project frozen here may be overwritten.
+        for id in manifest.targets.iter().map(|t| target_id(&manifest, t)) {
+            let pid = id.clone();
+            let free = db(state, move |s| match s.get_project(&pid) {
+                Ok(_) => s.is_moved(&pid),
+                Err(crate::store::StoreError::NotFound) => Ok(true),
+                Err(e) => Err(e),
+            })
+            .await?;
+            if !free {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "project_exists",
+                    format!("Project {id} is running here"),
+                ));
+            }
+        }
+    }
+    if let Some(room) = &mut room {
+        // Unpacked by now, so its files are in what is used.
+        room.change(coming(state, &manifest).await?, 0)?;
+    }
     let wait = Duration::from_secs(q.wait_secs.unwrap_or(DEFAULT_WAIT));
     let mut targets = Vec::new();
     let mut ids = std::collections::BTreeMap::new();
@@ -189,7 +314,18 @@ pub(crate) async fn import_bundle(
         ids.insert(t.dir.clone(), id.clone());
         targets.push(target(state, q, owner, t, &loaded, id, wait, refresh).await?);
     }
-    let links = record_links(state, &manifest, &ids, &targets, q.dry_run).await?;
+    if refresh || (q.moved && !q.dry_run) {
+        drop_links(state, &manifest, &ids).await?;
+    }
+    let links = record_links(
+        state,
+        &manifest,
+        &ids,
+        &targets,
+        q.dry_run,
+        refresh || q.moved,
+    )
+    .await?;
     if !q.dry_run {
         set_parents(state, &manifest, &ids, &targets).await?;
     }
@@ -201,6 +337,59 @@ pub(crate) async fn import_bundle(
     })
 }
 
+/// How many of the manifest's Projects don't run here yet.
+async fn coming(state: &AppState, m: &BundleManifest) -> Result<u64, ApiError> {
+    let ids: Vec<String> = m.targets.iter().map(|t| target_id(m, t)).collect();
+    db(state, move |s| {
+        let mut n = 0;
+        for id in &ids {
+            match s.get_project(id) {
+                Ok(p) if p.archived_at.is_none() => {}
+                Ok(_) | Err(crate::store::StoreError::NotFound) => n += 1,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(n)
+    })
+    .await
+}
+
+/// Removes the links between the manifest's Projects that it does not list:
+/// someone removed them where the group was.
+async fn drop_links(
+    state: &AppState,
+    m: &BundleManifest,
+    ids: &std::collections::BTreeMap<String, String>,
+) -> Result<(), ApiError> {
+    let listed: Vec<LinkKey> = m
+        .links
+        .iter()
+        .filter_map(|l| {
+            Some(LinkKey {
+                project_id: ids.get(&l.target)?.clone(),
+                issue_id: l.issue.clone(),
+                depends_on_project: ids.get(l.depends_on_target.as_ref()?)?.clone(),
+                depends_on_issue: l.depends_on.clone(),
+            })
+        })
+        .collect();
+    let issues = super::beads::issues(state);
+    for id in ids.values() {
+        let pid = id.clone();
+        for l in db(state, move |s| s.list_project_links(&pid)).await? {
+            let key = LinkKey::from(&l);
+            if &l.project_id != id
+                || !ids.values().any(|x| x == &l.depends_on_project)
+                || listed.contains(&key)
+            {
+                continue;
+            }
+            crate::cross_links::unlink(&issues, &state.store, &key).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Records the manifest's links between Projects, by the ids the targets
 /// became; a link whose blocker stays behind points at the source Project.
 /// Links of a target that was not created are left for the next import.
@@ -210,6 +399,7 @@ async fn record_links(
     ids: &std::collections::BTreeMap<String, String>,
     targets: &[ImportedTarget],
     dry_run: bool,
+    moved: bool,
 ) -> Result<ImportCount, ApiError> {
     let mut out = ImportCount::default();
     let created = |dir: &str| {
@@ -234,7 +424,33 @@ async fn record_links(
         };
         let l = l.clone();
         if db(state, move |s| {
-            s.add_project_link(&project, &l.issue, &on, &l.depends_on, &l.kind)
+            let new = s.add_project_link(&project, &l.issue, &on, &l.depends_on, &l.kind)?;
+            let key = LinkKey {
+                project_id: project,
+                issue_id: l.issue,
+                depends_on_project: on,
+                depends_on_issue: l.depends_on,
+            };
+            if new && l.resolved {
+                s.resolve_project_link(&key)?;
+            } else if !new && moved && !l.resolved {
+                // Its blocker closed here after an earlier move, but is open
+                // again in what arrives now: hold the issue anew.
+                let done = s
+                    .get_project_link(&key)?
+                    .is_some_and(|have| have.resolved_at.is_some());
+                if done {
+                    s.remove_project_link(&key)?;
+                    s.add_project_link(
+                        &key.project_id,
+                        &key.issue_id,
+                        &key.depends_on_project,
+                        &key.depends_on_issue,
+                        &l.kind,
+                    )?;
+                }
+            }
+            Ok(new)
         })
         .await?
         {
@@ -279,9 +495,12 @@ async fn set_parents(
 }
 
 /// The id target `t` becomes: the source Project's for a one-target bundle
-/// (the Project moves), a new one for each target of a split.
-fn target_id(m: &BundleManifest, t: &BundleTarget) -> String {
-    if m.targets.len() == 1 {
+/// (the Project moves), its own in a group, a new one for each target of a
+/// split.
+pub(super) fn target_id(m: &BundleManifest, t: &BundleTarget) -> String {
+    if let Some(id) = &t.project_id {
+        id.clone()
+    } else if m.targets.len() == 1 {
         m.source.project_id.clone()
     } else {
         // Stable across imports of the same bundle, so importing again
@@ -297,8 +516,16 @@ fn target_id(m: &BundleManifest, t: &BundleTarget) -> String {
 }
 
 /// Streams the request body to `to`, refusing more than
-/// [`MAX_BUNDLE_BYTES`].
-async fn receive(body: Body, to: &FsPath) -> Result<(), ApiError> {
+/// [`MAX_BUNDLE_BYTES`]; returns its size. One that did not say its size
+/// grows its claim, on `room` for that many Projects, as it comes in.
+async fn receive(
+    body: Body,
+    to: &FsPath,
+    mut room: Option<(&mut Claim, u64)>,
+) -> Result<u64, ApiError> {
+    /// How much more is claimed at a time.
+    const STEP: u64 = 64 << 20;
+    let mut expected = size_of(&body);
     let mut file = tokio::fs::File::create(to).await.map_err(internal)?;
     let mut stream = body.into_data_stream();
     let mut n: u64 = 0;
@@ -312,13 +539,19 @@ async fn receive(body: Body, to: &FsPath) -> Result<(), ApiError> {
                 "a bundle may be at most 4 GiB",
             ));
         }
+        if n > expected {
+            expected = n + STEP;
+            if let Some((room, projects)) = &mut room {
+                room.change(*projects, expected)?;
+            }
+        }
         file.write_all(&chunk).await.map_err(internal)?;
     }
     file.flush().await.map_err(internal)?;
     if n == 0 {
         return Err(ApiError::invalid("send the bundle as the request body"));
     }
-    Ok(())
+    Ok(n)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -367,10 +600,20 @@ async fn target(
             ));
         }
     }
+    // An earlier move here that was undone left this copy archived.
+    let again = q.moved
+        && existing
+            .as_ref()
+            .is_some_and(|(p, _)| p.archived_at.is_some());
+    let refresh = refresh || again;
+    // There while a Project made here still lacks its settings: an import
+    // that stopped before them leaves them to the next one.
+    let unsettled = state.layout.project_repo(&id).with_extension("importing");
+    let settle = existing.is_none() || unsettled.exists();
     let seeded = loaded.project_git().is_some();
     // Preflight: what this Quark needs before the Project can run here.
     let agent = if existing.is_none() {
-        let agent = preflight(state, t, loaded, &mut out.checks).await?;
+        let agent = preflight(state, t, loaded, q.in_place, &mut out.checks).await?;
         if let Some(block) = out.checks.iter().find(|c| c.level == CheckLevel::Block) {
             let why = block.message.clone();
             return Ok(fail(out, &why));
@@ -423,6 +666,8 @@ async fn target(
                 return Ok(fail(out, &format!("Project repo: {e}")));
             }
         }
+        std::fs::create_dir_all(unsettled.parent().unwrap_or(&bare)).map_err(internal)?;
+        std::fs::write(&unsettled, "").map_err(internal)?;
         let p = &loaded.project;
         let input = CreateProject {
             name: p.name.clone(),
@@ -444,6 +689,7 @@ async fn target(
             Ok(p) => p,
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&bare);
+                let _ = std::fs::remove_file(&unsettled);
                 return Ok(fail(out, e.message()));
             }
         };
@@ -459,12 +705,25 @@ async fn target(
             super::routes::start_provisioning(state, &id);
         }
     }
+    if existing
+        .as_ref()
+        .is_some_and(|(p, _)| p.status == ProjectStatus::Failed)
+    {
+        // An earlier import could not set it up; whatever stopped it may be
+        // fixed by now.
+        let pid = id.clone();
+        db(state, move |s| {
+            s.set_project_status(&pid, ProjectStatus::Provisioning, None, None, None)
+        })
+        .await?;
+        super::routes::start_provisioning(state, &id);
+    }
     let deadline = Instant::now() + wait;
     let project = match ready(state, &id, deadline).await {
         Ok(p) => p,
         Err(why) => return Ok(pending(out, &why)),
     };
-    if existing.is_none() {
+    if settle {
         if let Err(e) = settings(state, &project, &loaded.project).await {
             out.detail = Some(format!("settings: {}", e.message()));
         }
@@ -478,8 +737,43 @@ async fn target(
                 ImportOutcome::NotImported
             }
         };
+        let _ = std::fs::remove_file(&unsettled);
     }
-    // Decisions and proposals first: they need no Beads.
+    // Not in until the issues are: a `pending` answer must not count them.
+    out.decisions = ImportCount::default();
+    let mut proposals = ImportCount::default();
+    for p in &loaded.proposals {
+        let (pid, p) = (id.clone(), p.clone());
+        if db(state, move |s| s.import_memory_proposal(&pid, &p)).await? {
+            proposals.imported += 1;
+        } else {
+            proposals.present += 1;
+        }
+    }
+    out.memory_proposals = proposals;
+    for e in &loaded.book {
+        let (pid, e) = (id.clone(), e.clone());
+        db(state, move |s| s.import_memory_book_entry(&pid, &e)).await?;
+    }
+    reindex_library(state, &project).await;
+    if loaded.issues().is_some() || loaded.memories().is_some() {
+        if let Err(why) = beads_ready(state, &id, deadline).await {
+            return Ok(pending(
+                out,
+                &format!("{why}; import again once Beads is set up"),
+            ));
+        }
+        match beads(state, &id, loaded, again).await {
+            Ok((issues, memories)) => {
+                out.issues = issues;
+                out.memories = memories;
+            }
+            Err(e) => return Ok(pending(out, &format!("issues and memories: {e}"))),
+        }
+    }
+    // After the issues: each decision gets a bead of its own
+    // (`decision_beads`), and making hundreds of those beside `bd import`
+    // makes one of the two fail.
     let mut decisions = ImportCount::default();
     for d in &loaded.decisions {
         let (pid, d) = (id.clone(), d.clone());
@@ -495,31 +789,17 @@ async fn target(
         }
     }
     out.decisions = decisions;
-    let mut proposals = ImportCount::default();
-    for p in &loaded.proposals {
-        let (pid, p) = (id.clone(), p.clone());
-        if db(state, move |s| s.import_memory_proposal(&pid, &p)).await? {
-            proposals.imported += 1;
-        } else {
-            proposals.present += 1;
+    if t.archived && q.moved {
+        super::lifecycle::archive(state, &id).await?;
+        if let Err(e) = super::lifecycle::stop_coordinator(state, &id).await {
+            tracing::warn!(project = %id, error = %e, "the archived Project's coordinator did not stop");
         }
-    }
-    out.memory_proposals = proposals;
-    reindex_library(state, &project).await;
-    if loaded.issues().is_some() || loaded.memories().is_some() {
-        if let Err(why) = beads_ready(state, &id, deadline).await {
-            return Ok(pending(
-                out,
-                &format!("{why}; import again once Beads is set up"),
-            ));
-        }
-        match beads(state, &id, loaded).await {
-            Ok((issues, memories)) => {
-                out.issues = issues;
-                out.memories = memories;
-            }
-            Err(e) => return Ok(pending(out, &format!("issues and memories: {e}"))),
-        }
+    } else if again {
+        let pid = id.clone();
+        db(state, move |s| s.set_project_archived(&pid, false)).await?;
+        state
+            .beads
+            .watch_project(state.store.clone(), state.layout.home.clone(), &id);
     }
     Ok(out)
 }
@@ -550,6 +830,7 @@ async fn preflight(
     state: &AppState,
     t: &BundleTarget,
     loaded: &Loaded,
+    in_place: bool,
     checks: &mut Vec<PreflightCheck>,
 ) -> Result<Option<AgentConfig>, ApiError> {
     let check = |level, code: &str, message: String| PreflightCheck {
@@ -559,7 +840,7 @@ async fn preflight(
         message,
     };
     for r in &loaded.project.repos {
-        if crate::project_export::local_path(&r.url).is_some() {
+        if !in_place && crate::project_export::local_path(&r.url).is_some() {
             checks.push(check(
                 CheckLevel::Block,
                 "repo_local",
@@ -686,11 +967,15 @@ async fn settings(
     };
     let id = project.id.clone();
     db(state, move |s| s.update_project(&id, input)).await?;
+    if let Some(text) = p.memory_charter.clone() {
+        let id = project.id.clone();
+        db(state, move |s| s.set_memory_charter(&id, &text, "import")).await?;
+    }
     Ok(())
 }
 
 /// Indexes the library the imported Project repo brought.
-async fn reindex_library(state: &AppState, project: &Project) {
+pub(super) async fn reindex_library(state: &AppState, project: &Project) {
     let Some(bare) = project.project_repo_path.clone() else {
         return;
     };
@@ -713,6 +998,7 @@ async fn beads(
     state: &AppState,
     id: &str,
     loaded: &Loaded,
+    replace: bool,
 ) -> Result<(ImportCount, ImportCount), String> {
     let home = &state.layout.home;
     let before = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
@@ -732,7 +1018,7 @@ async fn beads(
         let present = keys.iter().filter(|k| have.contains(*k)).count();
         state
             .beads
-            .import_jsonl(home, id, &file)
+            .import_jsonl(home, id, &file, replace)
             .await
             .map_err(|e| e.to_string())?;
         counts.push(ImportCount {
@@ -749,7 +1035,11 @@ async fn beads(
 }
 
 /// Waits for the Project to be provisioned.
-async fn ready(state: &AppState, id: &str, deadline: Instant) -> Result<Project, String> {
+pub(super) async fn ready(
+    state: &AppState,
+    id: &str,
+    deadline: Instant,
+) -> Result<Project, String> {
     loop {
         let sid = id.to_string();
         let p = db(state, move |s| s.get_project(&sid))
@@ -773,7 +1063,11 @@ async fn ready(state: &AppState, id: &str, deadline: Instant) -> Result<Project,
 }
 
 /// Waits for the Project's Beads database to be set up.
-async fn beads_ready(state: &AppState, id: &str, deadline: Instant) -> Result<(), String> {
+pub(super) async fn beads_ready(
+    state: &AppState,
+    id: &str,
+    deadline: Instant,
+) -> Result<(), String> {
     loop {
         let b = state.beads.status(&state.layout.home, id).await;
         match b.state {

@@ -211,6 +211,7 @@ const NEEDS: Record<string, [label: string, tone: WakeItem["tone"]]> = {
   "not landed": ["Not landed", "needs-you"],
   "base closed": ["Base closed", "needs-you"],
   policy: ["Update", "idle"],
+  memory: ["Memory", "idle"],
 };
 
 /** What the engine repeats after a worker's name, which the label already says. */
@@ -228,10 +229,12 @@ function nativeWake(t: string): Omit<EngineEvent, "raw"> | null {
   }
   const items = rows.map(([need, summary]) => wakeItem(need, summary));
   if (!items.length) return { kind: "wake", title: "Project event" };
-  const [one] = items;
-  const title = items.length === 1
-    ? `${one.label}: ${one.worker ?? clip(one.text, 80)}`
-    : `${items.length} things for the coordinator`;
+  // What Quark adds from Project memory is no thing to handle.
+  const asks = items.filter((i) => i.need !== "memory");
+  const [one] = asks.length ? asks : items;
+  const title = asks.length > 1
+    ? `${asks.length} things for the coordinator`
+    : `${one.label}: ${one.worker ?? clip(one.text, 80)}`;
   return { kind: "wake", title, items };
 }
 

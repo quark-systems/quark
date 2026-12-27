@@ -219,6 +219,15 @@ func (s *resourceSource) fleet(ctx context.Context) *fleetData {
 	return out
 }
 
+// nodeReady is whether Kubernetes calls the node Ready; ok is false when Prometheus can't say.
+func (s *resourceSource) nodeReady(ctx context.Context, node string) (ready, ok bool) {
+	rs, err := s.prom.query(ctx, `max(kube_node_status_condition{condition="Ready",status="true",node="`+node+`"})`)
+	if err != nil || len(rs) != 1 || rs[0].values[0] == nil {
+		return false, false
+	}
+	return *rs[0].values[0] >= 1, true
+}
+
 type fleetHistory struct {
 	Start  int64                 `json:"start"` // unix seconds of the first point
 	Step   int64                 `json:"step"`  // seconds between points

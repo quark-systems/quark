@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import type { Decision } from "../api";
 import { useStore } from "../store";
-import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES, Dialog, Spinner, Banner, ToastProvider, useToast, PersonMark, ProductMark, AgentRow, SetupList, SecretField, CopyField, TokenInput, RolePicker, StatTile, UsageBar, EmptyState, Drawer, Facts, inviteeKind, Meter, ScopeMark, ScopeStrip, AlarmRow, StackBar, NodeCard, GroupChip, TreeCell, LineChart } from ".";
+import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES, Dialog, Spinner, Banner, ToastProvider, useToast, PersonMark, ProductMark, AgentRow, SetupList, SecretField, CopyField, TokenInput, RolePicker, StatTile, UsageBar, EmptyState, Drawer, Facts, inviteeKind, Meter, ScopeMark, ScopeStrip, AlarmRow, StackBar, NodeCard, GroupChip, TreeCell, LineChart, HostColumn, WorkerChip, MapLinks, mapWidth, mapHeight, Lane, LaneCard, EventSpark, CostBar, CostKey, SlotTrack } from ".";
 import type { OrgRole, SecretState } from ".";
 
 export interface CatalogueEntry {
@@ -151,7 +151,7 @@ export const CATALOGUE: CatalogueEntry[] = [
   },
   {
     name: "ObjectRef",
-    when: "Show a decision, worker, pull request or artifact that a message is about, such as a message to the coordinator sent from the dock. Never show the object's id or link as text.",
+    when: "Show a decision, worker, pull request or artifact that a message is about, such as a message to the coordinator sent from the dock with ⌘↩. Never show the object's id or link as text.",
     contract: "kind: decision | worker | pull-request | artifact | page; tag is its short handle (D-14, #95); title (text or BeadText); status is its state word and tone; href opens it in its project. objectRefs.ts resolves an About line to these from the store.",
     example: () => <div className="cat-inline" style={{ flexDirection: "column", alignItems: "stretch", maxWidth: 480 }}>
       <ObjectRef kind="decision" tag="D-14" title="Switch slice 2 (dispatch) to the native engine?" status={{ label: "Needs you", tone: "needs-you" }} href="#/catalogue" />
@@ -307,7 +307,7 @@ export const CATALOGUE: CatalogueEntry[] = [
   {
     name: "Menu",
     when: "Offer a few app-wide actions or one choice from a small set behind a button, such as the app menu's Appearance. Not for picking a form value (use Select).",
-    contract: "trigger is a button element with its own aria-label; label names the menu; a group is a choice (value, options, onChange: the picked one shows a check and the menu stays open), a checkbox (label, checked, onCheckedChange: a switch that also keeps the menu open), checkboxes (several such switches, as a filter's file types) or actions (label, icon, detail, onSelect; description adds a second line, as on a choice; danger for removal, last in its own group and ending in … when a Dialog follows; disabled). Groups are split by a line and may carry an uppercase label.",
+    contract: "trigger is a button element with its own aria-label; label names the menu; onOpen refreshes what it lists; width fixes its width when rows vary; a group is a choice (value, options, onChange: the picked one shows a check and the menu stays open), a checkbox (label, checked, onCheckedChange: a switch that also keeps the menu open), checkboxes (several such switches, as a filter's file types) or actions (label, icon, detail, onSelect; description adds a second line, as on a choice; current ticks the one in use when the actions switch between things; aside is a second thing to do with the row, an icon button at its end; danger for removal, last in its own group and ending in … when a Dialog follows; disabled). Groups are split by a line and may carry an uppercase label.",
     example: () => <MenuExample />,
   },
   {
@@ -628,7 +628,7 @@ export const CATALOGUE: CatalogueEntry[] = [
   {
     name: "CandidateEditor",
     when: "Edit one dispatch candidate inside a Popover: harness tiles, model, effort, account and quota floor, each on one labelled line.",
-    contract: "label (prefix for every control's name), title, harnesses (tiles) + harness + onHarness, model (a ModelPicker or a note), efforts + effort + onEffort (null = default), pools + pool + onPool, floor + scopes + onFloor (null = off), issues, onMove (earlier/later, ordered rules only), onRemove.",
+    contract: "label (prefix for every control's name), title, harnesses (tiles) + harness + onHarness, model (a ModelPicker or a note), efforts + effort + onEffort (null = default), pools + pool + onPool, floor + scopes + onFloor (null = off), noQuota + onNoQuota (mark a candidate as having no quota to check), warning (why dispatch can never choose it, with the fix), issues, onMove (earlier/later, ordered rules only), onRemove.",
     example: () => <CandidateEditorExample />,
   },
   {
@@ -656,6 +656,7 @@ export const CATALOGUE: CatalogueEntry[] = [
     example: () => (
       <div className="flex flex-col gap-2" style={{ width: "100%", maxWidth: 560 }}>
         <Banner tone="danger" title="Leo Marsh's runtime can't wake." action={<Button>See usage</Button>}>No room on the cluster.</Banner>
+        <Banner tone="warn" title="Engine has done work since.">It stays in the archived Engine.</Banner>
         <Banner tone="info" title="IBM changed the Bob license." action={<Button>Review license</Button>}>Accept it to keep Bob on.</Banner>
         <Banner tone="ok" title="GitHub is connected.">12 repositories are available.</Banner>
       </div>
@@ -848,6 +849,48 @@ export const CATALOGUE: CatalogueEntry[] = [
     ),
   },
   {
+    name: "HostColumn",
+    when: "One machine on a runtime's live map: the runtime itself or a worker host, with the agents on it.",
+    contract: "index and rows place and size it (mapWidth, mapHeight); name, state (a StatePill), meta, cpu and memory (percents), heading over the chips, foot, look (awake, asleep, trouble), selected, onOpen; children, WorkerChips.",
+    example: () => (
+      <div className="relative isolate" style={{ width: mapWidth(1), height: mapHeight(1), maxWidth: "100%" }}>
+        <HostColumn index={0} rows={1} name="w1" state={<StatePill state="done" label="Awake" />} meta="24 GiB · node-a1" cpu={58} memory={64} heading="Workers" foot="1 worker" onOpen={() => {}}>
+          <WorkerChip row={0} name="Fix gripper torque" group={0} tone="busy" detail="Codex · working" />
+        </HostColumn>
+      </div>
+    ),
+  },
+  {
+    name: "WorkerChip",
+    when: "One coordinator or worker in a HostColumn, with its project's colour.",
+    contract: "row (its place), name, group (index into GROUP_FILL), tone and detail (harness and state in words), asks tints one that waits for a person, faded is for one that isn't running now.",
+    example: () => (
+      <div className="relative isolate" style={{ width: mapWidth(1), height: mapHeight(3), maxWidth: "100%" }}>
+        <HostColumn index={0} rows={3} name="w2" state={<StatePill state="busy" label="Repairing" />} cpu={null} memory={null} heading="Workers" foot="3 workers" look="trouble">
+          <WorkerChip row={0} name="Rewrite the docs navigation" group={1} tone="busy" detail="Kiro · working" />
+          <WorkerChip row={1} name="Depth calibration" group={2} tone="needs-you" detail="Codex · needs a person" asks />
+          <WorkerChip row={2} name="Encoder fuzzing" group={0} tone="idle" detail="Codex · stopped" faded />
+        </HostColumn>
+      </div>
+    ),
+  },
+  {
+    name: "MapLinks",
+    when: "The lines on a runtime's map from each coordinator to its workers.",
+    contract: "links [{from [column, row], to [column, row], group, dashed}]; columns and rows as the HostColumns have them. Decorative: put the same facts in words.",
+    example: () => (
+      <div className="relative isolate" style={{ width: mapWidth(2), height: mapHeight(1), maxWidth: "100%" }}>
+        <HostColumn index={0} rows={1} name="Runtime" state={<StatePill state="done" label="Awake" />} cpu={12} memory={40} heading="Coordinators" foot="1 coordinator">
+          <WorkerChip row={0} name="Arm firmware" group={0} tone="busy" detail="Codex · working" />
+        </HostColumn>
+        <HostColumn index={1} rows={1} name="w1" state={<StatePill state="done" label="Awake" />} cpu={58} memory={64} heading="Workers" foot="1 worker">
+          <WorkerChip row={0} name="Fix gripper torque" group={0} tone="busy" detail="Codex · working" />
+        </HostColumn>
+        <MapLinks columns={2} rows={1} links={[{ from: [0, 0], to: [1, 0], group: 0 }]} />
+      </div>
+    ),
+  },
+  {
     name: "LineChart",
     when: "Percent over time for a few series (CPU, memory, disk) with the alarm line.",
     contract: "series [{label, color (a CSS variable), points (0 to 100, null for gaps)}]; label says what changed, for screen readers; threshold; from and to under the ends.",
@@ -855,6 +898,67 @@ export const CATALOGUE: CatalogueEntry[] = [
       <div style={{ width: "100%", maxWidth: 480 }}>
         <LineChart label="Memory climbed from 62% to 84% over 24 hours" threshold={90} from="24 hours ago" to="now"
           series={[{ label: "CPU", color: "var(--blue)", points: [22, 31, 40, 36, 52, 41, 46, 41] }, { label: "Memory", color: "var(--yellow)", points: [62, 66, 71, 78, 80, 82, 84, 84] }]} />
+      </div>
+    ),
+  },
+  {
+    name: "Lane",
+    when: "Group cards that share a state: the inbox's Needs you, Running, and Failed and done; a recap's lanes; the dispatch queue. For plain rows with columns, use a table.",
+    contract: "state (its shape), title, count (a number, or words such as \"1 failed · 9 done\"), empty, framed (false inside a panel that has a border); children are LaneCards. Put lanes in a grid that wraps at 280px.",
+    example: () => (
+      <div className="grid w-full grid-cols-[repeat(auto-fit,minmax(240px,1fr))] items-start gap-3.5">
+        <Lane state="needs" title="Needs you" count={1}><LaneCard state="needs" kind="Prompt" when="4m ago" title="Allow db:reset on the test database?" detail="seed-big-carts · read off its screen" actions={<><Button kind="primary">Allow</Button><Button>Decline</Button></>} /></Lane>
+        <Lane state="busy" title="Running" count={0} empty="No worker is running." />
+      </div>
+    ),
+  },
+  {
+    name: "LaneCard",
+    when: "One thing in a Lane, settled where it stands: a decision, a prompt, a memory, a worker. A question that needs its evidence opens a DecisionCard instead.",
+    contract: "state tints needs you, failed and warning only; kind is one or two words; project is a ProjectLabel when lanes mix projects; when, title (3 lines), detail (2 lines), href; actions with one primary at most; error; children go above the actions (a Trail of last steps).",
+    example: () => (
+      <div className="flex w-full flex-col gap-2" style={{ maxWidth: 360 }}>
+        <LaneCard state="failed" kind="Failed" when="3h ago" title="Reindex Acme Search" detail="Codex · quota reached" actions={<Button>Try again</Button>} />
+        <LaneCard state="done" kind="Merged" when="6h ago" title="#418 Batch cart price lookups" detail="Merged after checks passed" />
+      </div>
+    ),
+  },
+  {
+    name: "EventSpark",
+    when: "How much happened over a stretch of time, where the shape matters more than the numbers: a recap, the dispatch backlog. For values someone reads off, use LineChart.",
+    contract: "bars [{n, state (needs, failed or warn: the most important thing in it), label (its tooltip)}]; label says the total for screen readers; from and to under the ends; threshold {at, label} draws a dashed line; height (48).",
+    example: () => (
+      <div className="w-full" style={{ maxWidth: 480 }}>
+        <EventSpark label="31 events, 1 needed you, 1 failed" from="9:40 PM" to="7:55 AM"
+          bars={[0, 1, 2, 1, 0, 3, 5, 2, 1, 0, 0, 1, 2, 4, 6, 3, 1, 0, 0, 1, 0, 0, 1, 3].map((n, i) => ({ n, state: i === 6 ? "needs" as const : i === 14 ? "failed" as const : undefined }))} />
+      </div>
+    ),
+  },
+  {
+    name: "CostBar",
+    when: "What a total is made of, step by step: a worker's turns, or the workers of a project. Down the rows it is a waterfall. For one amount against the largest, use UsageBar.",
+    contract: "segments [{kind (its place in the CostKey), value, label (tooltip)}]; max is the whole; start is the sum of the steps before it, so each bar begins where the last one ended; value is the amount as shown; label says it for screen readers.",
+    example: () => (
+      <div className="flex w-full flex-col gap-2" style={{ maxWidth: 420 }}>
+        <CostBar max={6} value="$3.90" label="The brief, $3.90" segments={[{ kind: 0, value: 1.9, label: "Output, $1.90" }, { kind: 1, value: 0.6, label: "New input, $0.60" }, { kind: 3, value: 1.4, label: "Cache reads, $1.40" }]} />
+        <CostBar max={6} start={3.9} value="$2.10" label="Use the new parser, $2.10" segments={[{ kind: 0, value: 1.2, label: "Output, $1.20" }, { kind: 3, value: 0.9, label: "Cache reads, $0.90" }]} />
+      </div>
+    ),
+  },
+  {
+    name: "CostKey",
+    when: "Above the CostBars it explains: which colour is which kind, and what each came to.",
+    contract: "kinds [{label, value}] in the order the bars' kind counts them, at most five.",
+    example: () => <CostKey kinds={[{ label: "Output", value: "$3.10" }, { label: "New input", value: "$0.60" }, { label: "Cache writes", value: "$0" }, { label: "Cache reads", value: "$2.30" }]} />,
+  },
+  {
+    name: "SlotTrack",
+    when: "Who is running where: a row per account or host, a slot per worker. A row that takes no new worker is held, and its note says why. For how full something is, use Meter.",
+    contract: "label, mark (a HarnessLogo), slots [{label, state, href}], free (only where a limit says how many), note, held.",
+    example: () => (
+      <div className="flex w-full flex-col gap-2" style={{ maxWidth: 480 }}>
+        <SlotTrack label="Claude Code, Work" slots={[{ label: "Fix the parser, running", state: "busy" }, { label: "Cart totals, needs you", state: "needs" }]} free={2} note="2 of 4" />
+        <SlotTrack label="Codex" held slots={[{ label: "Reindex, running", state: "busy" }]} note="Quota used up until 6:00 PM" />
       </div>
     ),
   },
@@ -915,7 +1019,8 @@ function CandidateEditorExample() {
         harnesses={[{ id: "claude-code", name: "Claude Code", mark: <CoordinatorMark size={14} /> }, { id: "codex", name: "Codex", mark: <CoordinatorMark size={14} /> }]}
         model={<ModelPicker label="Example candidate model" value={m} onChange={setM} choices={[{ id: "opus" }, { id: "sonnet" }]} />}
         efforts={["low", "medium", "high"]} effort={e} onEffort={setE} pools={["work", "personal"]} pool={p} onPool={setP}
-        floor={f} scopes={[["all_models", "All models"], ["all_products", "All products"]]} onFloor={setF} onRemove={() => {}} />
+        floor={f} scopes={[["all_models", "All models"], ["all_products", "All products"]]} onFloor={setF}
+        noQuota={false} onNoQuota={() => {}} onRemove={() => {}} />
     </div>
   );
 }

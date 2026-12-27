@@ -46,23 +46,17 @@ struct Harness {
 }
 
 impl Drop for Harness {
+    /// Server mode leaves a Dolt sql-server running for the database.
     fn drop(&mut self) {
-        let Ok(dirs) = std::fs::read_dir(self.home.path().join("beads")) else {
-            return;
-        };
-        for dir in dirs.flatten() {
-            let _ = std::process::Command::new(bd())
-                .args(["dolt", "stop"])
-                .current_dir(dir.path())
-                .output();
-        }
+        common::stop_dolt_for_home(self.home.path(), &bd());
     }
 }
 
 fn harness() -> Harness {
+    common::sweep_dead_test_homes();
     let store = Arc::new(Store::open_in_memory().unwrap());
     let engine = Arc::new(StubEngine::new());
-    let home = tempfile::tempdir().unwrap();
+    let home = common::test_home();
     let harnesses = Arc::new(HarnessRegistry::new(
         quarkd::harness::builtin(),
         common::agent_host(home.path()),
@@ -86,6 +80,7 @@ fn harness() -> Harness {
         compaction: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
         beads: Arc::new(
             Beads::new(Some(bd().into()), "http://127.0.0.1:7380".into()).with_auto_setup(),
         ),

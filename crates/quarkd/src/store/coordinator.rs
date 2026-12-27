@@ -14,8 +14,8 @@ use rusqlite::{params, OptionalExtension};
 
 use super::{
     api_task_ids, append_event, decision_from_row, decision_from_row_at, insert_decision,
-    mark_answered, new_id, number_if_unset, Result, Store, StoreError, COORDINATOR,
-    DECISION_COLUMNS, DECISION_SELECT,
+    mark_answered, new_id, number_if_unset, without_secrets, Result, Store, StoreError,
+    COORDINATOR, DECISION_COLUMNS, DECISION_SELECT,
 };
 
 /// `a` then each of `b` not in it.
@@ -76,8 +76,9 @@ impl Store {
         answers: Option<&str>,
     ) -> Result<Decision> {
         let engine_id = coordinator_decision_id(key);
+        let question = &*quark_redact::redact_prose(question);
         self.write(|tx, events| {
-            let brief = api_task_ids(tx, project_id, brief.normalized())?;
+            let brief = without_secrets(&api_task_ids(tx, project_id, brief.normalized())?)?;
             let pending = |sql_where: &str, a: &str| -> Result<Option<Decision>> {
                 Ok(tx
                     .query_row(
@@ -106,6 +107,47 @@ impl Store {
                 }
             }
             if let Some(old) = worker {
+                // A permission request's rewrite must keep every shown
+                // option mapped to an original choice (Reject always
+                // there, `Allow always` only when offered), or the
+                // person's pick could be read as a different choice.
+                let engine_id: Option<String> = tx
+                    .query_row(
+                        "SELECT engine_id FROM decisions WHERE id = ?1",
+                        params![old.id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if engine_id
+                    .as_deref()
+                    .is_some_and(quark_supervisor::prompt::is_permission_hold_id)
+                {
+                    let original =
+                        quark_supervisor::prompt::permission_original_decisions(&old.question)
+                            .or_else(|| {
+                                // Already rewritten once, so the question no
+                                // longer lists the original choices and the
+                                // previous rewrite may have dropped `always`.
+                                // Assume all three were offered: a rewrite
+                                // restoring `always` for a request that never
+                                // offered it is refused by the supervisor,
+                                // which still knows what the harness offered.
+                                (!old.brief.options.is_empty())
+                                    .then(|| vec!["once", "always", "reject"])
+                            });
+                    let Some(original) = original else {
+                        return Err(StoreError::Conflict(format!(
+                            "this permission question's original choices cannot be read \
+                             from its question ({}), so its options cannot be checked; \
+                             answer the worker with `answer` instead",
+                            old.question.lines().next().unwrap_or("")
+                        )));
+                    };
+                    let labels: Vec<String> =
+                        brief.options.iter().map(|o| o.label.clone()).collect();
+                    quark_supervisor::prompt::map_permission_options(&labels, &original)
+                        .map_err(StoreError::Conflict)?;
+                }
                 let mut d = Decision {
                     question: question.to_string(),
                     brief: DecisionBrief {
@@ -454,6 +496,110 @@ mod tests {
             )
             .unwrap();
         assert_ne!(next.id, d.id);
+    }
+
+    #[test]
+    fn framing_a_permission_question_checks_its_options_against_the_original() {
+        use crate::engine::Hold;
+        use quark_systems::{DecisionBrief, DecisionOption};
+
+        let store = Store::open_in_memory().unwrap();
+        let p = project(&store);
+        let hold = |key: &str, prompt: quark_supervisor::prompt::PermissionPrompt| Hold {
+            id: format!("a:{key}"),
+            task_id: Some("a".into()),
+            question: prompt.question("read", &["*.env".to_string()]),
+            answer: None,
+            answered_by: None,
+            brief: crate::engine::worker_brief("a"),
+        };
+        store
+            .apply_holds(
+                &p,
+                &[
+                    hold(
+                        "opencode-perm-per_1",
+                        quark_supervisor::prompt::permission("per_1", true),
+                    ),
+                    hold(
+                        "opencode-perm-per_2",
+                        quark_supervisor::prompt::permission("per_2", false),
+                    ),
+                ],
+                &now_rfc3339(),
+            )
+            .unwrap();
+        let brief = |labels: &[&str]| DecisionBrief {
+            options: labels
+                .iter()
+                .map(|l| DecisionOption {
+                    label: (*l).into(),
+                    consequence: None,
+                })
+                .collect(),
+            asked_by: Some("coordinator".into()),
+            ..Default::default()
+        };
+        // A rewrite with no Reject, an unmapped option, a duplicate,
+        // or a negated label is refused and leaves the hold as it was.
+        for bad in [
+            &["Allow once", "Allow always"][..],
+            &["Allow once", "Yes please", "Reject"][..],
+            &["Reject", "Reject"][..],
+            &["Allow once is not safe: reject", "Reject"][..],
+        ] {
+            let err = store
+                .ask_from_coordinator(
+                    &p,
+                    "perm",
+                    "Read .env?",
+                    brief(bad),
+                    Some("a:opencode-perm-per_1"),
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("original choices"),
+                "{bad:?}: {err}"
+            );
+            assert_eq!(
+                store.pending_for_coordinator(&p).unwrap().len(),
+                2,
+                "{bad:?} must leave the hold open"
+            );
+        }
+        // Offering `always` when the original did not offer it is refused.
+        assert!(store
+            .ask_from_coordinator(
+                &p,
+                "perm",
+                "Read .env?",
+                brief(&["Allow always", "Reject"]),
+                Some("a:opencode-perm-per_2"),
+            )
+            .is_err());
+        // Reordered and renamed, `always` dropped: opens.
+        let d = store
+            .ask_from_coordinator(
+                &p,
+                "perm",
+                "Read .env?",
+                brief(&["Reject (recommended)", "Allow once — reads .env this time"]),
+                Some("a:opencode-perm-per_1"),
+            )
+            .unwrap();
+        assert_eq!(d.state, DecisionState::Open);
+        // Rewriting again, restoring `always` the first rewrite dropped,
+        // opens: the original choices are not the first rewrite's subset.
+        let restored = store
+            .ask_from_coordinator(
+                &p,
+                "perm",
+                "Read .env?",
+                brief(&["Allow always", "Reject"]),
+                Some("a:opencode-perm-per_1"),
+            )
+            .unwrap();
+        assert_eq!(restored.id, d.id);
     }
 
     #[test]

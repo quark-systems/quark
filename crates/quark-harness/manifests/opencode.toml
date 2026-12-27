@@ -2,6 +2,15 @@ schema = 1
 id = "opencode"
 name = "OpenCode"
 roles = ["worker"]
+# Effort is the model's variant, not a separate flag: `mini --model` takes
+# `provider/model#variant`, and a variant is a reasoning level the model is
+# defined with (checked with OpenCode 2.6.7: `glimmer [xhigh]` in the header,
+# and `Variant unavailable for genesis/glimmer: bogus` for one it does not
+# define). The launch below names the variant after `#` when an effort is
+# set, and the plain model when it is not. A model without a variant for an
+# effort is refused by OpenCode itself, on the first turn, rather than
+# silently running at the default.
+efforts = ["low", "medium", "high", "xhigh"]
 
 [detect]
 bins = ["opencode"]
@@ -15,10 +24,36 @@ discovery = "opencode models"
 catalog = ["opencode", "models"]
 catalog_format = "lines"
 
+# Checked against OpenCode 2.6.7 only. `mini` is its interactive command that
+# takes --model. The top-level command has no such flag, and with the model in
+# its config instead it now and then starts before that config is read and
+# sends the brief to a hosted model. `opencode run` exits after one message.
+#   --standalone  a private server, so a worker neither starts the user's
+#                 background service nor stops when that restarts.
+#   --prompt=     one argument, so a brief starting with a dash is no flag.
+#   --session     a new conversation takes the id it is given, so Quark knows
+#                 which one is this worker's (`Generation::agent_session`).
+# The user's OpenCode permission rules stay in force, on purpose: Quark adds one
+# rule for each of its own tools and nothing else, and never `--auto`. A rule in
+# the user's agent definition comes later and still wins. By default OpenCode
+# asks before reading a `.env` file; the plugin forwards that request to Quark
+# as the worker's question, and the person's answer goes back through the
+# plugin. If the plugin did not load, the prompt stays in the worker's
+# terminal, as before.
+# Resume is the same command with the id the worker already has: `--session`
+# continues that conversation (it creates one that does not exist, so Quark
+# checks the id is in OpenCode's database first, and starts fresh when it is
+# not). Never `--continue`: the last session could be the user's own.
+# `resume_argv` is filled with the same `optional`, so a resumed worker runs
+# on the model it was given and carries its id to the next generation.
 [launch]
-argv = ["opencode", "--prompt", "{prompt}"]
-optional = [["--model", "{model}"]]
+argv = ["opencode", "mini", "--standalone", "--prompt={prompt}"]
+# `--model {model}` only when no effort sets a variant; `--model {model}#{effort}`
+# when both are set. The two groups never fire together.
+resume_argv = ["opencode", "mini", "--standalone", "--prompt={prompt}"]
+optional = [["--model", "{model}{ifnot:effort}"], ["--model", "{model}#{effort}"], ["--session", "{agent_session}"]]
 prompt_via = "argv"
+session_id = "ses_{uuid}"
 
 [account]
 config_dir = ".local/share/opencode"
@@ -31,10 +66,35 @@ auth_files = ["auth.json"]
 provider = "none"
 logins = true
 
+# One SQLite database holds every session, the user's own too, so Quark reads the
+# one it named above and no other.
+[transcript]
+format = "opencode-db"
+dir = "."
+key = "session-id"
+
+# OpenCode takes no MCP server or plugin on its command line. It gets both from a
+# configuration for this one launch in OPENCODE_CONFIG_CONTENT, which it reads on
+# top of the user's own (crates/quark-harness/src/opencode.rs): quarkd's MCP
+# server, called directly, and a plugin that posts these.
+[hooks]
+install = "opencode-plugin"
+
+[hooks.events]
+ready = "ready"
+busy = "busy"
+turn_end = "turn_end"
+
 [turn_signals]
 busy = "extension"
 turn_end = "extension"
-summary = "engine plugin (session.status)"
+summary = "Quark's OpenCode plugin (session.execution events)"
+# OpenCode has no `models --verbose` in 2.6.7, and `debug config` only lists
+# user-configured providers, so a model may define only some of the efforts
+# above and Quark cannot tell before launch. OpenCode refuses the first turn
+# with this line and sits at its prompt; the supervisor blocks the task at
+# once, with the line, instead of showing a worker that runs nowhere.
+fatal_patterns = ["Variant unavailable"]
 
 [keys]
 interrupt = ["Escape", "Escape"]

@@ -10,7 +10,8 @@
     "skipLibCheck": true,
     "isolatedModules": true,
     "allowImportingTsExtensions": true,
-    "noUnusedLocals": false
+    "noUnusedLocals": false,
+    "types": ["node"]
   },
   "include": ["src"]
 }

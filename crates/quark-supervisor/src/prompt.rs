@@ -76,40 +76,367 @@ impl Prompt {
     /// The index of the choice `answer` names: its number (`2`, `2.`,
     /// `2. Yes`), or a label it matches. `Err` says why not.
     pub fn choice(&self, answer: &str) -> Result<usize, String> {
-        let a = answer.trim();
-        let digits: String = a.chars().take_while(char::is_ascii_digit).collect();
-        let rest = a[digits.len()..].trim_start();
-        if !digits.is_empty() && (rest.is_empty() || rest.starts_with(['.', ')', ' ', ':'])) {
-            let n: usize = digits.parse().map_err(|_| self.refusal(a))?;
-            return (1..=self.options.len())
-                .contains(&n)
-                .then(|| n - 1)
-                .ok_or_else(|| self.refusal(a));
-        }
-        let lower = a.to_lowercase();
-        if let Some(i) = self.options.iter().position(|o| o.to_lowercase() == lower) {
-            return Ok(i);
-        }
-        let starts: Vec<usize> = (0..self.options.len())
-            .filter(|&i| self.options[i].to_lowercase().starts_with(&lower))
-            .collect();
-        match starts.as_slice() {
-            [i] => Ok(*i),
-            _ => Err(self.refusal(a)),
-        }
+        choose_in(&self.options, answer)
     }
+}
 
-    fn refusal(&self, answer: &str) -> String {
-        let list: Vec<String> = self
-            .options
+/// The index of the choice `answer` names among `options`: its number
+/// (`2`, `2.`, `2. Yes`), or a label it matches. `Err` says why not.
+pub fn choose_in(options: &[String], answer: &str) -> Result<usize, String> {
+    let a = answer.trim();
+    let refusal = || {
+        let list: Vec<String> = options
             .iter()
             .enumerate()
             .map(|(i, o)| format!("{}. {o}", i + 1))
             .collect();
         format!(
-            "\"{answer}\" names none of the prompt's choices; answer with one number: {}",
+            "\"{a}\" names none of the prompt's choices; answer with one number: {}",
             list.join("; ")
         )
+    };
+    let digits: String = a.chars().take_while(char::is_ascii_digit).collect();
+    let rest = a[digits.len()..].trim_start();
+    if !digits.is_empty() && (rest.is_empty() || rest.starts_with(['.', ')', ' ', ':'])) {
+        let n: usize = digits.parse().map_err(|_| refusal())?;
+        return (1..=options.len())
+            .contains(&n)
+            .then(|| n - 1)
+            .ok_or_else(refusal);
+    }
+    let lower = a.to_lowercase();
+    if let Some(i) = options.iter().position(|o| o.to_lowercase() == lower) {
+        return Ok(i);
+    }
+    let starts: Vec<usize> = (0..options.len())
+        .filter(|&i| options[i].to_lowercase().starts_with(&lower))
+        .collect();
+    match starts.as_slice() {
+        [i] => Ok(*i),
+        _ => Err(refusal()),
+    }
+}
+
+/// Key prefix of a decision raised for a harness permission request,
+/// after the harness's request id (`opencode-perm-per_…`).
+pub const PERMISSION_KEY_PREFIX: &str = "opencode-perm-";
+
+/// Whether a decision key is a harness permission request's.
+pub fn is_permission_key(key: &str) -> bool {
+    key.starts_with(PERMISSION_KEY_PREFIX)
+}
+
+/// Whether a hold id (`<task>:<key>`, as a worker question's engine id)
+/// names a harness permission request. Only the key counts: the last
+/// segment when there is a `:`, the whole id when there is none. A task
+/// id may itself start with the permission prefix (`opencode-perm-fix`)
+/// and still ask ordinary questions.
+pub fn is_permission_hold_id(hold_id: &str) -> bool {
+    match hold_id.rsplit_once(':') {
+        Some((_, key)) => is_permission_key(key),
+        None => is_permission_key(hold_id),
+    }
+}
+
+/// The decision key for a harness permission request.
+pub fn permission_key(request_id: &str) -> String {
+    format!("{PERMISSION_KEY_PREFIX}{request_id}")
+}
+
+/// A harness permission request, as the worker is asked it. The harness's
+/// words (`action`, `resources`) are untrusted: shown truncated, never
+/// acted on. `has_save` is whether the harness would let `always` approve
+/// anything (OpenCode offers it only when its `save` patterns are
+/// non-empty); the `always` choice says what that approval changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionPrompt {
+    pub key: String,
+    pub options: Vec<String>,
+    /// The harness decision each option sends: `once`, `always` or
+    /// `reject`, in the same order as `options`.
+    pub decisions: Vec<&'static str>,
+}
+
+/// The prompt for a permission request `request_id`, with an `always`
+/// choice when `has_save`.
+pub fn permission(request_id: &str, has_save: bool) -> PermissionPrompt {
+    let mut options = vec!["Allow once".to_string()];
+    let mut decisions = vec!["once"];
+    if has_save {
+        options.push(
+            "Allow always — saves an approval for this project, so OpenCode \
+             does not ask again for these"
+                .to_string(),
+        );
+        decisions.push("always");
+    }
+    options.push("Reject".to_string());
+    decisions.push("reject");
+    PermissionPrompt {
+        key: permission_key(request_id),
+        options,
+        decisions,
+    }
+}
+
+impl PermissionPrompt {
+    /// The question the worker is recorded asking, in the shape the app
+    /// shows as buttons (app/src/screenPrompt.ts): the same lead and
+    /// `Choices:` list as a screen prompt, but the answer is sent to the
+    /// harness, not pressed on the worker's screen.
+    pub fn question(&self, action: &str, resources: &[String]) -> String {
+        let mut q = String::from(
+            "My terminal shows a prompt waiting for a keypress (a permission or approval \
+             request, or a menu), so I cannot go on until it is answered.",
+        );
+        q.push_str("\n\n```\n");
+        q.push_str(&format!("OpenCode asks before: {action}"));
+        for r in resources.iter().take(5) {
+            q.push('\n');
+            q.push_str(&truncate(r, 200));
+        }
+        if resources.len() > 5 {
+            q.push_str(&format!("\n… and {} more", resources.len() - 5));
+        }
+        q.push_str("\n```");
+        q.push_str("\n\nChoices:");
+        for (i, o) in self.options.iter().enumerate() {
+            q.push_str(&format!("\n{}. {o}", i + 1));
+        }
+        q.push_str(
+            "\n\nAnswer with the number of the choice (or its label); Quark sends it \
+             to OpenCode.",
+        );
+        q
+    }
+
+    /// The harness decision `answer` names. Only the choice itself
+    /// counts: its number (`1`, `1.`, `1. Allow once`), its exact full
+    /// label, its short name (`Allow once`, `Allow always`, `Reject`)
+    /// or the decision's own name (`once`, `always`, `reject`) — case
+    /// and surrounding spaces, quotes and one final full stop aside.
+    /// A prefix (`allow`) or a sentence naming a choice, however
+    /// plainly, is refused: a refusal must never become a permission.
+    /// `Err` lists the choices.
+    pub fn decision(&self, answer: &str) -> Result<&'static str, String> {
+        let a = strip_wrapper(answer.trim());
+        // The decision's own name.
+        if let Some(d) = self.decisions.iter().find(|d| a.eq_ignore_ascii_case(d)) {
+            return Ok(d);
+        }
+        // The choice's number, optionally with its label after it.
+        let digits: String = a.chars().take_while(char::is_ascii_digit).collect();
+        if !digits.is_empty() {
+            let rest = a[digits.len()..].trim_start();
+            if rest.is_empty() || rest.starts_with(['.', ')']) {
+                let n: usize = digits.parse().map_err(|_| self.refusal(answer))?;
+                if (1..=self.options.len()).contains(&n) {
+                    let label = strip_wrapper(rest.trim_start_matches(['.', ')']).trim());
+                    if label.is_empty()
+                        || label.eq_ignore_ascii_case(&self.options[n - 1])
+                        || self.names(n - 1, &label)
+                    {
+                        return Ok(self.decisions[n - 1]);
+                    }
+                }
+            }
+        }
+        // The exact full label or short name.
+        for (i, o) in self.options.iter().enumerate() {
+            if a.eq_ignore_ascii_case(o) || self.names(i, &a) {
+                return Ok(self.decisions[i]);
+            }
+        }
+        Err(self.refusal(answer))
+    }
+
+    /// Whether `label` is the short name of choice `i`.
+    fn names(&self, i: usize, label: &str) -> bool {
+        label.eq_ignore_ascii_case(match self.decisions[i] {
+            "once" => "Allow once",
+            "always" => "Allow always",
+            _ => "Reject",
+        })
+    }
+
+    fn refusal(&self, answer: &str) -> String {
+        format!(
+            "\"{answer}\" names none of the prompt's choices; answer with one number: {}",
+            self.options
+                .iter()
+                .enumerate()
+                .map(|(i, o)| format!("{}. {o}", i + 1))
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    }
+}
+
+/// The decision a label stands for, when the label starts with a choice's
+/// short name (`Allow once`, `Allow always`, `Reject`) and what follows is
+/// only an annotation: nothing, or a separator (`(`, `—`, `-`, `:`, `;`,
+/// `,`, terminal punctuation) and the annotation after it. A longer word
+/// (`Rejecting`), a sentence (`Allow once is not safe: reject`) or any
+/// other word after the name counts for nothing, so a negated or longer
+/// label can never map to a choice. Case-insensitive.
+pub fn decision_for_label(label: &str) -> Option<&'static str> {
+    let (decision, short) = [
+        ("once", "Allow once"),
+        ("always", "Allow always"),
+        ("reject", "Reject"),
+    ]
+    .into_iter()
+    .find(|(_, name)| {
+        label
+            .get(..name.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(name))
+    })?;
+    let rest = label[short.len()..].trim_start();
+    if rest.is_empty() {
+        return Some(decision);
+    }
+    let sep = rest.chars().next()?;
+    if !matches!(
+        sep,
+        '(' | '[' | '—' | '–' | '-' | ':' | ';' | ',' | '.' | '!' | '?'
+    ) {
+        return None;
+    }
+    if matches!(sep, '.' | '!' | '?') {
+        return rest[sep.len_utf8()..].trim().is_empty().then_some(decision);
+    }
+    // An annotation must say something after its separator.
+    (!rest[sep.len_utf8()..].trim().is_empty()).then_some(decision)
+}
+
+/// The decision each shown label maps to, against the decisions the
+/// original question offered (`original`, e.g. `["once", "always",
+/// "reject"]` or `["once", "reject"]`). Every label must map to exactly
+/// one original choice, no two to the same one, and `Reject` must be
+/// there; `Allow always` only when the original offered it. Dropping
+/// `once` or `always` is allowed. `Err` lists the original choices.
+pub fn map_permission_options(
+    labels: &[String],
+    original: &[&'static str],
+) -> Result<Vec<&'static str>, String> {
+    let original_list: Vec<String> = original
+        .iter()
+        .map(|d| match *d {
+            "once" => "Allow once",
+            "always" => "Allow always",
+            _ => "Reject",
+        })
+        .map(str::to_string)
+        .collect();
+    let refusal = |why: &str| {
+        format!(
+            "{why}; the original choices are: {}",
+            original_list.join("; ")
+        )
+    };
+    if labels.is_empty() {
+        return Err(refusal("a permission question shows no options"));
+    }
+    let mut mapped = Vec::with_capacity(labels.len());
+    for label in labels {
+        let Some(d) = decision_for_label(label) else {
+            return Err(refusal(&format!(
+                "option {label:?} does not start with a choice's name (Allow once, \
+                 Allow always, Reject) followed only by an annotation"
+            )));
+        };
+        if !original.contains(&d) {
+            return Err(refusal(&format!(
+                "option {label:?} offers {d}, which the original question did not"
+            )));
+        }
+        if mapped.contains(&d) {
+            return Err(refusal(&format!(
+                "two options map to {d}: {label:?} repeats an earlier choice"
+            )));
+        }
+        mapped.push(d);
+    }
+    if !mapped.contains(&"reject") {
+        return Err(refusal("the options have no Reject"));
+    }
+    Ok(mapped)
+}
+
+/// The choices a permission question's `Choices:` list offered, in
+/// order, when `question` is one the supervisor raised for OpenCode:
+/// each as its decision (`once`, `always` or `reject`) and its full
+/// label as shown. `None` when it is not one (or its choices do not
+/// map cleanly).
+fn permission_choices(question: &str) -> Option<(Vec<&'static str>, Vec<String>)> {
+    if !question.contains("OpenCode asks before:") {
+        return None;
+    }
+    let at = question.find("\n\nChoices:")? + "\n\nChoices:".len();
+    let mut decisions = Vec::new();
+    let mut labels = Vec::new();
+    for line in question[at..].lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if !decisions.is_empty() {
+                break;
+            }
+            continue;
+        }
+        let (num, label) = line.split_once(". ")?;
+        if num.parse::<usize>().ok()? != decisions.len() + 1 {
+            return None;
+        }
+        decisions.push(decision_for_label(label.trim())?);
+        labels.push(label.trim().to_string());
+    }
+    if decisions.len() < 2 || !decisions.contains(&"reject") {
+        return None;
+    }
+    Some((decisions, labels))
+}
+
+/// The decisions a permission question's `Choices:` list offered, in
+/// order, when `question` is one the supervisor raised for OpenCode.
+/// `None` when it is not (or its choices do not map cleanly).
+pub fn permission_original_decisions(question: &str) -> Option<Vec<&'static str>> {
+    permission_choices(question).map(|(decisions, _)| decisions)
+}
+
+/// The full labels a permission question's `Choices:` list showed, in
+/// order, as [`PermissionPrompt::decision`] accepts them.
+/// `None` when `question` is not a permission question.
+pub fn permission_original_options(question: &str) -> Option<Vec<String>> {
+    permission_choices(question).map(|(_, labels)| labels)
+}
+
+/// `text` without surrounding quotes or one final full stop, for an
+/// answer written as `"Allow once."` or `'2.'`.
+fn strip_wrapper(text: &str) -> String {
+    let mut t = text.trim();
+    loop {
+        let (next, changed) = match (t.strip_prefix(['"', '\'']), t.strip_suffix(['"', '\''])) {
+            (Some(a), _) => (a.trim(), true),
+            (_, Some(b)) => (b.trim(), true),
+            _ => (t, false),
+        };
+        t = next;
+        if !changed {
+            break;
+        }
+    }
+    if let Some(body) = t.strip_suffix('.') {
+        body.trim_end().to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// `text` cut to `max` characters, with `…` when cut.
+fn truncate(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_string(),
     }
 }
 
@@ -791,6 +1118,159 @@ Antigravity CLI requires permission to read, edit, and execute files here.
             .choice("approve it")
             .unwrap_err()
             .contains("1. Yes, allow once"));
+    }
+
+    #[test]
+    fn a_permission_request_asks_with_the_harnesses_choices() {
+        let p = permission("per_1", true);
+        assert_eq!(p.key, "opencode-perm-per_1");
+        assert!(is_permission_key(&p.key));
+        assert!(is_permission_hold_id(&p.key));
+        assert!(is_permission_hold_id("fix-login:opencode-perm-per_1"));
+        assert!(is_permission_hold_id("a:b:opencode-perm-per_1"));
+        assert!(!is_permission_hold_id("fix-login:flag"));
+        // A task named after the prefix is still an ordinary question.
+        assert!(!is_permission_hold_id("opencode-perm-fix:database"));
+        assert!(!is_permission_hold_id("opencode-perm")); // no trailing `-<id>`
+        assert_eq!(p.decisions, ["once", "always", "reject"]);
+        assert!(p.options[1].starts_with("Allow always"));
+        assert!(p.options[1].contains("saves an approval for this project"));
+        assert_eq!(p.decision("1"), Ok("once"));
+        assert_eq!(p.decision("1."), Ok("once"));
+        assert_eq!(p.decision("1. Allow once"), Ok("once"));
+        assert_eq!(p.decision("2"), Ok("always"));
+        assert_eq!(p.decision("2. Allow always"), Ok("always"));
+        assert_eq!(p.decision("Allow always"), Ok("always"));
+        assert_eq!(p.decision("3"), Ok("reject"));
+        assert_eq!(p.decision("Reject"), Ok("reject"));
+        assert_eq!(p.decision("reject"), Ok("reject"));
+        assert_eq!(p.decision("  \"Allow once.\"  "), Ok("once"));
+        assert_eq!(p.decision("'2.'"), Ok("always"));
+        // The exact full label of the `always` choice works too.
+        assert_eq!(p.decision(&p.options[1]), Ok("always"));
+        // Anything else is refused: a prefix, a sentence naming a
+        // choice, a question, a negation.
+        for refused in [
+            "allow",
+            "maybe",
+            "I won't allow once",
+            "I cannot allow once",
+            "Rather than allow once, reject it",
+            "Should I allow once?",
+            "You can't allow always here",
+            "Do not under any circumstances allow always",
+            "Please disallow always",
+            "They answered: Allow once",
+            "1. Reject",
+            "4",
+        ] {
+            assert!(p.decision(refused).is_err(), "{refused} must be refused");
+        }
+        assert!(p.decision("0").unwrap_err().contains("1. Allow once"));
+        let q = p.question("read", &["*.env".to_string()]);
+        assert!(q.starts_with("My terminal shows a prompt waiting for a keypress"));
+        assert!(q.contains("OpenCode asks before: read"));
+        assert!(q.contains("*.env"));
+        assert!(q.contains("\n1. Allow once\n2. Allow always"));
+        assert!(q.contains("sends it to OpenCode"));
+
+        // Without `save` patterns OpenCode offers no `always`.
+        let no_save = permission("per_2", false);
+        assert_eq!(no_save.options.len(), 2);
+        assert_eq!(no_save.decision("1"), Ok("once"));
+        assert_eq!(no_save.decision("1. Allow once"), Ok("once"));
+        assert_eq!(no_save.decision("Allow once"), Ok("once"));
+        assert_eq!(no_save.decision("2"), Ok("reject"));
+        assert_eq!(no_save.decision("Reject"), Ok("reject"));
+        assert!(no_save.decision("3").is_err());
+        assert!(no_save.decision("always").is_err());
+        assert!(no_save.decision("allow").is_err());
+    }
+
+    #[test]
+    fn rewritten_permission_options_map_by_short_name() {
+        let original: &[&'static str] = &["once", "always", "reject"];
+        let labels = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Reordered, renamed with annotations, one dropped.
+        assert_eq!(
+            map_permission_options(
+                &labels(&["Reject (recommended)", "Allow once — reads .env this time"]),
+                original
+            ),
+            Ok(vec!["reject", "once"])
+        );
+        assert_eq!(
+            map_permission_options(
+                &labels(&[
+                    "Allow always: saves for the project",
+                    "Reject",
+                    "Allow once"
+                ]),
+                original
+            ),
+            Ok(vec!["always", "reject", "once"])
+        );
+        // Duplicated, extra, `always` not offered, no Reject.
+        for bad in [
+            vec!["Reject", "reject"],
+            vec!["Reject", "Deny it"],
+            vec!["Allow always", "Reject"],
+            vec!["Allow once", "Allow always"],
+            vec!["Allow once"],
+            vec![],
+        ] {
+            assert!(
+                map_permission_options(&labels(&bad), &["once", "reject"]).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        // A longer word or a sentence never maps, however plainly worded.
+        for bad in [
+            "Allow once is not safe: reject",
+            "Rejecting is wrong, allow",
+            "Reject is wrong",
+            "Allow onces",
+            "Reject —",
+        ] {
+            assert_eq!(decision_for_label(bad), None, "{bad} must not map");
+        }
+        assert_eq!(decision_for_label("Allow once."), Some("once"));
+        assert_eq!(decision_for_label("Reject (recommended)"), Some("reject"));
+        assert_eq!(decision_for_label("reject"), Some("reject"));
+        assert_eq!(decision_for_label("Allow always — saves"), Some("always"));
+        // The original question's own list maps back to itself.
+        let p = permission("per_9", true);
+        assert_eq!(
+            permission_original_decisions(&p.question("read", &[])),
+            Some(vec!["once", "always", "reject"])
+        );
+        let no_save = permission("per_10", false);
+        assert_eq!(
+            permission_original_decisions(&no_save.question("read", &[])),
+            Some(vec!["once", "reject"])
+        );
+    }
+
+    #[test]
+    fn a_permission_question_truncates_untrusted_resources() {
+        let long = "x".repeat(300);
+        let p = permission("per_3", false);
+        let q = p.question(
+            "read",
+            &[
+                long.clone(),
+                "a".into(),
+                "b".into(),
+                "c".into(),
+                "d".into(),
+                "e".into(),
+                "f".into(),
+            ],
+        );
+        assert!(!q.contains(&long));
+        assert!(q.contains(&format!("{}…", "x".repeat(200))));
+        assert!(q.contains("… and 2 more"));
+        assert!(!q.contains("\nf"));
     }
 
     #[test]

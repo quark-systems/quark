@@ -41,6 +41,10 @@ pub struct TaskRecord {
     /// stack's bottom one first. One task can open several.
     #[serde(default)]
     pub pull_requests: Vec<String>,
+    /// Pull requests taken off the task. Its worker naming one again does
+    /// not bring it back.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed_pull_requests: BTreeSet<String>,
     /// Keys of decisions asked and not yet answered.
     pub open_decisions: BTreeSet<String>,
     /// The seq of the last transition applied.
@@ -59,6 +63,7 @@ impl TaskRecord {
             generation: None,
             pull_request: None,
             pull_requests: Vec::new(),
+            removed_pull_requests: BTreeSet::new(),
             open_decisions: BTreeSet::new(),
             seq: Seq::ZERO,
             rejected: 0,
@@ -74,6 +79,18 @@ impl TaskRecord {
             }
             TaskEvent::DecisionAnswered { key } => {
                 self.open_decisions.remove(key);
+            }
+            TaskEvent::InReview {
+                pull_request: Some(pr),
+            }
+            | TaskEvent::PullRequest { url: pr }
+                if self.removed_pull_requests.contains(pr) => {}
+            TaskEvent::PullRequestRemoved { url } => {
+                self.pull_requests.retain(|p| p != url);
+                if self.pull_request.as_ref() == Some(url) {
+                    self.pull_request = self.pull_requests.last().cloned();
+                }
+                self.removed_pull_requests.insert(url.clone());
             }
             TaskEvent::InReview { pull_request } => {
                 if let Some(pr) = pull_request {

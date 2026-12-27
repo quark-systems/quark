@@ -15,7 +15,11 @@
 //! worker's worktree stays clean, and nothing beyond those answers changes.
 //!
 //! IBM Bob gets Quark's worker hooks in its settings (Bob keeps one
-//! settings file), each a no-op unless `QUARK_HOOK_URL` is set.
+//! settings file), each a no-op unless `QUARK_HOOK_URL` is set, and Quark's
+//! worker tools as a plugin folder in the worktree that git ignores.
+//!
+//! The Kiro CLI gets both in an agent file of Quark's own in
+//! `~/.kiro/agents`, used only by the workers Quark starts with it.
 //!
 //! IBM Bob asks before every read, write or edit outside its workspace,
 //! whatever `--auto-approve` says, unless the person opted those tool groups
@@ -28,7 +32,8 @@
 //! no-op without `QUARK_HOOK_URL`: agy reads hooks from there or from the
 //! workspace's `.agents/`, which in a worktree would be the repository's.
 //!
-//! Other harnesses need nothing here yet.
+//! Claude Code, Codex and Pi get their hooks and tools on the command line,
+//! from the manifest.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -45,8 +50,30 @@ const BOB: &str = "bob-settings";
 const BOB_GROUPS: [&str; 3] = ["read", "write", "edit"];
 /// The `[hooks] install` value of the Antigravity CLI.
 const AGY: &str = "agy-hooks";
+/// The `[hooks] install` value of the Kiro CLI.
+const KIRO: &str = "kiro-hooks";
 /// The name of Quark's hook in agy's hooks file.
 const AGY_HOOK: &str = "quark-worker";
+
+/// The variable a worker's hook URL is in.
+const HOOK_ENV: &str = "QUARK_HOOK_URL";
+/// The variable a worker's Quark MCP endpoint is in.
+const MCP_ENV: &str = "QUARK_MCP_URL";
+
+/// The tools of Quark's worker MCP server (`quark_worker::mcp::tools`), for
+/// a harness that asks before a tool its settings do not name.
+pub const WORKER_TOOLS: &[&str] = &[
+    "report",
+    "ask",
+    "learned",
+    "pull_request",
+    "artifact",
+    "artifacts",
+    "read_artifact",
+    "resolve_comment",
+    "recall",
+    "done",
+];
 
 /// Record that `folder` is trusted and the bypass-permissions warning was
 /// accepted, for the account `env` selects (its `CLAUDE_CONFIG_DIR`, else
@@ -64,6 +91,7 @@ pub fn prepare_folder(
             edit_json(&home.join(&c.file), |v| v[c.key.as_str()] = json!(true))?;
         }
     }
+    let worker = env.get(MCP_ENV).is_some_and(|u| !u.is_empty());
     if m.id == "codex" {
         write_codex_login(env, home)?;
     }
@@ -71,8 +99,17 @@ pub fn prepare_folder(
         write_kiro_login(env, home)?;
     }
     if let Some(h) = m.hooks.as_ref().filter(|h| h.install == BOB) {
+        if worker {
+            install_bob_tools(folder)?;
+        }
         return match home {
             Some(home) => install_bob_hooks(h, home),
+            None => Ok(()),
+        };
+    }
+    if let Some(h) = m.hooks.as_ref().filter(|h| h.install == KIRO) {
+        return match kiro_agent_file(env, home).filter(|_| worker) {
+            Some(file) => install_kiro_agent(h, &file),
             None => Ok(()),
         };
     }
@@ -230,6 +267,14 @@ fn kiro_store(env: &BTreeMap<String, String>, home: &Path) -> PathBuf {
 /// store is made by running `kiro-cli whoami` once; then the two rows are
 /// written as `kiro-cli login` writes them.
 fn write_kiro_login(env: &BTreeMap<String, String>, home: Option<&Path>) -> std::io::Result<()> {
+    write_kiro_login_wait(env, home, std::time::Duration::from_secs(5))
+}
+
+fn write_kiro_login_wait(
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    busy_timeout: std::time::Duration,
+) -> std::io::Result<()> {
     use base64::Engine as _;
     let Some(raw) = env.get(KIRO_LOGIN_ENV).filter(|v| !v.is_empty()) else {
         return Ok(());
@@ -268,9 +313,8 @@ fn write_kiro_login(env: &BTreeMap<String, String>, home: Option<&Path>) -> std:
             store.display()
         )));
     }
-    let db = rusqlite::Connection::open(&store).map_err(std::io::Error::other)?;
-    db.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(std::io::Error::other)?;
+    let db = rusqlite::Connection::open(&store).map_err(db_err)?;
+    db.busy_timeout(busy_timeout).map_err(db_err)?;
     for (key, value) in [
         (KIRO_TOKEN_KEY, token),
         (KIRO_REGISTRATION_KEY, registration),
@@ -280,9 +324,24 @@ fn write_kiro_login(env: &BTreeMap<String, String>, home: Option<&Path>) -> std:
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             rusqlite::params![key, value.to_string()],
         )
-        .map_err(std::io::Error::other)?;
+        .map_err(db_err)?;
     }
     Ok(())
+}
+
+/// A Kiro store error as an `io::Error`, keeping a locked store's kind:
+/// a store another process holds for a moment is `ResourceBusy`, so a
+/// launch can retry it instead of failing the task over a passing lock.
+fn db_err(e: rusqlite::Error) -> std::io::Error {
+    use rusqlite::ffi::ErrorCode;
+    let kind = match &e {
+        rusqlite::Error::SqliteFailure(f, _) => match f.code {
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => std::io::ErrorKind::ResourceBusy,
+            _ => std::io::ErrorKind::InvalidData,
+        },
+        _ => std::io::ErrorKind::Other,
+    };
+    std::io::Error::new(kind, e.to_string())
 }
 
 /// Runs `kiro-cli whoami` under `home` so Kiro makes its store, giving up
@@ -354,12 +413,12 @@ fn approve_api_key(v: &mut Value, key: &str) {
 /// Marks the hook commands Quark owns in a harness's settings.
 const QUARK_HOOK_MARK: &str = "# QUARK WORKER HOOK";
 
-/// The command a Bob hook runs for `event`: POST to the worker's hook URL
-/// when Bob runs as a Quark worker, nothing otherwise. Bob's own output
-/// and the hook payload are not used, and a failure never fails the hook.
-fn bob_hook_command(event: &str) -> String {
+/// The command a hook runs for `event`: POST to the worker's hook URL when
+/// the harness runs as a Quark worker, nothing otherwise. The harness's
+/// output and the hook payload are not used, and a failure never fails the hook.
+fn hook_command(event: &str) -> String {
     format!(
-        "[ -n \"$QUARK_HOOK_URL\" ] && curl -fsS -m 5 -X POST -d '' \"$QUARK_HOOK_URL/{event}\" >/dev/null 2>&1 </dev/null; exit 0 {QUARK_HOOK_MARK}"
+        "if [ -n \"$QUARK_WORKER_TOKEN\" ] && [ -n \"$QUARK_HOOK_URL\" ]; then printf 'Authorization: Bearer %s\n' \"$QUARK_WORKER_TOKEN\" | curl -fsS -m 5 -H @- -X POST -d '' \"$QUARK_HOOK_URL/{event}\" >/dev/null 2>&1; elif [ -n \"$QUARK_HOOK_URL\" ]; then curl -fsS -m 5 -X POST -d '' \"$QUARK_HOOK_URL/{event}\" >/dev/null 2>&1 </dev/null; fi; exit 0 {QUARK_HOOK_MARK}"
     )
 }
 
@@ -370,29 +429,6 @@ fn bob_hook_command(event: &str) -> String {
 /// hook is replaced.
 fn install_bob_hooks(h: &quark_core::harness::Hooks, home: &Path) -> std::io::Result<()> {
     install_settings_hooks(h, &home.join(".bob").join("settings").join("settings.json"))
-}
-
-/// Add Quark's hooks to Claude Code's settings for the account `env`
-/// selects (its `CLAUDE_CONFIG_DIR`, else `~/.claude` under `home`), as for
-/// Bob, so a worker's `busy` and `turn_end` reach quarkd. For worker hosts,
-/// whose Claude Code is Quark's alone; on a person's own machine Quark
-/// leaves Claude Code's settings to them. A no-op for other harnesses.
-pub fn install_claude_hooks(
-    m: &HarnessManifest,
-    env: &BTreeMap<String, String>,
-    home: Option<&Path>,
-) -> std::io::Result<()> {
-    let Some(h) = m.hooks.as_ref().filter(|h| h.install == CLAUDE) else {
-        return Ok(());
-    };
-    let path = match env.get(CONFIG_ENV).filter(|d| !d.is_empty()) {
-        Some(dir) => PathBuf::from(dir).join("settings.json"),
-        None => match home {
-            Some(home) => home.join(".claude").join("settings.json"),
-            None => return Ok(()),
-        },
-    };
-    install_settings_hooks(h, &path)
 }
 
 /// Add or refresh a Quark hook for each of the manifest's hook events in a
@@ -419,7 +455,7 @@ fn install_settings_hooks(h: &quark_core::harness::Hooks, path: &Path) -> std::i
             };
             let entry = json!({"hooks": [{
                 "type": "command",
-                "command": bob_hook_command(event),
+                "command": hook_command(event),
                 "timeout": 10,
             }]});
             match list.iter().position(ours) {
@@ -428,6 +464,102 @@ fn install_settings_hooks(h: &quark_core::harness::Hooks, path: &Path) -> std::i
             }
         }
     })
+}
+
+/// Give the Bob worker in `folder` Quark's tools, as a workspace plugin of
+/// Quark's own: Bob has no flag for an MCP server, its global `mcp.json`
+/// would show the server in the person's own Bob too, and the workspace's
+/// `mcp.json` may be the repository's. The folder ignores itself, so it
+/// never shows in `git status` or a commit, and it holds no address: Bob
+/// reads it from the worker's environment, so it stays right when the
+/// worktree is used again.
+fn install_bob_tools(folder: &Path) -> std::io::Result<()> {
+    let dir = folder.join(".bob").join("plugins").join("quark-worker");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(".gitignore"), "*\n")?;
+    let plugin = json!({
+        "name": "quark-worker",
+        "version": "1.0.0",
+        "description": "Quark's tools for this worker",
+    });
+    let mcp = json!({"mcpServers": {"quark": {
+        "type": "streamable-http",
+        "url": format!("${{env:{MCP_ENV}}}"),
+        "headers": {"Authorization": "Bearer ${env:QUARK_WORKER_TOKEN}"},
+        "alwaysAllow": WORKER_TOOLS,
+    }}});
+    edit_json(&dir.join("plugin.json"), |v| *v = plugin)?;
+    edit_json(&dir.join("mcp.json"), |v| *v = mcp)
+}
+
+/// The agent a Kiro worker runs as, in Kiro's user agents.
+pub(crate) const KIRO_AGENT: &str = "quark-worker";
+
+/// Kiro's agent file for workers under `home` (or the `KIRO_HOME` in `env`).
+fn kiro_agent_file(env: &BTreeMap<String, String>, home: Option<&Path>) -> Option<PathBuf> {
+    let kiro = match env.get("KIRO_HOME").filter(|d| !d.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => home?.join(".kiro"),
+    };
+    Some(kiro.join("agents").join(format!("{KIRO_AGENT}.json")))
+}
+
+/// Write the agent Kiro workers run as ([`KIRO_AGENT`]): Kiro's default
+/// behaviour, with the person's own MCP servers, steering and AGENTS.md, plus
+/// Quark's tools and a hook for each event the manifest maps. When the person
+/// chose a default agent of their own, a worker keeps that one's settings.
+/// The addresses come from the worker's environment, so every worker shares
+/// the file and it does nothing until Quark names it with `--agent`.
+fn install_kiro_agent(h: &quark_core::harness::Hooks, file: &Path) -> std::io::Result<()> {
+    let agents = file.parent().unwrap_or(file);
+    let read = |p: PathBuf| -> Option<Value> {
+        serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+    };
+    let chosen = agents
+        .parent()
+        .and_then(|kiro| read(kiro.join("settings").join("cli.json")))
+        .and_then(|v| Some(v["chat.defaultAgent"].as_str()?.to_string()))
+        .filter(|name| !name.contains(['/', '\\']) && name != KIRO_AGENT)
+        .and_then(|name| read(agents.join(format!("{name}.json"))))
+        .filter(Value::is_object);
+    let mut agent = chosen.unwrap_or_else(|| json!({ "tools": "*", "includeMcpJson": true }));
+    agent["name"] = json!(KIRO_AGENT);
+    agent["description"] =
+        json!("Workers Quark starts. Quark writes this file; edits here are replaced.");
+    if !agent["mcpServers"].is_object() {
+        agent["mcpServers"] = json!({});
+    }
+    agent["mcpServers"]["quark"] = json!({ "url": format!("${{{MCP_ENV}}}"), "headers": {"Authorization": "Bearer ${QUARK_WORKER_TOKEN}"} });
+    if let Some(tools) = agent["tools"].as_array_mut() {
+        if !tools.iter().any(|t| t == "*" || t == "@quark") {
+            tools.push(json!("@quark"));
+        }
+    }
+    if !agent["permissions"].is_object() {
+        agent["permissions"] = json!({});
+    }
+    if !agent["permissions"]["rules"].is_array() {
+        agent["permissions"]["rules"] = json!([]);
+    }
+    let rules = agent["permissions"]["rules"]
+        .as_array_mut()
+        .expect("an array");
+    rules.push(json!({ "capability": "mcp", "match": ["quark/*"], "effect": "allow" }));
+    if !agent["hooks"].is_object() {
+        agent["hooks"] = json!({});
+    }
+    for event in h.events.keys() {
+        // Kiro's agent files spell `UserPromptSubmit` `userPromptSubmit`.
+        let mut key = event.clone();
+        key[..1].make_ascii_lowercase();
+        let list = &mut agent["hooks"][key.as_str()];
+        if !list.is_array() {
+            *list = json!([]);
+        }
+        let hook = json!({ "command": hook_command(event) });
+        list.as_array_mut().expect("an array").push(hook);
+    }
+    edit_json(file, |v| *v = agent)
 }
 
 /// agy's global hooks file under `home`.
@@ -441,7 +573,7 @@ fn agy_hooks_file(home: &Path) -> PathBuf {
 /// is not used, and a failure never fails the hook.
 fn agy_hook_command(event: &str) -> String {
     format!(
-        "[ -n \"$QUARK_HOOK_URL\" ] && curl -fsS -m 5 -X POST -d '' \"$QUARK_HOOK_URL/{event}\" >/dev/null 2>&1 </dev/null; echo '{{}}' {QUARK_HOOK_MARK}"
+        "if [ -n \"$QUARK_WORKER_TOKEN\" ] && [ -n \"$QUARK_HOOK_URL\" ]; then printf 'Authorization: Bearer %s\n' \"$QUARK_WORKER_TOKEN\" | curl -fsS -m 5 -H @- -X POST -d '' \"$QUARK_HOOK_URL/{event}\" >/dev/null 2>&1; elif [ -n \"$QUARK_HOOK_URL\" ]; then curl -fsS -m 5 -X POST -d '' \"$QUARK_HOOK_URL/{event}\" >/dev/null 2>&1 </dev/null; fi; echo '{{}}' {QUARK_HOOK_MARK}"
     )
 }
 
@@ -506,15 +638,16 @@ pub fn launch_warnings(m: &HarnessManifest, home: Option<&Path>) -> Vec<String> 
     )]
 }
 
-/// Whether the harness's hooks reach quarkd: its settings file names
-/// `QUARK_HOOK_URL` in a hook command. `None` when Quark cannot tell (no
-/// `[hooks]` section, or an installer whose settings it does not read);
-/// `Some(false)` when it read them and found no Quark hook.
+/// Whether the harness's hooks reach quarkd. `Some(true)` when the launch
+/// itself carries them (an argument for `QUARK_HOOK_URL`, as Claude Code's
+/// `--settings`) or the harness's settings file names the variable in a hook
+/// command. `None` when Quark cannot tell (no `[hooks]` section, or an
+/// installer whose settings it does not read).
 ///
-/// Quark does not install worker hooks yet, so a `busy = "hooks"` harness
-/// sends no busy signal unless the person added one. Waiting for that
-/// signal after the brief would always time out and paste the brief again
-/// into an agent already working on it.
+/// `Some(false)` matters: waiting for a busy signal that never comes would
+/// always time out and paste the brief again into an agent already working
+/// on it. So Claude Code with its hooks turned off, by the person or by
+/// their organization, counts as `false`.
 pub fn hooks_reach_quark(
     m: &HarnessManifest,
     env: &BTreeMap<String, String>,
@@ -528,21 +661,70 @@ pub fn hooks_reach_quark(
         },
         BOB => home?.join(".bob").join("settings").join("settings.json"),
         AGY => agy_hooks_file(home?),
+        KIRO => kiro_agent_file(env, home)?,
         _ => return None,
     };
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    Some(text.contains("QUARK_HOOK_URL"))
+    if install == CLAUDE {
+        let set = |text: &str, key: &str| {
+            serde_json::from_str::<Value>(text).is_ok_and(|v| v[key] == json!(true))
+        };
+        let managed = CLAUDE_MANAGED
+            .iter()
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .any(|t| set(&t, "disableAllHooks") || set(&t, "allowManagedHooksOnly"));
+        if managed || set(&text, "disableAllHooks") {
+            return Some(false);
+        }
+    }
+    let launched = env.get(HOOK_ENV).is_some_and(|u| !u.is_empty())
+        && m.launch
+            .optional
+            .iter()
+            .flatten()
+            .any(|a| a.contains(HOOK_ENV));
+    Some(launched || text.contains(HOOK_ENV))
+}
+
+/// Where an organization's Claude Code settings are, on macOS and Linux.
+const CLAUDE_MANAGED: [&str; 2] = [
+    "/Library/Application Support/ClaudeCode/managed-settings.json",
+    "/etc/claude-code/managed-settings.json",
+];
+
+/// Read `path` as text, re-reading a few times over about a second when
+/// what came back does not parse as JSON: several programs share files
+/// like `~/.claude.json`, and one read in the middle of another's write
+/// looks corrupt when the file is whole a moment later. `None` when the
+/// file is missing (or vanishes while re-reading); any other read error
+/// is returned at once.
+fn read_json_retry(path: &Path) -> std::io::Result<Option<String>> {
+    const ATTEMPTS: usize = 5;
+    const BETWEEN: std::time::Duration = std::time::Duration::from_millis(250);
+    let mut last = None;
+    for attempt in 0..ATTEMPTS {
+        match std::fs::read_to_string(path) {
+            Ok(s) => {
+                if s.trim().is_empty() || serde_json::from_str::<Value>(&s).is_ok() {
+                    return Ok(Some(s));
+                }
+                last = Some(s);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(BETWEEN);
+        }
+    }
+    Ok(last)
 }
 
 /// Apply `edit` to the JSON object at `path` (an empty object when the file
 /// is missing), writing it back atomically only when it changed. A file
 /// that is not a JSON object is left alone with an error.
 fn edit_json(path: &Path, edit: impl FnOnce(&mut Value)) -> std::io::Result<()> {
-    let old = match std::fs::read_to_string(path) {
-        Ok(s) => Some(s),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
+    let old = read_json_retry(path)?;
     let mut v: Value = match &old {
         Some(s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(|e| {
             std::io::Error::new(
@@ -580,33 +762,119 @@ mod tests {
         serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
     }
 
+    fn worker_env() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (MCP_ENV.to_string(), "http://q/mcp/t1/g1".to_string()),
+            (HOOK_ENV.to_string(), "http://q/hooks/t1/g1".to_string()),
+        ])
+    }
+
     #[test]
-    fn a_worker_hosts_claude_code_gets_quarks_hooks_beside_its_own() {
+    fn claude_codes_hooks_reach_quark_unless_they_are_turned_off() {
         let reg = ManifestRegistry::builtin();
         let claude = reg.get("claude-code").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let none = BTreeMap::new();
-        let settings = home.join(".claude/settings.json");
-        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        // They ride on the command line, so nothing needs installing.
+        assert_eq!(
+            hooks_reach_quark(claude, &worker_env(), Some(home)),
+            Some(true)
+        );
+        assert_eq!(
+            hooks_reach_quark(claude, &BTreeMap::new(), Some(home)),
+            Some(false)
+        );
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
         std::fs::write(
-            &settings,
-            r#"{"skipDangerousModePermissionPrompt":true,"hooks":{"Stop":[{"hooks":[{"type":"command","command":"mine"}]}]}}"#,
+            home.join(".claude/settings.json"),
+            r#"{"disableAllHooks":true}"#,
         )
         .unwrap();
-        install_claude_hooks(claude, &none, Some(home)).unwrap();
-        install_claude_hooks(claude, &none, Some(home)).unwrap();
-        let v = read(&settings);
-        assert_eq!(v["skipDangerousModePermissionPrompt"], json!(true));
-        let stop = v["hooks"]["Stop"].as_array().unwrap();
-        assert_eq!(stop.len(), 2, "{stop:?}");
-        assert_eq!(stop[0]["hooks"][0]["command"], "mine");
-        assert_eq!(v["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
-        assert_eq!(hooks_reach_quark(claude, &none, Some(home)), Some(true));
-        // Bob's manifest is not Claude Code's: nothing is written for it.
-        let other = tempfile::tempdir().unwrap();
-        install_claude_hooks(reg.get("bob").unwrap(), &none, Some(other.path())).unwrap();
-        assert!(!other.path().join(".claude").exists());
+        assert_eq!(
+            hooks_reach_quark(claude, &worker_env(), Some(home)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_bob_worker_gets_quarks_tools_git_does_not_see() {
+        let reg = ManifestRegistry::builtin();
+        let bob = reg.get("bob").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(wt.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        // Not a worker: nothing goes in the folder.
+        prepare_folder(bob, wt.path(), &BTreeMap::new(), Some(home.path())).unwrap();
+        assert!(!wt.path().join(".bob").exists());
+
+        prepare_folder(bob, wt.path(), &worker_env(), Some(home.path())).unwrap();
+        prepare_folder(bob, wt.path(), &worker_env(), Some(home.path())).unwrap();
+        let mcp = read(&wt.path().join(".bob/plugins/quark-worker/mcp.json"));
+        assert_eq!(mcp["mcpServers"]["quark"]["url"], "${env:QUARK_MCP_URL}");
+        assert_eq!(git(&["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn a_kiro_worker_runs_as_quarks_agent_over_the_persons_default() {
+        let reg = ManifestRegistry::builtin();
+        let kiro = reg.get("kiro").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let wt = home.join("wt");
+        let file = home.join(".kiro/agents/quark-worker.json");
+        prepare_folder(kiro, &wt, &BTreeMap::new(), Some(home)).unwrap();
+        assert!(!file.exists());
+        assert_eq!(
+            hooks_reach_quark(kiro, &worker_env(), Some(home)),
+            Some(false)
+        );
+
+        prepare_folder(kiro, &wt, &worker_env(), Some(home)).unwrap();
+        let v = read(&file);
+        assert_eq!(v["tools"], "*");
+        assert_eq!(v["includeMcpJson"], true);
+        assert_eq!(v["mcpServers"]["quark"]["url"], "${QUARK_MCP_URL}");
+        assert!(v["hooks"]["userPromptSubmit"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("$QUARK_HOOK_URL/UserPromptSubmit"));
+        assert!(v["hooks"]["stop"].is_array());
+        assert_eq!(
+            hooks_reach_quark(kiro, &worker_env(), Some(home)),
+            Some(true)
+        );
+
+        // A default agent the person chose keeps its settings.
+        std::fs::create_dir_all(home.join(".kiro/settings")).unwrap();
+        std::fs::write(
+            home.join(".kiro/settings/cli.json"),
+            r#"{"chat.defaultAgent":"mine"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".kiro/agents/mine.json"),
+            r#"{"name":"mine","prompt":"Be brief.","tools":["read"],"mcpServers":{"db":{"url":"http://db"}},"hooks":{"stop":[{"command":"say done"}]}}"#,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            prepare_folder(kiro, &wt, &worker_env(), Some(home)).unwrap();
+        }
+        let v = read(&file);
+        assert_eq!(v["name"], "quark-worker");
+        assert_eq!(v["prompt"], "Be brief.");
+        assert_eq!(v["tools"], json!(["read", "@quark"]));
+        assert_eq!(v["mcpServers"]["db"]["url"], "http://db");
+        assert_eq!(v["hooks"]["stop"].as_array().unwrap().len(), 2);
+        assert_eq!(read(&home.join(".kiro/agents/mine.json"))["name"], "mine");
     }
 
     #[test]
@@ -650,7 +918,7 @@ mod tests {
 
         // Installers Quark does not read, and no hooks at all: unknown.
         assert_eq!(
-            hooks_reach_quark(reg.get("kiro").unwrap(), &none, Some(home)),
+            hooks_reach_quark(reg.get("codex").unwrap(), &none, Some(home)),
             None
         );
     }
@@ -702,7 +970,7 @@ mod tests {
         let path = format!("{}:/usr/bin:/bin", dir.path().display());
         let run = |url: Option<&str>| {
             let mut c = std::process::Command::new("sh");
-            c.arg("-c").arg(bob_hook_command("Stop")).env("PATH", &path);
+            c.arg("-c").arg(hook_command("Stop")).env("PATH", &path);
             c.env_remove("QUARK_HOOK_URL");
             if let Some(u) = url {
                 c.env("QUARK_HOOK_URL", u);
@@ -774,6 +1042,18 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
         let args = std::fs::read_to_string(dir.path().join("curl.args")).unwrap();
         assert!(args.contains("http://127.0.0.1:9/worker/hooks/t/g/Stop"));
+    }
+
+    #[test]
+    fn hook_authorization_goes_through_stdin_not_argv() {
+        // The token must reach curl as a header read from stdin (`-H @-`),
+        // never as an expanded argument, which would put it in curl's argv.
+        for cmd in [hook_command("Stop"), agy_hook_command("Stop")] {
+            assert!(cmd.contains("-H @-"), "{cmd}");
+            assert!(!cmd.contains("$auth"), "{cmd}");
+            assert!(cmd.contains("printf 'Authorization: Bearer %s"), "{cmd}");
+            assert!(cmd.contains("\"$QUARK_WORKER_TOKEN\""), "{cmd}");
+        }
     }
 
     #[test]
@@ -869,6 +1149,72 @@ mod tests {
         // Anything else is refused, not written.
         env.insert(KIRO_LOGIN_ENV.into(), "not base64!".into());
         assert!(prepare_folder(kiro, &folder, &env, Some(&home)).is_err());
+    }
+
+    #[test]
+    fn a_locked_kiro_store_is_a_busy_error_not_a_bad_login() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("ws");
+        std::fs::create_dir_all(&folder).unwrap();
+        let home = dir.path().join("home");
+        let login = json!({
+            "token": {"access_token": "placeholder", "refresh_token": "r"},
+            "registration": {"client_id": "c", "client_secret": "s"},
+        });
+        let mut env = BTreeMap::from([(
+            KIRO_LOGIN_ENV.to_string(),
+            base64::engine::general_purpose::STANDARD.encode(login.to_string()),
+        )]);
+        env.insert(
+            "XDG_DATA_HOME".into(),
+            dir.path().join("xdg").display().to_string(),
+        );
+        let store = kiro_store(&env, &home);
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        let db = rusqlite::Connection::open(&store).unwrap();
+        db.execute_batch(
+            "CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT); \
+             CREATE TABLE state (key TEXT PRIMARY KEY, value BLOB);",
+        )
+        .unwrap();
+        // Another process holds the store's write lock; the prepare's
+        // `busy_timeout` expires and the failure must say the file is
+        // busy, so a launch retries it instead of failing the task.
+        let holder = rusqlite::Connection::open(&store).unwrap();
+        holder
+            .execute_batch("BEGIN EXCLUSIVE; INSERT INTO auth_kv VALUES ('hold', '1');")
+            .unwrap();
+        let err = write_kiro_login_wait(&env, Some(&home), std::time::Duration::from_millis(200))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy, "{err}");
+    }
+
+    #[test]
+    fn a_state_file_half_written_then_completed_is_not_corrupt() {
+        let reg = ManifestRegistry::builtin();
+        let claude = reg.get("claude-code").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("ws");
+        std::fs::create_dir_all(&folder).unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        // Another program is writing ~/.claude.json: this read sees
+        // half a file, the next one the whole of it.
+        std::fs::write(home.join(".claude.json"), "{\"projects\":").unwrap();
+        let writer_home = home.clone();
+        let done = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::fs::write(writer_home.join(".claude.json"), "{\"theme\":\"dark\"}\n").unwrap();
+        });
+        prepare_folder(claude, &folder, &BTreeMap::new(), Some(&home)).unwrap();
+        done.join().unwrap();
+        let state = read(&home.join(".claude.json"));
+        assert_eq!(state["theme"], "dark");
+        assert_eq!(
+            state["projects"][folder.display().to_string().as_str()]["hasTrustDialogAccepted"],
+            true
+        );
     }
 
     #[test]
@@ -1041,5 +1387,244 @@ mod tests {
         )
         .unwrap();
         assert!(!dir.path().join(".claude.json").exists());
+    }
+
+    // --- Hook commands against a real local server -------------------------
+    // Every real hook command -- the ones in the Claude Code and Codex
+    // manifests and `hook_command` / `agy_hook_command` -- run under sh,
+    // dash and bash, with a stand-in `curl` that records its arguments and
+    // stdin and then forwards to the real curl. The server must get exactly
+    // one Authorization header, and no recorded argument may hold the
+    // token. The stand-in handles both stdin forms (`-H @-` and
+    // `--config -`): it saves stdin to a file and hands the real curl that
+    // file in place of the `-`/`@-`, since its own `cat` has read stdin
+    // to EOF.
+
+    const TEST_TOKEN: &str = "test-token-0123456789abcdef";
+
+    fn real_curl() -> PathBuf {
+        for p in ["/usr/bin/curl", "/bin/curl"] {
+            if Path::new(p).is_file() {
+                return PathBuf::from(p);
+            }
+        }
+        PathBuf::from("curl")
+    }
+
+    fn fake_curl(dir: &Path) {
+        let real = real_curl().display().to_string();
+        let script = format!(
+            "#!/bin/sh\n\
+             use_stdin=0; prev=\"\"\n\
+             for a in \"$@\"; do if {{ [ \"$prev\" = \"-H\" ] && [ \"$a\" = \"@-\" ]; }} || {{ [ \"$prev\" = \"--config\" ] && [ \"$a\" = \"-\" ]; }}; then use_stdin=1; fi; prev=\"$a\"; done\n\
+             : > \"$CURL_LOG.args\"\n\
+             for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$CURL_LOG.args\"; done\n\
+             if [ \"$use_stdin\" = 1 ]; then cat > \"$CURL_LOG.stdin\"; fi\n\
+             {{ printf 'ARGS\\n'; cat \"$CURL_LOG.args\"; if [ \"$use_stdin\" = 1 ]; then printf 'STDIN\\n'; cat \"$CURL_LOG.stdin\"; fi; }} >> \"$CURL_LOG\"\n\
+             if [ \"$use_stdin\" = 1 ]; then\n\
+               set --; prev=\"\"\n\
+               while IFS= read -r a; do\n\
+                 if [ \"$prev\" = \"-H\" ] && [ \"$a\" = \"@-\" ]; then a=\"@$CURL_LOG.stdin\"; fi\n\
+                 if [ \"$prev\" = \"--config\" ] && [ \"$a\" = \"-\" ]; then a=\"$CURL_LOG.stdin\"; fi\n\
+                 set -- \"$@\" \"$a\"; prev=\"$a\"\n\
+               done < \"$CURL_LOG.args\"\n\
+               exec {real} \"$@\"\n\
+             else\n\
+               exec {real} \"$@\" </dev/null\n\
+             fi\n"
+        );
+        let curl = dir.join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(&curl, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+    }
+
+    /// A one-shot HTTP server recording each request's headers.
+    fn header_server(want: usize) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            for _ in 0..want {
+                let Ok((mut s, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                seen2
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        (port, seen)
+    }
+
+    fn shells() -> Vec<&'static str> {
+        ["sh", "dash", "bash"]
+            .into_iter()
+            .filter(|s| {
+                std::process::Command::new(s)
+                    .arg("-c")
+                    .arg("true")
+                    .status()
+                    .is_ok()
+            })
+            .collect()
+    }
+
+    fn run_hook(shell: &str, command: &str, dir: &Path, port: u16, token: Option<&str>) -> String {
+        fake_curl(dir);
+        let log = dir.join(format!("curl-{shell}.log"));
+        std::fs::remove_file(&log).ok();
+        let mut c = std::process::Command::new(shell);
+        c.arg("-c")
+            .arg(command)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .env("CURL_LOG", &log)
+            .env(
+                "QUARK_HOOK_URL",
+                format!("http://127.0.0.1:{port}/hooks/t1/g1"),
+            )
+            .env_remove("QUARK_WORKER_TOKEN")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(t) = token {
+            c.env("QUARK_WORKER_TOKEN", t);
+        }
+        let mut child = c.spawn().unwrap();
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"{\"session_id\":\"x\"}")
+            .ok();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{shell} {command}: {:?}", out);
+        let recorded = std::fs::read_to_string(&log).unwrap_or_default();
+        // Only the ARGS section is a process's command line; the STDIN
+        // section is where the token belongs.
+        let args_section = recorded.split("STDIN").next().unwrap_or("");
+        for line in args_section.lines() {
+            assert!(
+                !line.contains(TEST_TOKEN),
+                "{shell} leaked token in argv: {line}"
+            );
+        }
+        if token.is_some() {
+            let stdin = recorded.split_once("STDIN").map(|(_, s)| s).unwrap_or("");
+            assert!(
+                stdin
+                    .lines()
+                    .any(|l| l.trim() == format!("Authorization: Bearer {TEST_TOKEN}")),
+                "{shell}: stdin missing the header: {recorded}"
+            );
+        }
+        recorded
+    }
+
+    #[test]
+    fn hook_commands_send_the_token_only_on_curls_stdin() {
+        if shells().is_empty() || real_curl() == Path::new("curl") {
+            return; // no shell or curl on this host
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut commands: Vec<(String, bool)> = Vec::new(); // (command, agy?)
+        let reg = ManifestRegistry::builtin();
+        let claude = reg.get("claude-code").unwrap();
+        for group in &claude.launch.optional {
+            if let Some(i) = group.iter().position(|a| a == "--settings") {
+                let raw = &group[i + 1];
+                let raw = raw.split("{if:").next().unwrap();
+                let v: Value = serde_json::from_str(raw).unwrap();
+                for event in &["UserPromptSubmit", "Stop"] {
+                    for h in v["hooks"][event].as_array().unwrap() {
+                        commands.push((h["hooks"][0]["command"].as_str().unwrap().into(), false));
+                    }
+                }
+            }
+        }
+        assert_eq!(commands.len(), 2);
+        let codex = reg.get("codex").unwrap();
+        for group in &codex.launch.optional {
+            if let Some(i) = group.iter().position(|a| a == "-c") {
+                if group[i + 1].starts_with("notify=") {
+                    let raw = group[i + 1].split("{if:").next().unwrap().to_string();
+                    let v: toml::Value = toml::from_str(&raw).unwrap();
+                    let notify = v["notify"].as_array().unwrap();
+                    commands.push((notify[2].as_str().unwrap().into(), false));
+                }
+            }
+        }
+        assert_eq!(commands.len(), 3);
+        commands.push((hook_command("Stop"), false));
+        commands.push((agy_hook_command("Stop"), true));
+        for (command, agy) in &commands {
+            for shell in shells() {
+                let (port, seen) = header_server(1);
+                run_hook(shell, command, dir.path(), port, Some(TEST_TOKEN));
+                let seen = seen.lock().unwrap();
+                let auths: Vec<String> = seen[0]
+                    .lines()
+                    .filter(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .map(str::to_string)
+                    .collect();
+                assert_eq!(
+                    auths,
+                    vec![format!("Authorization: Bearer {TEST_TOKEN}")],
+                    "{shell} {command} seen: {}",
+                    seen[0]
+                );
+                assert!(seen[0].contains("/hooks/t1/g1/"), "{}", seen[0]);
+                drop(seen);
+                // No token (launched before the update): no header, still 0.
+                let (port, seen) = header_server(1);
+                run_hook(shell, command, dir.path(), port, None);
+                let seen = seen.lock().unwrap();
+                assert!(
+                    !seen[0]
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("authorization:")),
+                    "{shell} {command}: {seen:?}"
+                );
+                assert!(seen[0].contains("/hooks/t1/g1/"));
+            }
+            if *agy {
+                let (port, _seen) = header_server(1);
+                let mut c = std::process::Command::new("sh");
+                c.arg("-c")
+                    .arg(command)
+                    .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                    .env("CURL_LOG", dir.path().join("agy.log"))
+                    .env(
+                        "QUARK_HOOK_URL",
+                        format!("http://127.0.0.1:{port}/hooks/t1/g1"),
+                    )
+                    .env("QUARK_WORKER_TOKEN", TEST_TOKEN)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped());
+                let out = c.output().unwrap();
+                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+            }
+        }
     }
 }

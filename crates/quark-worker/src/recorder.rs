@@ -12,11 +12,38 @@ use quark_core::{CoreError, EventId, EventLog, HostId, NewEvent, ProjectId, Resu
 use crate::artifacts::{ArtifactRequest, ArtifactSink};
 use crate::memory::ProjectMemory;
 
+/// SHA-256 hex of a worker access token. Only the hash is ever stored;
+/// the token itself travels only in the worker's environment.
+pub fn hash_token(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex(&Sha256::digest(token.as_bytes()))
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Constant-time equality for hash strings.
+pub fn token_matches(token: &str, expected_hash: &str) -> bool {
+    let got = hash_token(token);
+    // No early exit on a mismatch; the length difference is folded in.
+    let mut diff = (got.len() ^ expected_hash.len()) as u8;
+    for (a, b) in got.bytes().zip(expected_hash.bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 /// Who is talking: a task and the generation of the worker on it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkerIdentity {
     pub task: TaskId,
     pub generation: String,
+    /// The access token, for HTTP transports. `None` for the status-file
+    /// transport (`file`) and for pre-token generations.
+    pub token: Option<String>,
+    /// True for the status-file transport, read by quarkd itself from a
+    /// private directory: no token needed there.
+    pub file: bool,
 }
 
 impl WorkerIdentity {
@@ -24,7 +51,17 @@ impl WorkerIdentity {
         Self {
             task: task.into(),
             generation: generation.into(),
+            token: None,
+            file: false,
         }
+    }
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
+    }
+    pub fn via_file(mut self) -> Self {
+        self.file = true;
+        self
     }
 
     /// The envelope for `message` arriving on `via`.
@@ -34,6 +71,7 @@ impl WorkerIdentity {
             generation: self.generation.clone(),
             via,
             message,
+            file: None,
         }
     }
 }
@@ -44,6 +82,10 @@ pub struct Binding {
     pub project: ProjectId,
     /// The current worker's generation; messages from any other are refused.
     pub generation: String,
+    /// SHA-256 hex of the generation's access token, or `None` for a
+    /// generation launched before tokens existed. Such a legacy generation
+    /// is accepted by generation id alone, only while it is current.
+    pub token_hash: Option<String>,
     /// The harness manifest's `hooks.events`: harness hook name to neutral
     /// signal (`busy`, `turn_end`, `report`).
     pub hook_events: BTreeMap<String, String>,
@@ -102,6 +144,11 @@ pub struct Recorder {
     host: HostId,
     memory: Option<Arc<dyn ProjectMemory>>,
     artifacts: Option<Arc<dyn ArtifactSink>>,
+    /// Answers a person gave a harness permission request, waiting for
+    /// the harness's plugin to pick one up and reply to its own
+    /// permission prompt: `(task, generation, request id)` to `once`,
+    /// `always` or `reject`. One entry answers one request.
+    pending_permission_answers: Mutex<HashMap<(TaskId, String, String), String>>,
 }
 
 impl Recorder {
@@ -112,7 +159,49 @@ impl Recorder {
             host,
             memory: None,
             artifacts: None,
+            pending_permission_answers: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Stash `decision` for the plugin of `generation` to pick up for the
+    /// permission request `request_id`, replacing any earlier answer for
+    /// that one request.
+    pub fn set_permission_answer(
+        &self,
+        task: &TaskId,
+        generation: &str,
+        request_id: &str,
+        decision: &str,
+    ) {
+        self.pending_permission_answers.lock().unwrap().insert(
+            (task.clone(), generation.to_string(), request_id.to_string()),
+            decision.to_string(),
+        );
+    }
+
+    /// The answer waiting for `(task, generation, request_id)`, if any.
+    /// Not consumed: the plugin reads it, replies to the harness, and the
+    /// harness's own reply event clears it.
+    pub fn permission_answer(
+        &self,
+        task: &TaskId,
+        generation: &str,
+        request_id: &str,
+    ) -> Option<String> {
+        self.pending_permission_answers
+            .lock()
+            .unwrap()
+            .get(&(task.clone(), generation.to_string(), request_id.to_string()))
+            .cloned()
+    }
+
+    /// Drop the answer waiting for one request, once it has been answered.
+    pub fn clear_permission_answer(&self, task: &TaskId, generation: &str, request_id: &str) {
+        self.pending_permission_answers.lock().unwrap().remove(&(
+            task.clone(),
+            generation.to_string(),
+            request_id.to_string(),
+        ));
     }
 
     /// Where the MCP `artifact` tool publishes.
@@ -121,13 +210,10 @@ impl Recorder {
         self
     }
 
-    /// Publishes a file from `who`'s worktree to the Project's library and
-    /// says what it became. Only the task's current worker may.
-    pub async fn artifact(&self, who: &WorkerIdentity, req: ArtifactRequest) -> Result<String> {
+    /// The library, for `who`: only the task's current worker may use it.
+    async fn library(&self, who: &WorkerIdentity) -> Result<(&dyn ArtifactSink, ProjectId)> {
         let Some(sink) = &self.artifacts else {
-            return Err(CoreError::Unsupported(
-                "this Quark has no library to publish to".into(),
-            ));
+            return Err(CoreError::Unsupported("this Quark has no library".into()));
         };
         let binding = self.binding_of(&who.task, &who.generation).await?;
         if binding.generation != who.generation {
@@ -136,31 +222,47 @@ impl Recorder {
                 who.generation, who.task
             )));
         }
-        sink.publish(&binding.project, &who.task, req).await
+        Ok((sink.as_ref(), binding.project))
     }
 
-    /// Resolves a comment on an artifact for the worker, if it is still
-    /// the task's current generation.
+    /// Publishes a file from `who`'s worktree, or text, to the Project's
+    /// library and says what it became.
+    pub async fn artifact(&self, who: &WorkerIdentity, req: ArtifactRequest) -> Result<String> {
+        let (sink, project) = self.library(who).await?;
+        sink.publish(&project, &who.task, req).await
+    }
+
+    /// Lists the Project's library for the worker.
+    pub async fn artifacts(
+        &self,
+        who: &WorkerIdentity,
+        q: Option<String>,
+        kind: Option<String>,
+    ) -> Result<String> {
+        let (sink, project) = self.library(who).await?;
+        sink.list(&project, &who.task, q, kind).await
+    }
+
+    /// Reads one artifact for the worker.
+    pub async fn read_artifact(
+        &self,
+        who: &WorkerIdentity,
+        id: &str,
+        version: Option<i64>,
+    ) -> Result<String> {
+        let (sink, project) = self.library(who).await?;
+        sink.read(&project, &who.task, id, version).await
+    }
+
+    /// Resolves a comment on an artifact for the worker.
     pub async fn resolve_comment(
         &self,
         who: &WorkerIdentity,
         id: &str,
         note: Option<String>,
     ) -> Result<String> {
-        let Some(sink) = &self.artifacts else {
-            return Err(CoreError::Unsupported(
-                "this Quark has no library to comment on".into(),
-            ));
-        };
-        let binding = self.binding_of(&who.task, &who.generation).await?;
-        if binding.generation != who.generation {
-            return Err(CoreError::Refused(format!(
-                "worker generation {} on task {} was replaced; stop working on it",
-                who.generation, who.task
-            )));
-        }
-        sink.resolve_comment(&binding.project, &who.task, id, note)
-            .await
+        let (sink, project) = self.library(who).await?;
+        sink.resolve_comment(&project, &who.task, id, note).await
     }
 
     /// Where the MCP `recall` tool reads the Project's memories.
@@ -179,16 +281,23 @@ impl Recorder {
         key: Option<&str>,
         query: Option<&str>,
     ) -> Result<String> {
-        let (project, memories) = self.memories(who).await?;
+        let project = self.memory_reader(who).await?;
+        let answer = match &self.memory {
+            Some(m) => crate::memory::recall(m.as_ref(), &project, key, query).await?,
+            None => crate::memory::Recalled {
+                text: "This Project has no memories yet.".into(),
+                ..Default::default()
+            },
+        };
         let read = crate::memory::MemoryEvent::Read {
             via: via.to_string(),
             key: key.map(str::to_string),
             query: query.map(str::to_string),
-            found: crate::memory::found(&memories, key, query),
+            found: answer.found,
         };
         match NewEvent::typed(
             self.host.clone(),
-            project,
+            project.clone(),
             Some(who.task.clone()),
             kinds::MEMORY_READ,
             &read,
@@ -200,16 +309,15 @@ impl Recorder {
             }
             Err(e) => tracing::warn!(error = %e, "could not record a memory read"),
         }
-        Ok(crate::memory::recall(&memories, key, query))
+        if let (Some(m), false) = (&self.memory, answer.read.is_empty()) {
+            m.was_read(&project, Some(&who.task), &answer.read).await;
+        }
+        Ok(answer.text)
     }
 
-    /// The Project's memories as `who` may read them, with the Project: its
-    /// task must exist and `who` must be its current worker. Empty without a
-    /// memory source.
-    async fn memories(
-        &self,
-        who: &WorkerIdentity,
-    ) -> Result<(ProjectId, BTreeMap<String, String>)> {
+    /// The Project whose memories `who` may read: its task must exist and
+    /// `who` must be its current worker.
+    async fn memory_reader(&self, who: &WorkerIdentity) -> Result<ProjectId> {
         let binding = self.binding_of(&who.task, &who.generation).await?;
         if binding.generation != who.generation {
             return Err(CoreError::Refused(format!(
@@ -217,11 +325,7 @@ impl Recorder {
                 who.generation, who.task
             )));
         }
-        let memories = match &self.memory {
-            Some(m) => m.memories(&binding.project).await?,
-            None => BTreeMap::new(),
-        };
-        Ok((binding.project, memories))
+        Ok(binding.project)
     }
 
     /// The task's binding as `generation` sees it. A worker can speak (a
@@ -237,6 +341,26 @@ impl Recorder {
                 return found.ok_or_else(|| CoreError::NotFound(format!("task {task}")));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Check `who`'s token against the current binding, when the current
+    /// generation has one. A generation that is not current is left to the
+    /// caller's replaced-generation handling (record, then refuse), so its
+    /// token is not checked here. The status-file transport is trusted:
+    /// quarkd reads it from a private directory.
+    pub async fn authorize(&self, who: &WorkerIdentity) -> Result<Binding> {
+        let binding = self.binding_of(&who.task, &who.generation).await?;
+        if who.file || binding.generation != who.generation || binding.token_hash.is_none() {
+            return Ok(binding);
+        }
+        match &who.token {
+            Some(token) if token_matches(token, binding.token_hash.as_deref().unwrap_or("")) => {
+                Ok(binding)
+            }
+            _ => Err(CoreError::Refused(
+                "unauthorized: worker access token missing or wrong".into(),
+            )),
         }
     }
 
@@ -302,6 +426,44 @@ fn validate(message: &WorkerMessage) -> Result<()> {
         WorkerMessage::Artifact { path, .. } => empty("path", path),
         WorkerMessage::Done { summary, .. } => empty("summary", summary),
         WorkerMessage::Signal { signal } => empty("signal", signal),
+        WorkerMessage::PermissionAsked {
+            request_id,
+            session_id,
+            action,
+            ..
+        } => {
+            empty("request_id", request_id)?;
+            empty("session_id", session_id)?;
+            empty("action", action)
+        }
+        WorkerMessage::PermissionReplied {
+            request_id,
+            session_id,
+            reply,
+        } => {
+            empty("request_id", request_id)?;
+            empty("session_id", session_id)?;
+            if matches!(reply.as_str(), "once" | "always" | "reject") {
+                Ok(())
+            } else {
+                Err(CoreError::Invalid(format!(
+                    "permission reply {reply:?} is not once, always or reject"
+                )))
+            }
+        }
+        WorkerMessage::Review {
+            summary,
+            findings,
+            features,
+        } => {
+            empty("summary", summary)?;
+            features
+                .iter()
+                .try_for_each(|f| empty("feature", &f.feature))?;
+            findings
+                .iter()
+                .try_for_each(|f| empty("message", &f.message))
+        }
     }
 }
 
@@ -318,6 +480,7 @@ pub(crate) mod tests {
             Binding {
                 project: ProjectId::from("p"),
                 generation: "g2".into(),
+                token_hash: Some(hash_token("tok-g2")),
                 hook_events: BTreeMap::from([
                     ("Stop".to_string(), "turn_end".to_string()),
                     ("UserPromptSubmit".to_string(), "busy".to_string()),
@@ -334,7 +497,7 @@ pub(crate) mod tests {
     }
 
     fn learned(generation: &str) -> WorkerEnvelope {
-        WorkerIdentity::new("t1", generation).envelope(
+        WorkerIdentity::new("t1", generation).via_file().envelope(
             Transport::Mcp,
             WorkerMessage::Learned {
                 fact: "tests need tmux".into(),
@@ -383,12 +546,54 @@ pub(crate) mod tests {
                 Binding {
                     project: ProjectId::from("p"),
                     generation: "g3".into(),
+                    token_hash: Some(hash_token("tok-g3")),
                     hook_events: BTreeMap::new(),
                 },
             );
         });
         rec.receive(learned("g3")).await.unwrap();
         assert_eq!(log.events().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn legacy_generation_accepts_no_token_only_while_current() {
+        let (rec, log, tasks) = setup();
+        // A generation launched before tokens: no hash on the binding.
+        tasks.bind(
+            "t1",
+            Binding {
+                project: ProjectId::from("p"),
+                generation: "g9".into(),
+                token_hash: None,
+                hook_events: BTreeMap::new(),
+            },
+        );
+        let who = WorkerIdentity::new("t1", "g9");
+        assert!(rec.authorize(&who).await.is_ok());
+        // A token-protected generation refuses no token and a wrong one.
+        tasks.bind(
+            "t1",
+            Binding {
+                project: ProjectId::from("p"),
+                generation: "g2".into(),
+                token_hash: Some(hash_token("tok-g2")),
+                hook_events: BTreeMap::new(),
+            },
+        );
+        assert!(matches!(
+            rec.authorize(&WorkerIdentity::new("t1", "g2")).await,
+            Err(CoreError::Refused(_))
+        ));
+        assert!(matches!(
+            rec.authorize(&WorkerIdentity::new("t1", "g2").with_token("wrong"))
+                .await,
+            Err(CoreError::Refused(_))
+        ));
+        assert!(rec
+            .authorize(&WorkerIdentity::new("t1", "g2").with_token("tok-g2"))
+            .await
+            .is_ok());
+        assert!(log.events().is_empty());
     }
 
     #[tokio::test]

@@ -18,7 +18,7 @@ use crate::now_rfc3339;
 
 /// Engine ids of decisions brought in by a Project import (quark#614): no
 /// engine holds them, so an answer only goes to the coordinator.
-const IMPORTED_PREFIX: &str = "quarkd/import/";
+pub(super) const IMPORTED_PREFIX: &str = "quarkd/import/";
 
 /// Whether a decision with this engine id came in with a Project import.
 pub fn is_imported_decision(engine_id: &str) -> bool {

@@ -9,18 +9,51 @@
 //! `quark-relay accept [--listen ADDR] [--listen-port N]`: a Quark Cluster's
 //! worker host serves the relay over each connection its gateway makes to
 //! ADDR on loopback (see `quark_relay::accept`).
+//! `quark-relay bob`: what IBM Bob wrote for a worker's folder (JSON on
+//! stdin, see `quark_relay::bob`).
+//! `quark-relay opencode`: what OpenCode wrote in one session (JSON on stdin,
+//! see `quark_relay::opencode`).
+//! `quark-relay opencode-session`: whether OpenCode's database holds one
+//! exact session id (JSON on stdin, see `quark_relay::opencode_session`).
+//! `quark-relay worktree`: what a task's worktree holds that is not pushed
+//! (JSON on stdin, see `quark_relay::worktree`).
+//! `quark-relay gh-shim <gh arguments>`: a worker's `gh` (see
+//! `quark_gh::shim`), and `quark-relay gh-env <command>`: a command whose
+//! `gh` is that one.
 //! `quark-relay version`: print the version.
 
 const USAGE: &str =
     "usage: quark-relay serve [--listen-port N] | quark-relay dial [--core HOST:PORT] \
                      [--listen-port N] [--token-file PATH] | quark-relay accept [--listen ADDR] \
                      [--listen-port N] | quark-relay prepare | \
-                     quark-relay conversation | quark-relay version";
+                     quark-relay conversation | quark-relay bob | \
+                     quark-relay opencode | quark-relay opencode-session | \
+                     quark-relay worktree | quark-relay version";
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let raw = || std::env::args_os().skip(2).collect::<Vec<_>>();
     match args.first().map(String::as_str) {
+        Some(quark_gh::shim::COMMAND) => std::process::exit(quark_gh::shim::run(raw()).await),
+        Some(quark_gh::shim::GIT_COMMAND) => {
+            let mut rest = raw().into_iter();
+            let Some(dir) = rest.next() else {
+                std::process::exit(2);
+            };
+            std::process::exit(quark_gh::shim::git_run(
+                std::path::Path::new(&dir),
+                rest.collect(),
+            ))
+        }
+        Some(quark_gh::shim::ENV_COMMAND) => {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let shims = home.unwrap_or_default().join(quark_relay::prepare::SHIMS);
+            std::process::exit(quark_gh::shim::run_with_env(&shims, raw()))
+        }
         Some("version") | Some("--version") => println!("{}", env!("CARGO_PKG_VERSION")),
         Some("prepare") => {
             let req: quark_relay::prepare::Request =
@@ -45,6 +78,74 @@ async fn main() {
                     }
                 };
             let answer = quark_relay::conversation::run(&req);
+            println!("{}", serde_json::to_string(&answer).unwrap_or_default());
+        }
+        Some("bob") => {
+            let req: quark_relay::bob::Request =
+                match serde_json::from_reader(std::io::stdin().lock()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("quark-relay bob: {e}");
+                        std::process::exit(2);
+                    }
+                };
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let answer = home
+                .map(|h| quark_relay::bob::run(&req, &h))
+                .unwrap_or_default();
+            println!("{}", serde_json::to_string(&answer).unwrap_or_default());
+        }
+        Some("opencode") => {
+            let req: quark_relay::opencode::Request =
+                match serde_json::from_reader(std::io::stdin().lock()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("quark-relay opencode: {e}");
+                        std::process::exit(2);
+                    }
+                };
+            let db = quark_transcript::opencode::db_from_env();
+            let answer = quark_relay::opencode::run(&req, db.as_deref());
+            println!("{}", serde_json::to_string(&answer).unwrap_or_default());
+        }
+        Some("opencode-session") => {
+            let req: quark_relay::opencode_session::Request =
+                match serde_json::from_reader(std::io::stdin().lock()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("quark-relay opencode-session: {e}");
+                        std::process::exit(2);
+                    }
+                };
+            let db = quark_transcript::opencode::db_from_env();
+            let answer = quark_relay::opencode_session::run(&req, db.as_deref());
+            println!("{}", serde_json::to_string(&answer).unwrap_or_default());
+        }
+        Some("worktree") => {
+            let req: quark_relay::worktree::Request =
+                match serde_json::from_reader(std::io::stdin().lock()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("quark-relay worktree: {e}");
+                        std::process::exit(2);
+                    }
+                };
+            // The caller bounds this too (90 s through the link); the
+            // relay's bound is shorter, so its own "timed out" answer
+            // reaches the caller instead of the caller's limit firing
+            // first.
+            let answer = match tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                quark_relay::worktree::run(&req),
+            )
+            .await
+            {
+                Ok(a) => a,
+                Err(_) => quark_relay::worktree::Answer {
+                    error: Some("worktree check timed out".into()),
+                    ..Default::default()
+                },
+            };
             println!("{}", serde_json::to_string(&answer).unwrap_or_default());
         }
         Some("serve") => {
@@ -100,6 +201,7 @@ async fn main() {
                 std::process::exit(2);
             }
             tracing_subscriber_init();
+            tokio::spawn(quark_relay::memory::watch());
             if let Err(e) = quark_relay::accept::run(listen, port).await {
                 eprintln!("quark-relay accept: {e}");
                 std::process::exit(1);
@@ -109,10 +211,13 @@ async fn main() {
     }
 }
 
-/// Log to stderr; `dial` and `accept` run as services whose logs keep it.
+/// Log to stderr, secrets redacted; `dial` and `accept` run as services whose logs keep it.
 fn tracing_subscriber_init() {
+    quark_redact::remember_env();
+    quark_redact::install_panic_hook();
     let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+        .with_writer(quark_redact::Redacted(std::io::stderr))
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),

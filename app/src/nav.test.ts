@@ -7,10 +7,17 @@ describe("routes", () => {
       expect(parseRoute(href(r))).toEqual(r);
     }
   });
-  it("falls back to the Projects list", () => {
+  it("falls back to the Projects list only for no address", () => {
     expect(parseRoute("")).toEqual({ name: "projects" });
-    expect(parseRoute("#/nope")).toEqual({ name: "projects" });
-    expect(parseRoute("#/p/")).toEqual({ name: "projects" });
+    expect(parseRoute("#/")).toEqual({ name: "projects" });
+  });
+  it("says not found for an address with no page", () => {
+    expect(parseRoute("#/nope")).toEqual({ name: "notfound" });
+    expect(parseRoute("#/settings/github")).toEqual({ name: "notfound" });
+    expect(parseRoute("#/p/")).toEqual({ name: "notfound" });
+    expect(parseRoute("#/notfound")).toEqual({ name: "notfound" });
+    // The way back from not found keeps the hash, so a path prefix stays.
+    expect(href({ name: "projects" })).toBe("#/");
   });
   it("ignores extra trailing segments", () => {
     expect(parseRoute("#/p/x/nope")).toEqual({ name: "project", id: "x" });

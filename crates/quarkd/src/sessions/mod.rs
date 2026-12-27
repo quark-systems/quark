@@ -412,6 +412,13 @@ impl Sessions {
         client
             .run(&format!("resize-window -t {window} -x {cols} -y {rows}"))
             .await?;
+        // On tmux 3.2 a resize through a control client defers the pane's
+        // tty size until the client's size is set to match, so the program
+        // keeps its old COLUMNS/LINES. Giving the client the new size
+        // makes tmux apply it and signal the program at once.
+        client
+            .run(&format!("refresh-client -C {cols}x{rows}"))
+            .await?;
         let mut panes = hub.panes.lock().unwrap();
         let p = panes.get_mut(&pane).ok_or(SessionError::NotFound)?;
         p.terminal.cols = cols;
@@ -894,6 +901,8 @@ fn write_output(
     resnapshot: impl Fn(&str),
 ) {
     let mut since_prune: HashMap<String, u64> = HashMap::new();
+    // Secrets a worker prints never reach the stored or streamed screen.
+    let mut masks: HashMap<String, quark_redact::TerminalMask> = HashMap::new();
     while let Ok(first) = rx.recv() {
         let mut batch: Vec<Chunk> = vec![first];
         while let Ok(next) = rx.try_recv() {
@@ -921,6 +930,13 @@ fn write_output(
             }
         }
 
+        for c in batch.iter_mut() {
+            let mask = masks.entry(c.terminal_id.clone()).or_default();
+            if c.kind == TerminalChunkKind::Snapshot {
+                mask.reset();
+            }
+            mask.mask(&mut c.data);
+        }
         let rows: Vec<store::TerminalOutput> = batch
             .iter()
             .map(|c| store::TerminalOutput {
@@ -972,4 +988,48 @@ fn resnapshot(shared: &Shared, terminal_id: &str) {
     shared.runtime.spawn(async move {
         let _ = request_snapshot(&client, &pane, None).await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(kind: TerminalChunkKind, data: &[u8]) -> Chunk {
+        Chunk {
+            project_id: String::new(),
+            terminal_id: "t1".into(),
+            role: TerminalRole::Worker,
+            task_id: None,
+            kind,
+            data: data.to_vec(),
+            cols: None,
+            rows: None,
+            done: None,
+        }
+    }
+
+    #[test]
+    fn a_secret_a_worker_prints_is_masked_before_it_is_kept() {
+        quark_redact::remember("worker-printed-Zt83qq");
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(chunk(
+            TerminalChunkKind::Output,
+            b"$ echo $MY_KEY\r\nworker-printed-Zt83qq\r\n",
+        ))
+        .unwrap();
+        drop(tx);
+        write_output(rx, store.clone(), |_| {});
+        let kept: String = store
+            .events_after(0, 100)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| e.payload["data_b64"].as_str().map(str::to_owned))
+            .map(|b| {
+                String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(kept, format!("$ echo $MY_KEY\r\n{}\r\n", "*".repeat(21)));
+    }
 }

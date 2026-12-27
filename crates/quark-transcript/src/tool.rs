@@ -193,7 +193,7 @@ pub(crate) fn describe(name: &str, input: &Value, cwd: Option<&str>) -> ToolInfo
                 ..info(ToolKind::Web, title)
             }
         }
-        "task" | "agent" | "spawn_agent" => {
+        "task" | "agent" | "spawn_agent" | "subagent" => {
             let what = str_at(input, "description").or_else(|| str_at(input, "prompt"));
             let title = what.map_or("Start an agent".into(), |w| {
                 format!("Agent: {}", first_line(w))
@@ -348,10 +348,10 @@ impl Diff {
     /// dropped, keeping one line of context before the change.
     fn replace(&mut self, edit: &Value) {
         let get = |keys: &[&str]| keys.iter().find_map(|k| str_at(edit, k)).unwrap_or("");
-        let old: Vec<&str> = get(&["old_string", "oldText", "old_str", "search"])
+        let old: Vec<&str> = get(&["old_string", "oldString", "oldText", "old_str", "search"])
             .lines()
             .collect();
-        let new: Vec<&str> = get(&["new_string", "newText", "new_str", "replace"])
+        let new: Vec<&str> = get(&["new_string", "newString", "newText", "new_str", "replace"])
             .lines()
             .collect();
         let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();

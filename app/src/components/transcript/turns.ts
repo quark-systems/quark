@@ -41,6 +41,8 @@ export interface Turn {
   compaction?: TranscriptItem;
   /** The summary that compaction left, when the log recorded it. */
   summary?: TranscriptItem;
+  /** Not a turn but something Quark says about the conversation. */
+  notice?: TranscriptItem;
 }
 
 const ms = (ts?: string | null) => {
@@ -69,6 +71,11 @@ export function groupTurns(items: TranscriptItem[], stoppedThrough?: number): Tu
   };
 
   for (const item of items) {
+    if (item.role === "notice") {
+      turns.push({ key: item.id, notice: item, parts: [], live: false, startedAt: ms(item.ts), endedAt: ms(item.ts) });
+      cur = undefined;
+      continue;
+    }
     if (item.role === "compaction") {
       marker(item);
       continue;
@@ -102,7 +109,7 @@ export function groupTurns(items: TranscriptItem[], stoppedThrough?: number): Tu
     }
   }
   const last = turns[turns.length - 1];
-  if (last && !last.compaction) {
+  if (last && !last.compaction && !last.notice) {
     const end = last.parts[last.parts.length - 1];
     const stopped = stoppedThrough !== undefined && items[items.length - 1]?.id === stoppedThrough;
     last.live = !stopped && !last.ended && (end?.kind === "work" || (end === undefined && !!last.prompt));
@@ -193,7 +200,7 @@ export interface LiveStatus {
 
 export function liveStatus(turns: Turn[], now = Date.now()): LiveStatus {
   const last = turns[turns.length - 1];
-  if (!last || last.compaction) return { activity: null };
+  if (!last || last.compaction || last.notice) return { activity: null };
   const doing = activity(last, now);
   const end = last.parts[last.parts.length - 1];
   const step = doing === "working" && end?.kind === "work" ? end.steps[end.steps.length - 1] : undefined;

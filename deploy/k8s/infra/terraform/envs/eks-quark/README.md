@@ -6,8 +6,10 @@ cluster per environment, sized to scale workers to zero.
 What it creates:
 
 - VPC and EKS with a small arm64 `system` node group. gVisor worker nodes come from
-  **Karpenter** (`karpenter.tf`, NodePool in `k8s/eks/karpenter.yaml`), so worker capacity
-  follows the WorkerPool instead of running fixed nodes.
+  **Karpenter** (`karpenter.tf`, NodePool in `k8s/eks/karpenter.yaml`), one per
+  WorkerPool worker. `worker-autoscaler` (`k8s/eks/platform/autoscaler.yaml`) sizes the pool
+  between `worker_warm_nodes` and `worker_max_nodes`: it adds a worker when a runtime or
+  worker host finds no room, and removes one that has been empty for 10 minutes.
 - One **RDS Postgres** for Substrate and Quark Cloud (`rds.tf`). Quark Cloud's login is a
   Secrets Manager secret (`quark_cloud_db_secret_arn`).
 - **DynamoDB** tables for workspace-gateway (`dynamodb.tf`) and a **KMS key** that seals
@@ -16,7 +18,7 @@ What it creates:
 - **Edge** (`edge.tf`): a Route 53 zone for `platform_hostname`, ACM certificates,
   CloudFront with WAF in front of an NLB that only accepts CloudFront's origin-facing
   ranges, and Envoy Gateway behind it.
-- ECR repositories, S3 snapshot/asset buckets and an SSM bastion for the private API
+- ECR repositories, S3 buckets for snapshots, assets and copies of runtimes' state, and an SSM bastion for the private API
   endpoint.
 
 Keep deployment-specific values (account profile, hostname, tags, state bucket) outside
@@ -42,6 +44,13 @@ Images come from CI, not from the machine running `eks.py`: it deploys the signe
 `monitoring`, a 50 GiB gp3 volume on the system nodes): the gateway reads it for the instance admin's fleet view
 (nodes' CPU, memory and disk). `eks.py monitoring` runs that step alone. In-cluster only; reach Grafana with a
 port-forward.
+
+Later releases can run from GitHub Actions in that private repo instead of someone's machine, with no AWS key stored:
+set `operator_role_arn` and `github_actions` (see `example.tfvars`), apply once by hand, and have its workflows assume
+the roles in the `github_actions_role_arns` output. `logs` reads pods and logs, `deploy` runs `eks.py deploy`, and the
+optional `infra` applies Terraform and so administers the account. Trust `deploy` through a GitHub environment with
+required reviewers, so that a person approves each run. The roles trust exact subjects: a repo's own `sub` claim may
+carry owner and repo ids (`repo:OWNER@ID/REPO@ID:...`), and changes when the repo is transferred or renamed.
 
 After the first apply, delegate `platform_hostname` from the parent domain by adding the
 `route53_name_servers` output as NS records at your DNS provider; the ACM certificates

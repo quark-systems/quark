@@ -6,8 +6,9 @@
 //!
 //! Where the value lives decides what a worker gets:
 //!
-//! - On this machine (no Quark Cluster) the value is in the Keychain, and a
-//!   worker starts with the real value (mode `value`; the app says so).
+//! - On this machine (no Quark Cluster) the value is in quarkd's secret
+//!   store ([`crate::secrets`]: the Keychain, or on Linux the system keyring
+//!   or a sealed file), and a worker starts with the real value (mode `value`; the app says so).
 //! - On a core of a Quark Cluster, a secret at the edge (mode `edge`, the
 //!   default) goes through Quark Cloud to the Quark Cluster, which seals it.
 //!   A worker gets a stand-in, and the edge puts the real value in the
@@ -297,6 +298,36 @@ pub fn serve(store: Arc<Store>) {
     let _ = STORE.set(store);
 }
 
+/// Reads every Project's real-value secret once, so that its value is
+/// hidden ([`quark_redact::remember`]) from the first transcript line or
+/// screen a running worker shows after quarkd starts, not only from the
+/// next launch. Values are read and dropped; nothing is logged but counts.
+pub async fn remember_values(store: &Store, secrets: &dyn quark_supervisor::Secrets) {
+    let rows = match store.project_secrets_with_values() {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not list the Projects' secrets");
+            return;
+        }
+    };
+    let mut missing = 0;
+    for (project, id) in &rows {
+        if !matches!(
+            secrets.lookup(&service(project, id)).await,
+            quark_supervisor::Lookup::Found(_)
+        ) {
+            missing += 1;
+        }
+    }
+    if missing > 0 {
+        tracing::warn!(
+            secrets = rows.len(),
+            missing,
+            "some Project secrets could not be read"
+        );
+    }
+}
+
 /// The variables `rows` give a worker: a stand-in for a secret at the edge,
 /// a secret reference the supervisor resolves for one with the real value.
 pub fn env_of(rows: &[ProjectSecretRow]) -> Vec<(String, String)> {
@@ -309,6 +340,7 @@ pub fn env_of(rows: &[ProjectSecretRow]) -> Vec<(String, String)> {
 }
 
 /// The environment `project`'s workers start with for its secrets.
+/// A launch that really starts is stamped by [`LaunchedSecrets`].
 pub fn env_for(project: &str) -> Vec<(String, String)> {
     let Some(store) = STORE.get() else {
         return vec![];
@@ -319,6 +351,54 @@ pub fn env_for(project: &str) -> Vec<(String, String)> {
             tracing::warn!(%project, error = %e, "could not read the Project's secrets");
             vec![]
         }
+    }
+}
+
+/// Stamps `ids` of `project` as given to a worker, at the current time.
+/// Best effort: a failure is logged (ids and project only, never a
+/// value) and never stops or delays the launch that just started.
+/// Call only once the launch is known to have started.
+pub fn record_used(project: &str, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    let Some(store) = STORE.get() else {
+        return;
+    };
+    if let Err(e) = store.mark_project_secrets_used(project, ids, &crate::now_rfc3339()) {
+        tracing::warn!(%project, secrets = ids.len(), error = %e, "could not record that a worker received a secret");
+    }
+}
+
+/// The supervisor's [`quark_supervisor::Launched`] hook: a worker just
+/// started with `env` (pre-resolution, so secret references and edge
+/// stand-ins are still named, never values). Stamps the Project's
+/// secrets that env names, for every launch kind the supervisor makes:
+/// spawn, relaunch, wake and recovery.
+pub struct LaunchedSecrets;
+
+impl quark_supervisor::Launched for LaunchedSecrets {
+    fn launched(
+        &self,
+        project: &quark_core::ProjectId,
+        env: &std::collections::BTreeMap<String, String>,
+    ) {
+        let project = project.as_str();
+        let prefix = format!("keychain:quark/projects/{project}/secrets/");
+        let ids: Vec<String> = env
+            .values()
+            .filter_map(|v| {
+                v.strip_prefix(&prefix)
+                    .filter(|id| !id.is_empty() && !id.contains('/'))
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        v.strip_prefix("quark-edge-secret-")
+                            .filter(|id| !id.is_empty())
+                            .map(ToOwned::to_owned)
+                    })
+            })
+            .collect();
+        record_used(project, &ids);
     }
 }
 
@@ -411,6 +491,7 @@ mod tests {
             mode: mode.into(),
             hint: "abcd".into(),
             set_at: String::new(),
+            last_used: None,
         };
         let env = env_of(&[
             row("sec_a00001", "HF_TOKEN", "edge"),
@@ -429,5 +510,65 @@ mod tests {
         );
         assert!(id_ok(&new_id()));
         assert!(!id_ok("sec_A"));
+    }
+
+    #[test]
+    fn a_launched_worker_stamps_the_secrets_its_env_names() {
+        use quark_supervisor::Launched;
+        use std::collections::BTreeMap;
+        let store = std::sync::Arc::new(crate::store::Store::open_in_memory().unwrap());
+        serve(store.clone());
+        let row = |id: &str, project: &str, env: &str, mode: &str| ProjectSecretRow {
+            id: id.into(),
+            project_id: project.into(),
+            name: env.into(),
+            env: env.into(),
+            hosts: vec![],
+            header: "Authorization".into(),
+            prefix: "Bearer ".into(),
+            mode: mode.into(),
+            hint: "abcd".into(),
+            set_at: String::new(),
+            last_used: None,
+        };
+        store
+            .put_project_secret(&row("sec_a00001", "p1", "HF_TOKEN", "value"))
+            .unwrap();
+        store
+            .put_project_secret(&row("sec_b00001", "p1", "GROQ_API_KEY", "edge"))
+            .unwrap();
+        store
+            .put_project_secret(&row("sec_c00001", "p2", "HF_TOKEN", "value"))
+            .unwrap();
+        let env: BTreeMap<String, String> = [
+            (
+                "QUARK_SECRET_HF_TOKEN".into(),
+                "keychain:quark/projects/p1/secrets/sec_a00001".into(),
+            ),
+            ("GROQ_API_KEY".into(), "quark-edge-secret-sec_b00001".into()),
+            // Another project's secret, and a plain account key: ignored.
+            (
+                "QUARK_SECRET_OTHER".into(),
+                "keychain:quark/projects/p2/secrets/sec_c00001".into(),
+            ),
+            (
+                "QUARK_SECRET_API_KEY".into(),
+                "keychain:quark/accounts/acc_1".into(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        LaunchedSecrets.launched(&quark_core::ProjectId::from("p1"), &env);
+        let used = |id: &str, project: &str| {
+            store
+                .project_secret(project, id)
+                .unwrap()
+                .unwrap()
+                .last_used
+                .is_some()
+        };
+        assert!(used("sec_a00001", "p1"));
+        assert!(used("sec_b00001", "p1"));
+        assert!(!used("sec_c00001", "p2"));
     }
 }

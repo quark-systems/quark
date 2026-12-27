@@ -82,6 +82,7 @@ impl ManifestHarness {
             "claude-jsonl" => Some(TranscriptFormat::ClaudeJsonl),
             "codex-rollout" => Some(TranscriptFormat::CodexRollout),
             "pi-session" => Some(TranscriptFormat::PiSession),
+            "opencode-db" => Some(TranscriptFormat::OpencodeDb),
             _ => None,
         });
         Self {

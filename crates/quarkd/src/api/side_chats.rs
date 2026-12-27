@@ -7,9 +7,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
-    BriefIntent, BriefState, ErrorBody, NewBrief, NewSideChat, SendBrief, SideChat, SideChatAnchor,
-    SideChatAsk, SideChatBrief, SideChatDetail, SideChatMessage, SideChatRole, SideChatSource,
-    SideChatState, SideChatSuggestion, UpdateSideChat,
+    AttachedBrief, BriefIntent, BriefState, ErrorBody, NewBrief, NewSideChat, SendBrief, SideChat,
+    SideChatAnchor, SideChatAsk, SideChatBrief, SideChatDetail, SideChatMessage, SideChatRole,
+    SideChatSource, SideChatState, SideChatSuggestion, UpdateSideChat,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -157,7 +157,10 @@ pub async fn update(
     post,
     path = "/v1/side-chats/{id}/messages",
     tag = "side-chats",
-    params(("id" = String, Path, description = "Side chat id")),
+    params(
+        ("id" = String, Path, description = "Side chat id"),
+        ("Idempotency-Key" = Option<String>, Header, description = "Any text made up for this message. Sent again with the same key, it is not repeated: the first answer comes back")
+    ),
     request_body = SideChatAsk,
     responses(
         (status = 202, body = SideChat),
@@ -323,7 +326,8 @@ pub async fn live(
         NewBrief,
         SideChatAsk,
         UpdateSideChat,
-        SendBrief
+        SendBrief,
+        AttachedBrief
     ))
 )]
 pub(super) struct Api;

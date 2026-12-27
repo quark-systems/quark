@@ -20,6 +20,8 @@ catalog_format = "lines"
 argv = ["cursor-agent", "--trust", "--yolo", "--workspace", "{cwd}", "{prompt}"]
 optional = [["--model", "{model}"]]
 prompt_via = "argv"
+dash_prompt = "Task:"
+# Not confirmed: no public documentation of cursor-agent's parser was found, so `--` is not assumed.
 
 [account]
 config_dir = ".cursor"

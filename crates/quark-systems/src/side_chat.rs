@@ -75,6 +75,13 @@ pub struct SideChat {
     /// The last thing said, one line, for lists.
     pub last_line: Option<String>,
     pub archived: bool,
+    /// When the coordinator was last sent a brief from it, if ever.
+    #[serde(default)]
+    pub brief_sent_at: Option<String>,
+    /// Answers since that brief was drafted: what an update would tell. Counts every
+    /// answer when no brief was sent.
+    #[serde(default)]
+    pub answers_since_brief: i64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -344,6 +351,21 @@ pub struct SendBrief {
     pub still_open: Vec<String>,
     #[serde(default)]
     pub options: Vec<DecisionOption>,
+}
+
+/// A side chat's brief carried by a message to the coordinator. A draft
+/// goes as the person edited it here; one sent before goes as it was sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AttachedBrief {
+    pub chat_id: String,
+    pub brief_id: String,
+    /// A draft's text as edited; left empty, the draft's own.
+    #[serde(default)]
+    pub ask: String,
+    #[serde(default)]
+    pub because: Vec<String>,
+    #[serde(default)]
+    pub still_open: Vec<String>,
 }
 
 /// `POST /v1/side-chats/{id}/briefs`: with `ask`, a draft written as given

@@ -2,7 +2,7 @@
 // banner over the screen while something stops or slows work. Both read the same reading
 // (systemHealth.ts); hosts are plumbing, so the words say what it means for your workers.
 import React, { useEffect, useState } from "react";
-import type { HealthCheck } from "../api";
+import { api, type HealthCheck } from "../api";
 import { AlarmRow, Banner, Button, ButtonLink, Popover, type AlarmState } from "../ui";
 import { actionHref, bannerChecks, bannerTone, refreshSystemHealth, sinceLabel, useSystemHealth } from "../systemHealth";
 
@@ -13,11 +13,21 @@ export function openHealthPanel() { window.dispatchEvent(new Event(OPEN)); }
 const ALARM: Record<HealthCheck["state"], AlarmState> = { ok: "done", watching: "warn", repairing: "busy", needs_you: "needs" };
 
 function CheckRow({ c, onGo }: { c: HealthCheck; onGo: () => void }) {
-  const to = c.action ? actionHref(c.action.target) : null;
+  const to = c.action && c.action.target !== "dismiss-kill" ? actionHref(c.action.target) : null;
+  const dismiss = async () => {
+    await api.dismissKill();
+    await refreshSystemHealth(true);
+    onGo();
+  };
   return (
     <div className="flex flex-col" data-testid="health-check" data-id={c.id}>
       <AlarmRow state={ALARM[c.state]} title={c.title} since={sinceLabel(c.since)}
         note={<>{c.summary}{c.detail && <span className="mt-1 block text-faint">{c.detail}</span>}</>} />
+      {c.action?.target === "dismiss-kill" && (
+        <div className="flex justify-end px-4 pb-2">
+          <Button kind="quiet" onClick={() => void dismiss()} data-testid="health-dismiss">Dismiss</Button>
+        </div>
+      )}
       {c.action && to && (
         <div className="flex justify-end px-4 pb-2">
           <ButtonLink kind="quiet" href={to} onClick={onGo} data-testid="health-action">{c.action.label}</ButtonLink>

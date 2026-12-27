@@ -47,10 +47,13 @@ fn engine_task(id: &str, worktree: Option<PathBuf>) -> EngineTask {
         terminal: None,
         worktree,
         worktree_at: None,
+        agent_session: None,
         host: None,
         unhealthy: None,
         unanswered_since: None,
         parked_at: None,
+        warnings: Vec::new(),
+        session_ended: false,
     }
 }
 
@@ -110,6 +113,7 @@ fn setup(workspace: &Path) -> Setup {
             beads: Default::default(),
             coordinator: None,
             side_chats: None,
+            pushes: false,
         }),
         _home: home,
         projector: Projector::new(store.clone(), engine.clone())

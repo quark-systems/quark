@@ -30,7 +30,9 @@ The public listener serves the app's `/v1` API and `GET /v1/remote`. It never se
 
 Every other request on the public listener needs `Authorization: Bearer <token>`: a `user` token whose issuer is the control plane, whose audience is this data plane, and whose signature checks against the control plane's JWKS.
 The core fetches the JWKS at start and again when a token names an unknown key, at most once a minute.
-A WebSocket upgrade, which a webview can't add headers to, may carry the token as `?access_token=`; no other request may.
+A webview can't add headers to a WebSocket, so the app offers the token as a subprotocol: `Sec-WebSocket-Protocol: quark.v1, bearer.<token>`. The server answers `quark.v1`. A URL would end up in the log of every server and proxy on the way. Servers that read it there say so in `X-Quark-Socket-Auth` on every answer (`gateway` or `core`); the app falls back to `?access_token=`, which only a WebSocket upgrade may use, for a server that doesn't. On a Quark Cluster the gateway passes the token on to the core as the `Authorization` header only.
+
+No secret goes into a log. Everything `quarkd`, Quark Cloud, the relay and the gateway log goes through one redactor (`crates/quark-redact`, `redact.go` in the Go services), and so do diagnostics findings and the logs of gate checks. It removes what looks like a key or a token and the exact values of the secrets the process holds. The edge's access log leaves out query strings and invitation codes, and the WAF keeps no request samples.
 
 The token's role must allow the request's action ([policy table](remote-auth.md#roles-and-the-policy-table)):
 
@@ -57,12 +59,20 @@ The core instance has the same harness CLIs and `gh` as the node image, since co
 
 - **Key.** On first start the core makes an Ed25519 key and keeps it as `quark/core/signing-key`. It never leaves the data plane.
 - **Registration.** If `<home>/remote/registered.json` is missing, the core reads `quark/core/registration-code` (written by whoever deployed the data plane), registers its public key and address with the control plane, records the org, and deletes the code.
-- **Heartbeat.** Every minute: address, version, epoch and node count, signed with a 5-minute `core` token.
+- **Heartbeat.** Every minute: address, version, epoch and node count, signed with a 5-minute `core` token. It also carries what Quark Cloud's console shows of the runtime: its Projects, and its worker hosts and workers for the instance admin's live map (`fleet`, `quarkd::fleet_report`): each host's health and last sample, and each unfinished worker's title, harness, state, host and memory, at most 200. The title goes through the redactor; no transcript, code or prompt is sent. It costs no sampling of its own: the numbers are the ones admission control took last.
 - **Epoch.** `<home>/remote/epoch` rises on every start and is reported by `GET /v1/remote`. A client that sees it change re-reads state instead of trusting its event cursor, since a restore from Litestream can lose the last second of the log.
 
 ## Durability (D-B)
 
-The core's SQLite databases are streamed to the data plane's S3 prefix by Litestream, a sidecar that runs beside quarkd on the instance. On a new instance, the boot script restores them before quarkd starts. The instance runs in an Auto Scaling group of one. The deploy templates set this up (see `deploy/aws`).
+On its own instance (`deploy/aws`), the core's SQLite databases are streamed to the data plane's S3 prefix by Litestream, a sidecar that runs beside quarkd on the instance. On a new instance, the boot script restores them before quarkd starts. The instance runs in an Auto Scaling group of one. The deploy templates set this up.
+
+In a Kubernetes actor the core's whole home is in memory, and Substrate saves it only by snapshot, hours apart. So the workspace gateway keeps a copy of it in object storage:
+
+- **What is copied.** The home directory: Quark's databases and event log, sealed secrets, Beads, workspaces, the coordinators' conversations and the copies of workers' conversations. Not caches, logs, `node_modules` and build output marked with a `CACHEDIR.TAG`.
+- **How.** About every 20 seconds the gateway asks the core what changed (`quarkd state-copy pack`) and stores the answer. The core has no access to the storage. Databases are read inside a read transaction, so a copy never holds half of one.
+- **After a crash.** The core comes back as its last snapshot, sees that the copy is newer, and the gateway sends it the copy. Quark and its agents are stopped, the home becomes what the copy says (`quarkd state-copy restore`), and Quark starts again, as after an upgrade: agents resume their sessions.
+- **What a crash can still cost.** What changed since the last copy: usually up to about 20 seconds, up to about a minute when the home is large and slow to look through, and longer while the first copy of a large home is being made. A coordinator's turn that was running is cut short.
+- **When there is no copy.** Without a bucket (`STATE_BUCKET`), or with a core older than this, a crash costs everything since the last snapshot.
 
 ## In a Kubernetes actor
 

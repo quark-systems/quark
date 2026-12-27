@@ -59,6 +59,7 @@ async fn activity_lists_a_project_run_newest_first() {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     });
     // t1 is a task the daemon knows, so the Overview names and links it.
     store
@@ -78,10 +79,13 @@ async fn activity_lists_a_project_run_newest_first() {
                     terminal: None,
                     worktree: None,
                     worktree_at: None,
+                    agent_session: None,
                     host: None,
                     unhealthy: None,
                     unanswered_since: None,
                     parked_at: None,
+                    warnings: Vec::new(),
+                    session_ended: false,
                 }],
             },
         )

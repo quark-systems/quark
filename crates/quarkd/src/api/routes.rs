@@ -9,8 +9,9 @@ use quark_systems::{
     ActOnDecision, AgentRole, AnswerDecision, CoordinatorCommand, CoordinatorCommandRequest,
     CoordinatorMessage, CoordinatorMessageAccepted, CreateProject, Decision, DecisionState,
     DispatchRecord, EditOutboxMessage, ErrorBody, Health, OutboxMessage, OutboxState, Project,
-    ProjectStatus, RelaunchTask, SendTaskMessage, Task, TaskBrief, TaskChanges, TaskDiff,
-    TaskEvent, TaskMessage, TranscriptItem, UpdateProject,
+    ProjectStatus, RelaunchTask, SendTaskMessage, SideChatBrief, Task, TaskBrief, TaskChanges,
+    TaskDiff, TaskEvent, TaskMessage, TranscriptAvailability, TranscriptItem, TranscriptStatus,
+    UpdateProject,
 };
 use std::path::PathBuf;
 
@@ -113,14 +114,19 @@ pub async fn list_projects(
     responses(
         (status = 201, body = Project),
         (status = 400, body = ErrorBody),
-        (status = 409, description = "No agent is set up to run the Project's work (`no_agent`): install a harness and sign in to an account first", body = ErrorBody)
+        (status = 409, description = "No agent is set up to run the Project's work (`no_agent`): install a harness and sign in to an account first", body = ErrorBody),
+        (status = 507, description = "`low_memory`: a Quark Cluster without the memory for one more Project", body = ErrorBody)
     )
 )]
 pub async fn create_project(
     State(state): State<AppState>,
     claims: Option<axum::Extension<quark_auth::Claims>>,
+    axum::Extension(rt): axum::Extension<std::sync::Arc<crate::runtime::DaemonRuntime>>,
     Json(input): Json<CreateProject>,
 ) -> Result<(StatusCode, Json<Project>), ApiError> {
+    if let Some(m) = &rt.memory {
+        m.room_for(1, 0)?;
+    }
     // On a data plane its creator is accountable for its commits.
     let owner = super::owners::caller_as_owner(claims.as_deref());
     Ok((
@@ -200,11 +206,12 @@ pub(super) fn start_provisioning(state: &AppState, project_id: &str) {
     ));
 }
 
-/// Dispatches `POST /v1/projects/{id}:<action>`; `:move`, `:unmove` and
-/// `:return` take a JSON body.
+/// Dispatches `POST /v1/projects/{id}:<action>`; `:move`, `:unmove`,
+/// `:return`, `:split`, `:unsplit` and `:transfer` take a JSON body.
 pub async fn project_action(
     state: State<AppState>,
     claims: Option<axum::Extension<quark_auth::Claims>>,
+    rt: axum::Extension<std::sync::Arc<crate::runtime::DaemonRuntime>>,
     Path(target): Path<String>,
     body: axum::body::Bytes,
 ) -> Result<axum::response::Response, ApiError> {
@@ -219,11 +226,12 @@ pub async fn project_action(
     }
     match target.rsplit_once(':') {
         Some((id, "move")) => {
-            Ok(
-                super::project_move::move_project(state, Path(id.to_string()), Json(json(&body)?))
-                    .await?
-                    .into_response(),
-            )
+            let (id, input) = (Path(id.to_string()), Json(json(&body)?));
+            Ok(super::long_answer::answer(async move {
+                let Json(r) = super::project_move::move_project(state, id, input).await?;
+                Ok(r)
+            })
+            .await)
         }
         Some((id, "unmove")) => Ok(super::project_move::unmove_project(
             state,
@@ -232,13 +240,44 @@ pub async fn project_action(
         )
         .await?
         .into_response()),
-        Some((id, "return")) => Ok(super::project_move::return_project(
+        Some((id, "return")) => {
+            let (id, input) = (Path(id.to_string()), Json(json(&body)?));
+            Ok(super::long_answer::answer(async move {
+                let Json(r) = super::project_move::return_project(state, rt, id, input).await?;
+                Ok(r)
+            })
+            .await)
+        }
+        Some((id, "split")) => Ok(super::project_split::apply_split(
             state,
+            rt,
             Path(id.to_string()),
             Json(json(&body)?),
         )
         .await?
         .into_response()),
+        Some((id, "unsplit")) => {
+            Ok(
+                super::project_split::undo_split(state, Path(id.to_string()), Json(json(&body)?))
+                    .await?
+                    .into_response(),
+            )
+        }
+        Some((id, "transfer")) => Ok(super::project_transfer::apply_transfer(
+            state,
+            claims,
+            Path(id.to_string()),
+            Json(json(&body)?),
+        )
+        .await?
+        .into_response()),
+        Some((id, "untransfer")) => {
+            Ok(
+                super::project_transfer::undo_transfer(state, claims, Path(id.to_string()))
+                    .await?
+                    .into_response(),
+            )
+        }
         _ => project_lifecycle(state, target)
             .await
             .map(IntoResponse::into_response),
@@ -248,7 +287,17 @@ pub async fn project_action(
 /// Project actions a member may take on their own Project (moving it,
 /// and archiving it as a move does); remote_core lets members through and
 /// [`owner_or_admin`] checks whose it is.
-const OWNER_VERBS: [&str; 5] = ["move", "unmove", "return", "archive", "unarchive"];
+const OWNER_VERBS: [&str; 9] = [
+    "move",
+    "unmove",
+    "return",
+    "archive",
+    "unarchive",
+    "split",
+    "unsplit",
+    "transfer",
+    "untransfer",
+];
 
 /// Refuses a signed-in caller who neither owns Project `id` nor is an
 /// admin. Without a token (the Local quarkd) everyone may.
@@ -292,7 +341,7 @@ async fn project_lifecycle(
         None => Err(ApiError::new(
             StatusCode::METHOD_NOT_ALLOWED,
             "method_not_allowed",
-            "use POST /v1/projects/{id}:provision, :archive, :unarchive, :move or :unmove",
+            "use POST /v1/projects/{id}:provision, :archive, :unarchive, :move, :unmove, :split, :unsplit, :transfer or :untransfer",
         )),
     }
 }
@@ -403,6 +452,10 @@ pub(super) async fn set_standing_approval(
         .iter()
         .filter_map(|r| r.name.clone())
         .collect();
+    if !on {
+        let pid = project.id.clone();
+        let _ = db(state, move |s| s.clear_merge_waits_for_project(&pid)).await;
+    }
     if repos.is_empty() || project.standing_approval == on {
         return Ok(());
     }
@@ -447,6 +500,9 @@ pub async fn list_tasks(
     Query(q): Query<TaskListQuery>,
 ) -> Result<Json<Vec<Task>>, ApiError> {
     let mut tasks = db(&state, move |s| s.list_tasks(&id)).await?;
+    // A round of the review loop names its review task; `GET /v1/tasks/{id}`
+    // has it.
+    tasks.retain(|t| t.kind != Some(quark_systems::TaskKind::Review));
     if !q.include_cleared {
         tasks.retain(|t| t.cleared_at.is_none());
     }
@@ -493,12 +549,18 @@ async fn engine_target(state: &AppState, id: String) -> Result<(WorkspaceRef, St
 /// Steer a task's worker.
 ///
 /// The message is durably recorded for the worker before this returns; the
-/// worker reads it on its next turn.
+/// worker reads it on its next turn. A finished task whose worktree is
+/// still there gets its worker started again with the message; a
+/// cancelled, landed or cleared task, or one with no room for a worker,
+/// is refused (400) with what to do instead, and nothing is recorded.
 #[utoipa::path(
     post,
     path = "/v1/tasks/{id}/messages",
     tag = "tasks",
-    params(("id" = String, Path, description = "Task id")),
+    params(
+        ("id" = String, Path, description = "Task id"),
+        ("Idempotency-Key" = Option<String>, Header, description = "Any text made up for this message. Sent again with the same key, it is not repeated: the first answer comes back")
+    ),
     request_body = SendTaskMessage,
     responses(
         (status = 204, description = "Message recorded for the worker"),
@@ -552,6 +614,34 @@ pub async fn list_task_messages(
 ) -> Result<Json<Vec<TaskMessage>>, ApiError> {
     let (ws, task) = engine_target(&state, id).await?;
     Ok(Json(state.engine.messages(&ws, &task).await?))
+}
+
+/// Take back a message no worker has received yet.
+///
+/// One already typed into the worker's session cannot be taken back, nor
+/// can the answer to a worker's question.
+#[utoipa::path(
+    delete,
+    path = "/v1/tasks/{id}/messages/{message}",
+    tag = "tasks",
+    params(
+        ("id" = String, Path, description = "Task id"),
+        ("message" = String, Path, description = "`TaskMessage.id`")
+    ),
+    responses(
+        (status = 204, description = "The worker will not get the message"),
+        (status = 400, description = "The worker already has it, or it answers a question", body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 502, body = ErrorBody, description = "The engine refused or failed the call")
+    )
+)]
+pub async fn withdraw_task_message(
+    State(state): State<AppState>,
+    Path((id, message)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let (ws, task) = engine_target(&state, id).await?;
+    state.engine.withdraw_message(&ws, &task, &message).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Dispatches `POST /v1/tasks/{id}:<action>`.
@@ -1046,13 +1136,16 @@ pub(super) const MAX_ANSWERED_BY_BYTES: usize = 128;
     post,
     path = "/v1/decisions/{id}:answer",
     tag = "decisions",
-    params(("id" = String, Path, description = "Decision id")),
+    params(
+        ("id" = String, Path, description = "Decision id"),
+        ("Idempotency-Key" = Option<String>, Header, description = "Any text made up for this answer. Sent again with the same key, it gets the first response instead of a conflict")
+    ),
     request_body = AnswerDecision,
     responses(
         (status = 200, body = Decision, description = "The answer is recorded"),
         (status = 400, body = ErrorBody),
         (status = 404, body = ErrorBody),
-        (status = 409, body = ErrorBody, description = "`already_answered`, or `workspace_missing`"),
+        (status = 409, body = ErrorBody, description = "`already_answered`, `stale_answer` (the pull request it is about has changed) or `workspace_missing`"),
         (status = 502, body = ErrorBody, description = "The engine refused or failed the call")
     )
 )]
@@ -1220,6 +1313,16 @@ pub(crate) async fn answer(
         // A question that came in with a Project import (quark#614): what
         // asked it stayed behind, so only the coordinator hears the answer.
         tell_coordinator = true;
+    } else if let Some(pr) = crate::store::escalated_pull_request(&target.engine_id) {
+        // The review loop's: the worker goes on, or the change is accepted.
+        crate::review_loop::ReviewLoop::new(
+            state.store.clone(),
+            state.engine.clone(),
+            state.forge.clone(),
+        )
+        .answer(pr, &input.answer, why.as_deref(), &answered_by)
+        .await?;
+        tell_coordinator = true;
     } else if crate::store::is_daemon_decision(&target.engine_id) {
         // The daemon's own question about a rate limit: the answer
         // relaunches the worker instead of going to the engine.
@@ -1243,7 +1346,24 @@ pub(crate) async fn answer(
             let id = id.clone();
             db(state, move |s| s.get_decision(&id)).await?
         };
-        let engine_answer = worker_answer(&decision, input.answer.trim(), why.as_deref());
+        let engine_answer = if quark_supervisor::prompt::is_permission_hold_id(&target.engine_id) {
+            // A harness permission request: send the decision's name,
+            // never the prose a framed question is relayed in.
+            let engine_answer = permission_engine_answer(&decision, input.answer.trim())?;
+            if engine_answer == "always" && (answered_by == "coordinator" || rule.is_some()) {
+                // `always` saves an approval beyond this session: only
+                // a person may choose it, and a standing rule made from
+                // it would let a later non-person answer choose it too.
+                return Err(ApiError::invalid(
+                    "`always` saves an approval for the project beyond this session, so only \
+                     the user may choose it; put it to the user with ask_user instead of \
+                     answering it yourself",
+                ));
+            }
+            engine_answer
+        } else {
+            worker_answer(&decision, input.answer.trim(), why.as_deref())
+        };
         state
             .engine
             .answer(&ws, &target.engine_id, &engine_answer, &answered_by)
@@ -1342,6 +1462,116 @@ fn worker_answer(d: &quark_systems::Decision, answer: &str, why: Option<&str>) -
         out.push_str(&format!("\n\nWhy: {w}"));
     }
     out
+}
+
+/// The decision name (`once`, `always` or `reject`) of the choice
+/// `answer` picks among the options `d` shows, for a harness permission
+/// request: its position in the list as shown (`2`, `2.`, `2. Allow
+/// always`), its exact label, its short name (`Allow once`, `Allow
+/// always`, `Reject`) or decision name — case, surrounding spaces,
+/// quotes and one final full stop aside. Never a position: the worker
+/// reads the decision against the original list, which a rewrite may
+/// have reordered. A shown list that cannot be mapped to the original
+/// choices (an unmappable, duplicated or extra option, no Reject) is
+/// refused too, so a rewritten question already open before the mapping
+/// check is never guessed at. Anything else is refused, so the question
+/// stays open and the answerer is told which choices there are.
+fn permission_engine_answer(d: &quark_systems::Decision, answer: &str) -> Result<String, ApiError> {
+    let shown: Vec<String> = if !d.brief.options.is_empty() {
+        d.brief.options.iter().map(|o| o.label.clone()).collect()
+    } else {
+        // Unframed: the choices are the question's own `Choices:` list.
+        let Some(decisions) = quark_supervisor::prompt::permission_original_decisions(&d.question)
+        else {
+            return Err(ApiError::invalid(
+                "this permission question shows no choices to answer",
+            ));
+        };
+        // Keep the full labels as shown (the `always` one carries its
+        // consequence), so an answer may use them as it did before the
+        // relay sent the decision name; short names are a fallback.
+        quark_supervisor::prompt::permission_original_options(&d.question).unwrap_or_else(|| {
+            decisions
+                .iter()
+                .map(|d| match *d {
+                    "once" => "Allow once",
+                    "always" => "Allow always",
+                    _ => "Reject",
+                })
+                .map(str::to_string)
+                .collect()
+        })
+    };
+    let original = quark_supervisor::prompt::permission_original_decisions(&d.question)
+        .unwrap_or_else(|| {
+            // Already rewritten: the original choices are what the shown
+            // labels map to, checked strictly below; fall back to all
+            // three so a shown `always` is still caught by the
+            // supervisor, which knows what the harness offered.
+            vec!["once", "always", "reject"]
+        });
+    let mapped =
+        quark_supervisor::prompt::map_permission_options(&shown, &original).map_err(|why| {
+            ApiError::invalid(format!(
+                "this permission question's options cannot be mapped to the original choices \
+                 ({why}); the shown choices are: {}",
+                shown
+                    .iter()
+                    .enumerate()
+                    .map(|(i, o)| format!("{}. {o}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ))
+        })?;
+    let a = answer.trim().trim_matches(['"', '\'']).trim();
+    let a = a.strip_suffix('.').map(str::trim).unwrap_or(a);
+    let refused = || {
+        ApiError::invalid(format!(
+            "\"{answer}\" names none of the choices: {}",
+            shown
+                .iter()
+                .enumerate()
+                .map(|(i, o)| format!("{}. {o}", i + 1))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ))
+    };
+    let digits: String = a.chars().take_while(char::is_ascii_digit).collect();
+    if !digits.is_empty() {
+        let rest = a[digits.len()..].trim_start();
+        if rest.is_empty() || rest.starts_with(['.', ')']) {
+            let n: usize = digits.parse().map_err(|_| refused())?;
+            if (1..=shown.len()).contains(&n) {
+                let label = rest.trim_start_matches(['.', ')']).trim();
+                if label.is_empty()
+                    || label.eq_ignore_ascii_case(&shown[n - 1])
+                    || short_name_for(mapped[n - 1]).eq_ignore_ascii_case(label)
+                {
+                    return Ok(mapped[n - 1].to_string());
+                }
+            }
+        }
+    }
+    for (i, o) in shown.iter().enumerate() {
+        if a.eq_ignore_ascii_case(o) || short_name_for(mapped[i]).eq_ignore_ascii_case(a) {
+            return Ok(mapped[i].to_string());
+        }
+    }
+    for d in &mapped {
+        if a.eq_ignore_ascii_case(d) {
+            return Ok((*d).to_string());
+        }
+    }
+    Err(refused())
+}
+
+/// The short name of a decision (`Allow once`, `Allow always`, `Reject`).
+fn short_name_for(decision: &str) -> &'static str {
+    match decision {
+        "once" => "Allow once",
+        "always" => "Allow always",
+        _ => "Reject",
+    }
 }
 
 /// Where an answer can come from.
@@ -1458,6 +1688,40 @@ pub async fn task_transcript(
     ))
 }
 
+/// Whether a worker's transcript can be read, for one that is empty or
+/// stands still.
+#[utoipa::path(
+    get,
+    path = "/v1/tasks/{id}/transcript/status",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task id")),
+    responses(
+        (status = 200, body = TranscriptStatus),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn task_transcript_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<TranscriptStatus>, ApiError> {
+    use crate::transcripts::Reader;
+    let availability = db(&state, move |s| {
+        let task = s.get_task(&id)?;
+        Ok(match task.harness.as_deref().map(Reader::for_harness) {
+            Some(None) => TranscriptAvailability::Unsupported,
+            // The one reader that says when it fails.
+            Some(Some(Reader::OpenCode))
+                if s.transcript_unreadable(&TranscriptSource::Task { task_id: id })? =>
+            {
+                TranscriptAvailability::Unreadable
+            }
+            _ => TranscriptAvailability::Available,
+        })
+    })
+    .await?;
+    Ok(Json(TranscriptStatus { availability }))
+}
+
 /// A Project coordinator's conversation so far. The coordinator id is the
 /// Project id. New entries arrive as `coordinator.message` events.
 #[utoipa::path(
@@ -1501,11 +1765,18 @@ pub async fn coordinator_messages(
 /// `queued` (202 with `state: queued`) until its turn ends; it can be
 /// edited, cancelled or sent at once until then. `coordinator.outbox`
 /// events follow it.
+///
+/// `briefs` adds side chat briefs after the text; the text may be empty
+/// then. A draft among them is recorded as sent once the message goes, and
+/// stays a draft when it does not.
 #[utoipa::path(
     post,
     path = "/v1/coordinators/{id}/messages",
     tag = "coordinators",
-    params(("id" = String, Path, description = "Coordinator id (the Project id)")),
+    params(
+        ("id" = String, Path, description = "Coordinator id (the Project id)"),
+        ("Idempotency-Key" = Option<String>, Header, description = "Any text made up for this message. Sent again with the same key, it is not repeated: the first answer comes back")
+    ),
     request_body = CoordinatorMessage,
     responses(
         (status = 202, body = CoordinatorMessageAccepted),
@@ -1522,9 +1793,18 @@ pub async fn send_coordinator_message(
     Path(id): Path<String>,
     Json(input): Json<CoordinatorMessage>,
 ) -> Result<(StatusCode, Json<CoordinatorMessageAccepted>), ApiError> {
-    chat::validate(&input.text).map_err(ApiError::invalid)?;
+    let (text, drafts) = if input.briefs.is_empty() {
+        (input.text, Vec::new())
+    } else {
+        let (briefs, drafts) = super::side_chats::chats(&state)?
+            .attach(&id, &input.briefs)
+            .await?;
+        let text = format!("{}\n\n{briefs}", input.text.trim());
+        (text.trim_start().to_string(), drafts)
+    };
+    chat::validate(&text).map_err(ApiError::invalid)?;
     rt.activity.record_activity();
-    if let Some(command) = CoordinatorCommand::from_slash(&input.text) {
+    if let Some(command) = CoordinatorCommand::from_slash(&text) {
         return run_command(&state, &id, command).await;
     }
     let project_id = id.clone();
@@ -1548,7 +1828,7 @@ pub async fn send_coordinator_message(
                 || crate::coordinator_prompt::waiting(&pid))
         })
         .await?;
-    let (pid, text) = (project.id.clone(), input.text.clone());
+    let pid = project.id.clone();
     let state_now = if wait {
         OutboxState::Queued
     } else {
@@ -1559,6 +1839,7 @@ pub async fn send_coordinator_message(
     })
     .await?;
     if wait {
+        briefs_went(&state, drafts, &m).await;
         return Ok((StatusCode::ACCEPTED, Json(accepted(&m))));
     }
     let (m, error) = crate::outbox::deliver(state.store.clone(), state.chat.clone(), m).await?;
@@ -1568,7 +1849,19 @@ pub async fn send_coordinator_message(
         db(&state, move |s| s.abandon_outbox_message(&mid, &why)).await?;
         return Err(chat_error(&id, e));
     }
+    briefs_went(&state, drafts, &m).await;
     Ok((StatusCode::ACCEPTED, Json(accepted(&m))))
+}
+
+/// Records the drafts message `m` carried as sent. The message went either
+/// way, so a failure here is only logged.
+async fn briefs_went(state: &AppState, drafts: Vec<SideChatBrief>, m: &OutboxMessage) {
+    let Some(chats) = state.side_chats.as_ref().filter(|_| !drafts.is_empty()) else {
+        return;
+    };
+    if let Err(e) = chats.attached(drafts, &m.id).await {
+        tracing::warn!(message = %m.id, error = %e, "attached briefs not recorded as sent");
+    }
 }
 
 fn accepted(m: &OutboxMessage) -> CoordinatorMessageAccepted {
@@ -2152,6 +2445,7 @@ async fn run_command(
         get_task,
         send_task_message,
         list_task_messages,
+        withdraw_task_message,
         cancel_task,
         interrupt_task,
         wake_task,
@@ -2165,6 +2459,7 @@ async fn run_command(
         answer_decision,
         act_on_decision,
         task_transcript,
+        task_transcript_status,
         coordinator_messages,
         send_coordinator_message,
         coordinator_outbox,
@@ -2225,7 +2520,15 @@ pub(super) fn router() -> axum::Router<AppState> {
             "/v1/tasks/{id}/messages",
             get(list_task_messages).post(send_task_message),
         )
+        .route(
+            "/v1/tasks/{id}/messages/{message}",
+            axum::routing::delete(withdraw_task_message),
+        )
         .route("/v1/tasks/{id}/transcript", get(task_transcript))
+        .route(
+            "/v1/tasks/{id}/transcript/status",
+            get(task_transcript_status),
+        )
         .route("/v1/tasks/{id}/events", get(list_task_events))
         .route("/v1/tasks/{id}/dispatch", get(list_task_dispatch))
         .route("/v1/tasks/{id}/brief", get(get_task_brief))
@@ -2254,4 +2557,107 @@ pub(super) fn router() -> axum::Router<AppState> {
         // POST serves the custom methods `/v1/coordinators/{id}:run` and
         // `:compact`.
         .route("/v1/coordinators/{id}", post(run_coordinator_command))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quark_systems::{Decision, DecisionBrief, DecisionOption};
+
+    fn framed(labels: &[&str]) -> Decision {
+        Decision {
+            brief: DecisionBrief {
+                options: labels
+                    .iter()
+                    .map(|l| DecisionOption {
+                        label: (*l).into(),
+                        consequence: None,
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_rewritten_permission_question_sends_the_decision_name_not_a_position() {
+        // The original prompt offered Allow once (1), Allow always (2),
+        // Reject (3). The coordinator rewrote it with Reject first.
+        // Picking "Reject" must reach OpenCode as `reject`, never as the
+        // rewritten position 1, which the supervisor would read as
+        // "Allow once" in the original list.
+        let d = framed(&["Reject", "Allow once"]);
+        assert_eq!(permission_engine_answer(&d, "1").unwrap(), "reject");
+        assert_eq!(permission_engine_answer(&d, "Reject").unwrap(), "reject");
+        assert_eq!(permission_engine_answer(&d, "1. Reject").unwrap(), "reject");
+        assert_eq!(permission_engine_answer(&d, "Allow once").unwrap(), "once");
+        assert_eq!(permission_engine_answer(&d, "2").unwrap(), "once");
+        // The rewritten list dropped `always`, so it is not offered.
+        assert!(permission_engine_answer(&d, "always").is_err());
+    }
+
+    #[test]
+    fn a_permission_relay_sends_only_the_chosen_name() {
+        let d = framed(&["Allow once", "Allow always", "Reject"]);
+        for (answer, want) in [
+            ("1", "once"),
+            ("2.", "always"),
+            ("1. Allow once", "once"),
+            ("Allow once", "once"),
+            ("allow always", "always"),
+            ("Reject", "reject"),
+            ("once", "once"),
+            ("always", "always"),
+            ("reject", "reject"),
+            ("\"Allow once.\"", "once"),
+        ] {
+            assert_eq!(
+                permission_engine_answer(&d, answer).unwrap(),
+                want,
+                "{answer}"
+            );
+        }
+        // No `always` in the options: it is refused, as is a sentence.
+        let no_save = framed(&["Allow once", "Reject"]);
+        assert_eq!(permission_engine_answer(&no_save, "2").unwrap(), "reject");
+        assert!(permission_engine_answer(&no_save, "always").is_err());
+        assert!(permission_engine_answer(&no_save, "2. Allow always").is_err());
+        // Renamed with an annotation, and reordered: the name, not the
+        // position, is sent.
+        let renamed = framed(&["Reject (recommended)", "Allow once — reads .env this time"]);
+        assert_eq!(permission_engine_answer(&renamed, "1").unwrap(), "reject");
+        assert_eq!(
+            permission_engine_answer(&renamed, "2. Allow once").unwrap(),
+            "once"
+        );
+        // Duplicated, extra or unmappable shown options are refused.
+        for bad in [
+            vec!["Reject", "Reject"],
+            vec!["Allow once", "Yes please", "Reject"],
+            vec!["Allow once is not safe: reject", "Reject"],
+        ] {
+            let d = framed(&bad);
+            assert!(
+                permission_engine_answer(&d, "1").is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        for refused in [
+            "allow",
+            "They answered: Allow once",
+            "I won't allow once",
+            "Should I allow once?",
+            "Do not allow always",
+            "1. Reject",
+            "4",
+        ] {
+            let err = permission_engine_answer(&d, refused).unwrap_err();
+            assert!(
+                err.message().contains("1. Allow once"),
+                "{refused}: {}",
+                err.message()
+            );
+        }
+    }
 }

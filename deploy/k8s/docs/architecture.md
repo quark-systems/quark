@@ -223,6 +223,9 @@ stateDiagram-v2
 - **Claim.** One workspace per email (`WORKSPACE_CAP` counted in `META#workspaces.n`). Persona = template
   `k8s/workspaces/template-<persona>.yaml`, picked from `PERSONA_GROUPS` by SSO group, else the default ([personas.md](personas.md)). Admins can pick
   any persona and add extra workspaces (`<name>` actors in the same atespace, sharing the owner's quota and tokens).
+- **Crash.** Substrate leaves a crashed actor `CRASHED`. For Quark Cluster cores the gateway's keeper (keeper.go, one
+  leader replica) reverts it to its last snapshot, resumes it and hands it its settings, waiting longer after each crash
+  in a row. A workspace is reverted when its user next connects.
 - **Suspend.** Substrate never suspends on its own. The gateway's idle controller (one leader replica) sync-suspends a
   workspace when Bedrock, Quark runs and uptime have all been quiet for its idle timeout, and on worker eviction
   (SIGTERM, reported on `:8081/eviction`). It also hard-sleeps a workspace whose owner has had no SSO visit for
@@ -277,7 +280,7 @@ second CA, and sidecars can't run inside gVisor actors anyway.
 | DynamoDB users             | `EMAIL#`, `USER#` (workspace, persona, GitHub/Bob/SSH ciphertexts, idle state), `WS#`, `NAME#`, `META#` | workspace-gateway, credential provider   |
 | DynamoDB ledger / realtime | Bedrock spend per turn, daily quota and in-flight activity                                              | bedrock-finops-proxy (gateway reads)     |
 | DynamoDB requests          | Gateway request log (create, pair, suspend, wake)                                                       | workspace-gateway                        |
-| S3                         | Actor snapshots; Bedrock prompt logs                                                                    | Substrate; FinOps proxy                  |
+| S3                         | Actor snapshots; copies of cores' state; Bedrock prompt logs                                            | Substrate; gateway; FinOps proxy         |
 | RDS Postgres               | Substrate control plane                                                                                 | Substrate                                |
 | KMS, Secrets Manager, SSM  | Token encryption, OIDC client, GitHub App                                                               | Terraform (`infra/terraform/envs/eks-quark8s-1`) |
 

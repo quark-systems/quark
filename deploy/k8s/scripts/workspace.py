@@ -20,7 +20,8 @@
            The EKS control plane, RDS and S3 stay (and keep billing); the site is down while parked.
   migrate  move every workspace actor (every atespace) to its persona's current template and egress policy: suspend
            running ones, revert crashed ones, repoint. They stay suspended and cold-boot on next use (/home/dev
-           kept). The persona is read from the template name (workspace-<persona>-v<N>); --assign OLD=NEW moves
+           kept). The persona is read from the template name (workspace-<persona>-v<N>), and so is
+           a Quark Cluster core's own memory (-m<N>g), which it keeps; --assign OLD=NEW moves
            actors on persona OLD to NEW instead (e.g. --assign base=bedrock-users).
            Each one shows its users the gateway's "updating" page until it is done (--users-table).
   unpark   scale node groups back to their Terraform min_size; actors cold-restore from S3 on first use
@@ -53,7 +54,8 @@ ATE_BIN = Path.home() / ".cache/quark8s" / f"kubectl-ate-{COMMIT[:7]}"
 ATESPACE = "u-jesse"  # must match metadata.atespace in the template-<persona>.yaml files
 PERSONA = "bedrock-users"  # u-jesse's persona (up/down)
 ACTOR = "workspace"
-PERSONA_OF = re.compile(r"^workspace-([a-z0-9-]+)-v\d+$")  # template metadata.name
+# template metadata.name; -m<N>g: a Quark Cluster core's copy with N GiB (services/workspace-gateway/core_memory.go)
+PERSONA_OF = re.compile(r"^workspace-([a-z0-9-]+?)-v\d+(?:-m(\d+)g)?$")
 KIRO_CRED_URI = "ate-secret://github.quark8s.internal/kiro/api-key"
 
 
@@ -64,6 +66,16 @@ def template_text(persona: str) -> str:
 def template_name(text: str) -> str:
     """metadata.name of a template (bumped by scripts/image-push.py)."""
     return re.search(r"^  name: (\S+)$", text, re.MULTILINE)[1]
+
+
+def sized(text: str, gib: str | None) -> str:
+    """A template with gib GiB of memory, named as the gateway names it; unchanged when it has that much already."""
+    memory = re.search(r"^    memoryBytes: (\d+)", text, re.MULTILINE)
+    if not gib or not memory or int(gib) << 30 <= int(memory[1]):
+        return text
+    text = text[: memory.start(1)] + str(int(gib) << 30) + text[memory.end(1) :]
+    name = template_name(text)
+    return text.replace(f"  name: {name}\n", f"  name: {name}-m{gib}g\n", 1)
 
 
 def egress_manifest(persona: str, *, kiro_api_key: bool = False) -> str:
@@ -477,7 +489,7 @@ def migrate(kate: list[str], kc: list[str], a: argparse.Namespace) -> None:
         if not (WS / f"template-{persona}.yaml").exists():
             m = x["metadata"]
             raise SystemExit(f"{m['atespace']}/{m['name']}: no template-{persona}.yaml")
-        text = template_text(persona)
+        text = sized(template_text(persona), pm[2])
         return persona, text, template_name(text)
 
     todo = []
@@ -558,6 +570,11 @@ def main() -> int:
     )
     assert not has_kiro_api_key_rule({"rules": []})
     assert PERSONA_OF.match("workspace-bedrock-users-v3")[1] == "bedrock-users"
+    assert PERSONA_OF.match("workspace-quark-core-v7-m48g").groups() == ("quark-core", "48")
+    core = template_text("quark-core")
+    assert template_name(sized(core, "48")) == template_name(core) + "-m48g"
+    assert f"memoryBytes: {48 << 30} " in sized(core, "48")
+    assert sized(core, "1") == sized(core, None) == core
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument(
         "command",

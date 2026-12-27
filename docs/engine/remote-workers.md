@@ -53,6 +53,11 @@ link:
   (plain mode; `--json` merges stderr into stdout);
 - SSH host: `ssh -T <host> ~/.quark/bin/quark-relay serve`.
 
+On a Linux host, readying a worker's folder (`quark-relay prepare`) also
+writes `~/.quark/shims/gh` and `~/.quark/gh-env`. Workers start through the
+second, so their `gh` never waits on a locked keyring there
+([gh on a Linux machine nobody signs in to](../getting-started/external-tools.md#gh-on-a-linux-machine-nobody-signs-in-to)).
+
 Over that link the relay multiplexes numbered channels with
 length-prefixed frames:
 
@@ -85,7 +90,8 @@ behind the contracts it already uses, by routing on the placement, so its
 | Worker protocol | HTTP on quarkd's loopback port, file fallback | Same HTTP routes reached through the relay's `listen` channel. The status file lives on the host; the file fallback is off for remote workers in the PoC. |
 | Generation state dir | `~/.quark/workers/<project>/<task>/<gen>` on the Mac | The same path under the host's home (`HostPlace::state_dir`), the brief and env file written private (umask 077) over `Exec`. |
 | Harness config | `quark_harness::prepare_folder` (trust, hooks) | `quark-relay prepare` runs the same code on the host, under its home, and says whether the hooks reach quarkd. |
-| Transcripts (`Conversations`) | harness session files on the Mac | Not yet: a lost remote session relaunches fresh instead of resuming. Next: offset reads over `Exec`. |
+| Transcripts (`Conversations`) | harness session files on the Mac | `quark-relay conversation` finds the log on the host and quarkd reads it by offset over `Exec`; `quark-relay bob` reads IBM Bob's database there, and `quark-relay opencode` one session of OpenCode's. `quark-relay opencode-session` says whether the host's own OpenCode database holds one exact session id, so an OpenCode worker there resumes, is parked and wakes like a local one. |
+| Unpushed work | `quark_worktree::checks` on the worktree | `quark-relay worktree` answers the same check on the host's own linked worktree, read-only and time-bounded; an older relay prints usage, which quarkd reads as "not asked". |
 
 `SessionSpec` and `WorktreeRequest` gain an optional `host: Option<HostId>`.
 `None` is the local machine, so every existing caller is unchanged.
@@ -130,7 +136,12 @@ choice:
   waiting in review or on a person don't keep it awake: boxd hibernation
   keeps memory, so their sessions carry on after a wake, and a message for
   one of them (a steer, an answer, a review comment or a CI failure, all
-  sent as steers) wakes the host and is delivered once it connects. Admission still places workers there
+  sent as steers) wakes the host and is delivered once it connects.
+  Cancelling one takes effect at once, without waking the host: the worker is
+  stopped when the host next connects. Clearing one wakes the host and waits up
+  to 45 s, to check its clone for work that has not landed; if the host does
+  not come up, only a clear with `discard` takes the task off the board.
+  Admission still places workers there
   (after awake hosts at the same load); the supervisor's
   `WorkerHosts::ready` then wakes the machine and waits up to five minutes
   for its relay before cloning. A machine found asleep when quarkd starts
@@ -191,6 +202,14 @@ relay from the last offset (`HostPlace::read_from`) while the host is
 connected, and records the lines as it does for a local file. Hooks and the
 worker MCP route reach quarkd through the relay's listen port.
 
+Files a worker publishes to the library are read over the relay too
+(`crates/quarkd/src/worker_files.rs`), in pieces, and only from inside its
+worktree. The supervisor copies the file an `artifact [path=...]` line names
+to `<home>/artifact-files/` as soon as it reads the line, before a `done` can
+give the worktree back; copies are dropped after a day. A line waits up to a
+day for a host out of reach. One that can't be published is entered in the
+task's activity log and told to the worker.
+
 ## Terminals
 
 `TmuxSessions::attach` polls the screen over the runtime: the first chunk
@@ -216,9 +235,42 @@ hibernated or destroyed, the landed-work check runs over `Exec`.
   work. Its workers are not relaunched elsewhere.
 - **Session gone, host up:** the existing recovery relaunches the worker in
   the same clone, resuming its conversation when the harness can.
-- **Host gone** (a destroyed boxd machine): out of scope for the PoC; the
-  task is blocked for the coordinator. 6.3 adds checkpoint refs and
-  takeover.
+- **Host gone, or back as it was earlier:** see the next section.
+
+## Surviving the loss of a worker host
+
+A Quark Cluster's worker host keeps its files in memory. It is saved only when it sleeps, so when it crashes (runs out of
+memory, loses its machine) Substrate brings it back as its last snapshot, agents and all, which may be hours old.
+
+- **Staying inside its memory** (`quark-relay/src/memory.rs`). From 90% of its memory on, `quark-relay accept` ends the
+  largest command (256 MB or more) that a worker runs on the host, one at a time, as the kernel of a full machine would.
+  The command's stderr says why, so its agent can run it in smaller parts. There is no fixed limit per worker: one alone
+  on a host may use all of it. Agents and what runs in their own process group are never ended, so a harness that runs
+  commands in its own group isn't covered. Nor is memory taken by files; the relay's log then says how much that is.
+- **Checkpoints** (`quarkd/src/checkpoints.rs`). Each worker's worktree, committed or not, is pushed to its origin as
+  `refs/quark/wip/<task>`: at the end of each turn, at least every 5 minutes, soon after its host connects, at once
+  when the host is short of memory, and before the host sleeps. A failed one is tried again after a minute; after 10
+  minutes system health says so (`workers.unsaved`).
+- **Never backwards.** A checkpoint is pushed only over the one its worktree knows (`--force-with-lease`). Any other one
+  on origin is first kept as `refs/quark/wip-kept/<task>/<commit>`.
+- **Noticing.** quarkd and the host both count its connections. The host's count goes back with its files, so a count
+  behind quarkd's means the host is back as it was earlier (`crossed` in `quarkd/src/worker_hosts.rs`). quarkd then ends
+  the host's agent sessions and marks its clones (`.git/quark-went-back`).
+- **Restoring.** Each worker is started again in its worktree, taken again first (`CloneWorktrees::get`): a missing clone
+  is made from the checkpoint; a marked one is brought up to it when origin's is another than the clone knows, after what
+  the clone held is kept on origin too. Two workers start between two memory samples, and none while the host is over
+  75% of its memory. Ten losses in a row, with no run of 30 minutes between them, fail the task.
+- **A worker in review** is parked instead, and woken by the next message. An OpenCode worker there is parked and woken on its session id too, when `quark-relay opencode-session` proves its id is still in the host's OpenCode database. A "no" or an older relay that does not know the question is not proof: the worker starts a new conversation at once and is not parked. A "cannot tell" (a locked or unreadable database, or a link lost mid-check) is asked again on later ticks for about a minute before a new conversation is started, and the task's log says so.
+- **Resuming an OpenCode session by id** is read-only and time-bounded (a two-second busy timeout), in the host's own OpenCode data only, by a well-formed `ses_…` id: the relay never takes a path from the caller. A relay older than the question answers with its usage text, which quarkd reads as "too old" and starts fresh, so either side can be updated first.
+- **Conversations** (`quarkd/src/conversations.rs`). With each checkpoint, what the harness logged of the worker's session
+  is copied to `<home>/worker-hosts/conversations/<host>/` on quarkd's machine. This needs only the host's link, not the
+  origin. Before a lost worker starts again, its conversation is put back when the host has none or went back
+  (`.git/quark-conversation-behind`), so the harness resumes it. Claude Code, Codex, Kiro and Pi only: IBM Bob and
+  Antigravity keep every worker's conversation in shared files. Copies over 32 MB are not kept, and those of workers gone
+  from the host are dropped after 7 days.
+
+What is lost: edits and conversation since the last checkpoint, and files `.gitignore` excludes. Without a conversation
+the worker starts a new session with its brief and a note.
 
 ## Build order
 

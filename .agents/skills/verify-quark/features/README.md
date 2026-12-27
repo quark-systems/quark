@@ -41,6 +41,7 @@ This table links each feature to the journey tests that script it and the modes 
 | [Decisions inbox](decisions.md) | J5 | "decisions inbox: answer from the keyboard, then see who answered" | mock; real+native | native: an open worker decision |
 | [Durability](durability.md) | DUR | none (`quark-verify journey durability` scripts it against the real daemon) | real+native+fake harness; real+stub for daemon checks | nothing extra (the fake harness needs no account) |
 | [Native engine](native-engine.md) | NAT | none (`quark-verify journey native` scripts it against the real daemon) | real+native+fake harness | tmux, jq |
+| [Review loop](review-loop.md) | RVF | "PR center: the review loop's rounds, newest first with its steps"; `quark-verify journey review-loop` scripts it against the real daemon | real+native+fake harness; mock for the app | tmux, jq, node |
 | [Persona packs](personas.md) | N10 | "switching a project's persona relabels its board, chat and workers", "settings: pick the project's persona" | mock, real+stub | none |
 | [Daemon API and event stream](daemon-api.md) | API | none (the `daemon-api` holdout covers it from outside) | real+stub, real+native | none |
 | PR center (no file yet) | J6 | "PR center: list by state ...", "PR center: verification evidence ..." | mock | real: `gh` signed in and a task PR |

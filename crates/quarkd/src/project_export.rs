@@ -14,8 +14,8 @@ use std::process::Command;
 
 use quark_systems::{
     BundleCounts, BundleLink, BundleManifest, BundleProject, BundleSource, BundleTarget,
-    CheckLevel, PreflightCheck, Project, RepoSource, SplitSpec, SplitTarget, TaskState,
-    BUNDLE_FORMAT,
+    CheckLevel, PreflightCheck, Project, RepoSource, SplitItem, SplitItemKind, SplitPreview,
+    SplitSpec, SplitTarget, TaskState, BUNDLE_FORMAT, GROUP_FORMAT,
 };
 use sha2::{Digest, Sha256};
 
@@ -47,7 +47,7 @@ pub enum ExportError {
     Invalid(String),
 }
 
-fn io(path: &Path) -> impl FnOnce(std::io::Error) -> ExportError + '_ {
+pub(crate) fn io(path: &Path) -> impl FnOnce(std::io::Error) -> ExportError + '_ {
     move |source| ExportError::Io {
         path: path.to_path_buf(),
         source,
@@ -70,7 +70,135 @@ pub async fn export(
     project: &Project,
     root: &Path,
 ) -> Result<BundleManifest, ExportError> {
-    export_split(src, project, &whole(project), root).await
+    let mut manifest = export_split(src, project, &whole(project), root).await?;
+    manifest
+        .checks
+        .extend(links_outside(src.store, std::slice::from_ref(project))?);
+    write_json(&root.join(MANIFEST), &manifest)?;
+    Ok(manifest)
+}
+
+/// Writes the program office `office` and its `teams` as one bundle into
+/// `root`, an empty directory: one target per Project, each whole and
+/// keeping its id, with the links between their issues.
+pub async fn export_group(
+    src: &Sources<'_>,
+    office: &Project,
+    teams: &[Project],
+    root: &Path,
+) -> Result<BundleManifest, ExportError> {
+    let members: Vec<Project> = std::iter::once(office).chain(teams).cloned().collect();
+    let mut dirs: BTreeMap<String, String> = BTreeMap::new();
+    let mut group = BundleManifest {
+        format: GROUP_FORMAT.into(),
+        exported_at: crate::now_rfc3339(),
+        source: BundleSource {
+            project_id: office.id.clone(),
+            project_name: office.name.clone(),
+            quarkd_version: env!("CARGO_PKG_VERSION").into(),
+        },
+        targets: Vec::new(),
+        links: Vec::new(),
+        left_behind: BundleCounts::default(),
+        checks: Vec::new(),
+        parent: None,
+    };
+    let targets = root.join(TARGETS_DIR);
+    std::fs::create_dir_all(&targets).map_err(io(&targets))?;
+    for (i, p) in members.iter().enumerate() {
+        // Two Projects may share a name; the number keeps their
+        // directories apart.
+        let dir = format!("p{}", i + 1);
+        let part = root.join("part");
+        std::fs::create_dir(&part).map_err(io(&part))?;
+        let one = export_split(src, p, &whole(p), &part).await?;
+        let mut t = one.targets.into_iter().next().expect("one target");
+        let from = part.join(TARGETS_DIR).join(&t.dir);
+        std::fs::rename(&from, targets.join(&dir)).map_err(io(&from))?;
+        std::fs::remove_dir_all(&part).map_err(io(&part))?;
+        t.dir = dir.clone();
+        t.project_id = Some(p.id.clone());
+        t.archived = p.archived_at.is_some();
+        group.targets.push(t);
+        group.left_behind.memories += one.left_behind.memories;
+        group
+            .checks
+            .extend(one.checks.into_iter().map(|c| PreflightCheck {
+                target: Some(dir.clone()),
+                message: format!("{}: {}", p.name, c.message),
+                ..c
+            }));
+        dirs.insert(p.id.clone(), dir);
+    }
+    group.parent = dirs.get(&office.id).cloned();
+    for p in &members {
+        for l in src.store.list_project_links(&p.id)? {
+            // Each link is listed by both its Projects; take it once.
+            if l.project_id != p.id {
+                continue;
+            }
+            if let Some(on) = dirs.get(&l.depends_on_project) {
+                group.links.push(BundleLink {
+                    target: dirs[&p.id].clone(),
+                    issue: l.issue_id,
+                    depends_on_target: Some(on.clone()),
+                    depends_on: l.depends_on_issue,
+                    kind: l.kind,
+                    resolved: l.resolved_at.is_some(),
+                });
+            }
+        }
+    }
+    group.checks.extend(links_outside(src.store, &members)?);
+    write_json(&root.join(MANIFEST), &group)?;
+    Ok(group)
+}
+
+/// The open links between one of `members` and a Project that is not.
+pub fn outside_links(
+    store: &Store,
+    members: &[Project],
+) -> Result<Vec<quark_systems::ProjectLink>, StoreError> {
+    let inside = |id: &str| members.iter().any(|m| m.id == id);
+    let mut out = Vec::new();
+    for m in members {
+        // Only one end is a member, so no link is listed twice.
+        out.extend(store.list_project_links(&m.id)?.into_iter().filter(|l| {
+            l.resolved_at.is_none() && inside(&l.project_id) != inside(&l.depends_on_project)
+        }));
+    }
+    Ok(out)
+}
+
+/// A blocking check for each Project outside `members` that shares open
+/// issue links with one of them: they cannot follow a move.
+fn links_outside(store: &Store, members: &[Project]) -> Result<Vec<PreflightCheck>, ExportError> {
+    let inside = |id: &str| members.iter().any(|m| m.id == id);
+    let mut outside: BTreeMap<String, usize> = BTreeMap::new();
+    for l in outside_links(store, members)? {
+        let other = if inside(&l.project_id) {
+            l.depends_on_project
+        } else {
+            l.project_id
+        };
+        *outside.entry(other).or_default() += 1;
+    }
+    Ok(outside
+        .into_iter()
+        .map(|(id, n)| {
+            let name = store.get_project(&id).map_or(id, |p| p.name);
+            PreflightCheck {
+                level: CheckLevel::Block,
+                code: "linked_outside".into(),
+                target: None,
+                message: format!(
+                    "{n} issue {} with {name}, which stays here; finish or remove {} before moving",
+                    if n == 1 { "link" } else { "links" },
+                    if n == 1 { "it" } else { "them" }
+                ),
+            }
+        })
+        .collect())
 }
 
 /// The split that takes the whole Project as one target.
@@ -105,6 +233,115 @@ pub async fn export_split(
     spec: &SplitSpec,
     root: &Path,
 ) -> Result<BundleManifest, ExportError> {
+    split_into(src, project, spec, root, Make::Bundle, None).await
+}
+
+/// Writes the teams a split makes where the Project lives into `root`, an
+/// empty directory. The Project stays as their program office, so no target
+/// takes the rest; repos in local folders and memories about this machine
+/// go to the teams as they are.
+pub async fn export_teams(
+    src: &Sources<'_>,
+    project: &Project,
+    spec: &SplitSpec,
+    root: &Path,
+) -> Result<BundleManifest, ExportError> {
+    check_teams(src.store, project, spec)?;
+    split_into(src, project, spec, root, Make::Teams, None).await
+}
+
+/// The manifest [`export_teams`] would write and where each item goes, without copying the Project
+/// repo or its LFS objects for each team: no target has a head or hashes.
+pub async fn preview_teams(
+    src: &Sources<'_>,
+    project: &Project,
+    spec: &SplitSpec,
+) -> Result<SplitPreview, ExportError> {
+    check_teams(src.store, project, spec)?;
+    let root = tempfile::tempdir().map_err(io(src.home))?;
+    let mut items = Vec::new();
+    let manifest = split_into(
+        src,
+        project,
+        spec,
+        root.path(),
+        Make::TeamsPreview,
+        Some(&mut items),
+    )
+    .await?;
+    Ok(SplitPreview { manifest, items })
+}
+
+/// Writes what `target`, a Project that exists, takes from `project` into
+/// `root`, an empty directory: its issues and memories as JSONL under
+/// [`TARGETS_DIR`], without the dependencies that end outside. Returns the
+/// manifest and where each item goes.
+pub async fn export_transfer(
+    src: &Sources<'_>,
+    project: &Project,
+    target: SplitTarget,
+    root: &Path,
+) -> Result<SplitPreview, ExportError> {
+    let spec = SplitSpec {
+        targets: vec![target],
+        parent: None,
+    };
+    let mut items = Vec::new();
+    let manifest = split_into(src, project, &spec, root, Make::Transfer, Some(&mut items)).await?;
+    Ok(SplitPreview { manifest, items })
+}
+
+/// What [`split_into`] makes.
+#[derive(Clone, Copy, PartialEq)]
+enum Make {
+    /// Bundles for another Quark.
+    Bundle,
+    /// Teams where the Project lives, which stays as their program office.
+    Teams,
+    /// Only the manifest of those teams.
+    TeamsPreview,
+    /// The issues and memories another Project takes, and the manifest.
+    Transfer,
+}
+
+/// Refuses what a split where the Project lives does not do.
+fn check_teams(store: &Store, project: &Project, spec: &SplitSpec) -> Result<(), ExportError> {
+    let refuse = |why: &str| Err(ExportError::Invalid(why.to_string()));
+    if project.parent_id.is_some() {
+        return refuse("this Project is a team already; split its program office instead");
+    }
+    if project.archived_at.is_some() {
+        return refuse("an archived Project cannot be split");
+    }
+    if !store.issue_tracking(&project.id)?.is_builtin() {
+        return refuse("a Project whose issues live in another tracker cannot be split yet");
+    }
+    if spec.parent.is_some() || spec.targets.iter().any(|t| t.rest) {
+        return refuse("the Project itself keeps the rest and becomes the program office; leave out `rest` and `parent`");
+    }
+    if let Some(t) = spec
+        .targets
+        .iter()
+        .find(|t| !t.decisions.is_empty() || !t.memory_proposals.is_empty())
+    {
+        return refuse(&format!(
+            "{}: decisions and memory proposals stay with the program office",
+            t.name
+        ));
+    }
+    Ok(())
+}
+
+async fn split_into(
+    src: &Sources<'_>,
+    project: &Project,
+    spec: &SplitSpec,
+    root: &Path,
+    make: Make,
+    items: Option<&mut Vec<SplitItem>>,
+) -> Result<BundleManifest, ExportError> {
+    let in_place = make != Make::Bundle;
+    let preview = matches!(make, Make::TeamsPreview | Make::Transfer);
     let dirs = check_spec(project, spec)?;
     let bare = project
         .project_repo_path
@@ -129,13 +366,20 @@ pub async fn export_split(
         .filter(|p| p.state.is_open())
         .collect();
 
+    let book = src.store.memory_book(&project.id)?;
+    let charter = src
+        .store
+        .memory_curator(&project.id)?
+        .charter
+        .map(|c| c.text);
+
     // Which target takes each item: `None` leaves it in the source.
     let rest = spec.targets.iter().position(|t| t.rest);
     let issue_ids: Vec<String> = issues
         .iter()
         .map(|l| l.str_field("id").unwrap_or_default().to_string())
         .collect();
-    let issue_to = assign(
+    let mut issue_to = assign(
         "issue",
         &issue_ids,
         spec,
@@ -166,9 +410,27 @@ pub async fn export_split(
         |t, i| t.memories.contains(&memory_keys[i]),
         |t| &t.memories,
     )?;
+    if make == Make::Transfer {
+        // Quark mirrors each Project's own decisions and standing rules in
+        // its Beads; the mirror stays with them.
+        for (i, line) in issues.iter().enumerate() {
+            let of = line.str_field("external_ref").unwrap_or_default();
+            if of.starts_with(crate::beads::REF_PREFIX) {
+                issue_to[i] = None;
+            }
+        }
+        for (i, key) in memory_keys.iter().enumerate() {
+            if key.starts_with(crate::beads::RULE_KEY_PREFIX) {
+                memory_to[i] = None;
+            }
+        }
+    }
     let mut checks = Vec::new();
     // A memory about this machine stays here unless a target names it.
     for (i, line) in memories.iter().enumerate() {
+        if in_place {
+            break;
+        }
         let Some(why) = host_bound(&line.raw) else {
             continue;
         };
@@ -194,7 +456,63 @@ pub async fn export_split(
             ),
         });
     }
-    let repos = resolve_repos(&project.repos, &mut checks);
+    let repos = if in_place {
+        project.repos.clone()
+    } else {
+        resolve_repos(&project.repos, &mut checks)
+    };
+    if in_place && (make != Make::Transfer || rest.is_some()) {
+        let secrets = src.store.project_secrets(&project.id)?.len();
+        let cloud = src.store.project_cloud_account(&project.id)?.is_some();
+        let kept = match (secrets, cloud) {
+            (0, false) => None,
+            (0, true) => Some("the cloud account".to_string()),
+            (n, false) => Some(format!("secrets ({n})")),
+            (n, true) => Some(format!("secrets ({n}) and the cloud account")),
+        };
+        if let Some(kept) = kept {
+            checks.push(PreflightCheck {
+                level: CheckLevel::Warn,
+                code: "access_stays".into(),
+                target: None,
+                message: format!(
+                    "{kept} set for this Project stay with it; set up what {} needs in its Settings",
+                    if make == Make::Transfer {
+                        spec.targets[0].name.as_str()
+                    } else {
+                        "each team"
+                    }
+                ),
+            });
+        }
+    }
+    if in_place {
+        // The worker and its pull request stay in this Project, and so
+        // must the issue they are for.
+        for l in src.store.open_task_issues(&project.id)? {
+            let Some(ti) = issue_ids
+                .iter()
+                .position(|i| *i == l.issue_id)
+                .and_then(|i| issue_to[i])
+            else {
+                continue;
+            };
+            let at = match (&l.pull_request_url, &l.task_title) {
+                (Some(url), _) => format!("has a pull request open ({url})"),
+                (None, Some(title)) => format!("has a worker on it ({title})"),
+                (None, None) => "has a worker on it".into(),
+            };
+            checks.push(PreflightCheck {
+                level: CheckLevel::Block,
+                code: "issue_in_work".into(),
+                target: Some(dirs[ti].clone()),
+                message: format!(
+                    "{} {at}; finish or cancel it before {} takes the issue",
+                    l.issue_id, spec.targets[ti].name
+                ),
+            });
+        }
+    }
     let busy: Vec<String> = src
         .store
         .list_tasks(&project.id)?
@@ -211,7 +529,7 @@ pub async fn export_split(
         })
         .map(|t| t.title)
         .collect();
-    if !busy.is_empty() {
+    if !in_place && !busy.is_empty() {
         checks.push(PreflightCheck {
             level: CheckLevel::Warn,
             code: "workers_running".into(),
@@ -261,6 +579,77 @@ pub async fn export_split(
     let artifact_to = assign("artifact", &artifacts, spec, rest, named_artifact, |_| {
         &NONE
     })?;
+    if let Some(items) = items {
+        let work = src.store.open_task_issues(&project.id)?;
+        let at = |to: Option<usize>| to.map(|ti| dirs[ti].clone());
+        for (i, line) in issues.iter().enumerate() {
+            let on_it = work.iter().find(|l| l.issue_id == issue_ids[i]);
+            items.push(SplitItem {
+                kind: SplitItemKind::Issue,
+                id: issue_ids[i].clone(),
+                title: line.str_field("title").unwrap_or_default().to_string(),
+                target: at(issue_to[i]),
+                labels: line.value["labels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|l| l.as_str().map(str::to_string))
+                    .collect(),
+                closed: line.str_field("status") == Some("closed"),
+                in_work: on_it.is_some(),
+                task_id: on_it.and_then(|l| l.task_id.clone()),
+                arrives_as: None,
+                known_there: false,
+            });
+        }
+        let plain = |kind, id: &str, title: String, to| SplitItem {
+            kind,
+            id: id.to_string(),
+            title,
+            target: at(to),
+            labels: Vec::new(),
+            closed: false,
+            in_work: false,
+            task_id: None,
+            arrives_as: None,
+            known_there: false,
+        };
+        for (i, line) in memories.iter().enumerate() {
+            let text = line.str_field("value").unwrap_or_default();
+            items.push(plain(
+                SplitItemKind::Memory,
+                &memory_keys[i],
+                opening(text),
+                memory_to[i],
+            ));
+        }
+        for (i, (id, slug)) in library.iter().enumerate() {
+            let title = src
+                .store
+                .get_artifact(&project.id, id)
+                .map_or_else(|_| slug.clone(), |a| a.title);
+            items.push(plain(SplitItemKind::Artifact, id, title, artifact_to[i]));
+        }
+        if make == Make::Transfer {
+            for (i, d) in decisions.iter().enumerate() {
+                let to = decision_to[i];
+                let named = format!("D-{} {}", d.number, opening(&d.question));
+                items.push(SplitItem {
+                    closed: d.state == quark_systems::DecisionState::Answered,
+                    ..plain(SplitItemKind::Decision, &d.id, named, to)
+                });
+            }
+        }
+    }
+    // Gates that hold an issue for another Project's: Beads does not export
+    // them, and the Quark that imports the link makes its own.
+    let gates: Vec<String> = src
+        .store
+        .list_project_links(&project.id)?
+        .into_iter()
+        .filter(|l| l.project_id == project.id)
+        .filter_map(|l| l.gate_id)
+        .collect();
     let target_of_issue: BTreeMap<&str, Option<usize>> = issue_ids
         .iter()
         .map(String::as_str)
@@ -278,6 +667,7 @@ pub async fn export_split(
         let mut settings = bundle_project(project);
         settings.repos = repos.clone();
         settings.name = t.name.trim().to_string();
+        settings.memory_charter = charter.clone();
         if let Some(goal) = &t.goal {
             settings.goal = Some(goal.clone());
         }
@@ -290,7 +680,12 @@ pub async fn export_split(
 
         // The Project repo, without the artifacts other targets take.
         let mut target_head = None;
-        if let (Some(b), Some(h)) = (bare, &head) {
+        if preview {
+            counts.artifacts = artifact_to.iter().filter(|to| **to == Some(ti)).count();
+            if let Some(b) = bare {
+                counts.lfs_objects = lfs_objects(b)?.len();
+            }
+        } else if let (Some(b), Some(h)) = (bare, &head) {
             let drop: Vec<&str> = library
                 .iter()
                 .zip(&artifact_to)
@@ -328,6 +723,10 @@ pub async fn export_split(
                         .get("depends_on_id")
                         .and_then(|v| v.as_str())
                         .unwrap_or_default();
+                    if gates.iter().any(|g| g == on) {
+                        moved = true;
+                        return false;
+                    }
                     match target_of_issue.get(on) {
                         Some(to) if *to != Some(ti) => {
                             links.push(BundleLink {
@@ -340,6 +739,7 @@ pub async fn export_split(
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("blocks")
                                     .to_string(),
+                                resolved: false,
                             });
                             moved = true;
                             false
@@ -369,6 +769,25 @@ pub async fn export_split(
         let path = target_root.join("memories.jsonl");
         std::fs::write(&path, text).map_err(io(&path))?;
 
+        // What the book knows of the memories it takes; the archive goes
+        // with the rest.
+        let takes = |key: &str| {
+            memory_keys
+                .iter()
+                .position(|k| k == key)
+                .is_some_and(|i| memory_to[i] == Some(ti))
+        };
+        let mine: Vec<_> = book
+            .iter()
+            .filter(|e| match e.archived {
+                None => takes(&e.key),
+                Some(_) => rest == Some(ti),
+            })
+            .collect();
+        if !mine.is_empty() {
+            write_jsonl(&target_root.join("memory-book.jsonl"), &mine)?;
+        }
+
         let mine: Vec<_> = decisions
             .iter()
             .zip(&decision_to)
@@ -394,15 +813,51 @@ pub async fn export_split(
         targets.push(BundleTarget {
             name: settings.name,
             dir: dir.clone(),
+            // Teams get their ids here: a bundle with one target would
+            // otherwise become the Project it was taken from.
+            project_id: (make == Make::Teams)
+                .then(|| format!("prj_{}", uuid::Uuid::now_v7().simple())),
+            archived: false,
             project_repo_head: target_head,
             counts,
-            files: hash_tree(&target_root)?,
+            files: if preview {
+                BTreeMap::new()
+            } else {
+                hash_tree(&target_root)?
+            },
         });
     }
 
+    if in_place {
+        // The Project stays, so what it keeps may wait for what went.
+        for (i, line) in issues.iter().enumerate() {
+            let deps = line.value.get("dependencies").and_then(|d| d.as_array());
+            for d in deps.into_iter().flatten() {
+                let on = d["depends_on_id"].as_str().unwrap_or_default();
+                if let (None, Some(Some(to))) = (issue_to[i], target_of_issue.get(on)) {
+                    links.push(BundleLink {
+                        target: String::new(),
+                        issue: issue_ids[i].clone(),
+                        depends_on_target: Some(dirs[*to].clone()),
+                        depends_on: on.to_string(),
+                        kind: d["type"].as_str().unwrap_or("blocks").to_string(),
+                        resolved: false,
+                    });
+                }
+            }
+        }
+    }
+
+    checks.extend(families_apart(&issues, &issue_ids, &links, &targets));
+
     let left = |to: &[Option<usize>]| to.iter().filter(|t| t.is_none()).count();
     let manifest = BundleManifest {
-        format: BUNDLE_FORMAT.into(),
+        format: if make == Make::Teams {
+            GROUP_FORMAT
+        } else {
+            BUNDLE_FORMAT
+        }
+        .into(),
         exported_at: crate::now_rfc3339(),
         source: BundleSource {
             project_id: project.id.clone(),
@@ -439,7 +894,74 @@ pub async fn export_split(
     Ok(manifest)
 }
 
+/// Says which open issues end up in another Project than the open issue
+/// above them: often one the plan left out, and never seen once it is split.
+fn families_apart(
+    issues: &[Line],
+    ids: &[String],
+    links: &[BundleLink],
+    targets: &[BundleTarget],
+) -> Option<PreflightCheck> {
+    const MOST: usize = 10;
+    let open: BTreeMap<&str, &str> = ids
+        .iter()
+        .zip(issues)
+        .filter(|(_, l)| l.str_field("status") != Some("closed"))
+        .map(|(id, l)| (id.as_str(), l.str_field("title").unwrap_or_default()))
+        .collect();
+    let goes = |dir: Option<&str>| {
+        targets
+            .iter()
+            .find(|t| Some(t.dir.as_str()) == dir)
+            .map_or("stays".to_string(), |t| format!("goes to {}", t.name))
+    };
+    let apart: Vec<String> = links
+        .iter()
+        .filter(|l| l.kind == "parent-child")
+        .filter_map(|l| {
+            let child = open.get(l.issue.as_str())?;
+            let above = open.get(l.depends_on.as_str())?;
+            Some(format!(
+                "{} \u{201c}{child}\u{201d} {}, and {} \u{201c}{above}\u{201d} above it {}",
+                l.issue,
+                goes(Some(&l.target)),
+                l.depends_on,
+                goes(l.depends_on_target.as_deref()),
+            ))
+        })
+        .collect();
+    let n = apart.len();
+    let more = match n.saturating_sub(MOST) {
+        0 => String::new(),
+        more => format!("; and {more} more"),
+    };
+    (n > 0).then(|| PreflightCheck {
+        level: CheckLevel::Warn,
+        code: "family_apart".into(),
+        target: None,
+        message: format!(
+            "{} from the issue above: {}{more}",
+            if n == 1 {
+                "1 issue is parted".to_string()
+            } else {
+                format!("{n} issues are parted")
+            },
+            apart[..n.min(MOST)].join("; ")
+        ),
+    })
+}
+
 static NONE: Vec<String> = Vec::new();
+
+/// How a memory starts: its first line, cut short.
+fn opening(text: &str) -> String {
+    const MOST: usize = 160;
+    let line = text.trim().lines().next().unwrap_or_default();
+    match line.char_indices().nth(MOST) {
+        Some((at, _)) => format!("{}…", line[..at].trim_end()),
+        None => line.to_string(),
+    }
+}
 
 /// What in a memory ties it to the machine it was written on, if anything:
 /// a home folder path, the local host, a local secret store or a cache.
@@ -693,6 +1215,7 @@ pub fn bundle_project(p: &Project) -> BundleProject {
         merge_targets: p.merge_targets.clone(),
         icon: p.icon.clone(),
         icon_color: p.icon_color.clone(),
+        memory_charter: None,
     }
 }
 
@@ -784,7 +1307,10 @@ fn rev_parse(bare: &Path) -> Result<Option<String>, ExportError> {
 }
 
 /// The library's artifacts as (id, slug): `library/<slug>/` on `main`.
-fn artifacts_of(bare: &Path, project_id: &str) -> Result<Vec<(String, String)>, ExportError> {
+pub(crate) fn artifacts_of(
+    bare: &Path,
+    project_id: &str,
+) -> Result<Vec<(String, String)>, ExportError> {
     let found = crate::artifacts::scan(bare, project_id).map_err(|e| ExportError::Git {
         args: "reading the library".into(),
         stderr: e.to_string(),
@@ -793,16 +1319,17 @@ fn artifacts_of(bare: &Path, project_id: &str) -> Result<Vec<(String, String)>, 
 }
 
 /// Copies the bare repo's `lfs/objects` tree to `to`, keeping its
-/// `<aa>/<bb>/<oid>` layout. Returns how many objects it copied.
-fn copy_lfs(bare: &Path, to: &Path) -> Result<usize, ExportError> {
+/// `<aa>/<bb>/<oid>` layout. Returns how many objects it copied; one
+/// already there is the same.
+pub(crate) fn copy_lfs(bare: &Path, to: &Path) -> Result<usize, ExportError> {
     let from = bare.join("lfs").join("objects");
-    if !from.is_dir() {
-        return Ok(0);
-    }
     let mut n = 0;
-    for path in files_under(&from)? {
+    for path in lfs_objects(bare)? {
         let rel = path.strip_prefix(&from).expect("under lfs/objects");
         let dest = to.join(rel);
+        if dest.exists() {
+            continue;
+        }
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(io(parent))?;
         }
@@ -813,6 +1340,14 @@ fn copy_lfs(bare: &Path, to: &Path) -> Result<usize, ExportError> {
 }
 
 /// Every regular file under `dir`, sorted, symlinks skipped.
+fn lfs_objects(bare: &Path) -> Result<Vec<PathBuf>, ExportError> {
+    let dir = bare.join("lfs").join("objects");
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    files_under(&dir)
+}
+
 fn files_under(dir: &Path) -> Result<Vec<PathBuf>, ExportError> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];

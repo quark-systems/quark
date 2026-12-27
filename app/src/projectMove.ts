@@ -2,7 +2,7 @@
 // Cloud sign-in, so it mints a short-lived token for the Cluster and hands it to this computer's
 // quarkd, which sends the project there and freezes its copy here (POST /v1/projects/{id}:move).
 // The token is used for that one request; nothing keeps it.
-import { api, connectionKind, type MoveReport, type ProjectMove, type SplitSpec } from "./api";
+import { api, connectionKind, type MoveReport, type ProjectMove } from "./api";
 import { listConnections, type Connection } from "./connections";
 import { remoteAvailable } from "./remote";
 import type { DataPlaneToken } from "./api/client";
@@ -37,10 +37,10 @@ export async function clusterToken(c: Connection): Promise<DataPlaneToken & { ad
   return { ...t, address: trim(address) };
 }
 
-/** Moves the project to `c`, as one or as the projects of `split`. Answers what the Cluster did and, once moved, the move. */
-export async function moveTo(projectId: string, c: Connection, split?: SplitSpec | null): Promise<MoveReport> {
+/** Moves the project to `c`, with its program office and all its teams when it is in a group. Answers what the Cluster did and, once moved, the move. */
+export async function moveTo(projectId: string, c: Connection): Promise<MoveReport> {
   const t = await clusterToken(c);
-  return api.moveProject(projectId, t.address, t.token, split);
+  return api.moveProject(projectId, t.address, t.token);
 }
 
 /** Undoes a move to `c`: its copy there is archived and the project comes back here. */

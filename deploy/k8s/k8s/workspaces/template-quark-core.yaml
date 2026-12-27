@@ -36,7 +36,10 @@ containers:
 resources:
   limits:
     cpuMillicores: 4000
-    memoryBytes: 6442450944 # 6 GiB
+    # A core runs every Project's coordinator, Beads and quarkd, and its home is a tmpfs (durableDir), so its files
+    # count as memory too. One person's runtime with one busy Project sat at about 5.1 of 6 GiB and was killed while
+    # moving six more Projects in (2026-12-24); 24 GiB leaves room for a group of Projects.
+    memoryBytes: 25769803776 # 24 GiB
 snapshotConfig:
   preferredFidelity: SNAPSHOT_FIDELITY_MEMORY
   goldenSnapshotConfig:

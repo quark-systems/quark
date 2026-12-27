@@ -33,6 +33,8 @@ Preconditions:
 
 ## Gotchas
 
+- To see a tab outlive an update: open the app on a screen without a terminal, run `QUARK_BUILD=v9.9.9-1-gabcdefabcdef npm run build` in `app/` (a new build name changes every file's name), then open a worker in that same tab. It shows `terminal-failed` and the `quark-updated` bar; add `$Q crash daemon` and `$Q restart` on a `--hosted` run, whose quarkd reads `index.html` once at start.
+- Opening the app without `?daemon=` is safe: `bin/serve.mjs` rewrites it to the run's own daemon (see SKILL.md). A script of your own driving the page directly should still pass `?daemon=<QV_DAEMON_FOR_APP>`, and `browser open --daemon` refuses any address the launch did not allow with `--allow-daemon`.
 - The terminal is drawn by WebGL outside Linux, so its rows are not in the DOM; read it with `browser terminal`, never with `browser text`.
 - A queued task has no window yet; its view says so instead of showing a terminal.
 - Without a signed-in harness the coordinator window shows the harness's own sign-in or onboarding screen and dispatches no tasks, so only the coordinator terminal is reachable.

@@ -1,0 +1,13 @@
+<!-- @dsCard group="Instance admin" height=180 subtitle="A coordinator to its workers; dashed when the host is down" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>MapLinks preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { overflow: 'hidden', height: 170 } }, h('div', { style: { position: 'relative', marginTop: -190, width: Q.mapWidth(2), height: Q.mapHeight(3) } },
+    h(Q.MapLinks, { columns: 2, rows: 3, links: [{ from: [0, 0], to: [1, 0], group: 0 }, { from: [0, 0], to: [1, 2], group: 0 }, { from: [0, 1], to: [1, 1], group: 1, dashed: true }] }))));
+</script>
+</body>
+</html>

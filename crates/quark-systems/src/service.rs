@@ -18,7 +18,7 @@ pub const API_CONTRACT_MIN: u32 = 1;
 /// Optional capabilities this daemon has, which clients check before showing what needs
 /// them, instead of reading a release version. Add a name when a client must tell a
 /// daemon with a feature from one without it; never remove one while it's served.
-pub const FEATURES: &[&str] = &["compat", "update"];
+pub const FEATURES: &[&str] = &["compat", "idempotency_key", "update"];
 
 /// Which optional features and UI surfaces are enabled on this daemon.
 ///
@@ -28,7 +28,8 @@ pub const FEATURES: &[&str] = &["compat", "update"];
 /// variables, and the web app reads these flags to hide unavailable controls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Capabilities {
-    /// Whether API keys and tokens can be stored in the local Keychain.
+    /// Whether this daemon stores API keys, tokens and Projects' secrets;
+    /// `secrets` says where. Named for the first store, the macOS Keychain.
     #[serde(default = "default_true")]
     pub keychain: bool,
     /// Whether the loopback HTML artifact preview sandbox is running.
@@ -58,10 +59,88 @@ pub struct Capabilities {
     /// hosted workspace and on a Quark Cluster core.
     #[serde(default = "default_true")]
     pub local_paths: bool,
-    /// Where API keys and tokens are kept: the macOS Keychain, a managed
-    /// secret store (a Quark Cluster's Secrets Manager), or nowhere.
+    /// Where API keys and tokens are kept: the macOS Keychain, this Linux
+    /// machine, a managed secret store (a Quark Cluster's Secrets Manager),
+    /// or nowhere.
     #[serde(default)]
     pub secrets: SecretsKind,
+    /// Why nothing is kept, when `secrets` is `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets_off: Option<SecretsOff>,
+    /// Whether devices that reach this daemon over a network sign in with a
+    /// code (`/v1/paired-devices`).
+    #[serde(default)]
+    pub pairing: bool,
+}
+
+/// A device signed in to this daemon with a code (`/v1/paired-devices`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PairedDevice {
+    pub id: String,
+    pub name: String,
+    pub kind: DeviceKind,
+    pub paired_at: String,
+    /// When it last called, to about a minute.
+    pub last_seen_at: String,
+    /// Whether it is the one asking.
+    #[serde(default)]
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    Phone,
+    Tablet,
+    Desktop,
+    Cli,
+    Browser,
+}
+
+/// A code one more device can sign in with, once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DeviceCode {
+    /// Eight letters, as people read them: `BCDF-GHJK`.
+    pub code: String,
+    pub expires_at: String,
+    /// Where the device reaches this daemon, when this daemon knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// What the Quark app opens to sign in, with the address and the code.
+    /// Present with `address`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// `link` as a QR code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr: Option<QrCode>,
+}
+
+/// A QR code to draw: an SVG path of its dark squares, on a `size` by `size`
+/// grid with no quiet zone around it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct QrCode {
+    pub size: u32,
+    pub path: String,
+}
+
+/// A device signing in with a code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PairDevice {
+    /// The code, however it was typed.
+    pub code: String,
+    /// What the person calls the device, up to 80 characters.
+    pub name: String,
+    pub kind: DeviceKind,
+}
+
+/// A device's new sign-in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DeviceSignIn {
+    pub device: PairedDevice,
+    /// Sent as `Authorization: Bearer` from now on, and never shown again.
+    /// Absent for a browser, which gets it as a cookie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 /// Where a daemon keeps API keys and tokens ([`Capabilities::secrets`]).
@@ -70,8 +149,99 @@ pub struct Capabilities {
 pub enum SecretsKind {
     #[default]
     Keychain,
+    /// On this Linux machine: the system keyring when it is unlocked, else
+    /// a sealed file in the Quark home.
+    Local,
     Managed,
     None,
+}
+
+/// Why a daemon keeps no secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretsOff {
+    /// `--disable-keychain` (`QUARKD_DISABLE_KEYCHAIN`).
+    Disabled,
+    /// The hosted listener checks no caller, so anyone who reaches it could
+    /// set secrets.
+    HostedUnchecked,
+    /// A hosted quarkd on macOS uses the Keychain only when told to.
+    HostedMacos,
+    /// Quark has no secret store on this system.
+    Unsupported,
+}
+
+impl std::fmt::Display for SecretsOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Disabled => {
+                "this Quark is set not to store secrets (--disable-keychain or \
+                 QUARKD_DISABLE_KEYCHAIN)"
+            }
+            Self::HostedUnchecked => {
+                "this Quark stores no secrets because its hosted listener checks no caller; start \
+                 quarkd without --hosted-allow-anyone-unsafe, so that each device signs in with a \
+                 code"
+            }
+            Self::HostedMacos => {
+                "a hosted Quark on macOS stores no secrets unless quarkd starts with \
+                 --disable-keychain=false, which uses the login Keychain"
+            }
+            Self::Unsupported => "Quark can't store secrets on this system",
+        })
+    }
+}
+
+/// Which store has a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretPlace {
+    /// The macOS login Keychain.
+    Keychain,
+    /// The Linux system keyring (the freedesktop Secret Service).
+    Keyring,
+    /// The sealed file in the Quark home.
+    File,
+    /// A Quark Cluster's secret store.
+    Managed,
+}
+
+/// The system keyring as Quark finds it, never asking for it to be unlocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyringState {
+    Unlocked,
+    Locked,
+    /// No session bus, no keyring service on it, or no default keyring.
+    Absent,
+    /// It is there but doesn't answer as it should.
+    Failing,
+}
+
+/// Where a daemon keeps secrets now.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SecretStorage {
+    /// Where a value saved now goes; none when storage is off.
+    pub place: Option<SecretPlace>,
+    /// Why storage is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off: Option<SecretsOff>,
+    /// On Linux, the system keyring's state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring: Option<KeyringState>,
+    /// On Linux, the sealed file's path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// How many secrets of this Quark are in the system keyring.
+    #[serde(default)]
+    pub in_keyring: usize,
+    /// How many replaced or removed values may still be in the system
+    /// keyring, because it couldn't be reached. Quark deletes them once it can.
+    #[serde(default)]
+    pub old_copies: usize,
+    /// Why some saved secrets can't be read now, and what to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 impl Default for Capabilities {
@@ -86,6 +256,8 @@ impl Default for Capabilities {
             shells: true,
             local_paths: true,
             secrets: SecretsKind::Keychain,
+            secrets_off: None,
+            pairing: false,
         }
     }
 }
@@ -155,6 +327,10 @@ pub struct WorkspaceActivity {
     /// `None` when no timed rules are enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_due: Option<String>,
+    /// People's requests that change something and are not answered yet. The
+    /// platform pauses the sandbox for a snapshot only once there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_writes: Option<usize>,
 }
 
 /// Daemons from before `api_min` served only contract 1.

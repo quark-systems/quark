@@ -1,5 +1,6 @@
 // Coordinator chat and worker transcripts.
 
+import type { AttachBrief } from "./sideChats";
 import { enc, req } from "./client";
 import type { AgentConfig } from "./projects";
 import type { CompactionSettings } from "./settings";
@@ -7,8 +8,9 @@ import type { CompactionSettings } from "./settings";
 /**
  * `compaction`: the harness compacted the conversation here; `text` says who and at what size, and
  * `compaction` the same as data. `compaction_summary`: the summary it left, as Markdown, right after.
+ * `notice`: something Quark says about the conversation, not part of it.
  */
-export type TranscriptRole = "user" | "assistant" | "thinking" | "tool_call" | "tool_result" | "compaction" | "compaction_summary";
+export type TranscriptRole = "user" | "assistant" | "thinking" | "tool_call" | "tool_result" | "compaction" | "compaction_summary" | "notice";
 /** What the harness's log recorded about a compaction; fields it does not record are absent. */
 export interface CompactionInfo {
   /** The harness by its display name: "Claude Code", "Kiro". */
@@ -106,11 +108,17 @@ export interface CoordinatorSwitch {
   updated_at: string;
 }
 
+/**
+ * Whether a worker's transcript can be read: `unsupported` when Quark cannot read what its harness's
+ * agents say at all, `unreadable` when it could not read this worker's conversation just now.
+ */
+export type TranscriptAvailability = "available" | "unsupported" | "unreadable";
+
 export const transcriptsApi = {
   chat: (cid: string) => req<TranscriptItem[]>("GET", `/v1/coordinators/${enc(cid)}/messages?limit=1000`),
-  /** `queue`: hold it while the coordinator works, editable and cancellable, until its turn ends. */
-  sendChat: (cid: string, text: string, queue = false) =>
-    req<MessageAccepted | undefined>("POST", `/v1/coordinators/${enc(cid)}/messages`, queue ? { text, queue } : { text }, true),
+  /** `queue`: hold it while the coordinator works, editable and cancellable, until its turn ends. `briefs`: side chat briefs it carries after the text. */
+  sendChat: (cid: string, text: string, queue = false, briefs: AttachBrief[] = []) =>
+    req<MessageAccepted | undefined>("POST", `/v1/coordinators/${enc(cid)}/messages`, { text, ...(queue ? { queue } : {}), ...(briefs.length ? { briefs } : {}) }, true),
   outbox: (cid: string) => req<OutboxMessage[]>("GET", `/v1/coordinators/${enc(cid)}/outbox`),
   editQueued: (cid: string, mid: string, text: string) =>
     req<OutboxMessage>("PATCH", `/v1/coordinators/${enc(cid)}/messages/${enc(mid)}`, { text }),
@@ -125,6 +133,7 @@ export const transcriptsApi = {
   restartCoordinator: (cid: string) => req<CoordinatorSwitch | undefined>("POST", `/v1/coordinators/${enc(cid)}:restart`),
   switchCoordinatorAgent: (cid: string, agent: AgentConfig) => req<CoordinatorSwitch | undefined>("PUT", `/v1/coordinators/${enc(cid)}/agent`, agent),
   transcript: (id: string) => req<TranscriptItem[]>("GET", `/v1/tasks/${enc(id)}/transcript?limit=${TRANSCRIPT_PAGE}`),
+  transcriptStatus: (id: string) => req<{ availability: TranscriptAvailability }>("GET", `/v1/tasks/${enc(id)}/transcript/status`),
   /** Up to a page of a worker's transcript entries after `after`, oldest first. */
   transcriptPage: (id: string, after: number) =>
     req<TranscriptItem[]>("GET", `/v1/tasks/${enc(id)}/transcript?after=${after}&limit=${TRANSCRIPT_PAGE}`),

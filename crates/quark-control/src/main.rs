@@ -46,6 +46,22 @@ struct Args {
     /// The App's private key (PEM), injected as a secret.
     #[arg(long, env = "QUARK_CONTROL_GITHUB_APP_KEY", hide_env_values = true)]
     github_app_key: Option<String>,
+    /// Apple's push key (the .p8's text), limited to the Quark app: with it, its
+    /// id and team, Quark Cloud sends notifications to iPhones and iPads.
+    #[arg(long, env = "QUARK_CONTROL_APNS_KEY", hide_env_values = true)]
+    apns_key: Option<String>,
+    #[arg(long, env = "QUARK_CONTROL_APNS_KEY_ID")]
+    apns_key_id: Option<String>,
+    /// The Apple developer team the key and the app belong to.
+    #[arg(long, env = "QUARK_CONTROL_APNS_TEAM")]
+    apns_team: Option<String>,
+    /// The app's bundle id: another when an organization publishes its own build.
+    #[arg(
+        long,
+        env = "QUARK_CONTROL_APNS_APP",
+        default_value = "systems.quark.ios"
+    )]
+    apns_app: String,
     /// Sign everyone in as this one person, without GitHub. Only for a
     /// control plane on this machine (its URL on localhost or `*.localhost`),
     /// such as the kind cluster before its GitHub OAuth app exists.
@@ -248,8 +264,12 @@ async fn bootstrap(args: BootstrapArgs) -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // No secret in the logs: the server's own by value, the rest by shape.
+    quark_redact::remember_env();
+    quark_redact::install_panic_hook();
     tracing_subscriber::fmt()
         .json()
+        .with_writer(quark_redact::Redacted(std::io::stdout))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,tower_http=info".into()),
@@ -339,6 +359,24 @@ async fn main() -> anyhow::Result<()> {
         )),
         _ => None,
     };
+    let given = |v: Option<String>| v.filter(|s| !s.is_empty());
+    let push: Arc<dyn quark_control::push::Push> = match (
+        given(args.apns_key),
+        given(args.apns_key_id),
+        given(args.apns_team),
+    ) {
+        (Some(key), Some(id), Some(team)) => Arc::new(
+            quark_control::push::Apns::new(&key, &id, &team, &args.apns_app)
+                .context("QUARK_CONTROL_APNS_KEY")?,
+        ),
+        (None, None, None) => {
+            tracing::info!("no Apple push key: no notifications on iPhone and iPad");
+            Arc::new(quark_control::push::NotConfigured)
+        }
+        _ => anyhow::bail!(
+            "set QUARK_CONTROL_APNS_KEY, QUARK_CONTROL_APNS_KEY_ID and QUARK_CONTROL_APNS_TEAM, or none of them"
+        ),
+    };
     let db = args.db.connect().await?;
 
     if let Some(r) = quark_control::releases::set_current(args.release.as_deref())? {
@@ -375,6 +413,7 @@ async fn main() -> anyhow::Result<()> {
             &args.admins,
             Arc::new(quark_control::sign_in::GitHubLookup::new()?),
         )?,
+        push,
     });
     quark_control::sign_in::seed(&app)
         .await

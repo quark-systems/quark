@@ -157,6 +157,7 @@ mod tests {
             change: MemoryChange::Add,
             target: None,
             reason: None,
+            replaces: Vec::new(),
         }
     }
 

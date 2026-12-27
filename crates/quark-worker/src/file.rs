@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use quark_core::worker::{Transport, WorkerMessage};
+use quark_core::worker::{StatusMark, Transport, WorkerMessage};
 use quark_core::{CoreError, EventId, Result};
 use uuid::Uuid;
 
@@ -50,11 +50,13 @@ pub fn parse_status_line(line: &str) -> Result<Option<WorkerMessage>> {
 
 /// As [`parse_status_line`], for a worker whose worktree is a clone of
 /// `repo` (its web URL, such as `https://github.com/o/r`, from
-/// [`repo_web_url`]). Short references the worker writes instead of a URL
-/// (`PR #12`, `PR 12`, `r#12`, `o/r#12`) then name that repo's pull
-/// requests too. Any line, not only `done`, records the pull requests it
-/// names, so one opened mid-task is tracked at once; `pr: <url> <note>`
-/// says so explicitly.
+/// [`repo_web_url`]). Any line, not only `done`, records the pull requests
+/// whose full URLs it gives, so one opened mid-task is tracked at once;
+/// `pr: <url> <note>` says so explicitly. Only a `pr:` line with no URL may
+/// use a short reference (`PR #12`, `r#12`, `o/r#12`), which then names
+/// `repo`'s pull request. In any other line a number may as well be
+/// another repo's pull request the worker only mentions, so it is only a
+/// claim ([`pull_request_claims`]), which the forge has to confirm.
 pub fn parse_status_line_in(line: &str, repo: Option<&str>) -> Result<Option<WorkerMessage>> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
@@ -96,7 +98,7 @@ pub fn parse_status_line_in(line: &str, repo: Option<&str>) -> Result<Option<Wor
     let note = note.to_string();
     Ok(Some(match verb.as_str() {
         "done" => {
-            let mut prs = pull_requests_named(&note, repo).into_iter();
+            let mut prs = pull_requests_in(&note).into_iter();
             WorkerMessage::Done {
                 pull_request: prs.next(),
                 more_pull_requests: prs.collect(),
@@ -130,21 +132,57 @@ pub fn parse_status_line_in(line: &str, repo: Option<&str>) -> Result<Option<Wor
         _ => WorkerMessage::Report {
             key: if verb == "blocked" { key } else { None },
             state: verb,
-            pull_requests: pull_requests_named(&note, repo),
+            pull_requests: pull_requests_in(&note),
             note,
         },
     }))
 }
 
-/// The full pull request URLs in `note`, then the short references that
-/// resolve against `repo`, in order and each once.
+/// The full pull request URLs in `note`; when it has none, the short
+/// references that resolve against `repo`. In order and each once.
 pub fn pull_requests_named(note: &str, repo: Option<&str>) -> Vec<String> {
-    let mut out = pull_requests_in(note);
-    if let Some(repo) = repo {
-        for pr in short_refs_in(note, repo) {
-            if !out.contains(&pr) {
-                out.push(pr);
+    let urls = pull_requests_in(note);
+    match repo {
+        Some(repo) if urls.is_empty() => {
+            let mut out: Vec<String> = Vec::new();
+            for r in short_refs_in(note, repo).into_iter().filter(|r| !r.bare) {
+                if !out.contains(&r.url) {
+                    out.push(r.url);
+                }
             }
+            out
+        }
+        _ => urls,
+    }
+}
+
+/// A pull request a message gives by number. The number alone does not say
+/// it is the task's, or that it exists: the forge does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestClaim {
+    /// The pull request, if the number is `repo`'s.
+    pub url: String,
+    /// The text opens with it, such as `PR #100 ready`: what the message is
+    /// about, not one it refers to on the way (`built on PR #226`).
+    pub leads: bool,
+}
+
+/// The pull requests `note` gives by number, as `repo`'s, in order and each
+/// once: every short reference a `pr:` line may use, `PR100`, and `#100`
+/// alone. A note with a full URL claims none: a number beside it is a
+/// mention.
+pub fn pull_request_claims(note: &str, repo: &str) -> Vec<PullRequestClaim> {
+    let mut out: Vec<PullRequestClaim> = Vec::new();
+    if !pull_requests_in(note).is_empty() {
+        return out;
+    }
+    for r in short_refs_in(note, repo) {
+        match out.iter_mut().find(|c| c.url == r.url) {
+            Some(c) => c.leads |= r.leads,
+            None => out.push(PullRequestClaim {
+                url: r.url,
+                leads: r.leads,
+            }),
         }
     }
     out
@@ -187,14 +225,21 @@ pub fn repo_web_url(remote: &str) -> Option<String> {
 /// `owner/name#12` and `name#12` for this repo, and `PR #12`, `PR 12` or
 /// `pull request #12` unless a different repo is named right before it
 /// (`tempo-api PR #140` in a tempo-ui worktree is not tempo-ui's #140).
-/// `#12` alone is left out: it is as often an issue or a step.
-fn short_refs_in(note: &str, repo: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut push = |n: &str| {
-        let url = format!("{}/pull/{n}", repo.trim_end_matches('/'));
-        if !out.contains(&url) {
-            out.push(url);
+/// `#12` alone is marked `bare`: it is as often an issue or a step.
+fn short_refs_in(note: &str, repo: &str) -> Vec<ShortRef> {
+    let mut out: Vec<ShortRef> = Vec::new();
+    // The word after the references the note opens with.
+    let mut lead = 0;
+    let mut push = |n: &str, start: usize, end: usize, bare: bool, whose: bool| {
+        let leads = start == lead && !bare && !whose;
+        if leads {
+            lead = end;
         }
+        out.push(ShortRef {
+            url: format!("{}/pull/{n}", repo.trim_end_matches('/')),
+            leads,
+            bare,
+        });
     };
     let mut segs = repo.trim_end_matches('/').rsplitn(3, '/');
     let (name, owner) = match (segs.next(), segs.next()) {
@@ -210,6 +255,8 @@ fn short_refs_in(note: &str, repo: &str) -> Vec<String> {
         let after = s[n.len()..].chars().next();
         (!n.is_empty() && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')).then_some(n)
     };
+    // `PR #226's tooling` is about the tooling.
+    let whose = |t: &str| t.contains('\'') || t.contains('\u{2019}');
     let trim = |t: &str| {
         t.trim_matches(|c: char| "()[]{}<>,;:.\"'`*".contains(c))
             .to_string()
@@ -222,16 +269,27 @@ fn short_refs_in(note: &str, repo: &str) -> Vec<String> {
             if !head.is_empty() && !head.eq_ignore_ascii_case("pr") {
                 if let Some(n) = digits(tail) {
                     if own(head) {
-                        push(&n);
+                        push(&n, i, i + 1, false, whose(tail));
                     }
                 }
                 continue;
             }
+            // `#12`, unless `PR` right before it already took it.
+            let taken = i > 0 && {
+                let before = trim(words[i - 1]);
+                before.eq_ignore_ascii_case("pr") || before.eq_ignore_ascii_case("request")
+            };
+            if head.is_empty() && !taken {
+                if let Some(n) = digits(tail) {
+                    push(&n, i, i + 1, true, whose(tail));
+                }
+                continue;
+            }
         }
-        // `PR #12`, `PR#12`, `PR 12`, `pull request #12`.
+        // `PR #12`, `PR#12`, `PR12`, `PR 12`, `pull request #12`.
         let (number, start) = if w.eq_ignore_ascii_case("pr") {
             (words.get(i + 1).map(|n| trim(n)), i)
-        } else if let Some(rest) = w.strip_prefix("PR#").or_else(|| w.strip_prefix("pr#")) {
+        } else if let Some(rest) = w.strip_prefix("PR").or_else(|| w.strip_prefix("pr")) {
             (Some(rest.to_string()), i)
         } else if w.eq_ignore_ascii_case("request")
             && i > 0
@@ -244,16 +302,33 @@ fn short_refs_in(note: &str, repo: &str) -> Vec<String> {
         let Some(n) = number.and_then(|n| digits(n.strip_prefix('#').unwrap_or(&n))) else {
             continue;
         };
+        let mut from = start;
         if start > 0 {
             let before = trim(words[start - 1]);
             let repo_like = before.contains('/') || before.contains('-') || before.contains('_');
-            if repo_like && !own(&before) {
+            if own(&before) {
+                from = start - 1;
+            } else if repo_like {
                 continue;
             }
         }
-        push(&n);
+        let end = if w.bytes().any(|b| b.is_ascii_digit()) {
+            i + 1
+        } else {
+            i + 2
+        };
+        push(&n, from, end, false, whose(words[end - 1]));
     }
     out
+}
+
+/// One short reference, as [`short_refs_in`] finds it.
+struct ShortRef {
+    url: String,
+    /// Nothing but other references comes before it.
+    leads: bool,
+    /// `#12` alone.
+    bare: bool,
 }
 
 /// The value of `[name=value]` stated before the colon.
@@ -348,7 +423,7 @@ impl StatusFile {
     pub fn new(path: impl Into<PathBuf>, who: WorkerIdentity) -> Self {
         Self {
             path: path.into(),
-            who,
+            who: who.via_file(),
             offset: 0,
             repo: None,
         }
@@ -376,6 +451,16 @@ impl StatusFile {
         self.poll_read(read, recorder).await
     }
 
+    /// The file as it stands now: identity and length. `None` when it is
+    /// missing or its identity cannot be read.
+    pub fn mark(&self) -> Option<StatusMark> {
+        let md = std::fs::metadata(&self.path).ok()?;
+        Some(StatusMark {
+            identity: identity_of(&md)?,
+            len: md.len(),
+        })
+    }
+
     /// The file's path, as the worker writes it.
     pub fn path(&self) -> &Path {
         &self.path
@@ -383,10 +468,12 @@ impl StatusFile {
 
     /// As [`StatusFile::poll`], with the file read elsewhere (such as on a
     /// worker host): `start` is where `bytes` begin, from
-    /// [`StatusFile::offset`] or `0` when the file was replaced.
+    /// [`StatusFile::offset`] or `0` when the file was replaced, and
+    /// `identity` names that file (`None` when it could not be read, so
+    /// lines then carry no position and answer as before).
     pub async fn poll_read(
         &mut self,
-        (start, bytes): (u64, Vec<u8>),
+        (start, bytes, identity): (u64, Vec<u8>, Option<String>),
         recorder: &Recorder,
     ) -> Result<Polled> {
         self.offset = start;
@@ -400,10 +487,17 @@ impl StatusFile {
                 Ok(None) => {}
                 Ok(Some(message)) => {
                     let id = line_id(&self.who, at, raw);
-                    match recorder
-                        .receive_as(id, self.who.envelope(Transport::File, message))
-                        .await
-                    {
+                    // The line's end in the file as read: at or below a
+                    // delivery's mark means it was already there when the
+                    // message was typed.
+                    let mut envelope = self.who.envelope(Transport::File, message);
+                    if let Some(identity) = &identity {
+                        envelope.file = Some(StatusMark {
+                            identity: identity.clone(),
+                            len: at + end as u64 + 1,
+                        });
+                    }
+                    match recorder.receive_as(id, envelope).await {
                         Ok(_) => polled.recorded += 1,
                         Err(CoreError::Refused(_)) => {
                             polled.recorded += 1;
@@ -428,21 +522,26 @@ impl StatusFile {
         Ok(polled)
     }
 
-    /// Where reading starts and the bytes from there to the end.
-    fn read_new(&self) -> Result<(u64, Vec<u8>)> {
+    /// Where reading starts, the bytes from there to the end, and the
+    /// file's identity.
+    fn read_new(&self) -> Result<(u64, Vec<u8>, Option<String>)> {
         let mut file = match std::fs::File::open(&self.path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, Vec::new())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, Vec::new(), None)),
             Err(e) => return Err(io(&self.path, e)),
         };
-        let len = file.metadata().map_err(|e| io(&self.path, e))?.len();
-        let start = if len < self.offset { 0 } else { self.offset };
+        let md = file.metadata().map_err(|e| io(&self.path, e))?;
+        let start = if md.len() < self.offset {
+            0
+        } else {
+            self.offset
+        };
         file.seek(SeekFrom::Start(start))
             .map_err(|e| io(&self.path, e))?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .map_err(|e| io(&self.path, e))?;
-        Ok((start, bytes))
+        Ok((start, bytes, identity_of(&md)))
     }
 
     /// Polls every `every` until the worker is replaced or the task is gone.
@@ -466,6 +565,19 @@ impl StatusFile {
             }
         })
     }
+}
+
+/// A file's identity, device and inode: a replaced file has a new one,
+/// a cut-in-place file keeps its own.
+#[cfg(unix)]
+fn identity_of(md: &std::fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    Some(format!("{}:{}", md.dev(), md.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity_of(_md: &std::fs::Metadata) -> Option<String> {
+    None
 }
 
 fn io(path: &std::path::Path, e: std::io::Error) -> CoreError {
@@ -549,40 +661,92 @@ mod tests {
         );
         // A blocked report keeps its pull request too.
         assert_eq!(
-            named("blocked: PR #306 waits on a team review"),
+            named(&format!("blocked: {} waits on a team review", pr(306))),
             vec![pr(306)]
         );
         assert!(named("working: running the tests").is_empty());
     }
 
     #[test]
-    fn short_references_resolve_against_the_worktrees_repo() {
-        assert_eq!(
-            named("working: PR #107 open, waiting for checks"),
-            vec![pr(107)]
-        );
-        assert_eq!(named("done: PR 44 merged as 38cf7299"), vec![pr(44)]);
-        assert_eq!(named("done: PR#12 merged"), vec![pr(12)]);
-        assert_eq!(named("done: pull request #8 squash-merged"), vec![pr(8)]);
-        assert_eq!(
-            named("done: pushed da813a6 to tempo-api#612"),
-            vec![pr(612)]
-        );
-        assert_eq!(named("done: merged acme/tempo-api#140."), vec![pr(140)]);
+    fn a_pr_lines_short_references_resolve_against_the_worktrees_repo() {
+        assert_eq!(named("pr: PR #107 open, waiting for checks"), vec![pr(107)]);
+        assert_eq!(named("pr: PR 44 merged as 38cf7299"), vec![pr(44)]);
+        assert_eq!(named("pr: PR#12 merged"), vec![pr(12)]);
+        assert_eq!(named("pr: PR12 merged"), vec![pr(12)]);
+        assert_eq!(named("pr: pull request #8 squash-merged"), vec![pr(8)]);
+        assert_eq!(named("pr: pushed da813a6 to tempo-api#612"), vec![pr(612)]);
+        assert_eq!(named("pr: merged acme/tempo-api#140."), vec![pr(140)]);
         // Another repo's, or a bare number, is not this repo's.
-        assert!(named("working: waiting on tempo-ui PR #60").is_empty());
-        assert!(named("working: rebased on acme/tempo-ui#61").is_empty());
-        assert!(named("working: step #3 of 5, PRs pending").is_empty());
-        assert!(named("working: PR review next").is_empty());
+        assert!(named("pr: waiting on tempo-ui PR #60").is_empty());
+        assert!(named("pr: rebased on acme/tempo-ui#61").is_empty());
+        assert!(named("pr: step #3 of 5, PRs pending").is_empty());
+        assert!(named("pr: PR review next").is_empty());
         // The repo's own name before `PR` is fine.
-        assert_eq!(named("working: tempo-api PR #146 green"), vec![pr(146)]);
-        // A full URL and its short form are one pull request.
+        assert_eq!(named("pr: tempo-api PR #146 green"), vec![pr(146)]);
+        // With a full URL, a number beside it is only a mention.
         assert_eq!(
-            named(&format!("done: PR #146 {} ready", pr(146))),
+            named(&format!("pr: {} based on PR #140", pr(146))),
             vec![pr(146)]
         );
         // With no repo known, short forms name nothing.
-        assert!(parse("done: PR #107 merged").pull_requests().is_empty());
+        assert!(parse("pr: PR #107 merged")
+            .mentioned_pull_requests()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_number_in_any_note_is_a_claim() {
+        let claims = |note: &str| -> Vec<(String, bool)> {
+            pull_request_claims(note, REPO)
+                .into_iter()
+                .map(|c| (c.url, c.leads))
+                .collect()
+        };
+        for note in [
+            "PR100",
+            "PR #100",
+            "PR 100 ready, checks green",
+            "pull request #100",
+            "tempo-api#100 up",
+            "tempo-api PR #100 up",
+        ] {
+            assert_eq!(claims(note), vec![(pr(100), true)], "{note}");
+        }
+        assert_eq!(
+            claims("PR #100, PR #101 stacked on PR #99"),
+            vec![(pr(100), true), (pr(101), true), (pr(99), false)]
+        );
+        // Referred to, or perhaps an issue.
+        for note in [
+            "opened PR #100",
+            "PR #100's tooling now works",
+            "#100 fixed",
+            "fixes #100",
+        ] {
+            assert_eq!(claims(note), vec![(pr(100), false)], "{note}");
+        }
+        assert!(claims("pinned in tempo-ui PR #230").is_empty());
+        assert!(claims("PROTOCOL9 and PRs pending").is_empty());
+        assert!(claims(&format!("{} follows PR #226", pr(231))).is_empty());
+    }
+
+    #[test]
+    fn a_number_in_prose_names_no_pull_request() {
+        // quark#687: these meant another repo's pull requests, and each made
+        // an entry in the task's own repo that never resolved.
+        for line in [
+            "working: starting from PR #226's tooling",
+            "working: PR #107 open, waiting for checks",
+            "blocked: waiting on tempo-api#612",
+            "done: pinned in PR #230",
+            "done: merged acme/tempo-api#140",
+        ] {
+            assert!(named(line).is_empty(), "{line}");
+        }
+        assert_eq!(
+            named(&format!("done: {} follows PR #226", pr(231))),
+            vec![pr(231)]
+        );
     }
 
     #[test]

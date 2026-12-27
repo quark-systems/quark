@@ -1,4 +1,4 @@
-# Kind only: moto stands in for DynamoDB, KMS and Secrets Manager, so workspace-gateway and github-credential-provider
+# Kind only: moto stands in for DynamoDB, KMS, Secrets Manager and the S3 bucket of cores' state, so workspace-gateway and github-credential-provider
 # run unchanged with AWS_ENDPOINT_URL pointed here (k8s/kind/base/gateway-patch.yaml). State is in memory: a moto restart
 # forgets every table, so `just kind-up` seeds it again (scripts/kind.py) and existing workspaces must be recreated.
 # Peers (networkpolicy.yaml): ingress from workspace-gateway and github-credential-provider on :5000; no egress.
@@ -31,6 +31,10 @@ spec:
       containers:
         - name: moto
           image: motoserver/moto:5.2.7@sha256:9d6a02f85c40484818cece7a5f54cb27ca4a5eabcfe395c8da1462dcd4997219
+          env:
+            # Otherwise the first label of the Service's name, "moto", is read as an S3 bucket.
+            - name: S3_IGNORE_SUBDOMAIN_BUCKETNAME
+              value: "true"
           ports:
             - name: http
               containerPort: 5000
@@ -43,7 +47,7 @@ spec:
               cpu: 50m
               memory: 128Mi
             limits:
-              memory: 512Mi
+              memory: 2Gi # it holds the copies of cores' state
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

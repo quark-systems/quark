@@ -279,6 +279,19 @@ impl SqliteEventLog {
         .await
     }
 
+    /// Every event of `kind` the task has, oldest first.
+    pub async fn of_task(&self, project: &str, task: &str, kind: &str) -> Result<Vec<Event>> {
+        let (project, task, kind) = (project.to_string(), task.to_string(), kind.to_string());
+        self.with_conn(move |conn| {
+            Self::select_blocking(
+                conn,
+                "project = ?1 AND task = ?2 AND kind = ?3 ORDER BY seq",
+                params![project, task, kind],
+            )
+        })
+        .await
+    }
+
     /// Delete up to `limit` events that `rule` selects, never the head.
     /// Returns how many went, so a caller clears a backlog in batches
     /// without holding the log.
@@ -420,28 +433,38 @@ impl SqliteEventLog {
     }
 
     fn read_blocking(conn: &Connection, after: Seq, limit: usize) -> Result<Vec<Event>> {
+        Self::select_blocking(
+            conn,
+            "seq > ?1 ORDER BY seq LIMIT ?2",
+            params![after.0 as i64, limit.min(i64::MAX as usize) as i64],
+        )
+    }
+
+    /// The events `filter` (what follows `WHERE`) selects.
+    fn select_blocking(
+        conn: &Connection,
+        filter: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<Event>> {
         let mut stmt = conn
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "SELECT seq, id, ts, host, project, task, kind, payload
-                 FROM events WHERE seq > ?1 ORDER BY seq LIMIT ?2",
-            )
+                 FROM events WHERE {filter}"
+            ))
             .map_err(backend)?;
         let rows = stmt
-            .query_map(
-                params![after.0 as i64, limit.min(i64::MAX as usize) as i64],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, Option<String>>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, String>(7)?,
-                    ))
-                },
-            )
+            .query_map(params, |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            })
             .map_err(backend)?;
         let mut out = Vec::new();
         for row in rows {
@@ -557,6 +580,15 @@ mod tests {
             Seq(2)
         );
         assert_eq!(log.latest("p", "u", "a.x").await.unwrap(), None);
+        let seqs: Vec<Seq> = log
+            .of_task("p", "t", "a.x")
+            .await
+            .unwrap()
+            .iter()
+            .map(|e| e.seq)
+            .collect();
+        assert_eq!(seqs, [Seq(1), Seq(3)]);
+        assert!(log.of_task("p", "u", "a.x").await.unwrap().is_empty());
     }
 
     #[tokio::test]

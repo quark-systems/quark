@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { aboutLine, parseAbout, resolveRef } from "./objectRefs";
-import { dockMessage } from "./shell/Dock";
+import { dockMessage } from "./shell/askContext";
 
 const s = {
   tasks: { t1: { project_id: "quark", title: "attention-model", state: "running" as const } },
@@ -10,7 +10,7 @@ const s = {
 
 describe("parseAbout", () => {
   it("reads back the line the dock sends, titles with quotes included", () => {
-    const text = dockMessage("Does this keep it read-only?", { projectId: "p", pinned: true, about: 'Is "lake" read-only?', link: "#/p/p/decisions/dec_1" });
+    const text = dockMessage("Does this keep it read-only?", { about: 'Is "lake" read-only?', link: "#/p/p/decisions/dec_1" });
     expect(parseAbout(text)).toEqual({ about: { title: 'Is "lake" read-only?', link: "#/p/p/decisions/dec_1" }, body: "Does this keep it read-only?" });
     expect(aboutLine({ title: "x", link: "#/t/t1" })).toBe('About "x" (#/t/t1):');
   });

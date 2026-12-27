@@ -6,7 +6,7 @@
 //! up from the store, so a client never misses or repeats a `seq`.
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::response::Response;
 use quark_systems::Event;
 use serde::Deserialize;
@@ -15,6 +15,7 @@ use tokio::sync::broadcast::error::RecvError;
 use utoipa::IntoParams;
 
 use super::{db, ApiError, AppState};
+use crate::pairing::Access;
 
 const REPLAY_PAGE: u32 = 500;
 
@@ -43,19 +44,23 @@ pub struct EventsQuery {
 )]
 pub async fn stream(
     ws: WebSocketUpgrade,
+    access: Option<Extension<Access>>,
     State(state): State<AppState>,
     Query(q): Query<EventsQuery>,
 ) -> Result<Response, ApiError> {
     // Subscribe and fix the starting point before completing the handshake,
     // so a client that has connected cannot miss an event committed after.
     let live = state.store.subscribe();
-    let last = match q.cursor {
-        Some(c) => c.max(0),
-        None => db(&state, |s| s.last_seq()).await?,
-    };
+    let head = db(&state, |s| s.last_seq()).await?;
+    // A client ahead of this quarkd saw it before it was restored from an
+    // earlier copy. Waiting for its number would hide every event until then.
+    let last = q.cursor.map_or(head, |c| c.clamp(0, head));
     Ok(ws.on_upgrade(move |socket| async move {
-        if let Err(e) = run(socket, state, live, last).await {
-            tracing::debug!(error = %e, "event stream closed");
+        tokio::select! {
+            r = run(socket, state, live, last) => if let Err(e) = r {
+                tracing::debug!(error = %e, "event stream closed");
+            },
+            () = Access::ended(access.map(|Extension(a)| a)) => {}
         }
     }))
 }

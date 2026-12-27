@@ -28,7 +28,7 @@ release plan; what is not here yet is listed at the end.
    which only the beta channel offers. To withdraw a bad release, add it to `pulled` in
    `packaging/update-policy.json` (see Updates).
 
-Pull requests that change the workflow or `packaging/` run the same builds as a dry run.
+Pushes to `main` that change the workflow, `packaging/` or `mac/scripts/`, and manual runs, build the same assets as a dry run (artifacts only). A main push never signs, publishes or touches the update feed: signing needs a `v*` tag or a manual run with `sign` on, and publishing and the feed only follow a tag.
 
 ## Windows
 
@@ -99,7 +99,7 @@ says what it speaks:
   `features` (`FEATURES`), all in `crates/quark-systems/src/service.rs`. A client built
   for contract `c` works when `api_min <= c <= api_version`: the app checks with
   `apiMismatch` (`app/src/api/client.ts`), QuarkBar with `Health.apiMismatch`
-  (`mac/Sources/QuarkKit/Models.swift`), and each says which side to update. Add fields
+  (`apple/Sources/QuarkKit/Models.swift`), and each says which side to update. Add fields
   and endpoints freely. A change an older client can't handle bumps `API_CONTRACT` (and
   `API_VERSION` / `Health.apiContract` in the clients); quarkd keeps serving the old shape
   for one minor release, then `API_CONTRACT_MIN` moves up. CI's `packaging/api-compat.sh`
@@ -149,6 +149,25 @@ the stapled app.
 Without them the builds are unsigned: macOS quarantines the app (right-click, Open, or
 `xattr -dr com.apple.quarantine /Applications/Quark.app`), Windows SmartScreen warns, and
 the app has no updater.
+
+## iPhone and iPad (TestFlight)
+
+`.github/workflows/ios-testflight.yml`, run by hand on `main`, archives the app with the version
+in `Cargo.toml` (without any `-beta` part) and the run's number as its build. It signs it with
+the `release` environment's `APP_STORE_API_KEY`. Ticking `upload` also sends it to TestFlight;
+without it the run only shows that signing works.
+
+Once per Apple team:
+
+1. Create an App Store Connect team key with the **Admin** role and put it in the `release`
+   environment as `APP_STORE_API_KEY` (the .p8's text) and `APP_STORE_API_KEY_ID`: Apple holds
+   the distribution certificate and lets only those sign with it. Notarization keeps its own key,
+   which needs only the Developer role.
+2. The app needs an entry in App Store Connect: Apps, **+**, New App, iOS, bundle ID
+   `systems.quark.ios`. Apple's API can't create one. If the bundle ID isn't in the list,
+   register it on the developer site's Identifiers page first.
+3. Under the app's TestFlight tab, add an internal testing group and yourself to it. Internal
+   testers get each build without Apple's review.
 
 ## Not yet
 

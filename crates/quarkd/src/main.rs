@@ -2,6 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 use quarkd::config::{self, Config, EngineKind};
 
@@ -13,6 +14,34 @@ struct Cli {
     command: Option<Command>,
     #[command(flatten)]
     serve: ServeArgs,
+}
+
+#[derive(Subcommand, Debug)]
+enum StateCopyCommand {
+    /// Write the next part to stdout, after a line saying which it is. Exits
+    /// with 3 when nothing changed, and with 4 when this home is older than
+    /// the copy.
+    Pack {
+        /// The copy's last part, `<generation>.<part>`; none without a copy.
+        #[arg(long)]
+        had: Option<quarkd::state_copy::At>,
+        /// Start a new generation.
+        #[arg(long)]
+        fresh: bool,
+        /// Also from a home that is older than the copy, which was given up.
+        #[arg(long, requires = "fresh")]
+        even_behind: bool,
+        /// Write nothing: only exit with 4 or 3.
+        #[arg(long, requires = "had")]
+        check: bool,
+    },
+    /// Make the home directory what the parts on stdin say. Nothing in it
+    /// may be running.
+    Restore {
+        /// The last part on stdin.
+        #[arg(long)]
+        to: quarkd::state_copy::At,
+    },
 }
 
 #[derive(Subcommand)]
@@ -43,6 +72,17 @@ enum Command {
         /// Name for the backup, such as the version about to be installed.
         #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
         label: String,
+    },
+    /// Copy what changed in the home directory, or put a copy back
+    /// (docs/engine/remote-core.md "Durability"). A Quark Cluster's
+    /// workspace-pairing runs it.
+    #[command(hide = true)]
+    StateCopy {
+        /// Quark home directory [default: $QUARK_HOME or ~/.quark]
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[command(subcommand)]
+        what: StateCopyCommand,
     },
     /// Install the update or rollback `/v1/update` prepared in
     /// `<home>/updates/intent.json` (run as quark-updater, a copy of quarkd).
@@ -146,6 +186,27 @@ enum Command {
     Connections {
         #[command(subcommand)]
         action: quarkd::connections_cli::Action,
+    },
+    /// Let one more device sign in to this Quark: prints a code, good once
+    /// for ten minutes, and a QR code for the phone app. Run it on the
+    /// machine quarkd runs on.
+    Pair {
+        /// The daemon's address.
+        #[arg(long, env = "QUARKD_LISTEN",
+              default_value_t = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), config::DEFAULT_PORT))]
+        daemon: SocketAddr,
+        /// Print the code as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// The devices signed in to this Quark: list them, or end one's sign-in.
+    Devices {
+        #[command(subcommand)]
+        action: Option<quarkd::pairing_cli::Action>,
+        /// The daemon's address.
+        #[arg(long, env = "QUARKD_LISTEN", global = true,
+              default_value_t = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), config::DEFAULT_PORT))]
+        daemon: SocketAddr,
     },
     /// Bring projects over from another tool, through the running daemon.
     Import {
@@ -397,6 +458,35 @@ struct ServeArgs {
     /// nothing else can reach the listener (docs/engine/hosted-listener.md).
     #[arg(long, env = "QUARKD_HOSTED_TRUST_GATEWAY", default_value_t = false)]
     hosted_trust_gateway: bool,
+    /// Where other devices reach `--hosted-listen`, such as
+    /// `https://quark.example.com`: what `quarkd pair` tells a new device.
+    /// Default: this machine's Tailscale name, when it has one.
+    #[arg(long, env = "QUARKD_HOSTED_ADDRESS")]
+    hosted_address: Option<String>,
+    /// UNSAFE: check nobody on `--hosted-listen`, warning at every start.
+    /// Anyone who can reach it can use the web app and the browser `/v1` API,
+    /// terminals included. Without it each device signs in with a code
+    /// (`quarkd pair`), unless `--hosted-oidc-issuer` or
+    /// `--hosted-trust-gateway` says who checks (docs/engine/hosted-listener.md).
+    #[arg(
+        long,
+        env = "QUARKD_HOSTED_ALLOW_ANYONE_UNSAFE",
+        default_value_t = false
+    )]
+    hosted_allow_anyone_unsafe: bool,
+    /// Apple's push key (.p8 file), for notifications this quarkd sends to
+    /// iPhones and iPads connected to it (docs/engine/push.md).
+    #[arg(long, env = "QUARKD_APNS_KEY_FILE")]
+    apns_key_file: Option<PathBuf>,
+    /// The push key's id, as Apple lists it.
+    #[arg(long, env = "QUARKD_APNS_KEY_ID")]
+    apns_key_id: Option<String>,
+    /// The Apple developer team the push key is of.
+    #[arg(long, env = "QUARKD_APNS_TEAM")]
+    apns_team: Option<String>,
+    /// The app's bundle id, for a build of your own.
+    #[arg(long, env = "QUARKD_APNS_APP", default_value = "systems.quark.ios")]
+    apns_app: String,
     /// OIDC issuer whose ID tokens the hosted listener requires.
     #[arg(long, env = "QUARKD_HOSTED_OIDC_ISSUER")]
     hosted_oidc_issuer: Option<String>,
@@ -409,7 +499,10 @@ struct ServeArgs {
     /// Only these people (ID token `email`) may use the hosted listener.
     #[arg(long, env = "QUARKD_HOSTED_OIDC_EMAIL", value_delimiter = ',')]
     hosted_oidc_email: Vec<String>,
-    /// Disable local Keychain secret storage (default: true when hosted or off macOS).
+    /// Keep no secrets: account keys, tokens, Projects' secrets. By default
+    /// they are kept on Linux (the system keyring or a sealed file) and on
+    /// macOS (the Keychain) unless hosted, but never while the hosted
+    /// listener checks no caller (docs/engine/credentials.md).
     #[arg(long, env = "QUARKD_DISABLE_KEYCHAIN")]
     disable_keychain: Option<bool>,
     /// Disable the loopback HTML artifact preview sandbox (default: true when hosted).
@@ -425,6 +518,7 @@ struct ServeArgs {
     #[arg(long, env = "QUARKD_DISABLE_IMPORT")]
     disable_import: Option<bool>,
     /// Platform URL to link failed GitHub auth checks to in hosted mode.
+    /// Unset or empty: Setup shows the terminal sign-in instead.
     #[arg(long, env = "QUARKD_GITHUB_CONNECT_URL")]
     github_connect_url: Option<String>,
     /// URL template for "Open in VS Code / VSCodium" (`{path}` placeholder; empty disables).
@@ -513,16 +607,60 @@ impl ServeArgs {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Quark's `gh` and `git` wrappers run this for every `gh` and `git`
+    // of a worker.
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new(quark_gh::shim::COMMAND)) {
+        let code = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(quark_gh::shim::run(args.collect()));
+        std::process::exit(code);
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new(quark_gh::shim::GIT_COMMAND)) {
+        let Some(dir) = args.next() else {
+            std::process::exit(2);
+        };
+        std::process::exit(quark_gh::shim::git_run(
+            std::path::Path::new(&dir),
+            args.collect(),
+        ));
+    }
     // Before any thread starts (setting the environment is only sound then):
     // the Node version managers' bin directories, so harness CLIs installed
     // under a Node version other than nvm's default are found by detection
     // and by every worker quarkd launches.
     let widened = widen_path();
     leave_root_dir();
+    let cli = Cli::parse();
+    let command = cli.command.unwrap_or(Command::Serve(Box::new(cli.serve)));
+    let guarded = match &command {
+        Command::Serve(args) => guard_gh(&args.home.clone().unwrap_or_else(config::default_home)),
+        _ => Ok(()),
+    };
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run(widened))
+        .block_on(run(command, widened, guarded))
+}
+
+/// Makes `gh` Quark's wrapper for everything quarkd starts, so none of it
+/// waits on a keyring prompt ([`quark_gh::shim`]). Linux only: elsewhere
+/// `gh` has no such prompt.
+fn guard_gh(home: &std::path::Path) -> std::io::Result<()> {
+    if !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    let dir = std::path::absolute(home)?.join("shims");
+    quark_gh::shim::install(&dir, &std::env::current_exe()?)?;
+    // Only the `PATH` and shell variables: git's helpers are read where git
+    // runs, by the `git` script, so a helper read here does not override a
+    // repository's own helpers.
+    for (k, v) in quark_gh::shim::base_env(&dir) {
+        std::env::set_var(k, v);
+    }
+    Ok(())
 }
 
 /// launchd (and an app bundle) start quarkd in `/`, and every program it
@@ -558,9 +696,11 @@ fn widen_path() -> Vec<PathBuf> {
     extra.into_iter().filter(|d| !had.contains(d)).collect()
 }
 
-async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
-    let cli = Cli::parse();
-    let command = cli.command.unwrap_or(Command::Serve(Box::new(cli.serve)));
+async fn run(
+    command: Command,
+    widened: Vec<PathBuf>,
+    guarded: std::io::Result<()>,
+) -> anyhow::Result<()> {
     // The daemon also logs to <home>/logs, so a daemon the app launched
     // (whose stderr goes nowhere) still leaves a log to diagnose from.
     let log_dir = match &command {
@@ -583,6 +723,9 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
     if !widened.is_empty() && log_dir.is_some() {
         let dirs: Vec<String> = widened.iter().map(|d| d.display().to_string()).collect();
         tracing::info!(dirs = %dirs.join(":"), "added tool directories to PATH");
+    }
+    if let Err(e) = guarded {
+        tracing::warn!(error = %e, "could not install the gh wrapper: a worker's gh may wait on a locked system keyring");
     }
 
     match command {
@@ -686,6 +829,8 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
             export(&project, out, dry_run, spec, daemon).await
         }
         Command::Connections { action } => quarkd::connections_cli::run(action).await,
+        Command::Pair { daemon, json } => quarkd::pairing_cli::pair(daemon, json).await,
+        Command::Devices { action, daemon } => quarkd::pairing_cli::run(action, daemon).await,
         Command::Telemetry { home, limit, json } => {
             let home = home.unwrap_or_else(config::default_home);
             let events = quark_telemetry::read_recent(&home, limit);
@@ -711,6 +856,39 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
             let home = home.unwrap_or_else(config::default_home);
             println!("{}", quarkd::backup::snapshot(&home, &label)?.display());
             Ok(())
+        }
+        Command::StateCopy { home, what } => {
+            use quarkd::state_copy::{restore, Next, Packed, StateCopy};
+            let home = home.unwrap_or_else(config::default_home);
+            let root = PathBuf::from(std::env::var_os("HOME").context("$HOME is not set")?);
+            match what {
+                StateCopyCommand::Pack {
+                    had,
+                    fresh,
+                    even_behind,
+                    check,
+                } => {
+                    let copy = StateCopy::new(root, home);
+                    let next = match (fresh, even_behind) {
+                        (false, _) => Next::Changes,
+                        (true, false) => Next::Whole,
+                        (true, true) => Next::WholeEvenBehind,
+                    };
+                    let packed = match had {
+                        Some(had) if check && copy.behind(had) => Packed::Behind,
+                        _ if check => Packed::Nothing,
+                        _ => copy.pack(had, next, std::io::stdout().lock())?,
+                    };
+                    match packed {
+                        Packed::Part(_) => Ok(()),
+                        Packed::Nothing => std::process::exit(3),
+                        Packed::Behind => std::process::exit(4),
+                    }
+                }
+                StateCopyCommand::Restore { to } => {
+                    restore(&root, &home, std::io::stdin().lock(), to)
+                }
+            }
         }
         Command::UpdateInstall { home } => {
             let home = home.unwrap_or_else(config::default_home);
@@ -749,7 +927,8 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
                 args.hosted_oidc_audience.clone(),
                 args.hosted_oidc_header.clone(),
                 args.hosted_oidc_email.clone(),
-            )?;
+            )?
+            .or_open(args.hosted_allow_anyone_unsafe);
             let config = Config {
                 home: args.home.unwrap_or_else(config::default_home),
                 listen: args.listen,
@@ -763,6 +942,13 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
                 web_dir: args.web_dir,
                 hosted: args.hosted,
                 hosted_auth,
+                push_key: quarkd::own_push::PushKey {
+                    file: args.apns_key_file,
+                    id: args.apns_key_id,
+                    team: args.apns_team,
+                    app: args.apns_app,
+                },
+                hosted_address: args.hosted_address,
                 disable_keychain: args.disable_keychain,
                 disable_sandbox: args.disable_sandbox,
                 disable_updates: args.disable_updates,
@@ -777,9 +963,9 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
     }
 }
 
-/// Logs to stderr, and with `log_dir` also as JSON lines to a file there
+/// Logs to stdout, and with `log_dir` also as JSON lines to a file there
 /// that rolls daily, keeping a week. The returned guard flushes the file on
-/// drop.
+/// drop. Every line is redacted first ([`quark_redact`]).
 fn init_tracing(
     log_dir: Option<&std::path::Path>,
 ) -> Option<tracing_appender::non_blocking::WorkerGuard> {
@@ -787,6 +973,8 @@ fn init_tracing(
     use tracing_subscriber::util::SubscriberInitExt;
     use tracing_subscriber::Layer;
 
+    quark_redact::remember_env();
+    quark_redact::install_panic_hook();
     let filter = || {
         tracing_subscriber::EnvFilter::try_from_env("QUARKD_LOG").unwrap_or_else(|_| {
             // quark_verify: the merge guard's and the guarded merge's own
@@ -796,7 +984,10 @@ fn init_tracing(
                 .into()
         })
     };
-    let stderr = tracing_subscriber::fmt::layer().with_filter(filter());
+    let stdout = tracing_subscriber::fmt::layer()
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        .with_writer(quark_redact::Redacted(std::io::stdout))
+        .with_filter(filter());
     let file = log_dir.and_then(|dir| {
         let appender = tracing_appender::rolling::Builder::new()
             .rotation(tracing_appender::rolling::Rotation::DAILY)
@@ -813,7 +1004,7 @@ fn init_tracing(
             Some(
                 tracing_subscriber::fmt::layer()
                     .json()
-                    .with_writer(writer)
+                    .with_writer(quark_redact::Redacted(writer))
                     .with_filter(filter()),
             ),
             Some(guard),
@@ -821,7 +1012,7 @@ fn init_tracing(
         None => (None, None),
     };
     tracing_subscriber::registry()
-        .with(stderr)
+        .with(stdout)
         .with(file_layer)
         .init();
     guard
@@ -1119,15 +1310,16 @@ async fn import_project(
     let (status, body) = post(daemon, &path, &bytes)
         .await
         .map_err(|e| anyhow::anyhow!("reaching quarkd at {daemon}: {e}; is it running?"))?;
-    if !(200..300).contains(&status) {
-        let message = serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
-            .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+    // An import that failed after its answer began says so in a 200.
+    let refused = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(str::to_string));
+    if refused.is_some() || !(200..300).contains(&status) {
+        let message = refused.unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
         anyhow::bail!("{message}");
     }
     if json {
-        println!("{}", String::from_utf8_lossy(&body));
+        println!("{}", String::from_utf8_lossy(&body).trim_start());
         return Ok(());
     }
     let report: ProjectImportReport = serde_json::from_slice(&body)?;

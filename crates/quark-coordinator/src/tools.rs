@@ -41,6 +41,50 @@ impl WorkerQuestion {
     }
 }
 
+/// A team in a split plan, and what it takes from the Project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedTeam {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    /// Repos by name; all of the Project's when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repos: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+
+/// What a transfer plan hands to another Project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedTransfer {
+    /// The Project that takes it, by id or name.
+    pub to: String,
+    /// Everything, and archive this Project; the lists stay empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memories: Vec<String>,
+    /// By number, such as `D-3`, or by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
+}
+
 /// One tool call, as recorded in the log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
@@ -78,6 +122,9 @@ pub enum ToolCall {
         /// task starts and closes it when its work lands.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         issue: Option<String>,
+        /// A skill Quark ships that the worker follows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill: Option<String>,
     },
     /// Send a running worker a message.
     Steer {
@@ -131,6 +178,10 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         discard: bool,
     },
+    /// Take a stray pull request off its tasks and out of the PR center:
+    /// one that does not exist, or that a worker only mentioned. Nothing
+    /// changes on the forge.
+    RemovePullRequest { url: String, reason: String },
     /// Raise a decision only the user can make. Everything but `key` and
     /// `question` is the decision's brief ([`ToolCall::brief`]), the same
     /// record firstmate's coordinator attaches to a captain hold.
@@ -168,7 +219,19 @@ pub enum ToolCall {
     /// read; a new call is refused with [`TELL_USER_RETIRED`].
     TellUser { text: String },
     /// Keep a fact in Project memory (as a proposal the user reviews).
-    Remember { fact: String },
+    Remember {
+        fact: String,
+        /// The memories it takes the place of, by key.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replaces: Vec<String>,
+    },
+    /// Search the Project's memory, or read one in full.
+    Recall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+    },
     /// Propose replacing a Project memory's text.
     ReviseMemory {
         key: String,
@@ -176,7 +239,13 @@ pub enum ToolCall {
         why: String,
     },
     /// Propose removing a Project memory.
-    ForgetMemory { key: String, why: String },
+    ForgetMemory {
+        key: String,
+        why: String,
+        /// The doc that says it now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moved_to: Option<String>,
+    },
     /// The Project's memory proposals: pending ones, or every one with how
     /// it was decided.
     MemoryProposals {
@@ -194,6 +263,9 @@ pub enum ToolCall {
         /// endorse: the text to send on in place of the worker's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        /// endorse: the memories it takes the place of, by key.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replaces: Vec<String>,
         /// file: the issue it was filed as.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         issue: Option<String>,
@@ -248,6 +320,9 @@ pub enum ToolCall {
         /// Words in the title, description or labels.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         q: Option<String>,
+        /// Another Project in the group whose issues to list instead.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
     },
     /// One issue with its links and comments.
     Issue { id: String },
@@ -326,6 +401,28 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         labels: Vec<String>,
     },
+    /// The plan to split this Project into teams, and what it would do.
+    SplitPlan {},
+    /// Write or change that plan. Only a person applies it.
+    ProposeSplit {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        teams: Vec<PlannedTeam>,
+        /// A JSON file in the workspace that holds the teams instead.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        /// The revision this changes; none for a first plan.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<i64>,
+    },
+    /// The plan to hand work to another Project, and what it would do.
+    TransferPlan {},
+    /// Write or change that plan. Only a person applies it.
+    ProposeTransfer {
+        plan: PlannedTransfer,
+        /// The revision this changes; none for a first plan.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<i64>,
+    },
 }
 
 impl ToolCall {
@@ -343,10 +440,12 @@ impl ToolCall {
             ToolCall::Relaunch { .. } => "relaunch",
             ToolCall::Cancel { .. } => "cancel",
             ToolCall::Clear { .. } => "clear",
+            ToolCall::RemovePullRequest { .. } => "remove_pull_request",
             ToolCall::AskUser { .. } => "ask_user",
             ToolCall::WithdrawDecision { .. } => "withdraw_decision",
             ToolCall::TellUser { .. } => "tell_user",
             ToolCall::Remember { .. } => "remember",
+            ToolCall::Recall { .. } => "recall",
             ToolCall::ReviseMemory { .. } => "revise_memory",
             ToolCall::ForgetMemory { .. } => "forget_memory",
             ToolCall::MemoryProposals { .. } => "memory_proposals",
@@ -368,6 +467,10 @@ impl ToolCall {
             ToolCall::GroupMemory { .. } => "group_memory",
             ToolCall::SendToTeam { .. } => "send_to_team",
             ToolCall::Handoff { .. } => "handoff",
+            ToolCall::SplitPlan {} => "split_plan",
+            ToolCall::ProposeSplit { .. } => "propose_split",
+            ToolCall::TransferPlan {} => "transfer_plan",
+            ToolCall::ProposeTransfer { .. } => "propose_transfer",
         }
     }
 
@@ -381,6 +484,7 @@ impl ToolCall {
                 | ToolCall::Task { .. }
                 | ToolCall::Screen { .. }
                 | ToolCall::LoadSkill { .. }
+                | ToolCall::Recall { .. }
                 | ToolCall::MemoryProposals { .. }
                 | ToolCall::Artifacts { .. }
                 | ToolCall::ReadArtifact { .. }
@@ -389,6 +493,8 @@ impl ToolCall {
                 | ToolCall::Issue { .. }
                 | ToolCall::Group {}
                 | ToolCall::GroupMemory { .. }
+                | ToolCall::SplitPlan {}
+                | ToolCall::TransferPlan {}
         )
     }
 
@@ -555,20 +661,34 @@ impl ToolCall {
                 blank("reason", reason)
             }
             ToolCall::TellUser { .. } => Err(TELL_USER_RETIRED.into()),
-            ToolCall::Remember { fact } => blank("fact", fact),
+            ToolCall::Remember { fact, replaces } => {
+                blank("fact", fact)?;
+                replaceable(replaces)
+            }
+            ToolCall::Recall { key, query } => match (key, query) {
+                (Some(_), Some(_)) => Err("give `key` or `query`, not both".into()),
+                _ => Ok(()),
+            },
             ToolCall::ReviseMemory { key, text, why } => {
                 blank("key", key)?;
                 blank("text", text)?;
                 blank("why", why)
             }
-            ToolCall::ForgetMemory { key, why } => {
+            ToolCall::ForgetMemory { key, why, moved_to } => {
                 blank("key", key)?;
+                if let Some(doc) = moved_to {
+                    blank("moved_to", doc)?;
+                }
                 blank("why", why)
             }
             ToolCall::MemoryProposals { state } => match state.as_deref() {
                 None | Some("pending") | Some("all") => Ok(()),
                 Some(s) => Err(format!("`state` is pending or all, not {s:?}")),
             },
+            ToolCall::RemovePullRequest { url, reason } => {
+                blank("url", url)?;
+                blank("reason", reason)
+            }
             ToolCall::WithdrawMemory { id, reason } => {
                 blank("id", id)?;
                 blank("reason", reason)
@@ -577,11 +697,16 @@ impl ToolCall {
                 id,
                 verdict,
                 text,
+                replaces,
                 issue,
                 reason,
             } => {
                 blank("id", id)?;
                 blank("reason", reason)?;
+                replaceable(replaces)?;
+                if !replaces.is_empty() && verdict != "endorse" {
+                    return Err("`replaces` goes with `endorse`".into());
+                }
                 match verdict.as_str() {
                     "endorse" => match text {
                         Some(t) => blank("text", t),
@@ -733,8 +858,52 @@ impl ToolCall {
                 blank("title", title)?;
                 priority_ok(*priority)
             }
+            ToolCall::SplitPlan {} | ToolCall::TransferPlan {} => Ok(()),
+            ToolCall::ProposeTransfer { plan, .. } => blank("to", &plan.to),
+            ToolCall::ProposeSplit {
+                teams,
+                path: Some(path),
+                ..
+            } => {
+                if !teams.is_empty() {
+                    return Err("send `teams` or `path`, not both".into());
+                }
+                blank("path", path)
+            }
+            ToolCall::ProposeSplit { teams, .. } => check_teams(teams),
         }
     }
+}
+
+/// A split plan names its teams.
+fn check_teams(teams: &[PlannedTeam]) -> std::result::Result<(), String> {
+    if teams.is_empty() {
+        return Err("`teams` must name at least one team".into());
+    }
+    match teams.iter().any(|t| t.name.trim().is_empty()) {
+        true => Err("`name` must not be empty".into()),
+        false => Ok(()),
+    }
+}
+
+/// The teams in a split plan's file: the list `propose_split` takes as
+/// `teams`, alone or under that key.
+pub fn teams_in(body: &[u8]) -> std::result::Result<Vec<PlannedTeam>, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct File {
+        teams: Vec<PlannedTeam>,
+    }
+    // Which of the two it is comes first, so the error names what is wrong in it.
+    let v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let teams = if v.is_array() {
+        serde_json::from_value(v)
+    } else {
+        serde_json::from_value::<File>(v).map(|f| f.teams)
+    }
+    .map_err(|e| e.to_string())?;
+    check_teams(&teams)?;
+    Ok(teams)
 }
 
 /// The lists `issues` can show.
@@ -761,6 +930,27 @@ fn priority_ok(p: Option<u8>) -> std::result::Result<(), String> {
         Some(n) if n > 4 => Err("`priority` is 0 (highest) to 4".into()),
         _ => Ok(()),
     }
+}
+
+/// `keys` can be memories another takes the place of: the user's standing
+/// rules change only with the decisions behind them.
+fn replaceable(keys: &[String]) -> Result<(), String> {
+    for k in keys {
+        let key = k.trim();
+        if key.is_empty()
+            || key.len() > 200
+            || key.starts_with('-')
+            || key.chars().any(char::is_control)
+        {
+            return Err(format!("`replaces`: {k:?} is not a memory key"));
+        }
+        if key.starts_with("quark-rule-") {
+            return Err(format!(
+                "`{key}` is a standing rule the user set: nothing takes its place but their new answer"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Why `start_task` refuses an `agent`, and what to do instead.
@@ -874,14 +1064,15 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "rule": rule_schema(),
                     "agent": agent_schema(),
                     "user_named": {"type": "boolean", "description": "The user named `agent` for this task. Required with `agent`."},
-                    "issue": text("The issue this task does, by its id (`quark-e1c`). Quark claims it when the task starts, closes it when the task's work lands, and opens it again if the task is cancelled; do not update or close it yourself.")
+                    "issue": text("The issue this task does, by its id (`quark-e1c`). Quark claims it when the task starts, closes it when the task's work lands, and opens it again if the task is cancelled; do not update or close it yourself."),
+                    "skill": {"type": "string", "enum": ["create-verification", "maintain-verification"], "description": "A skill of Quark's that the worker follows. `create-verification` writes a repo's verification driver, which launches its app and uses it; `maintain-verification` checks an existing one and fixes it. The brief then only says which app or surface it is for."}
                 }),
                 &["title", "brief"],
             ),
         },
         ToolSpec {
             name: "steer",
-            description: "Send a running worker a message. It is delivered even if the worker is replaced, and waits while a prompt is on the worker's screen (typed text would answer it). A worker reads a message sent while it works only at its next safe point, after the command it is running finishes, which can take minutes; set `interrupt` when the message must change what it is doing now. `task` shows whether the worker reacted; one that leaves a steer unanswered may be stuck: read its screen with `screen`, or relaunch it.",
+            description: "Send a worker a message. It is delivered even if the worker is replaced, and waits while a prompt is on the worker's screen (typed text would answer it). A worker reads a message sent while it works only at its next safe point, after the command it is running finishes, which can take minutes; set `interrupt` when the message must change what it is doing now. A finished task whose worktree is still there gets its worker started again with the message; a cancelled, landed or cleared task, or one with no room for a worker, is refused, and the refusal says what to do instead. `task` shows whether the worker reacted; one that leaves a steer unanswered may be stuck: read its screen with `screen`, or relaunch it.",
             input_schema: object(
                 json!({
                     "task": text("Task id."),
@@ -942,8 +1133,16 @@ pub fn catalog() -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
+            name: "remove_pull_request",
+            description: "Take a stray pull request off its tasks and out of the Project's pull requests: one that does not exist, or that a worker only mentioned and never worked on. Nothing changes on the forge. The tasks it is taken off never pick it up again, and a task in review that waited only on it is done. To abandon a real pull request, close it instead.",
+            input_schema: object(
+                json!({"url": text("The pull request's full URL, as the Project lists it."), "reason": text("Why it is not this Project's work.")}),
+                &["url", "reason"],
+            ),
+        },
+        ToolSpec {
             name: "ask_user",
-            description: "Ask the user something. Every question for the user goes through this tool, one call per question: a design choice, a clarification, a go-ahead, anything destructive, irreversible or security-sensitive, a credential. It files a decision the user answers in the app with one tap. Never ask in your reply text instead. Required: the question standing alone in plain words (never a worker's shorthand or code names), `context`, at least two `options` each with its consequence, `recommended` (one option's label) and `recommended_why`; the app adds \"Something else\" for a written answer. To put a worker's question to the user, set `answers` to its task and key: the decision replaces the worker's question and the user's answer goes straight to the worker. Asking again with the same key, or the same `answers`, rewrites the open decision in place. Without `answers` the answer wakes you.",
+            description: "Ask the user something. Every question for the user goes through this tool, one call per question: a design choice, a clarification, a go-ahead, anything destructive, irreversible or security-sensitive, a credential. It files a decision the user answers in the app with one tap. Never ask in your reply text instead. Required: the question standing alone in plain words (never a worker's shorthand or code names), `context`, at least two `options` each with its consequence, `recommended` (one option's label) and `recommended_why`; the app adds \"Something else\" for a written answer. To put a worker's question to the user, set `answers` to its task and key: the decision replaces the worker's question and the user's answer goes straight to the worker. Asking again with the same key, or the same `answers`, rewrites the open decision in place. Without `answers` the answer wakes you. For a permission question (OpenCode asking before an action), each option must keep an original choice's name at the start of its label — `Allow once`, `Allow always` (only when the original offered it), or `Reject`, always present — so the user's pick is never read as a different choice.",
             input_schema: object(
                 json!({
                     "key": text("Stable key; asking again with it updates the same decision."),
@@ -997,7 +1196,8 @@ pub fn catalog() -> Vec<ToolSpec> {
             input_schema: object(
                 json!({
                     "filter": {"type": "string", "enum": ISSUE_FILTERS, "description": "ready (default), open (everything not closed), in_progress, blocked, closed or all."},
-                    "q": text("Words in the title, description or labels.")
+                    "q": text("Words in the title, description or labels."),
+                    "project": text("Another Project in your group (a team or the program office), by name or id, to list its issues instead: to find the one yours waits for.")
                 }),
                 &[],
             ),
@@ -1005,11 +1205,11 @@ pub fn catalog() -> Vec<ToolSpec> {
         ToolSpec {
             name: "issue",
             description: "One issue in full: description, status, labels, what it waits for and what waits for it, related issues and comments.",
-            input_schema: object(json!({"id": text("The issue's id (quark-e1c).")}), &["id"]),
+            input_schema: object(json!({"id": text("The issue's id (quark-e1c); one in another Project of your group as <project>:<issue>.")}), &["id"]),
         },
         ToolSpec {
             name: "create_issue",
-            description: "File an issue: anything with a done-state (a bug, a follow-up, a cleanup, a leftover resource, unaddressed review comments, an unmet acceptance criterion, work the user asked for that no task covers). It is recorded as yours on the Project owner's behalf. Read `issues` first so you do not file a duplicate.",
+            description: "File an issue: anything with a done-state (a bug, a follow-up, a cleanup, a leftover resource, unaddressed review comments, an unmet acceptance criterion, work the user asked for that no task covers). When it waits for another team's issue, name that in `blocked_by`; saying so in the description does not hold it back. It is recorded as yours on the Project owner's behalf. Read `issues` first so you do not file a duplicate.",
             input_schema: object(
                 json!({
                     "title": text("What needs doing, in a few words."),
@@ -1045,12 +1245,29 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "remember",
-            description: "Propose a durable fact for Project memory, which the user reviews: how something in the Project works, a quirk a later worker would trip on, a preference or standing rule the user stated. Not for work still to do (a bug, follow-up, cleanup or unmet criterion is an issue: `create_issue`), not for a decision's answer (the decision log keeps it), and not for progress or state that will change.",
-            input_schema: object(json!({"fact": text("The fact, standing alone.")}), &["fact"]),
+            description: "Propose a durable fact for Project memory, which the user reviews: how something in the Project works, a quirk a later worker would trip on, a preference or standing rule the user stated. Not for work still to do (a bug, follow-up, cleanup or unmet criterion is an issue: `create_issue`), not for a decision's answer (the decision log keeps it), and not for progress or state that will change. When it says something newer than a memory the Project has, or covers several, name those in `replaces`: once the user accepts, they move to the archive.",
+            input_schema: object(
+                json!({
+                    "fact": text("The fact, standing alone."),
+                    "replaces": {"type": "array", "items": {"type": "string"}, "description": "Keys of the memories it takes the place of."}
+                }),
+                &["fact"],
+            ),
+        },
+        ToolSpec {
+            name: "recall",
+            description: "The Project's memory. `query` finds memories by words, best first, the closest in full; `key` gives one in full; neither lists them all, what counts most now first. Your session started with only some of them: search before you plan, answer or brief a worker on something the Project may already know.",
+            input_schema: object(
+                json!({
+                    "query": text("Words the memory would have, such as `s1b dev deployment`."),
+                    "key": text("One memory's key.")
+                }),
+                &[],
+            ),
         },
         ToolSpec {
             name: "revise_memory",
-            description: "Propose replacing a Project memory's text, which the user reviews: when it went stale, was wrong, or duplicates another (revise one to say both, then forget the other). Name it by its key from `bd memories`. A `quark-rule-…` memory is the user's standing rule: change it only when the user asked.",
+            description: "Propose replacing a Project memory's text, which the user reviews: when it went stale, was wrong, or to keep its key. When a new fact takes the place of one or more memories, `remember` it with `replaces` instead. Name it by its key from `recall`. A `quark-rule-…` memory is the user's standing rule: change it only when the user asked.",
             input_schema: object(
                 json!({
                     "key": text("The memory's key."),
@@ -1076,6 +1293,7 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "id": text("The proposal's id (mpr_…)."),
                     "verdict": {"type": "string", "enum": ["endorse", "file", "drop"]},
                     "text": text("endorse only: the text to send on instead of the worker's."),
+                    "replaces": {"type": "array", "items": {"type": "string"}, "description": "endorse only: keys of the memories it takes the place of, which move to the archive once the user accepts."},
                     "issue": text("file only: the issue's id from `create_issue`."),
                     "reason": text("Why, in one line.")
                 }),
@@ -1092,11 +1310,12 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "forget_memory",
-            description: "Propose removing a Project memory, which the user reviews: it is no longer true, it was work rather than a fact (file the issue too), or another memory already says it. Name it by its key from `bd memories`. A `quark-rule-…` memory is the user's standing rule: forget it only when the user asked.",
+            description: "Propose removing a Project memory, which the user reviews: it is no longer true, it was work rather than a fact (file the issue too), or another memory already says it. Name it by its key from `recall`. A `quark-rule-…` memory is the user's standing rule: forget it only when the user asked.",
             input_schema: object(
                 json!({
                     "key": text("The memory's key."),
-                    "why": text("One line on why, for the user's review.")
+                    "why": text("One line on why, for the user's review."),
+                    "moved_to": text("The doc that says it now, when a merged pull request moved it there.")
                 }),
                 &["key", "why"],
             ),
@@ -1180,7 +1399,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "report_status",
-            description: "Tell the parent Project's coordinator how this team stands, in a few lines: what landed, what is next, what waits on another team. Send it when something the other teams depend on changes, not after every task.",
+            description: "Tell the parent Project's coordinator how this team stands, in a few lines: what landed, what is next, what waits on another team. Send it when something the other teams depend on changes, not after every task. Link the issues that wait on another team first (`update_issue`, `blocked_by`).",
             input_schema: object(json!({"text": text("The status, a few lines.")}), &["text"]),
         },
         ToolSpec {
@@ -1190,7 +1409,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "send_to_team",
-            description: "For a program office: send one of your teams' coordinators a message (see `group` for the teams). Use it to pass on a cross-team answer, a change of plan, or what another team needs from it. It arrives as a note in that coordinator's inbox.",
+            description: "For a program office: send one of your teams' coordinators a message (see `group` for the teams). Use it to pass on a cross-team answer, a change of plan, or what another team needs from it. It wakes that coordinator at once, and an answer comes back as its status report. `group` shows which teams have not reported since your last message. When the user asks for a status again, message those teams again rather than waiting on the earlier message.",
             input_schema: object(
                 json!({"team": text("The team Project's id or name."), "text": text("The message.")}),
                 &["team", "text"],
@@ -1209,6 +1428,65 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "labels": {"type": "array", "items": text("A label.")}
                 }),
                 &["team", "title", "description"],
+            ),
+        },
+        ToolSpec {
+            name: "split_plan",
+            description: "The plan to split this Project into teams, when there is one: what each team takes, what stays, the dependencies that become links between Projects, what stands in the way, and the whole plan as `propose_split` takes it. The user can change the plan too, so read it before you revise it.",
+            input_schema: object(json!({}), &[]),
+        },
+        ToolSpec {
+            name: "propose_split",
+            description: "Write or revise the plan to split this Project into team Projects, when the user asks for one. This Project becomes their program office and keeps whatever no team takes, its decisions included. This is the only plan Quark can apply: a document, a decision or files in your workspace are not one, so do not ask the user to approve those instead. The plan replaces the last one whole, and is checked: each issue, memory and library file goes to one team at most. Nothing changes until the user applies it on the plan's review screen, which you cannot do. Leave memories that every team needs here: teams read the program office's memory.",
+            input_schema: object(
+                json!({
+                    "teams": {
+                        "type": "array",
+                        "items": object(
+                            json!({
+                                "name": text("The team Project's name."),
+                                "goal": text("What the team is for; this Project's goal when left out."),
+                                "repos": {"type": "array", "items": text("A repo's name."), "description": "The repos it works in; all of them when left out."},
+                                "issues": {"type": "array", "items": text("An issue id."), "description": "Issues it takes, by id."},
+                                "labels": {"type": "array", "items": text("A label."), "description": "It also takes every issue with one of these labels."},
+                                "memories": {"type": "array", "items": text("A memory's key.")},
+                                "artifacts": {"type": "array", "items": text("A library file's id or slug.")},
+                                "instructions": text("Its instructions.md, in place of this Project's.")
+                            }),
+                            &["name"],
+                        )
+                    },
+                    "path": text("In place of `teams`, when the lists are long: a JSON file in your workspace that holds the same `teams` list, such as one a script wrote."),
+                    "revision": {"type": "integer", "description": "The revision you are changing, from `split_plan`. Leave it out for a first plan."}
+                }),
+                &[],
+            ),
+        },
+        ToolSpec {
+            name: "transfer_plan",
+            description: "The plan to hand work from this Project to another one, or to merge this Project into it, when there is one: what goes, what stands in the way, and the whole plan as `propose_transfer` takes it. The user can change the plan too, so read it before you revise it.",
+            input_schema: object(json!({}), &[]),
+        },
+        ToolSpec {
+            name: "propose_transfer",
+            description: "Write or revise the plan to hand chosen issues, memories, answered decisions or library files from this Project to another that exists, or with `merge` to fold this whole Project into it, when the user asks. To file one new issue with a team use `handoff` instead. Issues keep their ids, history and dependencies. The plan replaces the last one whole. Nothing changes until the user applies it, which you cannot do.",
+            input_schema: object(
+                json!({
+                    "plan": object(
+                        json!({
+                            "to": text("The Project that takes it, by id or name."),
+                            "merge": {"type": "boolean", "description": "Hand over everything and archive this Project. Leave out the lists."},
+                            "issues": {"type": "array", "items": text("An issue id.")},
+                            "labels": {"type": "array", "items": text("A label."), "description": "Also every issue with one of these labels."},
+                            "memories": {"type": "array", "items": text("A memory's key.")},
+                            "decisions": {"type": "array", "items": text("A decision's number, such as D-3."), "description": "Answered decisions to copy; this Project's log stays whole."},
+                            "artifacts": {"type": "array", "items": text("A library file's id or slug.")}
+                        }),
+                        &["to"],
+                    ),
+                    "revision": {"type": "integer", "description": "The revision you are changing, from `transfer_plan`. Leave it out for a first plan."}
+                }),
+                &["plan"],
             ),
         },
         ToolSpec {
@@ -1273,7 +1551,8 @@ mod tests {
     fn every_listed_tool_parses_and_round_trips() {
         let args = |name: &str| match name {
             "start_task" => {
-                json!({"title": "t", "brief": "b", "rule": "rule_1", "issue": "quark-e1c"})
+                json!({"title": "t", "brief": "b", "rule": "rule_1", "issue": "quark-e1c",
+                       "skill": "create-verification"})
             }
             "steer" => json!({"task": "t1", "text": "x"}),
             "answer" => json!({"task": "t1", "key": "k", "answer": "a"}),
@@ -1281,6 +1560,9 @@ mod tests {
             "relaunch" => json!({"task": "t1", "note": "n"}),
             "cancel" => json!({"task": "t1", "reason": "r"}),
             "clear" => json!({"task": "t1", "reason": "r", "discard": true}),
+            "remove_pull_request" => {
+                json!({"url": "https://github.com/o/r/pull/226", "reason": "another repo's"})
+            }
             "ask_user" => json!({
                 "key": "k", "question": "q", "context": "c",
                 "options": ["a", {"label": "b", "consequence": "c"}],
@@ -1288,7 +1570,8 @@ mod tests {
                 "answers": {"task": "t1", "key": "schema"}
             }),
             "withdraw_decision" => json!({"number": 3, "reason": "covered by D-4"}),
-            "remember" => json!({"fact": "f"}),
+            "remember" => json!({"fact": "f", "replaces": ["k"]}),
+            "recall" => json!({"query": "dev stack"}),
             "revise_memory" => json!({"key": "k", "text": "t", "why": "w"}),
             "forget_memory" => json!({"key": "k", "why": "w"}),
             "memory_proposals" => json!({"state": "all"}),
@@ -1310,7 +1593,17 @@ mod tests {
             "handoff" => {
                 json!({"team": "prj_1", "title": "Own the gateway routes", "description": "Per D-3.", "type": "task", "priority": 1, "labels": ["gateway"]})
             }
-            "issues" => json!({"filter": "blocked", "q": "login"}),
+            "split_plan" => json!({}),
+            "propose_split" => json!({
+                "teams": [{"name": "Engine", "repos": ["engine"], "labels": ["engine"], "memories": ["port"]}],
+                "revision": 1
+            }),
+            "transfer_plan" => json!({}),
+            "propose_transfer" => json!({
+                "plan": {"to": "Lake", "issues": ["quark-e1c"], "labels": ["lake"], "decisions": ["D-3"]},
+                "revision": 1
+            }),
+            "issues" => json!({"filter": "blocked", "q": "login", "project": "Engine"}),
             "issue" => json!({"id": "quark-e1c"}),
             "create_issue" => {
                 json!({"title": "Fix login", "type": "bug", "priority": 1, "labels": ["ui"], "blocked_by": ["quark-a1"], "parent": "quark-9b8"})
@@ -1336,6 +1629,24 @@ mod tests {
         let bad = |name: &str, args: Value| ToolCall::parse(name, &args).unwrap_err();
         assert!(bad("issues", json!({"filter": "mine"})).contains("filter"));
         assert!(bad("issue", json!({"id": "e1c"})).contains("issue id"));
+        assert!(bad("propose_split", json!({"teams": []})).contains("at least one"));
+        assert!(bad("propose_split", json!({"teams": [{"name": " "}]})).contains("name"));
+        assert!(bad("propose_split", json!({})).contains("at least one"));
+        assert!(bad(
+            "propose_split",
+            json!({"path": "a.json", "teams": [{"name": "Lake"}]})
+        )
+        .contains("not both"));
+        assert_eq!(teams_in(br#"[{"name": "Lake"}]"#).unwrap()[0].name, "Lake");
+        assert_eq!(
+            teams_in(br#"{"teams": [{"name": "Lake"}]}"#).unwrap().len(),
+            1
+        );
+        assert!(teams_in(br#"[{"name": "Lake", "tasks": []}]"#)
+            .unwrap_err()
+            .contains("tasks"));
+        assert!(teams_in(b"[]").unwrap_err().contains("at least one"));
+        assert!(bad("propose_transfer", json!({"plan": {"to": " "}})).contains("to"));
         assert!(bad("create_issue", json!({"title": " "})).contains("title"));
         assert!(bad("create_issue", json!({"title": "t", "priority": 7})).contains("priority"));
         assert!(bad("update_issue", json!({"id": "qk-1"})).contains("what to change"));

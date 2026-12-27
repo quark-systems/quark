@@ -11,7 +11,13 @@ their own machine.
 | `ghcr.io/quark-systems/quark/github-credential-provider` | `deploy/k8s/services/github-credential-provider` | pod |
 | `ghcr.io/quark-systems/quark/workspace` | `deploy/k8s/images/base`, target `base` | Cluster actors (core, worker hosts) |
 
-## What CI does, per commit on `main`, `hotfix/*` and `v*` tags
+## What CI does
+
+Main is built once a night (03:17 UTC), plus `hotfix/*` branches, `v*` tags and hand-started runs -- not on every
+push to `main`. The nightly run first checks whether main's newest commit already has `sha-<commit>` images for
+all four; if it does, it does not build. Tag, hotfix and hand-started runs always build. A hand run builds the
+newest commit of the branch it is started on; there is no input for an older commit, because cosign's identity
+and the SLSA provenance are bound to the run's ref and sha, not to a checked-out commit.
 
 1. **Build** each image natively on `linux/amd64` and `linux/arm64` runners with buildx. Its Quark source is the
    commit itself (`git archive`, without `deploy/k8s`, plus `.quark-build` from `git describe`), like
@@ -24,7 +30,7 @@ their own machine.
 5. **Attest** its SLSA build provenance and a CycloneDX SBOM as GitHub artifact attestations, pushed beside the image.
    Check them with `gh attestation verify oci://ghcr.io/quark-systems/quark/<image>@<digest> -R quark-systems/quark`.
 
-Pull requests that touch an image's sources build it without pushing. Base images and Actions are pinned by digest
+Base images and Actions are pinned by digest
 and commit sha. Dependabot (`.github/dependabot.yml`) keeps them current, and tools inside the workspace image are
 pinned in `images/base`. Every workflow runs with least-privilege `permissions:`. Only the `publish` job can request
 an OIDC token or write packages and attestations.
@@ -33,8 +39,11 @@ an OIDC token or write packages and attestations.
 
 `deploy`, or `images` on its own, for the checked-out commit (a clean commit on `origin/main`, or `--hotfix`):
 
-1. Waits for CI to publish `sha-<commit>` for all four images, for up to 3 hours. It stops at once if the run
-   failed, or if the commit has no run.
+1. Waits for CI to publish `sha-<commit>` for all four images, for up to 3 hours. It stops at once if the commit
+   has no Images run (main is only built once a night, so most commits have none yet) or if its run finished
+   without publishing: start the Images workflow by hand on `main` and wait about 20 minutes (it builds main's
+   newest commit, so it only helps while this commit is still the tip), or deploy the newest commit that
+   already has images.
 2. Checks each image's signature with `cosign verify`. The signer must be
    `https://github.com/quark-systems/quark/.github/workflows/images.yml@refs/heads/main` or `@refs/tags/v*`. With
    `--hotfix`, a `hotfix/*` branch is also accepted. Anything else stops the deploy.

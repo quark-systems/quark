@@ -37,6 +37,81 @@ pub struct DispatchRecord {
     pub recorded_at: String,
 }
 
+/// What holds dispatch back, and how many tasks waited for a worker lately.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct DispatchQueue {
+    /// Dispatch is paused for every Project.
+    pub paused: bool,
+    /// The most workers this machine runs at once, across every
+    /// Project; absent is no machine limit.
+    #[serde(default)]
+    pub machine_max_workers: Option<u32>,
+    /// Why new workers wait on machine overload, if they do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_hold: Option<String>,
+    /// Every Project with controls of its own.
+    pub projects: Vec<ProjectQueue>,
+    /// The most tasks waiting for a worker in each step of the last 6
+    /// hours, oldest first.
+    pub backlog: Vec<BacklogPoint>,
+}
+
+/// One Project's dispatch controls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ProjectQueue {
+    pub project_id: String,
+    pub paused: bool,
+    /// The most workers it runs at once; absent leaves it to the hosts.
+    pub max_workers: Option<u32>,
+}
+
+/// How many tasks waited for a worker during one step of time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct BacklogPoint {
+    /// The step's start (RFC 3339 UTC).
+    pub at: String,
+    pub waiting: u32,
+}
+
+/// Hold dispatch back, or let it go on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct QueueControls {
+    /// No new worker starts while this is on; running workers carry on.
+    pub paused: bool,
+    /// The most workers the Project runs at once, at least 1.
+    /// Absent leaves the stored limit unchanged; `null` clears it.
+    /// Not allowed for every Project together.
+    #[serde(
+        default,
+        deserialize_with = "present_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_workers: Option<Option<u32>>,
+    /// The most workers this machine runs at once, across every
+    /// Project, at least 1. Absent leaves the stored limit
+    /// unchanged; `null` clears it. Only allowed for every Project
+    /// together.
+    #[serde(
+        default,
+        deserialize_with = "present_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub machine_max_workers: Option<Option<u32>>,
+}
+
+/// Deserializes a present `Option<Option<T>>` field: the outer
+/// `Some` means the key was in the request, so a JSON `null`
+/// (`Some(None)`, clear the limit) stays distinct from an absent
+/// key (serde's `default`, keep the stored limit). Plain
+/// `#[serde(default)]` would read `null` as the outer `None`.
+fn present_option<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchTrigger {
@@ -99,6 +174,10 @@ pub struct DispatchResolution {
     pub reason: Option<String>,
     /// Further notes from the resolution, such as an unranked candidate.
     pub notes: Vec<String>,
+    /// How the chosen candidate was picked, e.g. which earlier candidates
+    /// were passed over and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<String>,
     /// The resolution's output as the engine printed it, kept for scoring.
     pub output: Option<String>,
 }
@@ -409,4 +488,36 @@ pub struct HarnessDefault {
 pub struct HarnessDefaults {
     /// One per harness that has a default, by harness id.
     pub defaults: Vec<HarnessDefault>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_controls_distinguish_absent_null_and_value() {
+        let absent: QueueControls = serde_json::from_str(r#"{"paused":true}"#).unwrap();
+        assert_eq!(absent.max_workers, None);
+        assert_eq!(absent.machine_max_workers, None);
+        let cleared: QueueControls = serde_json::from_str(
+            r#"{"paused":true,"max_workers":null,"machine_max_workers":null}"#,
+        )
+        .unwrap();
+        assert_eq!(cleared.max_workers, Some(None));
+        assert_eq!(cleared.machine_max_workers, Some(None));
+        let set: QueueControls =
+            serde_json::from_str(r#"{"paused":false,"max_workers":3,"machine_max_workers":2}"#)
+                .unwrap();
+        assert_eq!(set.max_workers, Some(Some(3)));
+        assert_eq!(set.machine_max_workers, Some(Some(2)));
+        // Serialization round-trips the distinction.
+        assert_eq!(
+            serde_json::to_string(&cleared).unwrap(),
+            r#"{"paused":true,"max_workers":null,"machine_max_workers":null}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&QueueControls::default()).unwrap(),
+            r#"{"paused":false}"#
+        );
+    }
 }

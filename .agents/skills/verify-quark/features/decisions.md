@@ -12,7 +12,7 @@ A user sees every open decision across Projects, oldest first, answers one from 
 
 ## How to get to it (user POV)
 
-- Choose `Decisions` in the sidebar (route `#/inbox`); its badge is the open count.
+- Choose `All decisions` on All projects, or `Decision log` in the inbox (route `#/decisions`); its badge is the open count.
 - Press `Ctrl+P` and type part of the question.
 - From the Project board, a task waiting on a decision.
 
@@ -23,7 +23,7 @@ Preconditions:
 - Mock: `$Q launch --daemon mock`; two open decisions, the older one `Keep the full answer history per decision` on the task `Decision records carry who answered`.
 - Real: `$Q launch --engine native --harness fake` and a ready Project with an open worker decision (a worker sent `QV-STATUS needs-decision [key=k]: ...`, as `bin/journey-native` does); `$Q api GET /v1/decisions` lists it.
 
-- **Open the inbox.** Run `$Q browser open "#/inbox"`. `$Q browser text --testid inbox-count` prints `2` (mock) and `$Q browser count --testid decision-log-row` matches. Save `decisions/01-open.png`.
+- **Open the inbox.** Run `$Q browser open "#/decisions"`. `$Q browser text --testid inbox-count` prints `2` (mock) and `$Q browser count --testid decision-log-row` matches. Save `decisions/01-open.png`.
 - **Answer from the keyboard.** Run `$Q browser click --testid decision-log-row --has-text "answer history"`, `$Q browser wait --testid decision-detail --contains "answer history"`, `$Q browser press r` (focuses the `Answer` box when the decision has no options; pick `Something else` first when it has), `$Q browser fill --label Answer --exact --value "Only the latest answer."` and `$Q browser press Control+Enter --label Answer --exact`. The count drops by one.
 - **See who answered.** Run `$Q browser press a`, `$Q browser click --testid decision-log-row --has-text "answer history"` and `$Q browser wait --testid decision-answer --contains "Only the latest answer."`. Save `decisions/02-answered.png`.
 - **Side effects.** Run `$Q capture decisions/api -- $Q api GET /v1/decisions`: the decision carries the answer and `answered_by` (`local` from the app); `$Q events --for 1` shows `decision.answered`. With the native engine, the event log records `task.transition` `decision_answered`.

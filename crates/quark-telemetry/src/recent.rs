@@ -13,16 +13,18 @@ const KEEP: usize = 500;
 
 pub(crate) fn append(dir: &Path, event: &TelemetryEvent) {
     let path = dir.join(FILE);
-    let Ok(line) = serde_json::to_string(event) else {
+    let Ok(mut line) = serde_json::to_string(event) else {
         return;
     };
+    // One write for the line and its end: written apart, two events recorded
+    // at once run together on one line and neither can be read.
+    line.push('\n');
     let write = || -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)?;
-        writeln!(f, "{line}")?;
-        Ok(())
+        f.write_all(line.as_bytes())
     };
     if let Err(e) = write() {
         tracing::debug!(error = %e, "telemetry: recording an event");
@@ -53,4 +55,34 @@ pub fn read_recent(home: &Path, limit: usize) -> Vec<TelemetryEvent> {
         .collect();
     let skip = all.len().saturating_sub(limit);
     all.into_iter().skip(skip).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_recorded_at_once_are_all_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("telemetry");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..50 {
+                        append(
+                            &dir,
+                            &TelemetryEvent {
+                                event: "e".into(),
+                                at: String::new(),
+                                properties: Default::default(),
+                                sent: false,
+                            },
+                        );
+                    }
+                });
+            }
+        });
+        assert_eq!(read_recent(home.path(), 1000).len(), 400);
+    }
 }

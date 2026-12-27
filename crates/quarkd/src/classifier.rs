@@ -95,24 +95,18 @@ pub struct KeychainRef {
 }
 
 impl KeychainRef {
-    /// A service starts with a letter or digit and continues with letters,
-    /// digits, `.`, `_`, `/`, `@` or `-`, as the engine accepts it. Never
-    /// echoes `s`, which may be a key someone pasted inline.
+    /// The shared namespace rule (`quark_dispatch::rules`): only
+    /// `quark/classifier` and names under it, plus, on macOS, a service
+    /// the user made themselves. Never echoes `s`, which may be a key
+    /// someone pasted inline.
     pub fn parse(s: &str) -> Result<Self, String> {
-        let service = s.strip_prefix(KEYCHAIN_PREFIX).unwrap_or("");
-        let named = service.starts_with(|c: char| c.is_ascii_alphanumeric())
-            && service
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._/@-".contains(c));
-        if !named {
-            return Err(
-                "credential must be a keychain reference such as keychain:quark/classifier, \
-                 never an inline key"
-                    .into(),
-            );
+        if let Some(e) =
+            quark_dispatch::rules::classifier_credential_error(s, cfg!(target_os = "macos"))
+        {
+            return Err(e);
         }
         Ok(Self {
-            service: service.into(),
+            service: s.strip_prefix(KEYCHAIN_PREFIX).unwrap().into(),
         })
     }
 }
@@ -392,13 +386,25 @@ mod tests {
     fn credentials_are_keychain_references_only() {
         for (reference, service) in [
             ("keychain:quark/classifier", "quark/classifier"),
-            ("keychain:quark", "quark"),
-            ("keychain:ai.typesafe_key@work-1", "ai.typesafe_key@work-1"),
+            ("keychain:quark/classifier/work", "quark/classifier/work"),
         ] {
             let r = KeychainRef::parse(reference).unwrap();
             assert_eq!(r.service, service);
             assert_eq!(r.to_string(), reference);
         }
+        // Quark's own other names are refused wherever a block is read;
+        // on Linux a user-made service is refused too (macOS keeps it).
+        for refused in [
+            "keychain:quark/accounts/default-kiro",
+            "keychain:quark/projects/p1/github-token",
+            "keychain:quark/classifier-x",
+            "keychain:quark/classifier/../accounts/x",
+        ] {
+            let err = parse(&format!("credential: \"{refused}\"")).unwrap_err();
+            assert!(err.contains("quark/classifier"), "{refused}: {err}");
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(KeychainRef::parse("keychain:ai.typesafe_key@work-1").is_err());
         for inline in [
             "sk-live-abc123",
             "keychain:",

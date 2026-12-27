@@ -127,7 +127,8 @@ impl Default for Models {
 /// Launch command. `{model}`, `{effort}`, `{prompt}`, `{prompt_file}` and
 /// `{cwd}` are substituted anywhere inside an argument; an argument whose
 /// placeholder has no value is dropped. `optional` flags go just before the
-/// first argument carrying `{prompt}` or `{prompt_file}`, else at the end.
+/// first argument carrying `{prompt}` or `{prompt_file}` (before the flag in
+/// front of it, whose value it may be), else at the end.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Launch {
@@ -143,6 +144,19 @@ pub struct Launch {
     /// the agent is ready).
     #[serde(default = "default_prompt_via")]
     pub prompt_via: String,
+    /// How a brief that starts with a dash is kept from being read as an
+    /// option when it goes out as a standalone `{prompt}` argument: the
+    /// string `"separator"` puts `--` in front of it (only for an agent
+    /// whose parser was confirmed to treat `--` as end-of-options), or
+    /// any other string is put on a neutral first line above the brief,
+    /// so the argument no longer starts with a dash. Optional: a
+    /// manifest that omits it (for example one a person wrote before the
+    /// field existed) gets the neutral first line `Task:`, which is safe
+    /// for any parser. Flag-embedded (`--prompt={prompt}`) and pasted
+    /// briefs need none. The built-in manifests all set it; a test
+    /// enforces that, so a built-in never relies on the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash_prompt: Option<String>,
     /// Arguments added to continue the agent's latest conversation in its
     /// working directory, such as Claude Code's `["--continue"]`; empty
     /// when the harness cannot.
@@ -155,10 +169,23 @@ pub struct Launch {
     /// in `argv`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resume_argv: Vec<String>,
+    /// The id Quark gives the agent's new conversation, with `{uuid}` for a
+    /// fresh random part, for a harness that takes one (`{agent_session}` in
+    /// `argv` or `optional`). Quark then knows which conversation is the
+    /// worker's from the start (OpenCode's `ses_{uuid}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// Questions the harness asks on start that the engine answers before
     /// typing anything in.
     #[serde(default)]
     pub dialogs: Vec<Dialog>,
+    /// A short first message for a worker of a harness that takes its brief
+    /// on the command line but only offers a model its MCP tools from the
+    /// second turn on (the Antigravity CLI). A worker that gets Quark's
+    /// tools starts on this message instead, and the brief is typed in once
+    /// that turn is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_up: Option<String>,
     /// Press Enter once more this many milliseconds after typing the
     /// brief or a steering message, for a harness that can leave a pasted
     /// message unsent. Enter on an empty composer does nothing.
@@ -203,6 +230,12 @@ impl Launch {
     /// Whether the harness can continue a conversation it logged.
     pub fn can_resume(&self) -> bool {
         !self.resume.is_empty() || !self.resume_argv.is_empty()
+    }
+
+    /// A fresh id for the agent's conversation, when the harness takes one.
+    pub fn new_session_id(&self) -> Option<String> {
+        let uuid = uuid::Uuid::now_v7().simple().to_string();
+        Some(self.session_id.as_ref()?.replace("{uuid}", &uuid))
     }
 }
 
@@ -307,6 +340,17 @@ pub struct TurnSignals {
     /// those.
     #[serde(default)]
     pub stall_patterns: Vec<String>,
+    /// Screen text that means the launch itself was refused, such as an
+    /// OpenCode model with no variant for the effort a rule named
+    /// (`Variant unavailable for genesis/glimmer: low`). Carrying on does
+    /// not help, and neither does asking again: the worker is marked
+    /// unhealthy and its task blocked at once, with the line as the reason.
+    ///
+    /// Left out when empty: a worker host's relay can be a release behind
+    /// quarkd, and refuses a manifest with a field it doesn't know. The same
+    /// goes for any field added here later.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fatal_patterns: Vec<String>,
 }
 
 /// Where the session log lives.
@@ -395,6 +439,12 @@ impl HarnessManifest {
         {
             return bad("launch.prompt_via is argv but no argument has {prompt}".into());
         }
+        if let Some(id) = &self.launch.session_id {
+            let mut args = (self.launch.argv.iter()).chain(self.launch.optional.iter().flatten());
+            if !id.contains("{uuid}") || !args.any(|a| a.contains("{agent_session}")) {
+                return bad("launch.session_id needs {uuid}, and {agent_session} in argv".into());
+            }
+        }
         if let Some(a) = &self.account {
             if a.team_env.is_some() && a.key_env.is_none() {
                 return bad("account.team_env needs account.key_env".into());
@@ -462,12 +512,39 @@ mod tests {
     }
 
     #[test]
+    fn an_older_relay_can_read_a_manifest_that_names_no_fatal_patterns() {
+        let mut m = claude();
+        let signals =
+            |m: &HarnessManifest| serde_json::to_value(m).unwrap()["turn_signals"].clone();
+        assert!(signals(&m).get("fatal_patterns").is_none());
+        m.turn_signals.fatal_patterns = vec!["Variant unavailable".into()];
+        assert_eq!(signals(&m)["fatal_patterns"][0], "Variant unavailable");
+    }
+
+    #[test]
     fn parses_with_defaults_and_validates() {
         let m = claude();
         assert_eq!(m.models.selection, "free_form");
         assert_eq!(m.launch.prompt_via, "paste");
         assert_eq!(m.transcript.as_ref().unwrap().key, "cwd-slug");
         m.validate().unwrap();
+    }
+
+    #[test]
+    fn each_new_conversation_gets_its_own_id() {
+        let mut m = claude();
+        assert_eq!(m.launch.new_session_id(), None);
+        m.launch.session_id = Some("ses_{uuid}".into());
+        assert!(m.validate().is_err(), "nothing hands the id to the agent");
+        (m.launch.optional).push(vec!["--session".into(), "{agent_session}".into()]);
+        m.validate().unwrap();
+        let ids = [(); 2].map(|()| m.launch.new_session_id().unwrap());
+        assert!(ids
+            .iter()
+            .all(|id| id.starts_with("ses_") && id.len() == 36));
+        assert_ne!(ids[0], ids[1]);
+        m.launch.session_id = Some("ses_same".into());
+        assert!(m.validate().is_err());
     }
 
     #[test]

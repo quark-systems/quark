@@ -10,6 +10,335 @@ page lists every merged pull request.
 
 ### Added
 
+- On a Quark Cluster, worker hosts can keep their files on disks of their own (`worker_host_disk_gib`), so clones, builds and
+  conversations outlive a crash. A host from before is replaced once it is idle with nothing on it that is only there.
+- Agent sidecar on Quark Clusters: a deployment can run a daemon of its own beside the agents in every Cluster actor.
+  Quark Cloud deployed with `QUARK_CONTROL_AGENT_SIDECAR_CONFIG` (its settings) and optionally
+  `QUARK_CONTROL_AGENT_SIDECAR_AGENT_ENV` (every agent's variables) serves them to Clusters' cores at
+  `GET /v1/data-planes/{dp}/agent-sidecar` with the runtime owner's ids. The core writes
+  `/tmp/quark-agent-sidecar/config.env` on itself and on every worker host, with each actor's own
+  `AGENT_SIDECAR_RUNTIME_ID` (the same across cold boots), keeps it current, writes it again after a cold boot, and
+  gives every worker and coordinator it starts the variables. On EKS, `scripts/eks.py` reads the
+  instance's `agent-sidecar.env` (beside the binary's install keys) and secrets in Secrets Manager
+  (`agent-sidecar-secrets`). Unset, nothing changes.
+  See [Agent sidecar](docs/configuration/agent-sidecar.md).
+
+### Fixed
+
+- Workers start again on a worker host that is still on an older release than the rest of the runtime, as when its upgrade failed. Every start there failed with "unknown field `fatal_patterns`". OpenCode workers still need the host upgraded.
+
+## 0.5.0-beta.4
+
+### Added
+
+- A pull request whose automatic merge is waiting now says so in the PR list and on its page, with what waits and since when.
+- A pull request whose automatic merge waits only because its base branch is failing is tried again by itself once the base passes.
+- Quark Cloud's container images are now built once a night for `main` (plus `v*` releases, `hotfix/**` branches
+  and hand-started runs) instead of on every push. Deploying a commit of `main` that has no images yet now
+  stops at once and says to start the Images workflow by hand on `main` (about 20 minutes) or deploy the
+  newest commit that already has images.
+- New workers wait when this machine is overloaded: on Linux, memory and disk stall pressure (`/proc/pressure`) and free memory hold new placements until the pressure eases, and the waiting task and system health say why and that it will start by itself. **Start anyway** in Dispatch lifts the hold for 15 minutes. A machine-wide **Workers at once** limit, across every project, sits beside the per-project one.
+- Quark now says when the previous run was killed for memory (systemd's `oom-kill`, recorded by the service's `ExecStopPost` before a restart) or stopped unexpectedly, and which workers were restarted. Clean restarts and updates are not reported as crashes. The notice can be dismissed and ends by itself after a day.
+- A per-Project **Re-check before a merge** setting: with **Only when main changed the same files**, a finished pull request whose base has moved on merges on the checks it already passed when main changed no file it changes, instead of always being brought up to date and checked again. `CHANGELOG.md` (and any file left out in the setting) does not count as the same file when it merges cleanly. `Always` stays the default.
+- Groundwork for the iPhone and iPad app: a message or an answer sent again after a lost connection arrives once, and one
+  sent to a sleeping Quark Cloud runtime can wait for it to wake.
+- Quark Cloud on Kubernetes keeps a running copy of each runtime's state in object storage. A runtime that crashes comes
+  back as it was up to about a minute before, instead of as its last snapshot, which could be hours old. On EKS it needs
+  a `terraform apply`, a deploy and an upgrade of the runtimes.
+  [What is copied, and what a crash can still cost](docs/engine/remote-core.md#durability-d-b).
+- An iPhone and iPad app, to build from source for now (`ios/`): sign in to Quark Cloud, or connect to a Quark at its
+  own address, such as one on your Tailscale network. See your projects, answer what needs you, talk to coordinators and
+  follow workers. Looking never wakes a sleeping Quark; answering does.
+  A PR with a failed check opens with its checks and a button that asks its worker to fix it; a stopped worker can be
+  relaunched. Conversations show what was said, with the work between folded into a line and what the engine sent,
+  background jobs, decisions, memories, artifacts and started workers as cards.
+- Notifications on iPhone and iPad: decisions, stopped workers and finished work reach your device while the app is
+  closed, and you can answer a decision from the lock screen. Your Quark seals each one for that device, so neither
+  Quark Cloud nor Apple can read it. A Quark Cloud needs an Apple push key to send them:
+  [Notifications on iPhone and iPad](docs/engine/push.md).
+- A Quark you connect to at its own address can notify your iPhone and iPad too, with an Apple push key of its own
+  (`quarkd --apns-key-file`). It sends straight to Apple, sealed for your device, with no Quark Cloud:
+  [A Quark at its own address](docs/engine/push.md#a-quark-at-its-own-address).
+- Widgets on iPhone and iPad: Needs you for the Home Screen and the Lock Screen, and Projects. Tapping one opens what it
+  shows. They show what the app or a notification last brought, and say from when once that is an hour old.
+- OpenCode workers get Quark's tools, so they report, ask questions and finish as other workers do, and Quark knows when
+  they are working and when they are idle. Quark adds the tools for each launch and leaves your OpenCode config and
+  permission rules as they are. Checked with OpenCode 2.6.7.
+- OpenCode workers that ask for permission — before reading a `.env` file, by default — are asked in the app, with the
+  same choices OpenCode offers, and the answer goes back through Quark's plugin. Steering waits while one is open, and
+  an answer given in the worker's terminal closes it too. If the plugin did not load, the prompt stays in the terminal.
+- A dispatch rule can run an OpenCode worker at a model variant, such as `genesis/glimmer#xhigh` for complex work: its
+  `effort` (`low`, `medium`, `high` or `xhigh`) is named after `#` in the model Quark starts, and a rule naming another
+  effort is refused when it is saved and again before a launch. A rule with no effort starts the plain model, as before.
+  Checked with OpenCode 2.6.7.
+- OpenCode workers resume their own conversation after a crash, stop or parking, by the session id Quark gave it, on the
+  model it was given, instead of starting over and losing their context. If the session is gone, they start a new
+  conversation and the log says so.
+- OpenCode workers on worker hosts resume, park and wake the same way: the host's relay checks its own OpenCode
+  database, read-only and with a time limit, for the exact session id. If it cannot prove the id is still there —
+  gone, unreadable, an older relay, or a lost connection — the worker starts a new conversation and is not parked,
+  so it never resumes a wrong or empty conversation.
+- Workers on worker hosts get the same unpushed-work check as local ones: the host's relay answers, read-only and
+  with a time limit, what the task's worktree holds that is not pushed, and an automatic merge is held for commits
+  past the pull request's head there the same way. An older relay, a sleeping host or a lost connection never blocks
+  finishing or merging for good — Quark says the check was not made instead of reading "could not ask" as "nothing
+  there", and never wakes a sleeping host only to ask.
+- A classifier key can now be saved, replaced and removed from the rule editor, or through `PUT`/`DELETE /v1/classifier-key`, into Quark's own secret store on Linux (and the Keychain on macOS). The editor shows only that a key is saved, never its value, and the key is bound to the provider and server it was saved for, so changing either asks for it again.
+- A saved classifier key now carries its binding in the same store value as the key, checked on macOS's `security` read as well as on Linux, so a saved key can no longer be sent to a server it was not saved for, and a failed or interrupted save never leaves a key without its binding.
+- A project secret is now an environment variable with its real value by default, which is where command line tools and libraries look for keys. **Added at the edge** stays as the safer choice for tools that send their key in a header, and an admin can allow only that. Worker and coordinator screens hide the values, and anything shaped like a known key.
+- Quark on Kubernetes runs on Substrate 1.1.0, and an existing deployment is upgraded one component at a time.
+- Quark Cloud on EKS: Terraform sets how many worker hosts each runtime gets (`cluster_worker_hosts`) and how often a runtime is snapshotted (`cluster_snapshot_every`, `0` for off).
+
+### Security
+
+- **Your own Quark now asks each device to sign in.** A `quarkd` started with
+  `--hosted-listen` and nothing that checks its callers used to let in anyone
+  who could reach it. Now each device signs in once with a code: run
+  `quarkd pair` on the computer it runs on, and enter the code in the browser
+  page, in the desktop app, on your iPhone or iPad, or in `quarkd connections add`. A signed-in device can
+  let in another, with a code or a QR code. Connections and `quarkd devices`
+  list the devices, and sign one out. **When you update:** every device is asked
+  for a code once, so update the desktop app first: older ones, 0.5.0-beta.3
+  included, can't enter it. QuarkBar uses the desktop app's sign-in, and now lists your
+  Quarks at other addresses. An iPhone or iPad needs the app that comes with this
+  version; ending its sign-in ends its notifications. `--hosted-allow-anyone-unsafe`
+  checks nobody, and warns at every start. `--hosted-oidc-issuer` and
+  `--hosted-trust-gateway` work as before, and a hosted core (`--role core`) is
+  unaffected. See [Hosted listener](docs/engine/hosted-listener.md). Quark in a
+  Kubernetes workspace can now save secrets, since its gateway checks every
+  caller.
+- A worker's access token no longer appears in the arguments of the `curl` its hooks run, where other processes on the machine could read it.
+- Only the choice itself answers a worker's permission question: its number, its exact label or its short name. A longer sentence that mentions a choice is refused, so a refusal can't become a permission, and the coordinator can't answer "always" by itself.
+
+### Fixed
+
+- A worker host that can't be reached is no longer replaced while a worker's folder on it, brought back from an older save, holds changes that were never saved to GitHub.
+- Take over leaves when the terminal is gone: a 404 on terminal input now shows that the terminal has ended and turns
+  typing off, instead of keeping the Take over highlight and sending every further key into the dead route (quark#548).
+- A large worker host on Quark Cloud no longer gets stuck going to sleep, for an upgrade or when idle, because its save took too long to upload. The upload now goes on in the background, a save that failed part-way is finished from the copy on its machine, and the host is not put back to an older save while the newer one is still uploading.
+- Signing in to Quark Cloud tries once more when GitHub refuses to say who signed in, records GitHub's reason in the server's log, and shows a page to try again from instead of a raw error.
+- A merged pull request is no longer reported again after each restart when Quark can't tell whether anything was left.
+- An account's quota no longer goes back to an older reading when two readings overlapped.
+- A `gh` sign-in kept only as a refreshable token in `hosts.yml` (gh 2.108, with no `oauth_token`) is now recognised as in the file, so Quark no longer warns about a possible system-keyring sign-in before every `gh` command or in place of a real 401/403/404 reason, and Copilot usage can use its unexpired access token.
+- A message to a worker no longer shows as answered by a status-file report the worker wrote before the message was typed, even when Quark only read that report afterwards.
+- Side chats answered by Kiro CLI work on machines whose Kiro settings name no engine, such as Quark Cloud runtimes. They failed with "Mode 'quark-side-chat' not found": Kiro's non-interactive default is its V2 engine, which cannot load the side chat's agent, so Quark now asks for V3.
+- A cancelled check is no longer read as a failure. A pull request whose newest run of a check was cancelled before it finished now shows its own "cancelled" state, does not merge, and is told to the worker in plain words: the cancellation says nothing about the change, and the check can be run again (no push is asked for). A run cancelled because a newer push or a newer run of the same check overtook it no longer counts at all: the newest run decides. A cancelled check on main no longer opens or closes a failing-main episode. A skipped check still lets a pull request merge while main is clear, but never counts as fixing a check that fails on main, and the refusal says when the failing check was skipped on the pull request.
+- The iPhone and iPad app shows that same cancelled state, instead of "No checks": a cancelled check is neutral there, never red, and is not counted as failed or asked to be fixed; a failing check still wins over a cancelled one.
+- Automatic merges no longer wait on Quark's own rebases, and main's own commits are no longer recorded as leftovers after a merge: each rebase Quark pushes is recorded (old head to new head) before the push, and the local-work check ignores worktrees still on those heads and commits on the base branch as last fetched from the forge.
+- A desktop signed out of your own Quark always has a way back in: Connections and a connection's details take the code there, and a refusal that has nothing to do with a code no longer offers a browser sign-in that can't work.
+- `quarkd connections sign-in` on Linux keeps the sign-in. It was lost when the command ended.
+- Waking or recovering an OpenCode worker no longer starts a new conversation when the session check merely cannot tell — a locked or unreadable database, or a lost link. Quark asks again on later ticks for about a minute, resuming the same conversation if it becomes readable, and only then starts fresh, saying so in the task's log. Opening a paused worker's terminal is remembered, so ticks carry it through the wait. A session that is gone, or a relay too old to answer, still starts fresh at once.
+- OpenCode workers on a worker host no longer lose the host's own `OPENCODE_CONFIG_CONTENT` or `OPENCODE_CONFIG`: Quark first checks, in a session made as the worker's, whether each is set there, and uses the other variable (or neither, when it cannot tell) just as on its own machine.
+- An OpenCode worker that starts without Quark's tools — both `OPENCODE_CONFIG_CONTENT` and `OPENCODE_CONFIG` taken, or a worker host that could not say whether they are set — now shows a warning on the task instead of only in the log: it says the worker cannot use Quark's tools and Quark may not notice when it is busy or done, names the two variables, and says to unset one and start the worker again. It clears on the next launch that has the tools, and when the task finishes.
+- A brief starting with a dash (`- fix this`, `--help`, `--`) is no longer read as an option by Codex, Cursor Agent, Gemini CLI, Grok Build, Muse Code, Oh My Pi, Pi or Pi (signed). Codex and Oh My Pi, whose parsers were confirmed to treat `--` as end-of-options, get `--` before the brief; the others get a neutral first line above it, since `--` was shown not to work for Pi, works only partly for Gemini CLI, and could not be confirmed for Cursor Agent, Grok Build or Muse Code. Briefs embedded in a flag, such as OpenCode's `--prompt=…`, were already safe.
+- When GitHub rate-limits the account, quarkd's GitHub calls share one hold per allowance (REST and GraphQL kept apart) until GitHub's reset time, learned from response headers, instead of each retrying at once; background calls answer at once and clicks go first, and background merges pause while a hold is on. Pull requests that have not changed are not re-read for comments (eight unchanged pull requests cost 960 GitHub calls an hour, not 3840), and a merge reads the pull request and its checks fresh first, so it does not merge on a state that could not be read.
+- A worker on this machine whose harness could not be prepared (a corrupt Claude Code state file, a bad Codex or Kiro login, or hooks or reporting tools that would not install) no longer starts anyway on a trust, onboarding or sign-in prompt nobody sees, or without Quark's supervision. The launch fails with the cause, the same way it does on a worker host; a prepare that fails over a busy or locked file is retried instead. IBM Bob's outside-workspace warning is recorded on the task instead of only in the log.
+- A dispatch classifier's `keychain:<service>` credential now works on Linux: it is read from Quark's own secret store (the system keyring when usable, else the sealed file), with a time limit and no prompt, so a locked keyring fails the classification and `on_failure` decides instead of holding up a task. On macOS it still reads the login Keychain with `security`, as before. On Linux, where Quark has no screen yet to save a classifier key, a credential that is not already in the store fails with a message pointing at `TYPESAFE_API_KEY` instead.
+- A short GitHub rate limit no longer reads as "not signed in": Setup and system health say "couldn't check GitHub just now" (with the reason), offer no Sign in button and keep new workers starting, and look again within 30 seconds. Only a real sign-out (401 or no account) asks for sign-in.
+- A classifier credential may now name only `quark/classifier` or a name under it (on macOS, also any service the user made themselves, but nothing under Quark's own `quark/` names), checked when settings are saved and again when the key is read, so a classifier can no longer be pointed at an account, Project or host secret and sent to a server of choice. A refused credential fails the classification and `on_failure` decides.
+- Merge-when-green no longer merges a pull request while its worker still has a message from the coordinator or a person unanswered, or local commits past the pull request's head. A hold lasting thirty minutes tells the coordinator what holds it, and a pull request that lands anyway names the messages and commits left instead of ending its worker. A person's own Merge click still merges. A `done` summary saying "no problems" or "no prior behaviour changed" no longer counts as saying no pull request is meant.
+- A worker's access token no longer appears in a process's arguments: every tmux window's variables go in a private file the pane shell sources and deletes, instead of `new-window -e NAME=value`, and a worker without the MCP `recall` tool reads memory through a `quark-memory` script that sends the header on curl's standard input and URL-encodes its words. A trailing `;` in an argument now arrives unchanged instead of ending the tmux command. Tightening `~/.quark` and worker files now removes group and other access only, so a runnable file keeps its run bit instead of becoming 0600.
+- A merge that already landed is no longer reported again after a quarkd restart, and messages sent after it merged are no longer counted as left behind by it. While a task has another open pull request, a merged one is told with no leftovers named or recorded, and a merge that landed with work left is no longer shown to the coordinator as "merge held". A pull request that merged before this arrived is told with no leftovers named, once its task lands.
+- When the `gh` and `git` scripts fall back to the real programs because quarkd or `quark-relay` cannot run, the real program's error messages, input, output and exit code now pass through unchanged, instead of its errors being hidden.
+- An image preview in a pull request's diff no longer shows a 300 × 150 placeholder and a wrong fit when its
+  load event reaches the page before the image has decoded: it now waits for the decode and measures the real
+  size, falling back to 300 × 150 only for an SVG with no natural size.
+- Choosing Reject on a rewritten OpenCode permission question no longer allows the action. A rewrite of a permission question must keep each option mapped to an original choice (`Allow once`, `Allow always` only when offered, `Reject` always there), checked when the question is asked, and the answer is sent to OpenCode as the decision's name (`once`, `always`, `reject`), never as a position in the rewritten list. This applies to a rewritten question, identified by its hold id (`<task>:<key>`), as well as to one still in the worker's own wording. A rewritten question already open whose options cannot be mapped is refused at answer time and left open. Only a person may choose `always`, and making a rule from it is refused; the person's reason stays on the decision's record, not in the choice sent to OpenCode.
+- Project secrets now show when a worker last received them, instead of always saying "not used yet". Quark records the time when a launch starts with the secret, on this machine and on worker hosts; a secret with no record says "No use recorded yet", since it may have been used before recording started, and replacing its value clears the record.
+- Git started by Quark now uses the credential helpers of the repository it will really use — `git -C`, `--git-dir`, `--work-tree`, `-c` and `GIT_DIR` included — instead of those of the directory it was started in, which could override a repository's own helpers with `gh`'s. The `gh` and `git` scripts in `~/.quark/shims` also fall back to the real `gh` and `git` (with `gh` still off the session bus) when quarkd or `quark-relay` cannot run, for example while it is being rebuilt.
+- A hosted Quark serves the app as it is on disk now, not the page it read at start. Rebuilding the app under a running quarkd is picked up by the next load, with no restart; while a build has emptied the folder, the listener answers temporarily instead of serving a page that names files that are gone.
+- A worker's access token is no longer its generation id: each generation gets a random token, kept only as a hash in the event log and passed to the worker through its environment, so the generation id in folder names, log lines and command lines no longer lets anyone report as that worker or read the Project's memory. Generations already running keep reporting until they end, and `~/.quark` worker files, logs and databases are tightened to the user only on start.
+- A message to a finished worker no longer waits forever and looks sent. While its worktree is still there, Quark starts its worker again with the message, resuming its conversation when it can and starting fresh with its brief otherwise; a cancelled, landed or cleared task, or one with no room for a worker, is refused at once with what to do instead. `relaunch` works for a finished task whose worktree is still there too.
+- A worker reporting done with commits on no remote and no pull request no longer finishes as if its work had landed: Quark asks it once to push and open a pull request (or say that none is meant), and if it stays unpushed the task fails plainly instead of closing its issue.
+- OpenCode's spinner no longer shows as an empty box in the terminal. Its `mini` interface draws the spinner with U+1FBE6 and U+1FBE7, which no font on a headless Linux host covers; the app now bundles a two-glyph fallback font for just those characters, after the user's terminal font, so ordinary text keeps its size.
+- OpenCode's other work-spinner styles no longer show as empty boxes either. Their block frames use 17 BLOCK OCTANT characters (U+1CD00–U+1CDFF) that no font on a headless Linux host covers, so the bundled fallback font now draws those 19 characters in total (1,084 → 2,368 bytes), still only the spinner characters, after the user's terminal font.
+- Merge-conflict file listing and squash-merge (landed-work) detection work on git before 2.38, not only with `git merge-tree --write-tree`: on older git the same trial merge is staged in a throwaway index and content-merged with `git merge-file` there, touching no branch, index or working tree. When git cannot answer, work counts as not landed rather than landed. Setup warns on git older than 2.34, the version Quark is checked against.
+- On Linux with a systemd user manager, `quark-ptyd` and each worker session now run in their own transient systemd scope, so a memory kill (systemd-oomd) or a quarkd restart takes one worker instead of quarkd, the PTY supervisor and every worker at once. Without systemd, sessions start exactly as before.
+- Starting a coordinator just after the last tmux window closed no longer fails with "server exited unexpectedly".
+- New tmux windows keep the default 120x36 size on tmux 3.2, where a window added while Quark's control client is attached was sized 80x24 from that client instead of from `default-size`. Resizing a terminal also reaches the program in it on tmux 3.2, where a resize through the control client did not deliver SIGWINCH.
+- A worker that had moved to a branch of its own, with changes it hadn't committed, can start again on its worker host.
+  Quark leaves its files and branch as they were; until now it tried to switch branches and failed over the changes.
+- Quark Desktop connects to a Quark on your Tailscale network over plain `http`, by the machine's full name
+  (`http://<machine>.<tailnet>.ts.net:<port>`). Tailscale already encrypts that traffic. Other addresses away from this
+  computer still need `https`.
+- A worker on a worker host whose harness could not be set up there no longer starts anyway and lands on trust and onboarding screens. The launch fails with the cause instead, and a relaunch works once the host is healthy.
+- A tab left open across a Quark update no longer shows a blank terminal stuck on "connecting…". It says Quark was
+  updated and offers a reload, which keeps the text in message boxes. A terminal that fails to open for any other reason
+  shows why, with a Retry that works, in the terminal drawer too. A diagram whose code didn't load says so instead of
+  "does not parse".
+- The unsent message in a side chat is kept when you leave it or reload.
+- Dispatch rules for Pi, OpenCode and OMP no longer silently skip a candidate whose provider Quark cannot read quota for: the reason now says to mark it `pricing: "budget"` (no quota to check), the rule test judges it as dispatch does, and the rule editor has a “No quota to check” toggle with a warning on a candidate dispatch can never choose. “Why this agent” now shows how the chosen candidate was picked, including candidates passed over.
+- GitHub no longer stalls when Quark runs on Linux with a locked system keyring, as after an unattended restart. The
+  GitHub CLI waited there for a password prompt nobody could see, for Quark and for its workers. Now it uses the
+  sign-in in its own config file, or Quark says that the sign-in may be in the locked keyring and
+  [how to sign in without it](docs/getting-started/external-tools.md#gh-on-a-linux-machine-nobody-signs-in-to).
+- Setup's "Connect GitHub" no longer opens a blank page on a self-hosted Quark. A deployment that names no connect
+  page (`QUARKD_GITHUB_CONNECT_URL`) now shows the terminal sign-in instead; on a Linux host whose keyring can't be
+  read, that sign-in keeps the sign-in in a file only you can read, so it never waits on a keyring prompt. An address
+  the web app has no page for now says so, with a way back to All projects.
+- Setup says it couldn't check your GitHub sign-in when GitHub doesn't answer, instead of "not signed in", and the PR
+  center says above the list when it couldn't read GitHub and PRs may be out of date.
+- QuarkBar notices when its live connection has gone quiet, and reconnects.
+- Project secrets, account API keys and project tokens can be saved when Quark runs on Linux, also hosted. They go to
+  the system keyring when it is unlocked, otherwise to a sealed file in Quark's home, and the app shows where each one
+  is. [Where secrets are kept](docs/engine/credentials.md#on-linux) says what each protects against, and what to back up.
+- A Quark that stores no secrets says why instead of failing when you add one.
+- Deleting a project deletes the values of its secrets too.
+- The welcome in a new project, Setup, system health and project secrets no longer call the machine Quark runs on
+  "this Mac": it may be a Linux server.
+- Quark Cloud on EKS adds a machine when a runtime or worker host finds no room, up to `worker_max_nodes`, and removes
+  one that has been empty for 10 minutes. Until now it stayed at the number of warm machines, however full they were.
+- A worker's work is saved within seconds of the end of each turn, also right after its host woke. When a crash of the
+  host may have undone the newest work, the worker's conversation says so where it happened.
+- A worker host that only waits for a machine with room is no longer reset and replaced as if it were broken. It says
+  what it waits for, and starts once there is room.
+- Cancelling or clearing a worker works while its worker host is asleep. Cancel takes effect at once, and Clear wakes the
+  host to check for unsaved work first. A message now wakes the host too. Until now all three failed with "worker host is
+  not connected", and the worker could never be cleared.
+- A worker whose files were lost with its worker host can be cleared.
+- A worker's work survives its worker host crashing. A crashed host comes back as it was when it last slept, hours
+  earlier, and Quark took it for the same host: old agents ran on with old files, and the next checkpoint replaced the
+  newer one on GitHub. Now Quark notices, ends those agents, and starts each worker again from its last checkpoint. A
+  checkpoint never overwrites one it doesn't know: that one is kept under `refs/quark/wip-kept/`.
+- One worker's command no longer takes a whole Quark Cloud worker host down with it. When the host is almost out of
+  memory, Quark ends the largest command a worker runs there and tells its agent why; the agent and the other workers
+  carry on.
+- A worker host that runs but lost its connection is no longer put back to an old snapshot. Quark keeps asking for the
+  connection, then puts the host to sleep and wakes it, which keeps its work. Pausing a Quark Cloud runtime for a
+  snapshot no longer cancels a worker host that is waking up.
+- A worker host that can't be repaired is no longer replaced while it may have work that isn't on GitHub. System health
+  names the tasks.
+- A worker restarted after its worker host was lost resumes its conversation. If the host was not connected yet, Quark
+  found no conversation there and started a new one.
+- Workers' work is saved at the end of each turn, not only every 5 minutes, soon after a host reconnects, and a minute
+  after a save failed. System health says when a worker's work hasn't been saved for 10 minutes.
+- A worker whose host crashed is no longer failed after two restarts, as if it had crashed itself. Workers lost together
+  start again a few at a time, so they don't fill the host's memory again at once.
+- A worker keeps its conversation when its worker host crashes: Quark copies it off the host with each save of its work,
+  and puts it back before the worker starts again. IBM Bob and Antigravity workers start a new session instead.
+- A worker in review that was lost in a crash or restart starts again when it gets a message. Until now it never did.
+- OpenCode workers start, with the model they were given. Quark's command was not valid for OpenCode 2.6.7, so every
+  worker with a model exited at once. Interrupting one works too.
+- The Transcript view shows what OpenCode workers say and do, while they run and after they end. It stayed empty before.
+  Workers started before this update show none.
+- When Quark cannot read a harness's conversations, or one worker's, the Transcript view says so and leads to the
+  terminal, instead of "No transcript yet."
+- A worker that exits within seconds of starting, or twice on the same screen, fails at once with what its screen said, instead of being started again into the same problem (quark#550).
+- The last words of an OpenCode worker that crashed or was cancelled in the middle of a reply now show in its transcript.
+- Quark served to a browser no longer keeps old icons for a year after an update.
+
+## 0.5.0-beta.3
+
+### Added
+
+- **Quick ask**: ⌘⇧K on any screen asks about what you are looking at and answers there, in a side chat, without
+  interrupting the coordinator.
+- `@` in the coordinator's message box lists side chats, workers and issues. A side chat adds its latest brief to your
+  message, never its transcript; when it has none, or has answered since, one is drafted for you to check first.
+- On Quark Cloud, an instance admin can open a runtime from Fleet and see it as a live map: its coordinators, its
+  worker hosts with their CPU and memory, and the workers on each, coloured by project. They can also stop new wakes on
+  a node, and allow them again: what runs there stays until it sleeps, then wakes on another node.
+- On Quark Cloud, an instance admin can give one runtime more memory, on its page in Fleet, without a release. A running
+  one is saved and restarts; one that ran out of memory comes back with more.
+- A Quark Cluster that stays awake saves a snapshot every few hours and after an upgrade, so a crash costs less work. It
+  pauses for a moment to do so, in a quiet minute, or at work once 4 hours overdue; agents carry on where they were.
+  A message sent during that pause waits and goes through when it is over, and an open shell comes back by itself.
+- A Quark Cluster that crashes comes back by itself, from its last snapshot, within about a minute. One that keeps
+  crashing is given more time between tries, up to an hour, and shows in the instance alarms. Opening Quark tries at once.
+- A Quark Cluster watches its memory. System health warns at 80%. At 90%, new workers and new projects wait until there
+  is room. A move or import that would not fit is refused before it starts, and the message says how much it needs.
+- The inbox shows everything waiting on you across every project, what is running, and what just failed or finished.
+  Decisions, prompts and memories are answered on their cards. The decision log moved to **Decisions**.
+- All projects opens with what happened while you were away: how much and when, what needs you, what failed and what
+  got done.
+- A message to a busy worker shows above its message box until the worker has it, with a way to take it back, and then
+  how far it got: sent, read, answered. ⌘↩ sends it without waiting.
+- Dispatch has a **Queue** tab: which tasks wait and why, who runs on which account, and how the line grew. Pause
+  dispatch for one project or all, and set how many workers a project runs at once.
+- A worker's **Cost** tab shows what each message cost, step by step to the total, by model and kind of token. Metrics
+  compares workers the same way.
+- A review loop for workers' pull requests. On each push Quark runs the project's verification gates, reports on the
+  pull request and with a `quark/verify` status, keeps it a draft until a round passes, and sends a failure back to the
+  worker. It is off until you turn it on in a project's Settings under Merging, because every push uses machine time.
+- In the review loop, another agent reviews each change once its checks pass. It posts its findings on the lines they
+  are about, and a blocking one fails the round and goes to the worker. By default it is a different agent than the one
+  that wrote the change; the project's Settings pick another, or turn the review off.
+- The review loop asks you when it cannot settle a change: after three failed rounds in a row (Settings can say another
+  number, or every failed round), or when the worker disagrees with a verdict. You send the worker on, with advice if
+  you like, or accept the change as it is. Metrics shows how many rounds pull requests take.
+- Once a change passes its review, the review loop has an agent launch the app and use what the change touches, as a
+  person would. A feature that does not work fails the round, and its screenshots and logs show under Evidence. The
+  repository says how to launch and use its app in a `.agents/skills/verify-*` skill; without one the step is skipped.
+- Quark gives a repository that skill when it has none: the coordinator starts a task that writes it, for a web, desktop
+  or mobile app, a command line, a service, Kubernetes, or a data or ML pipeline. A weekly check keeps it current, which
+  you can change or remove under Automation.
+- Coordinators are asked to link issues when one team waits on another: an issue that names another team's open issue,
+  or a status report that names a team, says what is not linked yet and how to link it. A team can now read the other
+  teams' issues to find the one it waits for, and `group` shows each team's links (quark#614).
+- Project memory now knows how old, how used and how certain each memory is. Sessions start with the memories that count
+  most and the ones that bear on their work instead of the first of an alphabetical list, coordinators and workers search
+  the rest by words with `recall`, and a wake names the few memories that bear on it.
+- A memory proposal can say which memories it replaces. Replaced and forgotten memories go to an archive with their text,
+  and can be put back.
+- The Memory screen shows what a project knows: an Atlas of memories by what they say, a River of what was learned when,
+  each memory's strength and lineage, the curator's proposals to accept or decline, the charter, and the archive.
+- A curator looks over each Project's memory at night and proposes what to merge, replace, retire, confirm or move to the
+  docs, and a short charter every session reads first. It changes nothing until you accept, unless you let it archive.
+- A program office and its teams show together: teams sit under their office in the left list, the project header says
+  which one you are in and switches between them, All projects frames them, and the office's Overview says which teams
+  wait for which (quark#614).
+- Codex on Quark Cloud signs in with the person's ChatGPT plan (Codex's own device sign-in) or their OpenAI API key, and
+  Claude Code with their Anthropic API key as well as a subscription token. The Quark Cluster's edge seals and
+  refreshes them; runtimes hold only a placeholder (quark#636, quark#637, quark#645).
+- Custom project secrets on Quark Cloud (Settings > Connections > Secrets): a project keeps its own values, sealed and
+  added at the Quark Cluster's edge, within the policy its org sets in the console (quark#652).
+- Quota for Quark Cloud sign-ins: each sign-in on Your agents shows how much is left, and a Claude subscription token's
+  is read from its rate-limit headers (quark#634, quark#661, quark#666).
+- Quark Cloud Platform in the console, for the people who run a Quark Cloud: every org, runtime and node with alarms, and
+  a Sign-in page for a Quark Cloud that only lets in people on its list (quark#587, quark#621).
+- Worker hosts keep checkpoints of unfinished work, so a clone lost in a crash comes back with its commits and
+  uncommitted files. Placement counts memory, and a host that crashes or sticks while going to sleep is repaired or
+  replaced (quark#589, quark#591, quark#599, quark#603, quark#606).
+- Runtimes on Quark Cloud act on GitHub as their owner, reaching every repository the owner can where the Quark GitHub
+  App is installed (quark#578).
+- A Project's cloud account has an AWS region, and its credentials reach workers on worker hosts too (quark#584,
+  quark#585).
+- Background job notices from Kiro and Claude Code show as job cards in the transcript, with the command, result and
+  output, instead of as a message from you (quark#547).
+- Split a project where it lives: `/v1/projects/{id}/split` keeps a plan to divide a project into teams, with a
+  revision so the coordinator and people can both change it, and `/split/preview` shows what each team would take, what
+  stays and what stands in the way. Applying it (`POST /v1/projects/{id}:split`) makes the teams and turns the project
+  into their program office; `:unsplit` puts everything back and archives the teams. Coordinators
+  read and write the plan (`split_plan`, `propose_split`) and only a person applies it. In the app, Settings > Lifecycle >
+  Split into teams asks the coordinator for a plan and opens its review: who takes what, with each item movable to another
+  team, then the teams being set up, and Undo with what it would leave behind (quark#614).
+- Hand work to another project, or merge a project into one: `/v1/projects/{id}/transfer` keeps a plan of the issues,
+  memories, answered decisions and library files to give, or `merge` for everything, and `/transfer/preview` shows what
+  goes, what stays and what stands in the way. `POST /v1/projects/{id}:transfer` applies it: issues keep their ids,
+  history and dependencies, and a merged project is archived. `:untransfer` brings everything back with the work done on
+  it since. Coordinators read and write the plan (`transfer_plan`, `propose_transfer`) and only a person applies it.
+  In the app, Settings > Lifecycle > Hand work to another project and Merge into another project start a plan and open
+  its review, with Undo after (quark#614).
+- Rename or drop a team: in the review of a split plan, and from the Teams list on a program office's Overview, where
+  dropping a team merges it back into the office or makes it a project of its own (quark#614).
+- Move a group: a program office and all its teams move to a Quark Cluster together, keeping their ids, office and issue
+  links, and Undo move and Move back take the whole group (`group` on `POST /v1/projects/{id}:move` and
+  `GET /v1/projects/{id}/export`). Open issue links with a
+  project that stays behind stop a move until they close or you remove them (`DELETE /v1/projects/{id}/links/outside`). Starting from a team, the app offers the whole group or taking the team out first. The
+  app no longer offers to split a project while moving it. Issue links that arrive with an import now hold their issue,
+  and moving a project again after undoing a move wakes its copy there (quark#614).
+- A team, or a program office with teams, no longer moves to a Quark Cluster alone, which dropped its office and its links
+  to other teams' issues: `:move` answers 409 `in_group`, and Settings says to take the team out first (quark#614).
+- Workers on Codex, Kiro, IBM Bob, Antigravity and Pi get Quark's own tools (`report`, `ask`, `artifact`, `done` and the
+  rest), as Claude Code's already did, and Claude Code, Codex, Kiro and Pi workers tell Quark when a turn ends. Pi
+  workers resume their conversation after a restart, a Bob worker's conversation on a worker host shows in the app, and
+  Bob, Antigravity and Pi workers that stop on a passing connection error are asked to carry on.
+- Workers can publish text to the library without a file, and list and read what is there (`artifact` with `content`,
+  `artifacts`, `read_artifact`).
+- Connections in the desktop app: a switcher at the top of the left list (This computer is always first, ⌘1 to ⌘9,
+  open in a new window), a Connections screen to add, rename, check, sign in or out of, and remove them (from the row or its details) and to pick
+  the one Quark opens on, and a page with a way back to This computer when one doesn't answer or is signed out.
+  Signing in to Quark Cloud no longer moves the window. Replaces the status bar menu and the Quark Cloud panel.
 - Kiro on Quark Cloud signs in with the person's AWS Builder ID (device sign-in on AWS's page) as well as a Kiro API key;
   the edge keeps and refreshes the tokens and runtimes hold only a placeholder login (quark#647).
 - Move as teams: a Project with a split plan (`export/teams/` in its workspace) moves to a Quark Cluster as its teams and
@@ -75,16 +404,6 @@ page lists every merged pull request.
   with a plain-words problem list. The status bar shows its light and opens the list; a banner shows while new
   workers can't start, something waits on you, or Quark is repairing a host. The coordinator gets a `system_health`
   tool, and `start_task` says when the Project's health is not ok.
-- Agent sidecar on Quark Clusters: a deployment can run a daemon of its own beside the agents in every Cluster actor.
-  Quark Cloud deployed with `QUARK_CONTROL_AGENT_SIDECAR_CONFIG` (its settings) and optionally
-  `QUARK_CONTROL_AGENT_SIDECAR_AGENT_ENV` (every agent's variables) serves them to Clusters' cores at
-  `GET /v1/data-planes/{dp}/agent-sidecar` with the runtime owner's ids. The core writes
-  `/tmp/quark-agent-sidecar/config.env` on itself and on every worker host, with each actor's own
-  `AGENT_SIDECAR_RUNTIME_ID` (the same across cold boots), keeps it current, writes it again after a cold boot, and
-  gives every worker and coordinator it starts the variables. On EKS, `scripts/eks.py` reads the
-  instance's `agent-sidecar.env` (beside the binary's install keys) and secrets in Secrets Manager
-  (`agent-sidecar-secrets`). Unset, nothing changes.
-  See [Agent sidecar](docs/configuration/agent-sidecar.md).
 - Quark Cloud admins choose how runtimes move to a new release on the console's Updates page: by hand, while each
   runtime sleeps (it wakes on the newest release, nothing running stops), or in a weekly window set in their own time.
   `GET|PUT /v1/orgs/{org}/updates`; quark-control upgrades due runtimes every five minutes.
@@ -399,8 +718,73 @@ page lists every merged pull request.
 - The `quark-subcoordinator` crate (slice 7 sub-coordinator homes, never wired into quarkd): Project groups
   replace firstmate's second mates. `docs/engine/sub-coordinators.md` is now `runtimes.md` (quark#614).
 
+### Security
+
+- Tokens, keys and passwords no longer reach Quark's logs. Everything `quarkd`, Quark Cloud and its services log, the
+  findings `quarkd diagnose` and `triage` report, and the logs of gate checks go through a redactor first. It removes
+  what looks like a secret, and the exact values of the secrets Quark holds.
+- Secrets that agents print or people paste are redacted in the transcripts, side chats, questions and delivered
+  messages Quark keeps. What was saved before stays as it is, and so do saved terminal screens and the agents' own
+  session files.
+- The desktop app no longer puts its sign-in token in the address of its live updates and shells, where any server on
+  the way may log it. It still does with a Quark Cloud that is not updated yet.
+- QuarkBar no longer keeps replies in a file under `~/Library/Caches`, where Quark Cloud's sign-in tokens ended up, and
+  deletes the file older versions left. Quark Cloud also tells clients to keep none of its API's answers.
+- On AWS, invitation codes stay out of the edge's access log, and the firewall no longer keeps samples of requests.
+
 ### Fixed
 
+- After a Quark Cluster is restored from a snapshot, open apps show its changes again. They took its events for ones
+  they had already seen, so a project that was set up since still showed "Setup failed", outside its program office.
+- Moving a project with many decisions no longer stops on "serialization failure" while its issues are imported: the
+  decisions follow the issues, and an import that meets another writer runs again (quark#614).
+- A message sent to a working coordinator no longer shows twice for a moment.
+- Quark Cloud's edge and gateway keep the desktop app's sign-in token out of their access logs. The app sends it in its
+  live updates' address, and each token works for 15 minutes.
+- The app notices when its live updates have stopped without the connection closing, and catches up by itself. Before,
+  messages and worker status could stay hours out of date until the app was relaunched.
+- A program office sees which teams have not reported since it last messaged them, and asks again instead of waiting for
+  an answer that is not coming (quark#614).
+- On a Quark Cluster, a second project with the same repo could not be set up ("already cloned from https://…, not
+  git@…"), which stopped a group from moving there. Moving again now also retries a project whose setup failed
+  (quark#614).
+- A device that loses its connection while Quark Cloud renews its sign-in stays signed in. Before, the next renewal
+  counted as a stolen sign-in, and the person had to sign in again.
+- Moving a large project or a group to Quark Cloud no longer fails when it takes longer than a minute, and moving again
+  after it stopped part way also finishes the settings and dispatch rules (quark#614).
+- Messages to a coordinator arrive whole: a program office's message to a team, a team's status report and any other
+  inbox message woke the coordinator with only its first line, so teams saw an empty message (quark#614).
+- "Plan a split" and "Plan it…" ask the coordinator for a plan the review screen can show and apply, so it no longer
+  settles for a document of its own. A long split plan can come from a file in its workspace (quark#614).
+- A split or a hand-over no longer stops on an issue whose child stays behind, and a split plan says which issues it parts
+  from the issue above them (quark#614).
+- A picture opened from a diff while its other version was still loading could stay blank.
+- An issue that waits for one in another project is held once: a split could hold it twice, and only one hold cleared
+  (quark#614).
+- Switching to Local sticks while Quark Cloud is still answering; a late answer used to move the window back or mark
+  Local as signed out (quark#669).
+- Side chats can search the workspace with grep, rg and find, which were refused before (quark#615).
+- The worker panel's Changes and Transcript work for workers on worker hosts; both were empty (quark#607).
+- After deleting a runtime on Quark Cloud you can start a new one, and one whose core restarted before it registered can
+  be started again (quark#570, quark#576).
+- A number in a worker's status line ("starting from PR #226") no longer makes a pull request entry in the task's own
+  repository by itself. Quark looks it up on GitHub first and records it when it comes from the task's own branch or
+  commits, or when a `done` opens with it (`done: PR 100`) and it exists; otherwise it looks for one on the task's
+  branches, so such a task no longer finishes with its pull request untracked. An entry GitHub says does not
+  exist is marked not found and closed, so it no longer holds its task in review, and any entry can be taken out of
+  Quark: Remove on its page, `DELETE /v1/pull-requests/{id}`, or the coordinator's `remove_pull_request` (quark#687).
+- quarkd built from source no longer overflows its stack and aborts, on every start, when a finished task has a learning
+  that names no files. Reading a task's changed files (and running `gh`) kept a 64 KB buffer on the stack, copied at
+  every level of an unoptimized build; it is now on the heap.
+- Two orgs made on Quark Cloud at the same moment with the same name both succeed; one used to fail with an internal
+  error.
+- Quark Desktop and QuarkBar built from source no longer ask for the macOS login password every few minutes. Builds
+  without a team's signature keep the Quark Cloud sign-in in `dev-secrets.json` (0600) beside the connection list
+  instead of the Keychain; sign in to Quark Cloud once more after updating. Signed releases still use the Keychain.
+- Artifacts from workers on worker hosts reach the Project's library. quarkd looked for the file on its own disk; it now
+  reads it from the worker's host, for the `artifact` tool and for `artifact [path=...]` status lines. The file is copied
+  as soon as the line is read, so one git ignores is not lost when the worktree is given back, and a line that can't be
+  published is reported to the worker and in the task's messages (`artifact-refused`) (quark#668).
 - Dispatch selection no longer waits on the coordinator. A quota-balanced tie goes to the candidate listed first,
   candidates whose quota can't be read are taken in listed order, an ordered rule passes over a candidate with
   unverifiable quota for the next one that reads, and a rule floor that can't be verified falls through to the default.
@@ -477,6 +861,14 @@ page lists every merged pull request.
 
 ### Changed
 
+- The box at the bottom of every screen starts a side chat about what you are looking at, instead of messaging the
+  coordinator. ⌘↩ or **Send to coordinator** still sends it there, and it now waits for the coordinator's turn to end.
+- Accounts and the messages about them are named by who is signed in, such as "Claude Code · dana@example.com", and Quark
+  Cloud sign-ins by agent and owner (quark#623, quark#628).
+- Project Settings has a Connections group for issue tracking and the cloud account, and one-word section names. The
+  retired issue sync rules and the GitHub token for worker hosts are gone from it (quark#583).
+- Upgrading a runtime on Quark Cloud runs in the background, its core first (quark#602).
+- The README and getting-started docs no longer describe the 0.1.0-alpha.1 Mac-only build: Install covers the signed and notarized, self-updating releases (stable vs beta), Linux and WSL, QuarkBar and the Agents tab, and the current coordinator harnesses, and Concepts describes moving a Project to a Quark Cluster on Quark Cloud.
 - A runtime on a Quark Cluster keeps no agent sign-in of its own any more. A token or key its owner kept in it for
   Claude Code, Kiro CLI or IBM Bob moves to their Quark Cloud account by itself, within five minutes of the runtime
   starting: the core hands it to Quark Cloud (`POST /v1/data-planes/{dp}/owner-agents/{kind}`, never replacing one

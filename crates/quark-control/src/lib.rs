@@ -17,7 +17,9 @@ pub mod idp;
 pub mod instance;
 pub mod kiro_sso;
 pub mod pages;
+pub mod push;
 pub mod releases;
+pub mod runtime_map;
 pub mod secret;
 pub mod secrets;
 pub mod sign_in;
@@ -35,6 +37,9 @@ pub use api::router;
 
 /// Refresh tokens last this long unused, and rotate on every use.
 pub const REFRESH_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
+/// How long a spent refresh token may be tried again while its replacement is
+/// unused. Long enough for a phone that lost the answer and was put away.
+pub const REFRESH_RETRY: Duration = Duration::from_secs(24 * 3600);
 /// Session and user tokens.
 pub const ACCESS_TTL: Duration = Duration::from_secs(15 * 60);
 /// From the redirect to the provider to its callback.
@@ -68,6 +73,8 @@ pub struct App {
     pub kiro: Arc<dyn kiro_sso::KiroAuth>,
     /// Who may sign in: anyone, or the allowlist ([`sign_in`]).
     pub sign_in: sign_in::Policy,
+    /// Sends notifications to people's iPhones and iPads.
+    pub push: Arc<dyn push::Push>,
 }
 
 impl App {

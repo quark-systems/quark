@@ -30,7 +30,7 @@ up      1. macOS: starts the Colima profile if it isn't running.
            * workspace-gateway (and github-credential-provider), built from this checkout for Docker's architecture
              and pushed to the local registry. Its cluster listener serves Quark Cloud's API and each Cluster at
              /dp/<id>/ (clusters.go);
-           * moto for DynamoDB, KMS and Secrets Manager, seeded with the gateway's tables and key: Clusters' keys and
+           * moto for DynamoDB, KMS, S3 and Secrets Manager, seeded with the gateway's tables and key: Clusters' keys and
              org agents live there;
            * the WorkerPool, and the Cluster core and worker host templates on a workspace image built from this
              checkout, or copied from QUARK8S_IMAGES when configured.
@@ -81,6 +81,7 @@ from pathlib import Path
 
 import boto3
 import yaml
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from rich.console import Console
 
@@ -151,6 +152,7 @@ TABLES = {
     "quark8s-kind-realtime": None,
 }
 KMS_ALIAS = "alias/quark8s-kind"
+STATE_BUCKET = "quark8s-kind-state"  # copies of cores' state (services/workspace-gateway/statecopy.go)
 SERVICES = {  # image name -> (source dir, placeholder in the rendered manifests)
     "platform/workspace-gateway": ("services/workspace-gateway", "WORKSPACE_GATEWAY_IMAGE"),
     "platform/github-credential-provider": ("services/github-credential-provider", "GITHUB_PROVIDER_IMAGE"),
@@ -351,8 +353,7 @@ def ate_setup(env: dict, *args: str) -> None:
 
 
 def install_substrate(env: dict) -> None:
-    ate_setup(
-        env,
+    settings = [
         "--image-repo",
         IMAGE_REPO,
         "--image-tag",
@@ -362,9 +363,19 @@ def install_substrate(env: dict) -> None:
         "--credential-provider",
         json.dumps(CREDENTIAL_PROVIDER, separators=(",", ":")),
         "deploy",
-        "ate-system",
-        "--sandbox-classes=gvisor",
-    )
+    ]
+    env = env | {"ATE_PREVIEW": _pilot.PREVIEW}
+    if _pilot.substrate_release.upgrading(CONTEXT, RELEASE):
+        if not os.environ.get("QUARK_K8S_EVICT_WORKER_HOSTS"):
+            _pilot.refuse_awake_hosts(SRC, env, CONTEXT, None, "QUARK_K8S_EVICT_WORKER_HOSTS=1")
+        _pilot.substrate_release.ordered_upgrade(
+            CONTEXT,
+            RELEASE,
+            RELEASE.image_ref("ateworker-gvisor"),
+            lambda component: ate_setup(env, *settings, component),
+            console.print,
+        )
+    ate_setup(env, *settings, "ate-system", "--sandbox-classes=gvisor")
     if problems := _pilot.substrate_release.running_image_problems(CONTEXT, RELEASE):
         raise SystemExit("Substrate images that are not the pinned digests:\n  " + "\n  ".join(problems))
 
@@ -688,6 +699,26 @@ def stage_quark_source(dest: Path) -> None:
     (dest / ".quark-build").write_text(quark_build() + "\n")
 
 
+# For a small, short-lived machine such as a GitHub runner (.github/workflows/kind.yml). QUARK_K8S_BUILDER names a
+# buildx builder that pushes straight to the local registry, so Docker keeps no second copy of a 10 GB image.
+# QUARK_K8S_CACHE_FROM is the registry cache the images workflow writes, <prefix>:<image>-<arch>.
+BUILDER = os.environ.get("QUARK_K8S_BUILDER")
+BUILD_CACHE = os.environ.get("QUARK_K8S_CACHE_FROM")
+
+
+def build_output(image: str, arch: str) -> list[str]:
+    """buildx options for where a build goes and what it may reuse."""
+    where = ["--builder", BUILDER, "--provenance=false", "--push"] if BUILDER else ["--load"]
+    return where + (
+        ["--cache-from", f"type=registry,ref={BUILD_CACHE}:{image}-{arch}"] if BUILD_CACHE else []
+    )
+
+
+def os_patches() -> str:
+    """The images workflow's OS_PATCHES, the ISO week: the cached apt layer is only reused under the same value."""
+    return time.strftime("%G-W%V", time.gmtime())
+
+
 def workspace_image(env: dict, name: str, version: str) -> str:
     """Return a digest-pinned image in the kind registry for the selected workspace target."""
     repo = f"workspace/{name}"
@@ -719,13 +750,14 @@ def workspace_image(env: dict, name: str, version: str) -> str:
                     f"linux/{arch}",
                     "--target",
                     name,
-                    "--load",
+                    *build_output("workspace", arch),
                     "--build-context",
                     f"quark-src={staged}",
                     "--build-arg",
                     f"QUARK_COMMIT={commit}",
                     "--build-arg",
                     "QUARK_REF=checkout",
+                    *(["--build-arg", f"OS_PATCHES={os_patches()}"] if BUILD_CACHE else []),
                     "-f",
                     str(CONTAINERFILE),
                     "-t",
@@ -734,7 +766,8 @@ def workspace_image(env: dict, name: str, version: str) -> str:
                 ],
                 env=env,
             )
-        run(["docker", "push", "-q", destination], env=env)
+        if not BUILDER:
+            run(["docker", "push", "-q", destination], env=env)
 
     digest = registry_digest(repo, tag) or sys.exit(f"{destination} missing from the local registry")
     return f"{REGISTRY}/{repo}@{digest}"
@@ -1083,7 +1116,7 @@ def moto() -> Iterator[dict]:
 
 
 def seed_moto(github_app: dict | None) -> None:
-    """Tables, KMS key and the GitHub App secret. Idempotent: moto keeps them until its pod restarts."""
+    """Tables, KMS key, the state copies' bucket and the GitHub App secret. Idempotent: moto keeps them until its pod restarts."""
     with moto() as kw:
         ddb = boto3.client("dynamodb", **kw)
         existing = set(ddb.list_tables()["TableNames"])
@@ -1100,6 +1133,9 @@ def seed_moto(github_app: dict | None) -> None:
         kms = boto3.client("kms", **kw)
         if KMS_ALIAS not in {a["AliasName"] for a in kms.list_aliases()["Aliases"]}:
             kms.create_alias(AliasName=KMS_ALIAS, TargetKeyId=kms.create_key()["KeyMetadata"]["KeyId"])
+        s3 = boto3.client("s3", config=Config(s3={"addressing_style": "path"}), **kw)
+        if STATE_BUCKET not in {b["Name"] for b in s3.list_buckets()["Buckets"]}:
+            s3.create_bucket(Bucket=STATE_BUCKET)
         if github_app:
             sm = boto3.client("secretsmanager", **kw)
             body = json.dumps({k: github_app[k] for k in ("client_id", "client_secret", "slug")})
@@ -1150,9 +1186,48 @@ def deployed_templates() -> dict[str, dict]:
     }
 
 
+# The last part: a Quark Cluster core's copy with that many GiB (services/workspace-gateway/core_memory.go).
+# Or a worker host's copy with a disk of that many GiB and that class (worker_disks.go onDisk).
+TEMPLATE_NAME = re.compile(r"workspace-([a-z0-9-]+?)-v\d+(?:-m(\d+)g|-disk(\d+)g-([0-9a-f]{8}))?")
+
+
 def persona_of(actor: dict) -> str | None:
-    m = re.fullmatch(r"workspace-([a-z0-9-]+)-v\d+", actor["actorTemplate"]["name"])
+    m = TEMPLATE_NAME.fullmatch(actor["actorTemplate"]["name"])
     return m[1] if m else None
+
+
+def sized_like(actor: dict, template: dict) -> dict:
+    """The template with the memory the actor's own has, when that is more."""
+    m = TEMPLATE_NAME.fullmatch(actor["actorTemplate"]["name"])
+    limits = template.get("resources", {}).get("limits", {})
+    if not m or not m[2] or int(m[2]) << 30 <= limits.get("memoryBytes", 0):
+        return template
+    return template | {
+        "metadata": template["metadata"] | {"name": f"{template['metadata']['name']}-m{m[2]}g"},
+        "resources": template["resources"] | {"limits": limits | {"memoryBytes": int(m[2]) << 30}},
+    }
+
+
+def on_disk_like(actor: dict, template: dict) -> dict:
+    """The template with its home on the disk the actor has, as worker_disks.go's onDisk makes it: an actor's volumes
+    can't change."""
+    m = TEMPLATE_NAME.fullmatch(actor["actorTemplate"]["name"])
+    if not m or not m[3]:
+        return template
+    t = json.loads(json.dumps(template))
+    t["metadata"]["name"] += f"-disk{m[3]}g-{m[4]}"
+    home = next(v for v in t["volumes"] if v["name"] == "home")
+    del home["durableDir"]
+    home["external"] = {
+        "template": {
+            "capacityBytes": int(m[3]) << 30,
+            "externalVolumeClass": {"name": f"quark-disk-{m[4]}"},
+        }
+    }
+    t["volumes"].append({"name": "saved", "durableDir": {}})
+    t["containers"][0]["volumeMounts"].append({"name": "saved", "mountPath": "/var/lib/quark-saved"})
+    t["snapshotConfig"]["preferredFidelity"] = "SNAPSHOT_FIDELITY_VOLUMES"
+    return t
 
 
 def outdated_workspaces() -> list[tuple[dict, dict, str]]:
@@ -1166,8 +1241,9 @@ def outdated_workspaces() -> list[tuple[dict, dict, str]]:
         if old in CLUSTER_TEMPLATES and old not in templates:
             continue
         persona = old if old in templates else DEFAULT_PERSONA
-        if templates[persona]["metadata"]["name"] != a["actorTemplate"]["name"]:
-            found.append((a, templates[persona], persona))
+        template = on_disk_like(a, sized_like(a, templates[persona]))
+        if template["metadata"]["name"] != a["actorTemplate"]["name"]:
+            found.append((a, template, persona))
     return found
 
 
@@ -1180,7 +1256,8 @@ def move_workspace(actor: dict, template: dict) -> None:
         with tempfile.NamedTemporaryFile("w", suffix=".yaml") as f:
             yaml.safe_dump(template | {"metadata": template["metadata"] | {"atespace": space}}, f)
             f.flush()
-            run([*kate, "create", "actor-template", "-f", f.name], capture=True)
+            # --preview: a worker host's disk is a preview feature.
+            run([*kate, "--preview", "create", "actor-template", "-f", f.name], capture=True)
     # An open browser tab can wake it again between the two steps, and then the second one is refused.
     for _ in range(5):
         state = json.loads(run([*kate, "get", "actor", name, "-a", space, "-o", "json"], capture=True))
@@ -1189,7 +1266,7 @@ def move_workspace(actor: dict, template: dict) -> None:
             out([*kate, "suspend", "actor", name, "-a", space, "--mode=sync"])
         elif state == "ACTOR_STATE_CRASHED":  # back to its last snapshot
             out([*kate, "revert", "actor", name, "-a", space])
-        if out([*kate, "update", "actor", name, "-a", space, "--template", new])[0] == 0:
+        if out([*kate, "--preview", "update", "actor", name, "-a", space, "--template", new])[0] == 0:
             console.print(f"[green]{space}/{name}[/]: {actor['actorTemplate']['name']} -> {new}")
             return
         time.sleep(2)
@@ -1315,11 +1392,12 @@ def push_quark_control(env: dict) -> str:
     with tempfile.TemporaryDirectory(prefix="quark-src-") as staged:
         stage_quark_source(Path(staged))
         run(
-            ["docker", "buildx", "build", "--platform", f"linux/{arch}", "--load",
+            ["docker", "buildx", "build", "--platform", f"linux/{arch}", *build_output("quark-control", arch),
              "-f", str(Path(staged) / "deploy/aws/control/Dockerfile"), "-t", image, staged],
             env=env,
         )  # fmt: skip
-    run(["docker", "push", "-q", image], env=env)
+    if not BUILDER:
+        run(["docker", "push", "-q", image], env=env)
     return image
 
 
@@ -1616,6 +1694,20 @@ def selftest() -> None:
     assert again[0] == made["base"]["metadata"]["name"] and len({*again, edited}) == 3, (again, edited)
     other = base | {"containers": [base["containers"][0] | {"image": "example.com/mine@sha256:3"}]}
     assert kind_template("x", other, local, "0.3.12")["containers"][0]["image"] == "example.com/mine@sha256:3"
+    core = {
+        "metadata": {"name": "workspace-quark-core-v8"},
+        "resources": {"limits": {"memoryBytes": 24 << 30}},
+    }
+    big = sized_like({"actorTemplate": {"name": "workspace-quark-core-v7-m48g"}}, core)
+    assert big["metadata"]["name"] == "workspace-quark-core-v8-m48g"
+    assert big["resources"]["limits"]["memoryBytes"] == 48 << 30
+    assert sized_like({"actorTemplate": {"name": "workspace-quark-core-v7"}}, core) == core
+    host, worker = "workspace-quark-worker-v7-disk20g-0123abcd", load_templates()["quark-worker"]
+    moved = on_disk_like({"actorTemplate": {"name": host}}, worker)
+    assert persona_of({"actorTemplate": {"name": host}}) == "quark-worker"
+    assert moved["metadata"]["name"] == worker["metadata"]["name"] + "-disk20g-0123abcd"
+    assert moved["volumes"][0]["external"]["template"]["capacityBytes"] == 20 << 30, moved["volumes"]
+    assert on_disk_like({"actorTemplate": {"name": "workspace-quark-worker-v7"}}, worker) == worker
     assert reserved(16, 28949872, 14, 14) == {"cpu": "2", "memory": "14269808Ki"}
     assert reserved(8, 8 * 2**20, 14, 14) == {"cpu": "0", "memory": "0Ki"}  # smaller host: nothing to reserve
     assert kib("14Gi") == kib("14680064Ki") == 14 * 2**20

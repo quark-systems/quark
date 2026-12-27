@@ -24,9 +24,9 @@ Quarks never exist alone: gluons bind them into hadrons. Quark borrows that pict
 | Gluon | Control plane | the daemon, event log and coordinator that bind workers, state and memory together |
 | Hadron | Project | the goal-driven workspace: repos, backlog, holdout tests, memory and merged PRs |
 | Flavors | Harnesses | the agent CLIs workers run on |
-| Color charge | Isolation | the boundaries between the desktop, sandboxed processes and (later) cloud sandboxes |
+| Color charge | Isolation | the boundaries between the desktop, sandboxed processes and remote runtimes on a Quark Cluster |
 
-## Local today, cloud later
+## Local first, cloud when you want it
 
-Quark runs in Local mode: everything on your machine, workers as native processes or sandboxed with Seatbelt (macOS) or bubblewrap (Linux), and optionally with workers on SSH hosts.
-Cloud mode (a microVM sandbox per Project, container isolation) is planned and not built yet.
+Quark starts in Local mode: everything on your machine, workers as native processes or sandboxed with Seatbelt (macOS) or bubblewrap (Linux), and optionally with workers on SSH hosts.
+A Project can move to a Quark Cluster on Quark Cloud — one team's own Quark on its servers, with its own coordinator and worker hosts — keeping its id, issues and memory. Quark Cloud holds sign-in, orgs and roles, never a team's code or secrets.

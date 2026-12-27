@@ -41,6 +41,15 @@ pub struct Steer {
     /// acknowledge it.
     #[serde(default)]
     pub delivered_seq: Option<Seq>,
+    /// The status file as it stood when this message was typed, when it
+    /// could be read. A status-file line at or below it in the same file
+    /// was already there before the message and never answers it; a line
+    /// past it answers as before. When a line at or below it is the only
+    /// report, the message stays unanswered until a later line past the
+    /// mark (or a report through another transport) arrives: that later
+    /// report is what ends the wait, never a clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_mark: Option<quark_core::worker::StatusMark>,
     /// When the worker that got it started a turn (its harness's `busy`
     /// hook) after delivery.
     #[serde(default)]
@@ -85,6 +94,7 @@ impl Steer {
             sent_at: None,
             delivered_at: None,
             delivered_seq: None,
+            delivered_mark: None,
             read_at: None,
             answered_at: None,
         }
@@ -104,12 +114,31 @@ impl Steer {
 
     /// A worker message from `generation` at `seq`: a turn starting reads
     /// the message, anything else answers it.
-    fn acknowledge(&mut self, generation: &str, seq: Seq, at: SystemTime, message: &WorkerMessage) {
+    fn acknowledge(
+        &mut self,
+        generation: &str,
+        seq: Seq,
+        at: SystemTime,
+        message: &WorkerMessage,
+        file: Option<&quark_core::worker::StatusMark>,
+    ) {
         if self.delivered_to.as_deref() != Some(generation)
             || self.delivered_seq.is_some_and(|d| seq <= d)
             || self.answered_at.is_some()
         {
             return;
+        }
+        // A status-file line at or below the file as it stood when this
+        // message was typed was already there before the message was
+        // typed, however late it is polled: it never answers it. A line
+        // in a different file (replaced or cut and re-created) is not
+        // below the mark and answers as before. With no mark (older
+        // delivery, or the file could not be read) the sequence guard
+        // above is all there is.
+        if let (Some(mark), Some(file)) = (&self.delivered_mark, file) {
+            if mark.identity == file.identity && file.len <= mark.len {
+                return;
+            }
         }
         match message {
             // The agent starting says nothing about a message.
@@ -140,6 +169,26 @@ pub struct Parked {
     pub since: SystemTime,
 }
 
+/// A session check that could not tell whether the conversation still
+/// exists, waiting to be asked again on a later tick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingResume {
+    pub generation: String,
+    /// When the first "cannot tell" was seen.
+    pub first_at: SystemTime,
+    /// When it was last asked again.
+    pub last_at: SystemTime,
+    /// How many times it has been asked, counting the first.
+    pub checks: u32,
+    /// Whether the log already says a new conversation was started
+    /// because it still could not be told.
+    pub noted: bool,
+    /// A person opened its terminal while the check was waiting, so
+    /// ticks keep carrying it even with no message waiting.
+    #[serde(default)]
+    pub opened: bool,
+}
+
 /// The worker generation currently on a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Generation {
@@ -151,6 +200,14 @@ pub struct Generation {
     pub harness: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The agent's own id for its conversation (OpenCode's `ses_…`), when
+    /// Quark chose it at launch. `session` is the terminal it runs in.
+    #[serde(default)]
+    pub agent_session: Option<String>,
+    /// SHA-256 hex of the generation's access token; `None` for a
+    /// generation launched before tokens existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_hash: Option<String>,
     /// Set once its session ended, with the exit code if one is known.
     pub exited: Option<Option<i32>>,
     /// When it was launched.
@@ -171,6 +228,10 @@ impl Generation {
     }
 }
 
+/// A generation that ran this long before its host was lost got real work
+/// done: the losses before it no longer count.
+const STEADY_AFTER: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 /// One supervised task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Worker {
@@ -186,6 +247,17 @@ pub struct Worker {
     /// Generations started by the supervisor itself since the last spawn
     /// or relaunch a caller asked for.
     pub recoveries: u32,
+    /// How many of its generations in a row were lost with their worker
+    /// host. Not among [`Worker::recoveries`]; one that ran
+    /// [`STEADY_AFTER`] starts the count over.
+    #[serde(default)]
+    pub host_losses: u32,
+    /// The visible screen the previous generation showed when it ended,
+    /// when it could be captured. Kept across a recovery launch, so the
+    /// next exit can be compared with it; cleared by a launch a person
+    /// or the coordinator asked for, which starts the comparison over.
+    #[serde(default)]
+    pub last_exit_screen: Option<String>,
     pub steers: Vec<Steer>,
     /// Set while the current generation cannot work until a person acts.
     #[serde(default)]
@@ -194,8 +266,43 @@ pub struct Worker {
     /// its task waited, not ended.
     #[serde(default)]
     pub parked: Option<Parked>,
+    /// Set while the current generation's session check could not tell
+    /// whether its conversation still exists and is being asked again.
+    #[serde(default)]
+    pub resume_pending: Option<PendingResume>,
+    /// Launch warnings for the current generation, in the order they
+    /// were recorded; a launch can carry more than one.
+    #[serde(default)]
+    pub warnings: Vec<WorkerWarning>,
+    /// Transient prepare failures since the last successful launch. The
+    /// launch gives up after a bound, so a passing error that never
+    /// passes fails the task instead of retrying for ever.
+    #[serde(default)]
+    pub prepare_retries: u32,
     /// How the worktree went back, once it has.
     pub released: Option<ReturnOutcome>,
+}
+
+/// What a launch warning is about: the worker started but may pause,
+/// a prepare is being retried before any worker started, or OpenCode
+/// started without Quark's tools.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarningKind {
+    #[default]
+    Launch,
+    Retry,
+    OpenCodeConfig,
+}
+
+/// A launch warning shown on the task: what may pause the worker, or
+/// that a prepare is being retried and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerWarning {
+    pub generation: String,
+    pub reason: String,
+    #[serde(default)]
+    pub kind: WarningKind,
 }
 
 impl Worker {
@@ -231,12 +338,32 @@ impl Worker {
             .map(|p| p.since)
     }
 
+    /// The pending session check for the current generation, while one
+    /// is waiting to be asked again.
+    pub fn resume_pending(&self) -> Option<&PendingResume> {
+        let current = self.current.as_ref()?;
+        self.resume_pending
+            .as_ref()
+            .filter(|p| p.generation == current.id)
+    }
+
     /// Why the current generation cannot work, while it cannot.
     pub fn health(&self) -> Option<&Unhealthy> {
         let current = self.current.as_ref()?;
         self.unhealthy
             .as_ref()
             .filter(|u| u.generation == current.id)
+    }
+
+    /// The warnings for the current generation, while it has any.
+    pub fn warnings(&self) -> Vec<&WorkerWarning> {
+        let Some(current) = self.current.as_ref() else {
+            return Vec::new();
+        };
+        self.warnings
+            .iter()
+            .filter(|w| w.generation == current.id)
+            .collect()
     }
 
     fn apply(&mut self, event: SupervisorEvent, at: SystemTime, seq: Seq) {
@@ -255,13 +382,36 @@ impl Worker {
                 harness,
                 model,
                 effort,
+                agent_session,
+                token_hash,
             } => {
                 self.unhealthy = None;
                 self.parked = None;
-                self.recoveries = match cause {
-                    Cause::Recover => self.recoveries + 1,
-                    Cause::Spawn | Cause::Relaunch | Cause::Wake => 0,
-                };
+                self.resume_pending = None;
+                // A new launch starts clean: no warnings, no retry count.
+                self.warnings.clear();
+                self.prepare_retries = 0;
+                match cause {
+                    Cause::Recover => {
+                        // Keep the previous generation's exit screen: the
+                        // next exit is compared with it. Clearing it here
+                        // would make the same-screen check always see no
+                        // previous screen.
+                        let last = self.current.as_ref();
+                        let code = last.and_then(|g| g.exited).flatten();
+                        let host_lost = self.assignment.host.is_some()
+                            && code.is_none_or(|c| c == crate::hosts::NO_WORKTREE);
+                        match host_lost {
+                            true => self.host_losses += 1,
+                            false => self.recoveries += 1,
+                        }
+                    }
+                    Cause::Spawn | Cause::Relaunch | Cause::Wake => {
+                        self.recoveries = 0;
+                        self.host_losses = 0;
+                        self.last_exit_screen = None;
+                    }
+                }
                 self.current = Some(Generation {
                     id: generation,
                     session,
@@ -271,6 +421,8 @@ impl Worker {
                     harness,
                     model,
                     effort,
+                    agent_session,
+                    token_hash,
                     exited: None,
                     started_at: Some(at),
                     // Every launch types a brief or the message that woke it, so the
@@ -288,7 +440,15 @@ impl Worker {
                     self.steers.push(s);
                 }
             }
-            SupervisorEvent::Delivered { id, generation } => {
+            SupervisorEvent::Withdrawn { id } => {
+                self.steers
+                    .retain(|s| s.id != id || s.delivered_to.is_some());
+            }
+            SupervisorEvent::Delivered {
+                id,
+                generation,
+                mark,
+            } => {
                 if let Some(s) = self.steers.iter_mut().find(|s| s.id == id) {
                     if s.delivered_to.is_none() {
                         // A message typed into the running agent starts a turn.
@@ -303,6 +463,7 @@ impl Worker {
                         s.delivered_to = Some(generation);
                         s.delivered_at = Some(at);
                         s.delivered_seq = Some(seq);
+                        s.delivered_mark = mark.clone();
                     }
                 }
             }
@@ -328,10 +489,23 @@ impl Worker {
                     self.unhealthy = None;
                 }
             }
-            SupervisorEvent::Exited { generation, code } => {
+            SupervisorEvent::Exited {
+                generation,
+                code,
+                screen,
+            } => {
                 if let Some(g) = self.current.as_mut().filter(|g| g.id == generation) {
                     g.exited = Some(code);
                     g.in_turn = false;
+                    let ran = g.started_at.and_then(|s| at.duration_since(s).ok());
+                    if ran.is_some_and(|ran| ran >= STEADY_AFTER) {
+                        self.host_losses = 0;
+                    }
+                }
+                if let Some(screen) = screen {
+                    if self.current.as_ref().is_some_and(|g| g.id == generation) {
+                        self.last_exit_screen = Some(screen);
+                    }
                 }
             }
             SupervisorEvent::Parked { generation, .. } => {
@@ -345,10 +519,81 @@ impl Worker {
                     });
                 }
             }
+            SupervisorEvent::ResumeCheck { generation, opened } => {
+                if self.current.as_ref().is_some_and(|g| g.id == generation) {
+                    match self
+                        .resume_pending
+                        .as_mut()
+                        .filter(|p| p.generation == generation)
+                    {
+                        Some(p) => {
+                            p.last_at = at;
+                            p.checks += 1;
+                            p.opened |= opened;
+                        }
+                        None => {
+                            self.resume_pending = Some(PendingResume {
+                                generation,
+                                first_at: at,
+                                last_at: at,
+                                checks: 1,
+                                noted: false,
+                                opened,
+                            });
+                        }
+                    }
+                }
+            }
+            SupervisorEvent::ResumeCheckDropped { generation } => {
+                if self
+                    .resume_pending
+                    .as_ref()
+                    .is_some_and(|p| p.generation == generation)
+                {
+                    self.resume_pending = None;
+                }
+            }
+            SupervisorEvent::ResumeUnknown { generation } => {
+                if let Some(p) = self
+                    .resume_pending
+                    .as_mut()
+                    .filter(|p| p.generation == generation)
+                {
+                    p.noted = true;
+                }
+            }
             SupervisorEvent::Released { outcome } => self.released = Some(outcome),
             SupervisorEvent::Stale { .. }
             | SupervisorEvent::Stalled { .. }
             | SupervisorEvent::Handled { .. } => {}
+            SupervisorEvent::Warning {
+                generation,
+                reason,
+                attempt,
+                kind,
+            } => {
+                // A retry replaces the last retry warning (same prepare,
+                // next try); other kinds accumulate, so a launch with
+                // two warnings keeps both. A new warning for a kind that
+                // only ever occurs once replaces its earlier one.
+                let kind = if attempt.is_some() {
+                    if let Some(n) = attempt {
+                        self.prepare_retries = n;
+                    }
+                    WarningKind::Retry
+                } else {
+                    kind
+                };
+                if kind != WarningKind::Launch {
+                    self.warnings
+                        .retain(|w| !(w.generation == generation && w.kind == kind));
+                }
+                self.warnings.push(WorkerWarning {
+                    generation,
+                    reason,
+                    kind,
+                });
+            }
         }
     }
 }
@@ -447,7 +692,13 @@ impl ReadModel for Fleet {
                 let key = (event.project.clone(), env.task.clone());
                 if let Some(w) = inner.workers.get_mut(&key) {
                     for s in &mut w.steers {
-                        s.acknowledge(&env.generation, event.seq, at, &env.message);
+                        s.acknowledge(
+                            &env.generation,
+                            event.seq,
+                            at,
+                            &env.message,
+                            env.file.as_ref(),
+                        );
                     }
                     if let Some(g) = w
                         .current
@@ -519,9 +770,14 @@ impl ReadModel for Fleet {
                         worktree_at: None,
                         current: None,
                         recoveries: 0,
+                        host_losses: 0,
+                        last_exit_screen: None,
                         steers: Vec::new(),
                         unhealthy: None,
                         parked: None,
+                        resume_pending: None,
+                        warnings: Vec::new(),
+                        prepare_retries: 0,
                         released: None,
                     },
                 );
@@ -556,6 +812,7 @@ impl TaskDirectory for Fleet {
         Ok(Some(Binding {
             project: w.project,
             generation: g.id,
+            token_hash: g.token_hash,
             hook_events,
         }))
     }
@@ -605,6 +862,7 @@ mod tests {
             generation: generation.into(),
             via: Transport::Hook,
             message,
+            file: None,
         };
         let mut e = NewEvent::typed(
             HostId::from("h"),
@@ -660,9 +918,73 @@ mod tests {
                     harness: "codex".into(),
                     model: None,
                     effort: None,
+                    agent_session: None,
+                    token_hash: None,
                 },
             ),
         ]
+    }
+
+    #[tokio::test]
+    async fn warnings_keep_both_from_one_launch_and_clear_on_the_next() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let warn = |seq: u64, reason: &str, kind: WarningKind, attempt: Option<u32>| {
+            supervisor_event(
+                seq,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Warning {
+                    generation: "g1".into(),
+                    reason: reason.into(),
+                    attempt,
+                    kind,
+                },
+            )
+        };
+        let current = |fleet: &Fleet| {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+                .warnings()
+                .into_iter()
+                .map(|w| (w.kind, w.reason.clone()))
+                .collect::<Vec<_>>()
+        };
+        fleet
+            .apply(&warn(3, "both set", WarningKind::OpenCodeConfig, None))
+            .await
+            .unwrap();
+        fleet
+            .apply(&warn(4, "may pause", WarningKind::Launch, None))
+            .await
+            .unwrap();
+        let w = current(&fleet);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert_eq!(w[0].0, WarningKind::OpenCodeConfig);
+        assert_eq!(w[1].0, WarningKind::Launch);
+        // A retry replaces the previous retry, not the launch warnings.
+        fleet
+            .apply(&warn(5, "trying again", WarningKind::Retry, Some(1)))
+            .await
+            .unwrap();
+        fleet
+            .apply(&warn(6, "trying again", WarningKind::Retry, Some(2)))
+            .await
+            .unwrap();
+        let w = current(&fleet);
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert_eq!(w.last().unwrap().1, "trying again");
+        // The next launch starts clean.
+        for ev in assign_and_launch("t1", "g2", 7, sys_ts(120))
+            .into_iter()
+            .skip(1)
+        {
+            fleet.apply(&ev).await.unwrap();
+        }
+        assert!(current(&fleet).is_empty());
     }
 
     #[tokio::test]
@@ -768,12 +1090,113 @@ mod tests {
                 SupervisorEvent::Exited {
                     generation: "g1".into(),
                     code: Some(0),
+                    screen: None,
                 },
             ))
             .await
             .unwrap();
         assert!(!fleet.any_in_turn());
         assert_eq!(fleet.last_turn_at(), Some(sys_ts(140)));
+    }
+
+    #[tokio::test]
+    async fn a_recovery_keeps_the_last_exit_screen_for_the_next_comparison() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let launched = |seq: u64, generation: &str, cause: Cause, at: SystemTime| {
+            supervisor_event(
+                seq,
+                "t1",
+                at,
+                SupervisorEvent::Launched {
+                    generation: generation.into(),
+                    session: SessionId(format!("s-t1-{generation}")),
+                    backend: "tmux".into(),
+                    cause,
+                    dir: PathBuf::from("/tmp/w"),
+                    harness: "codex".into(),
+                    model: None,
+                    effort: None,
+                    agent_session: None,
+                    token_hash: None,
+                },
+            )
+        };
+        let exited = |seq: u64, generation: &str, screen: &str, at: SystemTime| {
+            supervisor_event(
+                seq,
+                "t1",
+                at,
+                SupervisorEvent::Exited {
+                    generation: generation.into(),
+                    code: Some(3),
+                    screen: Some(screen.into()),
+                },
+            )
+        };
+        let worker = || {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+        };
+
+        fleet
+            .apply(&exited(3, "g1", "trust dialog", sys_ts(110)))
+            .await
+            .unwrap();
+        assert_eq!(worker().last_exit_screen.as_deref(), Some("trust dialog"));
+
+        // A recovery launch must not clear it: g2's exit is compared
+        // with g1's screen.
+        fleet
+            .apply(&launched(4, "g2", Cause::Recover, sys_ts(120)))
+            .await
+            .unwrap();
+        assert_eq!(worker().last_exit_screen.as_deref(), Some("trust dialog"));
+        assert_eq!(worker().recoveries, 1);
+
+        fleet
+            .apply(&exited(5, "g2", "trust dialog", sys_ts(130)))
+            .await
+            .unwrap();
+        assert_eq!(worker().last_exit_screen.as_deref(), Some("trust dialog"));
+
+        // A launch a person asked for starts the comparison over.
+        fleet
+            .apply(&launched(6, "g3", Cause::Relaunch, sys_ts(140)))
+            .await
+            .unwrap();
+        assert_eq!(worker().last_exit_screen, None);
+        assert_eq!(worker().recoveries, 0);
+    }
+
+    #[tokio::test]
+    async fn a_long_run_starts_the_count_of_host_losses_over_when_it_ends() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let key = (ProjectId::from("p"), TaskId::from("t1"));
+        fleet.lock().workers.get_mut(&key).unwrap().host_losses = 10;
+        let steady = STEADY_AFTER.as_secs();
+        for (seq, ran, left) in [(3, steady - 1, 10), (4, steady, 0)] {
+            fleet
+                .apply(&supervisor_event(
+                    seq,
+                    "t1",
+                    sys_ts(100 + ran),
+                    SupervisorEvent::Exited {
+                        generation: "g1".into(),
+                        code: None,
+                        screen: None,
+                    },
+                ))
+                .await
+                .unwrap();
+            assert_eq!(fleet.get(&key.0, &key.1).unwrap().host_losses, left);
+        }
     }
 
     #[tokio::test]
@@ -810,6 +1233,7 @@ mod tests {
                 SupervisorEvent::Delivered {
                     id: "s1".into(),
                     generation: "g1".into(),
+                    mark: None,
                 },
             ),
         ] {

@@ -132,6 +132,31 @@ browser ─▶ Envoy Gateway `edge` ─▶ oauth2-proxy (SSO) ─▶ workspace-g
   `Retry-After: 5` that reloads itself. It's never cached, so it clears as soon as the script sets it back to `ready`.
   If the script died, an `updating` flag older than 30 min (`staleUpdate`) reads as `ready`. Quark tabs that are already
   open show Quark's own reconnecting state until the workspace is back.
+* **A core's memory** (`core_memory.go`). `PUT /_clusters/<dp>/memory` gives one Cluster's core more than the template's,
+  up to `CLUSTER_CORE_MEMORY_MAX_GIB` (64), kept as `core_memory_gib` on `CLUSTER#<dp>` and through upgrades.
+* **Crashes and snapshots of Quark Clusters** (`keeper.go`). One replica (lease `META#keeper-leader`) looks at every
+  Cluster's core each 30 s. A `CRASHED` one goes back to its last snapshot and is resumed: at once, then after 1, 5
+  and 15 min when it crashes again, then hourly. While the pool is full it is tried each minute until there is room. A
+  running one is paused for a new snapshot (suspend, then resume: memory kept, connections cut) once the last is
+  `CLUSTER_SNAPSHOT_EVERY` (4h; 0: never) old or from before an upgrade. That waits for a minute without work or
+  input, or, once the snapshot is `CLUSTER_SNAPSHOT_FORCE_AFTER` (4h; 0: never) overdue, pauses it at work. Nobody's
+  request fails for it: every replica holds new ones first (up to 20 s, then a 503 with `X-Quark-Saving: 1`, which the
+  app sends again), and the pause waits for the core to answer the changes it already has, or is put off.
+* **Copies of cores' state** (`statecopy.go`, on with `STATE_BUCKET`). One replica (lease `META#state-copy-leader`) asks
+  each running core about every 20 s what changed in its home, and stores the answer as
+  `state/<dp>/<generation>/<part>`. A core that crashed, and so went back to an older snapshot, says that it is behind;
+  it then gets the last generation back: its Quark and agents are stopped, the home is made what the copy says, and
+  Quark starts again. This is asked before a core gets its settings, and on each look. A core that refuses its copy three
+  times goes on from its snapshot; the refused generation is marked (`refused`) and kept. Deleting the Cluster deletes its copy. Worker hosts are not copied: their work is in
+  checkpoints (`docs/engine/remote-core.md`).
+* **Worker hosts' disks** (`worker_disks.go`, on with `WORKER_HOST_DISK_GIB`). A new worker host's `/home/dev` is a disk
+  of that size (a Substrate external volume), so its files outlive a crash of its sandbox, its node or a save. Its
+  memory isn't saved: it always starts fresh from the disk. The disk goes with the host. A host from before keeps no
+  disk; the machine list says `replace`, and its core deletes it once it is idle and nothing on it is only there.
+  `workspace-gateway disks` (`disks.go`, `k8s/platform/actor-disks`) is the CSI driver Substrate calls: it stands in
+  front of the AWS EBS CSI driver, which needs instance ids and a zone where Substrate has node names and none. A
+  deleted disk is only tagged (`quark.dev/deleted-at`) and goes for good after `DISKS_KEEP_DELETED` (7 days); until
+  then an admin can attach it to an instance and read it.
 * **Idle suspend** (`idle.go`, on unless `IDLE_TIMEOUT=0`). Substrate never suspends an actor by itself, so one replica
   at a time (lease `META#idle-leader` in the users table, renewed each tick) checks every `ready` workspace each
   `IDLE_CHECK_EVERY` (1m) and suspends a RUNNING actor (`DURABILITY_MODE_SYNCHRONOUS`) once its agents have been quiet
@@ -153,7 +178,25 @@ browser ─▶ Envoy Gateway `edge` ─▶ oauth2-proxy (SSO) ─▶ workspace-g
   due within 5 min; a wake that fails, e.g. pool full, retries for an hour). `creating`, `failed` and `updating`
   workspaces are left alone. Suspends and wakes go to the request log (`idle-suspend`, `scheduled-wake`, shown on
   `/quark8s/admin`); `idle_suspended` is shown as "Last paused" on the settings page. Suspending only frees the actor's
-  worker; worker pods and nodes don't scale down with it yet ([roadmap](../../ROADMAP.md)).
+  worker; the worker pods and nodes go with it only where the autoscaler (below) runs.
+* **Nodes that take no new wakes** (`nodes.go`). A Quark Cloud instance admin can stop new wakes on a node (`PUT
+  /_nodes/<node>/hold`, `DELETE` to allow them again, `GET /_nodes` to list). Every Worker on it is marked UNAVAILABLE
+  in Substrate, so nothing new is placed there; what runs there is left alone and wakes elsewhere next time. Substrate
+  marks a Ready pod's Worker ACTIVE again whenever the pod changes, so one replica at a time, under a lease, puts holds back every 15 seconds. A
+  wake already under way on a Worker is waited for, at most 2 minutes. Kept in the users table (`META#held-nodes`), with
+  the Workers the hold took out, so a release gives back only those.
+* **Worker autoscaling** (`autoscale.go`, `capacity.go`; EKS for Quark Cloud). An actor without room makes no pending
+  pod: `ResumeActor` just fails, so Karpenter never sees it. The gateway records each such refusal for 3 minutes
+  (`META#waiting-actors` in the users table; whoever wants the actor keeps asking, and a core is retried each minute for
+  an hour with no tab open). The same image run as `workspace-gateway autoscale` (`k8s/eks/platform/autoscaler.yaml`)
+  reads that and every Worker's room each 15 seconds from `GET /_capacity` on :8090, and scales the WorkerPool between
+  `AUTOSCALE_MIN` and `AUTOSCALE_MAX`. Up: by as many workers as those waiting need beyond the ones already starting.
+  Down: one at a time, a worker empty for `AUTOSCALE_IDLE` (10 min) while nobody waits. "Empty" means no actor on it and
+  none whose last snapshot is still only on its node. It marks that pod to be the one Kubernetes deletes, has the gateway
+  retire it (`POST /_capacity/<worker>/retire`: no new actors, look again, then drain it for good; 409 and given back if
+  something landed there), and only then lowers the pool, so no running actor is ever evicted. A worker with even one
+  small actor stays: nothing is moved to pack nodes tighter. `CAPACITY_API_TOKEN` opens only these two paths; without it
+  they are off. The autoscaler has no Substrate rights, and the gateway none on the kube API.
 * **Eviction suspend** (`idle.go`, always on, even with `IDLE_TIMEOUT=0`). When a worker goes away (WorkerPool roll or
   scale-down, node drain), Substrate sends SIGTERM to each of its actors, which then has 30 min to be suspended or is
   killed and loses everything since its last snapshot. The workspace's PID1 (`workspace-entrypoint`) traps it without
@@ -164,7 +207,15 @@ browser ─▶ Envoy Gateway `edge` ─▶ oauth2-proxy (SSO) ─▶ workspace-g
   if the pool is full, `idle_wake_at` retries it like a scheduled wake, for an hour. One that wasn't stays suspended
   until the user comes back, or wakes for its next scheduled task. Logged as `evict-suspend`. Images 0.3.0 and older
   answer 404 (their PID1 is the old app server, which exits on SIGTERM). On shutdown the controller expires its lease, so the
-  other replica takes over at its next tick instead of after 12 min.
+  other replica takes over at its next tick instead of after 14 min.
+* **Saves that fail part-way** (`provision.go` `saveActor`). Substrate ends every call after 10 minutes, and that is
+  compiled in. A synchronous suspend must fit the checkpoint and its whole upload in it, which a 24 GiB worker host does
+  not. So worker hosts are suspended with `DURABILITY_MODE_ASYNCHRONOUS`: the call ends once the checkpoint is on the node,
+  and atelet uploads it from there, trying again until it is in S3. An actor left `SUSPENDING` still has its finished
+  checkpoint on the node; suspending it again records that one rather than take another. The gateway does so within the
+  suspend, at the actor's next wake or upgrade, and at each idle tick (cores and workspaces). Until the upload is done the
+  node has the only copy: the autoscaler keeps that worker, `POST …/revert` and `DELETE` answer 409, and a crashed worker host waits up
+  to 30 minutes for it before it goes back to the snapshot before.
 * The gateway serves `/quark8s/healthz` directly and accepts `/_gateway/healthz` for older probe manifests.
 * **quark8s pages live under `/quark8s/`** and share the theme in `ui.go`. Old `/quark8s/` links redirect to their
   new paths with their query strings. Forms preserve their method and body through a 308 redirect.

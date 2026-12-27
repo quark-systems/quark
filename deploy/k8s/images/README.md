@@ -35,7 +35,7 @@ No kind/docker/podman: gVisor actors are unprivileged and have no container runt
 
 ## Build
 
-**Quark Cloud deployments (EKS) never build this image themselves.** `.github/workflows/images.yml` builds the `base` target for amd64 and arm64 from each commit, signs it and publishes `ghcr.io/quark-systems/quark/workspace:sha-<commit>`, and `scripts/eks.py` verifies and mirrors it (docs/images-supply-chain.md). What follows is for local builds and kind.
+**Quark Cloud deployments (EKS) never build this image themselves.** `.github/workflows/images.yml` builds the `base` target for amd64 and arm64 once a night for main (plus `v*` releases, `hotfix/**` branches and hand-started runs), signs it and publishes `ghcr.io/quark-systems/quark/workspace:sha-<commit>`, and `scripts/eks.py` verifies and mirrors it (docs/images-supply-chain.md). What follows is for local builds and kind.
 
 EKS workers are `linux/amd64`, so everything that ships targets that. On an arm64 Mac this runs under emulation and is slow (the base takes several minutes, personas longer).
 

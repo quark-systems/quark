@@ -126,6 +126,7 @@ async fn rig() -> Rig {
         beads: Default::default(),
         coordinator: None,
         side_chats: None,
+        pushes: false,
     })
     .nest(
         coordinator_http::PREFIX,
@@ -177,6 +178,7 @@ impl Rig {
                 key: key.into(),
                 question: question.into(),
             },
+            file: None,
         };
         self.log
             .append(
@@ -342,10 +344,13 @@ async fn answering_a_worker_s_decision_tells_the_coordinator() {
                     terminal: None,
                     worktree: None,
                     worktree_at: None,
+                    agent_session: None,
                     host: None,
                     unhealthy: None,
                     unanswered_since: None,
                     parked_at: None,
+                    warnings: Vec::new(),
+                    session_ended: false,
                 }],
             },
         )

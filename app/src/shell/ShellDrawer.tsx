@@ -3,8 +3,9 @@
 // /v1/shells/{id}/stream and never enters the event log.
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { api, NotAvailable, Terminal } from "../api";
+import { TerminalFailed } from "../components/TerminalFailed";
 import { useRoute } from "../nav";
-import { isPaused, useStore } from "../store";
+import { isPaused, useStore, taskOf } from "../store";
 import { mountTerminal, resetTerm, TermHandle, TermStatus } from "../terminal";
 import { Button, Icon, IconButton } from "../ui";
 import { errText } from "../util";
@@ -53,7 +54,7 @@ export function ShellDrawer() {
   const open = useShellDrawer();
   const route = useRoute();
   const projects = useStore((s) => s.projects);
-  const tasks = useStore((s) => s.tasks);
+  const taskProject = useStore((s) => (route.name === "task" ? taskOf(s, route.id)?.project_id ?? null : null));
   const instanceId = useStore((s) => s.instanceId);
   const paused = useStore((s) => s.asleep || s.authExpired);
 
@@ -70,9 +71,7 @@ export function ShellDrawer() {
     ? route.id
     : "project" in route && typeof route.project === "string"
       ? route.project
-      : route.name === "task"
-        ? tasks[route.id]?.project_id ?? null
-        : null;
+      : taskProject;
   const projectName = projectId ? projects[projectId]?.name ?? null : null;
   const projectRef = useRef(projectId);
   projectRef.current = projectId;
@@ -281,12 +280,7 @@ function ShellTerminalBody({ id, onRetry }: { id: string; onRetry: () => void })
     return <div className="unavailable"><div className="u-title">{handle?.error ?? "Terminal unavailable"}</div></div>;
   }
   if (status === "error") {
-    return (
-      <div className="shell-empty">
-        <span className="bad">{handle?.error ?? "Terminal failed"}</span>
-        <Button onClick={onRetry}>Retry</Button>
-      </div>
-    );
+    return <TerminalFailed h={handle} onRetry={onRetry} />;
   }
   return <div className="shell-term" ref={container} data-testid={`shell-term-${id}`} />;
 }

@@ -13,7 +13,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::forge::Forge;
-use crate::health::{classify, green_checks, ran_checks};
+use crate::health::{classify, green_checks, ran_checks, skipped_checks};
 use crate::kinds;
 use crate::rules::{
     dispatch_decision, merge_decision, observe, Decision, DispatchFacts, Episode, Freshness,
@@ -193,6 +193,32 @@ impl NativeGuard {
             .cloned()
     }
 
+    /// How the base branch `repo`/`branch` stands, from one read of its
+    /// tip and checks: clear, red, red with a person overriding the
+    /// episode, or unreadable. Advances the episode exactly as a merge
+    /// decision does, but reads nothing about any head, so asking costs
+    /// two forge reads and no fetch, gates or push. An unreadable base
+    /// answers [`MainStatus::Unknown`], not clear.
+    pub async fn base_standing(
+        &self,
+        project: &ProjectId,
+        repo: &str,
+        branch: &str,
+    ) -> Result<MainStatus> {
+        // The target is built locally, never recorded: asking about one
+        // branch must not move the Project's merge target, which a
+        // concurrent merge into another base branch (between its own
+        // `set_target` and `decide`) and `episode`/`red_main_question`
+        // rely on. `observe_locked` advances only the asked branch's
+        // episode, under the guard's read turn.
+        let t = Target {
+            repo: repo.to_string(),
+            branch: branch.to_string(),
+        };
+        let _turn = self.turn.lock().await;
+        Ok(self.observe_locked(project, &t).await?.0.status)
+    }
+
     /// Whether a person has answered `decision`.
     pub fn is_answered(&self, decision: &str) -> bool {
         self.answered.lock().unwrap().contains(decision)
@@ -318,7 +344,37 @@ impl NativeGuard {
     /// fails refuses the merge as [`Reason::HeadUnreadable`], and the message
     /// says which read failed and how.
     pub async fn decide(&self, change: &Change, verdict: &Verdict) -> Result<Decision> {
-        if verdict.head != change.head {
+        self.decide_inner(change, verdict, verdict, None).await
+    }
+
+    /// A `same_files` merge whose head is behind `expected_tip` but touches
+    /// no file the base changed since the merge base. The freshness rule
+    /// is replaced by that comparison, and `gates` is the verdict for the
+    /// head brought up to date with `expected_tip` (run in scratch, not
+    /// pushed), which is not `change.head`: the two are never passed off
+    /// as one another. The guard still re-reads main and refuses when its
+    /// tip is no longer the one compared. A behind head may merge only
+    /// while main is clear or a person overrode the guardrail: passing a
+    /// failing check on a head that does not contain main's newest commit
+    /// proves nothing about the merged result.
+    pub async fn decide_disjoint(
+        &self,
+        change: &Change,
+        gates: &Verdict,
+        expected_tip: &str,
+    ) -> Result<Decision> {
+        self.decide_inner(change, gates, gates, Some(expected_tip))
+            .await
+    }
+
+    async fn decide_inner(
+        &self,
+        change: &Change,
+        verdict: &Verdict,
+        gates: &Verdict,
+        disjoint_tip: Option<&str>,
+    ) -> Result<Decision> {
+        if disjoint_tip.is_none() && verdict.head != change.head {
             return Ok(Decision {
                 allow: false,
                 reason: Reason::GatesNotPassed,
@@ -328,11 +384,23 @@ impl NativeGuard {
                 ),
             });
         }
-        if !verdict.passed() {
+        if disjoint_tip.is_some() && gates.head == change.head {
+            // A disjoint decision needs a verdict for a different commit:
+            // the head brought up to date with the tip.
             return Ok(Decision {
                 allow: false,
                 reason: Reason::GatesNotPassed,
-                message: verdict
+                message: format!(
+                    "the gates ran on {}, the head as it is, not on the head brought up to date with the tip",
+                    gates.head
+                ),
+            });
+        }
+        if !gates.passed() {
+            return Ok(Decision {
+                allow: false,
+                reason: Reason::GatesNotPassed,
+                message: gates
                     .conflict
                     .as_ref()
                     .map(|c| format!("rebase conflict: {c}"))
@@ -342,10 +410,11 @@ impl NativeGuard {
         let t = self.target(&change.project)?;
         let head = &change.head[..change.head.len().min(12)];
         let mut attempt = 1;
-        let (o, behind) = loop {
+        let (o, behind, observed_tip) = loop {
             // Held for one read, not across the pause.
             let turn = self.turn.lock().await;
             let (o, tip) = self.observe_locked(&change.project, &t).await?;
+            let observed_tip = tip.clone();
             let behind = match tip {
                 Ok(tip) => self
                     .forge
@@ -370,32 +439,66 @@ impl NativeGuard {
                     attempt += 1;
                     tokio::time::sleep(self.read_pause).await;
                 }
-                _ => break (o, behind),
+                _ => break (o, behind, observed_tip),
             }
         };
         let _turn = self.turn.lock().await;
         let mut green = BTreeSet::new();
+        let mut skipped = BTreeSet::new();
         let mut ran = BTreeSet::new();
         let mut settled = false;
         if o.status == MainStatus::Red {
             if let Ok((runs, statuses)) = self.forge.checks(&t.repo, &change.head).await {
                 green = green_checks(&runs, &statuses);
+                skipped = skipped_checks(&runs, &statuses);
                 (ran, settled) = ran_checks(&runs, &statuses);
             }
         }
+        let freshness = match (disjoint_tip, &behind) {
+            // Compared against this tip and still that tip: the file
+            // comparison, not freshness, is what lets a behind head merge.
+            (Some(expected), Ok(_)) if observed_tip.as_ref().is_ok_and(|t| t == expected) => {
+                Freshness::Fresh
+            }
+            (Some(_), Ok(_)) => Freshness::Stale,
+            _ => Freshness::from_behind(behind.as_ref().ok().copied()),
+        };
         let facts = MergeFacts {
             head: change.head.clone(),
-            freshness: Freshness::from_behind(behind.as_ref().ok().copied()),
+            freshness,
             // The verdict passed on this head, which is the gate evidence.
             gates: None,
             main: o.status,
             failing: o.episode.map(|e| e.checks).unwrap_or_default(),
             green,
+            skipped,
             ran,
             settled,
             branch: t.branch.clone(),
         };
         let mut d = merge_decision(&facts);
+        // A head behind main does not contain main's newest commit, so its
+        // green run of a failing check says nothing about the merged
+        // result: `FixesMain` and `RedOffPulls` do not apply to it. It
+        // merges only while main is clear or a person overrode the
+        // guardrail; otherwise the caller brings it up to date and
+        // checks again, as `always` does.
+        if disjoint_tip.is_some()
+            && d.allow
+            && matches!(behind, Ok(n) if n > 0)
+            && !matches!(o.status, MainStatus::Clear | MainStatus::Overridden)
+        {
+            d = Decision {
+                allow: false,
+                reason: Reason::MainRed,
+                message: format!(
+                    "{} is not clear and this head does not contain {}'s newest commit, so \
+                     its passing checks prove nothing about the merged result; bringing it \
+                     up to date and checking again",
+                    t.branch, t.branch
+                ),
+            };
+        }
         if let (Reason::HeadUnreadable, Err(why)) = (d.reason, behind) {
             d.message = format!("{why} (read {attempt} times)");
         }
@@ -733,6 +836,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_skipped_check_never_fixes_a_red_main_but_merges_when_main_is_clear() {
+        let (forge, _log, guard, p) = setup();
+        forge.set_tip("acme/app", "main", RED);
+        forge.set_checks(
+            RED,
+            vec![CheckRun::new(1, "rust", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_behind(RED, HEAD, 0);
+        let c = change(&p, "t1");
+        // The change's rust job was skipped (docs-only): that is not a fix.
+        forge.set_checks(
+            HEAD,
+            vec![CheckRun::new(2, "rust", "completed", Some("skipped"))],
+            vec![],
+        );
+        let d = guard.decide(&c, &passed(HEAD)).await.unwrap();
+        assert_eq!((d.allow, d.reason), (false, Reason::MainRed), "{d:?}");
+        assert!(
+            d.message.contains("rust was skipped on this pull request"),
+            "{}",
+            d.message
+        );
+        // An actual pass of rust fixes it.
+        forge.set_checks(
+            HEAD,
+            vec![CheckRun::new(3, "rust", "completed", Some("success"))],
+            vec![],
+        );
+        assert!(guard.decide(&c, &passed(HEAD)).await.unwrap().allow);
+        // Main clear: a skipped check merges.
+        forge.set_checks(
+            RED,
+            vec![CheckRun::new(4, "rust", "completed", Some("success"))],
+            vec![],
+        );
+        forge.set_checks(
+            HEAD,
+            vec![CheckRun::new(5, "rust", "completed", Some("skipped"))],
+            vec![],
+        );
+        assert!(guard.decide(&c, &passed(HEAD)).await.unwrap().allow);
+    }
+
+    #[tokio::test]
+    async fn a_main_only_check_failing_lets_a_skipped_rust_change_merge() {
+        let (forge, _log, guard, p) = setup();
+        forge.set_tip("acme/app", "main", RED);
+        // The Browser suite runs on main only and fails there.
+        forge.set_checks(
+            RED,
+            vec![CheckRun::new(1, "Browser", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_behind(RED, HEAD, 0);
+        let c = change(&p, "t1");
+        // An app-only change: CI skips rust for it, the rest passes.
+        forge.set_checks(
+            HEAD,
+            vec![
+                CheckRun::new(2, "rust", "completed", Some("skipped")),
+                CheckRun::new(3, "desktop-app", "completed", Some("success")),
+            ],
+            vec![],
+        );
+        let d = guard.decide(&c, &passed(HEAD)).await.unwrap();
+        assert_eq!(d.reason, Reason::RedOffPulls, "{d:?}");
+        assert!(d.allow, "{d:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_check_on_main_opens_no_episode_and_does_not_close_one() {
+        let (forge, _log, guard, p) = setup();
+        forge.set_tip("acme/app", "main", RED);
+        forge.set_checks(
+            RED,
+            vec![CheckRun::new(1, "ci", "completed", Some("cancelled"))],
+            vec![],
+        );
+        assert_eq!(guard.main_health(&p).await.unwrap(), MainHealth::Green);
+        assert!(guard.episode(&p).is_none());
+        // A red read opens it; a cancelled read after does not close it.
+        forge.set_checks(
+            RED,
+            vec![CheckRun::new(2, "ci", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        forge.set_checks(
+            RED,
+            vec![CheckRun::new(3, "ci", "completed", Some("cancelled"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        assert!(guard.episode(&p).is_some());
+    }
+
+    #[tokio::test]
     async fn unreadable_main_refuses_merges_but_not_dispatch() {
         let (_forge, _log, guard, p) = setup();
         let c = change(&p, "t1");
@@ -742,5 +949,52 @@ mod tests {
             guard.main_health(&p).await.unwrap(),
             MainHealth::Unknown { .. }
         ));
+    }
+    #[tokio::test]
+    async fn asking_about_another_branch_keeps_the_projects_target() {
+        let (forge, _log, guard, p) = setup();
+        // Main turns red and a merge decision opens its episode.
+        forge.set_tip("acme/app", "main", RED);
+        forge.set_checks(
+            RED,
+            vec![CheckRun::new(1, "ci", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_behind(RED, HEAD, 0);
+        assert!(!guard
+            .may_merge(&change(&p, "t1"), &passed(HEAD))
+            .await
+            .unwrap()
+            .allowed());
+        let target = guard.current_target(&p).unwrap();
+        let episode = guard.episode(&p).unwrap();
+        assert_eq!(
+            (target.repo.as_str(), target.branch.as_str()),
+            ("acme/app", "main")
+        );
+        // Ask about another base branch, green and then red: the
+        // question is answered, but the Project still merges into main
+        // and `episode` still names main's episode.
+        forge.set_tip("acme/app", "dev", FIXED);
+        forge.set_checks(
+            FIXED,
+            vec![CheckRun::new(2, "ci", "completed", Some("success"))],
+            vec![],
+        );
+        assert_eq!(
+            guard.base_standing(&p, "acme/app", "dev").await.unwrap(),
+            MainStatus::Clear
+        );
+        forge.set_checks(
+            FIXED,
+            vec![CheckRun::new(3, "ci", "completed", Some("failure"))],
+            vec![],
+        );
+        assert_eq!(
+            guard.base_standing(&p, "acme/app", "dev").await.unwrap(),
+            MainStatus::Red
+        );
+        assert_eq!(guard.current_target(&p).unwrap(), target);
+        assert_eq!(guard.episode(&p).unwrap(), episode);
     }
 }

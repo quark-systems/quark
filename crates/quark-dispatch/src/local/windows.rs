@@ -133,7 +133,7 @@ fn spend_priority(windows: &[&Window], now: f64) -> Option<f64> {
         sum += gap * (end - start);
         weight += end - start;
     }
-    (weight > 0.0).then(|| sum / weight)
+    (weight > 0.0).then_some(sum / weight)
 }
 
 /// One scope's row, bounded by `windows`.

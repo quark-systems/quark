@@ -28,6 +28,7 @@ npm test                # unit tests (vitest)
 npm run e2e             # Playwright against the demo daemon
 ```
 
+- Dev and test builds use small debug information by default (see [Build sizes](docs/development/README.md#build-sizes)); do not add `CARGO_PROFILE_*_DEBUG` or `CARGO_INCREMENTAL` settings to scripts or CI to work around build size — set them only for a one-off debugger session as documented there.
 - After changing the `/v1` API, regenerate the contract with `cargo run -p quarkd -- openapi > api/openapi.json` and commit it. CI checks the API stays compatible with the last release.
 - For a change you can see in the app, prove it in the running product, not only in tests: the `verify-quark` agent skill (`.agents/skills/verify-quark`) launches an isolated quarkd and app and drives them.
 

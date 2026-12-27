@@ -18,6 +18,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use quark_gh::Gh;
 use quark_harness::HostEnv;
 use quark_systems::{AgentRole, AuthState};
 use serde::Serialize;
@@ -178,9 +179,11 @@ pub async fn check_with(
         }
     };
     let gh_auth = match &gh {
-        Some((path, _)) => Some(gh_auth_probe(path).await),
+        Some((path, _)) => Some(gh_auth_probe(&Gh::new(path.to_string_lossy())).await),
         None => None,
     };
+    let (gh_auth, keyring_unusable) =
+        gh_auth.map_or((None, false), |(probe, unusable)| (Some(probe), unusable));
     let infos = harnesses.list(true).await;
 
     let brew_fix = |formula: &str| {
@@ -197,7 +200,7 @@ pub async fn check_with(
     };
     let mut checks = Vec::new();
 
-    checks.push(tool(
+    let mut git_check = tool(
         "git",
         "git",
         true,
@@ -205,7 +208,20 @@ pub async fn check_with(
         git.as_ref(),
         None,
         brew_fix("git"),
-    ));
+    );
+    // Quark is checked against git 2.34 or later; older versions are not
+    // checked. The trial merges behind conflict lists and landed work use
+    // a throwaway-index fallback there, so an old git warns rather than
+    // blocks, and anything it cannot answer counts as unlanded.
+    if let Some((_, version)) = &git {
+        if git_is_old(version) {
+            git_check.status = CheckStatus::Warn;
+            git_check
+                .detail
+                .push_str("; older than git 2.34, the version Quark is checked against");
+        }
+    }
+    checks.push(git_check);
     checks.push(tool(
         "git-lfs",
         "Git LFS",
@@ -272,7 +288,11 @@ pub async fn check_with(
     checks.push(if crate::credentials::org_github_unlinked() {
         org_github_check(opts.github_connect_url.as_deref())
     } else {
-        gh_auth_check(gh_auth.as_ref(), opts.github_connect_url.as_deref())
+        gh_auth_check(
+            gh_auth.as_ref(),
+            opts.github_connect_url.as_deref(),
+            keyring_unusable,
+        )
     });
     if !opts.hosted {
         checks.push(github_ssh_check(github_ssh.as_ref(), gh.is_some()));
@@ -366,6 +386,128 @@ enum GhAuth {
     Accounts(Vec<GhAccount>),
     /// An older gh: `gh auth status --hostname github.com`.
     Plain(Ran),
+    /// It did not answer, so nothing is known about signing in.
+    NoAnswer(String),
+    /// It works, but the login may be in a system keyring that can't be
+    /// read now: why, and what to do.
+    LockedOut(String),
+}
+
+/// When GitHub could not be asked, in plain words. All of these mean
+/// "couldn't check GitHub just now", never "not signed in": a rate limit
+/// (primary or secondary), a server error, no network, or a request that
+/// timed out. Only a 401 or no account at all is really signed out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unavailable {
+    RateLimited,
+    ServerError,
+    NoNetwork,
+    Timeout,
+    Refused,
+}
+
+impl Unavailable {
+    fn reason(self) -> &'static str {
+        match self {
+            Unavailable::RateLimited => "GitHub is rate limiting requests right now",
+            Unavailable::ServerError => "GitHub had a server error",
+            Unavailable::NoNetwork => "there is no network connection",
+            Unavailable::Timeout => "GitHub timed out",
+            Unavailable::Refused => "GitHub refused the request",
+        }
+    }
+}
+
+/// Why `gh` could not answer, from what it printed. A 403 or 429 counts as
+/// a rate limit only with GitHub's rate-limit words (a plain 403 is just
+/// refused), and the words `gh auth status` adds about the token cannot be
+/// trusted alone: a rate limit also prints "The token ... is invalid".
+fn classify_unavailable(text: &str) -> Option<Unavailable> {
+    let t = text.to_ascii_lowercase();
+    let has_status = |code: &str| {
+        t.contains(&format!("http {code}"))
+            || t.contains(&format!("status {code}"))
+            || t.contains(&format!(": {code} "))
+            || t.contains(&format!(": {code}"))
+            || t.contains(&format!("({code})"))
+    };
+    let rate_words = t.contains("rate limit")
+        || t.contains("too many requests")
+        || t.contains("secondary rate limit");
+    if rate_words || has_status("429") {
+        return Some(Unavailable::RateLimited);
+    }
+    if has_status("403") {
+        return Some(Unavailable::Refused);
+    }
+    if (500..=599).any(|c| has_status(&c.to_string()))
+        || t.contains("bad gateway")
+        || t.contains("service unavailable")
+        || t.contains("server error")
+        || t.contains("internal server error")
+    {
+        return Some(Unavailable::ServerError);
+    }
+    if t.contains("could not resolve")
+        || t.contains("no such host")
+        || t.contains("network is unreachable")
+        || t.contains("connection refused")
+        || t.contains("connection reset")
+        || t.contains("could not connect")
+        || t.contains("network error")
+        || t.contains("dns")
+    {
+        return Some(Unavailable::NoNetwork);
+    }
+    if t.contains("timed out") || t.contains("timeout") {
+        return Some(Unavailable::Timeout);
+    }
+    None
+}
+
+/// Really signed out: a 401, or gh saying there is no account / no login.
+/// Anything else that fails to answer is `Unavailable`, not this.
+fn is_signed_out_text(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("401")
+        || t.contains("not logged in")
+        || t.contains("failed to log in")
+        || t.contains("no accounts")
+        || t.contains("no active account")
+        || t.contains("authentication failed")
+        // Plain `gh auth status` on a revoked/expired token: "The token in
+        // GH_TOKEN is invalid." (Transient causes are classified first.)
+        || (t.contains("token") && t.contains("invalid"))
+}
+
+/// When the last probe confirmed signing in, so a warning can say the last
+/// good answer was recent instead of leaving the sign-in in doubt.
+static LAST_GOOD_GH_AUTH: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+fn remember_good_gh_auth() {
+    if let Ok(mut slot) = LAST_GOOD_GH_AUTH.lock() {
+        *slot = Some(std::time::Instant::now());
+    }
+}
+
+/// `; last good check was 2 min ago` when a good answer is recent, else "".
+fn last_good_note() -> String {
+    let Ok(slot) = LAST_GOOD_GH_AUTH.lock() else {
+        return String::new();
+    };
+    let Some(at) = *slot else {
+        return String::new();
+    };
+    let secs = at.elapsed().as_secs();
+    if secs >= 30 * 60 {
+        return String::new();
+    }
+    if secs < 60 {
+        format!("; last good check was {secs} s ago")
+    } else {
+        format!("; last good check was {} min ago", secs / 60)
+    }
 }
 
 /// Asks gh about each account. Plain `gh auth status` exits 1 when any
@@ -375,9 +517,41 @@ enum GhAuth {
 /// account. github.com is asked on its own so a host that hangs until the
 /// probe times out cannot hide it; the full listing only names other
 /// accounts.
-async fn gh_auth_probe(gh: &Path) -> GhAuth {
+/// What `gh` says about signing in, and whether a sign-in command shown
+/// to a person must avoid the system keyring (locked, missing or failing
+/// on Linux, so plain `gh auth login` would wait on a prompt).
+async fn gh_auth_probe(gh: &Gh) -> (GhAuth, bool) {
+    // Someone may have unlocked the keyring just now.
+    gh.look_again().await;
+    let found = gh_auth_answer(gh).await;
+    // A rate limit, server error or lost connection is not signed out.
+    let unsure = |text: &str| classify_unavailable(text).is_some();
+    let signed_out = match &found {
+        GhAuth::Accounts(a) => !a.iter().any(|a| {
+            a.host == GITHUB_HOST
+                && a.active
+                && (a.state == "success"
+                    || a.error.as_deref().is_some_and(unsure)
+                    || a.state == "timeout")
+        }),
+        GhAuth::Plain(r) => !r.ok && !unsure(&r.output),
+        _ => false,
+    };
+    if matches!(&found, GhAuth::Plain(r) if r.ok)
+        || matches!(&found, GhAuth::Accounts(a) if a.iter().any(|a| a.host == GITHUB_HOST && a.active && a.state == "success"))
+    {
+        remember_good_gh_auth();
+    }
+    let unusable = gh.keyring_unusable().await;
+    match gh.locked_out().await {
+        Some(help) if signed_out => (GhAuth::LockedOut(help), unusable),
+        _ => (found, unusable),
+    }
+}
+
+async fn gh_auth_answer(gh: &Gh) -> GhAuth {
     let (github, all) = tokio::join!(
-        run(
+        run_gh(
             gh,
             &[
                 "auth",
@@ -388,18 +562,39 @@ async fn gh_auth_probe(gh: &Path) -> GhAuth {
                 "hosts"
             ]
         ),
-        run(gh, &["auth", "status", "--json", "hosts"]),
+        run_gh(gh, &["auth", "status", "--json", "hosts"]),
     );
+    let github = match github {
+        Ok(r) => r,
+        Err(e) => return GhAuth::NoAnswer(e),
+    };
     let Some(mut accounts) = parse_gh_status(&github.output) else {
-        return GhAuth::Plain(run(gh, &["auth", "status", "--hostname", GITHUB_HOST]).await);
+        return match run_gh(gh, &["auth", "status", "--hostname", GITHUB_HOST]).await {
+            Ok(r) => GhAuth::Plain(r),
+            Err(e) => GhAuth::NoAnswer(e),
+        };
     };
     accounts.extend(
-        parse_gh_status(&all.output)
+        all.ok()
+            .and_then(|r| parse_gh_status(&r.output))
             .unwrap_or_default()
             .into_iter()
             .filter(|a| a.host != GITHUB_HOST),
     );
     GhAuth::Accounts(accounts)
+}
+
+/// Runs gh as a probe: what it printed, or why it did not answer.
+async fn run_gh(gh: &Gh, args: &[&str]) -> Result<Ran, String> {
+    // Setup is what a person opens: it goes first, not behind a hold.
+    let a = gh
+        .run_now(args, PROBE_TIMEOUT)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Ran {
+        ok: a.ok,
+        output: format!("{}{}", String::from_utf8_lossy(&a.stdout), a.stderr),
+    })
 }
 
 /// Every account from `gh auth status --json hosts`, or `None` when the
@@ -446,7 +641,45 @@ fn org_github_check(connect_url: Option<&str>) -> Check {
     }
 }
 
-fn gh_auth_check(probe: Option<&GhAuth>, connect_url: Option<&str>) -> Check {
+/// Plain words for why the file-based sign-in is the one shown: the
+/// system keyring can't be read here, and plain `gh auth login` would
+/// wait on a keyring prompt nobody can answer.
+const KEYRING_SIGN_IN_NOTE: &str =
+    "the system keyring can't be read here, so this form keeps the sign-in in a file only you can read, not in the keyring";
+
+/// How to sign in when not signed in: the deployment's connect page when
+/// it named one, else a terminal command — the file-based form when the
+/// keyring can't be read, plain `gh auth login` when it can.
+fn sign_in_fix(connect_url: Option<&str>, keyring_unusable: bool) -> Fix {
+    if let Some(url) = connect_url {
+        return Fix {
+            label: "Connect GitHub".into(),
+            command: String::new(),
+            runnable: false,
+            url: Some(url.to_string()),
+        };
+    }
+    if keyring_unusable {
+        return Fix {
+            label: "Sign in without the keyring".into(),
+            command: quark_gh::SIGN_IN.into(),
+            runnable: false,
+            url: None,
+        };
+    }
+    Fix {
+        label: "Sign in".into(),
+        command: "gh auth login".into(),
+        runnable: false,
+        url: None,
+    }
+}
+
+fn gh_auth_check(
+    probe: Option<&GhAuth>,
+    connect_url: Option<&str>,
+    keyring_unusable: bool,
+) -> Check {
     let check = |status, detail: String, fix| Check {
         id: "gh_auth".into(),
         title: "Signed in to GitHub".into(),
@@ -456,21 +689,14 @@ fn gh_auth_check(probe: Option<&GhAuth>, connect_url: Option<&str>) -> Check {
         why: "Quark reads and merges pull requests as you.".into(),
         fix,
     };
-    let login = || {
-        if let Some(url) = connect_url {
-            Some(Fix {
-                label: "Connect GitHub".into(),
-                command: String::new(),
-                runnable: false,
-                url: Some(url.to_string()),
-            })
+    let login = || Some(sign_in_fix(connect_url, keyring_unusable));
+    // Say what the file-based form does, in the check's detail, when that
+    // is the command shown.
+    let note = |detail: String| -> String {
+        if keyring_unusable && connect_url.is_none() {
+            format!("{detail} ({KEYRING_SIGN_IN_NOTE})")
         } else {
-            Some(Fix {
-                label: "Sign in".into(),
-                command: "gh auth login".into(),
-                runnable: false,
-                url: None,
-            })
+            detail
         }
     };
     let accounts = match probe {
@@ -481,10 +707,70 @@ fn gh_auth_check(probe: Option<&GhAuth>, connect_url: Option<&str>) -> Check {
                 None,
             )
         }
+        Some(GhAuth::NoAnswer(why)) => {
+            let reason = classify_unavailable(why)
+                .map(|u| u.reason().to_string())
+                .unwrap_or_else(|| why.clone());
+            return check(
+                CheckStatus::Warn,
+                format!(
+                    "couldn't check GitHub just now: {reason}{}",
+                    last_good_note()
+                ),
+                None,
+            );
+        }
+        Some(GhAuth::LockedOut(why)) => {
+            let fix = connect_url.map_or_else(
+                || {
+                    Some(Fix {
+                        label: "Sign in without the keyring".into(),
+                        command: quark_gh::SIGN_IN.into(),
+                        runnable: false,
+                        url: None,
+                    })
+                },
+                |_| login(),
+            );
+            // The command is the fix, shown beside it.
+            let command = format!(": {}", quark_gh::SIGN_IN);
+            let why = why.strip_suffix(&command).unwrap_or(why);
+            return check(CheckStatus::Missing, why.into(), fix);
+        }
         Some(GhAuth::Plain(r)) if r.ok => {
             let detail =
                 first_line_with(&r.output, "Logged in").unwrap_or_else(|| "signed in".into());
             return check(CheckStatus::Ok, detail, None);
+        }
+        Some(GhAuth::Plain(r)) if classify_unavailable(&r.output).is_some() => {
+            // The rate-limit words win over "the token is invalid": gh
+            // prints both for a limit, and the sign-in is fine.
+            let reason = classify_unavailable(&r.output).unwrap().reason();
+            return check(
+                CheckStatus::Warn,
+                format!(
+                    "couldn't check GitHub just now: {reason}{}",
+                    last_good_note()
+                ),
+                None,
+            );
+        }
+        Some(GhAuth::Plain(r)) if !is_signed_out_text(&r.output) => {
+            // A failure that is neither a classified outage nor a 401 is
+            // still not proof of sign-out: warn, do not offer Sign in.
+            return check(
+                CheckStatus::Warn,
+                format!(
+                    "couldn't check GitHub just now: {}{}",
+                    r.output
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty() && !l.starts_with(GITHUB_HOST))
+                        .unwrap_or("gh did not answer"),
+                    last_good_note()
+                ),
+                None,
+            );
         }
         Some(GhAuth::Plain(r)) => {
             let why = r
@@ -497,7 +783,7 @@ fn gh_auth_check(probe: Option<&GhAuth>, connect_url: Option<&str>) -> Check {
                         .to_string()
                 });
             let detail = why.map_or("not signed in".into(), |w| format!("not signed in: {w}"));
-            return check(CheckStatus::Missing, detail, login());
+            return check(CheckStatus::Missing, note(detail), login());
         }
         Some(GhAuth::Accounts(a)) => a,
     };
@@ -525,6 +811,23 @@ fn gh_auth_check(probe: Option<&GhAuth>, connect_url: Option<&str>) -> Check {
             format!("{GITHUB_HOST} as {}{also}", a.login),
             None,
         ),
+        Some(a) if a.state == "timeout" || classify_unavailable(&why(a)).is_some() => {
+            // Not signed in: GitHub could not be asked. A 401 falls
+            // through to the Missing arm below.
+            let reason = if a.state == "timeout" {
+                Unavailable::Timeout.reason().to_string()
+            } else {
+                classify_unavailable(&why(a)).unwrap().reason().to_string()
+            };
+            check(
+                CheckStatus::Warn,
+                format!(
+                    "couldn't check GitHub just now: {reason}{}",
+                    last_good_note()
+                ),
+                None,
+            )
+        }
         Some(a) => {
             let detail = format!(
                 "{GITHUB_HOST} account {} does not work: {}",
@@ -545,12 +848,12 @@ fn gh_auth_check(probe: Option<&GhAuth>, connect_url: Option<&str>) -> Check {
                         url: None,
                     }),
                 ),
-                None => check(CheckStatus::Missing, detail, login()),
+                None => check(CheckStatus::Missing, note(detail), login()),
             }
         }
         None => check(
             CheckStatus::Missing,
-            format!("not signed in to {GITHUB_HOST}{also}"),
+            note(format!("not signed in to {GITHUB_HOST}{also}")),
             login(),
         ),
     }
@@ -799,6 +1102,12 @@ fn coordinator_check(infos: &[quark_systems::HarnessInfo], npm: bool) -> Check {
     )
 }
 
+/// A git version line older than 2.34, the version Quark is checked
+/// against. Unparseable lines are not old: the probe itself succeeded.
+fn git_is_old(version: &str) -> bool {
+    parse_version(version).is_some_and(|v| v < (2, 34, 0))
+}
+
 /// A tool check from its probe: `found` is the binary and its version line.
 fn tool(
     id: &str,
@@ -853,12 +1162,26 @@ async fn detect_vscodium(env: &HostEnv) -> Option<(PathBuf, String)> {
     None
 }
 
+/// The binary `name` on PATH; for `gh`, the one behind Quark's own wrapper.
+fn which(env: &HostEnv, name: &str) -> Option<PathBuf> {
+    match name {
+        "gh" => quark_gh::find(env.path.as_deref()),
+        _ => env.which(name),
+    }
+}
+
 /// The binary `name` on PATH and the first line of its version output.
 async fn version_of(env: &HostEnv, name: &str, args: &[&str]) -> Option<(PathBuf, String)> {
-    let path = env.which(name)?;
-    let r = run(&path, args).await;
-    let line = r
-        .output
+    let path = which(env, name)?;
+    let output = match name {
+        // An old config is migrated by whatever runs first, which reads
+        // the keyring.
+        "gh" => run_gh(&Gh::new(path.to_string_lossy()), args)
+            .await
+            .map_or_else(|e| e, |r| r.output),
+        _ => run(&path, args).await.output,
+    };
+    let line = output
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
@@ -958,15 +1281,19 @@ pub async fn fix_with(
     };
     let env = harnesses.env();
     let ran = if id == "github_ssh" {
-        let Some(gh) = env.which("gh") else {
+        let Some(gh) = which(env, "gh") else {
             return Err("gh is not on PATH".into());
         };
         let Some(known_hosts) = env.home_join(".ssh/known_hosts") else {
             return Err("no home directory".into());
         };
-        let mut cmd = tokio::process::Command::new(gh);
-        cmd.args(["api", "meta", "--jq", ".ssh_keys[]"]);
-        let meta = run_with(&mut cmd, PROBE_TIMEOUT).await;
+        let gh = Gh::new(gh.to_string_lossy());
+        let meta = run_gh(&gh, &["api", "meta", "--jq", ".ssh_keys[]"])
+            .await
+            .unwrap_or_else(|e| Ran {
+                ok: false,
+                output: e,
+            });
         if !meta.ok {
             meta
         } else {
@@ -1111,6 +1438,7 @@ mod tests {
                 acct("github.com", "matt", true, "success"),
             ])),
             None,
+            false,
         );
         assert_eq!(c.status, CheckStatus::Ok);
         assert!(c.detail.starts_with("github.com as matt"), "{}", c.detail);
@@ -1127,6 +1455,7 @@ mod tests {
                 acct("github.com", "matt", true, "success"),
             ])),
             None,
+            false,
         );
         assert_eq!(c.status, CheckStatus::Ok);
 
@@ -1137,6 +1466,7 @@ mod tests {
                 acct("github.com", "matt", false, "success"),
             ])),
             None,
+            false,
         );
         assert_eq!(c.status, CheckStatus::Missing);
         assert_eq!(
@@ -1153,17 +1483,174 @@ mod tests {
                 "success",
             )])),
             None,
+            false,
         );
         assert_eq!(c.status, CheckStatus::Missing);
         assert_eq!(c.fix.unwrap().command, "gh auth login");
 
+        // No connect page and a working keyring: plain sign-in.
+        let c = gh_auth_check(Some(&GhAuth::Accounts(vec![])), None, false);
+        assert_eq!(c.fix.as_ref().unwrap().command, "gh auth login");
+        assert!(!c.detail.contains("only you can read"));
+
+        // No connect page and a keyring that can't be read: the file-based
+        // form, which never waits on a keyring prompt.
+        let c = gh_auth_check(Some(&GhAuth::Accounts(vec![])), None, true);
+        let fix = c.fix.as_ref().unwrap();
+        assert_eq!(fix.command, quark_gh::SIGN_IN);
+        assert_eq!(fix.label, "Sign in without the keyring");
+        assert!(
+            c.detail.contains("a file only you can read"),
+            "{}",
+            c.detail
+        );
+
+        // A named connect page wins over the keyring form.
+        let c = gh_auth_check(
+            Some(&GhAuth::Accounts(vec![])),
+            Some("https://example.test/connect"),
+            true,
+        );
+        assert_eq!(
+            c.fix.as_ref().unwrap().url.as_deref(),
+            Some("https://example.test/connect")
+        );
+
         // Hosted mode points failed GitHub auth at the platform connect URL.
-        let hosted = gh_auth_check(Some(&GhAuth::Accounts(vec![])), Some("/settings/github"));
+        let hosted = gh_auth_check(
+            Some(&GhAuth::Accounts(vec![])),
+            Some("/settings/github"),
+            false,
+        );
         assert_eq!(hosted.status, CheckStatus::Missing);
         let fix = hosted.fix.unwrap();
         assert_eq!(fix.label, "Connect GitHub");
         assert_eq!(fix.url.as_deref(), Some("/settings/github"));
         assert!(!fix.runnable);
+    }
+
+    /// Not knowing is never "not signed in".
+    #[test]
+    fn gh_auth_that_could_not_be_checked_says_so() {
+        let slow = GhAuth::Accounts(vec![acct("github.com", "matt", true, "timeout")]);
+        let stuck = GhAuth::NoAnswer("gh gave no answer in 10 s".into());
+        for probe in [slow, stuck] {
+            let c = gh_auth_check(Some(&probe), None, false);
+            assert_eq!(c.status, CheckStatus::Warn);
+            assert!(c.detail.starts_with("couldn't check"), "{}", c.detail);
+            assert!(!c.detail.contains("signed in"), "{}", c.detail);
+            assert!(c.fix.is_none());
+        }
+        let help = format!("sign in without it: {}", quark_gh::SIGN_IN);
+        let locked = GhAuth::LockedOut(help);
+        let c = gh_auth_check(Some(&locked), None, true);
+        assert_eq!(c.detail, "sign in without it");
+        assert_eq!(c.fix.unwrap().command, quark_gh::SIGN_IN);
+        let hosted = gh_auth_check(Some(&locked), Some("/settings/github"), true);
+        assert_eq!(hosted.fix.unwrap().label, "Connect GitHub");
+    }
+
+    fn acct_err(host: &str, login: &str, active: bool, error: &str) -> GhAccount {
+        GhAccount {
+            host: host.into(),
+            login: login.into(),
+            active,
+            state: "error".into(),
+            error: Some(error.into()),
+        }
+    }
+
+    #[test]
+    fn gh_auth_classifies_unavailable_not_signed_out() {
+        assert_eq!(
+            classify_unavailable("HTTP 403: API rate limit exceeded for user ID 123"),
+            Some(Unavailable::RateLimited)
+        );
+        assert_eq!(
+            classify_unavailable(
+                "You have triggered an abuse detection mechanism. secondary rate limit"
+            ),
+            Some(Unavailable::RateLimited)
+        );
+        assert_eq!(
+            classify_unavailable("HTTP 429"),
+            Some(Unavailable::RateLimited)
+        );
+        assert_eq!(
+            classify_unavailable("HTTP 503: Service Unavailable"),
+            Some(Unavailable::ServerError)
+        );
+        assert_eq!(
+            classify_unavailable("could not resolve host: api.github.com"),
+            Some(Unavailable::NoNetwork)
+        );
+        assert_eq!(classify_unavailable("HTTP 401: Bad credentials"), None);
+        assert!(is_signed_out_text("HTTP 401: Bad credentials"));
+        assert!(is_signed_out_text(
+            "Failed to log in to github.com\n  The token in GH_TOKEN is invalid."
+        ));
+        assert!(!is_signed_out_text("HTTP 403: API rate limit exceeded"));
+    }
+
+    #[test]
+    fn gh_auth_rate_limit_is_a_warning_not_sign_in() {
+        for error in [
+            "HTTP 403: API rate limit exceeded for user ID 123",
+            "secondary rate limit exceeded",
+            "HTTP 503: Service Unavailable",
+            "could not resolve host: api.github.com",
+        ] {
+            let c = gh_auth_check(
+                Some(&GhAuth::Accounts(vec![acct_err(
+                    "github.com",
+                    "matt",
+                    true,
+                    error,
+                )])),
+                None,
+                false,
+            );
+            assert_eq!(c.status, CheckStatus::Warn, "{error}");
+            assert!(
+                c.detail.starts_with("couldn't check GitHub just now: "),
+                "{}",
+                c.detail
+            );
+            assert!(c.fix.is_none(), "{error}");
+        }
+        // The plain fallback prints the same rate limit with a misleading
+        // token line: the rate limit wins.
+        let c = gh_auth_check(
+            Some(&GhAuth::Plain(ran(
+                "github.com\n  X The token in keyring is invalid.\n  HTTP 403: API rate limit exceeded for user ID 123",
+            ))),
+            None,
+            false,
+        );
+        assert_eq!(c.status, CheckStatus::Warn);
+        assert!(c.detail.contains("rate limiting"), "{}", c.detail);
+        assert!(c.fix.is_none());
+        // A 401 is really signed out.
+        let c = gh_auth_check(
+            Some(&GhAuth::Accounts(vec![acct_err(
+                "github.com",
+                "matt",
+                true,
+                "HTTP 401: Bad credentials",
+            )])),
+            None,
+            false,
+        );
+        assert_eq!(c.status, CheckStatus::Missing);
+        assert_eq!(c.fix.unwrap().command, "gh auth login");
+        let c = gh_auth_check(
+            Some(&GhAuth::Plain(ran(
+                "github.com\n  X You are not logged in to GitHub",
+            ))),
+            None,
+            false,
+        );
+        assert_eq!(c.status, CheckStatus::Missing);
     }
 
     #[test]
@@ -1172,7 +1659,7 @@ mod tests {
             ok: true,
             output: "github.com\n  ✓ Logged in to github.com as matt (keyring)\n".into(),
         };
-        let c = gh_auth_check(Some(&GhAuth::Plain(ok)), None);
+        let c = gh_auth_check(Some(&GhAuth::Plain(ok)), None, false);
         let org = org_github_check(Some("http://cloud/console/settings"));
         assert_eq!(org.status, CheckStatus::Missing);
         assert!(org.detail.contains("hasn't linked GitHub"));
@@ -1182,7 +1669,7 @@ mod tests {
         );
         assert_eq!(c.status, CheckStatus::Ok);
         assert_eq!(c.detail, "Logged in to github.com as matt (keyring)");
-        let c = gh_auth_check(None, None);
+        let c = gh_auth_check(None, None, false);
         assert_eq!(c.status, CheckStatus::Missing);
     }
 
@@ -1297,6 +1784,10 @@ mod tests {
             parse_version("git version 2.50.1 (Apple Git-155)"),
             Some((2, 50, 1))
         );
+        assert!(git_is_old("git version 2.33.9"));
+        assert!(!git_is_old("git version 2.34.1"));
+        assert!(!git_is_old("git version 2.50.1 (Apple Git-155)"));
+        assert!(!git_is_old("version unknown"));
         assert_eq!(parse_version("v1x 2"), None);
     }
 

@@ -7,11 +7,17 @@ use quark_systems::{ClearTask, ClearTasks, ClearedTasks, ErrorBody, KeptTask, Ta
 
 use super::{db, ApiError, AppState};
 use crate::clear::{self, ClearError, Cleared};
+use crate::engine::EngineError;
 
 impl From<ClearError> for ApiError {
     fn from(e: ClearError) -> Self {
         match e {
             ClearError::Store(e) => e.into(),
+            ClearError::Engine(EngineError::Unreachable(m)) => ApiError::new(
+                StatusCode::CONFLICT,
+                "host_unreachable",
+                format!("Not cleared: {m}. Try again in a minute, or clear it with discard."),
+            ),
             ClearError::Engine(e) => e.into(),
             ClearError::Join(m) => ApiError::internal(m),
         }
@@ -37,6 +43,9 @@ fn kept_error(uncommitted: bool, unpushed_commits: u32) -> ApiError {
 /// a cleared task again asks for its worktree back again, which frees one an
 /// earlier clear could not. With `discard`, work that has not landed is
 /// thrown away instead of keeping the worker; commits stay on its branch. A
+/// worker on a sleeping worker host wakes it first. If the host does not
+/// connect, the task is kept (`host_unreachable`) unless `discard`, which
+/// takes it off the board and leaves its files on the host. A
 /// merged task's pre-squash commits do not keep its worktree.
 #[utoipa::path(
     post,
@@ -47,7 +56,7 @@ fn kept_error(uncommitted: bool, unpushed_commits: u32) -> ApiError {
     responses(
         (status = 204, description = "The task is cleared"),
         (status = 404, body = ErrorBody),
-        (status = 409, body = ErrorBody, description = "The task is still working (`conflict`), or its worktree holds work that has not landed and `discard` is not set (`unlanded_work`)"),
+        (status = 409, body = ErrorBody, description = "The task is still working (`conflict`), or its worktree holds work that has not landed and `discard` is not set (`unlanded_work`), or its worker host did not wake to check (`host_unreachable`)"),
         (status = 502, body = ErrorBody, description = "The engine could not stop its agent or give its worktree back")
     )
 )]
@@ -100,17 +109,22 @@ pub async fn clear_project_tasks(
     }
     let tasks = db(&state, move |s| s.list_tasks(&id)).await?;
     let mut out = ClearedTasks::default();
-    for t in tasks
+    // Together, so workers on a sleeping worker host wait for it once.
+    let clears = tasks
         .into_iter()
         .filter(|t| t.cleared_at.is_none() && states.contains(&t.state))
-    {
+        .map(|t| async {
+            let how = clear::clear(&state.store, &state.engine, &t.id, discard).await;
+            (t, how)
+        });
+    for (t, how) in futures_util::future::join_all(clears).await {
         let kept = |code: &str, reason: String| KeptTask {
             task_id: t.id.clone(),
             title: t.title.clone(),
             code: code.into(),
             reason,
         };
-        match clear::clear(&state.store, &state.engine, &t.id, discard).await {
+        match how {
             Ok(Cleared::Cleared(_)) => out.cleared.push(t.id.clone()),
             Ok(Cleared::Kept {
                 uncommitted,
@@ -123,6 +137,9 @@ pub async fn clear_project_tasks(
                     clear::unlanded(uncommitted, unpushed_commits)
                 ),
             )),
+            Err(ClearError::Engine(EngineError::Unreachable(m))) => {
+                out.kept.push(kept("host_unreachable", m))
+            }
             Err(e) => {
                 tracing::warn!(task = %t.id, error = %e, "could not clear a worker");
                 out.kept.push(kept("engine_failed", e.to_string()));

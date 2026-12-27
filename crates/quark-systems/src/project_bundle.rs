@@ -29,10 +29,14 @@ use crate::{
 /// The `format` of every bundle this version writes.
 pub const BUNDLE_FORMAT: &str = "quark.project.v1";
 
+/// The `format` of a bundle that holds a group of Projects, each keeping its
+/// id. A separate format, so a Quark that would give them new ids refuses it.
+pub const GROUP_FORMAT: &str = "quark.group.v1";
+
 /// `manifest.json`: what a bundle holds and where it came from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct BundleManifest {
-    /// Always [`BUNDLE_FORMAT`] for this version.
+    /// [`BUNDLE_FORMAT`], or [`GROUP_FORMAT`] for a group of Projects.
     pub format: String,
     /// When the bundle was written (RFC 3339 UTC).
     pub exported_at: String,
@@ -61,8 +65,11 @@ pub struct BundleManifest {
 pub struct PreflightCheck {
     pub level: CheckLevel,
     /// What kind of finding: `repo_resolved`, `repo_local`,
-    /// `memory_host_bound`, `workers_running`, `coordinator_switched`,
-    /// `dispatch_rebuilt` or `no_agent`.
+    /// `memory_host_bound`, `workers_running`, `issue_in_work`,
+    /// `access_stays`, `linked_outside`, `coordinator_switched`, `dispatch_rebuilt` or
+    /// `no_agent`. For a transfer also `issue_id_taken`, `decision_open`,
+    /// `has_teams`, `memory_renamed`, `file_renamed`, `repos_added` and
+    /// `settings_stay`.
     pub code: String,
     /// The target directory it is about, when it is about one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,7 +90,8 @@ pub enum CheckLevel {
 /// `issue` (in target `target`) depends on `depends_on`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct BundleLink {
-    /// The target directory holding `issue`.
+    /// The target directory holding `issue`; empty when it stays in the
+    /// Project, which only a split where it lives lists.
     pub target: String,
     pub issue: String,
     /// The target directory holding `depends_on`; absent when it stays in
@@ -92,6 +100,9 @@ pub struct BundleLink {
     pub depends_on: String,
     /// The Beads dependency type, such as `blocks`.
     pub kind: String,
+    /// The blocker had closed when the bundle was written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resolved: bool,
 }
 
 /// How to split a Project into several (quark#614): what each new Project
@@ -144,6 +155,162 @@ pub struct SplitTarget {
     pub instructions: Option<String>,
 }
 
+/// Where a split or transfer plan stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitState {
+    /// Written, and still open to changes.
+    Proposed,
+    /// Being applied, or stopped part way; apply it again to finish, or
+    /// undo it.
+    Applying,
+    /// Done: the teams are made, or the other Project has the work.
+    Applied,
+}
+
+impl SplitState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+            Self::Applying => "applying",
+            Self::Applied => "applied",
+        }
+    }
+}
+
+/// `GET /v1/projects/{id}/split`: the plan to split a Project into teams
+/// where it lives. The Project itself becomes the program office and keeps
+/// what no team takes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ProjectSplit {
+    pub project_id: String,
+    /// Goes up on every change.
+    pub revision: i64,
+    pub state: SplitState,
+    pub spec: SplitSpec,
+    /// Who changed it last: `coordinator`, or a person.
+    pub updated_by: String,
+    pub updated_at: String,
+    /// The teams it made, once it is being applied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub teams: Vec<MovedTarget>,
+    /// It is being applied or undone right now. `applying` without it means
+    /// the split stopped part way.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub running: bool,
+}
+
+/// `GET /v1/projects/{id}/split/preview`: what the plan would do now, and
+/// where each item goes.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SplitPreview {
+    #[serde(flatten)]
+    pub manifest: BundleManifest,
+    /// Every issue, memory and library file of the Project.
+    pub items: Vec<SplitItem>,
+}
+
+/// One thing a split or transfer hands over, or leaves where it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SplitItem {
+    pub kind: SplitItemKind,
+    /// The issue's id, the memory's key or the artifact's id.
+    pub id: String,
+    /// The issue's or artifact's title, or how the memory starts.
+    pub title: String,
+    /// The directory of the target that takes it; absent when it stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// An issue's labels, by which a target may take it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    /// The issue is closed, or the decision answered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
+    /// The issue has a worker on it, or a pull request that is not landed,
+    /// so it cannot change Projects.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_work: bool,
+    /// The task working on it, once the board shows one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// In a transfer: its key or slug in the other Project, when the one it
+    /// has here is taken there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrives_as: Option<String>,
+    /// In a transfer: the other Project remembers the same already.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub known_there: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitItemKind {
+    Issue,
+    Memory,
+    Artifact,
+    /// Only in a transfer: a split leaves decisions where they are.
+    Decision,
+}
+
+/// `GET /v1/projects/{id}/split/undo`: what undoing the split would leave
+/// behind.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct UndoSplitPreview {
+    /// Teams that have done work since; it stays in them, archived.
+    pub since: Vec<TeamWork>,
+    /// Titles of tasks whose workers must finish or be cancelled first.
+    pub at_work: Vec<String>,
+}
+
+/// What a team has done since a split made it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TeamWork {
+    pub project_id: String,
+    pub name: String,
+    pub tasks: usize,
+    /// Issues new or changed since.
+    pub issues: usize,
+}
+
+/// `POST /v1/projects/{id}:split`: apply the plan.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ApplySplit {
+    /// The plan's revision, as reviewed.
+    pub revision: i64,
+    /// Seconds each team may take to be set up; default 120.
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
+}
+
+/// `POST /v1/projects/{id}:unsplit`: undo an applied split.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct UndoSplit {
+    /// Undo it although teams have done work since, which stays in the
+    /// archived teams.
+    #[serde(default)]
+    pub discard_work: bool,
+}
+
+/// What applying a split did.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SplitReport {
+    /// `applied`, or `applying` while a team is still being set up (apply
+    /// again to finish).
+    pub split: ProjectSplit,
+    /// How each team was made.
+    pub import: ProjectImportReport,
+}
+
+/// `PUT /v1/projects/{id}/split`: write the plan, or change it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SaveProjectSplit {
+    pub spec: SplitSpec,
+    /// The revision this changes; 0, the default, for a first plan.
+    #[serde(default)]
+    pub revision: i64,
+}
+
 /// The Project a bundle was taken from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct BundleSource {
@@ -160,6 +327,14 @@ pub struct BundleTarget {
     pub name: String,
     /// Its directory under `targets/`.
     pub dir: String,
+    /// In a group's bundle, the id the Project keeps, or the one a split
+    /// where it lives gives the team.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// In a group's bundle, whether the Project was archived; it arrives
+    /// archived too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
     /// The Project repo's `main` at export time; absent when the Project has
     /// no Project repo yet.
     pub project_repo_head: Option<String>,
@@ -202,6 +377,9 @@ pub struct BundleProject {
     pub icon: Option<String>,
     #[serde(default)]
     pub icon_color: Option<String>,
+    /// The memory charter every session reads first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_charter: Option<String>,
 }
 
 /// What importing a bundle did, or with `dry_run` would do, per target.
@@ -301,6 +479,10 @@ pub struct ProjectMove {
     /// when the whole Project moved, keeping its id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<MovedTarget>,
+    /// The program office's id, when the Project moved with its group.
+    /// Undoing the move or moving back takes the whole group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// `GET /v1/projects/{id}/split-plan`: the split the Project's plan makes.
@@ -344,6 +526,10 @@ pub struct MoveProject {
     /// them is imported.
     #[serde(default)]
     pub split: Option<SplitSpec>,
+    /// Move the program office this Project is or belongs to, with all its
+    /// teams. Without it a Project in a group is refused.
+    #[serde(default)]
+    pub group: bool,
 }
 
 /// `POST /v1/projects/{id}:unmove`: undo a move while nothing has happened

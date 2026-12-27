@@ -16,7 +16,7 @@ export interface CandidateFloor { scope: string; min_percent: number }
 
 export function CandidateEditor({
   label, title, harnesses, harness, onHarness, model, efforts, effort, onEffort, pools, pool, onPool,
-  floor, scopes, onFloor, issues, onMove, onRemove, removeLabel = "Remove",
+  floor, scopes, onFloor, noQuota, onNoQuota, warning, issues, onMove, onRemove, removeLabel = "Remove",
 }: {
   /** Names the controls: "Candidate 2" gives "Candidate 2 harness". */
   label: string;
@@ -39,6 +39,11 @@ export function CandidateEditor({
   /** Quota scopes, value and words. */
   scopes: [string, string][];
   onFloor: (f: CandidateFloor | null) => void;
+  /** Marked as having no quota to check (`pricing: "budget"`). */
+  noQuota: boolean;
+  onNoQuota: (on: boolean) => void;
+  /** Why dispatch can never choose this candidate, with the fix beside it. */
+  warning?: string | null;
   /** Errors and warnings from the harness, already rendered. */
   issues?: React.ReactNode;
   /** Earlier (-1) or later (+1) in an ordered rule; absent in a pool. */
@@ -118,6 +123,18 @@ export function CandidateEditor({
             </label>
           </div>
         )}
+      </div>
+
+      <div className="flex flex-col gap-2 border-t border-line pt-3">
+        {warning && <div role="alert" data-testid="candidate-no-quota-warning" className="font-sans text-s text-red">{warning}</div>}
+        <div className="flex items-center gap-3">
+          <span className="flex min-w-0 flex-1 flex-col">
+            <span className="font-sans text-control font-medium text-fg">No quota to check</span>
+            <span className="font-sans text-s text-dim">For a provider Quark cannot read quota for: dispatch keeps this candidate instead of skipping it.</span>
+          </span>
+          <Toggle label={`${label} no quota to check`} checked={noQuota} testid="candidate-no-quota-toggle"
+            onCheckedChange={onNoQuota} />
+        </div>
       </div>
 
       {issues}

@@ -157,6 +157,69 @@ async fn refuses_bad_specs() {
     ));
 }
 
+/// Killing one worker's scope ends only that session: the other session,
+/// and the supervisor, keep running, and the scope unit is gone. Skipped
+/// where systemd user scopes cannot be made.
+#[tokio::test]
+async fn killing_one_scope_leaves_the_other_session_running() {
+    if !scope::available() {
+        return;
+    }
+    let sup = PtySupervisor::new();
+    let victim = sup.create(&spec(&["sleep", "600"])).await.unwrap();
+    let survivor = sup.create(&spec(&["sleep", "600"])).await.unwrap();
+    let unit = {
+        let sessions = sup.inner.sessions.lock().unwrap();
+        sessions
+            .get(&victim.id)
+            .and_then(|s| s.scope.clone())
+            .expect("victim runs in a scope")
+    };
+    let status = std::process::Command::new("systemctl")
+        .args(["--user", "kill", "--signal=KILL", &format!("{unit}.scope")])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let listed = sup.list().await.unwrap();
+            if let Some(v) = listed.iter().find(|s| s.id == victim.id) {
+                if !v.alive {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("victim ends when its scope is killed");
+    let listed = sup.list().await.unwrap();
+    let survivor_info = listed.iter().find(|s| s.id == survivor.id).unwrap();
+    assert!(survivor_info.alive, "the other session is untouched");
+    // --collect removes the scope unit once its program is gone.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let out = std::process::Command::new("systemctl")
+                .args([
+                    "--user",
+                    "show",
+                    &format!("{unit}.scope"),
+                    "-p",
+                    "ActiveState",
+                ])
+                .output()
+                .unwrap();
+            if String::from_utf8_lossy(&out.stdout).contains("ActiveState=inactive") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no empty scope is left behind");
+    sup.kill(&survivor.id).await.unwrap();
+}
+
 /// A viewer that leaves a quiet session is let go at the next heartbeat; a
 /// [`PtyClient`] that stays (with its side shut down, as every client's is)
 /// keeps streaming and never sees a heartbeat.

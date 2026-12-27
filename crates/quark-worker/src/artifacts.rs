@@ -4,16 +4,34 @@
 //! quarkd copies it at call time (worktrees are reused and swept), commits
 //! it to the Project repo's `library/` and answers with what it became. A
 //! worker without MCP writes `artifact [path=docs/plan.md]: Migration plan`
-//! to its status file instead ([`crate::file`]).
+//! to its status file instead ([`crate::file`]); the supervisor has the file
+//! kept ([`ArtifactSink::keep`]) as soon as it reads the line.
+
+use std::path::Path;
 
 use async_trait::async_trait;
-use quark_core::{ProjectId, Result, TaskId};
+use quark_core::{HostId, ProjectId, Result, TaskId};
+
+/// Where an artifact's content is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArtifactSource {
+    /// A file, relative to the worker's worktree.
+    Path(String),
+    /// The text itself, and the file name to keep it under.
+    Text { name: String, content: String },
+}
+
+impl Default for ArtifactSource {
+    fn default() -> Self {
+        Self::Path(String::new())
+    }
+}
 
 /// What the worker asked to publish.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArtifactRequest {
-    /// The file, relative to the worker's worktree.
-    pub path: String,
+    /// The file, relative to the worker's worktree, or the text itself.
+    pub source: ArtifactSource,
     pub title: Option<String>,
     /// `doc`, `page`, `diagram`, `image`, `data` or `file`.
     pub kind: Option<String>,
@@ -35,6 +53,47 @@ pub trait ArtifactSink: Send + Sync {
         task: &TaskId,
         req: ArtifactRequest,
     ) -> Result<String>;
+
+    /// The Project's library, one line per artifact, narrowed to the words
+    /// `q` and to `kind`.
+    async fn list(
+        &self,
+        _project: &ProjectId,
+        _task: &TaskId,
+        _q: Option<String>,
+        _kind: Option<String>,
+    ) -> Result<String> {
+        Err(quark_core::CoreError::Unsupported(
+            "this Quark has no library to read".into(),
+        ))
+    }
+
+    /// Artifact `id` (or slug) as text, at `version` or its current one.
+    async fn read(
+        &self,
+        _project: &ProjectId,
+        _task: &TaskId,
+        _id: &str,
+        _version: Option<i64>,
+    ) -> Result<String> {
+        Err(quark_core::CoreError::Unsupported(
+            "this Quark has no library to read".into(),
+        ))
+    }
+
+    /// Keep a copy of the file an `artifact` status line names, until the
+    /// line is published: the worktree (on worker host `host`, `None` for
+    /// this machine) may be given back before then.
+    async fn keep(
+        &self,
+        _project: &ProjectId,
+        _task: &TaskId,
+        _host: Option<&HostId>,
+        _worktree: &Path,
+        _path: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     /// Mark comment `id` on one of the Project's artifacts addressed by
     /// `task`'s worker, saying what was done.

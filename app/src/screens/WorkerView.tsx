@@ -5,39 +5,44 @@
 // and box take the middle and the other views a work pane on the right. Cancel, relaunch and clear
 // are in the header. A cleared worker has no terminal: its main view is its whole transcript, read only.
 import { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError, Decision, NotAvailable, Task, TaskChanges, TranscriptItem } from "../api";
+import { api, ApiError, Decision, NotAvailable, Task, TaskChanges, TranscriptAvailability, TranscriptItem } from "../api";
 import { href } from "../nav";
 import { externalLink } from "../links";
-import { loadFullTranscript, loadTranscript, refreshTask, useStore } from "../store";
+import { loadFullTranscript, loadTranscript, refreshTask, useStore, taskOf } from "../store";
 import { attach, getTerm, resetTerm, setTyping, TermHandle } from "../terminal";
 import { ago, errText, isActive, stateMeta } from "../util";
+import { useSteering } from "../steering";
 import { stackedOn, stackOrder } from "../prs";
 import { DiffFile, parseUnifiedDiff } from "../components/diff/model";
 import { FileDiff } from "../components/diff/DiffView";
 import { Unavailable } from "../components/Unavailable";
 import { Composer } from "../components/Composer";
+import { CostPanel } from "../components/CostPanel";
+import { SteerTrail } from "../components/SteerTrail";
 import { screenPrompt, ScreenPrompt } from "../screenPrompt";
 import { ScreenPromptCard } from "../components/ScreenPromptCard";
+import { TerminalFailed } from "../components/TerminalFailed";
 import { Transcript } from "../components/transcript";
 import { WhyThisAgent } from "../components/WhyThisAgent";
 import { WorkerBrief } from "../components/WorkerBrief";
 import { WorkerArtifacts } from "../components/artifacts/ArtifactView";
 import { HarnessLogo, harnessMark } from "../components/WorkerCard";
 import { useLabels } from "../persona";
-import { MOD } from "../shell/Dock";
-import { cx, StatusDot, taskTone, TONE_LABEL } from "../ui";
+import { MOD } from "../shell/askContext";
+import { Banner, Button, cx, EmptyState, StatusDot, taskTone, TONE_LABEL } from "../ui";
 import { useDraft } from "../drafts";
 import { useAttachments, withAttachments } from "../attachments";
 import { BeadText } from "../ui/BeadText";
 import { Discuss } from "../components/sidechat/ChatsPanel";
 import { WaitingForQuark } from "../ui/QuarkLoader";
 import { onCluster } from "../cloud";
+import { taskWarnings } from "../taskWarning";
 
 /** How the worker sits in the project panel: `expanded` gives it the full width; `onExpand` toggles that. */
 type Fit = { expanded: boolean; onExpand: (expanded: boolean) => void };
 
 export function WorkerView({ id, fit }: { id: string; fit: Fit }) {
-  const task = useStore((s) => s.tasks[id]);
+  const task = useStore((s) => taskOf(s, id));
   const connected = useStore((s) => s.connected);
   const [gone, setGone] = useState<null | "missing" | Task>(null);
 
@@ -52,7 +57,7 @@ export function WorkerView({ id, fit }: { id: string; fit: Fit }) {
   return <div className="empty">{why}</div>;
 }
 
-type PaneTab = "terminal" | "transcript" | "changes" | "pr" | "brief" | "why";
+type PaneTab = "terminal" | "transcript" | "changes" | "pr" | "brief" | "cost" | "why";
 
 /** Expand to the full width, or back into the panel beside the coordinator. */
 function ExpandButton({ fit }: { fit: Fit }) {
@@ -66,18 +71,32 @@ function ExpandButton({ fit }: { fit: Fit }) {
   );
 }
 
+/** Launch warnings under the task's state: the worker started, but may pause. */
+function TaskWarning({ task }: { task: Task }) {
+  const warnings = taskWarnings(task);
+  if (!warnings.length) return null;
+  return (
+    <div className="px-3 pb-2">
+      {warnings.map((warning) => (
+        <Banner key={warning.title + warning.body} tone="warn" testid="worker-warning" title={warning.title}>{warning.body}</Banner>
+      ))}
+    </div>
+  );
+}
+
 function LiveWorker({ task, fit }: { task: Task; fit: Fit }) {
   const id = task.id;
   const activity = useStore((s) => s.taskActivity[id] ?? 0);
   const [tab, setTab] = useState<PaneTab>(fit.expanded ? "transcript" : "terminal");
   const pr = useStore((s) => Object.values(s.pullRequests).find((p) => p.task_id === id));
   const [paneWidth, setPaneWidth] = useWorkPaneWidth();
-  const views: PaneTab[] = ["transcript", "changes", ...(pr || task.pull_request_url ? ["pr" as const] : []), "brief", "why"];
+  const views: PaneTab[] = ["transcript", "changes", ...(pr || task.pull_request_url ? ["pr" as const] : []), "brief", "cost", "why"];
   const body = (t: PaneTab) => <>
-    {t === "transcript" && <div className="tab-body"><TranscriptPanel taskId={id} /></div>}
+    {t === "transcript" && <div className="tab-body"><TranscriptPanel task={task} onTerminal={fit.expanded ? undefined : () => setTab("terminal")} /></div>}
     {t === "changes" && <div className="tab-body"><ChangesPanel taskId={id} stateKey={task.state + task.updated_at + ":" + activity} /></div>}
     {t === "pr" && <div className="tab-body"><PrPanel taskId={id} url={task.pull_request_url ?? pr?.url ?? null} /></div>}
     {t === "brief" && <div className="tab-body"><WorkerArtifacts taskId={id} /><WorkerBrief taskId={id} /></div>}
+    {t === "cost" && <div className="tab-body"><CostPanel taskId={id} tick={activity} /></div>}
     {t === "why" && <div className="tab-body"><WhyThisAgent taskId={id} /></div>}
   </>;
 
@@ -86,6 +105,7 @@ function LiveWorker({ task, fit }: { task: Task; fit: Fit }) {
       <div className="worker-panel" data-testid="worker-view">
         <WorkerHead task={task}><Controls taskId={id} active={isActive(task.state)} /><ExpandButton fit={fit} /></WorkerHead>
         {task.state_note && <div className="state-note">{task.state_note} <span className="faint">· {ago(task.updated_at)}</span></div>}
+        <TaskWarning task={task} />
         <PaneTabs tab={tab} setTab={setTab} tabs={["terminal", ...views]} />
         {tab === "terminal" ? <TerminalPanel taskId={id} taskState={task.state} parkedAt={task.parked_at ?? null} /> : body(tab)}
         <WorkerComposer taskId={id} />
@@ -99,6 +119,7 @@ function LiveWorker({ task, fit }: { task: Task; fit: Fit }) {
       <section className="worker-center">
         <WorkerHead task={task}><Controls taskId={id} active={isActive(task.state)} /><ExpandButton fit={fit} /></WorkerHead>
         {task.state_note && <div className="state-note">{task.state_note} <span className="faint">· {ago(task.updated_at)}</span></div>}
+        <TaskWarning task={task} />
         <TerminalPanel taskId={id} taskState={task.state} parkedAt={task.parked_at ?? null} />
         {/* One box under the worker's terminal: to the worker, or to the coordinator about it. */}
         <WorkerComposer taskId={id} />
@@ -121,18 +142,19 @@ function ClearedWorker({ task, fit }: { task: Task; fit: Fit }) {
   const [tab, setTab] = useState<PaneTab>(fit.expanded ? "brief" : "transcript");
   const pr = useStore((s) => Object.values(s.pullRequests).find((p) => p.task_id === id));
   const [paneWidth, setPaneWidth] = useWorkPaneWidth();
+  const kept = useTranscriptAvailability(task, false) !== "unsupported";
   const cleared = (
     <div className="state-note" data-testid="worker-cleared">
-      Cleared{task.cleared_at ? ` ${ago(task.cleared_at)}` : ""}. Its terminal was closed and its working copy given back; its transcript is kept.
+      Cleared{task.cleared_at ? ` ${ago(task.cleared_at)}` : ""}. Its terminal was closed and its working copy given back{kept ? "; its transcript is kept" : ""}.
     </div>
   );
   const transcript = (
     <div className="pane" data-testid="cleared-transcript">
       <div className="pane-head"><span>transcript</span><span className="spacer" /><span className="faint">read only</span></div>
-      <TranscriptPanel taskId={id} full projectId={task.project_id} />
+      <TranscriptPanel task={task} cleared />
     </div>
   );
-  const views: PaneTab[] = [...(pr || task.pull_request_url ? ["pr" as const] : []), "brief", "why"];
+  const views: PaneTab[] = [...(pr || task.pull_request_url ? ["pr" as const] : []), "brief", "cost", "why"];
 
   if (!fit.expanded) {
     return (
@@ -143,6 +165,7 @@ function ClearedWorker({ task, fit }: { task: Task; fit: Fit }) {
         {tab === "transcript" ? transcript : <>
           {tab === "pr" && <div className="tab-body"><PrPanel taskId={id} url={task.pull_request_url ?? pr?.url ?? null} /></div>}
           {tab === "brief" && <div className="tab-body"><WorkerArtifacts taskId={id} /><WorkerBrief taskId={id} /></div>}
+          {tab === "cost" && <div className="tab-body"><CostPanel taskId={id} /></div>}
           {tab === "why" && <div className="tab-body"><WhyThisAgent taskId={id} /></div>}
         </>}
       </div>
@@ -162,13 +185,14 @@ function ClearedWorker({ task, fit }: { task: Task; fit: Fit }) {
         <PaneTabs tab={paneTab} setTab={setTab} tabs={views} />
         {paneTab === "pr" && <div className="tab-body"><PrPanel taskId={id} url={task.pull_request_url ?? pr?.url ?? null} /></div>}
         {paneTab === "brief" && <div className="tab-body"><WorkerArtifacts taskId={id} /><WorkerBrief taskId={id} /></div>}
+        {paneTab === "cost" && <div className="tab-body"><CostPanel taskId={id} /></div>}
         {paneTab === "why" && <div className="tab-body"><WhyThisAgent taskId={id} /></div>}
       </aside>
     </div>
   );
 }
 
-const TAB_LABEL: Record<PaneTab, string> = { terminal: "Terminal", transcript: "Transcript", changes: "Changes", pr: "PR", brief: "Brief", why: "Why this agent" };
+const TAB_LABEL: Record<PaneTab, string> = { terminal: "Terminal", transcript: "Transcript", changes: "Changes", pr: "PR", brief: "Brief", cost: "Cost", why: "Why this agent" };
 
 function PaneTabs({ tab, setTab, tabs }: { tab: PaneTab; setTab: (t: PaneTab) => void; tabs: PaneTab[] }) {
   return (
@@ -293,7 +317,7 @@ function Controls({ taskId, active }: { taskId: string; active: boolean }) {
   const [confirming, setConfirming] = useState<null | "cancel" | "clear" | "discard">(null);
   const [busy, setBusy] = useState<null | Control>(null);
   const [err, setErr] = useState<string | null>(null);
-  // Clear refused because the working copy holds work that has not landed.
+  // Clear refused because the working copy holds work that has not landed, or could not be checked.
   const [unlanded, setUnlanded] = useState(false);
   useEffect(() => { if (active) setUnlanded(false); }, [active]);
 
@@ -308,7 +332,7 @@ function Controls({ taskId, active }: { taskId: string; active: boolean }) {
     try {
       await (what === "cancel" ? api.cancel(taskId) : what === "clear" || what === "discard" ? api.clearTask(taskId, what === "discard") : api.relaunch(taskId));
     } catch (e) {
-      if (what === "clear" && e instanceof ApiError && e.code === "unlanded_work") setUnlanded(true);
+      if (what === "clear" && e instanceof ApiError && (e.code === "unlanded_work" || e.code === "host_unreachable")) setUnlanded(true);
       setErr(e instanceof NotAvailable ? `${CONTROL_LABEL[what]} is not available from this daemon yet` : errText(e));
     } finally { setBusy(null); }
   };
@@ -363,11 +387,12 @@ function TerminalPanel({ taskId, taskState, parkedAt }: { taskId: string; taskSt
   const h = useMemo(() => getTerm(taskId), [taskId, gen]);
   const status = useTermStatus(h);
   const body = useRef<HTMLDivElement>(null);
+  const retry = () => { resetTerm(taskId); setGen((g) => g + 1); };
 
   // A task with no terminal gets one when its worker starts: look again
   // whenever its state changes, or it is parked or woken.
   useEffect(() => {
-    if (h.status === "none") { resetTerm(taskId); setGen((g) => g + 1); }
+    if (h.status === "none") retry();
   }, [taskState, parkedAt]);
 
   // A parked worker was stopped while it waited: opening its terminal wakes
@@ -406,10 +431,10 @@ function TerminalPanel({ taskId, taskState, parkedAt }: { taskId: string; taskSt
           </button>
         ))}
         {status === "connecting" && <span className="faint">connecting…</span>}
-        {status === "error" && (
+        {status === "error" && h.adapter && (
           <>
             <span className="bad ellipsis" title={h.error ?? ""}>{h.error}</span>
-            <button className="btn small" onClick={() => { resetTerm(taskId); setGen((g) => g + 1); }}>Retry</button>
+            <button className="btn small" onClick={retry}>Retry</button>
           </>
         )}
       </div>
@@ -418,6 +443,8 @@ function TerminalPanel({ taskId, taskState, parkedAt }: { taskId: string; taskSt
         <div className="unavailable" data-testid="no-terminal"><div className="u-title">{h.error}</div></div>
       ) : status === "unavailable" ? (
         <div className="unavailable"><div className="u-title">{h.error}</div></div>
+      ) : status === "error" && !h.adapter ? (
+        <TerminalFailed h={h} onRetry={retry} />
       ) : (
         <div className="pane-body" ref={body} />
       )}
@@ -441,7 +468,7 @@ function useScreenPrompts(taskId: string) {
 
 /** Writes to the worker; the coordinator's own box sits beside it and already knows which worker is open. */
 function WorkerComposer({ taskId }: { taskId: string }) {
-  const task = useStore((s) => s.tasks[taskId]);
+  const task = useStore((s) => taskOf(s, taskId));
   const pid = task?.project_id;
   const labels = useLabels(pid);
   const worker = labels.role("worker");
@@ -453,13 +480,16 @@ function WorkerComposer({ taskId }: { taskId: string }) {
   const [resting, setResting] = useState(false);
   const prompts = useScreenPrompts(taskId);
   const active = !!task && isActive(task.state);
+  const { messages, reload } = useSteering(taskId, task?.updated_at);
+  const why = prompts.length ? "Goes in once the prompt below is answered" : task?.parked_at ? "Goes in as it wakes" : "Goes in when it starts again";
 
-  const send = async () => {
+  const send = async (now = false) => {
     const t = text.trim();
     if ((!t && !attach.items.length) || busy || attach.uploading || !pid) return;
     setBusy(true); setNote(null);
     try {
-      await api.steer(taskId, withAttachments(t, attach.items));
+      await api.steer(taskId, withAttachments(t, attach.items), now);
+      void reload();
       setNote({ ok: true, text: prompts.length ? `Sent. The ${worker} gets it once the prompt above is answered` : `Delivered to the ${worker}'s inbox` });
       setText(""); attach.clear();
     } catch (e) {
@@ -478,10 +508,13 @@ function WorkerComposer({ taskId }: { taskId: string }) {
 
   return (
     <div className="worker-composer" data-testid="worker-composer">
+      <SteerTrail taskId={taskId} messages={messages} why={why} reload={reload} />
       <Composer value={text} onChange={(v) => { setText(v); setNote(null); }} onSend={() => void send()} sending={busy}
+        onSendNow={active && !prompts.length ? () => void send(true) : undefined}
         className="steer" label={`Message the ${worker}`} placeholder={placeholder} attachments={attach}
         above={prompts.length ? prompts.map(({ d, p }) => <ScreenPromptCard key={d.id} d={d} p={p} who={worker} />) : null}
         hint={note ? <span className={note.ok ? "ok" : "bad"} role="status">{note.text}</span>
+          : active && !prompts.length && text.trim() ? <>Enter sends for its next step · <kbd>{MOD}Enter</kbd> stops it to read this now</>
           : <>Enter sends · <kbd>{MOD}K</kbd> asks the {coordinator} about it</>}
         onStop={active ? () => void stopWorker() : undefined} stopping={resting} />
     </div>
@@ -493,21 +526,56 @@ function WorkerComposer({ taskId }: { taskId: string }) {
 const NO_ENTRIES: TranscriptItem[] = [];
 
 /** A worker's transcript; `full` reads it back from its first entry, for a cleared worker. */
-function TranscriptPanel({ taskId, full = false, projectId }: { taskId: string; full?: boolean; projectId?: string }) {
+/** How often an open Transcript view of a running worker asks again whether Quark can read it. */
+const AVAILABILITY_EVERY_MS = 15_000;
+
+/** Whether Quark can read what `task`'s agent says. A daemon that doesn't say can. */
+function useTranscriptAvailability(task: Task, follow: boolean, key = ""): TranscriptAvailability {
+  const [availability, setAvailability] = useState<TranscriptAvailability>("available");
+  const { id, harness } = task;
+  useEffect(() => {
+    let current = true;
+    const ask = () => { api.transcriptStatus(id).then((s) => { if (current) setAvailability(s.availability); }).catch(() => {}); };
+    ask();
+    const timer = follow ? setInterval(ask, AVAILABILITY_EVERY_MS) : undefined;
+    return () => { current = false; clearInterval(timer); };
+  }, [id, harness, follow, key]);
+  return availability;
+}
+
+/**
+ * What a worker's agent said and did. `cleared`: its whole transcript, read back. `onTerminal` shows
+ * the worker's terminal, where that isn't on screen beside this.
+ */
+function TranscriptPanel({ task, cleared = false, onTerminal }: { task: Task; cleared?: boolean; onTerminal?: () => void }) {
+  const taskId = task.id;
   const entries = useStore((s) => s.transcripts[taskId]) ?? NO_ENTRIES;
-  const project = useStore((s) => s.tasks[taskId]?.project_id) ?? projectId;
+  const availability = useTranscriptAvailability(task, !cleared && isActive(task.state), `${task.state}:${entries.length > 0}`);
   const [status, setStatus] = useState<"loading" | "ok" | "unavailable" | "error">("loading");
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
-    (full ? loadFullTranscript : loadTranscript)(taskId).then(setStatus).catch((e) => { setStatus("error"); setErr(errText(e)); });
-  }, [taskId, full]);
+    (cleared ? loadFullTranscript : loadTranscript)(taskId).then(setStatus).catch((e) => { setStatus("error"); setErr(errText(e)); });
+  }, [taskId, cleared]);
 
   if (status === "unavailable") return <Unavailable what="The transcript" endpoint={`GET /v1/tasks/${taskId}/transcript`} />;
+  const harness = harnessMark(task.harness ?? "").name || "its harness";
+  const elsewhere = cleared ? "" : " Its terminal shows what it is doing.";
+  const terminal = !cleared && onTerminal && <Button onClick={onTerminal}>Open its terminal</Button>;
+  const empty = availability === "unsupported"
+    ? <EmptyState testid="transcript-unsupported" title="Transcript not available" action={terminal}>Quark can't read {harness} conversations.{elsewhere}</EmptyState>
+    : availability === "unreadable"
+      ? <EmptyState testid="transcript-unreadable" title="Transcript not available" action={terminal}>Quark couldn't read this worker's {harness} conversation.{elsewhere}</EmptyState>
+      : <div className="empty">{cleared ? "This worker left no transcript." : "No transcript yet."}</div>;
   return (
-    <Transcript key={taskId} items={entries} agent="worker" project={project} testId="transcript" className="transcript"
-      empty={status === "ok" ? <div className="empty">No transcript yet.</div> : status === "loading" ? <div className="empty">Loading…</div> : null}>
+    <Transcript key={taskId} items={entries} agent="worker" project={task.project_id} testId="transcript" className="transcript"
+      empty={status === "ok" ? empty : status === "loading" ? <div className="empty">Loading…</div> : null}>
       {status === "error" && <div className="form-error">{err}</div>}
+      {entries.length > 0 && availability === "unreadable" && (
+        <Banner tone="warn" testid="transcript-stopped" title="The transcript stops here." action={terminal}>
+          Quark can't read the rest of this worker's {harness} conversation.{elsewhere}
+        </Banner>
+      )}
     </Transcript>
   );
 }

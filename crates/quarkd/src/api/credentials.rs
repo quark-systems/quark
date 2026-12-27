@@ -6,24 +6,12 @@
 use std::sync::Arc;
 
 use axum::extract::{Extension, Path, State};
-use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{ErrorBody, ProjectCredentials, SetCredential};
 
-use super::{db, ApiError, AppState};
+use super::{db, ensure_secrets, ApiError, AppState};
 use crate::credentials::{GITHUB_TOKEN, JIRA_TOKEN, LINEAR_TOKEN, PROJECT};
 use crate::runtime::DaemonRuntime;
-
-fn ensure_keychain(rt: &DaemonRuntime) -> Result<(), ApiError> {
-    if !rt.capabilities.keychain {
-        return Err(ApiError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "keychain_disabled",
-            "local Keychain storage is disabled in this environment",
-        ));
-    }
-    Ok(())
-}
 
 async fn credentials(state: &AppState, id: &str) -> Result<ProjectCredentials, ApiError> {
     let pid = id.to_string();
@@ -72,7 +60,7 @@ pub async fn get(
     request_body = SetCredential,
     responses(
         (status = 200, body = ProjectCredentials),
-        (status = 400, body = ErrorBody, description = "Not one word, or the Keychain refused it"),
+        (status = 400, body = ErrorBody, description = "Not one word, or the secret store refused it"),
         (status = 404, body = ErrorBody)
     )
 )]
@@ -82,7 +70,7 @@ pub async fn set_github_token(
     Path(id): Path<String>,
     Json(input): Json<SetCredential>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
-    ensure_keychain(&rt)?;
+    ensure_secrets(&rt)?;
     credentials(&state, &id).await?;
     state
         .accounts
@@ -93,7 +81,7 @@ pub async fn set_github_token(
     Ok(Json(credentials(&state, &id).await?))
 }
 
-/// Forget the Project's GitHub token, from the Keychain too.
+/// Forget the Project's GitHub token, from where it is kept too.
 #[utoipa::path(
     delete,
     path = "/v1/projects/{id}/github-token",
@@ -109,7 +97,7 @@ pub async fn clear_github_token(
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
-    ensure_keychain(&rt)?;
+    ensure_secrets(&rt)?;
     credentials(&state, &id).await?;
     state
         .accounts
@@ -130,7 +118,7 @@ pub async fn clear_github_token(
     request_body = SetCredential,
     responses(
         (status = 200, body = ProjectCredentials),
-        (status = 400, body = ErrorBody, description = "Not one word, or the Keychain refused it"),
+        (status = 400, body = ErrorBody, description = "Not one word, or the secret store refused it"),
         (status = 404, body = ErrorBody)
     )
 )]
@@ -140,7 +128,7 @@ pub async fn set_jira_token(
     Path(id): Path<String>,
     Json(input): Json<SetCredential>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
-    ensure_keychain(&rt)?;
+    ensure_secrets(&rt)?;
     credentials(&state, &id).await?;
     state
         .accounts
@@ -151,7 +139,7 @@ pub async fn set_jira_token(
     Ok(Json(credentials(&state, &id).await?))
 }
 
-/// Forget the Project's Jira token, from the Keychain too.
+/// Forget the Project's Jira token, from where it is kept too.
 #[utoipa::path(
     delete,
     path = "/v1/projects/{id}/jira-token",
@@ -167,7 +155,7 @@ pub async fn clear_jira_token(
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
-    ensure_keychain(&rt)?;
+    ensure_secrets(&rt)?;
     credentials(&state, &id).await?;
     state
         .accounts
@@ -187,7 +175,7 @@ pub async fn clear_jira_token(
     request_body = SetCredential,
     responses(
         (status = 200, body = ProjectCredentials),
-        (status = 400, body = ErrorBody, description = "Not one word, or the Keychain refused it"),
+        (status = 400, body = ErrorBody, description = "Not one word, or the secret store refused it"),
         (status = 404, body = ErrorBody)
     )
 )]
@@ -197,7 +185,7 @@ pub async fn set_linear_token(
     Path(id): Path<String>,
     Json(input): Json<SetCredential>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
-    ensure_keychain(&rt)?;
+    ensure_secrets(&rt)?;
     credentials(&state, &id).await?;
     state
         .accounts
@@ -208,7 +196,7 @@ pub async fn set_linear_token(
     Ok(Json(credentials(&state, &id).await?))
 }
 
-/// Forget the Project's Linear API key, from the Keychain too.
+/// Forget the Project's Linear API key, from where it is kept too.
 #[utoipa::path(
     delete,
     path = "/v1/projects/{id}/linear-token",
@@ -224,7 +212,7 @@ pub async fn clear_linear_token(
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
-    ensure_keychain(&rt)?;
+    ensure_secrets(&rt)?;
     credentials(&state, &id).await?;
     state
         .accounts

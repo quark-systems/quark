@@ -46,6 +46,10 @@ pub fn text(store: &Store, pid: &str) -> Result<Option<String>> {
     Ok((!out.is_empty()).then_some(out))
 }
 
+/// How a team waits for another, so that Quark knows it does.
+const LINK: &str = "\n\
+    When an issue of yours cannot start or finish until another team does something, link it as soon as you know, with `update_issue` (or `create_issue`) and `blocked_by`: [\"<team>:<issue>\"]. Quark then keeps it out of your ready list and wakes you when that issue closes. Writing the wait in a description, a status report or a message does neither. Find the other team's issue with `issues` and `project`; when the wait is for a choice that team has to make, link the issue that settles it. When it has no such issue, ask the program office for one with `report_status`, and link it once it is filed. Remove a link that no longer holds with `unlink`.\n";
+
 fn line(p: &Project) -> String {
     match &p.goal {
         Some(g) if !g.trim().is_empty() => format!("- {} (`{}`): {}", p.name, p.id, g.trim()),
@@ -90,6 +94,7 @@ fn team_text(store: &Store, me: &Project, parent: &Project) -> Result<String> {
         .collect();
     if !others.is_empty() {
         out.push_str(&format!("\nThe other teams:\n{}\n", others.join("\n")));
+        out.push_str(LINK);
     }
     if let Some(charter) = charter(parent) {
         out.push_str(&format!(
@@ -105,7 +110,8 @@ fn office_text(teams: &[Project]) -> String {
     format!(
         "This Project is the program office of {} team{}:\n{}\n\n\
          - This Project's memories are the group's: each team's coordinator reads them with `group_memory`, and their workers get them in their briefs. Keep here what every team must know, and leave a team's own facts to that team.\n\
-         - Reach a team's coordinator with `send_to_team`, give a team work with `handoff`, and see every team's work and open decisions with `group`. Pin the group's plan in this Project's Library: each team's coordinator is pointed at what is pinned.",
+         - Reach a team's coordinator with `send_to_team`, give a team work with `handoff`, and see every team's work and open decisions with `group`. Pin the group's plan in this Project's Library: each team's coordinator is pointed at what is pinned.\n\
+         - When one team waits on another, their issues must be linked, or Quark neither holds the waiting one back nor tells its team when the other finishes. `group` shows each team's links. When a report, a handoff or the plan shows a wait with no link, find both issues with `issues` and `project` (`handoff` the blocker if nobody filed it), then ask the waiting team with `send_to_team` to link them, naming both ids.",
         teams.len(),
         if teams.len() == 1 { "" } else { "s" },
         lines.join("\n")
@@ -203,6 +209,7 @@ mod tests {
         assert!(team.contains("`group_memory`"));
         assert!(team.contains("`report_status`"));
         assert!(team.contains(&format!("- Lake writes (`{lake}`)")));
+        assert!(team.contains("`blocked_by`: [\"<team>:<issue>\"]"));
         assert!(!team.contains("- Engine"));
         assert!(team.contains(
             "## Charter (the program office's instructions)\n\nEvery team ships behind a flag."
@@ -213,6 +220,7 @@ mod tests {
         assert!(o.starts_with("This Project is the program office of 2 teams:"));
         assert!(o.contains(&format!("- Engine (`{engine}`): The engine")));
         assert!(o.contains("`send_to_team`"));
+        assert!(o.contains("their issues must be linked"));
 
         // Written into the workspace, and removed when the group goes.
         let ws = dir.path().join("engine");

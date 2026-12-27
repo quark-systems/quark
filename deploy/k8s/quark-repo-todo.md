@@ -158,7 +158,7 @@ phone client today. Decide that first.
   `/quark8s/pair` go straight to `/`, and desktop app pairing says it isn't available yet (Q12–Q14).
 - [x] **P2. Build the Quark image.** Done: `images/base/scripts/build-quark.sh` builds quarkd and the web app from
   `QUARK_REPO` at `QUARK_REF` in the Containerfile's `quark-build` stage, `bd` and `dolt` come from mise,
-  the entrypoint runs `quarkd serve --hosted-listen 0.0.0.0:8080`, and `scripts/image-build-test.py` probes `/v1/health`.
+  the entrypoint runs `quarkd serve --hosted-listen 127.0.0.1:8082 --hosted-trust-gateway`, and `scripts/image-build-test.py` probes `/v1/health`.
   PID 1 still catches SIGTERM without passing it on. Switch `QUARK_REPO` to the upstream repo once the branch merges.
 - [x] **P3. Read Q7 for idle suspend.** Done: workspace-pairing's `GET /activity` maps quarkd's loopback `/v1/internal/activity`; a failed probe still never suspends.
 - [ ] **P4. Do the platform half of Q4.**

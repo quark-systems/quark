@@ -4,7 +4,9 @@
 // the test pane shows what a Project's rules would do with a task description. Rules can be copied
 // from another Project or the defaults, and a Project can be reset to the defaults.
 //
-// Keys: r and t switch between rules and test, ⌘/Ctrl+Enter saves (rules) or runs the test.
+// The Queue tab shows what waits for a worker now and what holds it back.
+//
+// Keys: r, t and q switch between rules, test and queue, ⌘/Ctrl+Enter saves (rules) or runs the test.
 // Rules: j/k or ↑/↓ move, Enter or e edits, n adds a rule, J/K move the rule down or up,
 // x twice deletes it, Esc leaves a field.
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -13,16 +15,17 @@ import {
   HarnessInfo, HarnessModelList, HarnessValidation, NotAvailable,
 } from "../api";
 import { poolsFor } from "../accounts";
-import { allProfiles, cleanDraft, cleanProfile, move, problems, profileKey, profileLabel, sameDraft } from "../dispatch";
+import { allProfiles, cleanDraft, cleanProfile, isBudget, move, problems, profileKey, profileLabel, sameDraft, unpickableWarning } from "../dispatch";
 import { href } from "../nav";
 import { useStore } from "../store";
 import { errText } from "../util";
 import { Unavailable } from "../components/Unavailable";
+import { DispatchQueue } from "../components/queue/DispatchQueue";
 import { DECIDER } from "../components/WhyThisAgent";
 import { useDraft } from "../drafts";
 import {
   Badge, Button, CandidateChip, CandidateEditor, CandidateSet, Field, FieldError, FieldHint, Fit, FloorTag, Form, FormActions, FormError, Icon, IconButton, Kbd,
-  ModelPicker, Popover, SegmentedControl, Select, TextArea, TextInput,
+  ModelPicker, Popover, SecretField, SegmentedControl, Select, TextArea, TextInput,
 } from "../ui";
 import { HarnessLogo } from "../components/WorkerCard/HarnessLogo";
 import { cx } from "../ui/cx";
@@ -30,7 +33,45 @@ import { HarnessDefaults } from "./HarnessDefaults";
 import { WaitingForQuark } from "../ui/QuarkLoader";
 import { onCluster } from "../cloud";
 
-type Tab = "rules" | "test" | "harnesses";
+/** Save, replace or remove the classifier key behind a `keychain:` credential. Shows only that a key is saved, never its value. */
+function ClassifierKey({ service, provider, url }: { service: string | null; provider: string; url?: string }) {
+  const [status, setStatus] = useState<{ saved: boolean; kept_in?: string | null } | null>(null);
+  const [value, setValue] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!service) return;
+    api.classifierKey(service).then((s) => setStatus(s)).catch((e) => setErr(errText(e)));
+  }, [service]);
+  if (!service) return null;
+  const save = () => {
+    setBusy(true); setErr(null);
+    api.saveClassifierKey(service, provider, url, value)
+      .then((s) => { setStatus(s); setValue(""); })
+      .catch((e) => setErr(errText(e)))
+      .finally(() => setBusy(false));
+  };
+  const remove = () => {
+    setBusy(true); setErr(null);
+    api.removeClassifierKey(service)
+      .then(() => setStatus({ saved: false }))
+      .catch((e) => setErr(errText(e)))
+      .finally(() => setBusy(false));
+  };
+  return (
+    <div className="flex flex-wrap items-end gap-2" data-testid="classifier-key">
+      <span className="font-sans text-s text-dim">
+        {status?.saved ? `Classifier key saved${status.kept_in ? ` (${status.kept_in})` : ""}.` : "No classifier key saved."}
+      </span>
+      <div className="min-w-56 flex-1"><SecretField label="Classifier key" placeholder={status?.saved ? "Enter a new key to replace it" : "Classifier key"} value={value} onChange={setValue} testid="classifier-key" /></div>
+      <Button kind="quiet" disabled={!value.trim() || busy} onClick={save} data-testid="classifier-key-save">{status?.saved ? "Replace key" : "Save key"}</Button>
+      {status?.saved && <Button kind="quiet" disabled={busy} onClick={remove} data-testid="classifier-key-remove">Remove key</Button>}
+      {err && <span className="font-sans text-s text-error">{err}</span>}
+    </div>
+  );
+}
+
+type Tab = "rules" | "test" | "harnesses" | "queue";
 const VALID: HarnessValidation = { valid: true, errors: [], warnings: [] };
 const CHECKS: Record<string, string> = {
   harness_installed: "Harness installed", model_accepted: "Model accepted", account_health: "Account health", quota_headroom: "Quota headroom",
@@ -58,6 +99,9 @@ export function Dispatch({ project: pid }: { project?: string }) {
   };
   // Loaded once; a reconnect tries again only while there is nothing to edit, so it never replaces an edit in progress.
   useEffect(() => { if (!saved) void load(); }, [pid, connected]);
+
+  const credential = typeof saved?.classifier?.credential === "string" ? saved.classifier.credential : null;
+  const classifierKey = ClassifierKey({ service: credential?.startsWith("keychain:") ? credential.slice("keychain:".length) : null, provider: String(saved?.classifier?.provider ?? "system1"), url: typeof saved?.classifier?.url === "string" ? saved.classifier.url : undefined });
 
   const [harnesses, setHarnesses] = useState<HarnessInfo[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -225,6 +269,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
       if (e.key === "r") { e.preventDefault(); show("rules"); return; }
       if (e.key === "t" && pid) { e.preventDefault(); show("test"); return; }
       if (e.key === "h" && isDefaults) { e.preventDefault(); show("harnesses"); return; }
+      if (e.key === "q") { e.preventDefault(); show("queue"); return; }
       if (tab !== "rules" || !draft) return;
       const to = (i: number) => { e.preventDefault(); setSel(Math.max(0, Math.min(count, i))); };
       switch (e.key) {
@@ -252,14 +297,14 @@ export function Dispatch({ project: pid }: { project?: string }) {
   const mine = (where: number | "default") => issues.filter((p) => p.at === where);
   const blocked = issues.length > 0 || refused;
   const tabs = pid
-    ? [{ value: "rules" as Tab, label: draft ? `Rules ${count}` : "Rules" }, { value: "test" as Tab, label: "Test" }]
-    : [{ value: "rules" as Tab, label: draft ? `Rules ${count}` : "Rules" }, { value: "harnesses" as Tab, label: "Harness defaults" }];
+    ? [{ value: "rules" as Tab, label: draft ? `Rules ${count}` : "Rules" }, { value: "test" as Tab, label: "Test" }, { value: "queue" as Tab, label: "Queue" }]
+    : [{ value: "rules" as Tab, label: draft ? `Rules ${count}` : "Rules" }, { value: "harnesses" as Tab, label: "Harness defaults" }, { value: "queue" as Tab, label: "Queue" }];
 
   const toolbar = (
     <div className="flex flex-wrap items-center gap-2.5" data-testid="dispatch-toolbar">
       <SegmentedControl label="Dispatch" value={tab} onChange={show} segments={tabs} testid="dispatch-tab" />
       <span className="flex-1" />
-      {tab !== "harnesses" && <>
+      {(tab === "rules" || tab === "test") && <>
         {commit && !dirty && <span className="font-sans text-s text-dim" data-testid="dispatch-commit">Saved as commit <span className="font-mono">{commit.slice(0, 10)}</span></span>}
         {dirty && <Badge tone="action" testid="dispatch-dirty">Unsaved changes</Badge>}
         {dirty && <Button kind="quiet" onClick={() => { setDraft(cleanDraft(saved!)); setErr(null); setCopied(null); }}>Revert</Button>}
@@ -278,7 +323,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
     </div>
   );
 
-  const body = tab === "harnesses" ? <HarnessDefaults harnesses={harnesses} />
+  const body = tab === "queue" ? <DispatchQueue project={pid} /> : tab === "harnesses" ? <HarnessDefaults harnesses={harnesses} />
     : unavailable ? <Unavailable what={isDefaults ? "Dispatch" : "The dispatch rule editor"} endpoint={pid ? `GET /v1/projects/${pid}/dispatch` : "GET /v1/dispatch/defaults"} />
     : !draft ? (
       <div className="flex flex-col items-start gap-2 py-6 font-sans text-control text-dim">
@@ -295,6 +340,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
             {" "}Rules are tried top to bottom; Default catches the rest.
           </span>
         </div>
+        {classifierKey}
         <div className="flex min-w-0 flex-col overflow-hidden rounded-l border border-line bg-surface-1">
           {draft.rules.map((r, i) => (
             <RuleRow key={i} on={i === at} onSelect={() => setSel(i)} n={i + 1} name={r.name?.trim() || ""} when={r.when.trim()}
@@ -381,7 +427,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
       <div className="mx-auto flex max-w-[1100px] flex-col gap-4 px-6 pt-5 pb-16" data-testid="dispatch-editor">
         <div className="flex flex-col gap-1">
           <h1 className="m-0 font-sans text-[20px] font-semibold text-fg">Dispatch</h1>
-          <p className="m-0 font-sans text-s text-dim">The rules every project follows until it has its own, and each harness's default model and effort.</p>
+          <p className="m-0 font-sans text-s text-dim">The rules every project follows until it has its own, each harness's default model and effort, and what waits for a worker now.</p>
         </div>
         {toolbar}
         {body}
@@ -480,7 +526,7 @@ function CandidateList({ at, ruleName, list, mode, ctx, onChange }: {
     const auto = h?.models.selection === "automatic";
     const name = h?.name ?? (c.harness || "No harness");
     const text = auto || !c.model ? name : c.model;
-    const problem = check?.errors[0]?.message ?? (!c.harness ? "Pick a harness." : null);
+    const problem = check?.errors[0]?.message ?? (!c.harness ? "Pick a harness." : unpickableWarning(c));
     const words = [name, c.model && !auto ? c.model : null, c.effort ? `${c.effort} effort` : null, c.pool ? `pool ${c.pool}` : null,
       c.floor ? `skipped below ${c.floor.min_percent}% quota left` : null, h && !h.install.installed ? "not installed" : null, problem].filter(Boolean).join(" · ");
     const listed = modelLists[c.harness];
@@ -499,7 +545,7 @@ function CandidateList({ at, ruleName, list, mode, ctx, onChange }: {
         trigger={
           <CandidateChip testid="dispatch-candidate" aria-label={`${n}: ${words}`} title={words} open={open}
             mark={<HarnessLogo harness={c.harness} size={16} />} text={text} mono={!(auto || !c.model)} effort={c.effort}
-            tags={[...(c.pool ? [<span key="p">pool {c.pool}</span>] : []), ...(c.floor ? [<FloorTag key="f" percent={c.floor.min_percent} />] : [])]}
+            tags={[...(c.pool ? [<span key="p">pool {c.pool}</span>] : []), ...(c.floor ? [<FloorTag key="f" percent={c.floor.min_percent} />] : []), ...(isBudget(c) ? [<span key="nq">no quota to check</span>] : [])]}
             quotaLeft={mode === "pool" ? quotaLeft(c, accounts) : null} problem={problem} />
         }>
         <CandidateEditor label={n} title={`${n} in ${ruleName}`} harnesses={tiles(c.harness)} harness={c.harness}
@@ -514,6 +560,8 @@ function CandidateList({ at, ruleName, list, mode, ctx, onChange }: {
           efforts={h?.efforts ?? []} effort={c.effort ?? null} onEffort={(effort) => set(i, { ...c, effort })}
           pools={poolsFor(accounts, c.harness)} pool={c.pool ?? null} onPool={(pool) => set(i, { ...c, pool })}
           floor={c.floor ?? null} scopes={FLOOR_SCOPES} onFloor={(floor) => set(i, { ...c, floor })}
+          noQuota={isBudget(c)} onNoQuota={(on) => set(i, { ...c, pricing: on ? "budget" : null })}
+          warning={unpickableWarning(c)}
           issues={<>
             {check?.errors.map((x) => <div key={x.field + x.code} data-testid="dispatch-issue"><FieldError>{x.message}</FieldError></div>)}
             {check?.warnings.map((x) => <FieldHint key={x.field + x.code}>{x.message}</FieldHint>)}

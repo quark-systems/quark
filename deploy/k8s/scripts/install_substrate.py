@@ -15,7 +15,9 @@
    into manifests/ate-install/aws (see k8s/substrate/README.md).
 2. Reads every input from `terraform output` and Secrets Manager at run time; the
    Postgres DSNs reach ate-setup only through its environment.
-3. Runs `go run ./cmd/ate-setup --aws deploy ate-system`.
+3. Runs `go run ./cmd/ate-setup --aws deploy ate-system`. Over an earlier release it first upgrades one component at a
+   time, in upstream's order (substrate_release.ordered_upgrade), which replaces every worker: it refuses while a
+   worker host is awake.
 4. Re-applies the gVisor SandboxConfig with s3:// URLs for our assets mirror (same
    sha256 as upstream's gs:// ones), because ate-setup applies the stock gs:// one.
 5. Fails unless every Substrate image running in ate-system is the digest release.json pins: ate-setup resolves the
@@ -62,6 +64,8 @@ CREDENTIAL_PROVIDER = {
 }
 # ate-setup refuses a deploy that leaves this unset. Without GitHub there is no provider to dial.
 CREDENTIAL_PROVIDER_OFF = {"enabled": False}
+# Substrate features still behind a gate: worker hosts' disks (k8s/platform/actor-disks) are external volumes.
+PREVIEW = "ExternalVolumes"
 
 
 def run(
@@ -84,6 +88,28 @@ def run(
     if r.returncode:
         raise SystemExit(f"command failed ({r.returncode}): {cmd[0]} {cmd[1] if len(cmd) > 1 else ''}")
     return r.stdout or ""
+
+
+def refuse_awake_hosts(src: Path, env: dict, context: str, token_file: str | None, override: str) -> None:
+    """An upgrade replaces every worker, so it doesn't start while a worker host would lose work (awake_hosts)."""
+    r = subprocess.run(
+        ["go", "run", "./cmd/kubectl-ate", "--context", context,
+         *(["--token-file", token_file] if token_file else []), "get", "actors", "-A", "-o", "json"],
+        cwd=src, env=env, capture_output=True, text=True, check=False,
+    )  # fmt: skip
+    if r.returncode:
+        raise SystemExit(f"listing actors failed: {r.stderr.strip()}")
+    actors = json.loads(r.stdout).get("actors", [])
+    if saving := substrate_release.saving_hosts(actors):
+        raise SystemExit(
+            f"worker hosts' last saves are still being uploaded: {', '.join(saving)}. They are on one node only until "
+            f"then. Try again once they are done, or go ahead anyway with {override}."
+        )
+    if awake := substrate_release.awake_hosts(actors):
+        raise SystemExit(
+            f"worker hosts are awake: {', '.join(awake)}. This upgrade replaces every worker, and they would go back to "
+            f"their last save. Put them to sleep first, or go ahead anyway with {override}."
+        )
 
 
 REGION_LINE = "              - name: AWS_REGION\n                value: us-east-1\n"
@@ -116,6 +142,14 @@ def main() -> int:
     p.add_argument(
         "--bootstrap-owners",
         help="comma-separated principals that are always Substrate global owners (default: upstream's ate-client SA)",
+    )
+    p.add_argument(
+        "--ate-token-file", help="ate-api bearer token that may list actors (default: ate-client's)"
+    )
+    p.add_argument(
+        "--evict-worker-hosts",
+        action="store_true",
+        help="upgrade although worker hosts are awake: they go back to their last save",
     )
     a = p.parse_args()
 
@@ -199,44 +233,57 @@ def main() -> int:
         "KO_DOCKER_REPO",
     ):
         env.pop(k, None)
+    env["ATE_PREVIEW"] = PREVIEW
 
-    run(
-        [
-            "go",
-            "run",
-            "./cmd/ate-setup",
-            "--context",
+    def ate_setup(*deploy: str, rollout_timeout: str = a.rollout_timeout) -> None:
+        run(
+            [
+                "go",
+                "run",
+                "./cmd/ate-setup",
+                "--context",
+                a.context,
+                "--aws",
+                "--no-dev-env",
+                "--image-repo",
+                tfo["substrate_image_repo"],
+                "--image-tag",
+                tfo["substrate_image_tag"],
+                "--snapshot-location",
+                tfo["substrate_snapshot_location"],
+                "--storage-bucket-name",
+                tfo["substrate_snapshot_bucket"],
+                "--ateapi-expected-jwt-issuer",
+                tfo["cluster_oidc_issuer_url"],
+                *postgres_args,
+                *(["--ateapi-authz-bootstrap-owners", a.bootstrap_owners] if a.bootstrap_owners else []),
+                "--ingress-allowed-spiffe-ids",
+                ",".join(INGRESS_SPIFFE_IDS),
+                "--credential-provider",
+                json.dumps(
+                    CREDENTIAL_PROVIDER_OFF if a.without_github else CREDENTIAL_PROVIDER,
+                    separators=(",", ":"),
+                ),
+                "--rollout-timeout",
+                rollout_timeout,
+                "deploy",
+                *deploy,
+            ],
+            cwd=work,
+            env=env,
+        )
+
+    if substrate_release.upgrading(a.context, RELEASE):
+        if not a.evict_worker_hosts:
+            refuse_awake_hosts(work, env, a.context, a.ate_token_file, "--evict-worker-hosts")
+        substrate_release.ordered_upgrade(
             a.context,
-            "--aws",
-            "--no-dev-env",
-            "--image-repo",
-            tfo["substrate_image_repo"],
-            "--image-tag",
-            tfo["substrate_image_tag"],
-            "--snapshot-location",
-            tfo["substrate_snapshot_location"],
-            "--storage-bucket-name",
-            tfo["substrate_snapshot_bucket"],
-            "--ateapi-expected-jwt-issuer",
-            tfo["cluster_oidc_issuer_url"],
-            *postgres_args,
-            *(["--ateapi-authz-bootstrap-owners", a.bootstrap_owners] if a.bootstrap_owners else []),
-            "--ingress-allowed-spiffe-ids",
-            ",".join(INGRESS_SPIFFE_IDS),
-            "--credential-provider",
-            json.dumps(
-                CREDENTIAL_PROVIDER_OFF if a.without_github else CREDENTIAL_PROVIDER,
-                separators=(",", ":"),
-            ),
-            "--rollout-timeout",
-            a.rollout_timeout,
-            "deploy",
-            "ate-system",
-            "--sandbox-classes=gvisor",
-        ],
-        cwd=work,
-        env=env,
-    )
+            RELEASE,
+            RELEASE.image_ref("ateworker-gvisor", tfo["substrate_image_repo"]),
+            lambda component: ate_setup(component, rollout_timeout="1h"),
+            console.print,
+        )
+    ate_setup("ate-system", "--sandbox-classes=gvisor")
     docker_config.cleanup()
 
     # Point the gVisor SandboxConfig at our S3 mirror; digests are unchanged.
@@ -246,7 +293,7 @@ def main() -> int:
         f"s3://{tfo['substrate_assets_bucket']}/gvisor/release/",
         stock,
     )
-    assert n == 4, f"expected 4 gVisor URLs, found {n}"
+    assert n == len(RELEASE.gvisor), f"expected {len(RELEASE.gvisor)} gVisor URLs, found {n}"
     run(["kubectl", "--context", a.context, "apply", "-f", "-"], stdin=mirrored)
     if problems := substrate_release.running_image_problems(a.context, RELEASE):
         raise SystemExit("Substrate images that are not the pinned digests:\n  " + "\n  ".join(problems))

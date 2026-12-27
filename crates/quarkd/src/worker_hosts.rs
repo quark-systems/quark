@@ -49,6 +49,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::checkpoints::SavedAt;
 use anyhow::{bail, Context};
 use quark_backends::boxd::{self, Boxd, KeySource};
 use quark_backends::ec2::{self, Ec2};
@@ -85,6 +86,9 @@ pub const IDLE_MINUTES: u32 = 15;
 /// How long a placement waits for a host to wake and connect.
 const READY_WAIT: Duration = Duration::from_secs(300);
 
+/// How often a machine that has not dialled in is asked for again.
+const LINK_AGAIN: Duration = Duration::from_secs(45);
+
 /// The tmux server workers run in on a worker host.
 pub const TMUX_SOCKET: &str = "quark";
 /// Waits between connection attempts, doubling to the last.
@@ -92,51 +96,111 @@ pub const TMUX_SOCKET: &str = "quark";
 const REPAIR_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// Longest a worker host takes to go to sleep (a 24 GiB host's snapshot is
-/// about 7 minutes). One still going to sleep after this is stuck, and is
+/// about 7 minutes). Each wake meanwhile has the gateway finish a sleep that
+/// failed part-way, so one still going to sleep after this is stuck, and is
 /// replaced at once: Substrate can't revert a sleep that never finished.
 const SLEEP_MAX: Duration = Duration::from_secs(15 * 60);
 
 /// A step of repairing a worker host whose machine won't come up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Repair {
-    /// Back to its last saved state (a crashed run or a stuck sleep thrown away).
+    /// Asleep and awake again: its files and processes are kept. Only for a
+    /// machine that runs, whose newest work the next steps would lose.
+    #[default]
+    Nap,
+    /// Back to its last saved state: what it did since is thrown away. Not while
+    /// that may have work that is nowhere else.
     Revert,
-    /// A fresh machine; worktrees come back from their checkpoints.
+    /// A fresh machine; worktrees come back from their checkpoints. Not while
+    /// the host may have work that is nowhere else.
     Replace,
     /// Nothing left to try: say so.
     GiveUp,
+    /// Said so.
+    Done,
+}
+
+impl Repair {
+    /// Whether the step throws away what only the host has. Files `on_disk`
+    /// don't go back with it; a new machine has a new disk.
+    fn loses_work(self, on_disk: bool) -> bool {
+        self == Self::Replace || (self == Self::Revert && !on_disk)
+    }
 }
 
 /// When a worker host that keeps failing to come up is due its next repair
-/// step: one every [`REPAIR_AFTER`] of failing, in [`Repair`]'s order.
+/// step: one after each [`REPAIR_AFTER`] of failing, in [`Repair`]'s order.
 #[derive(Debug, Default)]
 struct Doctor {
-    down_since: Option<Instant>,
-    /// Steps taken so far.
-    step: usize,
+    /// Since when it is down, or its last step.
+    since: Option<Instant>,
+    next: Repair,
+}
+
+/// How a Quark Cluster says that every machine under it is full (its gateway's
+/// `noMachineRoom`, and Substrate's own words from an older gateway).
+const NO_ROOM: [&str; 2] = ["no machine has room", "no worker has room"];
+
+/// How often a worker host that waits for room asks again. Asking is also what
+/// has the Cluster add a machine.
+const ROOM_RETRY: Duration = Duration::from_secs(15);
+
+/// Whether a worker host is down only for want of a machine with room. It isn't
+/// broken: a fresh one would need the same room, and lose what this one saved.
+fn waits_for_room(reason: &str) -> bool {
+    NO_ROOM.iter().any(|w| reason.contains(w))
 }
 
 impl Doctor {
     /// The host is stuck going to sleep: straight to a fresh one, unless
     /// that was tried already.
     fn stuck_asleep(&mut self, now: Instant) -> Option<Repair> {
-        self.down_since.get_or_insert(now);
-        if self.step > 1 {
-            return self.due(now);
+        if self.next > Repair::Replace {
+            return self.due(now, false);
         }
-        self.step = 2;
+        if self.next == Repair::Replace {
+            // Held back when it was last due.
+            if let Some(false) = self.since.map(|s| now.duration_since(s) >= REPAIR_AFTER) {
+                return None;
+            }
+        }
+        self.since = Some(now);
+        self.next = Repair::GiveUp;
         Some(Repair::Replace)
     }
 
-    fn due(&mut self, now: Instant) -> Option<Repair> {
-        const STEPS: [Repair; 3] = [Repair::Revert, Repair::Replace, Repair::GiveUp];
-        let since = *self.down_since.get_or_insert(now);
-        let next = *STEPS.get(self.step)?;
-        if now.duration_since(since) < REPAIR_AFTER * (self.step as u32 + 1) {
+    /// The host may not be replaced: look again after another
+    /// [`REPAIR_AFTER`].
+    fn hold(&mut self) {
+        self.next = Repair::Replace;
+    }
+
+    /// The host is going to sleep: its next step is counted from the last
+    /// time this was seen.
+    fn asleep(&mut self, now: Instant) {
+        self.since = Some(now);
+    }
+
+    /// The step due now, if any. `running`: the host's machine runs, only
+    /// Quark can't reach it.
+    fn due(&mut self, now: Instant, running: bool) -> Option<Repair> {
+        let since = *self.since.get_or_insert(now);
+        if now.duration_since(since) < REPAIR_AFTER {
             return None;
         }
-        self.step += 1;
-        Some(next)
+        let step = match self.next {
+            Repair::Nap if !running => Repair::Revert,
+            Repair::Done => return None,
+            step => step,
+        };
+        self.next = match step {
+            Repair::Nap => Repair::Revert,
+            Repair::Revert => Repair::Replace,
+            Repair::Replace => Repair::GiveUp,
+            Repair::GiveUp | Repair::Done => Repair::Done,
+        };
+        self.since = Some(now);
+        Some(step)
     }
 }
 
@@ -384,8 +448,8 @@ impl KeySource for KeychainKey {
 /// The workers on a host, as `(project, task)`.
 pub type WorkersOn =
     Arc<dyn Fn(&HostId) -> Vec<(quark_core::ProjectId, quark_core::TaskId)> + Send + Sync>;
-/// The worktrees of the workers on a host, as `(task, path)`: what is checkpointed.
-pub type WorktreesOn = Arc<dyn Fn(&HostId) -> Vec<(quark_core::TaskId, PathBuf)> + Send + Sync>;
+/// The worktrees of the workers on a host: what is checkpointed.
+pub type WorktreesOn = Arc<dyn Fn(&HostId) -> Vec<quark_supervisor::HostWorktree> + Send + Sync>;
 
 /// What connected hosts plug into.
 #[derive(Clone)]
@@ -439,6 +503,13 @@ pub struct NodeWiring {
 pub struct Places {
     connected: Arc<RwLock<BTreeMap<HostId, Arc<Place>>>>,
     demand: Arc<RwLock<BTreeMap<HostId, Arc<Demand>>>>,
+    /// Every worker host with its health and last sample, connected or not:
+    /// what the heartbeat tells Quark Cloud (`fleet_report.rs`).
+    seen: Arc<RwLock<BTreeMap<HostId, HostSeen>>>,
+    /// Workers whose work could not be checkpointed when last tried.
+    unsaved: Arc<std::sync::Mutex<BTreeMap<quark_core::TaskId, crate::checkpoints::Unsaved>>>,
+    /// Lost workers started again on a host since its sample of that time.
+    restarts: Arc<std::sync::Mutex<BTreeMap<HostId, (time::OffsetDateTime, u32)>>>,
     /// How long a placement waits for a host to connect.
     wait: Duration,
 }
@@ -448,9 +519,23 @@ impl Default for Places {
         Self {
             connected: Arc::default(),
             demand: Arc::default(),
+            seen: Arc::default(),
+            unsaved: Arc::default(),
+            restarts: Arc::default(),
             wait: READY_WAIT,
         }
     }
+}
+
+/// A worker host as its connection last knew it.
+#[derive(Debug, Clone)]
+pub struct HostSeen {
+    /// Its machine's name at the backend, or its SSH destination.
+    pub machine: String,
+    pub health: Health,
+    /// When it last changed to this kind of health.
+    pub since: time::OffsetDateTime,
+    pub sample: Option<quark_core::telemetry::HostSample>,
 }
 
 /// Wake requests and connections of one host.
@@ -468,6 +553,43 @@ struct Demand {
 impl Places {
     fn get(&self, host: &HostId) -> Option<Arc<Place>> {
         self.connected.read().unwrap().get(host).cloned()
+    }
+
+    /// The workers whose work could not be checkpointed when last tried.
+    pub fn unsaved(&self) -> BTreeMap<quark_core::TaskId, crate::checkpoints::Unsaved> {
+        self.unsaved.lock().unwrap().clone()
+    }
+
+    /// Every worker host, with its health and last sample.
+    pub fn seen(&self) -> BTreeMap<HostId, HostSeen> {
+        self.seen.read().unwrap().clone()
+    }
+
+    fn saw_host(&self, host: HostId, machine: String, health: Health) {
+        self.seen.write().unwrap().insert(
+            host,
+            HostSeen {
+                machine,
+                health,
+                since: time::OffsetDateTime::now_utc(),
+                sample: None,
+            },
+        );
+    }
+
+    fn saw_health(&self, host: &HostId, health: &Health) {
+        if let Some(h) = self.seen.write().unwrap().get_mut(host) {
+            if std::mem::discriminant(&h.health) != std::mem::discriminant(health) {
+                h.since = time::OffsetDateTime::now_utc();
+            }
+            h.health = health.clone();
+        }
+    }
+
+    fn saw_sample(&self, sample: quark_core::telemetry::HostSample) {
+        if let Some(h) = self.seen.write().unwrap().get_mut(&sample.host) {
+            h.sample = Some(sample);
+        }
     }
 
     /// Runs commands on `host` while it is connected (a sleeping host is
@@ -488,20 +610,37 @@ impl Places {
         let Some(place) = self.get(host) else {
             return Ok(None);
         };
-        let req = quark_relay::conversation::Request {
-            format,
-            cwd: cwd.to_path_buf(),
-            since_ms: since.map(quark_relay::conversation::epoch_ms),
-        };
-        let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
-        let out = place
-            .exec
-            .run(&Cmd::new([place.relay.as_str(), "conversation"]).stdin(body))
-            .await?
-            .check("quark-relay conversation")?;
-        let answer: quark_relay::conversation::Answer = serde_json::from_slice(&out.stdout)
-            .map_err(|e| CoreError::Backend(format!("quark-relay conversation: {e}")))?;
-        Ok(answer.path)
+        Ok(
+            crate::conversations::locate(place.exec.as_ref(), &place.relay, format, cwd, since)
+                .await?
+                .path,
+        )
+    }
+
+    /// What Bob's database on `host` holds for `req`. `None` when the host
+    /// is not connected, or its relay is too old to say.
+    pub async fn read_bob(
+        &self,
+        host: &HostId,
+        req: &quark_relay::bob::Request,
+    ) -> quark_core::Result<Option<quark_relay::bob::Answer>> {
+        match self.get(host) {
+            Some(place) => place.read_bob(req).await,
+            None => Ok(None),
+        }
+    }
+
+    /// What OpenCode's database on `host` holds for `req`. `None` when the
+    /// host is not connected, or its relay is too old to say.
+    pub async fn read_opencode(
+        &self,
+        host: &HostId,
+        req: &quark_relay::opencode::Request,
+    ) -> quark_core::Result<Option<quark_relay::opencode::Answer>> {
+        match self.get(host) {
+            Some(place) => place.ask_relay("opencode", req).await,
+            None => Ok(None),
+        }
     }
 
     /// Up to `limit` bytes of `path` on `host` from byte `offset` (from the
@@ -571,6 +710,26 @@ const READ_FROM: &str = r#"f=$1; o=$2; [ -f "$f" ] || { echo 0; exit 0; }; n=$(w
 /// [`READ_FROM`] with at most `$3` bytes; a missing file fails.
 const READ_LOG: &str = r#"f=$1; o=$2; n=$(wc -c < "$f") || exit 1; [ "$n" -lt "$o" ] && o=0; echo "$o"; tail -c +"$((o + 1))" "$f" | head -c "$3""#;
 
+/// [`READ_FROM`] with the file's identity on a first line, then where
+/// reading starts, then the bytes. A missing file prints `0` for both.
+const READ_FROM_MARKED: &str = r#"f=$1; o=$2; if [ -f "$f" ]; then stat -c '%d:%i' "$f" 2>/dev/null || echo unknown; else echo missing; fi; n=$(wc -c < "$f" 2>/dev/null || echo 0); [ "$n" -lt "$o" ] && o=0; echo "$o"; [ -f "$f" ] && tail -c +"$((o + 1))" "$f""#;
+
+fn parse_read_from_marked(out: &[u8]) -> Option<(u64, Vec<u8>, Option<String>)> {
+    let first = out.iter().position(|b| *b == b'\n')?;
+    let identity = std::str::from_utf8(&out[..first]).ok()?.trim();
+    let rest = &out[first + 1..];
+    let nl = rest.iter().position(|b| *b == b'\n')?;
+    let start = std::str::from_utf8(&rest[..nl]).ok()?.trim().parse().ok()?;
+    Some((
+        start,
+        rest[nl + 1..].to_vec(),
+        match identity {
+            "missing" | "unknown" => None,
+            other => Some(other.to_string()),
+        },
+    ))
+}
+
 fn parse_read_from(out: &[u8]) -> Option<(u64, Vec<u8>)> {
     let nl = out.iter().position(|b| *b == b'\n')?;
     let start = std::str::from_utf8(&out[..nl]).ok()?.trim().parse().ok()?;
@@ -588,6 +747,28 @@ impl quark_supervisor::WorkerHosts for Places {
         if self.get(host).is_none() {
             d.wake.send_modify(|n| *n += 1);
         }
+    }
+
+    fn may_restart(&self, host: &HostId) -> bool {
+        let Some(sample) = self
+            .seen
+            .read()
+            .unwrap()
+            .get(host)
+            .and_then(|h| h.sample.clone())
+        else {
+            return true;
+        };
+        if sample.memory_pressure > RESTART_MEMORY {
+            return false;
+        }
+        let mut restarts = self.restarts.lock().unwrap();
+        let since = restarts.entry(host.clone()).or_insert((sample.ts, 0));
+        if since.0 != sample.ts {
+            *since = (sample.ts, 0);
+        }
+        since.1 += 1;
+        since.1 <= RESTARTS_PER_SAMPLE
     }
 
     fn connected(&self, host: &HostId) -> Option<Arc<dyn quark_supervisor::HostPlace>> {
@@ -645,6 +826,39 @@ pub struct Place {
     relay: String,
     /// Where each Project's workers find its credentials.
     credentials: Arc<crate::credentials::Credentials>,
+    /// Copies of its workers' conversations, off the host.
+    conversations: crate::conversations::Conversations,
+}
+
+impl Place {
+    /// See [`Places::read_bob`].
+    async fn read_bob(
+        &self,
+        req: &quark_relay::bob::Request,
+    ) -> quark_core::Result<Option<quark_relay::bob::Answer>> {
+        self.ask_relay("bob", req).await
+    }
+
+    /// The answer of `quark-relay <command>` there to `req`. `None` when
+    /// that relay is too old to know the command.
+    async fn ask_relay<Q: serde::Serialize, A: serde::de::DeserializeOwned>(
+        &self,
+        command: &str,
+        req: &Q,
+    ) -> quark_core::Result<Option<A>> {
+        let body = serde_json::to_vec(req).map_err(|e| CoreError::Invalid(e.to_string()))?;
+        let out = self
+            .exec
+            .run(&Cmd::new([self.relay.as_str(), command]).stdin(body))
+            .await?;
+        if !out.success() && out.stderr_str().starts_with("usage: quark-relay") {
+            return Ok(None);
+        }
+        let out = out.check(&format!("quark-relay {command}"))?;
+        serde_json::from_slice(&out.stdout)
+            .map(Some)
+            .map_err(|e| CoreError::Backend(format!("quark-relay {command}: {e}")))
+    }
 }
 
 #[async_trait::async_trait]
@@ -711,6 +925,50 @@ impl quark_supervisor::HostPlace for Place {
             .ok_or_else(|| CoreError::Backend(format!("reading {path}: unexpected output")))
     }
 
+    async fn read_from_marked(
+        &self,
+        path: &Path,
+        offset: u64,
+    ) -> quark_core::Result<(u64, Vec<u8>, Option<String>)> {
+        let path = path.to_string_lossy().into_owned();
+        let out = self
+            .exec
+            .run(&Cmd::sh(
+                READ_FROM_MARKED,
+                [path.clone(), offset.to_string()],
+            ))
+            .await?
+            .check(&format!("reading {path}"))?;
+        parse_read_from_marked(&out.stdout)
+            .ok_or_else(|| CoreError::Backend(format!("reading {path}: unexpected output")))
+    }
+
+    async fn file_mark(
+        &self,
+        path: &Path,
+    ) -> quark_core::Result<Option<quark_core::worker::StatusMark>> {
+        let path = path.to_string_lossy().into_owned();
+        let out = self
+            .exec
+            .run(&Cmd::sh(
+                "stat -c '%d:%i %s' \"$1\" 2>/dev/null",
+                [path.clone()],
+            ))
+            .await?;
+        if !out.success() {
+            return Ok(None);
+        }
+        let stdout = out.stdout_str();
+        let mut parts = stdout.split_whitespace();
+        Ok(parts
+            .next()
+            .zip(parts.next().and_then(|s| s.parse().ok()))
+            .map(|(identity, len)| quark_core::worker::StatusMark {
+                identity: identity.into(),
+                len,
+            }))
+    }
+
     async fn remove(&self, path: &Path) -> quark_core::Result<()> {
         let path = path.to_string_lossy().into_owned();
         self.exec
@@ -729,23 +987,107 @@ impl quark_supervisor::HostPlace for Place {
         cwd: &Path,
         since: Option<std::time::SystemTime>,
     ) -> quark_core::Result<bool> {
+        if quark_harness::engine_name(manifest) == "bob" {
+            let req = quark_relay::bob::Request {
+                cwd: cwd.to_path_buf(),
+                since_ms: since.map(quark_relay::conversation::epoch_ms),
+                ..Default::default()
+            };
+            return Ok(self.read_bob(&req).await?.is_some_and(|a| a.found));
+        }
         let Some(format) = crate::native::manifest_format(manifest) else {
             return Ok(false);
         };
-        let req = quark_relay::conversation::Request {
-            format,
-            cwd: cwd.to_path_buf(),
-            since_ms: since.map(quark_relay::conversation::epoch_ms),
+        Ok(
+            crate::conversations::locate(self.exec.as_ref(), &self.relay, format, cwd, since)
+                .await?
+                .found,
+        )
+    }
+
+    async fn restore_conversation(
+        &self,
+        manifest: &quark_core::HarnessManifest,
+        cwd: &Path,
+        since: Option<std::time::SystemTime>,
+    ) -> quark_core::Result<bool> {
+        let Some(format) = crate::native::manifest_format(manifest) else {
+            return Ok(false);
         };
-        let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
-        let out = self
-            .exec
-            .run(&Cmd::new([self.relay.as_str(), "conversation"]).stdin(body))
-            .await?
-            .check("quark-relay conversation")?;
-        let answer: quark_relay::conversation::Answer = serde_json::from_slice(&out.stdout)
-            .map_err(|e| CoreError::Backend(format!("quark-relay conversation: {e}")))?;
-        Ok(answer.found)
+        self.conversations
+            .restore(self.exec.as_ref(), &self.relay, format, cwd, since)
+            .await
+            .map_err(|e| CoreError::Backend(format!("{e:#}")))
+    }
+
+    /// Asks the host's relay whether its own OpenCode database holds
+    /// `session`.
+    async fn opencode_session_exists(
+        &self,
+        session: &str,
+    ) -> quark_core::Result<Option<quark_harness::opencode::SessionState>> {
+        ask_opencode_session(self.exec.as_ref(), &self.relay, session).await
+    }
+
+    /// Whether each OpenCode configuration variable is set in a session
+    /// made exactly as a worker's: a throwaway tmux session on this
+    /// host's socket, no `-e` of its own. The relay's environment is
+    /// not asked — a tmux server keeps its own, from the client that
+    /// started it, so the relay and a session can differ.
+    async fn opencode_config_set(
+        &self,
+    ) -> quark_core::Result<Option<quark_harness::opencode::ConfigPresence>> {
+        probe_opencode_config(self.exec.clone(), &self.home, TMUX_SOCKET).await
+    }
+
+    /// Asks the host's relay what `worktree` holds that is not pushed.
+    async fn unpushed_commits(
+        &self,
+        worktree: &quark_core::worktree::Worktree,
+    ) -> quark_core::Result<quark_supervisor::Unpushed> {
+        match ask_worktree(
+            self.exec.as_ref(),
+            &self.relay,
+            worktree,
+            None,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
+        .await?
+        {
+            None => Ok(quark_supervisor::Unpushed::NotAsked),
+            Some(answer) if answer.error.is_some() => Err(CoreError::Backend(format!(
+                "quark-relay worktree: {}",
+                answer.error.unwrap_or_default()
+            ))),
+            Some(answer) => Ok(match answer.unpushed_commits {
+                Some(n) => quark_supervisor::Unpushed::Known(n),
+                None => quark_supervisor::Unpushed::Unknown,
+            }),
+        }
+    }
+
+    /// Asks the host's relay what `worktree` holds past `head_sha`.
+    async fn local_work(
+        &self,
+        worktree: &quark_core::worktree::Worktree,
+        head_sha: &str,
+        query: &quark_worktree::checks::LocalWorkQuery,
+    ) -> quark_core::Result<Option<quark_worktree::checks::LocalWork>> {
+        let Some(answer) = ask_worktree(
+            self.exec.as_ref(),
+            &self.relay,
+            worktree,
+            Some(head_sha),
+            query,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        if let Some(error) = answer.error {
+            return Err(CoreError::Backend(format!("quark-relay worktree: {error}")));
+        }
+        Ok(answer.local_work)
     }
 
     async fn prepare(
@@ -754,24 +1096,180 @@ impl quark_supervisor::HostPlace for Place {
         folder: &Path,
         env: &BTreeMap<String, String>,
     ) -> quark_core::Result<Option<bool>> {
+        if let Err(e) = crate::conversations::starting(self.exec.as_ref(), folder).await {
+            tracing::warn!(folder = %folder.display(), error = %e, "the worker's conversation won't be copied off its host until it next starts");
+        }
         let req = quark_relay::prepare::Request {
             manifest: manifest.clone(),
             folder: folder.to_path_buf(),
             env: env.clone(),
         };
-        let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
-        let out = self
-            .exec
-            .run(&Cmd::new([self.relay.as_str(), "prepare"]).stdin(body))
-            .await?
-            .check("quark-relay prepare")?;
-        let answer: quark_relay::prepare::Answer = serde_json::from_slice(&out.stdout)
-            .map_err(|e| CoreError::Backend(format!("quark-relay prepare: {e}")))?;
-        if let Some(e) = answer.error {
-            return Err(CoreError::Backend(e));
-        }
-        Ok(answer.hooks_reach_quark)
+        prepare_on_host(self.exec.as_ref(), self.relay.as_str(), &req).await
     }
+}
+
+/// Whether the host's OpenCode database holds `session`, asked of its
+/// relay. `None` when the relay is too old to know the question
+/// ([`Place::ask_relay`]); the relay's own "cannot tell" comes back as
+/// [`quark_harness::opencode::SessionState::Unknown`].
+async fn ask_opencode_session(
+    exec: &dyn Exec,
+    relay: &str,
+    session: &str,
+) -> quark_core::Result<Option<quark_harness::opencode::SessionState>> {
+    let req = quark_relay::opencode_session::Request {
+        session: session.to_string(),
+    };
+    let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
+    let out = exec
+        .run(&Cmd::new([relay, "opencode-session"]).stdin(body))
+        .await?;
+    if !out.success() && out.stderr_str().starts_with("usage: quark-relay") {
+        return Ok(None);
+    }
+    let answer: quark_relay::opencode_session::Answer = serde_json::from_slice(&out.stdout)
+        .map_err(|e| CoreError::Backend(format!("quark-relay opencode-session: {e}")))?;
+    Ok(Some(answer.state))
+}
+
+/// Whether each OpenCode configuration variable is set in a session
+/// made exactly as a worker's, by running
+/// [`quark_harness::opencode::config_probe_script`] in a throwaway
+/// tmux session on the host's socket and reading only its yes/no
+/// lines. `Ok(None)` when the session gave no clear answer (it never
+/// exited, or said only part); `Err` when the session did not run
+/// (the link ended). Either way the caller wires nothing, so a
+/// variable the person set is never taken over.
+async fn probe_opencode_config(
+    exec: Arc<dyn Exec>,
+    home: &Path,
+    socket: &str,
+) -> quark_core::Result<Option<quark_harness::opencode::ConfigPresence>> {
+    use quark_core::session::{SessionBackend, SessionSpec, TermSize};
+    let sessions = TmuxSessions::with_socket(exec, socket);
+    let name = format!("quark-probe-{}", uuid::Uuid::new_v4().simple());
+    let spec = SessionSpec {
+        task: None,
+        name: name.clone(),
+        cwd: home.to_path_buf(),
+        argv: vec![
+            "sh".into(),
+            "-c".into(),
+            quark_harness::opencode::config_probe_script().into(),
+        ],
+        env: BTreeMap::new(),
+        size: TermSize::default(),
+        host: None,
+    };
+    let info = sessions.create(&spec).await?;
+    let presence = read_probe(&sessions, &info.id).await;
+    let _ = sessions.kill(&info.id).await;
+    Ok(presence)
+}
+
+/// The probe pane's answer, polling its screen until the two lines
+/// show. The script ends within milliseconds, so a screen read can
+/// race the pane's exit: it may see nothing while the next `list`
+/// already says ended, with both lines on the kept screen
+/// (remain-on-exit). Once the pane has ended, read the screen one
+/// last time before giving up, however the loop ended.
+async fn read_probe(
+    sessions: &TmuxSessions,
+    id: &quark_core::session::SessionId,
+) -> Option<quark_harness::opencode::ConfigPresence> {
+    use quark_core::session::SessionBackend;
+    let read = || async {
+        sessions.snapshot(id).await.ok().and_then(|snap| {
+            quark_harness::opencode::parse_config_probe(&String::from_utf8_lossy(&snap.bytes))
+        })
+    };
+    for _ in 0..40 {
+        if let Some(got) = read().await {
+            return Some(got);
+        }
+        let ended = sessions
+            .list()
+            .await
+            .ok()
+            .is_some_and(|all| all.iter().any(|i| i.id == *id && !i.alive));
+        if ended {
+            return read().await;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    read().await
+}
+
+/// Longest to wait for a worktree check on a worker host. The relay
+/// bounds each git call itself; this bounds the whole ask, so a lost
+/// link or a stuck git is an error the caller holds on, not a hang.
+const WORKTREE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Ask the host's relay what `worktree` holds. `None` when the relay is
+/// too old to know the command ([`Place::ask_relay`]'s usage answer);
+/// the relay's own failures come back as an `Err` from the run or as
+/// an answer with `error` set, never as a made-up zero.
+async fn ask_worktree(
+    exec: &dyn Exec,
+    relay: &str,
+    worktree: &quark_core::worktree::Worktree,
+    head_sha: Option<&str>,
+    query: &quark_worktree::checks::LocalWorkQuery,
+) -> quark_core::Result<Option<quark_relay::worktree::Answer>> {
+    let req = quark_relay::worktree::Request {
+        worktree: worktree.path.clone(),
+        head_sha: head_sha.map(str::to_string),
+        query: query.clone(),
+    };
+    let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
+    let out = exec
+        .run(
+            &Cmd::new([relay, "worktree"])
+                .stdin(body)
+                .timeout(WORKTREE_CHECK_TIMEOUT),
+        )
+        .await?;
+    if !out.success() && out.stderr_str().starts_with("usage: quark-relay") {
+        return Ok(None);
+    }
+    let out = out.check("quark-relay worktree")?;
+    serde_json::from_slice(&out.stdout)
+        .map(Some)
+        .map_err(|e| CoreError::Backend(format!("quark-relay worktree: {e}")))
+}
+
+/// Run `quark-relay prepare` on the host and read its answer. An
+/// `exec.run` error means the relay never ran (the link dropped, the
+/// command timed out, the relay could not be started): the host is
+/// unreachable, and the launch is retried later like any other
+/// unreachable host. A relay that ran and failed — a non-zero exit,
+/// an unreadable answer, or an error in the answer — is a prepare
+/// failure, so the launch is not retried on the next tick.
+async fn prepare_on_host(
+    exec: &dyn Exec,
+    relay: &str,
+    req: &quark_relay::prepare::Request,
+) -> quark_core::Result<Option<bool>> {
+    let body = serde_json::to_vec(req).map_err(|e| CoreError::Invalid(e.to_string()))?;
+    let out = match exec.run(&Cmd::new([relay, "prepare"]).stdin(body)).await {
+        Ok(out) => out.check("quark-relay prepare")?,
+        Err(e) if matches!(e, CoreError::Invalid(_)) => return Err(e),
+        Err(e) => {
+            let why = match &e {
+                CoreError::Backend(m) | CoreError::Unreachable(m) => m.clone(),
+                _ => e.to_string(),
+            };
+            return Err(CoreError::Unreachable(format!(
+                "could not run quark-relay prepare on the worker host: {why}"
+            )));
+        }
+    };
+    let answer: quark_relay::prepare::Answer = serde_json::from_slice(&out.stdout)
+        .map_err(|e| CoreError::Backend(format!("quark-relay prepare: {e}")))?;
+    if let Some(e) = answer.error {
+        return Err(CoreError::Backend(e));
+    }
+    Ok(answer.hooks_reach_quark)
 }
 
 /// Every worker host's connection loop.
@@ -1019,6 +1517,13 @@ impl HostAdder {
             .await
             .with_context(|| format!("registering worker host {}", h.id))?;
         let (demand, wake) = self.wiring.places.expect(h.id.clone());
+        self.wiring.places.saw_host(
+            h.id.clone(),
+            h.machine.clone().or(h.ssh.clone()).unwrap_or_default(),
+            Health::Unreachable {
+                reason: "connecting".into(),
+            },
+        );
         let conn = Connection {
             idle_after: h.idle_after(&reach),
             demand,
@@ -1136,6 +1641,8 @@ impl Connection {
         let mut wake = self.wake.clone();
         let mut failures = 0usize;
         let mut doctor = Doctor::default();
+        // Why the host is not replaced, though that is what is left to try.
+        let mut held: Option<String> = None;
         // Since when the host has been going to sleep: when this quarkd put it
         // to sleep, or first saw it going (after a restart, an upgrade's sleep).
         let mut sleeping_since: Option<Instant> = None;
@@ -1151,12 +1658,23 @@ impl Connection {
                 Ok((link, rt, home)) => {
                     failures = 0;
                     sleeping_since = None;
-                    if doctor.step > 0 {
-                        tracing::info!(host = %id, steps = doctor.step, "worker host repaired");
+                    if doctor.next > Repair::Nap {
+                        tracing::info!(host = %id, "worker host repaired");
                     }
                     doctor = Doctor::default();
+                    held = None;
                     tracing::info!(host = %id, relay = link.version(), port = link.listen_port(), home = %home.display(), "worker host connected");
                     forget_host_wide_github_token(rt.as_ref()).await;
+                    // Before anything reads its sessions: they may be as old as its files.
+                    match crossed(rt.as_ref(), &self.quark_home, &id).await {
+                        Ok(true) => {
+                            tracing::warn!(host = %id, "worker host came back as it was earlier (it crashed); its sessions were ended, and each worker starts again from its last checkpoint")
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(host = %id, error = %format!("{e:#}"), "could not tell whether the worker host came back as it was earlier")
+                        }
+                    }
                     let tmux = Arc::new(TmuxSessions::with_socket(rt.clone(), TMUX_SOCKET));
                     self.wiring.sessions.set_host(id.clone(), tmux.clone());
                     self.wiring.worktrees.set_host(
@@ -1177,6 +1695,8 @@ impl Connection {
                         }
                     }
                     self.health(Health::Healthy).await;
+                    let conversations =
+                        crate::conversations::Conversations::new(&self.quark_home, &id);
                     // Places last: the host is ready when a placement sees it.
                     self.wiring.places.connect(
                         id.clone(),
@@ -1186,14 +1706,28 @@ impl Connection {
                             home,
                             relay: self.relay.clone(),
                             credentials: self.wiring.credentials.clone(),
+                            conversations: conversations.clone(),
                         }),
                         &self.demand,
                     );
                     // Telemetry and health while the link is up, until the
                     // link ends or the host has been idle long enough.
+                    // A worker host's files can be lost with it (a Quark Cluster's sandbox
+                    // keeps them in memory until it sleeps), so each worker's work goes to its
+                    // origin meanwhile. Apart from the samples: a slow push must not hold up
+                    // what admission control goes by.
+                    let checkpoints = crate::checkpoints::Checkpoints::default()
+                        .with_conversations(conversations, self.relay.clone())
+                        .with_saved_at(SavedAt::open(&self.quark_home, &id));
                     let idle = tokio::select! {
                         _ = link.closed() => false,
-                        _ = self.watch(rt.as_ref(), &mut wake) => true,
+                        _ = self.watch(rt.as_ref(), &mut wake, &checkpoints) => true,
+                        _ = checkpoints.keep(
+                            rt.as_ref(),
+                            &id,
+                            || (self.wiring.worktrees_on)(&id),
+                            &self.wiring.places.unsaved,
+                        ) => false,
                     };
                     // A link that went silent is over but its carrier may
                     // still run; end it.
@@ -1216,6 +1750,19 @@ impl Connection {
                 }
                 Err(e) => {
                     let reason = format!("{e:#}");
+                    if waits_for_room(&reason) {
+                        tracing::info!(host = %id, error = %reason, "worker host waits for a machine with room");
+                        doctor = Doctor::default();
+                        failures = 0;
+                        self.health(Health::Unreachable {
+                            reason:
+                                "waiting for a machine with room; a new one takes a few minutes"
+                                    .into(),
+                        })
+                        .await;
+                        tokio::time::sleep(ROOM_RETRY).await;
+                        continue;
+                    }
                     tracing::warn!(host = %id, error = %reason, "worker host not connected");
                     let now = Instant::now();
                     let step = match self.going_to_sleep().await {
@@ -1226,20 +1773,38 @@ impl Connection {
                             let since = *sleeping_since.get_or_insert(now);
                             match since.elapsed() >= SLEEP_MAX {
                                 true => doctor.stuck_asleep(now),
-                                false => None,
+                                false => {
+                                    doctor.asleep(now);
+                                    None
+                                }
                             }
                         }
                         false => {
                             sleeping_since = None;
-                            doctor.due(now)
+                            doctor.due(now, self.machine_runs().await)
                         }
                     };
-                    match step {
+                    let on_disk = match step {
+                        Some(Repair::Revert) => {
+                            self.machine_is(crate::cluster_machines::DISK).await
+                        }
+                        _ => false,
+                    };
+                    if step.is_some_and(|s| s.loses_work(on_disk)) {
+                        held = self.held();
+                        if held.is_some() {
+                            doctor.hold();
+                        }
+                    }
+                    match step.filter(|_| held.is_none()) {
                         Some(step) => {
                             let reason = self.repair(step).await.unwrap_or(reason);
                             self.health(Health::Unreachable { reason }).await;
                         }
-                        None => self.health(Health::Unreachable { reason }).await,
+                        None => {
+                            let reason = held.clone().unwrap_or(reason);
+                            self.health(Health::Unreachable { reason }).await
+                        }
                     }
                     tokio::time::sleep(BACKOFF[failures.min(BACKOFF.len() - 1)]).await;
                     failures += 1;
@@ -1253,6 +1818,7 @@ impl Connection {
         match sample(rt, &self.host.id).await {
             Ok((mut s, _, shares)) => {
                 s.usage = usage_of(&(self.wiring.workers)(&self.host.id), &shares);
+                self.wiring.places.saw_sample(s.clone());
                 match quark_hosts::recorder::sample_event(&s) {
                     Ok(e) => {
                         if let Err(e) = self.wiring.log.append(e).await {
@@ -1271,22 +1837,15 @@ impl Connection {
     /// no clone or worker). Returns once the host has run no worker for
     /// `idle_after` (never without it), with placements already turned
     /// away from it and the wake requests made so far marked seen.
-    async fn watch(&self, rt: &dyn Exec, wake: &mut tokio::sync::watch::Receiver<u64>) {
+    async fn watch(
+        &self,
+        rt: &dyn Exec,
+        wake: &mut tokio::sync::watch::Receiver<u64>,
+        checkpoints: &crate::checkpoints::Checkpoints,
+    ) {
         let mut degraded = false;
         let mut idle_since: Option<Instant> = None;
-        let mut last_checkpoint = Instant::now();
         loop {
-            // A worker host's files can be lost with it (a Quark Cluster's sandbox keeps them in
-            // memory until it sleeps), so each worker's work goes to its origin every few minutes.
-            if last_checkpoint.elapsed() >= crate::checkpoints::EVERY {
-                last_checkpoint = Instant::now();
-                crate::checkpoints::all(
-                    rt,
-                    &self.host.id,
-                    (self.wiring.worktrees_on)(&self.host.id),
-                )
-                .await;
-            }
             if let Some(after) = self.idle_after {
                 if (self.wiring.busy)(&self.host.id) {
                     idle_since = None;
@@ -1299,12 +1858,18 @@ impl Connection {
                         tracing::info!(host = %self.host.id, idle_secs = after.as_secs(), "worker host is idle");
                         // Its work goes to origin before it sleeps: a sleep that fails can
                         // end in a repair that starts the host afresh.
-                        crate::checkpoints::all(
-                            rt,
+                        checkpoints
+                            .save(
+                                rt,
+                                &self.host.id,
+                                (self.wiring.worktrees_on)(&self.host.id),
+                                &self.wiring.places.unsaved,
+                            )
+                            .await;
+                        checkpoints.write_saved_at(
                             &self.host.id,
-                            (self.wiring.worktrees_on)(&self.host.id),
-                        )
-                        .await;
+                            &(self.wiring.worktrees_on)(&self.host.id),
+                        );
                         return;
                     }
                 }
@@ -1312,19 +1877,12 @@ impl Connection {
             match sample(rt, &self.host.id).await {
                 Ok((mut s, writable, shares)) => {
                     s.usage = usage_of(&(self.wiring.workers)(&self.host.id), &shares);
+                    self.wiring.places.saw_sample(s.clone());
                     // Close to its memory limit: save everyone's work now, in case it is killed.
                     // Admission already sends it no more workers (quark-dispatch admission.rs).
-                    if s.memory_pressure >= HIGH_MEMORY
-                        && last_checkpoint.elapsed() >= Duration::from_secs(60)
-                    {
+                    if s.memory_pressure >= HIGH_MEMORY {
                         tracing::warn!(host = %self.host.id, used = s.memory_used_bytes, total = s.memory_total_bytes, "worker host is short of memory; checkpointing its workers");
-                        last_checkpoint = Instant::now();
-                        crate::checkpoints::all(
-                            rt,
-                            &self.host.id,
-                            (self.wiring.worktrees_on)(&self.host.id),
-                        )
-                        .await;
+                        checkpoints.hurry();
                     }
                     match quark_hosts::recorder::sample_event(&s) {
                         Ok(e) => {
@@ -1368,8 +1926,53 @@ impl Connection {
         }
     }
 
-    /// Put the idle host's machine to sleep. It counts as asleep even when
-    /// the backend refuses, so the next placement still wakes it.
+    /// Why the host can't be replaced: work that may be nowhere else.
+    fn held(&self) -> Option<String> {
+        let on = (self.wiring.worktrees_on)(&self.host.id);
+        let missing = SavedAt::open(&self.quark_home, &self.host.id).missing(&on);
+        if missing.is_empty() {
+            return None;
+        }
+        let tasks = missing
+            .iter()
+            .map(|t| t.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::error!(host = %self.host.id, tasks = %tasks, "worker host is still stuck; not reverting or replacing it, because it may have work that isn't on GitHub");
+        Some(format!(
+            "Quark could not repair this worker host, and keeps it because it may have work that \
+             isn't on GitHub yet, of: {tasks}. It is replaced once those tasks are cleared"
+        ))
+    }
+
+    /// Whether the host's backend says that its machine runs.
+    async fn machine_runs(&self) -> bool {
+        let (Reach::Machine { machine, .. }, Some(b)) = (&self.reach, &self.backend) else {
+            return false;
+        };
+        matches!(b.get(machine).await, Ok(Some(m)) if m.state == MachineState::Running)
+    }
+
+    /// Whether the host's backend labels its machine `label`.
+    async fn machine_is(&self, label: &str) -> bool {
+        let (Reach::Machine { machine, .. }, Some(b)) = (&self.reach, &self.backend) else {
+            return false;
+        };
+        matches!(b.get(machine).await, Ok(Some(m)) if m.labels.contains_key(label))
+    }
+
+    /// Whether the idle host's machine is to be made anew, on a disk
+    /// ([`crate::cluster_machines::REPLACE`]), and nothing on it is only there:
+    /// its workers' worktrees and conversations come back from their copies.
+    async fn retires(&self) -> bool {
+        let on = (self.wiring.worktrees_on)(&self.host.id);
+        self.machine_is(crate::cluster_machines::REPLACE).await
+            && nothing_only_there(&self.quark_home, &self.host.id, &on)
+    }
+
+    /// Put the idle host's machine to sleep, or delete one that is to be made
+    /// anew ([`Self::retires`]). It counts as asleep even when the backend
+    /// refuses, so the next placement still wakes it, or makes it.
     async fn sleep(&self) {
         if let (Reach::Machine { machine, .. }, Some(w)) = (&self.reach, &self.dial_ins) {
             // The node redials as soon as its link closes; that link must
@@ -1377,6 +1980,18 @@ impl Connection {
             w.clear(machine);
         }
         if let (Reach::Machine { machine, .. }, Some(b)) = (&self.reach, &self.backend) {
+            if self.retires().await {
+                match b.destroy(machine).await {
+                    Ok(()) => {
+                        tracing::info!(host = %self.host.id, machine = %machine, "idle worker machine deleted; the next one keeps its files on a disk");
+                        self.health(Health::Asleep).await;
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(host = %self.host.id, machine = %machine, error = %format!("{e:#}"), "could not delete the worker machine that is to be made anew; putting it to sleep")
+                    }
+                }
+            }
             match b.hibernate(machine).await {
                 Ok(()) => {
                     tracing::info!(host = %self.host.id, machine = %machine, "worker machine asleep")
@@ -1397,6 +2012,7 @@ impl Connection {
     }
 
     async fn health(&self, health: Health) {
+        self.wiring.places.saw_health(&self.host.id, &health);
         if let Err(e) = self.wiring.registry.set_health(&self.host.id, health).await {
             tracing::warn!(host = %self.host.id, error = %e, "could not record worker host health");
         }
@@ -1445,6 +2061,19 @@ impl Connection {
         };
         let id = &self.host.id;
         match step {
+            Repair::Nap => {
+                tracing::warn!(host = %id, machine = %machine, "worker host runs but can't be reached; putting it to sleep and waking it, which keeps its work");
+                if let Some(w) = &self.dial_ins {
+                    w.clear(machine);
+                }
+                match b.hibernate(machine).await {
+                    Ok(()) => Some("repairing it: putting it to sleep and waking it".into()),
+                    Err(e) => {
+                        tracing::warn!(host = %id, machine = %machine, error = %e, "could not put the worker host to sleep");
+                        None
+                    }
+                }
+            }
             Repair::Revert => {
                 tracing::warn!(host = %id, machine = %machine, "worker host is stuck; reverting it to its last saved state");
                 match b.revert(machine).await {
@@ -1470,6 +2099,7 @@ impl Connection {
                     }
                 }
             }
+            Repair::Done => None,
             Repair::GiveUp => {
                 tracing::error!(host = %id, machine = %machine, "worker host could not be repaired");
                 Some("Quark could not repair this worker host; its workers wait for it".into())
@@ -1488,13 +2118,7 @@ impl Connection {
                     .context("this backend's machines dial in, but no node listener runs")?;
                 // A Quark Cluster's worker host can't dial: its gateway joins
                 // it to us when asked, which is now.
-                b.link(machine)
-                    .await
-                    .with_context(|| format!("linking machine {machine}"))?;
-                let link = waiting
-                    .wait(machine, READY_WAIT)
-                    .await
-                    .with_context(|| format!("machine {machine} did not dial in"))?;
+                let link = dialled_in(b.as_ref(), waiting, machine, READY_WAIT, LINK_AGAIN).await?;
                 if link.listen_port() != self.host.relay_port {
                     // Workers' URLs carry the port; one that moves strands
                     // the workers already running.
@@ -1634,6 +2258,35 @@ impl Connection {
     }
 }
 
+/// Ask for `machine`'s link until it is up, for `wait`. The gateway gives up on
+/// one it can't join, for a machine that takes long to come up, say, and
+/// doesn't tell: ask again `every` so often.
+async fn dialled_in(
+    b: &dyn Backend,
+    waiting: &crate::remote_nodes::DialIns,
+    machine: &str,
+    wait: Duration,
+    every: Duration,
+) -> anyhow::Result<Arc<Link>> {
+    let deadline = Instant::now() + wait;
+    loop {
+        b.link(machine)
+            .await
+            .with_context(|| format!("linking machine {machine}"))?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Some(link) = waiting.wait(machine, every.min(left)).await {
+            return Ok(link);
+        }
+        if left <= every {
+            bail!("machine {machine} did not dial in");
+        }
+        tracing::info!(
+            machine,
+            "worker host has not dialled in yet; asking for its link again"
+        );
+    }
+}
+
 /// Undo what earlier builds (quark#349) set up on every host: one GitHub
 /// token for every Project, behind a global git credential helper. Each
 /// Project's clones now carry their own helper ([`CloneWorktrees`]).
@@ -1650,6 +2303,86 @@ rm -f "$HOME/.quark/github-token""#;
     {
         tracing::warn!(error = %e, "could not remove the host-wide GitHub token from a worker host");
     }
+}
+
+/// `$1` how often this quarkd has connected to the host, as far as it
+/// knows; `$2` [`TMUX_SOCKET`]; `$3` [`quark_runtime::WENT_BACK`]; `$4`
+/// [`crate::conversations::BEHIND`]. The host counts too, in a file that goes back with everything else on it, so a
+/// count behind quarkd's means the host is as it was earlier. Then its
+/// sessions, which may be older still than their files, are ended, and its
+/// clones marked for their checkpoint and conversation. Prints the new count and `back` or
+/// `same`.
+const CROSS: &str = r#"set -e
+f="$HOME/.quark/.connections"
+mkdir -p "$HOME/.quark"
+have=$(cat "$f" 2>/dev/null || echo 0)
+case "$have" in ''|*[!0-9]*) have=0 ;; esac
+said=same
+if [ "$have" -lt "$1" ]; then
+  said=back
+  tmux -L "$2" kill-server 2>/dev/null || true
+  for g in "$HOME"/.quark/work/*/*/.git; do
+    if [ -d "$g" ]; then : > "$g/$3"; : > "$g/$4"; fi
+  done
+  have=$1
+fi
+have=$((have + 1))
+echo "$have" > "$f.new"
+mv -f "$f.new" "$f"
+echo "$have $said""#;
+
+/// Whether worker host `id`, just connected, is back as it was at some
+/// earlier time (a crashed Quark Cluster host returns as its last snapshot,
+/// agents and all, however old). See [`CROSS`].
+async fn crossed(rt: &dyn Exec, quark_home: &Path, id: &HostId) -> anyhow::Result<bool> {
+    let dir = quark_home.join("worker-hosts");
+    let file = dir.join(format!(
+        "{}.connections",
+        id.as_str().replace(['/', '\\'], "_")
+    ));
+    let known: u64 = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
+        .unwrap_or(0);
+    let out = rt
+        .run(
+            &Cmd::sh(
+                CROSS,
+                [
+                    known.to_string(),
+                    TMUX_SOCKET.to_string(),
+                    quark_runtime::WENT_BACK.to_string(),
+                    crate::conversations::BEHIND.to_string(),
+                ],
+            )
+            .timeout(Duration::from_secs(60)),
+        )
+        .await?
+        .check("counting the connection")?;
+    let text = out.stdout_str();
+    let (count, said) = text
+        .trim()
+        .split_once(' ')
+        .with_context(|| format!("counting the connection: {text:?}"))?;
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(&file, count)?;
+    Ok(said == "back")
+}
+
+/// Whether everything of the workers `on` host `id` is elsewhere too: their
+/// work on origin, their conversations here. IBM Bob's and Antigravity's
+/// conversations aren't copied, so their hosts stay until those tasks are
+/// cleared.
+fn nothing_only_there(
+    quark_home: &Path,
+    id: &HostId,
+    on: &[quark_supervisor::HostWorktree],
+) -> bool {
+    let conversations = crate::conversations::Conversations::new(quark_home, id);
+    SavedAt::open(quark_home, id).missing(on).is_empty()
+        && on
+            .iter()
+            .all(|w| conversations.complete(&w.path, w.rested_at))
 }
 
 /// The relay this quarkd was built with.
@@ -1701,6 +2434,13 @@ async fn relay_binary(home: &Path, target: &str, local: &dyn Exec) -> anyhow::Re
 
 /// Share of its memory in use past which a worker host's workers are checkpointed at once.
 const HIGH_MEMORY: f64 = 0.8;
+
+/// Share of its memory in use past which workers lost with a host wait to be
+/// started there again, as admission control's own limit for new ones.
+const RESTART_MEMORY: f64 = 0.75;
+/// How many of them start between two samples of the host, so each sample
+/// shows what the ones before it use.
+const RESTARTS_PER_SAMPLE: u32 = 2;
 
 /// How often a connected worker host is sampled.
 pub const SAMPLE_EVERY: Duration = Duration::from_secs(60);
@@ -1854,7 +2594,7 @@ fn upstream(listen: SocketAddr) -> SocketAddr {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1882,22 +2622,683 @@ mod tests {
     }
 
     #[test]
+    fn a_host_that_runs_but_cannot_be_reached_sleeps_and_wakes_before_it_loses_anything() {
+        let t0 = Instant::now();
+        let mut d = Doctor::default();
+        assert_eq!(d.due(t0, true), None);
+        assert_eq!(d.due(t0 + REPAIR_AFTER, true), Some(Repair::Nap));
+        // Its sleep takes a while, and doesn't count.
+        let awake = t0 + REPAIR_AFTER * 3;
+        d.asleep(awake);
+        assert_eq!(d.due(awake + REPAIR_AFTER / 2, true), None);
+        assert_eq!(d.due(awake + REPAIR_AFTER, true), Some(Repair::Revert));
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_did_not_dial_in_is_asked_again() {
+        #[derive(Default)]
+        struct Asked(std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl Backend for Asked {
+            fn name(&self) -> &'static str {
+                "asked"
+            }
+            fn capabilities(&self) -> quark_backends::Capabilities {
+                unreachable!()
+            }
+            async fn link(&self, _: &str) -> quark_core::Result<()> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            async fn create(&self, _: &MachineSpec) -> quark_core::Result<quark_backends::Machine> {
+                unreachable!()
+            }
+            async fn get(&self, _: &str) -> quark_core::Result<Option<quark_backends::Machine>> {
+                unreachable!()
+            }
+            async fn list(&self) -> quark_core::Result<Vec<quark_backends::Machine>> {
+                unreachable!()
+            }
+            async fn wake(&self, _: &str) -> quark_core::Result<()> {
+                unreachable!()
+            }
+            async fn hibernate(&self, _: &str) -> quark_core::Result<()> {
+                unreachable!()
+            }
+            async fn destroy(&self, _: &str) -> quark_core::Result<()> {
+                unreachable!()
+            }
+            async fn carrier(
+                &self,
+                _: &str,
+                _: &[String],
+            ) -> quark_core::Result<quark_runtime::Cmd> {
+                unreachable!()
+            }
+        }
+        let b = Asked::default();
+        let ms = Duration::from_millis;
+        let got = dialled_in(
+            &b,
+            &crate::remote_nodes::DialIns::default(),
+            "w1",
+            ms(50),
+            ms(10),
+        )
+        .await;
+        assert!(format!("{:#}", got.err().unwrap()).contains("did not dial in"));
+        assert!(b.0.load(std::sync::atomic::Ordering::Relaxed) >= 3);
+    }
+
+    #[test]
+    fn only_the_steps_that_lose_work_are_held_for_it() {
+        assert!(Repair::Revert.loses_work(false) && Repair::Replace.loses_work(false));
+        assert!(!Repair::Nap.loses_work(false) && !Repair::GiveUp.loses_work(false));
+        assert!(!Repair::Revert.loses_work(true), "a disk doesn't go back");
+        assert!(Repair::Replace.loses_work(true), "but goes with its host");
+
+        // A held revert is not skipped to: once released, a fresh host is next.
+        let t0 = Instant::now();
+        let mut d = Doctor::default();
+        assert_eq!(d.due(t0, false), None);
+        assert_eq!(d.due(t0 + REPAIR_AFTER, false), Some(Repair::Revert));
+        d.hold();
+        assert_eq!(d.due(t0 + REPAIR_AFTER * 2, false), Some(Repair::Replace));
+    }
+
+    #[test]
     fn a_host_that_stays_down_is_reverted_then_replaced_then_reported() {
         let t0 = Instant::now();
         let mut d = Doctor::default();
-        assert_eq!(d.due(t0), None);
-        assert_eq!(d.due(t0 + REPAIR_AFTER / 2), None);
-        assert_eq!(d.due(t0 + REPAIR_AFTER), Some(Repair::Revert));
-        assert_eq!(d.due(t0 + REPAIR_AFTER + Duration::from_secs(60)), None);
-        assert_eq!(d.due(t0 + REPAIR_AFTER * 2), Some(Repair::Replace));
-        assert_eq!(d.due(t0 + REPAIR_AFTER * 3), Some(Repair::GiveUp));
-        assert_eq!(d.due(t0 + REPAIR_AFTER * 10), None);
+        assert_eq!(d.due(t0, false), None);
+        assert_eq!(d.due(t0 + REPAIR_AFTER / 2, false), None);
+        assert_eq!(d.due(t0 + REPAIR_AFTER, false), Some(Repair::Revert));
+        assert_eq!(
+            d.due(t0 + REPAIR_AFTER + Duration::from_secs(60), false),
+            None
+        );
+        assert_eq!(d.due(t0 + REPAIR_AFTER * 2, false), Some(Repair::Replace));
+        assert_eq!(d.due(t0 + REPAIR_AFTER * 3, false), Some(Repair::GiveUp));
+        assert_eq!(d.due(t0 + REPAIR_AFTER * 10, false), None);
+
+        // Kept for its work: asked again every so often, never skipped.
+        let mut d = Doctor::default();
+        assert_eq!(d.stuck_asleep(t0), Some(Repair::Replace));
+        d.hold();
+        assert_eq!(d.stuck_asleep(t0 + REPAIR_AFTER / 2), None);
+        assert_eq!(d.stuck_asleep(t0 + REPAIR_AFTER), Some(Repair::Replace));
+        d.hold();
+        assert_eq!(d.due(t0 + REPAIR_AFTER * 2, false), Some(Repair::Replace));
 
         // Stuck going to sleep: a fresh host at once, then the rest as before.
         let mut d = Doctor::default();
         assert_eq!(d.stuck_asleep(t0), Some(Repair::Replace));
         assert_eq!(d.stuck_asleep(t0 + Duration::from_secs(60)), None);
         assert_eq!(d.stuck_asleep(t0 + REPAIR_AFTER * 3), Some(Repair::GiveUp));
+    }
+
+    #[test]
+    fn a_host_is_made_anew_only_when_nothing_is_only_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = HostId::from("m1");
+        let safe = |on: &[quark_supervisor::HostWorktree]| nothing_only_there(tmp.path(), &id, on);
+        assert!(safe(&[]), "no worker has files there");
+        let on = [quark_supervisor::HostWorktree {
+            task: "t1".into(),
+            path: "/home/dev/.quark/work/p/t".into(),
+            rested_at: Some(std::time::UNIX_EPOCH + Duration::from_millis(500)),
+            harness: "claude".into(),
+            taken_at: None,
+        }];
+        assert!(!safe(&on), "neither saved nor copied");
+        let dir = tmp.path().join("worker-hosts");
+        std::fs::create_dir_all(dir.join("conversations/m1")).unwrap();
+        std::fs::write(dir.join("m1.saved.json"), r#"{"t1":1000}"#).unwrap();
+        assert!(!safe(&on), "its conversation is only there");
+        let copy = |ext| dir.join(format!("conversations/m1/+home+dev+.quark+work+p+t.{ext}"));
+        std::fs::write(copy("tar.gz"), "").unwrap();
+        let about = |at: u64| {
+            let json = serde_json::json!({"log": "/l", "state": "1", "format": "claude", "saved_at_ms": at});
+            std::fs::write(copy("json"), json.to_string()).unwrap();
+        };
+        about(400);
+        assert!(!safe(&on), "its last turn isn't in the copy");
+        about(600);
+        assert!(safe(&on));
+    }
+
+    #[tokio::test]
+    async fn a_host_back_as_it_was_earlier_is_noticed_and_its_clones_marked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, there) = (tmp.path().join("core"), tmp.path().join("there"));
+        let git = there.join(".quark/work/p/t/.git");
+        std::fs::create_dir_all(&git).unwrap();
+        let rt = At(there.clone());
+        let id = HostId::from("m1");
+        let count = there.join(".quark/.connections");
+        assert!(!crossed(&rt, &core, &id).await.unwrap(), "first seen");
+        let snapshot = std::fs::read(&count).unwrap();
+        assert!(!crossed(&rt, &core, &id).await.unwrap(), "a lost link");
+        assert!(!git.join(quark_runtime::WENT_BACK).exists());
+
+        std::fs::write(&count, snapshot).unwrap();
+        assert!(crossed(&rt, &core, &id).await.unwrap(), "its snapshot");
+        assert!(git.join(quark_runtime::WENT_BACK).exists());
+        assert!(git.join(crate::conversations::BEHIND).exists());
+        assert!(!crossed(&rt, &core, &id).await.unwrap(), "only once");
+
+        // A fresh machine under the same name.
+        std::fs::remove_file(&count).unwrap();
+        assert!(crossed(&rt, &core, &id).await.unwrap());
+        // The core itself went back: the host is fine.
+        std::fs::write(core.join("worker-hosts/m1.connections"), "1").unwrap();
+        assert!(!crossed(&rt, &core, &id).await.unwrap());
+    }
+
+    #[test]
+    fn workers_lost_with_their_host_start_again_a_few_at_a_time() {
+        use quark_supervisor::WorkerHosts as _;
+        let places = Places::default();
+        let id = HostId::from("m1");
+        assert!(places.may_restart(&id), "nothing known of it");
+        places.saw_host(id.clone(), "w1".into(), Health::Healthy);
+        let t0 = time::OffsetDateTime::now_utc();
+        let saw = |after: i64, memory_pressure| {
+            places.saw_sample(quark_core::telemetry::HostSample {
+                host: id.clone(),
+                ts: t0 + time::Duration::seconds(after),
+                cpu: 0.1,
+                memory_used_bytes: 1,
+                memory_total_bytes: 2,
+                memory_pressure,
+                disk_free_bytes: 1,
+                quark_disk: Default::default(),
+                usage: Vec::new(),
+            })
+        };
+        saw(0, 0.2);
+        let started = |n| (0..n).filter(|_| places.may_restart(&id)).count();
+        assert_eq!(started(8), RESTARTS_PER_SAMPLE as usize);
+        saw(60, 0.5);
+        assert_eq!(started(8), RESTARTS_PER_SAMPLE as usize);
+        saw(120, 0.8);
+        assert_eq!(started(8), 0);
+    }
+
+    /// This machine with another home.
+    pub(crate) struct At(pub PathBuf);
+
+    #[async_trait::async_trait]
+    impl quark_core::Runtime for At {
+        fn host(&self) -> &HostId {
+            unreachable!()
+        }
+
+        fn kind(&self) -> RuntimeKind {
+            RuntimeKind::Ssh
+        }
+
+        async fn health(&self) -> quark_core::Result<Health> {
+            Ok(Health::Healthy)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Exec for At {
+        async fn run(&self, cmd: &Cmd) -> quark_core::Result<quark_runtime::Output> {
+            let mut cmd = cmd.clone();
+            cmd.argv.splice(
+                0..0,
+                ["env".to_string(), format!("HOME={}", self.0.display())],
+            );
+            // Never this machine's own `quark` tmux server.
+            cmd.argv
+                .insert(2, format!("TMUX_TMPDIR={}", self.0.display()));
+            LocalRuntime::new("here".into()).run(&cmd).await
+        }
+    }
+
+    /// An `Exec` that answers `prepare` with one scripted outcome.
+    struct ScriptedExec(quark_core::Result<quark_runtime::Output>);
+
+    #[async_trait::async_trait]
+    impl quark_core::Runtime for ScriptedExec {
+        fn host(&self) -> &HostId {
+            static H: std::sync::OnceLock<HostId> = std::sync::OnceLock::new();
+            H.get_or_init(|| HostId::from("m1"))
+        }
+
+        fn kind(&self) -> RuntimeKind {
+            RuntimeKind::Ssh
+        }
+
+        async fn health(&self) -> quark_core::Result<Health> {
+            Ok(Health::Healthy)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Exec for ScriptedExec {
+        async fn run(&self, _: &Cmd) -> quark_core::Result<quark_runtime::Output> {
+            self.0.clone()
+        }
+    }
+
+    fn prepare_request() -> quark_relay::prepare::Request {
+        let manifest = quark_harness::parse(
+            r#"
+schema = 1
+id = "fake"
+name = "Fake"
+[detect]
+bins = ["sh"]
+[launch]
+argv = ["sh"]
+[turn_signals]
+busy = "none"
+turn_end = "none"
+[keys]
+interrupt = ["C-c"]
+exit = "/exit"
+"#,
+        )
+        .unwrap();
+        quark_relay::prepare::Request {
+            manifest,
+            folder: PathBuf::from("/work"),
+            env: Default::default(),
+        }
+    }
+
+    fn answer(stdout: &str) -> quark_core::Result<quark_runtime::Output> {
+        Ok(quark_runtime::Output {
+            code: Some(0),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn prepare_maps_a_dropped_link_to_unreachable() {
+        // `exec.run` reports ssh exit 255 (a failed connection) as an
+        // error: the relay never ran, so the host is unreachable.
+        let exec = ScriptedExec(Err(CoreError::Backend(
+            "ssh to m1 failed; the outcome is unknown: connection timed out".into(),
+        )));
+        let err = prepare_on_host(&exec, "/relay", &prepare_request())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Unreachable(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains("could not run quark-relay prepare"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_keeps_a_relay_that_ran_as_a_prepare_failure() {
+        // A non-zero exit from the relay itself: it ran.
+        let exec = ScriptedExec(Ok(quark_runtime::Output {
+            code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"relay exploded".to_vec(),
+        }));
+        let err = prepare_on_host(&exec, "/relay", &prepare_request())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Backend(_)), "{err}");
+        // An error in the answer: the relay ran and reported a problem.
+        let exec = ScriptedExec(answer(r#"{"error":"no such folder"}"#));
+        let err = prepare_on_host(&exec, "/relay", &prepare_request())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Backend(_)), "{err}");
+        assert!(err.to_string().contains("no such folder"), "{err}");
+        // An unreadable answer is a prepare failure too.
+        let exec = ScriptedExec(answer("not json"));
+        assert!(matches!(
+            prepare_on_host(&exec, "/relay", &prepare_request())
+                .await
+                .unwrap_err(),
+            CoreError::Backend(_)
+        ));
+        // A good answer carries its hooks verdict.
+        let exec = ScriptedExec(answer(r#"{"hooks_reach_quark":true}"#));
+        assert_eq!(
+            prepare_on_host(&exec, "/relay", &prepare_request())
+                .await
+                .unwrap(),
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn opencode_session_asks_the_relay_and_keeps_unknown_apart() {
+        use quark_harness::opencode::SessionState;
+        let got = ask_opencode_session(
+            &ScriptedExec(answer(r#"{"state":"present"}"#)),
+            "/relay",
+            "ses_1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, Some(SessionState::Present));
+        let got = ask_opencode_session(
+            &ScriptedExec(answer(r#"{"state":"absent"}"#)),
+            "/relay",
+            "ses_1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, Some(SessionState::Absent));
+        // The relay could not tell: still an answer, not an older relay.
+        let got = ask_opencode_session(
+            &ScriptedExec(answer(r#"{"state":"unknown","error":"locked"}"#)),
+            "/relay",
+            "ses_1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, Some(SessionState::Unknown));
+        // An older relay prints its usage and exits non-zero.
+        let old = ScriptedExec(Ok(quark_runtime::Output {
+            code: Some(2),
+            stdout: Vec::new(),
+            stderr: b"usage: quark-relay serve | ...".to_vec(),
+        }));
+        assert_eq!(
+            ask_opencode_session(&old, "/relay", "ses_1").await.unwrap(),
+            None
+        );
+        // A link lost mid-check is an error, not a "no".
+        let lost = ScriptedExec(Err(CoreError::Backend(
+            "the relay link ended before the command finished".into(),
+        )));
+        assert!(ask_opencode_session(&lost, "/relay", "ses_1")
+            .await
+            .is_err());
+    }
+
+    /// This machine, in `home`, with `vars` in every command's
+    /// environment: what a carrier's environment is on a worker host.
+    struct HostEnv(pub PathBuf, pub Vec<(&'static str, &'static str)>);
+
+    #[async_trait::async_trait]
+    impl quark_core::Runtime for HostEnv {
+        fn host(&self) -> &HostId {
+            unreachable!()
+        }
+        fn kind(&self) -> RuntimeKind {
+            RuntimeKind::Ssh
+        }
+        async fn health(&self) -> quark_core::Result<Health> {
+            Ok(Health::Healthy)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Exec for HostEnv {
+        async fn run(&self, cmd: &Cmd) -> quark_core::Result<quark_runtime::Output> {
+            let mut cmd = cmd.clone();
+            cmd.env.insert("HOME".into(), self.0.display().to_string());
+            cmd.env
+                .insert("TMUX_TMPDIR".into(), self.0.display().to_string());
+            for (k, v) in &self.1 {
+                cmd.env.insert(k.to_string(), v.to_string());
+            }
+            LocalRuntime::new("here".into()).run(&cmd).await
+        }
+    }
+
+    /// A tmux whose first screen read is empty, whose list then says
+    /// the pane has ended, and whose next screen read has both probe
+    /// lines: the script printed and exited between the two reads.
+    struct RacyTmux(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl quark_core::Runtime for RacyTmux {
+        fn host(&self) -> &HostId {
+            unreachable!()
+        }
+        fn kind(&self) -> RuntimeKind {
+            RuntimeKind::Ssh
+        }
+        async fn health(&self) -> quark_core::Result<Health> {
+            Ok(Health::Healthy)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Exec for RacyTmux {
+        async fn run(&self, cmd: &Cmd) -> quark_core::Result<quark_runtime::Output> {
+            let out = if cmd.argv.iter().any(|a| a == "capture-pane") {
+                let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let screen = if n == 0 {
+                    String::new()
+                } else {
+                    "content=1\nfile=0\n".into()
+                };
+                format!("0 0 0\n{screen}")
+            } else if cmd.argv.iter().any(|a| a == "list-sessions") {
+                "quark-probe-test|1|0\n".into()
+            } else {
+                String::new()
+            };
+            Ok(quark_runtime::Output {
+                code: Some(0),
+                stdout: out.into_bytes(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn read_probe_reads_the_screen_once_more_after_the_pane_ends() {
+        use quark_core::session::SessionId;
+        let sessions = TmuxSessions::with_socket(
+            Arc::new(RacyTmux(std::sync::atomic::AtomicUsize::new(0))) as Arc<dyn Exec>,
+            "quark-probe-test",
+        );
+        let got = read_probe(&sessions, &SessionId("quark-probe-test".into())).await;
+        assert_eq!(
+            got,
+            Some(quark_harness::opencode::ConfigPresence {
+                content: true,
+                file: false
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn opencode_config_probe_reports_what_a_session_inherits() {
+        use quark_harness::opencode::ConfigPresence;
+        for (vars, want) in [
+            (
+                vec![],
+                ConfigPresence {
+                    content: false,
+                    file: false,
+                },
+            ),
+            (
+                vec![("OPENCODE_CONFIG_CONTENT", "SECRET")],
+                ConfigPresence {
+                    content: true,
+                    file: false,
+                },
+            ),
+            (
+                vec![("OPENCODE_CONFIG", "/home/u/oc.json")],
+                ConfigPresence {
+                    content: false,
+                    file: true,
+                },
+            ),
+            (
+                vec![
+                    ("OPENCODE_CONFIG_CONTENT", "SECRET"),
+                    ("OPENCODE_CONFIG", "/home/u/oc.json"),
+                ],
+                ConfigPresence {
+                    content: true,
+                    file: true,
+                },
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = format!("quark-probe-test-{}", uuid::Uuid::new_v4().simple());
+            let exec: Arc<dyn Exec> = Arc::new(HostEnv(dir.path().to_path_buf(), vars));
+            let got = probe_opencode_config(exec, dir.path(), &socket)
+                .await
+                .unwrap();
+            assert_eq!(got, Some(want));
+            // The probe session is gone, and the secret value appears
+            // in no answer: presence only.
+            let sessions = std::process::Command::new("tmux")
+                .args([
+                    "-L",
+                    &socket,
+                    "-f",
+                    "/dev/null",
+                    "list-sessions",
+                    "-F",
+                    "#{session_name}",
+                ])
+                .env("TMUX_TMPDIR", dir.path())
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            assert!(!sessions.contains("quark-probe-"), "{sessions}");
+            let _ = std::process::Command::new("tmux")
+                .args(["-L", &socket, "kill-server"])
+                .env("TMUX_TMPDIR", dir.path())
+                .output();
+        }
+        // A tmux server keeps the environment of the client that
+        // started it, so a later probe reports that, not the relay's
+        // newer environment — which is what a worker pane would get
+        // too. That is why the probe runs in a session, not here.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = format!("quark-probe-test-{}", uuid::Uuid::new_v4().simple());
+        let first: Arc<dyn Exec> = Arc::new(HostEnv(
+            dir.path().to_path_buf(),
+            vec![("OPENCODE_CONFIG_CONTENT", "SECRET")],
+        ));
+        assert_eq!(
+            probe_opencode_config(first, dir.path(), &socket)
+                .await
+                .unwrap(),
+            Some(ConfigPresence {
+                content: true,
+                file: false
+            })
+        );
+        let second: Arc<dyn Exec> = Arc::new(HostEnv(dir.path().to_path_buf(), vec![]));
+        assert_eq!(
+            probe_opencode_config(second, dir.path(), &socket)
+                .await
+                .unwrap(),
+            Some(ConfigPresence {
+                content: true,
+                file: false
+            })
+        );
+        let _ = std::process::Command::new("tmux")
+            .args(["-L", &socket, "kill-server"])
+            .env("TMUX_TMPDIR", dir.path())
+            .output();
+        // A session that never runs (the link ended) is an error, not
+        // a "neither set".
+        let lost: Arc<dyn Exec> = Arc::new(ScriptedExec(Err(CoreError::Backend(
+            "the relay link ended".into(),
+        ))));
+        assert!(probe_opencode_config(lost, Path::new("/"), "quark")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn worktree_asks_the_relay_and_keeps_not_asked_apart() {
+        use quark_core::{worktree::Holder, TaskId};
+        let wt = quark_core::worktree::Worktree {
+            id: "wt-1".into(),
+            path: PathBuf::from("/work/wt-1"),
+            repo: PathBuf::from("/work"),
+            branch: "quark/t1".into(),
+            holder: Holder::Task {
+                task: TaskId::from("t1"),
+            },
+        };
+        let got = ask_worktree(
+            &ScriptedExec(answer(
+                r#"{"unpushed_commits":2,"local_work":{"commits":["wip"],"uncommitted":false,"unknown":false}}"#,
+            )),
+            "/relay",
+            &wt,
+            Some(&"a".repeat(40)),
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.unpushed_commits, Some(2));
+        assert_eq!(got.local_work.unwrap().commits, vec!["wip".to_string()]);
+        // An older relay prints its usage and exits non-zero: not asked.
+        let old = ScriptedExec(Ok(quark_runtime::Output {
+            code: Some(2),
+            stdout: Vec::new(),
+            stderr: b"usage: quark-relay serve | ...".to_vec(),
+        }));
+        assert_eq!(
+            ask_worktree(
+                &old,
+                "/relay",
+                &wt,
+                None,
+                &quark_worktree::checks::LocalWorkQuery::default()
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        // A link lost mid-check is an error, not a made-up zero.
+        let lost = ScriptedExec(Err(CoreError::Backend(
+            "the relay link ended before the command finished".into(),
+        )));
+        assert!(ask_worktree(
+            &lost,
+            "/relay",
+            &wt,
+            None,
+            &quark_worktree::checks::LocalWorkQuery::default()
+        )
+        .await
+        .is_err());
+        // The relay's own error answer is an error too.
+        let bad = ScriptedExec(answer(r#"{"error":"not a linked worktree"}"#));
+        let got = ask_worktree(
+            &bad,
+            "/relay",
+            &wt,
+            None,
+            &quark_worktree::checks::LocalWorkQuery::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(got.error.is_some() && got.unpushed_commits.is_none());
+    }
+
+    #[test]
+    fn a_host_without_a_machine_waits_for_room() {
+        for reason in [
+            r#"gateway answered 503: {"code":"no_room","message":"no machine has room for the worker host yet; ask again"}"#,
+            "resume actor: rpc error: code = ResourceExhausted desc = no worker has room for the actor",
+        ] {
+            assert!(waits_for_room(reason), "{reason}");
+        }
+        assert!(!waits_for_room("machine w1 did not dial in"));
     }
 
     fn write(dir: &Path, name: &str, text: &str) {
@@ -2010,6 +3411,28 @@ mod tests {
         // Shorter than the offset: replaced, read from the start.
         std::fs::write(&f, "x\n").unwrap();
         assert_eq!(read(19).await, (0, b"x\n".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn status_files_read_marked_with_the_file_identity() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("status");
+        let exec = LocalRuntime::new(crate::host());
+        let read = |offset: u64| {
+            let cmd = Cmd::sh(
+                READ_FROM_MARKED,
+                [f.to_string_lossy().into_owned(), offset.to_string()],
+            );
+            let exec = &exec;
+            async move { parse_read_from_marked(&exec.run(&cmd).await.unwrap().stdout).unwrap() }
+        };
+        assert_eq!(read(0).await, (0, Vec::new(), None));
+        std::fs::write(&f, "working: a\ndone: b\n").unwrap();
+        let (start, bytes, identity) = read(11).await;
+        assert_eq!((start, bytes), (11, b"done: b\n".to_vec()));
+        assert!(identity.is_some());
+        // A missing file names no identity.
+        assert_eq!(read(0).await.2, identity);
     }
 
     #[tokio::test]

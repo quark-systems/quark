@@ -112,9 +112,12 @@ impl CloneWorktrees {
         Ok(over_https(&url))
     }
 
-    /// What has not landed in the clone at `path`.
+    /// What has not landed in the clone at `path`. A clone that is gone
+    /// (lost with its host) holds nothing: its last checkpoint stays on
+    /// origin.
     pub async fn landed(&self, path: &Path) -> Result<LandedWork> {
         let script = r#"set -e
+[ -d "$1" ] || { echo 0; echo 0; exit 0; }
 cd "$1"
 git status --porcelain | head -c 1 | wc -c
 git rev-list --count HEAD --not --remotes"#;
@@ -149,11 +152,12 @@ git rev-list --count HEAD --not --remotes"#;
                 path.display()
             )));
         }
-        // Its checkpoint on origin goes with it (only if one was pushed from here).
+        // Its checkpoint on origin goes with it, only if it is the one this clone pushed or was
+        // restored from: a newer one holds work this clone does not.
         let script = r#"cd "$1" 2>/dev/null || exit 0
 task=$(basename "$1")
-git rev-parse -q --verify "refs/quark/wip-pushed/$task" >/dev/null 2>&1 || exit 0
-git push -q --no-verify origin ":refs/quark/wip/$task" 2>/dev/null || true"#;
+mine=$(git rev-parse -q --verify "refs/quark/wip-pushed/$task" 2>/dev/null) || exit 0
+git push -q --no-verify --force-with-lease="refs/quark/wip/$task:$mine" origin ":refs/quark/wip/$task" 2>/dev/null || true"#;
         let _ = self
             .remote
             .run(
@@ -168,6 +172,35 @@ git push -q --no-verify origin ":refs/quark/wip/$task" 2>/dev/null || true"#;
         Ok(())
     }
 }
+
+/// Shell function `quark_tree`: the tree of the clone it runs in as it is
+/// now, committed or not, without what `.gitignore` excludes. Built with a
+/// scratch index, so the worker's own index is never touched. What a
+/// checkpoint (`checkpoints.rs` in quarkd) commits.
+pub const TREE_FN: &str = r#"quark_tree() {
+  i="$(git rev-parse --git-dir)/quark-wip-index.$$"
+  rm -f "$i"
+  GIT_INDEX_FILE="$i" git read-tree HEAD && GIT_INDEX_FILE="$i" git add -A . && GIT_INDEX_FILE="$i" git write-tree
+  r=$?
+  rm -f "$i" "$i.lock"
+  return $r
+}
+quark_commit() {
+  git config user.email >/dev/null 2>&1 || export GIT_AUTHOR_NAME=Quark GIT_AUTHOR_EMAIL=quark@localhost \
+    GIT_COMMITTER_NAME=Quark GIT_COMMITTER_EMAIL=quark@localhost
+  git commit-tree "$1" -p HEAD -m "Quark checkpoint of $2"
+}
+"#;
+
+/// File in a clone's git directory saying that its worker host went back to
+/// an earlier snapshot, so the clone may be older than its checkpoint on
+/// origin. Nothing is checkpointed from such a clone; taking it again
+/// ([`CloneWorktrees`]) brings it up to its checkpoint and removes the file.
+pub const WENT_BACK: &str = "quark-went-back";
+
+/// Where on origin a checkpoint goes that a clone with other work replaces,
+/// as `<this>/<task>/<commit>`: nothing checkpointed is ever overwritten.
+pub const KEPT_REFS: &str = "refs/quark/wip-kept";
 
 fn safe(s: &str) -> Result<&str> {
     let ok = !s.is_empty()
@@ -235,7 +268,7 @@ impl WorktreeProvider for CloneWorktrees {
         // token (on stdin) is refreshed on every get, and is removed when
         // none is kept; the clone's helper reads it only while it exists.
         let script = r#"set -e
-path="$1"; url="$2"; branch="$3"; base="$4"; tokens="$5"; has_token="$6"; task="$7"
+path="$1"; url="$2"; branch="$3"; base="$4"; tokens="$5"; has_token="$6"; task="$7"; kept="$8"; back="$9"
 if [ "$has_token" = 1 ]; then
   (umask 077; mkdir -p "$(dirname "$tokens")"; cat > "$tokens")
 else
@@ -252,6 +285,27 @@ fi
 cd "$path"
 git config "credential.https://github.com.helper" "$helper"
 wip="refs/quark/wip-pushed/$task"
+if [ -f ".git/$back" ]; then
+  # The worker host went back to an earlier snapshot, and this clone with it. If origin has another
+  # checkpoint than the one this clone knows, it is newer: put what is here aside, on origin too, and
+  # carry on from that one. The host's sessions were ended, so any lock is a dead git's.
+  rm -f .git/index.lock .git/HEAD.lock
+  theirs=$(git ls-remote origin "refs/quark/wip/$task")
+  theirs=$(printf %s "$theirs" | cut -f1)
+  if [ -n "$theirs" ] && [ "$theirs" != "$(git rev-parse -q --verify "$wip" || true)" ]; then
+    tree=$(quark_tree)
+    old=$(quark_commit "$tree" "$task")
+    git push -q --no-verify origin "$old:$kept/$task/$old"
+    git fetch --quiet origin "+refs/quark/wip/$task:$wip"
+    git reset --quiet --hard
+    git clean -fdq
+    git checkout --quiet -B "$branch" "$wip^"
+    git read-tree -u --reset "$wip"
+    git reset --quiet
+    echo restored
+  fi
+  rm -f ".git/$back"
+fi
 if [ "$fresh" = 1 ] && git fetch --quiet origin "+refs/quark/wip/$task:$wip" 2>/dev/null; then
   # The task's clone was lost with its host: carry on from its last checkpoint (checkpoints.rs in
   # quarkd), its commits on the branch and its uncommitted files as they were.
@@ -260,8 +314,10 @@ if [ "$fresh" = 1 ] && git fetch --quiet origin "+refs/quark/wip/$task:$wip" 2>/
   git reset --quiet
   fresh=0
   echo restored
-elif git rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then
-  git checkout --quiet "$branch"
+elif [ "$fresh" = 0 ] && { git rev-parse --verify --quiet "refs/heads/$branch" >/dev/null || [ -n "$(git status --porcelain | head -c 1)" ]; }; then
+  # The worker's own clone: left as it is, with whatever branch the worker has out and its uncommitted
+  # work. Switching branches would refuse over that work, or move the worker off what it was doing.
+  :
 else
   if [ -z "$base" ]; then start=origin/HEAD
   elif git rev-parse --verify --quiet "origin/$base" >/dev/null; then start="origin/$base"
@@ -286,7 +342,7 @@ fi"#;
             .remote
             .run(
                 &Cmd::sh(
-                    script,
+                    &format!("{TREE_FN}{script}"),
                     [
                         path.to_string_lossy().into_owned(),
                         url.clone(),
@@ -295,6 +351,8 @@ fi"#;
                         token_file.to_string_lossy().into_owned(),
                         if token.is_some() { "1" } else { "0" }.to_string(),
                         request.task.to_string(),
+                        KEPT_REFS.to_string(),
+                        WENT_BACK.to_string(),
                     ],
                 )
                 .stdin(token.unwrap_or_default().into_bytes())
@@ -414,7 +472,10 @@ impl RoutedWorktrees {
         if let Some((h, inner)) = worktree.id.split_once(SEP) {
             let host = HostId::from(h);
             let known = self.hosts.read().unwrap().contains_key(&host);
-            if known {
+            // A clone's own id is its absolute path; this machine's pool ids
+            // never are. With its host not connected it is out of reach,
+            // not missing from this machine's pool.
+            if known || inner.starts_with('/') {
                 let mut w = worktree.clone();
                 w.id = inner.to_string();
                 return Ok((self.provider(&host)?, w));
@@ -627,6 +688,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_clone_lost_with_its_host_is_given_back() {
+        let w = world();
+        let p = provider(&w);
+        let wt = p.get(&request(&w, None)).await.unwrap();
+        std::fs::remove_dir_all(&wt.path).unwrap();
+        assert_eq!(
+            p.return_worktree(&wt).await.unwrap(),
+            ReturnOutcome::Returned
+        );
+    }
+
+    #[tokio::test]
     async fn a_lost_clone_comes_back_from_its_checkpoint() {
         let w = world();
         let p = provider(&w);
@@ -668,6 +741,129 @@ mod tests {
         assert!(git(&origin, &["for-each-ref", "refs/quark"])
             .trim()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_clone_that_went_back_in_time_comes_up_to_its_checkpoint_and_keeps_what_it_had() {
+        let w = world();
+        let p = provider(&w);
+        let wt = p.get(&request(&w, None)).await.unwrap();
+        let origin = w.repo.parent().unwrap().join("origin.git");
+        // The snapshot: some work, never checkpointed.
+        std::fs::write(wt.path.join("a.txt"), "at the snapshot").unwrap();
+        std::fs::write(wt.path.join("only-here.txt"), "x").unwrap();
+        let snapshot = w.home.join("snapshot");
+        let copy = |from: &Path, to: &Path| {
+            let _ = std::fs::remove_dir_all(to);
+            assert!(std::process::Command::new("cp")
+                .arg("-a")
+                .args([from, to])
+                .status()
+                .unwrap()
+                .success());
+        };
+        copy(&wt.path, &snapshot);
+        // Work after it, checkpointed as quarkd does.
+        std::fs::remove_file(wt.path.join("only-here.txt")).unwrap();
+        std::fs::write(wt.path.join("b.txt"), "b").unwrap();
+        git(&wt.path, &["add", "."]);
+        git(&wt.path, &["commit", "--quiet", "-m", "later"]);
+        let head = git(&wt.path, &["rev-parse", "HEAD"]);
+        std::fs::write(wt.path.join("a.txt"), "after it").unwrap();
+        git(&wt.path, &["commit", "--quiet", "-am", "checkpoint"]);
+        git(
+            &wt.path,
+            &["push", "--quiet", "origin", "HEAD:refs/quark/wip/t1"],
+        );
+
+        // The host crashes and comes back on the snapshot, a git command cut off half way.
+        copy(&snapshot, &wt.path);
+        std::fs::write(wt.path.join(".git/index.lock"), "").unwrap();
+        std::fs::write(wt.path.join(".git").join(WENT_BACK), "").unwrap();
+        let back = p.get(&request(&w, None)).await.unwrap();
+        assert_eq!(git(&back.path, &["rev-parse", "HEAD"]), head);
+        assert_eq!(
+            std::fs::read_to_string(back.path.join("a.txt")).unwrap(),
+            "after it"
+        );
+        assert!(back.path.join("b.txt").is_file());
+        assert!(!back.path.join("only-here.txt").exists());
+        assert!(!back.path.join(".git").join(WENT_BACK).exists());
+        // What the snapshot had is kept on origin.
+        let kept = git(
+            &origin,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/quark/wip-kept/t1",
+            ],
+        );
+        assert_eq!(
+            git(
+                &origin,
+                &["show", &format!("{}:only-here.txt", kept.trim())]
+            ),
+            "x"
+        );
+
+        // No newer checkpoint: the clone stays as it is.
+        std::fs::write(back.path.join("a.txt"), "newest").unwrap();
+        std::fs::write(back.path.join(".git").join(WENT_BACK), "").unwrap();
+        p.get(&request(&w, None)).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(back.path.join("a.txt")).unwrap(),
+            "newest"
+        );
+    }
+
+    #[tokio::test]
+    async fn giving_a_clone_back_leaves_a_newer_checkpoint_on_origin() {
+        let w = world();
+        let p = provider(&w);
+        let wt = p.get(&request(&w, None)).await.unwrap();
+        git(
+            &wt.path,
+            &["update-ref", "refs/quark/wip-pushed/t1", "HEAD"],
+        );
+        std::fs::write(wt.path.join("b.txt"), "b").unwrap();
+        git(&wt.path, &["add", "."]);
+        git(&wt.path, &["commit", "--quiet", "-m", "newer"]);
+        git(
+            &wt.path,
+            &["push", "--quiet", "origin", "HEAD:refs/quark/wip/t1"],
+        );
+        p.discard_worktree(&wt).await.unwrap();
+        let origin = w.repo.parent().unwrap().join("origin.git");
+        assert!(!git(&origin, &["for-each-ref", "refs/quark/wip/t1"])
+            .trim()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn taking_a_clone_again_leaves_the_branch_and_work_its_worker_has_out() {
+        let w = world();
+        let p = provider(&w);
+        let wt = p.get(&request(&w, None)).await.unwrap();
+        // The worker moved to a branch of its own and has a change there
+        // that the task branch's version of the file conflicts with.
+        git(&wt.path, &["checkout", "--quiet", "-b", "mine"]);
+        std::fs::write(wt.path.join("a.txt"), "committed on mine").unwrap();
+        git(&wt.path, &["commit", "--quiet", "-am", "mine"]);
+        std::fs::write(wt.path.join("a.txt"), "not committed").unwrap();
+        let status = git(&wt.path, &["status", "--porcelain"]);
+
+        p.get(&request(&w, None)).await.unwrap();
+        assert_eq!(git(&wt.path, &["branch", "--show-current"]).trim(), "mine");
+        assert_eq!(git(&wt.path, &["status", "--porcelain"]), status);
+
+        // The same when the worker renamed the task's branch away.
+        git(&wt.path, &["branch", "--quiet", "-D", "quark/t1"]);
+        p.get(&request(&w, None)).await.unwrap();
+        assert_eq!(git(&wt.path, &["branch", "--show-current"]).trim(), "mine");
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("a.txt")).unwrap(),
+            "not committed"
+        );
     }
 
     struct Tokens(Option<String>);
@@ -786,6 +982,16 @@ mod tests {
             ReturnOutcome::Returned
         );
         assert!(!remote.path.exists());
+
+        // Its host not connected: refused, never looked up in the local
+        // pool, where missing would read as given back.
+        let remote = r.get(&request(&w, Some("m1"))).await.unwrap();
+        r.unset_host(&HostId::from("m1"));
+        assert!(matches!(
+            r.return_worktree(&remote).await,
+            Err(CoreError::Backend(_))
+        ));
+        assert!(remote.path.exists());
         assert!(r.get(&request(&w, Some("m2"))).await.is_err());
     }
 }

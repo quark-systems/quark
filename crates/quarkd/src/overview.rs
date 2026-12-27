@@ -107,6 +107,9 @@ impl OverviewModel {
     }
 
     fn apply(&mut self, e: &Event) {
+        if e.task.as_ref().is_some_and(|t| t.is_review()) {
+            return;
+        }
         let p = self
             .projects
             .entry(e.project.as_str().to_string())
@@ -227,7 +230,10 @@ impl TaskFold {
             WorkerMessage::Done { summary, .. } => summary,
             WorkerMessage::Learned { .. }
             | WorkerMessage::Artifact { .. }
-            | WorkerMessage::Signal { .. } => return,
+            | WorkerMessage::Review { .. }
+            | WorkerMessage::Signal { .. }
+            | WorkerMessage::PermissionAsked { .. }
+            | WorkerMessage::PermissionReplied { .. } => return,
         };
         if !note.is_empty() {
             self.note = clip(note);
@@ -248,6 +254,19 @@ impl TaskFold {
                     verb: self.verb.clone(),
                     note: self.note.clone(),
                     url: Some(url.clone()),
+                    opened: false,
+                    closed: false,
+                };
+            }
+            TaskEvent::PullRequestRemoved { url } => {
+                if self.pull_request.as_ref() == Some(url) {
+                    self.pull_request = None;
+                }
+                self.at = at;
+                return What::Status {
+                    verb: self.verb.clone(),
+                    note: self.note.clone(),
+                    url: None,
                     opened: false,
                     closed: false,
                 };
@@ -481,6 +500,8 @@ mod tests {
             harness: "claude".into(),
             model: Some("opus".into()),
             effort: None,
+            agent_session: None,
+            token_hash: None,
         };
         let e = NewEvent::typed(
             HostId::from("local"),

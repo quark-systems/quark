@@ -7,7 +7,9 @@
 //! Recording a version emits `artifact.published` for a new artifact and
 //! `artifact.updated` otherwise, in the same transaction.
 
-use quark_systems::{Artifact, ArtifactChanged, ArtifactVersion, EventType, LibraryKind};
+use quark_systems::{
+    Artifact, ArtifactChanged, ArtifactVersion, EventType, LibraryKind, TaskEvent, TaskState,
+};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
 use super::{append_event, Event, Result, Store, StoreError};
@@ -34,12 +36,19 @@ pub struct PendingArtifact {
     pub task_id: String,
     pub engine_id: Option<String>,
     pub worktree: Option<String>,
+    /// The worker host the worktree is on; `None` for this machine.
+    pub host: Option<String>,
+    pub state: TaskState,
     pub note: String,
     pub raw: String,
+    /// When the line was read (RFC 3339 UTC).
+    pub ts: String,
 }
 
 /// The status verb that asks for an artifact.
 pub const ARTIFACT_VERB: &str = "artifact";
+/// The activity log entry saying why an `artifact` line was not published.
+pub const ARTIFACT_REFUSED_KIND: &str = "artifact-refused";
 
 const SELECT: &str =
     "SELECT a.id, a.project_id, a.slug, a.title, a.kind, a.summary, a.created_by, \
@@ -459,7 +468,8 @@ impl Store {
     pub fn pending_artifacts(&self, project_id: &str) -> Result<Vec<PendingArtifact>> {
         self.read(|c| {
             let mut stmt = c.prepare(
-                "SELECT e.id, t.id, t.engine_id, t.worktree_path, e.note, e.raw
+                "SELECT e.id, t.id, t.engine_id, t.worktree_path, t.host, t.state,
+                        e.note, e.raw, e.ts
                  FROM task_events e JOIN tasks t ON t.id = e.task_id
                  WHERE e.project_id = ?1 AND e.kind = ?2
                    AND NOT EXISTS (SELECT 1 FROM artifact_versions v WHERE v.task_event_id = e.id)
@@ -472,20 +482,63 @@ impl Store {
                     task_id: r.get(1)?,
                     engine_id: r.get(2)?,
                     worktree: r.get(3)?,
-                    note: r.get(4)?,
-                    raw: r.get(5)?,
+                    host: r.get(4)?,
+                    state: TaskState::parse(&r.get::<_, String>(5)?),
+                    note: r.get(6)?,
+                    raw: r.get(7)?,
+                    ts: r.get(8)?,
                 })
             })?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         })
     }
 
-    /// Marks an `artifact` status line as one that cannot be published.
-    pub fn refuse_artifact_line(&self, task_event_id: i64, reason: &str) -> Result<()> {
-        self.write(|tx, _| {
+    /// Marks an `artifact` status line as one that cannot be published, and
+    /// says so in the task's activity log.
+    pub fn refuse_artifact_line(&self, line: &PendingArtifact, reason: &str) -> Result<()> {
+        self.write(|tx, events| {
             tx.execute(
                 "INSERT OR REPLACE INTO artifact_refusals (task_event_id, reason) VALUES (?1, ?2)",
-                params![task_event_id, reason],
+                params![line.task_event_id, reason],
+            )?;
+            let project_id: String = tx.query_row(
+                "SELECT project_id FROM tasks WHERE id = ?1",
+                [&line.task_id],
+                |r| r.get(0),
+            )?;
+            let title = line.note.trim();
+            let note = match title.is_empty() {
+                true => format!("Not published to the library: {reason}"),
+                false => format!("\"{title}\" was not published to the library: {reason}"),
+            };
+            let ts = now_rfc3339();
+            tx.execute(
+                "INSERT INTO task_events (task_id, project_id, kind, decision_key, note, raw, ts)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6)",
+                params![
+                    line.task_id,
+                    project_id,
+                    ARTIFACT_REFUSED_KIND,
+                    note,
+                    format!("{ARTIFACT_REFUSED_KIND}: {note}"),
+                    ts
+                ],
+            )?;
+            let event = TaskEvent {
+                id: tx.last_insert_rowid(),
+                task_id: line.task_id.clone(),
+                project_id: project_id.clone(),
+                kind: ARTIFACT_REFUSED_KIND.into(),
+                decision_key: None,
+                note,
+                ts,
+            };
+            append_event(
+                tx,
+                events,
+                Some(&project_id),
+                EventType::TaskEvent,
+                serde_json::to_value(&event)?,
             )?;
             Ok(())
         })

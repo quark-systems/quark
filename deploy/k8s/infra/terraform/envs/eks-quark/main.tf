@@ -67,8 +67,22 @@ module "eks" {
     }
   }
 
-  authentication_mode                      = "API" # IAM access entries only; the aws-auth ConfigMap is ignored
-  enable_cluster_creator_admin_permissions = true
+  authentication_mode = "API" # IAM access entries only; the aws-auth ConfigMap is ignored
+
+  # Whoever runs Terraform administers the cluster and its KMS key, unless operator_role_arn names who does. Without it,
+  # an apply from GitHub Actions would take the operator's access away (github_actions.tf).
+  enable_cluster_creator_admin_permissions = var.operator_role_arn == ""
+  kms_key_administrators                   = var.operator_role_arn == "" ? [] : [var.operator_role_arn]
+  access_entries = { for name, a in local.cluster_access : name => {
+    principal_arn = a.role
+    type          = "STANDARD"
+    policy_associations = {
+      (a.key) = {
+        policy_arn   = "arn:${local.partition}:eks::aws:cluster-access-policy/${a.policy}"
+        access_scope = { type = "cluster" }
+      }
+    }
+  } }
 
   # Minimal EKS uses the cluster's default AWS-owned encryption instead of a customer-managed key.
   create_kms_key    = !local.minimal_aws

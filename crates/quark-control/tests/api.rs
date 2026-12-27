@@ -40,6 +40,7 @@ impl IdentityProvider for FakeIdp {
         format!("https://idp.test/authorize?state={state}&redirect_uri={callback}")
     }
     async fn identify(&self, code: &str, _callback: &str) -> anyhow::Result<Identity> {
+        anyhow::ensure!(code != "refused", "GitHub answered 403 Forbidden");
         let (subject, login) = code.split_once(':').expect("subject:login");
         Ok(Identity {
             subject: subject.into(),
@@ -110,6 +111,7 @@ async fn app_with(idp: Arc<dyn quark_control::idp::IdentityProvider>) -> Option<
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     });
     Some(quark_control::router(app))
 }
@@ -699,6 +701,86 @@ async fn sign_in_org_data_plane_and_tokens() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
+/// Trades in a refresh token: the new one, or `None` when it is refused.
+async fn refresh(r: &axum::Router, token: &str) -> Option<String> {
+    let (s, t, _) = call(
+        r,
+        "POST",
+        "/v1/auth/refresh",
+        None,
+        Some(json!({"refresh_token": token})),
+    )
+    .await;
+    if s == StatusCode::OK {
+        return Some(t["refresh_token"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{t}");
+    None
+}
+
+#[tokio::test]
+async fn a_lost_refresh_answer_keeps_the_device_signed_in() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let t = sign_in(&r, &person()).await;
+    let rt0 = t["refresh_token"].as_str().unwrap();
+    // The answers holding `lost` and `lost_again` never reached the device.
+    let lost = refresh(&r, rt0).await.unwrap();
+    let lost_again = refresh(&r, rt0).await.unwrap();
+    let rt1 = refresh(&r, rt0).await.unwrap();
+    assert!(lost != lost_again && lost_again != rt1);
+    // It is still one sign-in, and it goes on from the answer that arrived.
+    let at = t["access_token"].as_str().unwrap();
+    let (s, me, _) = call(&r, "GET", "/v1/me/sessions", Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{me}");
+    assert_eq!(me["sessions"].as_array().unwrap().len(), 1, "{me}");
+    let rt2 = refresh(&r, &rt1).await.unwrap();
+    // A replacement given up for lost was held by someone else: both go.
+    assert_eq!(refresh(&r, &lost).await, None);
+    assert_eq!(refresh(&r, &rt2).await, None);
+
+    // Repeats at the same moment leave one working token.
+    let t = sign_in(&r, &person()).await;
+    let rt0 = t["refresh_token"].as_str().unwrap();
+    let (a, b, c) = tokio::join!(refresh(&r, rt0), refresh(&r, rt0), refresh(&r, rt0));
+    let (pg, conn) = tokio_postgres::connect(
+        &std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").unwrap(),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap();
+    tokio::spawn(conn);
+    let hashes: Vec<String> = [a, b, c]
+        .into_iter()
+        .map(|t| quark_control::secret::hash(&t.unwrap()))
+        .collect();
+    let live: i64 = pg
+        .query_one(
+            "SELECT count(*) FROM refresh_tokens
+              WHERE token_hash = ANY($1) AND spent_at IS NULL AND revoked_at IS NULL",
+            &[&hashes],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(live, 1);
+
+    // A day later the spent token is no longer good, and signs out.
+    let t = sign_in(&r, &person()).await;
+    let rt0 = t["refresh_token"].as_str().unwrap();
+    let rt1 = refresh(&r, rt0).await.unwrap();
+    pg.execute(
+        "UPDATE refresh_tokens SET spent_at = now() - interval '25 hours' WHERE token_hash = $1",
+        &[&quark_control::secret::hash(rt0)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(refresh(&r, rt0).await, None);
+    assert_eq!(refresh(&r, &rt1).await, None);
+}
+
 #[tokio::test]
 async fn refresh_tokens_rotate_and_a_replay_signs_out() {
     let Some(r) = app().await else {
@@ -707,36 +789,13 @@ async fn refresh_tokens_rotate_and_a_replay_signs_out() {
     };
     let t0 = sign_in(&r, &person()).await;
     let rt0 = t0["refresh_token"].as_str().unwrap();
-    let (s, t1, _) = call(
-        &r,
-        "POST",
-        "/v1/auth/refresh",
-        None,
-        Some(json!({"refresh_token": rt0})),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK);
-    let rt1 = t1["refresh_token"].as_str().unwrap();
+    let rt1 = refresh(&r, rt0).await.unwrap();
     assert_ne!(rt0, rt1);
-    // Replaying the old one revokes the family, so the new one dies too.
-    let (s, _, _) = call(
-        &r,
-        "POST",
-        "/v1/auth/refresh",
-        None,
-        Some(json!({"refresh_token": rt0})),
-    )
-    .await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED);
-    let (s, _, _) = call(
-        &r,
-        "POST",
-        "/v1/auth/refresh",
-        None,
-        Some(json!({"refresh_token": rt1})),
-    )
-    .await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let rt2 = refresh(&r, &rt1).await.unwrap();
+    // The device had rt1, so whoever replays rt0 is not it. That revokes the
+    // family, so the newest one dies too.
+    assert_eq!(refresh(&r, rt0).await, None);
+    assert_eq!(refresh(&r, &rt2).await, None);
 
     // Logout revokes.
     let t = sign_in(&r, &person()).await;
@@ -915,6 +974,7 @@ async fn sign_in_without_a_provider_app_is_unavailable() {
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let challenge = B64.encode(Sha256::digest(b"v".repeat(43)));
     let res = app
@@ -1232,6 +1292,37 @@ async fn browse(
         location,
         String::from_utf8_lossy(&bytes).into_owned(),
     )
+}
+
+#[tokio::test]
+async fn a_refused_sign_in_gives_a_browser_a_page_and_an_app_an_error() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let (_, _, loc, _) = browse(&r, "/auth/web/start", &[]).await;
+    let state = query(&loc.unwrap(), "state").unwrap();
+    let callback = format!("/v1/auth/github/callback?code=refused&state={state}");
+    let (_, _, back, _) = browse(&r, &callback, &[]).await;
+    assert_eq!(back.unwrap(), format!("{URL}/auth/web/done?error=idp"));
+    let (s, _, _, body) = browse(&r, "/auth/web/done?error=idp", &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        body.contains("GitHub didn't confirm your account")
+            && body.contains("Continue with GitHub"),
+        "{body}"
+    );
+
+    let start = format!(
+        "/v1/auth/github/start?redirect_port=4999&code_challenge={}",
+        "a".repeat(43)
+    );
+    let (_, _, loc, _) = browse(&r, &start, &[]).await;
+    let state = query(&loc.unwrap(), "state").unwrap();
+    let callback = format!("/v1/auth/github/callback?code=refused&state={state}");
+    let (s, _, _, body) = browse(&r, &callback, &[]).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    assert!(body.contains("the identity provider refused the sign-in"));
 }
 
 #[tokio::test]
@@ -1837,6 +1928,7 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let who = person();
     let mine = (who.split(':').next().unwrap().parse::<u128>().unwrap() % 1_000_000_000_000) as i64;
@@ -2196,7 +2288,7 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 
-    // Custom secrets: the default policy allows them at the edge, not the real value.
+    // Custom secrets: the default policy allows them as variables and at the edge.
     let policy = format!("/v1/orgs/{org}/secret-policy");
     let (s, v, _) = call(&r, "GET", &policy, Some(at), None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -2206,7 +2298,7 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
             v["value_mode"].as_bool(),
             v["hosts"].is_null()
         ),
-        (Some(true), Some(false), true)
+        (Some(true), Some(true), true)
     );
     let secret = format!("/v1/data-planes/{dp}/projects/prj_1/secrets/sec_hf0001");
     let hf = json!({"mode": "edge", "hosts": ["huggingface.co", "*.huggingface.co"], "header": "Authorization", "prefix": "Bearer ", "value": "hf_abc"});
@@ -2221,6 +2313,16 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
         assert_eq!(sent[1].2, "/projects/prj_1/secrets/sec_hf0001");
         assert_eq!(sent[1].3.as_ref().unwrap()["value"], "hf_abc");
     }
+    // An admin who allows only the edge refuses variables.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &policy,
+        Some(at),
+        Some(json!({"allowed": true, "value_mode": false, "hosts": null, "blocked": []})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
     let real = json!({"mode": "value", "hosts": ["api.groq.com"]});
     let (s, v, _) = call(
         &r,
@@ -2379,6 +2481,7 @@ async fn a_cluster_that_cant_be_made_waits_for_try_again_instead_of_piling_up() 
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let who = person();
     let (session, _) = browser_sign_in(&r, &who, &[]).await;
@@ -3336,6 +3439,7 @@ async fn any_member_starts_a_project_and_only_its_owner_or_an_admin_deletes_it()
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let ann = sign_in(&r, &person()).await;
     let at = ann["access_token"].as_str().unwrap();
@@ -3442,6 +3546,39 @@ async fn any_member_starts_a_project_and_only_its_owner_or_an_admin_deletes_it()
     );
 }
 
+#[tokio::test]
+async fn orgs_made_at_once_with_one_name_get_their_own_slugs() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap();
+    // A name no other run used, so none finds its slug already taken.
+    let name = format!("Rush {}", OffsetDateTime::now_utc().unix_timestamp_nanos());
+    let mut calls = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let (r, at, name) = (r.clone(), at.to_string(), name.clone());
+        calls.spawn(async move {
+            call(
+                &r,
+                "POST",
+                "/v1/orgs",
+                Some(&at),
+                Some(json!({ "name": name })),
+            )
+            .await
+        });
+    }
+    let mut slugs = std::collections::HashSet::new();
+    while let Some(done) = calls.join_next().await {
+        let (s, org, _) = done.unwrap();
+        assert!(s.is_success(), "{s} {org}");
+        slugs.insert(org["slug"].as_str().unwrap().to_string());
+    }
+    assert_eq!(slugs.len(), 8);
+}
+
 /// Waits for the Quark Cluster to be handed `dp`'s registration code.
 async fn code_for(cluster: &EgressCluster, dp: &str) -> String {
     for _ in 0..200 {
@@ -3477,6 +3614,7 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let ada = sign_in(&r, &person()).await;
     let at = ada["access_token"].as_str().unwrap();
@@ -4804,6 +4942,7 @@ async fn a_runtime_whose_core_lost_its_code_is_made_again_with_a_new_one() {
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let me = sign_in(&r, &person()).await;
     let at = me["access_token"].as_str().unwrap();
@@ -4891,6 +5030,7 @@ async fn a_clusters_core_gets_the_deployments_agent_sidecar_and_no_other_core_do
         sign_in: Default::default(),
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let me = sign_in(&r, &person()).await;
     let at = me["access_token"].as_str().unwrap();
@@ -5052,6 +5192,7 @@ async fn an_allowlisted_quark_cloud_lets_in_only_the_people_it_knows() {
             Arc::new(FakeLookup),
         )
         .unwrap(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
 
     // The deployment admin always gets in. The rule is stored for the whole
@@ -5373,7 +5514,10 @@ async fn admins_choose_how_runtimes_move_to_a_new_release_and_members_read_it() 
 
 /// A Quark Cluster with one node at 93% memory, whose metrics also say how
 /// much the fleet's runtimes use.
-struct FleetCluster;
+#[derive(Default)]
+struct FleetCluster {
+    held: Arc<std::sync::Mutex<Option<Value>>>,
+}
 
 #[async_trait]
 impl quark_control::clusters::Clusters for FleetCluster {
@@ -5397,6 +5541,73 @@ impl quark_control::clusters::Clusters for FleetCluster {
     }
     fn github_at_egress(&self) -> bool {
         false
+    }
+    async fn state(
+        &self,
+        _: &str,
+    ) -> anyhow::Result<Option<quark_control::clusters::ClusterState>> {
+        Ok(Some(quark_control::clusters::ClusterState {
+            state: "running".into(),
+            current: Some(true),
+            wake_error: None,
+            wake_error_since: None,
+            node: Some("n-fleet-test".into()),
+            memory: Some(quark_control::clusters::CoreMemory {
+                gib: 24,
+                default_gib: 24,
+                max_gib: 64,
+            }),
+        }))
+    }
+    async fn set_memory(&self, _: &str, gib: u32) -> anyhow::Result<(u16, Value)> {
+        let error = |code: &str| json!({"error": {"code": code, "message": "24 to 64 GiB"}});
+        Ok(match gib {
+            0 | 32 => (202, Value::Null),
+            48 => (409, error("busy")),
+            _ => (400, error("bad_request")),
+        })
+    }
+    async fn machines(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<Value>,
+    ) -> anyhow::Result<(u16, Value)> {
+        Ok((
+            200,
+            json!([{"name": "w1", "id": "u1", "state": "crashed"},
+                   {"name": "w2", "id": "u2", "state": "running", "node": "n-only-wakes"}]),
+        ))
+    }
+    async fn nodes(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> anyhow::Result<(u16, Value)> {
+        let mut held = self.held.lock().unwrap();
+        match (method, path) {
+            ("GET", "") => Ok((
+                200,
+                json!({"nodes": [
+                    {"name": "n-fleet-test", "workers": 2, "taking": 2, "held": null},
+                    {"name": "n-only-wakes", "workers": 1, "taking": if held.is_some() { 0 } else { 1 }, "held": *held},
+                ]}),
+            )),
+            ("PUT", "/n-only-wakes/hold") => {
+                *held = Some(json!({"since": "2026-12-24T10:00:00Z", "by": body.unwrap()["by"]}));
+                Ok((204, Value::Null))
+            }
+            ("DELETE", "/n-only-wakes/hold") => {
+                *held = None;
+                Ok((204, Value::Null))
+            }
+            _ => Ok((
+                404,
+                json!({"error": {"code": "not_found", "message": "no runtime can wake on that node"}}),
+            )),
+        }
     }
     async fn fleet(&self, query: &str) -> anyhow::Result<(u16, Value)> {
         if query.starts_with("history") {
@@ -5440,12 +5651,13 @@ async fn the_instance_admin_sees_the_fleet_and_its_alarms() {
         issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
         idp: Arc::new(FakeIdp),
         github: Arc::new(FakeGitHub),
-        clusters: Some(Arc::new(FleetCluster)),
+        clusters: Some(Arc::new(FleetCluster::default())),
         sites: Arc::new(FakeSites),
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: quark_control::sign_in::Policy::parse("open", &admin_id, Arc::new(FakeLookup))
             .unwrap(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let a = sign_in(&r, &admin).await;
     let at = a["access_token"].as_str().unwrap();
@@ -5510,7 +5722,19 @@ async fn the_instance_admin_sees_the_fleet_and_its_alarms() {
     assert!(alarm["escalates_at"].is_string());
 
     // Snoozed, it stays listed but isn't counted; woken, it counts again.
-    let busy = v["alarm_counts"]["busy"].as_u64().unwrap();
+    // (Other tests' runtimes come and go in the same database, so each count
+    // is held against its own answer's alarms.)
+    let snoozed_and_counted = |v: &Value| {
+        let all = v["alarms"].as_array().unwrap();
+        let counted = all
+            .iter()
+            .filter(|a| a["state"] == "busy" && a["snoozed_until"].is_null())
+            .count();
+        assert_eq!(v["alarm_counts"]["busy"], counted, "{v}");
+        let a = all.iter().find(|a| a["id"] == "node-memory:n-fleet-test");
+        a.unwrap()["snoozed_until"].is_string()
+    };
+    assert!(!snoozed_and_counted(&v));
     let (s, _, _) = call(
         &r,
         "PUT",
@@ -5521,7 +5745,7 @@ async fn the_instance_admin_sees_the_fleet_and_its_alarms() {
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (_, v, _) = call(&r, "GET", "/v1/instance/alarms", Some(at), None).await;
-    assert_eq!(v["alarm_counts"]["busy"].as_u64().unwrap(), busy - 1);
+    assert!(snoozed_and_counted(&v));
     let (s, _, _) = call(
         &r,
         "PUT",
@@ -5541,7 +5765,7 @@ async fn the_instance_admin_sees_the_fleet_and_its_alarms() {
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (_, v, _) = call(&r, "GET", "/v1/instance/alarms", Some(at), None).await;
-    assert_eq!(v["alarm_counts"]["busy"].as_u64().unwrap(), busy);
+    assert!(!snoozed_and_counted(&v));
 
     // History goes to the Quark Cluster, checked first.
     let (s, v, _) = call(
@@ -5565,6 +5789,217 @@ async fn the_instance_admin_sees_the_fleet_and_its_alarms() {
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
     }
+}
+
+/// The instance admin's map of one runtime, from its heartbeat and the Quark
+/// Cluster, and stopping new wakes on a node.
+#[tokio::test]
+async fn the_instance_admin_sees_a_runtimes_workers_and_holds_a_node() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let admin = person();
+    let admin_id = admin.split_once(':').unwrap().0.to_string();
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: Some(Arc::new(FleetCluster::default())),
+        sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
+        sign_in: quark_control::sign_in::Policy::parse("open", &admin_id, Arc::new(FakeLookup))
+            .unwrap(),
+        push: Arc::new(quark_control::push::NotConfigured),
+    }));
+    let a = sign_in(&r, &admin).await;
+    let at = a["access_token"].as_str().unwrap();
+    let (_, org, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Map Org"})),
+    )
+    .await;
+    let org = org["id"].as_str().unwrap().to_string();
+    let (s, made, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        Some(json!({"name": "map", "region": "us-west-2"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let dp = made["data_plane"]["id"].as_str().unwrap().to_string();
+    let key = KeyPair::generate().unwrap();
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/data-planes/{dp}/register"),
+        None,
+        Some(
+            json!({"code": made["registration_code"], "jwk": key.public(),
+                    "address": "https://core.test/dp", "version": "1"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ct = Issuer::new(v["core_issuer"].as_str().unwrap().to_string(), key)
+        .core(
+            &dp,
+            URL,
+            &org,
+            Duration::from_secs(300),
+            OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+    let path = format!("/v1/instance/runtimes/{dp}");
+    let (s, v, _) = call(&r, "GET", &path, Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["reported_at"], Value::Null, "it has not reported yet");
+
+    let beat = |fleet: Value| {
+        json!({"address": "https://core.test/dp", "version": "1", "epoch": 1, "nodes": 0, "fleet": fleet,
+               "projects": [{"id": "prj_1", "name": "Selah", "status": "ready", "updated_at": "2026-12-24T00:00:00Z",
+                             "activity": "working", "agents": ["claude-code"]}]})
+    };
+    let report = json!({
+        "hosts": [{"id": "worker-host-1", "machine": "w1", "health": "unreachable", "reason": "repairing it: restarting",
+                   "since": "2026-12-24T00:00:00Z"}],
+        "workers": [{"id": "t1", "project": "prj_1", "title": "Fix it", "harness": "codex", "state": "running",
+                     "host": "worker-host-1", "parked": false},
+                    {"id": "t2", "project": "prj_1", "title": "Next", "state": "queued"}],
+        "workers_total": 260, "workers_running": 230,
+    });
+    // A report that makes no sense is left out; the heartbeat still counts.
+    for fleet in [report, json!({"hosts": "many"})] {
+        let (s, v, _) = call(
+            &r,
+            "POST",
+            &format!("/v1/data-planes/{dp}/heartbeat"),
+            Some(&ct),
+            Some(beat(fleet)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    }
+    let (s, v, _) = call(&r, "GET", &path, Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["org"]["name"], &v["state"], &v["node"]),
+        (&json!("Map Org"), &json!("running"), &json!("n-fleet-test"))
+    );
+    assert_eq!(v["projects"][0]["agents"], json!(["claude-code"]));
+    assert_eq!(
+        (&v["workers_total"], &v["workers_running"]),
+        (&json!(260), &json!(230))
+    );
+    assert_eq!(v["workers"][0]["host"], "worker-host-1");
+    let hosts = v["worker_hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 2);
+    assert_eq!(hosts[0]["state"], "crashed");
+    assert_eq!(hosts[0]["reason"], "repairing it: restarting");
+    assert_eq!(hosts[1]["node"], "n-only-wakes");
+    assert!(v["reported_at"].is_string());
+
+    // The fleet counts its workers, and a crashed host is an alarm.
+    let (_, f, _) = call(&r, "GET", "/v1/instance/fleet", Some(at), None).await;
+    let rt = f["orgs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|o| o["runtimes"].as_array().unwrap())
+        .find(|r| r["id"] == dp.as_str())
+        .unwrap();
+    assert_eq!(rt["workers_running"], 230);
+    let alarm = format!("worker-host:{dp}/w1");
+    assert!(f["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["id"] == alarm.as_str()));
+    let node = |f: &Value, name: &str| {
+        f["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == name)
+            .cloned()
+            .unwrap()
+    };
+    // A node the metrics don't know is listed from the Quark Cluster's word.
+    let n = node(&f, "n-only-wakes");
+    assert_eq!(
+        (&n["ready"], &n["takes_runtimes"], &n["held"]),
+        (&json!(true), &json!(true), &Value::Null)
+    );
+    assert_eq!(f["totals"]["nodes"], 2);
+
+    let hold = "/v1/instance/nodes/n-only-wakes/hold";
+    let (s, v, _) = call(&r, "PUT", hold, Some(at), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    let (_, f, _) = call(&r, "GET", "/v1/instance/fleet", Some(at), None).await;
+    let n = node(&f, "n-only-wakes");
+    assert_eq!(n["held"]["by"], a["user"]["name"]);
+    assert_eq!(
+        (&n["taking_wakes"], &n["ready"]),
+        (&json!(false), &json!(true))
+    );
+    let (s, _, _) = call(&r, "DELETE", hold, Some(at), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, f, _) = call(&r, "GET", "/v1/instance/fleet", Some(at), None).await;
+    assert_eq!(node(&f, "n-only-wakes")["held"], Value::Null);
+    for (node, want) in [
+        ("n-gone", StatusCode::NOT_FOUND),
+        ("Bad%20Name", StatusCode::BAD_REQUEST),
+    ] {
+        let path = format!("/v1/instance/nodes/{node}/hold");
+        let (s, _, _) = call(&r, "PUT", &path, Some(at), None).await;
+        assert_eq!(s, want, "{node}");
+    }
+
+    let memory = format!("{path}/memory");
+    let (_, v, _) = call(&r, "GET", &path, Some(at), None).await;
+    assert_eq!(
+        v["memory"],
+        json!({"gib": 24, "default_gib": 24, "max_gib": 64})
+    );
+    for (gib, want) in [
+        (json!(32), StatusCode::ACCEPTED),
+        (Value::Null, StatusCode::ACCEPTED),
+        (json!(48), StatusCode::CONFLICT),
+        (json!(1000), StatusCode::BAD_REQUEST),
+    ] {
+        let (s, v, _) = call(&r, "PUT", &memory, Some(at), Some(json!({"gib": gib}))).await;
+        assert_eq!(s, want, "{gib}: {v}");
+    }
+
+    // Nobody else may look or stop anything.
+    let other = person();
+    let b = sign_in(&r, &other).await;
+    if let Some(bt) = b["access_token"].as_str() {
+        for (m, p) in [("GET", path.as_str()), ("PUT", hold), ("DELETE", hold)] {
+            let (s, _, _) = call(&r, m, p, Some(bt), None).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{m} {p}");
+        }
+        let (s, _, _) = call(&r, "PUT", &memory, Some(bt), Some(json!({"gib": 32}))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    } else {
+        panic!("{b}");
+    }
+    let (s, _, _) = call(&r, "GET", "/v1/instance/runtimes/dp_none", Some(at), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
 /// Codex signed in with a person's ChatGPT plan: OpenAI's device sign-in,
@@ -5593,6 +6028,7 @@ async fn a_person_signs_codex_in_with_chatgpt() {
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let ada = sign_in(&r, &person()).await;
     let at = ada["access_token"].as_str().unwrap();
@@ -5778,6 +6214,7 @@ async fn a_person_signs_claude_in_with_an_api_key() {
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let ada = sign_in(&r, &person()).await;
     let at = ada["access_token"].as_str().unwrap();
@@ -5953,6 +6390,7 @@ async fn a_person_signs_kiro_in_with_a_builder_id() {
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
     }));
     let ada = sign_in(&r, &person()).await;
     let at = ada["access_token"].as_str().unwrap();
@@ -6105,4 +6543,166 @@ async fn a_person_signs_kiro_in_with_a_builder_id() {
     );
     let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
     assert_eq!(v["agents"][0]["method"], "api_key", "{v}");
+}
+
+/// Apple, as it answers: a token starting `dead` is an app that was removed.
+#[derive(Default)]
+struct FakePush(std::sync::Mutex<Vec<(String, String)>>);
+
+#[async_trait]
+impl quark_control::push::Push for FakePush {
+    fn ready(&self) -> bool {
+        true
+    }
+    async fn send(
+        &self,
+        to: &quark_control::push::Device,
+        m: &quark_control::push::Message,
+    ) -> quark_control::push::Sent {
+        if to.push_token.starts_with("dead") {
+            return quark_control::push::Sent::Gone;
+        }
+        let sent = (to.push_token.clone(), m.sealed.clone());
+        self.0.lock().unwrap().push(sent);
+        quark_control::push::Sent::Sent
+    }
+}
+
+/// An org of whoever holds `access`, and its registered runtime with its token.
+async fn runtime_of(r: &axum::Router, access: &str) -> (String, String) {
+    let at = Some(access);
+    let (_, org, _) = call(r, "POST", "/v1/orgs", at, Some(json!({"name": "Orchard"}))).await;
+    let org = org["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/orgs/{org}/data-planes");
+    let body = json!({"name": "orchard", "region": "us-west-2"});
+    let (s, made, _) = call(r, "POST", &path, at, Some(body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let dp = made["data_plane"]["id"].as_str().unwrap().to_string();
+    let key = KeyPair::generate().unwrap();
+    let reg = json!({"code": made["registration_code"], "jwk": key.public(),
+                     "address": "https://core.test/dp", "version": "0.5.0"});
+    let path = format!("/v1/data-planes/{dp}/register");
+    let (s, v, _) = call(r, "POST", &path, None, Some(reg)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let token = Issuer::new(v["core_issuer"].as_str().unwrap(), key)
+        .core(
+            &dp,
+            URL,
+            &org,
+            Duration::from_secs(300),
+            OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+    (dp, token)
+}
+
+#[tokio::test]
+async fn a_runtime_notifies_its_owners_devices_until_they_sign_out() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        return;
+    };
+    let push = Arc::new(FakePush::default());
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: None,
+        sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
+        sign_in: Default::default(),
+        push: push.clone(),
+    }));
+
+    let who = person();
+    let phone = sign_in(&r, &who).await;
+    let access = phone["access_token"].as_str().unwrap().to_string();
+    let refresh = phone["refresh_token"].as_str().unwrap().to_string();
+    let token = |start: &str| {
+        format!(
+            "{start}{:060x}",
+            N.fetch_add(1, Ordering::SeqCst) as i128
+                + OffsetDateTime::now_utc().unix_timestamp_nanos()
+        )
+    };
+    let key = B64.encode([7u8; 32]);
+    let register = |bearer: String, refresh: String, push_token: String, key: String| {
+        let r = r.clone();
+        async move {
+            let body =
+                json!({"refresh_token": refresh, "push_token": push_token, "public_key": key});
+            let (s, v, _) = call(&r, "POST", "/v1/me/devices", Some(&bearer), Some(body)).await;
+            (s, v)
+        }
+    };
+    let first = token("aaaa");
+    let (s, d) = register(access.clone(), refresh.clone(), first.clone(), key.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    assert_eq!(d["notifications"], true);
+    // The same phone again, at a token Apple changed, is the same device.
+    let second = token("bbbb");
+    let (_, again) = register(access.clone(), refresh.clone(), second.clone(), key.clone()).await;
+    assert_eq!(again["id"], d["id"]);
+    for (t, k) in [
+        ("not hex".to_string(), key.clone()),
+        (token("aaaa"), "short".into()),
+    ] {
+        let (s, _) = register(access.clone(), refresh.clone(), t, k).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+    // Someone else's sign-in can't be registered to.
+    let other = sign_in(&r, &person()).await;
+    let theirs = other["access_token"].as_str().unwrap().to_string();
+    let (s, _) = register(theirs.clone(), refresh.clone(), token("cccc"), key.clone()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let id = d["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/me/devices/{id}");
+    let (s, _, _) = call(&r, "DELETE", &path, Some(&theirs), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    let (dp, core) = runtime_of(&r, &access).await;
+    let devices = format!("/v1/data-planes/{dp}/devices");
+    let (s, listed, _) = call(&r, "GET", &devices, Some(&core), None).await;
+    assert_eq!(s, StatusCode::OK, "{listed}");
+    // The runtime learns whom to seal to, never the push token.
+    assert_eq!(listed, json!({"devices": [{"id": id, "public_key": key}]}));
+    let (s, _, _) = call(&r, "GET", &devices, Some(&access), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let send = format!("/v1/data-planes/{dp}/push");
+    let messages = json!({"messages": [
+        {"device": id, "sealed": "c2VhbGVk", "collapse": "dec_1", "kind": "urgent"},
+        {"device": "dev_unknown", "sealed": "c2VhbGVk"},
+    ]});
+    let (s, sent, _) = call(&r, "POST", &send, Some(&core), Some(messages.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{sent}");
+    assert_eq!(sent["results"], json!(["sent", "gone"]));
+    assert_eq!(*push.0.lock().unwrap(), [(second, "c2VhbGVk".to_string())]);
+    let long = json!({"messages": [{"device": id, "sealed": "a".repeat(4000)}]});
+    let (s, _, _) = call(&r, "POST", &send, Some(&core), Some(long)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // A device whose app was removed is forgotten.
+    let _ = register(access.clone(), refresh.clone(), token("dead"), key.clone()).await;
+    let (_, sent, _) = call(&r, "POST", &send, Some(&core), Some(messages)).await;
+    assert_eq!(sent["results"][0], "gone");
+    let (_, listed, _) = call(&r, "GET", &devices, Some(&core), None).await;
+    assert_eq!(listed["devices"], json!([]));
+
+    // Signing the phone out ends its notifications.
+    let _ = register(access.clone(), refresh.clone(), token("dddd"), key).await;
+    let (_, listed, _) = call(&r, "GET", &devices, Some(&core), None).await;
+    assert_eq!(listed["devices"].as_array().unwrap().len(), 1);
+    let out = json!({"refresh_token": refresh});
+    call(&r, "POST", "/v1/auth/logout", None, Some(out)).await;
+    let (_, listed, _) = call(&r, "GET", &devices, Some(&core), None).await;
+    assert_eq!(listed["devices"], json!([]));
 }

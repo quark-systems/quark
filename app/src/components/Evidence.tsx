@@ -6,7 +6,7 @@ import { ago } from "../util";
 import { downloadLink } from "../downloads";
 import { caseCounts, evidenceOutcome, formatBytes, formatMs, GATE_LABEL, sortCases, traceViewerUrl } from "../prs";
 
-const GATES = ["checks", "journeys", "holdout"];
+const GATES = ["checks", "journeys", "holdout", "verify"];
 const ordered = (gates: EvidenceGate[]) =>
   [...gates].sort((a, b) => (GATES.indexOf(a.kind) + 9) % 9 - (GATES.indexOf(b.kind) + 9) % 9);
 

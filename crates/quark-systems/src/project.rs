@@ -30,6 +30,17 @@ pub struct Project {
     /// asking. Maps to the engine's merge posture for the Project's repos.
     #[serde(default)]
     pub standing_approval: bool,
+    /// When a merge re-checks a finished pull request whose base has moved
+    /// on. `always` (the default) rebases and re-checks; `same_files`
+    /// merges on the checks the head already passed when main changed no
+    /// file the pull request changes.
+    #[serde(default)]
+    pub merge_recheck: MergeRecheck,
+    /// Files left out of the `same_files` comparison: a change to one of
+    /// these alone, merging cleanly, does not count as main changing the
+    /// same file. Defaults to `CHANGELOG.md`.
+    #[serde(default = "default_merge_recheck_exempt")]
+    pub merge_recheck_exempt: Vec<String>,
     /// Repos whose pull requests may merge into branches other than their
     /// default branch. Empty means every repo's default branch only.
     #[serde(default)]
@@ -102,6 +113,41 @@ pub struct CreateProject {
     pub delivery: Option<DeliveryPolicy>,
 }
 
+/// When a merge re-checks a finished pull request whose base has moved on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeRecheck {
+    /// Rebase onto the base's newest commit, push it, and wait for its
+    /// checks: today's behaviour.
+    #[default]
+    Always,
+    /// Merge on the checks the head already passed when the base changed
+    /// no file the pull request changes and the trial merge is clean;
+    /// otherwise rebase and re-check as `always`.
+    SameFiles,
+}
+
+impl MergeRecheck {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MergeRecheck::Always => "always",
+            MergeRecheck::SameFiles => "same_files",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "always" => Some(MergeRecheck::Always),
+            "same_files" => Some(MergeRecheck::SameFiles),
+            _ => None,
+        }
+    }
+}
+
+pub fn default_merge_recheck_exempt() -> Vec<String> {
+    vec!["CHANGELOG.md".to_string()]
+}
+
 /// Partial update; absent fields are left unchanged.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct UpdateProject {
@@ -111,6 +157,10 @@ pub struct UpdateProject {
     /// Turn standing approval on or off. Needs the Project's workspace when
     /// the Project has repos.
     pub standing_approval: Option<bool>,
+    /// When merges re-check a finished pull request whose base moved on.
+    pub merge_recheck: Option<MergeRecheck>,
+    /// Files left out of the `same_files` comparison, replacing the list.
+    pub merge_recheck_exempt: Option<Vec<String>>,
     /// Replace which repos merge into branches other than their default
     /// branch. Turning one off is refused while an open pull request of it
     /// is based on such a branch.

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DispatchRulesDraft } from "./api";
-import { allProfiles, cleanDraft, move, problems, profileKey, profileLabel, sameDraft } from "./dispatch";
+import { allProfiles, cleanDraft, isBudget, move, needsNoQuotaMark, problems, profileKey, profileLabel, sameDraft, unpickableWarning } from "./dispatch";
 
 const draft = (): DispatchRulesDraft => ({
   default_select: "ordered",
@@ -59,6 +59,20 @@ describe("dispatch draft", () => {
       { at: 2, message: "Pick a harness for every candidate." },
       { at: "default", message: "The default needs at least one candidate." },
     ]);
+  });
+
+  it("keeps the no quota to check mark when cleaning, and warns without it", () => {
+    const d = draft();
+    d.rules[1].candidates[0] = { harness: "opencode", model: "genesis/glimmer", pricing: "budget" };
+    const c = cleanDraft(d);
+    expect(c.rules[1].candidates[0]).toEqual({ harness: "opencode", model: "genesis/glimmer", effort: null, pool: null, pricing: "budget" });
+    expect(isBudget(c.rules[1].candidates[0])).toBe(true);
+    expect(unpickableWarning(c.rules[1].candidates[0])).toBeNull();
+    const bare = { harness: "opencode", model: "genesis/glimmer" };
+    expect(needsNoQuotaMark(bare)).toBe(true);
+    expect(unpickableWarning(bare)).toContain("No quota to check");
+    expect(needsNoQuotaMark({ harness: "pi", provider: "genesis" })).toBe(false);
+    expect(needsNoQuotaMark({ harness: "claude-code" })).toBe(false);
   });
 
   it("moves an item and leaves the list alone at its ends", () => {

@@ -39,6 +39,26 @@ export function profileKey(p: DispatchProfile): string {
   return JSON.stringify([c.harness, c.model, c.effort, c.pool]);
 }
 
+/** Harnesses that reach several providers, so Quark has no quota family for
+ *  them: a candidate needs a provider, or the "no quota to check" mark. */
+export const MULTI_PROVIDER_HARNESSES = new Set(["pi", "omp", "opencode"]);
+
+/** Whether a candidate needs the "no quota to check" mark to be chosen:
+ *  a multi-provider harness with no provider named and no mark. */
+export function needsNoQuotaMark(p: DispatchProfile): boolean {
+  return MULTI_PROVIDER_HARNESSES.has(p.harness) && !text(p.provider) && !isBudget(p);
+}
+
+export function isBudget(p: DispatchProfile): boolean {
+  return text(p.pricing) === "budget";
+}
+
+/** Warning for a candidate dispatch can never choose, with its fix. */
+export function unpickableWarning(p: DispatchProfile): string | null {
+  if (!MULTI_PROVIDER_HARNESSES.has(p.harness) || text(p.provider) || isBudget(p)) return null;
+  return `${p.harness} reaches several providers, and Quark has no quota to read for it, so dispatch will skip this candidate. Turn on “No quota to check” if there is no quota to check for it.`;
+}
+
 /** Every candidate of the draft: each rule's, then the default's. */
 export function allProfiles(d: DispatchRulesDraft): DispatchProfile[] {
   return [...d.rules.flatMap((r) => r.candidates), ...d.default];

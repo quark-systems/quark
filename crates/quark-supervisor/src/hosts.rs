@@ -28,6 +28,24 @@ pub trait WorkerHosts: Send + Sync {
     /// Ask `host` to wake and connect, without waiting for it: a worker
     /// there has something to be told.
     fn wake(&self, host: &HostId);
+
+    /// Whether a worker lost with `host` may be started there again now.
+    /// Everyone lost with a host at once, started again at once, can take it
+    /// down the same way; `false` keeps one waiting for the next pass.
+    fn may_restart(&self, _host: &HostId) -> bool {
+        true
+    }
+}
+
+/// What a worker host's worktree check says about commits on no remote.
+/// `NotAsked` is a relay too old to know the question; `Unknown` is a
+/// relay that answered but git could not say. Neither is "nothing
+/// there", and neither may block a task or a merge for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unpushed {
+    Known(u32),
+    Unknown,
+    NotAsked,
 }
 
 /// One connected worker host.
@@ -55,8 +73,40 @@ pub trait HostPlace: Send + Sync {
     /// replaced). A missing file is empty.
     async fn read_from(&self, path: &Path, offset: u64) -> Result<(u64, Vec<u8>)>;
 
+    /// As [`HostPlace::read_from`], with the file's identity when it can be
+    /// read, so a status-file line carries its position in the file.
+    /// `None` identity when it cannot: lines then answer as before.
+    async fn read_from_marked(
+        &self,
+        path: &Path,
+        offset: u64,
+    ) -> Result<(u64, Vec<u8>, Option<String>)> {
+        let (start, bytes) = self.read_from(path, offset).await?;
+        Ok((start, bytes, None))
+    }
+
+    /// The file's identity and length as it stands now, when they can be
+    /// read: the mark a delivery records for it. `None` when they cannot
+    /// be read (missing file, older relay): delivery then records no
+    /// mark and status-file lines answer as before.
+    async fn file_mark(&self, _path: &Path) -> Result<Option<quark_core::worker::StatusMark>> {
+        Ok(None)
+    }
+
     /// Remove `path` on the host; absent is fine.
     async fn remove(&self, path: &Path) -> Result<()>;
+
+    /// Put back the conversation of the stopped worker in `cwd`, from its
+    /// copy off the host, if the host lost it since `since` (it was
+    /// replaced, or came back as it was earlier). Returns whether it did.
+    async fn restore_conversation(
+        &self,
+        _manifest: &HarnessManifest,
+        _cwd: &Path,
+        _since: Option<std::time::SystemTime>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Whether the harness has logged a conversation in `cwd` on the host
     /// at or after `since`, as [`crate::Conversations`] reads this machine,
@@ -68,6 +118,59 @@ pub trait HostPlace: Send + Sync {
         _since: Option<std::time::SystemTime>,
     ) -> Result<bool> {
         Ok(false)
+    }
+
+    /// Whether the host's OpenCode database holds a session with exactly
+    /// `session`, as [`crate::Conversations::session_exists`] reads this
+    /// machine, so a worker there that resumes by id can resume, be
+    /// parked and be woken like a local one. `None` when the host's relay
+    /// is too old to know the question: not proof, so the caller starts
+    /// fresh at once and does not park. [`quark_harness::opencode::SessionState::Unknown`]
+    /// when it cannot tell (a locked or unreadable database, a malformed
+    /// id): the caller asks again over about a minute before starting
+    /// fresh. An `Err` means the check did not run (the link ended) and
+    /// is likewise "cannot tell".
+    async fn opencode_session_exists(
+        &self,
+        _session: &str,
+    ) -> Result<Option<quark_harness::opencode::SessionState>> {
+        Ok(None)
+    }
+
+    /// Whether each OpenCode configuration variable is set in the
+    /// environment a worker's session there starts with, as a session
+    /// made exactly as a worker's reports it — never a value, which can
+    /// hold API keys. `None` when it could not be told (the probe did
+    /// not run or did not answer); an `Err` means the link ended. Both
+    /// are "not proven", so the caller starts OpenCode without Quark's
+    /// tools rather than take over a variable the person may use.
+    async fn opencode_config_set(&self) -> Result<Option<quark_harness::opencode::ConfigPresence>> {
+        Ok(None)
+    }
+
+    /// Commits in `worktree` that are on no remote, as the relay's
+    /// `worktree` command reads them there (the same check as this
+    /// machine's [`quark_worktree::checks::unpushed_commits_in`]).
+    /// `NotAsked` when the relay is too old to know the question. An
+    /// `Err` means the check did not run (the link ended or timed out).
+    async fn unpushed_commits(
+        &self,
+        _worktree: &quark_core::worktree::Worktree,
+    ) -> Result<Unpushed> {
+        Ok(Unpushed::NotAsked)
+    }
+
+    /// What `worktree` holds past `head_sha`, by content, as
+    /// [`quark_worktree::checks::local_work_in`] reads it here.
+    /// `None` when the relay is too old to know the question. An `Err`
+    /// means the check did not run (the link ended or timed out).
+    async fn local_work(
+        &self,
+        _worktree: &quark_core::worktree::Worktree,
+        _head_sha: &str,
+        _query: &quark_worktree::checks::LocalWorkQuery,
+    ) -> Result<Option<quark_worktree::checks::LocalWork>> {
+        Ok(None)
     }
 
     /// Prepare the harness's own config there for `folder` as
@@ -147,15 +250,21 @@ pub fn env_file(env: &BTreeMap<String, String>) -> Result<String> {
 /// it from its checkpoint) before the next launch.
 pub const NO_WORKTREE: i32 = 97;
 
+/// Under a worker host's home: runs a command so that its `gh` never waits
+/// on a keyring prompt there (`quark_gh::shim`). `quark-relay prepare`
+/// writes it.
+pub const GH_LAUNCHER: &str = ".quark/gh-env";
+
 /// `argv` started in `cwd` after sourcing and removing `env_file`. A
 /// missing `cwd` ends it with [`NO_WORKTREE`]: tmux would otherwise start
 /// it in the host's home, where the worker would carry on without its work.
+/// It starts through [`GH_LAUNCHER`] where the host's relay left one.
 pub fn sourced(env_file: &Path, cwd: &Path, argv: Vec<String>) -> Vec<String> {
     let mut v = vec![
         "/bin/sh".to_string(),
         "-c".to_string(),
         format!(
-            r#"f=$1; d=$2; shift 2; cd "$d" 2>/dev/null || {{ echo "Quark: this worker's worktree $d is not on this worker host" >&2; exit {NO_WORKTREE}; }}; . "$f" && rm -f "$f" && exec "$@""#
+            r#"f=$1; d=$2; shift 2; cd "$d" 2>/dev/null || {{ echo "Quark: this worker's worktree $d is not on this worker host" >&2; exit {NO_WORKTREE}; }}; . "$f" && rm -f "$f" || exit; g=$HOME/{GH_LAUNCHER}; [ -x "$g" ] && set -- "$g" "$@"; exec "$@""#
         ),
         "sh".to_string(),
         env_file.to_string_lossy().into_owned(),
@@ -280,6 +389,41 @@ mod tests {
             format!("v w {}", pwd.display())
         );
         assert!(!f.exists());
+    }
+
+    #[test]
+    fn a_host_with_the_gh_launcher_starts_workers_through_it() {
+        let d = tempfile::tempdir().unwrap();
+        let launcher = d.path().join(GH_LAUNCHER);
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        // Written by a child: another test's fork would keep it busy.
+        let made = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\nQ=guarded exec "$@"\n' >"$1" && chmod 755 "$1""#,
+                "sh",
+            ])
+            .arg(&launcher)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let started = |home: &Path| {
+            let f = d.path().join(ENV_FILE);
+            std::fs::write(&f, "export Q=plain\n").unwrap();
+            let argv = sourced(
+                &f,
+                d.path(),
+                vec!["sh".into(), "-c".into(), "printf %s \"$Q\"".into()],
+            );
+            let out = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .env("HOME", home)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert_eq!(started(d.path()), "guarded");
+        assert_eq!(started(&d.path().join("no-relay-yet")), "plain");
     }
 
     #[test]

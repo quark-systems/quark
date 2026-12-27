@@ -2,9 +2,8 @@
 // the fixes quarkd can run itself (POST /v1/setup/<id>) and the commands for the rest, such
 // as sign-ins. The app opens it on its own the first time the checks fail (see firstRun.ts).
 import React, { useEffect, useState } from "react";
-import { api, isHostedPage, NotAvailable, type SetupCheck, type SetupReport } from "../api";
+import { api, NotAvailable, type SetupCheck, type SetupReport } from "../api";
 import { go } from "../nav";
-import { useStore } from "../store";
 import { openShellDrawer } from "../shell/ShellDrawer";
 import { Button, ButtonLink, StatusDot, type Tone } from "../ui";
 import { Unavailable } from "../components/Unavailable";
@@ -15,8 +14,6 @@ import { dismissSetup } from "../firstRun";
 const TONE: Record<SetupCheck["status"], Tone> = { ok: "ready", warn: "needs-you", missing: "failed" };
 
 export function Setup() {
-  const health = useStore((s) => s.health);
-  const hosted = isHostedPage() || !!health?.hosted;
   const [report, setReport] = useState<SetupReport | null>(null);
   const [unavailable, setUnavailable] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -50,7 +47,7 @@ export function Setup() {
     <>
       <div className="header">
         <h1>Setup</h1>
-        <span className="faint">{hosted ? "What Quark still needs before it can run a project" : "What this machine needs before Quark can run a project"}</span>
+        <span className="faint">What Quark still needs before it can run a project</span>
         <span className="spacer" />
         <Button onClick={load} disabled={checking || !!running}>{checking ? "Checking…" : "Check again"}</Button>
         <Button kind="primary" onClick={done} data-testid="setup-done">{report?.ready ? "Continue" : "Skip for now"}</Button>

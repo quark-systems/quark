@@ -168,7 +168,7 @@ fn open_link(app: &AppHandle, url: &str) {
         let _ = window.eval(script);
     } else if let (Some(id), Some(hash)) = (link_connection(url), link_hash(url)) {
         if let Err(e) = new_window(app, Some(&id), Some(&hash)) {
-            eprintln!("open {url}: {e}");
+            eprintln!("could not open a link in its own window: {e}");
         }
         return;
     } else if let Some(hash) = link_hash(url) {
@@ -422,6 +422,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_deep_link::init())
         .manage(remote::cloud())
+        .manage(remote::pairings())
         .manage(quark_client::Store::open_default())
         .invoke_handler(tauri::generate_handler![
             available_desktop_apps,
@@ -438,6 +439,9 @@ pub fn run() {
             remote::remote_sign_out,
             remote::remote_device_lookup,
             remote::remote_device_approve,
+            remote::pairing_pair,
+            remote::pairing_token,
+            remote::pairing_sign_out,
             connections::connections_list,
             connections::connections_upsert,
             connections::connections_set_state,

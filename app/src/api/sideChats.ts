@@ -15,6 +15,8 @@ export interface SideChat {
   id: string; project_id: string; title: string; anchor?: SideChatAnchor | null; state: SideChatState;
   harness?: string | null; model?: string | null; error?: string | null; last_line?: string | null;
   archived: boolean; created_at: string; updated_at: string;
+  /** When the coordinator was last sent a brief from it, and the answers since. Absent on a quarkd that can't attach briefs to a message. */
+  brief_sent_at?: string | null; answers_since_brief?: number;
 }
 export type SideChatRole = "user" | "assistant" | "coordinator" | "status";
 export interface SideChatSource { kind: string; id?: string | null; title: string; meta?: string | null }
@@ -36,6 +38,9 @@ export interface SideChatBrief {
 export interface SideChatDetail { chat: SideChat; messages: SideChatMessage[]; briefs: SideChatBrief[] }
 export interface NewSideChat { text?: string; anchor?: SideChatAnchor; title?: string; model?: string }
 export interface SendBrief { intent: BriefIntent; ask: string; because: string[]; still_open: string[]; options?: DecisionOption[] }
+
+/** A brief a coordinator message carries (`briefs` on `POST /v1/coordinators/{id}/messages`): a draft goes as edited here. */
+export interface AttachBrief { chat_id: string; brief_id: string; ask: string; because: string[]; still_open: string[] }
 
 export const INTENT_WORD: Record<BriefIntent, string> = {
   do: "Do this", context: "For context", remember: "Remember", decide: "Needs a decision",

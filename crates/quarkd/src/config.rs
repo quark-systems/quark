@@ -3,17 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use quark_systems::{Capabilities, SecretsKind};
+use quark_systems::{Capabilities, SecretsKind, SecretsOff};
 
 use crate::engine::{EngineAdapter, StubEngine};
 
 /// Default localhost port for the daemon API.
 pub const DEFAULT_PORT: u16 = 7380;
-
-/// Default platform GitHub connect URL in hosted mode.
-/// NOTE (platform contract): Guessed path; override with `QUARKD_GITHUB_CONNECT_URL`
-/// once the workspace gateway's GitHub connection route is finalized.
-pub const DEFAULT_HOSTED_GITHUB_CONNECT_URL: &str = "/settings/github";
 
 /// Default web editor URL template in hosted mode (VSCodium / code-server /
 /// openvscode-server behind the workspace gateway).
@@ -50,6 +45,11 @@ pub struct Config {
     pub hosted: bool,
     /// How the hosted listener checks its callers.
     pub hosted_auth: crate::hosted_auth::HostedAuth,
+    /// Apple's push key, for notifications this quarkd sends itself.
+    pub push_key: crate::own_push::PushKey,
+    /// `--hosted-address`: where other devices reach `hosted_listen`, told to
+    /// one being paired. Unset means this machine's Tailscale name.
+    pub hosted_address: Option<String>,
     /// Individual feature overrides (`Some(true)` disables, `Some(false)` forces on,
     /// `None` follows the default for hosted vs desktop mode).
     pub disable_keychain: Option<bool>,
@@ -87,15 +87,48 @@ impl Config {
         self.hosted || self.hosted_listen.is_some()
     }
 
+    /// Where this daemon keeps secrets, or why it keeps none. `os` is
+    /// `std::env::consts::OS`.
+    ///
+    /// A core keeps them in its managed store. Elsewhere `disable_keychain`
+    /// decides when it is set. By default secrets are kept on macOS (the
+    /// Keychain) and Linux (the system keyring or a sealed file), except:
+    ///
+    /// - A hosted listener that checks no caller: whoever reaches it could
+    ///   set a Project's secrets.
+    /// - A hosted quarkd on macOS: the Keychain can ask on the Mac's screen,
+    ///   where nobody may be looking, so it takes an explicit choice.
+    fn secrets(&self, os: &str) -> Result<SecretsKind, SecretsOff> {
+        let kind = match os {
+            _ if self.remote.is_some() => Ok(SecretsKind::Managed),
+            "macos" => Ok(SecretsKind::Keychain),
+            "linux" => Ok(SecretsKind::Local),
+            _ => Err(SecretsOff::Unsupported),
+        };
+        match self.disable_keychain {
+            Some(true) => return Err(SecretsOff::Disabled),
+            Some(false) => return kind,
+            None if self.remote.is_some() => return kind,
+            None => {}
+        }
+        let unchecked = self.hosted_listen.is_some()
+            && self.hosted_auth == crate::hosted_auth::HostedAuth::Open;
+        match kind {
+            Ok(_) if unchecked => Err(SecretsOff::HostedUnchecked),
+            Ok(SecretsKind::Keychain) if self.is_hosted() => Err(SecretsOff::HostedMacos),
+            kind => kind,
+        }
+    }
+
     /// Effective feature capabilities advertised on `/v1/health` and enforced by `quarkd`.
     pub fn capabilities(&self) -> Capabilities {
+        self.capabilities_on(std::env::consts::OS)
+    }
+
+    fn capabilities_on(&self, os: &str) -> Capabilities {
         let hosted = self.is_hosted();
         let core = self.remote.is_some();
-        // Cores use Secrets Manager. Otherwise, the Keychain is only
-        // available by default for local macOS installs.
-        let keychain_disabled = self
-            .disable_keychain
-            .unwrap_or(!core && (hosted || !cfg!(target_os = "macos")));
+        let secrets = self.secrets(os);
         let sandbox_disabled = self.disable_sandbox.unwrap_or(hosted);
         // A core's app and QuarkBar update from the Mac they run on, and a
         // core has no local tool to import from.
@@ -114,15 +147,8 @@ impl Config {
                 DEFAULT_DESKTOP_EDITOR_URL.to_string()
             }),
         };
-        let secrets = if keychain_disabled {
-            SecretsKind::None
-        } else if core {
-            SecretsKind::Managed
-        } else {
-            SecretsKind::Keychain
-        };
         Capabilities {
-            keychain: !keychain_disabled,
+            keychain: secrets.is_ok(),
             sandbox: !sandbox_disabled,
             updates: !updates_disabled,
             hosts: !hosts_disabled,
@@ -132,27 +158,29 @@ impl Config {
             // core (in an actor) keeps them, admin-only.
             shells: !core || hosted,
             local_paths: !hosted && !core,
-            secrets,
+            secrets: secrets.unwrap_or(SecretsKind::None),
+            secrets_off: secrets.err(),
+            // A core's callers are checked by Quark Cloud's tokens.
+            pairing: !core
+                && self.hosted_listen.is_some()
+                && self.hosted_auth == crate::hosted_auth::HostedAuth::Paired,
         }
     }
 
-    /// Where failed GitHub auth points: the configured URL; on a Quark Cloud
-    /// Cluster's core, Quark Cloud's console settings, where an admin links the
-    /// org's GitHub (its agents use that, not a person's own sign-in); else the
-    /// hosted platform's page when hosted.
+    /// Where failed GitHub auth points: the URL a deployment names with
+    /// `QUARKD_GITHUB_CONNECT_URL`, or, on a Quark Cloud Cluster's core,
+    /// Quark Cloud's console settings, where an admin links the org's GitHub
+    /// (its agents use that, not a person's own sign-in). An empty value
+    /// means no page, as does naming none: Setup then shows the terminal
+    /// sign-in instead of linking to a page that may not exist.
     pub fn github_connect_url(&self) -> Option<String> {
         if let Some(u) = self.github_connect_url.as_deref() {
             let trimmed = u.trim();
             return (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
-        if let Some(r) = &self.remote {
-            return Some(format!(
-                "{}/console/settings",
-                r.control_plane.trim_end_matches('/')
-            ));
-        }
-        self.is_hosted()
-            .then(|| DEFAULT_HOSTED_GITHUB_CONNECT_URL.to_string())
+        self.remote
+            .as_ref()
+            .map(|r| format!("{}/console/settings", r.control_plane.trim_end_matches('/')))
     }
 }
 
@@ -226,6 +254,8 @@ mod tests {
             web_dir: None,
             hosted: false,
             hosted_auth: Default::default(),
+            push_key: Default::default(),
+            hosted_address: None,
             disable_keychain: None,
             disable_sandbox: None,
             disable_updates: None,
@@ -298,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hosted_workspace_has_shells_but_no_local_paths_or_secrets() {
+    fn a_hosted_workspace_has_shells_but_no_local_paths() {
         let c = Config {
             hosted: true,
             ..config()
@@ -306,11 +336,59 @@ mod tests {
         .capabilities();
         assert!(c.shells);
         assert!(!c.local_paths);
-        assert_eq!(c.secrets, SecretsKind::None);
         assert_eq!(
             c.editor_url_template.as_deref(),
             Some(DEFAULT_HOSTED_EDITOR_URL)
         );
+    }
+
+    #[test]
+    fn where_secrets_are_kept_per_system_and_mode() {
+        use crate::hosted_auth::HostedAuth;
+        let local = config();
+        let hosted = Config {
+            hosted: true,
+            hosted_listen: Some(SocketAddr::from(([0, 0, 0, 0], 8080))),
+            hosted_auth: HostedAuth::TrustGateway,
+            ..config()
+        };
+        let unchecked = Config {
+            hosted_auth: HostedAuth::Open,
+            ..hosted.clone()
+        };
+        let core = Config {
+            remote: Some(remote()),
+            ..config()
+        };
+        let set = |c: &Config, disable: bool| Config {
+            disable_keychain: Some(disable),
+            ..c.clone()
+        };
+        let kept = Ok::<_, SecretsOff>;
+        for (c, os, want) in [
+            (&local, "linux", kept(SecretsKind::Local)),
+            (&hosted, "linux", kept(SecretsKind::Local)),
+            (&unchecked, "linux", Err(SecretsOff::HostedUnchecked)),
+            (&local, "macos", kept(SecretsKind::Keychain)),
+            (&hosted, "macos", Err(SecretsOff::HostedMacos)),
+            (&local, "windows", Err(SecretsOff::Unsupported)),
+            (&core, "linux", kept(SecretsKind::Managed)),
+            (&core, "macos", kept(SecretsKind::Managed)),
+            // The setting wins either way.
+            (&set(&local, true), "linux", Err(SecretsOff::Disabled)),
+            (&set(&hosted, true), "linux", Err(SecretsOff::Disabled)),
+            (&set(&local, true), "macos", Err(SecretsOff::Disabled)),
+            (&set(&core, true), "linux", Err(SecretsOff::Disabled)),
+            (&set(&unchecked, false), "linux", kept(SecretsKind::Local)),
+            (&set(&hosted, false), "macos", kept(SecretsKind::Keychain)),
+            (&set(&local, false), "windows", Err(SecretsOff::Unsupported)),
+        ] {
+            assert_eq!(c.secrets(os), want, "{os} {c:?}");
+            let caps = c.capabilities_on(os);
+            assert_eq!(caps.keychain, want.is_ok());
+            assert_eq!(caps.secrets, want.unwrap_or(SecretsKind::None));
+            assert_eq!(caps.secrets_off, want.err());
+        }
     }
 
     #[test]
@@ -324,14 +402,29 @@ mod tests {
             core.github_connect_url().as_deref(),
             Some("https://cloud.example/console/settings")
         );
+        // A hosted deployment that names no connect page has none: Setup
+        // shows the terminal sign-in instead of guessing a page.
         let hosted = Config {
             hosted: true,
             ..config()
         };
-        assert_eq!(
-            hosted.github_connect_url().as_deref(),
-            Some(DEFAULT_HOSTED_GITHUB_CONNECT_URL)
-        );
+        assert_eq!(hosted.github_connect_url(), None);
         assert_eq!(config().github_connect_url(), None);
+        // A named page is used as given; an empty value keeps meaning none.
+        let named = Config {
+            hosted: true,
+            github_connect_url: Some("https://example.test/connect".into()),
+            ..config()
+        };
+        assert_eq!(
+            named.github_connect_url().as_deref(),
+            Some("https://example.test/connect")
+        );
+        let empty = Config {
+            hosted: true,
+            github_connect_url: Some("  ".into()),
+            ..config()
+        };
+        assert_eq!(empty.github_connect_url(), None);
     }
 }

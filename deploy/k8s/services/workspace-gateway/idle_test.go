@@ -28,8 +28,11 @@ type fakeIdleActors struct {
 	act       quarkActivity
 	probeErr  error
 	resumeErr error
-	sigterm   time.Time // GET /eviction; not recorded in calls (every RUNNING check makes it)
-	calls     []string
+	// suspendErr fails Suspend, leaving the actor in suspendLeaves (unless unspecified).
+	suspendErr    error
+	suspendLeaves ateapi.ActorState
+	sigterm       time.Time // GET /eviction; not recorded in calls (every RUNNING check makes it)
+	calls         []string
 }
 
 func (f *fakeIdleActors) rec(c string) {
@@ -40,8 +43,18 @@ func (f *fakeIdleActors) rec(c string) {
 func (f *fakeIdleActors) ActorState(context.Context, actorRef) (ateapi.ActorState, error) {
 	return f.state, nil
 }
-func (f *fakeIdleActors) Suspend(context.Context, actorRef) error { f.rec("suspend"); return nil }
-func (f *fakeIdleActors) Resume(context.Context, actorRef) error  { f.rec("resume"); return f.resumeErr }
+func (f *fakeIdleActors) Suspend(context.Context, actorRef) error {
+	f.rec("suspend")
+	if f.suspendErr != nil && f.suspendLeaves != ateapi.ActorState_ACTOR_STATE_UNSPECIFIED {
+		f.state = f.suspendLeaves
+	}
+	return f.suspendErr
+}
+func (f *fakeIdleActors) FinishSuspend(context.Context, actorRef) error {
+	f.rec("finish-suspend")
+	return nil
+}
+func (f *fakeIdleActors) Resume(context.Context, actorRef) error { f.rec("resume"); return f.resumeErr }
 func (f *fakeIdleActors) Eviction(context.Context, actorRef) (time.Time, error) {
 	return f.sigterm, nil
 }
@@ -285,7 +298,12 @@ func TestIdleScheduledWake(t *testing.T) {
 		if len(st.calls) != 0 || len(*logs) != 0 {
 			t.Fatalf("gave up early: store %v logs %+v", st.calls, *logs)
 		}
-		st.ws[0].WakeAt = ago(2 * time.Hour)
+		st.ws[0].WakeAt, st.ws[0].KeepResuming = ago(2*time.Hour), true
+		c.tick(context.Background())
+		if len(st.calls) != 0 || len(*logs) != 0 {
+			t.Fatalf("gave up a core the keeper was bringing back: store %v logs %+v", st.calls, *logs)
+		}
+		st.ws[0].KeepResuming = false
 		c.tick(context.Background())
 		if !slices.Equal(st.calls, []string{"clear-wake"}) || len(*logs) != 1 || (*logs)[0].Result != "failed" {
 			t.Fatalf("store %v logs %+v", st.calls, *logs)
@@ -380,6 +398,7 @@ func TestIdleSettings(t *testing.T) {
 type fakeIdleDDB struct {
 	mu      sync.Mutex
 	leaseCF bool
+	updCF   bool
 	scan    []map[string]types.AttributeValue
 	updates []*dynamodb.UpdateItemInput
 	puts    []*dynamodb.PutItemInput
@@ -413,6 +432,9 @@ func (f *fakeIdleDDB) UpdateItem(_ context.Context, in *dynamodb.UpdateItemInput
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.updates = append(f.updates, in)
+	if f.updCF {
+		return nil, &types.ConditionalCheckFailedException{Message: aws.String("changed")}
+	}
 	return &dynamodb.UpdateItemOutput{}, nil
 }
 
@@ -475,7 +497,7 @@ func TestDDBIdleStore(t *testing.T) {
 	for i, want := range []string{
 		"SET idle_suspended = :at REMOVE idle_awake_since, idle_wake_at",
 		"SET idle_suspended = :at, idle_wake_at = :w REMOVE idle_awake_since",
-		"SET idle_awake_since = :t REMOVE idle_wake_at",
+		"SET idle_awake_since = :t REMOVE idle_wake_at, keep_resuming",
 		"SET evict_suspended = :at REMOVE idle_awake_since, idle_wake_at",
 		"SET evict_suspended = :at, idle_wake_at = :w REMOVE idle_awake_since",
 	} {
@@ -492,6 +514,37 @@ func TestDDBIdleStore(t *testing.T) {
 	if str(u.Key, "pk") != idleLeaseKey || aws.ToString(u.UpdateExpression) != "SET #e = :zero" ||
 		aws.ToString(u.ConditionExpression) != "#h = :me" || str(u.ExpressionAttributeValues, ":me") != "gw-1" {
 		t.Fatalf("release %+v", u)
+	}
+}
+
+// A suspend left part-way is finished by later ticks, which don't know what it was for: its wake is recorded at once.
+func TestASuspendLeftPartWayKeepsItsWake(t *testing.T) {
+	next := idleNow.Add(2 * time.Hour)
+	quiet := quarkActivity{LastActivity: ago(45 * time.Minute).Unix(), NextScheduled: next.Unix()}
+	busy := quarkActivity{LastActivity: ago(time.Minute).Unix(), Busy: true}
+	suspending, running := ateapi.ActorState_ACTOR_STATE_SUSPENDING, ateapi.ActorState_ACTOR_STATE_RUNNING
+	for _, tc := range []struct {
+		name    string
+		act     quarkActivity
+		sigterm time.Time
+		leaves  ateapi.ActorState
+		store   []string
+		wake    time.Time
+	}{
+		{"idle", quiet, time.Time{}, suspending, []string{"suspended"}, next},
+		{"idle, never began", quiet, time.Time{}, running, nil, time.Time{}},
+		{"eviction", quiet, ago(time.Minute), suspending, []string{"evicted"}, next},
+		{"eviction mid-run: back at once", busy, ago(time.Minute), suspending, []string{"evicted"}, idleNow},
+		{"eviction, never began: tried again", busy, ago(time.Minute), running, nil, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, ac, st, _ := idleSetup(idleWorkspace{AwakeSince: ago(time.Hour)}, running, tc.act, nil)
+			ac.sigterm, ac.suspendErr, ac.suspendLeaves = tc.sigterm, status.Error(codes.DeadlineExceeded, "uploading"), tc.leaves
+			c.tick(context.Background())
+			if !slices.Equal(st.calls, tc.store) || !st.wake.Equal(tc.wake) {
+				t.Errorf("store %v, wake %v; want %v, %v", st.calls, st.wake, tc.store, tc.wake)
+			}
+		})
 	}
 }
 

@@ -84,15 +84,45 @@ pub enum SupervisorEvent {
         harness: String,
         model: Option<String>,
         effort: Option<String>,
+        /// The agent's own id for this generation's conversation, for a
+        /// harness that takes one from Quark. Older events leave it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_session: Option<String>,
+        /// SHA-256 hex of the generation's access token. Only the hash is
+        /// recorded, so the log can rebuild the check after a restart
+        /// without ever holding the token. Older events leave it out:
+        /// those generations accept their generation id alone, only
+        /// while they are current.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_hash: Option<String>,
     },
     /// A steering message for the task's worker, kept until delivered.
     Steer { id: String, text: String },
     /// A steering message reached the worker of `generation`.
-    Delivered { id: String, generation: String },
+    Delivered {
+        id: String,
+        generation: String,
+        /// The status file as it stood when the message was typed (its
+        /// identity and length), when it could be read: status-file lines
+        /// at or below it in the same file never answer this message.
+        /// Older events leave it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mark: Option<quark_core::worker::StatusMark>,
+    },
+    /// A steering message was taken back before any worker received it.
+    Withdrawn { id: String },
     /// The session of `generation` ended.
     Exited {
         generation: String,
         code: Option<i32>,
+        /// The worker's visible screen, captured (trimmed and capped)
+        /// before the ended session was closed, when it could still be
+        /// read. `recover_worker` compares it with the previous
+        /// generation's: the same screen twice in a row means the worker
+        /// is dying on the same start-up problem, not making progress.
+        /// Older events leave it out.
+        #[serde(default)]
+        screen: Option<String>,
     },
     /// The worker of `generation` cannot work until a person acts: its
     /// agent's sign-in was refused, or it keeps stalling. Cleared by [`SupervisorEvent::Healthy`]
@@ -115,9 +145,45 @@ pub enum SupervisorEvent {
     /// held. Its worktree is kept, and the next message wakes it with its
     /// conversation resumed. Cleared by the next generation.
     Parked { generation: String, idle_secs: u64 },
+    /// The session check for `generation` could not tell whether its
+    /// conversation still exists, so waking or recovery waits and asks
+    /// again on a later tick instead of starting fresh. Recorded again
+    /// for each re-ask; `opened` says a person opened its terminal, so
+    /// ticks keep carrying it even with no message waiting. Cleared by
+    /// the next generation or by [`SupervisorEvent::ResumeCheckDropped`].
+    ResumeCheck {
+        generation: String,
+        #[serde(default)]
+        opened: bool,
+    },
+    /// The pending session check for `generation` is no longer needed:
+    /// its message was withdrawn, or its task finished. The next check
+    /// starts a fresh window.
+    ResumeCheckDropped { generation: String },
+    /// After re-asking, the session check for `generation` still could
+    /// not tell, so a new conversation was started. Recorded once, in
+    /// plain words in the task's log, for that generation.
+    ResumeUnknown { generation: String },
     /// Worker messages up to and including `through` have been turned into
     /// task transitions.
     Handled { through: Seq },
+    /// A non-fatal launch warning for `generation` (a harness that may stop
+    /// to ask before work outside its worktree): the worker still started,
+    /// but the person should see why it may pause. A prepare that failed
+    /// over a passing error also records one, with `attempt` counting the
+    /// tries since the last successful launch: the task is trying again,
+    /// and the count is what stops it trying for ever.
+    Warning {
+        generation: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<u32>,
+        /// What the warning is about, for the app's title; older events
+        /// without it read as a launch warning (a retry still carries
+        /// `attempt`).
+        #[serde(default)]
+        kind: crate::fleet::WarningKind,
+    },
     /// The task's worktree was given back (or kept, with unlanded work).
     Released { outcome: ReturnOutcome },
 }
@@ -131,13 +197,18 @@ impl SupervisorEvent {
             SupervisorEvent::Launched { .. } => "launched",
             SupervisorEvent::Steer { .. } => "steer",
             SupervisorEvent::Delivered { .. } => "delivered",
+            SupervisorEvent::Withdrawn { .. } => "withdrawn",
             SupervisorEvent::Exited { .. } => "exited",
             SupervisorEvent::Unhealthy { .. } => "unhealthy",
             SupervisorEvent::Healthy { .. } => "healthy",
             SupervisorEvent::Stale { .. } => "stale",
             SupervisorEvent::Stalled { .. } => "stalled",
             SupervisorEvent::Parked { .. } => "parked",
+            SupervisorEvent::ResumeCheck { .. } => "resume_check",
+            SupervisorEvent::ResumeCheckDropped { .. } => "resume_check_dropped",
+            SupervisorEvent::ResumeUnknown { .. } => "resume_unknown",
             SupervisorEvent::Handled { .. } => "handled",
+            SupervisorEvent::Warning { .. } => "warning",
             SupervisorEvent::Released { .. } => "released",
         };
         EventKind::new(format!("{PREFIX}.{name}"))

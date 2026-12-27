@@ -8,6 +8,7 @@ import { externalLink } from "../../links";
 import { isPaused, useCapabilities, useStore } from "../../store";
 import { ago, errText } from "../../util";
 import { Unavailable } from "../../components/Unavailable";
+import { ActivitySpark } from "../../components/Recap";
 import { CommandButton } from "../../components/CoordinatorCommand";
 import { HarnessLogo } from "../../components/WorkerCard/HarnessLogo";
 import { ProjectHostSlice } from "../../components/hosts/ProjectHostSlice";
@@ -20,10 +21,13 @@ import { ArtifactCard } from "../../ui";
 import { libraryList, makerOf } from "../../artifacts";
 import { openArtifact } from "../../shell/projectPanel";
 import { ProjectLabel } from "../../ui/ProjectLabel";
-import { officeOf, teamsOf } from "../../projectGroups";
+import { officeOf, teamsOf, waitsOf, type Waits } from "../../projectGroups";
+import { TeamMenu } from "../../components/TeamMenu";
 
 /** How often the tab re-reads while open; the daemon folds new log entries on each read. */
 const REFRESH_MS = 5000;
+/** How often the links between projects are read again: as often as the daemon checks their blockers. */
+const WAITS_MS = 30_000;
 
 const KIND: Record<DigestKind, { label: string; color: string }> = {
   decision_opened: { label: "Decision", color: "var(--violet)" },
@@ -104,6 +108,7 @@ export function Overview({ project: pid }: { project: string }) {
               {d && d.events > 0 && <button className="btn" onClick={markRead} data-testid="overview-mark-read">Mark as read</button>}
             </div>
             {d && <p className="ov-summary" data-testid="overview-summary">{summarize(d)}</p>}
+            {d?.from && d.to && <ActivitySpark project={pid} from={d.from} to={d.to} />}
             {d && d.highlights.length > 0 && (
               <ul className="ov-list" data-testid="overview-highlights">
                 {d.highlights.map((h) => <Highlight key={h.seq} h={h} pid={pid} />)}
@@ -284,23 +289,27 @@ function Teams({ pid }: { pid: string }) {
     working: Object.values(tasks).filter((x) => x.project_id === t.id && UNDER_WAY.has(x.state)).length,
     open: Object.values(decisions).filter((d) => d.project_id === t.id && d.state === "open").length,
   })), [teams, tasks, decisions]);
+  const waits = useWaits(useMemo(() => teams.map((t) => t.id), [teams]));
   if (!rows.length) return null;
   return (
     <section className="set-section" data-testid="overview-teams">
       <div className="ov-head"><h2>Teams</h2><span className="faint">{rows.length}</span></div>
+      <p className="text-s text-dim">Plan here and settle what crosses teams. Each team has its own coordinator, workers and issues.</p>
       <ul className="ov-list">
         {rows.map(({ team, working, open }) => (
           <li key={team.id} className="ov-row" data-testid="overview-team">
             <div className="ov-main">
               <div className="ov-line">
-                <a href={href({ name: "overview", project: team.id })}><ProjectLabel project={team.id} size="sm" /></a>
+                <a className="flex min-w-0" href={href({ name: "overview", project: team.id })}><ProjectLabel project={team.id} size="sm" /></a>
               </div>
               {team.goal && <div className="ov-note dim" title={team.goal}>{team.goal}</div>}
+              <WaitsLine waits={waits[team.id]} project={team.id} />
             </div>
             <span className="ov-when ov-stat faint">{working} under way</span>
             {open > 0
               ? <a className="ov-when ov-stat" href={href({ name: "decisions", project: team.id })}>{open} to decide</a>
               : <span className="ov-when ov-stat faint">nothing to decide</span>}
+            <TeamMenu team={team} office={pid} />
           </li>
         ))}
       </ul>
@@ -308,15 +317,45 @@ function Teams({ pid }: { pid: string }) {
   );
 }
 
+/** What each of `ids` waits for in other projects, and what waits for it. Empty until read. */
+function useWaits(ids: string[]): Record<string, Waits> {
+  const [waits, setWaits] = useState<Record<string, Waits>>({});
+  useEffect(() => {
+    let live = true;
+    const load = () => void Promise.all(ids.map((id) => api.projectLinks(id).then((l) => [id, waitsOf(l, id)] as const, () => null)))
+      .then((all) => { if (live) setWaits((was) => ({ ...was, ...Object.fromEntries(all.filter((x) => x !== null)) })); });
+    load();
+    const t = setInterval(() => { if (!isPaused()) load(); }, WAITS_MS);
+    return () => { live = false; clearInterval(t); };
+  }, [ids]);
+  return waits;
+}
+
+/** One line on how a project's issues hold on other projects': who it waits for, and who waits for it. */
+function WaitsLine({ waits, project: pid }: { waits?: Waits; project: string }) {
+  if (!waits || (!waits.on.length && !waits.by.length)) return null;
+  const list = (xs: Waits["on"]) => xs.map((x, i) => (
+    <React.Fragment key={x.project}><a href={href({ name: "issues", project: x.project })}><ProjectLabel project={x.project} size="sm" /></a> <span>({x.issues}){i < xs.length - 1 && ","}</span></React.Fragment>
+  ));
+  return (
+    <div className="ov-waits" data-testid="overview-waits" data-project={pid}>
+      {waits.on.length > 0 && <span>Waits for{" "}{list(waits.on)}</span>}
+      {waits.by.length > 0 && <span>Holds up{" "}{list(waits.by)}</span>}
+    </div>
+  );
+}
+
 /** For a team: the program office it works under. */
 function Office({ pid }: { pid: string }) {
   const projects = useStore((s) => s.projects);
   const office = officeOf(projects, pid);
+  const waits = useWaits(useMemo(() => (office ? [pid] : []), [office?.id, pid]));
   if (!office) return null;
   return (
     <div className="ov-goal" data-testid="overview-office">
       <span className="faint">Program office</span>
       <p><a href={href({ name: "overview", project: office.id })}><ProjectLabel project={office.id} size="sm" /></a></p>
+      <WaitsLine waits={waits[pid]} project={pid} />
     </div>
   );
 }

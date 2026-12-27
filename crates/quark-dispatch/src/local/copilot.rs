@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
+use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use super::claude::KEYCHAIN_REASON;
@@ -117,26 +118,21 @@ impl CopilotUsage {
     }
 
     fn gh_hosts_token(&self) -> Option<String> {
-        hosts_token(&std::fs::read_to_string(self.gh_hosts.as_ref()?).ok()?)
+        hosts_token(
+            &std::fs::read_to_string(self.gh_hosts.as_ref()?).ok()?,
+            OffsetDateTime::now_utc(),
+        )
     }
 
     async fn gh_token(&self) -> Option<String> {
-        let gh = self.gh.as_ref()?;
-        let argv = [
-            gh.clone(),
-            "auth".into(),
-            "token".into(),
-            "--hostname".into(),
-            "github.com".into(),
-        ];
-        match super::run_with(&argv, None, &[], Duration::from_secs(10)).await {
-            Ok((true, out)) => out
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty() && !l.contains(' '))
-                .map(str::to_string),
-            _ => None,
-        }
+        let args = ["auth", "token", "--hostname", "github.com"];
+        let gh = quark_gh::Gh::new(self.gh.as_ref()?);
+        let out = gh.run(&args, Duration::from_secs(10)).await.ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|l| out.ok && !l.is_empty() && !l.contains(' '))
+            .map(str::to_string)
     }
 
     pub async fn reading(&self, grant: bool) -> Value {
@@ -228,30 +224,49 @@ impl Default for CopilotUsage {
     }
 }
 
-/// `github.com`'s `oauth_token` in `gh`'s `hosts.yml`.
-fn hosts_token(yaml: &str) -> Option<String> {
-    let mut in_host = false;
-    for line in yaml.lines() {
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            continue;
-        }
-        let indent = line.len() - line.trim_start().len();
-        let l = line.trim();
-        if indent == 0 {
-            in_host = l
-                .trim_end_matches(':')
-                .trim_matches(|c| c == '"' || c == '\'')
-                == "github.com";
-        } else if in_host && indent <= 4 {
-            if let Some(v) = l.strip_prefix("oauth_token:") {
-                let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
-                if !v.is_empty() {
-                    return Some(v.to_string());
-                }
-            }
+/// `github.com`'s token in `gh`'s `hosts.yml`, the way `gh` resolves it:
+/// the host-level `oauth_token` first, then the active user named by
+/// `user:` — their `oauth_token`, then their `refreshable_oauth_token`'s
+/// `access_token` while it has not expired. The refresh token is never
+/// returned or stored anywhere here: it is gh's to spend on a refresh.
+/// Tokens of other users do not count. An odd or unreadable file gives
+/// `None`, never a panic.
+fn hosts_token(yaml: &str, now: OffsetDateTime) -> Option<String> {
+    let parsed = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(yaml).ok()?;
+    let host = parsed.get(serde_yaml_ng::Value::String("github.com".into()))?;
+    if let Some(t) = yaml_text(host.get("oauth_token")) {
+        return Some(t);
+    }
+    let user = yaml_text(host.get("user"))?;
+    let entry = host.get("users")?.get(serde_yaml_ng::Value::String(user))?;
+    if let Some(t) = yaml_text(entry.get("oauth_token")) {
+        return Some(t);
+    }
+    refreshable_access_token(entry, now)
+}
+
+/// The `access_token` of a `refreshable_oauth_token`, only while it has
+/// not expired. The refresh token is never read out for use.
+fn refreshable_access_token(entry: &serde_yaml_ng::Value, now: OffsetDateTime) -> Option<String> {
+    let rec = entry.get("refreshable_oauth_token")?;
+    let token = yaml_text(rec.get("access_token"))?;
+    if let Some(expires) = rec
+        .get("expires_at")
+        .and_then(serde_yaml_ng::Value::as_str)
+        .and_then(|s| OffsetDateTime::parse(s.trim(), &Rfc3339).ok())
+    {
+        if expires <= now {
+            return None;
         }
     }
-    None
+    Some(token)
+}
+
+fn yaml_text(v: Option<&serde_yaml_ng::Value>) -> Option<String> {
+    v.and_then(serde_yaml_ng::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn user_reading(v: &Value, now: OffsetDateTime) -> Option<Value> {
@@ -331,8 +346,37 @@ mod tests {
         assert_eq!(p["quotaSemantics"]["status"], "unknown");
 
         let yaml = "ghe.io:\n    oauth_token: other\ngithub.com:\n    users:\n        me:\n            oauth_token: deep\n    oauth_token: gho_x\n    user: me\n";
-        assert_eq!(hosts_token(yaml), Some("gho_x".into()));
-        assert_eq!(hosts_token("github.com:\n    user: me\n"), None);
+        let now = OffsetDateTime::now_utc();
+        assert_eq!(hosts_token(yaml, now), Some("gho_x".into()));
+        // Active user's per-user token, and a refreshable access token
+        // that has not expired; other users' tokens do not count.
+        assert_eq!(
+            hosts_token(
+                "github.com:\n    user: me\n    users:\n        me:\n            oauth_token: deep\n",
+                now
+            ),
+            Some("deep".into())
+        );
+        let refreshable = |expires_at: &str| {
+            format!(
+                "github.com:\n    user: me\n    users:\n        me:\n            refreshable_oauth_token:\n                access_token: access-made-up\n                refresh_token: refresh-made-up\n                expires_at: {expires_at}\n"
+            )
+        };
+        assert_eq!(
+            hosts_token(&refreshable("2099-01-01T00:00:00Z"), now),
+            Some("access-made-up".into())
+        );
+        assert_eq!(hosts_token(&refreshable("2000-01-01T00:00:00Z"), now), None);
+        // Only another user has a refreshable token.
+        assert_eq!(
+            hosts_token(
+                "github.com:\n    user: me\n    users:\n        other:\n            refreshable_oauth_token:\n                access_token: access-made-up\n                refresh_token: refresh-made-up\n                expires_at: 2099-01-01T00:00:00Z\n        me:\n",
+                now
+            ),
+            None
+        );
+        assert_eq!(hosts_token("github.com:\n    user: me\n", now), None);
+        assert_eq!(hosts_token("not: [valid", now), None);
     }
 
     #[tokio::test]

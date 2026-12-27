@@ -1,4 +1,4 @@
-// The welcome in a new project's empty coordinator conversation: whether this Mac and the
+// The welcome in a new project's empty coordinator conversation: whether Quark and the
 // project are ready, what the coordinator has to work with (repositories, folder, issues), and
 // first messages to send. It goes away once the conversation has its first turn.
 import { useEffect, useState } from "react";
@@ -8,7 +8,7 @@ import { useLabels } from "../persona";
 import { addProject, setIssueSeed, loadAccounts, loadBeads, useStore } from "../store";
 import { cloud, cloudControl, consoleUrl, onCluster } from "../cloud";
 import { Button, ButtonLink, CoordinatorMark, Kbd, ProjectLabel, cx } from "../ui";
-import { MOD } from "../shell/Dock";
+import { MOD, SHIFT } from "../shell/askContext";
 import { Icon } from "./transcript/Icon";
 import { errText } from "../util";
 
@@ -158,11 +158,11 @@ export function Welcome({ project, onSuggest }: { project: Project; onSuggest: (
             On your team's Quark Cluster, which keeps working after you close this tab.
           </Step>
         )}
-        {!cluster && <Step testid="welcome-setup" title="Set up this Mac"
+        {!cluster && <Step testid="welcome-setup" title="Tools and sign-ins"
           state={!setup ? "todo" : missing.length ? (setup.ready ? "done" : "waiting") : "done"}
           action={setup && missing.length > 0 ? <ButtonLink kind="secondary" href={href({ name: "setup" })}>Open Setup</ButtonLink> : undefined}>
-          {!setup ? "Checking tools and sign-ins…"
-            : !missing.length ? "Tools and sign-ins are in place."
+          {!setup ? "Checking…"
+            : !missing.length ? "Everything Quark needs is in place."
             : `${missing.length} ${missing.length === 1 ? "thing" : "things"} to look at: ${missing.map((c) => c.title).join(", ")}.`}
         </Step>}
 
@@ -232,6 +232,7 @@ export function Welcome({ project, onSuggest }: { project: Project; onSuggest: (
       <footer className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line pt-3 text-s text-faint">
         <span className="inline-flex items-center gap-1.5"><Kbd keys={`${MOD}J`} /> next thing that needs you</span>
         <span className="inline-flex items-center gap-1.5"><Kbd keys={`${MOD}P`} /> go anywhere</span>
+        <span className="inline-flex items-center gap-1.5"><Kbd keys={`${SHIFT}K`} /> ask on the side</span>
         <span className="inline-flex items-center gap-1.5"><Kbd keys="/" /> commands like /status</span>
       </footer>
     </section>

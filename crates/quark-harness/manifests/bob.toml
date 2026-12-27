@@ -60,6 +60,14 @@ summary = "Bob hooks (SessionStart, UserPromptSubmit, Stop)"
 # steer, Tab to queue)"), so this only says Bob has started, not that it
 # is idle.
 idle_patterns = ["❯"]
+# What Bob prints when a turn dies on something that passes by itself (2.1).
+# Its catch-all "Request Failed" is left out.
+stall_patterns = [
+  "Unable to connect to Bob's backend service",
+  "Bob's backend service is experiencing issues",
+  "Too many requests. Please wait a moment",
+  "Error finishing the response from Bob's backend",
+]
 
 [keys]
 interrupt = ["Escape"]

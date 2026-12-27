@@ -102,13 +102,17 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         fitHostedRows(menu)
     }
 
-    /// Each Quark Cluster signed in from the desktop app, with what waits on you
-    /// there. Clicking one opens the app on it in a window of its own.
+    /// Each Quark Cluster and each Quark at another address added in the desktop app, with what
+    /// waits on you there. Clicking one opens the app on it in a window of its own.
     private func addOtherConnections() {
-        let all = remotes.summaries
+        addConnections("Quark Cloud", remotes.summaries.filter { !$0.isDirect })
+        addConnections("Other addresses", remotes.summaries.filter(\.isDirect))
+    }
+
+    private func addConnections(_ title: String, _ all: [RemoteConnections.Summary]) {
         guard !all.isEmpty else { return }
         menu.addItem(.separator())
-        menu.addItem(.sectionHeader(title: "Quark Cloud"))
+        menu.addItem(.sectionHeader(title: title))
         for r in all {
             let (detail, dot): (String, NSColor) = {
                 switch r.state {
@@ -151,7 +155,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                 e.actor.label,
                 e.atDate.map { ago($0, now: store.now) },
             ].compactMap { $0 }.joined(separator: " · ")
-            menu.addItem(action(twoLine(e.text, detail, dot: e.status.nsColor)) { Opener.open(DeskLink(e)) })
+            menu.addItem(action(twoLine(e.text, detail, dot: e.status.platformColor)) { Opener.open(DeskLink(e)) })
         }
     }
 
@@ -189,7 +193,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     private func projectItem(_ p: ProjectSummary) -> NSMenuItem {
-        let mi = action(twoLine(p.name, p.line(), dot: p.tone.nsColor)) { Opener.open(.project(p.id)) }
+        let mi = action(twoLine(p.name, p.line(), dot: p.tone.platformColor)) { Opener.open(.project(p.id)) }
         mi.submenu = projectMenu(p)
         return mi
     }
@@ -211,7 +215,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         sub.addItem(.sectionHeader(title: p.workers.isEmpty ? "No workers" : "Workers"))
         for w in p.workers {
             let detail = [w.tone.label, w.note, w.harness.map(store.harnessName)].compactMap { $0 }.joined(separator: " · ")
-            sub.addItem(action(twoLine(w.title, detail, dot: w.tone.nsColor)) { Opener.open(.worker(w.id)) })
+            sub.addItem(action(twoLine(w.title, detail, dot: w.tone.platformColor)) { Opener.open(.worker(w.id)) })
         }
         return sub
     }

@@ -10,6 +10,7 @@ use quark_systems::{Issue, IssueDetail, IssueLinkKind, IssuePatch, IssueRef, New
 
 use crate::cross_links;
 use crate::issues::{create_one, IssueError, Issues};
+use crate::link_prompt;
 
 /// Most issues `issues` lists in one answer.
 const MAX_LISTED: usize = 200;
@@ -26,16 +27,21 @@ fn core(e: IssueError) -> CoreError {
 pub async fn run(issues: &Issues, project_id: &str, call: &ToolCall) -> Option<Result<String>> {
     let provider = issues.provider(project_id);
     let out = match call {
-        ToolCall::Issues { filter, q } => provider
-            .list()
-            .await
-            .map(|all| list(&all, filter.as_deref().unwrap_or("ready"), q.as_deref()))
-            .map_err(core),
-        ToolCall::Issue { id } => provider
-            .get(id.trim())
-            .await
-            .map(|d| detail(&d) + &across(issues, project_id, id.trim()))
-            .map_err(core),
+        ToolCall::Issues { filter, q, project } => {
+            let provider = match project {
+                Some(who) => match link_prompt::in_group(issues.store(), project_id, who) {
+                    Ok(p) => issues.provider(&p.id),
+                    Err(e) => return Some(Err(core(e))),
+                },
+                None => provider,
+            };
+            provider
+                .list()
+                .await
+                .map(|all| list(&all, filter.as_deref().unwrap_or("ready"), q.as_deref()))
+                .map_err(core)
+        }
+        ToolCall::Issue { id } => read(issues, project_id, id.trim()).await.map_err(core),
         ToolCall::CreateIssue {
             title,
             description,
@@ -71,6 +77,8 @@ pub async fn run(issues: &Issues, project_id: &str, call: &ToolCall) -> Option<R
                             Err(e) => out.push_str(&format!(" It was not linked to {b}: {e}")),
                         }
                     }
+                    let text = format!("{title}\n{}", new.description);
+                    out.push_str(&link_prompt::for_issue(issues, project_id, &id, &text).await);
                     Ok(out)
                 }
             }
@@ -104,6 +112,26 @@ pub async fn run(issues: &Issues, project_id: &str, call: &ToolCall) -> Option<R
         _ => return None,
     };
     Some(out)
+}
+
+/// The `issue` answer: one of this Project's, or `<project>:<issue>` in
+/// another of its group.
+async fn read(
+    issues: &Issues,
+    project_id: &str,
+    id: &str,
+) -> std::result::Result<String, IssueError> {
+    if let Some((who, issue)) = id.split_once(':') {
+        let other = link_prompt::in_group(issues.store(), project_id, who)?;
+        let d = issues.provider(&other.id).get(issue.trim()).await?;
+        return Ok(detail(&d) + &across(issues, &other.id, issue.trim()));
+    }
+    let d = issues.provider(project_id).get(id).await?;
+    let mut out = detail(&d) + &across(issues, project_id, id);
+    if d.issue.status != "closed" {
+        out.push_str(&link_prompt::for_issue(issues, project_id, id, &detail(&d)).await);
+    }
+    Ok(out)
 }
 
 async fn update(
@@ -171,7 +199,17 @@ async fn update(
             did.push("updated it".into());
         }
     }
-    Ok(format!("{id}: {}.", did.join(", ")))
+    let mut out = format!("{id}: {}.", did.join(", "));
+    if patch.close.is_none() {
+        let text = [&patch.title, &patch.description, &patch.comment]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        out.push_str(&link_prompt::for_issue(issues, project_id, id, &text).await);
+    }
+    Ok(out)
 }
 
 /// `id`'s links to issues in other Projects, for `issue`: what it waits

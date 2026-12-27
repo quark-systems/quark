@@ -17,6 +17,8 @@ import (
 	"time"
 
 	ateapi "go.ate.dev/substrate/api/ateapi/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // actorWaker is the part of the ATE API the gateway needs to wake a workspace (ateProvisioner).
@@ -30,6 +32,7 @@ const (
 	stateWait   = 5 * time.Second  // a slow ATE API falls back to the old path (the router resumes on its own)
 	wakeTimeout = 3 * time.Minute  // one resume attempt; the page's next reload starts another
 	wakeBackoff = 5 * time.Second  // after a failed attempt (e.g. the pool is full), before the next one
+	crashNote   = 2 * time.Minute  // the keeper restarts a crashed Cluster within seconds; past this, say it crashed
 	wakeRetry   = "3"              // seconds, in Retry-After and the page's refresh
 )
 
@@ -39,6 +42,9 @@ type wake struct {
 	err            error
 	failingSince   time.Time // when the run of failed wakes this one belongs to began; zero while none failed
 }
+
+// errCrashed is what an open tab is told about a Cluster whose restart is waiting (keeper.go restartDelays).
+var errCrashed = errors.New("it stopped unexpectedly and restarts by itself; reload to try now")
 
 // bareUpstream: the router or Quark answered 502/503/504 with no body, which a browser shows as a blank error page.
 type bareUpstream struct{ code int }
@@ -55,7 +61,7 @@ func (g *gateway) awake(ctx context.Context, ref actorRef) (bool, wake) {
 }
 
 // check is awake with a choice: mayWake false leaves a suspended actor asleep and reports asleep instead (a Cluster's
-// open tab, clusters.go). One state lookup either way.
+// open tab, clusters.go), and a crashed one to the keeper. One state lookup either way.
 func (g *gateway) check(ctx context.Context, ref actorRef, mayWake bool) (ok, asleep bool, w wake) {
 	if g.waker == nil {
 		return true, false, wake{}
@@ -82,7 +88,21 @@ func (g *gateway) check(ctx context.Context, ref actorRef, mayWake bool) (ok, as
 		delete(g.wakes, ref)
 		return true, false, wake{}
 	case ateapi.ActorState_ACTOR_STATE_CRASHED:
-		return true, false, wake{} // the dialer reverts it to its last snapshot, then the router resumes it
+		if mayWake {
+			return true, false, wake{} // the dialer reverts it to its last snapshot, then the router resumes it
+		}
+		// A Cluster's open tab waits for the keeper (keeper.go): its polls would restart a crashing core without end.
+		// ended lets the first poll that finds it SUSPENDED resume it, should the keeper's resume have failed.
+		w, seen := g.wakes[ref]
+		if !seen {
+			w.started = now
+		}
+		w.ended = now
+		if now.Sub(w.started) >= crashNote {
+			w.err = errCrashed
+		}
+		g.wakes[ref] = w
+		return false, false, w
 	case ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_SUSPENDING:
 		if _, waking := g.wakes[ref]; !mayWake && !waking {
 			return false, true, wake{}
@@ -117,11 +137,24 @@ func (g *gateway) resume(ref actorRef) {
 			since = start
 		}
 		g.wakes[ref] = wake{started: start, ended: time.Now(), err: err, failingSince: since}
+		if dp, ok := dataPlaneOf(ref); ok && g.retryWake != nil && status.Code(err) == codes.ResourceExhausted {
+			go g.keepWaking(dp)
+		}
 		return
 	}
 	slog.Info("wake", "actor", ref.atespace+"/"+ref.name, "took", time.Since(start).Round(time.Millisecond))
 	delete(g.wakes, ref)
 	g.running[ref] = time.Now().Add(runningTTL)
+}
+
+// keepWaking hands a core that found no room to the idle controller, which tries each minute for an hour (idle.go
+// wakeGiveUp): whoever asked may have closed the tab before a machine was added.
+func (g *gateway) keepWaking(dp string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := g.retryWake(ctx, dp, time.Now()); err != nil {
+		slog.Warn("wake: keep trying", "dp", dp, "err", err)
+	}
 }
 
 // forgetOnSuspend is the idle controller's actors: after it suspends one, the next request checks the state again

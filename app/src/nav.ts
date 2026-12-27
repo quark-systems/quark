@@ -20,21 +20,26 @@ export const ROUTES = {
   dispatch: "p/:project/dispatch", // an older link to Settings › Dispatch
   overview: "p/:project/overview", // the Project dashboard's Overview tab: live status and what changed since you last looked
   settings: "p/:project/settings/:group?/:setting?", // Settings: one group of settings (General first), optionally with one setting outlined
+  split: "p/:project/split", // the plan to split the project into teams: review it, apply it, undo it
+  transfer: "p/:project/transfer", // the plan to hand work to another project, or to merge this one into it: review it, apply it, undo it
   metrics: "p/:project/metrics", // the Project dashboard's Metrics tab: how the work has gone
   automation: "p/:project/automation", // an older link to Settings › Notifications
   task: "t/:id", // one worker, open in its project's Agents tab
-  inbox: "inbox/:id?", // decisions inbox, optionally with one decision selected
+  inbox: "inbox/:id?", // the inbox: what needs you, what runs, what failed or finished; with a decision, the decision log with it open
+  decisionlog: "decisions", // every project's decision log
   prs: "prs", // PR center
   libraries: "library", // the All projects library: every Project's artifacts, searchable
   pr: "pr/:id", // one pull request: checks, reviews, diff
   accounts: "accounts", // harness accounts, pools and quota
   defaults: "dispatch", // Dispatch in the app menu: the app-wide dispatch rules every project follows until it has its own
+  connections: "connections/:id?", // Connections: every Quark this app can show, optionally with one's details open
   hosts: "hosts", // every host: health, telemetry, what runs there, worktree pools
   updates: "updates/:action?", // Quark updates: what's available, install, roll back, settings; `check` checks on open
   setup: "setup", // what this machine still needs before Quark can run a project, with fixes
   about: "about", // which Quark this is: the app, quarkd and Quark Cloud versions, and what changed since the release
   privacy: "privacy", // how much Quark shares (telemetry), and the events it recorded
   catalogue: "catalogue", // the component catalogue: every shared UI part with when to use it
+  notfound: "notfound", // no page for this address: say so, with a way back
 } as const;
 
 type Param<S> = S extends `:${infer P}?` ? { [K in P]?: string } : S extends `:${infer P}` ? { [K in P]: string } : unknown;
@@ -66,14 +71,16 @@ function match(name: RouteName, parts: string[]): Route | null {
 export function parseRoute(hash: string): Route {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
   // The most specific pattern wins, so `p/x/memory` is memory, not project.
-  let best: Route = { name: "projects" }, bestLen = 0;
+  let best: Route | null = null, bestLen = 0;
   for (const name of Object.keys(ROUTES) as RouteName[]) {
     const len = segments(ROUTES[name]).length;
     if (len <= bestLen) continue;
     const r = match(name, parts);
     if (r) { best = r; bestLen = len; }
   }
-  return best;
+  // No address is All projects; an address with no page is not found, so a
+  // mistyped or stale link says so instead of opening the wrong page.
+  return best ?? (parts.length ? { name: "notfound" } : { name: "projects" });
 }
 
 export function href(r: Route): string {

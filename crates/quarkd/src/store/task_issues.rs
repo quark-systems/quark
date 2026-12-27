@@ -21,6 +21,8 @@ pub struct TaskIssueLink {
     /// The task's state; `None` until the board shows the task.
     pub task_state: Option<TaskState>,
     pub task_title: Option<String>,
+    /// The task's id on the board.
+    pub task_id: Option<String>,
     /// Every pull request the task opened, comma-separated in the order
     /// reported (a stack's bottom one first).
     pub pull_request_url: Option<String>,
@@ -60,7 +62,8 @@ impl Store {
                 "SELECT ti.engine_id, ti.issue_id, ti.state, t.state, t.title,
                      COALESCE((SELECT group_concat(url, ', ') FROM (
                          SELECT url FROM task_pull_requests WHERE task_id = t.id
-                         ORDER BY created_at, rowid)), t.pull_request_url)
+                         ORDER BY created_at, rowid)), t.pull_request_url),
+                     t.id
                  FROM task_issues ti
                  LEFT JOIN tasks t ON t.project_id = ti.project_id AND t.engine_id = ti.engine_id
                  WHERE ti.project_id = ?1 AND ti.state IN ('linked', 'claimed')
@@ -74,6 +77,7 @@ impl Store {
                     task_state: r.get::<_, Option<String>>(3)?.map(|s| TaskState::parse(&s)),
                     task_title: r.get(4)?,
                     pull_request_url: r.get(5)?,
+                    task_id: r.get(6)?,
                 })
             })?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)

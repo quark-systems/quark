@@ -82,6 +82,19 @@ string_id!(
     TaskId
 );
 
+impl TaskId {
+    /// Begins the id of every review task: a worker the review loop starts
+    /// to read another task's pull request. An id made from a title never
+    /// holds a dot.
+    pub const REVIEW: &'static str = "review.";
+
+    /// Whether this is a review task. It delivers findings to the review
+    /// loop, never a pull request, and asks no one anything.
+    pub fn is_review(&self) -> bool {
+        self.0.starts_with(Self::REVIEW)
+    }
+}
+
 impl ProjectId {
     /// The project of events about the engine itself rather than one
     /// Project, such as slice mode changes.

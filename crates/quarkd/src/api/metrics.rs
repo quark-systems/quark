@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use quark_core::{EventLog, Seq};
-use quark_systems::{AccountUse, ErrorBody, ProjectMetrics};
+use quark_systems::{AccountUse, ErrorBody, ProjectMetrics, TaskCost, TaskSpend};
 use serde::Deserialize;
 use time::OffsetDateTime;
 use utoipa::IntoParams;
@@ -16,6 +16,9 @@ use crate::metrics;
 
 /// Events read from the log per page.
 const PAGE: usize = 2000;
+
+/// The most tasks `spend.by_task` lists.
+const TOP_TASKS: usize = 20;
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -79,6 +82,22 @@ pub async fn get(
         q.days.unwrap_or(metrics::DEFAULT_DAYS),
     );
 
+    // Spend is folded under the engine's task ids; answer with ours.
+    let pid = project.id.clone();
+    let named = db(&state, move |s| s.tasks_by_engine_id(&pid)).await?;
+    m.spend.by_task = std::mem::take(&mut m.spend.by_task)
+        .into_iter()
+        .filter_map(|t| {
+            let (task_id, title) = named.get(&t.task_id)?.clone();
+            Some(TaskSpend {
+                task_id,
+                title,
+                ..t
+            })
+        })
+        .take(TOP_TASKS)
+        .collect();
+
     // Accounts the Project's tasks ran under, or moved to on a failover.
     let mut used: BTreeMap<String, u32> = BTreeMap::new();
     for t in &tasks {
@@ -107,14 +126,59 @@ pub async fn get(
     Ok(Json(m))
 }
 
+/// What a task's workers cost, turn by turn, by model and kind of token.
+///
+/// Read from the agents' own session logs, so a turn shows once it has
+/// ended (or its log has gone quiet for two minutes). `steps` is empty when
+/// none was read, or the agent records no usage.
+#[utoipa::path(
+    get,
+    path = "/v1/tasks/{id}/cost",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task id")),
+    responses(
+        (status = 200, body = TaskCost),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn task_cost(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<TaskCost>, ApiError> {
+    let t = db(&state, move |s| s.task_target(&id)).await?;
+    let events = state
+        .events
+        .of_task(&t.project_id, &t.engine_id, crate::usage::KIND)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    // Only names the turns: a task the engine no longer knows still has costs.
+    let messages = match t.workspace_path {
+        Some(root) if !events.is_empty() => {
+            let ws = crate::engine::WorkspaceRef {
+                project_id: t.project_id,
+                root: root.into(),
+            };
+            state
+                .engine
+                .messages(&ws, &t.engine_id)
+                .await
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    Ok(Json(crate::task_cost::fold(&events, &messages)))
+}
+
 /// This module's endpoints, merged into the served document by
 /// [`super::ApiDoc`].
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(get))]
+#[openapi(paths(get, task_cost))]
 pub(super) struct Api;
 
 /// This module's routes, merged into the `/v1` router.
 pub(super) fn router() -> axum::Router<AppState> {
     use axum::routing::get;
-    axum::Router::new().route("/v1/projects/{id}/metrics", get(self::get))
+    axum::Router::new()
+        .route("/v1/projects/{id}/metrics", get(self::get))
+        .route("/v1/tasks/{id}/cost", get(task_cost))
 }

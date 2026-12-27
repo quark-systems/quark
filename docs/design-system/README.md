@@ -99,17 +99,27 @@ A project's **Settings** is one page of seven groups, in the order a project is 
 A **side chat** is a separate conversation with the coordinator about one thing: a decision, issue, worker, PR, artifact, or nothing in particular. It never enters or interrupts the main coordinator conversation. Call it a "side chat", never a "thread", "fork" or "DM".
 
 - **Three lanes.** The main coordinator is for directing work, side chats are for discussing, and the inbox is for things to keep in mind. Every input in the app belongs to one lane; a screen never opens a second main chat.
-- **Starting.** `DiscussButton` on the object ("Discuss"), or the `side-chat` item in the new-tab menu. The chat opens as a closable project panel tab, anchored by an `ObjectRef` of the object it is about.
+- **Starting.** `DiscussButton` on the object ("Discuss"), the dock, or the quick ask (⌘⇧K) on any screen. The dock and the quick ask answer over the screen, in a dialog holding the same side chat view; from anywhere else the chat opens as a closable project panel tab, anchored by an `ObjectRef` of the object it is about.
 - **Finding.** The Chats list is `ChatRow`s: title, anchor, last line, `StatePill`, age.
 - **Answers** are `CitedAnswer`s: numbered `Cite` chips point at the sources (files, PRs, memories, decisions) listed under the answer, then follow-up chips. A side chat reads and suggests only; any action is a `SuggestionCard` the person confirms.
 - **Handing back** is a `BriefCard`, never the transcript. It has Ask, Because, Still open and Sources, and is sent one way, picked in a `Select` beside Send (never tabs, since the fields are the same for each): **Do this** (queued for the coordinator's next turn), **For context** (coordinator inbox), **Remember** (project memory), **Needs a decision** (a decision with options). While the side chat writes it, the card shows at once, pending, with a Drafting pill; the person edits it before it goes. **Send update** sends only what changed since the last brief.
 - **While it waits**, a brief queued for a busy coordinator shows as a `QueuedNote` above the main composer, with Edit and Withdraw.
 - **Status comes back** as a `Trail` of `StepRow`s on the brief and in the side chat: queued, picked up, worker started, PR opened, done.
-- Typing `@` in the main composer offers side chats; picking one attaches its latest brief as an `ObjectRef` of kind `side-chat`.
+- Typing `@` in the main composer offers side chats, then workers and issues, which it only names. Picking a side chat attaches its latest brief above the text: one sent before as a single line, a new one as an editable `BriefCard`, pending while it is drafted. In the conversation the message shows with the `BriefCard` under it.
 
 **State.** Every state has a shape and a word, so color is never the only signal: busy is a dot, needs you a diamond, warning a yellow triangle, done a ring, queued a dashed ring, failed a square, idle a flat dot. Use `StatePill` (or `StateShape` alone in tight rows).
 
 **Comment threads follow this design.** A comment thread on an artifact is a side chat anchored to the quoted words or a pinned element: the same `CitedAnswer` replies, `StatePill` states and `StepRow` trail. Unlike a side chat it acts: Quark answers every comment at once and makes the change as a new version that paints in place, so there is no brief and no recipient to choose. Threads sit in the artifact's margin (`CommentThread`, `ThreadCard`, `CommentPin`), level with their spots; see `components/CommentThread`.
+
+## Agent work
+
+What agents did, are doing and need, told the same way everywhere.
+
+- **Inbox.** Three `Lane`s: Needs you, Running, Failed and done. Every `LaneCard` can be settled in place. Only what waits on a person or went wrong is tinted.
+- **Recap.** What happened while you were away: a one-line count, an `EventSpark` of the time away, then the same lanes. It shows once, and only when something happened.
+- **Steering.** A message to a busy worker waits above its composer as a `QueuedNote` that says what it waits for, with Cancel to take it back. ⌘↩ sends without waiting. How far the last message came shows in one line, and opens to a `Trail` of `StepRow`s: sent, read, answered.
+- **Queue.** What waits for a worker and why, in words ("this Project already runs 3 of its 3 workers"). A `SlotTrack` per account shows who runs where, and an `EventSpark` shows how the line grew.
+- **Cost.** A waterfall of `CostBar`s under one `CostKey`: each step is what a message cost, and it starts where the last one ended. Cost is never green or red. An unpriced model says so; it is never shown as $0.
 
 ## Dispatch rules
 
@@ -130,6 +140,7 @@ An instance admin (a deployment admin) can change things that cover **every org*
 - **Saying it in words.** Every instance page starts with a `ScopeStrip`: "Instance admin. What you see and change here covers every org on <host>."
 - **Numbers.** Headline numbers are `StatTile`s; a tile at a threshold gets `level` warn or crit. Resource use is a `Meter` with the percentage written beside it, yellow at 80, red at 90; unknown is "—", never 0.
 - **Where things run.** The fleet is a tree table (`TreeCell`: org → Project → worker host) or a grid of `NodeCard`s. A node's memory is a `StackBar` split by org with a `GroupChip` legend; the same org keeps its color everywhere. History is a `LineChart` with the alarm threshold dashed.
+- **One runtime, live.** A runtime's page has a Tree and a Map. The map is a `HostColumn` for the runtime and each worker host, a `WorkerChip` for each coordinator and worker, colored by project, and `MapLinks` from a project's coordinator to its workers. The tree says the same in rows, so nothing is told by color or a line alone.
 - **Alarms.** `AlarmRow`s in three sections: **Needs you** (only the instance admin can fix it), **Repairing by itself** (who was told, when it escalates), **Repaired**. `StatePill` gains `warn`, a yellow triangle, for "watching". Repairs are automatic and go to the task owner first, then the org admin, then the instance admin, so alarms carry no repair buttons; their actions are snooze, stop new wakes on a node, and links out.
 - **Org privacy.** Instance admins see org and Project names, states and resource use, never content.
 

@@ -110,14 +110,19 @@ func routerDialerFromEnv(resumeWait time.Duration) *routerDialer {
 }
 
 func main() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
-	if len(os.Args) > 1 { // the same image runs the SSH gateway (ssh_gateway.go)
+	slog.SetDefault(slog.New(slog.NewJSONHandler(redactedLog(os.Stdout), nil)))
+	if len(os.Args) > 1 { // the same image runs the SSH gateway (ssh_gateway.go), the autoscaler and the disks
 		err := fmt.Errorf("unknown command %q", os.Args[1])
-		if os.Args[1] == "ssh" {
+		switch os.Args[1] {
+		case "ssh":
 			err = sshMain()
+		case "autoscale": // autoscale.go
+			err = autoscaleMain()
+		case "disks": // disks.go
+			err = disksMain()
 		}
 		if err != nil {
-			slog.Error("ssh gateway", "err", err)
+			slog.Error(os.Args[1], "err", err)
 			os.Exit(2)
 		}
 		return
@@ -150,7 +155,14 @@ func main() {
 		os.Exit(1)
 	}
 	reg := &ddbRegistry{ddb: dynamodb.NewFromConfig(cfg), users: users, reqs: reqs, limit: limit, now: time.Now, requestLogDays: 90}
+	diskGiB, err1 := strconv.ParseInt(env("WORKER_HOST_DISK_GIB", "0"), 10, 64)
+	diskParameters, err2 := parseDiskParameters(os.Getenv("WORKER_HOST_DISK_PARAMETERS"))
+	if err := errors.Join(err1, err2); err != nil || diskGiB < 0 {
+		slog.Error("WORKER_HOST_DISK_GIB is a number of GiB (0: none) and WORKER_HOST_DISK_PARAMETERS k=v,k=v", "err", err)
+		os.Exit(2)
+	}
 	prov := &ateProvisioner{
+		disks:       workerDisks{gib: diskGiB, parameters: diskParameters},
 		addr:        env("ATE_API_ADDR", "api.ate-system.svc:443"),
 		serverName:  env("ATE_API_SERVER_NAME", "api.ate-system.svc"),
 		caFile:      env("ATE_API_CA", d.caFile), // same servicedns signer as the router
@@ -285,12 +297,21 @@ func main() {
 	if g.sshKeys != nil && g.sshMode != sshDisabled {
 		ctl.onAwake = g.pushSSHKeysOnWake
 	}
+	// Before anything resumes an actor.
+	var room *capacity
+	if tok := os.Getenv("CAPACITY_API_TOKEN"); tok != "" {
+		room = &capacity{token: tok, actors: prov, store: &ddbWaiting{ddb: dynamodb.NewFromConfig(cfg), table: users}, now: time.Now}
+		prov.noRoom = room.refused
+	}
 	ctlDone := make(chan struct{})
 	go func() { defer close(ctlDone); ctl.run(ctx) }()
 
 	// Quark Clusters (clusters.go): Quark Cloud's API and people's /dp/<id>/ requests, on a listener of its own that
 	// oauth2-proxy's headers never reach.
 	var clusterSrv *http.Server
+	keeperDone := make(chan struct{})
+	close(keeperDone)
+	stateDone := keeperDone
 	if tok := os.Getenv("CLUSTER_API_TOKEN"); tok != "" {
 		k := os.Getenv("CLUSTER_KMS_KEY")
 		if k == "" {
@@ -323,10 +344,47 @@ func main() {
 			slog.Error("CLUSTER_WORKER_HOSTS is 0 to 8 and CLUSTER_WORKER_IDLE_MINUTES a number of minutes", "err", err)
 			os.Exit(2)
 		}
-		cl.workers = &clusterWorkers{actors: prov, links: map[actorRef]*workerLink{}, hosts: hosts, idleMinutes: idle,
+		cl.workers = &clusterWorkers{actors: prov, links: map[actorRef]*workerLink{}, hosts: hosts, idleMinutes: idle, disks: prov.disks.gib > 0,
 			bridge: func(ctx context.Context, ref actorRef, port int) (io.ReadWriteCloser, error) {
 				return dialBridgePort(ctx, d, ref, pairPort, port)
 			}}
+		cl.nodes = newNodeHolds(&ddbNodeHolds{ddb: ddb, table: users}, prov)
+		if g.resources != nil {
+			cl.nodes.ready = g.resources.nodeReady
+		}
+		go cl.nodes.run(ctx)
+		g.retryWake = idleStore.RetryWake
+		cl.capacity = room
+		var snaps snapshotConfig
+		snaps.every, err1 = time.ParseDuration(env("CLUSTER_SNAPSHOT_EVERY", "4h"))
+		snaps.force, err2 = time.ParseDuration(env("CLUSTER_SNAPSHOT_FORCE_AFTER", "4h"))
+		if err := errors.Join(err1, err2); err != nil || snaps.every < 0 || snaps.force < 0 {
+			slog.Error("CLUSTER_SNAPSHOT_EVERY and CLUSTER_SNAPSHOT_FORCE_AFTER are durations", "err", err)
+			os.Exit(2)
+		}
+		if cl.maxGiB, err = strconv.ParseInt(env("CLUSTER_CORE_MEMORY_MAX_GIB", "64"), 10, 64); err != nil || cl.maxGiB < 0 {
+			slog.Error("CLUSTER_CORE_MEMORY_MAX_GIB is a number of GiB", "err", err)
+			os.Exit(2)
+		}
+		cl.memory = &ddbCoreMemory{ddb: ddb, table: users}
+		cl.pauses = &ddbPauses{ddb: ddb, table: users}
+		keep := &keeper{store: &ddbKeeperStore{ddbIdleStore{ddb: ddb, users: users, leaseKey: keeperLeaseKey, now: time.Now}},
+			actors: keptActors{prov, g}, busy: cl.isUpgrading, log: g.log, holder: host, now: time.Now, pause: 5 * time.Second, settle: pauseSettle,
+			snapshots: snaps, spawn: func(f func()) { go f() },
+			settings: func(ctx context.Context, dp string) error { return cl.pushSettings(ctx, dp, "") }}
+		if bucket := os.Getenv("STATE_BUCKET"); bucket != "" {
+			sc := newStateCopies(newS3StateStore(cfg, bucket), prov,
+				&ddbIdleStore{ddb: ddb, users: users, leaseKey: stateLeaseKey, now: time.Now})
+			sc.busy, sc.log, sc.holder = cl.isUpgrading, g.log, host
+			sc.restored = func(ctx context.Context, dp string) error {
+				return handSettings(ctx, dp, keep.settings, keep.pause)
+			}
+			cl.state = sc
+			stateDone = make(chan struct{})
+			go func() { defer close(stateDone); sc.run(ctx) }()
+		}
+		keeperDone = make(chan struct{})
+		go func() { defer close(keeperDone); keep.run(ctx) }()
 		clusterSrv = &http.Server{Addr: env("CLUSTER_LISTEN_ADDR", ":8090"), Handler: cl, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 		go func() {
 			if err := clusterSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
@@ -345,10 +403,14 @@ func main() {
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT)
 		<-ch
-		stop() // the idle controller: it releases its lease, so the other replica takes over at its next tick
-		select {
-		case <-ctlDone:
-		case <-time.After(5 * time.Second):
+		stop() // the idle controller and the keeper: they release their leases, so the other replica takes over at its next tick
+		grace := time.After(5 * time.Second)
+		for _, done := range []chan struct{}{ctlDone, keeperDone, stateDone} {
+			select {
+			case <-done:
+			case <-grace:
+				grace = time.After(0)
+			}
 		}
 		// Shutdown does not wait for upgraded (WebSocket) connections; clients reconnect to the other replica.
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

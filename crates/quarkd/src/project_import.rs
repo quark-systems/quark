@@ -17,9 +17,11 @@ use std::process::Command;
 
 use quark_systems::{
     BundleManifest, BundleProject, BundleTarget, Decision, MemoryProposal, BUNDLE_FORMAT,
+    GROUP_FORMAT,
 };
 
 use crate::project_export::{hash_tree, MANIFEST, TARGETS_DIR};
+use crate::store::BookEntry;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {
@@ -84,9 +86,10 @@ pub fn unpack(bundle: &Path, root: &Path) -> Result<BundleManifest, ImportError>
 /// Checks the manifest's format, that its target directories are plain
 /// names, and that each holds exactly the files it lists, unchanged.
 pub fn verify(root: &Path, m: &BundleManifest) -> Result<(), ImportError> {
-    if m.format != BUNDLE_FORMAT {
+    let group = m.format == GROUP_FORMAT;
+    if m.format != BUNDLE_FORMAT && !group {
         return Err(invalid(format!(
-            "format {:?}; this Quark reads {BUNDLE_FORMAT}",
+            "format {:?}; this Quark reads {BUNDLE_FORMAT} and {GROUP_FORMAT}",
             m.format
         )));
     }
@@ -94,7 +97,14 @@ pub fn verify(root: &Path, m: &BundleManifest) -> Result<(), ImportError> {
         return Err(invalid("the manifest lists no targets"));
     }
     let mut dirs = BTreeSet::new();
+    let mut ids = BTreeSet::new();
     for t in &m.targets {
+        // The id names files here, so it must look like one of Quark's.
+        match &t.project_id {
+            Some(id) if group && project_id(id) && ids.insert(id.as_str()) => {}
+            None if !group => {}
+            id => return Err(invalid(format!("{}: Project id {id:?}", t.dir))),
+        }
         if !plain_dir(&t.dir) {
             return Err(invalid(format!("target directory {:?}", t.dir)));
         }
@@ -132,6 +142,12 @@ pub fn verify(root: &Path, m: &BundleManifest) -> Result<(), ImportError> {
     Ok(())
 }
 
+fn project_id(id: &str) -> bool {
+    id.strip_prefix("prj_").is_some_and(|r| {
+        !r.is_empty() && r.len() <= 64 && r.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
 fn plain_dir(d: &str) -> bool {
     !d.is_empty()
         && d.len() <= 64
@@ -145,6 +161,9 @@ pub struct Loaded {
     pub project: BundleProject,
     pub decisions: Vec<Decision>,
     pub proposals: Vec<MemoryProposal>,
+    /// What the Project knows of its memories, and the archived ones; empty
+    /// in a bundle from before it was kept.
+    pub book: Vec<BookEntry>,
 }
 
 impl Loaded {
@@ -181,6 +200,10 @@ pub fn load(root: &Path, t: &BundleTarget) -> Result<Loaded, ImportError> {
             &t.dir,
             "memory-proposals.jsonl",
         )?,
+        book: match dir.join("memory-book.jsonl").is_file() {
+            true => jsonl(&read("memory-book.jsonl")?, &t.dir, "memory-book.jsonl")?,
+            false => Vec::new(),
+        },
         project,
         dir,
     })

@@ -122,6 +122,15 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "029_project_secrets",
         include_str!("../migrations/029_project_secrets.sql"),
     ),
+    (
+        "030_refresh_parent",
+        include_str!("../migrations/030_refresh_parent.sql"),
+    ),
+    (
+        "031_runtime_fleet",
+        include_str!("../migrations/031_runtime_fleet.sql"),
+    ),
+    ("032_devices", include_str!("../migrations/032_devices.sql")),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -1796,8 +1805,6 @@ impl Db {
         Ok(())
     }
 
-    /// Spend a refresh token. A token already spent means it was stolen or
-    /// replayed: its whole family is revoked and the call refused.
     /// The person a refresh token signs in, without spending it: a browser
     /// session (web.rs) keeps one token for its life.
     pub async fn peek_refresh(&self, token_hash: &str) -> anyhow::Result<Option<String>> {
@@ -1814,9 +1821,32 @@ impl Db {
             .map(|r| r.get(0)))
     }
 
-    pub async fn spend_refresh(&self, token_hash: &str) -> anyhow::Result<Spend> {
+    /// Spends a refresh token and stores its replacement, `new_hash`, in one
+    /// step, so a token is never spent without one.
+    ///
+    /// The replacement can be lost on its way to the device (a phone that
+    /// loses its network), which then has only the spent token. So the last
+    /// spent token still works while its replacement is unused, for up to
+    /// `retry_for`: the lost replacement is spent in its place. Any other
+    /// spent token was stolen or replayed, and revokes its whole family. That
+    /// includes a replacement given up this way, so if a thief is the one who
+    /// retried, the device's next refresh signs both out.
+    pub async fn rotate_refresh(
+        &self,
+        token_hash: &str,
+        new_hash: &str,
+        new_expires_at: OffsetDateTime,
+        retry_for: std::time::Duration,
+    ) -> anyhow::Result<Spend> {
         let mut c = self.conn().await?;
         let tx = c.transaction().await?;
+        // One at a time per family: this touches several of its rows.
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(family, 0))
+               FROM refresh_tokens WHERE token_hash = $1",
+            &[&token_hash],
+        )
+        .await?;
         let Some(r) = tx
             .query_opt(
                 "SELECT family, user_id, device, expires_at, spent_at, revoked_at
@@ -1828,32 +1858,49 @@ impl Db {
             return Ok(Spend::Unknown);
         };
         let family: String = r.get(0);
+        let user_id: String = r.get(1);
+        let device: String = r.get(2);
         let expires_at: OffsetDateTime = r.get(3);
         let spent: Option<OffsetDateTime> = r.get(4);
         let revoked: Option<OffsetDateTime> = r.get(5);
-        if revoked.is_some() || expires_at < OffsetDateTime::now_utc() {
+        let now = OffsetDateTime::now_utc();
+        if revoked.is_some() || expires_at < now {
             return Ok(Spend::Unknown);
         }
-        if spent.is_some() {
+        if let Some(spent) = spent {
+            let retried = now < spent + retry_for
+                && tx
+                    .execute(
+                        "UPDATE refresh_tokens SET spent_at = now()
+                          WHERE parent_hash = $1 AND spent_at IS NULL AND revoked_at IS NULL",
+                        &[&token_hash],
+                    )
+                    .await?
+                    > 0;
+            if !retried {
+                tx.execute(
+                    "UPDATE refresh_tokens SET revoked_at = now() WHERE family = $1 AND revoked_at IS NULL",
+                    &[&family],
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(Spend::Replayed);
+            }
+        } else {
             tx.execute(
-                "UPDATE refresh_tokens SET revoked_at = now() WHERE family = $1 AND revoked_at IS NULL",
-                &[&family],
+                "UPDATE refresh_tokens SET spent_at = now() WHERE token_hash = $1",
+                &[&token_hash],
             )
             .await?;
-            tx.commit().await?;
-            return Ok(Spend::Replayed);
         }
         tx.execute(
-            "UPDATE refresh_tokens SET spent_at = now() WHERE token_hash = $1",
-            &[&token_hash],
+            "INSERT INTO refresh_tokens (token_hash, family, user_id, device, expires_at, parent_hash)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            &[&new_hash, &family, &user_id, &device, &new_expires_at, &token_hash],
         )
         .await?;
         tx.commit().await?;
-        Ok(Spend::Ok {
-            family,
-            user_id: r.get(1),
-            device: r.get(2),
-        })
+        Ok(Spend::Ok { user_id })
     }
 
     /// Where `user_id` is signed in: one per sign-in (a refresh token family)
@@ -1863,7 +1910,8 @@ impl Db {
             .conn()
             .await?
             .query(
-                "SELECT family, (array_agg(device ORDER BY created_at))[1], min(created_at), max(created_at)
+                "SELECT family, (array_agg(device ORDER BY created_at))[1], min(created_at), max(created_at),
+                        EXISTS (SELECT 1 FROM devices d WHERE d.family = refresh_tokens.family)
                    FROM refresh_tokens WHERE user_id = $1
                   GROUP BY family
                  HAVING bool_or(revoked_at IS NULL AND spent_at IS NULL AND expires_at > now())
@@ -1878,6 +1926,7 @@ impl Db {
                 device: r.get(1),
                 since: r.get(2),
                 last: r.get(3),
+                notifications: r.get(4),
             })
             .collect())
     }
@@ -1923,6 +1972,115 @@ impl Db {
         Ok(())
     }
 
+    // ---- devices that get notifications ----------------------------------
+
+    /// Registers the device holding this refresh token, or updates it, and
+    /// returns its id. `None` when the sign-in isn't theirs or is over. The app
+    /// signed in anew keeps its push token, which then belongs to that sign-in.
+    pub async fn register_device(
+        &self,
+        user_id: &str,
+        token_hash: &str,
+        push_token: &str,
+        sandbox: bool,
+        public_key: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await?;
+        let Some(sign_in) = tx
+            .query_opt(
+                "SELECT t.family, t.device FROM refresh_tokens t
+                  WHERE t.token_hash = $1 AND t.user_id = $2 AND EXISTS (
+                        SELECT 1 FROM refresh_tokens l WHERE l.family = t.family
+                           AND l.revoked_at IS NULL AND l.spent_at IS NULL AND l.expires_at > now())",
+                &[&token_hash, &user_id],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let family: String = sign_in.get(0);
+        let name: String = sign_in.get(1);
+        // One at a time per push token and sign-in, whichever comes first.
+        tx.execute("LOCK TABLE devices IN SHARE ROW EXCLUSIVE MODE", &[])
+            .await?;
+        tx.execute(
+            "DELETE FROM devices WHERE push_token = $1 AND family <> $2",
+            &[&push_token, &family],
+        )
+        .await?;
+        let row = tx
+            .query_one(
+                "INSERT INTO devices (id, user_id, family, name, push_token, sandbox, public_key)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 ON CONFLICT (family) DO UPDATE SET push_token = EXCLUDED.push_token,
+                    sandbox = EXCLUDED.sandbox, public_key = EXCLUDED.public_key, updated_at = now()
+                 RETURNING id",
+                &[
+                    &crate::secret::id("dev"),
+                    &user_id,
+                    &family,
+                    &name,
+                    &push_token,
+                    &sandbox,
+                    &public_key,
+                ],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(Some(row.get(0)))
+    }
+
+    /// Where `user_id` gets notifications: their devices still signed in.
+    pub async fn devices_of(&self, user_id: &str) -> anyhow::Result<Vec<crate::push::Device>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT id, push_token, sandbox, public_key FROM devices d
+                  WHERE user_id = $1 AND EXISTS (
+                        SELECT 1 FROM refresh_tokens t WHERE t.family = d.family
+                           AND t.revoked_at IS NULL AND t.spent_at IS NULL AND t.expires_at > now())
+                  ORDER BY created_at",
+                &[&user_id],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| crate::push::Device {
+                id: r.get(0),
+                push_token: r.get(1),
+                sandbox: r.get(2),
+                public_key: r.get(3),
+            })
+            .collect())
+    }
+
+    pub async fn forget_device(&self, user_id: &str, id: &str) -> anyhow::Result<bool> {
+        let n = self
+            .conn()
+            .await?
+            .execute(
+                "DELETE FROM devices WHERE user_id = $1 AND id = $2",
+                &[&user_id, &id],
+            )
+            .await?;
+        Ok(n > 0)
+    }
+
+    /// Forgets a device Apple no longer reaches, unless it registered again
+    /// at another token meanwhile.
+    pub async fn drop_device(&self, id: &str, push_token: &str) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "DELETE FROM devices WHERE id = $1 AND push_token = $2",
+                &[&id, &push_token],
+            )
+            .await?;
+        Ok(())
+    }
+
     // ---- orgs and members ----------------------------------------------
 
     /// Make an org with `owner` as its first member and owner. Its slug comes
@@ -1932,11 +2090,16 @@ impl Db {
         let base = slug_from(name);
         let mut c = self.conn().await?;
         let tx = c.transaction().await?;
-        let taken = tx
-            .query_opt("SELECT 1 FROM orgs WHERE slug = $1", &[&base])
-            .await?
-            .is_some();
-        let slug = if taken {
+        // Asking first whether the slug is free would let two orgs made at once
+        // both pick it, so the insert itself decides.
+        let insert = "INSERT INTO orgs (id, name, slug) VALUES ($1, $2, $3)";
+        let made = tx
+            .execute(
+                &format!("{insert} ON CONFLICT (slug) DO NOTHING"),
+                &[&id, &name, &base],
+            )
+            .await?;
+        let slug = if made == 0 {
             let tail: String = id
                 .chars()
                 .rev()
@@ -1945,15 +2108,12 @@ impl Db {
                 .into_iter()
                 .rev()
                 .collect();
-            format!("{}-{tail}", base.chars().take(32).collect::<String>())
+            let slug = format!("{}-{tail}", base.chars().take(32).collect::<String>());
+            tx.execute(insert, &[&id, &name, &slug]).await?;
+            slug
         } else {
             base
         };
-        tx.execute(
-            "INSERT INTO orgs (id, name, slug) VALUES ($1, $2, $3)",
-            &[&id, &name, &slug],
-        )
-        .await?;
         tx.execute(
             "INSERT INTO memberships (org_id, user_id, role, owner) VALUES ($1, $2, 'admin', true)",
             &[&id, &owner],
@@ -2848,6 +3008,19 @@ impl Db {
                 .await?;
             }
         }
+        if let Some(v) = &beat.fleet {
+            if let Some(report) = crate::runtime_map::Report::read(v) {
+                tx.execute(
+                    "INSERT INTO runtime_fleet (data_plane_id, report)
+                     SELECT $1, $2 FROM data_planes WHERE id = $1 AND status = 'active'
+                     ON CONFLICT (data_plane_id) DO UPDATE SET report = EXCLUDED.report, reported_at = now()",
+                    &[&id, &serde_json::to_value(&report)?],
+                )
+                .await?;
+            } else {
+                tracing::warn!(runtime = %id, "left out a heartbeat's report of its worker hosts: not one, or too big");
+            }
+        }
         let awake = since.map_or(0, |s| s.clamp(0.0, MAX_AWAKE_PER_BEAT).round() as i32);
         if awake > 0 {
             tx.execute(
@@ -2985,7 +3158,7 @@ impl Db {
                         CASE WHEN p.activity = 'working'
                               AND (d.last_seen IS NULL OR d.last_seen < now() - interval '3 minutes')
                              THEN 'idle' ELSE p.activity END,
-                        p.last_active
+                        p.last_active, coalesce(p.agents, '{}')
                    FROM runtime_projects p JOIN data_planes d ON d.id = p.data_plane_id
                   WHERE d.status <> 'deleted'
                   ORDER BY lower(p.name), p.project_id",
@@ -2999,7 +3172,43 @@ impl Db {
                 name: r.get(2),
                 activity: r.get(3),
                 last_active: r.get(4),
+                agents: r.get(5),
             })
+            .collect())
+    }
+
+    /// What a runtime last reported about its worker hosts, and when.
+    pub async fn runtime_report(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<(crate::runtime_map::Report, OffsetDateTime)>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT report, reported_at FROM runtime_fleet WHERE data_plane_id = $1",
+                &[&id],
+            )
+            .await?;
+        Ok(row.and_then(|r| {
+            let report = serde_json::from_value(r.get(0)).ok()?;
+            Some((report, r.get(1)))
+        }))
+    }
+
+    /// Every runtime's workers at work (not queued, parked or waiting for a
+    /// person), by runtime. The core counts them: `workers` may be cut short.
+    pub async fn workers_running(&self) -> anyhow::Result<std::collections::HashMap<String, i64>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                "SELECT data_plane_id, COALESCE((report->>'workers_running')::int8, 0) FROM runtime_fleet",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
             .collect())
     }
 
@@ -3185,6 +3394,8 @@ pub struct SignedIn {
     /// When its tokens were last renewed.
     #[serde(with = "time::serde::rfc3339")]
     pub last: OffsetDateTime,
+    /// Whether it gets notifications.
+    pub notifications: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -3349,12 +3560,9 @@ pub enum Accept {
     NotForYou,
 }
 
+/// What trading in a refresh token came to.
 pub enum Spend {
-    Ok {
-        family: String,
-        user_id: String,
-        device: String,
-    },
+    Ok { user_id: String },
     Unknown,
     Replayed,
 }
@@ -3485,6 +3693,8 @@ pub struct InstanceProject {
     pub name: String,
     pub activity: Option<String>,
     pub last_active: Option<String>,
+    /// The agents it uses; its coordinator's first.
+    pub agents: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3578,6 +3788,10 @@ pub struct Heartbeat {
     /// core too old to say.
     #[serde(default)]
     pub sign_in_quota: Option<Vec<SignInQuota>>,
+    /// Its worker hosts and workers (`runtime_map::Report`); `None` from a
+    /// core too old to say.
+    #[serde(default)]
+    pub fleet: Option<serde_json::Value>,
 }
 
 /// The latest quota reading of one of the owner's own sign-ins, as a

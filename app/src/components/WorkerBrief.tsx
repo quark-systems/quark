@@ -7,7 +7,7 @@ import { renderMarkdown } from "../markdown";
 import { externalLink } from "../links";
 import { href } from "../nav";
 import { useLabels } from "../persona";
-import { useStore } from "../store";
+import { useStore, taskOf } from "../store";
 import { ago, errText } from "../util";
 import { Unavailable } from "./Unavailable";
 
@@ -18,7 +18,7 @@ export const DELIVERY: Record<TaskDelivery, string> = {
 };
 
 export function WorkerBrief({ taskId }: { taskId: string }) {
-  const projectId = useStore((s) => s.tasks[taskId]?.project_id);
+  const projectId = useStore((s) => taskOf(s, taskId)?.project_id);
   const L = useLabels(projectId);
   const [b, setB] = useState<TaskBrief | null>(null);
   const [status, setStatus] = useState<"loading" | "ok" | "unavailable" | "error">("loading");

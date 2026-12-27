@@ -12,13 +12,13 @@
 //! session log ends at a rate limit is handed to [`Failover`].
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use notify::{EventKind, PollWatcher, RecursiveMode, Watcher};
 use quark_systems::{DispatchTrigger, MemoryEvidence};
-use quark_transcript::{ApiError, RateLimit, SessionFormat, SessionRoots};
+use quark_transcript::{ApiError, RateLimit, SessionRoots};
 use tokio::sync::mpsc;
 
 use crate::sessions::{Sessions, TaskTarget};
@@ -29,7 +29,7 @@ use crate::failover::Failover;
 
 use crate::memory;
 use crate::store::{NewProposal, Store, TranscriptSource};
-use crate::transcripts::TranscriptTap;
+use crate::transcripts::{Reader, TranscriptTap};
 
 /// How long to wait after a file change for the rest of a burst (an atomic
 /// rename, several status lines) before refreshing.
@@ -66,6 +66,8 @@ pub struct Projector {
     watch_poll: Option<Duration>,
     /// Connected worker hosts, where a host worker's session log is read.
     places: Option<crate::worker_hosts::Places>,
+    /// Reads the files workers publish.
+    files: crate::worker_files::WorkerFiles,
 }
 
 impl Projector {
@@ -86,6 +88,7 @@ impl Projector {
             defaults: None,
             watch_poll: None,
             places: None,
+            files: Default::default(),
         }
     }
 
@@ -105,19 +108,39 @@ impl Projector {
 
     /// Reads harness session logs from `roots` instead of the current user's
     /// default harness directories.
-    pub fn with_session_roots(mut self, roots: SessionRoots) -> Self {
+    pub fn with_session_roots(self, roots: SessionRoots) -> Self {
         let bob_db = self.transcripts.bob_db().to_path_buf();
-        self.transcripts =
-            Arc::new(TranscriptTap::new(self.store.clone(), roots).with_bob_db(bob_db));
+        let opencode_db = self.transcripts.opencode_db().map(Path::to_path_buf);
+        self.with_tap(roots, bob_db, opencode_db)
+    }
+
+    fn with_tap(
+        mut self,
+        roots: SessionRoots,
+        bob_db: PathBuf,
+        opencode_db: Option<PathBuf>,
+    ) -> Self {
+        let tap = TranscriptTap::new(self.store.clone(), roots)
+            .with_bob_db(bob_db)
+            .with_opencode_db(opencode_db);
+        self.transcripts = Arc::new(tap);
         self
+    }
+
+    /// Reads OpenCode workers' conversations from `db` instead of its own
+    /// place.
+    pub fn with_opencode_db(self, db: PathBuf) -> Self {
+        let roots = self.transcripts.roots().clone();
+        let bob_db = self.transcripts.bob_db().to_path_buf();
+        self.with_tap(roots, bob_db, Some(db))
     }
 
     /// Reads Bob workers' conversations from `db` instead of
     /// `~/.bob/db/bob.db`.
-    pub fn with_bob_db(mut self, db: PathBuf) -> Self {
+    pub fn with_bob_db(self, db: PathBuf) -> Self {
         let roots = self.transcripts.roots().clone();
-        self.transcripts = Arc::new(TranscriptTap::new(self.store.clone(), roots).with_bob_db(db));
-        self
+        let opencode_db = self.transcripts.opencode_db().map(Path::to_path_buf);
+        self.with_tap(roots, db, opencode_db)
     }
 
     /// Notices task-file changes by reading the watched directories every
@@ -139,13 +162,19 @@ impl Projector {
         self
     }
 
-    /// Also fails workers over to another pool account on rate limits.
     /// Reads the session logs of workers on worker hosts through `places`.
     pub fn with_places(mut self, places: crate::worker_hosts::Places) -> Self {
         self.places = Some(places);
         self
     }
 
+    /// Reads the files workers publish through `files`.
+    pub fn with_worker_files(mut self, files: crate::worker_files::WorkerFiles) -> Self {
+        self.files = files;
+        self
+    }
+
+    /// Also fails workers over to another pool account on rate limits.
     pub fn with_failover(mut self, failover: Arc<Failover>) -> Self {
         self.failover = Some(failover);
         self
@@ -228,7 +257,7 @@ impl Projector {
 
         self.tail_statuses(ws).await;
         self.propose_learnings(ws).await;
-        crate::artifacts::publish_pending_lines(&self.store, &ws.project_id).await;
+        self.publish_artifacts(ws).await;
 
         let started = Instant::now();
         // Taken before the read, so the store can tell this read from one
@@ -579,13 +608,24 @@ impl Projector {
             }
             let mut on_hosts = Vec::new();
             for t in tasks {
-                let Some(worktree) = t.worktree.as_deref() else {
+                let Some(reader) = t.harness.as_deref().and_then(Reader::for_harness) else {
                     continue;
                 };
-                let harness = t.harness.as_deref().map(crate::engine::engine_harness);
-                let bob = harness == Some("bob");
-                let format = harness.and_then(SessionFormat::for_harness);
-                if format.is_none() && !bob {
+                // OpenCode's conversation is in its database, keyed by the
+                // session id, so a released worker's can still be drained
+                // after its worktree goes back. Every other reader keys on
+                // the worktree.
+                let worktree = match reader {
+                    Reader::OpenCode => t.worktree.as_deref(),
+                    _ => match t.worktree.as_deref() {
+                        Some(worktree) => Some(worktree),
+                        None => continue,
+                    },
+                };
+                // Its session is known once its first launch is recorded.
+                let starting =
+                    t.state == quark_systems::TaskState::Queued && t.agent_session.is_none();
+                if reader == Reader::OpenCode && starting {
                     continue;
                 }
                 let task_id = match store.task_id_for_engine(project_id, &t.id) {
@@ -597,25 +637,37 @@ impl Projector {
                     }
                 };
                 // A worker host's log is read there, below.
-                if let (Some(host), Some(format)) = (&t.host, format) {
+                if let Some(host) = &t.host {
                     on_hosts.push(HostLog {
                         task_id,
                         engine_id: t.id.clone(),
                         host: quark_core::HostId::from(host.as_str()),
-                        worktree: worktree.to_path_buf(),
-                        format,
+                        worktree: worktree.map(Path::to_path_buf).unwrap_or_default(),
+                        reader,
                         since: t.worktree_at,
+                        agent_session: t.agent_session,
+                        session_ended: t.session_ended,
                     });
                     continue;
                 }
                 let source = TranscriptSource::Task {
                     task_id: task_id.clone(),
                 };
-                let polled = match format {
-                    Some(format) => {
+                let polled = match reader {
+                    Reader::OpenCode => tap.poll_opencode(
+                        project_id,
+                        source,
+                        t.agent_session.as_deref(),
+                        t.session_ended,
+                    ),
+                    Reader::Log(format) => {
+                        let Some(worktree) = worktree else { continue };
                         tap.poll(project_id, source, worktree, &[format], t.worktree_at)
                     }
-                    None => tap.poll_bob(project_id, source, worktree, t.worktree_at),
+                    Reader::Bob => {
+                        let Some(worktree) = worktree else { continue };
+                        tap.poll_bob(project_id, source, worktree, t.worktree_at)
+                    }
                 };
                 Self::polled_worker(
                     project_id,
@@ -644,18 +696,29 @@ impl Projector {
                 let source = TranscriptSource::Task {
                     task_id: l.task_id.clone(),
                 };
-                let polled = self
-                    .transcripts
-                    .poll_host(
-                        &ws.project_id,
-                        source,
-                        places,
-                        &l.host,
-                        &l.worktree,
-                        l.format,
-                        l.since,
-                    )
-                    .await;
+                let (tap, pid) = (&self.transcripts, &ws.project_id);
+                let polled = match l.reader {
+                    Reader::Log(format) => {
+                        tap.poll_host(pid, source, places, &l.host, &l.worktree, format, l.since)
+                            .await
+                    }
+                    Reader::Bob => {
+                        tap.poll_bob_host(pid, source, places, &l.host, &l.worktree, l.since)
+                            .await
+                    }
+                    Reader::OpenCode => {
+                        let session = l.agent_session.as_deref();
+                        tap.poll_opencode_host(
+                            pid,
+                            source,
+                            places,
+                            &l.host,
+                            session,
+                            l.session_ended,
+                        )
+                        .await
+                    }
+                };
                 Self::polled_worker(
                     &ws.project_id,
                     &l.task_id,
@@ -854,6 +917,24 @@ impl Projector {
         self.record(ws, "status", started, first_err.as_ref()).await;
     }
 
+    /// Publishes workers' `artifact` lines, and tells a worker still on its
+    /// task when one could not be: it believes the file was published.
+    async fn publish_artifacts(&self, ws: &WorkspaceRef) {
+        let refused =
+            crate::artifacts::publish_pending_lines(&self.store, &self.files, &ws.project_id).await;
+        for r in refused {
+            let Some(task) = r.line.engine_id.as_deref() else {
+                continue;
+            };
+            if r.line.state.is_finished() {
+                continue;
+            }
+            if let Err(e) = self.engine.send_message(ws, task, &r.message()).await {
+                tracing::warn!(%task, error = %e, "could not tell the worker its artifact was not published");
+            }
+        }
+    }
+
     /// Turns `learned` lines of finished tasks into memory proposals. Files
     /// the line does not name are read from the task's working tree, when it
     /// has one.
@@ -900,6 +981,7 @@ impl Projector {
                 change: quark_systems::MemoryChange::Add,
                 target: None,
                 reason: None,
+                replaces: Vec::new(),
             };
             let store = self.store.clone();
             let project_id = ws.project_id.clone();
@@ -1117,6 +1199,8 @@ struct HostLog {
     engine_id: String,
     host: quark_core::HostId,
     worktree: PathBuf,
-    format: SessionFormat,
+    reader: Reader,
     since: Option<std::time::SystemTime>,
+    agent_session: Option<String>,
+    session_ended: bool,
 }

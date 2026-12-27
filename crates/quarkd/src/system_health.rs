@@ -12,6 +12,10 @@
 //! - **Starting workers**: `dispatch.spawn_failed` in the last
 //!   [`RECENT`].
 //! - **Accounts**: an enabled account that is signed out or out of quota.
+//! - **Memory** of a hosted Quark: a warning from 80%, and no new work from
+//!   90% ([`crate::memory_guard`]).
+//! - **Secrets**: saved ones that can't be read now, because the system
+//!   keyring is locked or the sealed file's key is gone.
 //! - **This machine**: a required setup check that is missing (the same
 //!   checks as Setup and `quarkd doctor`) and low disk, read at most every
 //!   [`SETUP_EVERY`].
@@ -33,6 +37,7 @@ use time::{Duration, OffsetDateTime};
 use utoipa::ToSchema;
 
 use crate::harness::HarnessRegistry;
+use crate::memory_guard::{self, Memory, MemoryGuard};
 use crate::setup::{self, CheckOptions, CheckStatus, SetupReport};
 
 /// Start failures this recent count.
@@ -41,6 +46,11 @@ pub const RECENT: Duration = Duration::minutes(15);
 pub const QUEUED_LONG: Duration = Duration::minutes(5);
 /// How often the setup checks (which run programs) are read again.
 pub const SETUP_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How soon a warning ("couldn't check GitHub just now") is read again, so
+/// a short GitHub rate limit clears without waiting for [`SETUP_EVERY`].
+pub const SETUP_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
+/// A worker's work not checkpointed for this long is worth telling.
+pub const UNSAVED_LONG: Duration = Duration::minutes(10);
 /// Remaining quota at or under which an account counts as out.
 const QUOTA_OUT: f64 = 5.0;
 /// Most failure reasons one check quotes.
@@ -187,6 +197,16 @@ pub struct Inputs {
     pub setup: Option<SetupReport>,
     /// A Quark Cluster: host trouble is for the person who runs it.
     pub hosted: bool,
+    /// How full a hosted Quark's memory is.
+    pub memory: Option<Memory>,
+    /// Where secrets are kept, and what is wrong with it.
+    pub secrets: quark_systems::SecretStorage,
+    /// Tasks whose work could not be checkpointed: since when, and why.
+    pub unsaved: Vec<(String, OffsetDateTime, String)>,
+    /// Why new workers wait on machine overload, if they do.
+    pub pressure_hold: Option<String>,
+    /// What the previous run ended as, if it was killed.
+    pub startup_notice: Option<crate::startup_notice::StartupNotice>,
 }
 
 fn parse(ts: &str) -> Option<OffsetDateTime> {
@@ -211,9 +231,14 @@ pub fn fold(i: Inputs) -> SystemHealth {
     let mut checks = Vec::new();
     hosts(&i, &mut checks);
     workers(&i, now, &mut checks);
+    unsaved(&i, now, &mut checks);
     starts(&i, &mut checks);
     accounts(&i, &mut checks);
+    secrets(&i, &mut checks);
     machine(&i, &mut checks);
+    memory(&i, &mut checks);
+    overload(&i, &mut checks);
+    killed(&i, &mut checks);
     fold_checks(checks, &fmt(now))
 }
 
@@ -452,6 +477,51 @@ fn workers(i: &Inputs, now: OffsetDateTime, out: &mut Vec<HealthCheck>) {
     }
 }
 
+/// Work that is only on its worker host: lost if the host is.
+fn unsaved(i: &Inputs, now: OffsetDateTime, out: &mut Vec<HealthCheck>) {
+    let long: Vec<(&Task, &String, OffsetDateTime, &str)> = i
+        .unsaved
+        .iter()
+        .filter(|(_, since, _)| now - *since >= UNSAVED_LONG)
+        .filter_map(|(id, since, error)| {
+            let (t, p) = i
+                .tasks
+                .iter()
+                .find(|(t, _)| t.id == *id && t.cleared_at.is_none())?;
+            Some((t, p, *since, error.as_str()))
+        })
+        .collect();
+    if long.is_empty() {
+        return;
+    }
+    let mut projects: Vec<String> = long.iter().map(|(t, ..)| t.project_id.clone()).collect();
+    projects.sort();
+    projects.dedup();
+    out.push(HealthCheck {
+        id: "workers.unsaved".into(),
+        area: "workers".into(),
+        state: HealthState::Watching,
+        blocks_work: false,
+        title: format!(
+            "Work of {} isn't being backed up.",
+            plural(long.len(), "worker", "workers")
+        ),
+        summary: "Quark saves each worker's changes to GitHub every few minutes, and that is \
+                  failing. It keeps trying; until it works, a crash would lose the changes since."
+            .into(),
+        detail: Some(
+            long.iter()
+                .take(REASONS)
+                .map(|(t, p, _, e)| format!("{p} › {}: {e}", t.title))
+                .collect::<Vec<_>>()
+                .join("; "),
+        ),
+        since: long.iter().map(|(_, _, s, _)| *s).min().map(fmt),
+        projects,
+        action: None,
+    });
+}
+
 fn starts(i: &Inputs, out: &mut Vec<HealthCheck>) {
     if i.spawn_failures.is_empty() {
         return;
@@ -546,10 +616,11 @@ fn machine(i: &Inputs, out: &mut Vec<HealthCheck>) {
     for c in &setup.checks {
         let missing_required = c.required && c.status == CheckStatus::Missing;
         let low_disk = c.id == "disk" && c.status != CheckStatus::Ok;
-        if !missing_required && !low_disk {
+        // Not signed in is `Missing`; this is gh or GitHub not answering.
+        let github_unsure = c.id == "gh_auth" && c.status == CheckStatus::Warn;
+        if !missing_required && !low_disk && !github_unsure {
             continue;
         }
-        let what = if i.hosted { "Quark" } else { "This Mac" };
         out.push(HealthCheck {
             id: format!("machine.{}", c.id),
             area: "machine".into(),
@@ -561,12 +632,14 @@ fn machine(i: &Inputs, out: &mut Vec<HealthCheck>) {
             blocks_work: missing_required,
             title: if missing_required {
                 format!(
-                    "{what} is missing {}: {}.",
+                    "Quark is missing {}: {}.",
                     c.title,
                     c.why.trim_end_matches('.')
                 )
+            } else if github_unsure {
+                "Quark couldn't check GitHub just now, so PRs may be out of date.".into()
             } else {
-                format!("{what} is low on disk space.")
+                "Quark is low on disk space.".into()
             },
             summary: match &c.fix {
                 Some(f) if !f.command.is_empty() => format!("Fix: {}.", f.label),
@@ -581,6 +654,111 @@ fn machine(i: &Inputs, out: &mut Vec<HealthCheck>) {
             }),
         });
     }
+}
+
+fn secrets(i: &Inputs, out: &mut Vec<HealthCheck>) {
+    let Some(problem) = &i.secrets.problem else {
+        return;
+    };
+    out.push(HealthCheck {
+        id: "secrets.unreadable".into(),
+        area: "machine".into(),
+        state: HealthState::NeedsYou,
+        // Only what uses one of them: other workers start as always.
+        blocks_work: false,
+        title: "Quark can't read some of its saved secrets, so workers that need them don't start."
+            .into(),
+        summary: format!("{}.", capitalized(problem.trim_end_matches('.'))),
+        detail: None,
+        since: None,
+        projects: Vec::new(),
+        action: None,
+    });
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+fn memory(i: &Inputs, out: &mut Vec<HealthCheck>) {
+    let Some(m) = i.memory.filter(|m| m.share() >= memory_guard::WARN) else {
+        return;
+    };
+    let full = m.share() >= memory_guard::HOLD;
+    out.push(HealthCheck {
+        id: if full { "memory.full" } else { "memory.high" }.into(),
+        area: "machine".into(),
+        state: HealthState::NeedsYou,
+        blocks_work: full,
+        title: if full {
+            "New workers wait: Quark is almost out of memory.".into()
+        } else {
+            "Quark is running low on memory.".into()
+        },
+        summary: if full {
+            "Workers already running go on. If memory runs out, Quark restarts from its last \
+             snapshot and loses what came after it. Archive projects you don't use, or ask an \
+             admin to give it more memory."
+        } else {
+            "At 90% new workers and projects wait for room. Archive projects you don't use, or \
+             ask an admin to give it more memory."
+        }
+        .into(),
+        detail: Some(format!("{} in use", m.describe())),
+        since: None,
+        projects: Vec::new(),
+        action: None,
+    });
+}
+
+fn overload(i: &Inputs, out: &mut Vec<HealthCheck>) {
+    let Some(reason) = &i.pressure_hold else {
+        return;
+    };
+    out.push(HealthCheck {
+        id: "machine.overloaded".into(),
+        area: "machine".into(),
+        state: HealthState::Watching,
+        // A hold that ends by itself is degraded, not down: local
+        // placements wait, other hosts still take work.
+        blocks_work: false,
+        title: "New workers wait: this machine is overloaded.".into(),
+        summary:
+            "Running workers carry on. New workers start by themselves when the pressure eases; \
+                  use Start anyway in Dispatch to start one now."
+                .into(),
+        detail: Some(reason.clone()),
+        since: None,
+        projects: Vec::new(),
+        action: Some(HealthAction {
+            label: "Open Dispatch".into(),
+            target: "defaults".into(),
+        }),
+    });
+}
+
+fn killed(i: &Inputs, out: &mut Vec<HealthCheck>) {
+    let Some(notice) = &i.startup_notice else {
+        return;
+    };
+    out.push(HealthCheck {
+        id: "machine.killed".into(),
+        area: "machine".into(),
+        state: HealthState::Watching,
+        blocks_work: false,
+        title: notice.title(),
+        summary: notice.summary(),
+        detail: notice.detail(),
+        since: Some(notice.since.clone()),
+        projects: Vec::new(),
+        action: Some(HealthAction {
+            label: "Dismiss".into(),
+            target: "dismiss-kill".into(),
+        }),
+    });
 }
 
 /// Start failures in the event log since `since`, oldest first.
@@ -621,10 +799,25 @@ pub struct Probe {
     pub harnesses: Arc<HarnessRegistry>,
     pub home: PathBuf,
     pub hosted: bool,
+    pub memory: Option<MemoryGuard>,
     pub github_connect_url: Option<String>,
+    pub places: Option<crate::worker_hosts::Places>,
+    /// Why new workers wait on this machine's overload, from the
+    /// dispatcher's gate.
+    pub pressure_hold: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
 }
 
 type SetupCache = Mutex<HashMap<PathBuf, (Instant, SetupReport)>>;
+
+/// A cached setup reading is stale at the short interval while its
+/// GitHub check is a warning, so a stale bad result does not stay.
+fn setup_stale(at: Instant, r: &SetupReport) -> bool {
+    let warn = r
+        .checks
+        .iter()
+        .any(|c| c.id == "gh_auth" && c.status == CheckStatus::Warn);
+    at.elapsed() >= if warn { SETUP_RECHECK } else { SETUP_EVERY }
+}
 
 fn setup_cache() -> &'static SetupCache {
     static CACHE: OnceLock<SetupCache> = OnceLock::new();
@@ -632,7 +825,8 @@ fn setup_cache() -> &'static SetupCache {
 }
 
 impl Probe {
-    /// The setup checks, read again when older than [`SETUP_EVERY`] or
+    /// The setup checks, read again when older than [`SETUP_EVERY`] — or
+    /// [`SETUP_RECHECK`] while the GitHub check is only a warning — or
     /// `fresh`.
     async fn setup(&self, fresh: bool) -> SetupReport {
         if !fresh {
@@ -640,7 +834,7 @@ impl Probe {
             if let Some((at, r)) = cached {
                 // A stale reading is served while a fresh one is read, so a
                 // caller never waits on the probes once there is one.
-                if at.elapsed() >= SETUP_EVERY {
+                if setup_stale(at, &r) {
                     setup_cache()
                         .lock()
                         .unwrap()
@@ -705,6 +899,9 @@ impl Probe {
             .await
             .unwrap_or_default();
         let setup = self.setup(fresh).await;
+        let secrets = self.accounts.credentials().secrets().storage().await;
+        let pressure_hold = self.pressure_hold.as_ref().and_then(|f| f());
+        let startup_notice = crate::startup_notice::read_notice(&self.home);
         fold(Inputs {
             now: Some(now),
             hosts,
@@ -713,6 +910,16 @@ impl Probe {
             spawn_failures,
             setup: Some(setup),
             hosted: self.hosted,
+            memory: self.memory.as_ref().and_then(|m| m.read()),
+            pressure_hold,
+            startup_notice,
+            secrets,
+            unsaved: self.places.as_ref().map_or_else(Vec::new, |p| {
+                p.unsaved()
+                    .into_iter()
+                    .map(|(t, u)| (t.to_string(), u.since, u.error))
+                    .collect()
+            }),
         })
     }
 }
@@ -881,6 +1088,25 @@ mod tests {
     }
 
     #[test]
+    fn work_not_backed_up_for_long_is_reported() {
+        let (t, p) = task("t1", "p1", TaskState::Running, "2026-10-01T10:00:00Z");
+        let fold_at = |ago| {
+            fold(Inputs {
+                now: Some(now()),
+                tasks: vec![(t.clone(), p.clone())],
+                unsaved: vec![("t1".into(), now() - ago, "GitHub is out of reach".into())],
+                ..Default::default()
+            })
+        };
+        let find = |h: SystemHealth| h.checks.into_iter().find(|c| c.id == "workers.unsaved");
+        assert!(find(fold_at(Duration::minutes(2))).is_none());
+        let c = find(fold_at(Duration::minutes(12))).unwrap();
+        assert_eq!(c.state, HealthState::Watching);
+        assert_eq!(c.projects, ["p1"]);
+        assert!(c.detail.unwrap().contains("GitHub is out of reach"));
+    }
+
+    #[test]
     fn start_failures_quote_distinct_reasons_newest_first() {
         let h = fold(Inputs {
             now: Some(now()),
@@ -909,6 +1135,144 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_secrets_need_a_person_and_stop_no_one_else() {
+        let h = fold(Inputs {
+            now: Some(now()),
+            secrets: quark_systems::SecretStorage {
+                problem: Some("the system keyring is locked. Unlock it".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(h.level, HealthLevel::Degraded);
+        let c = &h.checks[0];
+        assert_eq!(c.id, "secrets.unreadable");
+        assert_eq!(c.state, HealthState::NeedsYou);
+        assert!(!c.blocks_work);
+        assert_eq!(c.summary, "The system keyring is locked. Unlock it.");
+    }
+
+    #[test]
+    fn a_full_hosted_quark_warns_then_stops_new_work() {
+        let at = |used: u64| {
+            fold(Inputs {
+                now: Some(now()),
+                memory: Some(Memory { used, total: 100 }),
+                hosted: true,
+                ..Default::default()
+            })
+        };
+        assert_eq!(at(79).level, HealthLevel::Ok);
+        let warned = at(80);
+        assert_eq!(warned.level, HealthLevel::Degraded);
+        assert_eq!(warned.checks[0].id, "memory.high");
+        assert_eq!(at(89).level, HealthLevel::Degraded);
+        let full = at(90);
+        assert_eq!(full.level, HealthLevel::Down);
+        assert_eq!(full.checks[0].id, "memory.full");
+    }
+
+    #[test]
+    fn a_github_sign_in_that_could_not_be_checked_is_shown_and_blocks_nothing() {
+        let setup = SetupReport {
+            ready: true,
+            checks: vec![setup::Check {
+                id: "gh_auth".into(),
+                title: "Signed in to GitHub".into(),
+                status: CheckStatus::Warn,
+                required: true,
+                detail: "couldn't check: gh gave no answer in 10 s".into(),
+                why: "Quark reads and merges pull requests as you.".into(),
+                fix: None,
+            }],
+        };
+        let h = fold(Inputs {
+            now: Some(now()),
+            setup: Some(setup),
+            ..Default::default()
+        });
+        let c = h.checks.iter().find(|c| c.id == "machine.gh_auth").unwrap();
+        assert_eq!(c.state, HealthState::Watching);
+        assert!(!c.blocks_work);
+        assert!(c.title.contains("couldn't check"), "{}", c.title);
+        assert!(!c.title.contains("missing"), "{}", c.title);
+        assert_eq!(
+            c.detail.as_deref(),
+            Some("couldn't check: gh gave no answer in 10 s")
+        );
+    }
+
+    #[test]
+    fn a_github_rate_limit_warning_keeps_health_up_and_rechecks_soon() {
+        let setup = SetupReport {
+            ready: true,
+            checks: vec![setup::Check {
+                id: "gh_auth".into(),
+                title: "Signed in to GitHub".into(),
+                status: CheckStatus::Warn,
+                required: true,
+                detail:
+                    "couldn't check GitHub just now: GitHub is rate limiting requests right now"
+                        .into(),
+                why: "Quark reads and merges pull requests as you.".into(),
+                fix: None,
+            }],
+        };
+        let h = fold(Inputs {
+            now: Some(now()),
+            setup: Some(setup.clone()),
+            ..Default::default()
+        });
+        // Health stays up (degraded, not down) and new workers can start.
+        assert_eq!(h.level, HealthLevel::Degraded);
+        let c = h.checks.iter().find(|c| c.id == "machine.gh_auth").unwrap();
+        assert!(!c.blocks_work);
+        assert!(
+            c.title.contains("couldn't check GitHub just now"),
+            "{}",
+            c.title
+        );
+        assert!(!c.title.contains("missing"), "{}", c.title);
+        // The warning is rechecked at the short interval, not SETUP_EVERY.
+        assert!(setup_stale(Instant::now() - SETUP_RECHECK, &setup));
+        assert!(!setup_stale(Instant::now(), &setup));
+        let ok = SetupReport {
+            ready: true,
+            checks: vec![setup::Check {
+                status: CheckStatus::Ok,
+                ..setup.checks[0].clone()
+            }],
+        };
+        assert!(!setup_stale(Instant::now() - SETUP_RECHECK, &ok));
+    }
+
+    #[test]
+    fn overload_holds_new_work_and_a_kill_is_shown() {
+        let h = fold(Inputs {
+            now: Some(now()),
+            pressure_hold: Some("this machine is overloaded".into()),
+            startup_notice: Some(crate::startup_notice::StartupNotice {
+                kind: crate::startup_notice::NoticeKind::OomKill,
+                since: "2026-12-26T10:00:00Z".into(),
+                restarted: vec!["t1".into()],
+                written_at: "2026-12-18T15:00:00Z".into(),
+            }),
+            ..Default::default()
+        });
+        assert_eq!(h.level, HealthLevel::Degraded);
+        let over = h
+            .checks
+            .iter()
+            .find(|c| c.id == "machine.overloaded")
+            .unwrap();
+        assert!(!over.blocks_work);
+        assert!(over.summary.contains("Start anyway"));
+        let killed = h.checks.iter().find(|c| c.id == "machine.killed").unwrap();
+        assert!(killed.title.contains("killed for using too much memory"));
+        assert!(killed.summary.contains("1 worker was restarted: t1"));
+    }
+
+    #[test]
     fn missing_required_setup_blocks_work() {
         let setup = SetupReport {
             ready: false,
@@ -930,7 +1294,7 @@ mod tests {
         assert_eq!(h.level, HealthLevel::Down);
         assert_eq!(
             h.checks[0].title,
-            "This Mac is missing tmux: Quark runs agents in tmux."
+            "Quark is missing tmux: Quark runs agents in tmux."
         );
     }
 }

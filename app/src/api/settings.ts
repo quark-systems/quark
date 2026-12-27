@@ -1,16 +1,52 @@
 // The Project dashboard's Settings tab: every per-Project switch in one read.
 
 import { enc, req } from "./client";
-import { AgentConfig, DeliveryPolicy } from "./projects";
+import { AgentConfig, DeliveryPolicy, MergeRecheck } from "./projects";
+import type { FindingSeverity } from "./pullRequests";
 import type { NewSecret, ProjectSecret, ProjectSecrets } from "../secrets";
 
 export interface GateCheck { name: string; run: string; timeout_s?: number | null }
 export interface GateJourneys { start: string; url: string; dir?: string | null }
 /** Holdout tests run when `enabled` and there is at least one category under `holdout/<source>/`. */
 export interface HoldoutSettings { enabled: boolean; categories: string[]; timeout_s?: number | null }
-export interface SourceVerification { source: string; checks: GateCheck[]; journeys?: GateJourneys | null; holdout: HoldoutSettings }
-/** `project.yaml` on the Project repo's `main`. `revision` goes back with a holdout change. */
-export interface VerificationSettings { revision?: string | null; sources: SourceVerification[]; error?: string | null }
+/** `project.yaml`'s `verification.loop`. */
+export interface ReviewLoopSettings {
+  enabled: boolean; post_to_pr: boolean; draft: boolean;
+  /** Failed rounds in a row before a person decides, at least 1. Absent from an older daemon. */
+  max_rounds?: number;
+  /** Absent from an older daemon. */
+  review?: ReviewSettings;
+  /** Absent from an older daemon. */
+  verify?: VerifySettings;
+}
+/** An agent uses the running app through the repo's verification driver. */
+export interface VerifySettings {
+  enabled: boolean;
+  /** Null: one of the project's own agents. */
+  verifier?: AgentConfig | null;
+}
+export interface VerificationDriver { surface?: string | null; skill: string; scope: "touched" | "all"; timeout_s?: number | null }
+export interface ReviewSettings {
+  enabled: boolean;
+  /** Null: one of the project's own agents. */
+  reviewer?: AgentConfig | null;
+  /** Without a `reviewer`, prefer another agent than the author. */
+  cross_model: boolean;
+  block_on: FindingSeverity[]; rules?: string | null;
+}
+export interface SourceVerification {
+  source: string; checks: GateCheck[]; journeys?: GateJourneys | null; holdout: HoldoutSettings;
+  /** Set when the source overrides the project's. */
+  review_loop?: ReviewLoopSettings | null;
+  /** Absent from an older daemon. */
+  drivers?: VerificationDriver[];
+}
+/** `project.yaml` on the Project repo's `main`. `revision` goes back with a holdout or review loop change. */
+export interface VerificationSettings {
+  revision?: string | null; sources: SourceVerification[]; error?: string | null;
+  /** Absent from an older daemon. */
+  review_loop?: ReviewLoopSettings;
+}
 export interface DispatchSummary {
   /** "defaults" while the Project follows the default rules; absent from an older daemon. */
   source?: "project" | "defaults";
@@ -20,6 +56,10 @@ export interface MemorySummary { entries: number; proposals_to_review: number }
 export interface CompactionSettings { auto: boolean; at_percent: number }
 export interface ProjectSettings {
   project_id: string; standing_approval: boolean;
+  /** Absent from an older daemon: `always`. */
+  merge_recheck?: MergeRecheck;
+  /** Absent from an older daemon: `CHANGELOG.md`. */
+  merge_recheck_exempt?: string[];
   /** Chosen at creation; read-only for now. */
   delivery: DeliveryPolicy;
   agent_config?: AgentConfig | null;
@@ -34,7 +74,8 @@ export interface CloudAccountChoice { id: string; name: string; account: string;
 export interface ProjectCloudAccount { account: string | null; accounts: CloudAccountChoice[]; unavailable?: unknown; region?: string | null }
 export interface HoldoutChange { source: string; enabled: boolean }
 export interface UpdateProjectSettings {
-  standing_approval?: boolean; holdout?: HoldoutChange[]; revision?: string | null; compaction?: CompactionSettings;
+  standing_approval?: boolean; merge_recheck?: MergeRecheck; merge_recheck_exempt?: string[];
+  holdout?: HoldoutChange[]; review_loop?: ReviewLoopSettings; revision?: string | null; compaction?: CompactionSettings;
 }
 
 export const settingsApi = {

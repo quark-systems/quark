@@ -274,6 +274,7 @@ type fakeProv struct {
 	provision []actorRef
 	personas  []string
 	provOpts  []egressOptions // Provision's, in order
+	provCtx   []error         // its contexts' errors, in order
 	egress    []string        // EgressPolicy calls: "atespace/name persona kiro=<bool>"
 	egressErr error
 	gitErr    error
@@ -309,8 +310,9 @@ func (f *fakeProv) EgressPolicy(_ context.Context, ref actorRef, persona string,
 	return f.egressErr
 }
 
-func (f *fakeProv) Provision(_ context.Context, ref actorRef, persona string, opts egressOptions) error {
+func (f *fakeProv) Provision(ctx context.Context, ref actorRef, persona string, opts egressOptions) error {
 	f.mu.Lock()
+	f.provCtx = append(f.provCtx, ctx.Err())
 	f.provision = append(f.provision, ref)
 	f.personas = append(f.personas, persona)
 	f.provOpts = append(f.provOpts, opts)

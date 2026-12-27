@@ -1,5 +1,13 @@
 [package]
 name = "quarkd"
+# Integration tests are declared explicitly below: most files share a
+# binary via a `tests/group_*.rs` wrapper (each file included as its own
+# module, unchanged), and the few that set process-wide state keep their
+# own binary. `autotests = false` is what keeps a new file in tests/
+# from silently becoming a new 170 MB binary (or being left out);
+# scripts/check-quarkd-test-groups.py fails CI when a file is in no
+# group and in no [[test]].
+autotests = false
 description = "Quark local control plane daemon"
 version.workspace = true
 edition.workspace = true
@@ -8,6 +16,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+quark-redact.workspace = true
 quark-systems.workspace = true
 quark-core.workspace = true
 quark-harness.workspace = true
@@ -29,6 +38,8 @@ quark-auth.workspace = true
 quark-client.workspace = true
 quark-telemetry.workspace = true
 quark-build.workspace = true
+quark-gh.workspace = true
+quark-apns.workspace = true
 toml = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 url = "2"
@@ -61,8 +72,17 @@ uuid = { workspace = true, features = ["v4"] }
 tracing-appender.workspace = true
 minisign-verify = "0.2"
 semver = "1"
-jsonwebtoken = { version = "9.3", default-features = false }
+jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto"] }
 ring = "0.17"
+qrcode = { version = "0.14", default-features = false }
+hpke = { version = "0.14", default-features = false, features = ["alloc", "chacha", "x25519", "getrandom"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
+
+# The fake Secret Service of the tests.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { version = "5.13", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 time = { workspace = true, features = ["macros"] }
@@ -72,3 +92,40 @@ tower = { version = "0.5.3", features = ["util"] }
 quark-transcript.workspace = true
 toml = "0.9"
 minisign = "0.10.0"
+
+# Grouped integration tests: one binary per group_*.rs wrapper.
+[[test]]
+name = "group_api"
+path = "tests/group_api.rs"
+
+[[test]]
+name = "group_dashboard"
+path = "tests/group_dashboard.rs"
+
+[[test]]
+name = "group_engine"
+path = "tests/group_engine.rs"
+
+[[test]]
+name = "group_process"
+path = "tests/group_process.rs"
+
+[[test]]
+name = "group_misc"
+path = "tests/group_misc.rs"
+
+# Solo binaries: process-wide state (see the audit in docs/development/README.md).
+# beads and project_export set process-wide environment variables that other
+# tests in the same process would read; pull_requests installs a process-wide
+# tracing subscriber.
+[[test]]
+name = "beads"
+path = "tests/beads.rs"
+
+[[test]]
+name = "project_export"
+path = "tests/project_export.rs"
+
+[[test]]
+name = "pull_requests"
+path = "tests/pull_requests.rs"

@@ -2,9 +2,14 @@ import React, { useEffect, useRef, useState } from "react";
 import { RouteView } from "./routes";
 import { resumeWorkspace, useCapabilities, useStore } from "./store";
 import { QuarkLoader, WAKING_LINES } from "./ui/QuarkLoader";
-import { openRemotePanel, StatusBar } from "./shell/StatusBar";
+import { StatusBar } from "./shell/StatusBar";
+import { ConnectionDownBar, ConnectionDownPage } from "./shell/ConnectionDown";
+import { APART, useDown } from "./shell/connectionStatus";
+import { watchDeviceLinks } from "./shell/deviceCode";
 import { LeftList } from "./shell/LeftList";
-import { Dock, MOD } from "./shell/Dock";
+import { Dock } from "./shell/Dock";
+import { MOD } from "./shell/askContext";
+import { closeQuickAsk, QuickAsk, toggleQuickAsk } from "./shell/QuickAsk";
 import { ShellDrawer, ShellToggle, toggleShellDrawer } from "./shell/ShellDrawer";
 import { goNextAttention, useAttention } from "./shell/NextAttention";
 import { parseRoute, useRoute } from "./nav";
@@ -14,23 +19,27 @@ import { chooseTelemetry, loadTelemetry, markAsked, shouldAsk, useTelemetry } fr
 import { screen } from "./analytics";
 import { onCluster } from "./cloud";
 import { go } from "./nav";
-import { api, connectionKind, remoteConnection } from "./api";
+import { api, isHostedPage, remoteConnection } from "./api";
 import { markInstallSeen, seenInstall, setUpdateStatus, updateBanner, useUpdateStatus } from "./appUpdate";
 import { UpdateBannerView } from "./screens/Updates";
 import { Banner, Button } from "./ui";
 import { ScreenBoundary } from "./shell/ScreenBoundary";
 import { HealthBanner } from "./shell/SystemHealth";
-
+import { UpdatedBar } from "./shell/UpdatedBar";
 
 export function App() {
   const [palette, setPalette] = useState(false);
   const route = useRoute();
   const queue = useAttention();
   const dock = useRef<HTMLInputElement>(null);
-  // The Agents tab (the project route, or a worker open in it) has the coordinator's own box; every other screen has the dock.
+  // The Agents tab (the project route, or a worker open in it) has the coordinator's own box; every other screen has the dock, which asks on the side.
   const hasDock = route.name !== "project" && route.name !== "task" && route.name !== "sidechat";
   const health = useStore((s) => s.health);
   const caps = useCapabilities();
+  // Nothing to show from this connection: its page says so, except on the screens that don't need it.
+  const down = useDown();
+  const downPage = down && !(down === "signed_out" && isHostedPage()) && (!APART.has(route.name) || (down === "needs_code" && isHostedPage())) ? down : null;
+  useEffect(watchDeviceLinks, []);
   useEffect(() => { if (health) { void checkFirstRun(); void loadTelemetry(); } }, [health]);
   useEffect(() => { screen(location.hash); }, [route.name]);
   const latest = useRef({ queue, shells: caps.shells !== false });
@@ -40,20 +49,25 @@ export function App() {
     // Capture phase, so shortcuts work even when a terminal has focus.
     const onKey = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
-      if (!mod || e.shiftKey || e.altKey) return;
+      if (!mod || e.altKey) return;
       const k = e.key.toLowerCase();
+      if (e.shiftKey) {
+        if (k !== "k") return;
+        e.preventDefault(); e.stopPropagation(); setPalette(false);
+        return toggleQuickAsk();
+      }
       if (k === "`" || e.code === "Backquote") {
         // Ctrl+` only: Cmd+` is the Mac's own "next window".
         if (!latest.current.shells || !e.ctrlKey || e.metaKey) return;
         e.preventDefault(); e.stopPropagation();
         toggleShellDrawer();
-      } else if (k === "p") { e.preventDefault(); e.stopPropagation(); setPalette((p) => !p); }
+      } else if (k === "p") { e.preventDefault(); e.stopPropagation(); closeQuickAsk(); setPalette((p) => !p); }
       else if (k === "k") {
-        e.preventDefault(); e.stopPropagation(); setPalette(false);
+        e.preventDefault(); e.stopPropagation(); setPalette(false); closeQuickAsk();
         const box = dock.current ?? document.querySelector<HTMLElement>('[data-testid="dock"] input, [data-testid="coordinator-chat"] textarea');
         box?.focus();
       } else if (k === "j") {
-        e.preventDefault(); e.stopPropagation();
+        e.preventDefault(); e.stopPropagation(); closeQuickAsk();
         // Read the route from the URL: a key pressed right after navigating can beat the re-render.
         goNextAttention(latest.current.queue, parseRoute(location.hash));
       }
@@ -66,43 +80,22 @@ export function App() {
     <div className="app">
       <LeftList mod={MOD} />
       <main className="main">
-        <AuthExpiredBar />
+        <ConnectionDownBar />
         <WorkspaceAsleepBar />
+        <UpdatedBar />
         {health && <HealthBanner />}
         {health && caps.updates && <UpdateBar />}
         {health && <TelemetryAsk />}
         <div className="main-stage">
           {caps.shells !== false && <ShellToggle />}
-          <ScreenBoundary resetKey={JSON.stringify(route)}><RouteView /></ScreenBoundary>
+          <ScreenBoundary resetKey={JSON.stringify(route)}>{downPage ? <ConnectionDownPage why={downPage} /> : <RouteView />}</ScreenBoundary>
         </div>
-        {hasDock && <Dock ref={dock} mod={MOD} />}
+        {hasDock && !down && <Dock ref={dock} />}
         {caps.shells !== false && <ShellDrawer />}
       </main>
       <StatusBar />
+      {!down && <QuickAsk />}
       {palette && <Palette onClose={() => setPalette(false)} />}
-    </div>
-  );
-}
-
-function AuthExpiredBar() {
-  const authExpired = useStore((s) => s.authExpired);
-  if (!authExpired) return null;
-  // A 401 is about this connection's credential: a Quark Cluster signs in again through
-  // Quark Cloud (no reload, which would not sign in); a hosted page through its gateway,
-  // whose sign-in runs on page load.
-  const cloud = connectionKind() === "cloud";
-  const name = remoteConnection()?.name ?? "this Quark Cluster";
-  return (
-    <div className="session-banner auth-expired" role="alert" data-testid="auth-expired-banner">
-      <span>{cloud ? `Signed out of Quark Cloud. Sign in to reach ${name}.` : "You were signed out. Sign in again to reconnect."}</span>
-      <span className="spacer" />
-      <Button
-        kind="primary"
-        data-testid="sign-in-again"
-        onClick={() => { if (cloud) openRemotePanel(); else location.reload(); }}
-      >
-        {cloud ? "Sign in to Quark Cloud" : "Sign in again"}
-      </Button>
     </div>
   );
 }

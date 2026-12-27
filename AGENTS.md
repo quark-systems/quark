@@ -34,6 +34,7 @@ bd dolt push          # Push beads data to remote
 - Build screens from the shared parts in `app/src/ui`; each has an entry in the component catalogue (`app/src/ui/catalogue.tsx`, shown at `#/catalogue`). A new shared part gets an entry in the same PR.
 - New CSS uses the tokens at the top of `app/src/styles.css`, never raw hex.
 - Text you don't control (names, titles, questions, paths, URLs) follows the Long text rules in [docs/design-system/README.md](docs/design-system/README.md): names truncate (`ui/Fit`, full text on hover), previews clamp, answers wrap (`Button wrap`), long tokens break, controls keep their size. `app/e2e/longText.spec.ts` checks every screen; add a screen there when you add one.
+- A change to screens runs the browser specs it touches locally before the pull request: pull requests do not run `npm run e2e` (the browser suite runs on `main` only), so a broken screen is not caught until it lands.
 - Shared parts in `app/src/ui` are styled with Tailwind utilities and take behaviour (menus, popovers, radio groups) from Radix (`radix-ui`), shadcn style. Tailwind's palette, radii and fonts are only our tokens (`app/src/tailwind.css`); there is no preflight, so older screens keep their CSS until each moves over.
 
 ## Non-Interactive Shell Commands

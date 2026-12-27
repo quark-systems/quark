@@ -1,0 +1,146 @@
+// Quark's OpenCode plugin, loaded the way OpenCode loads it (a folder with a
+// `server.ts`) with a stand-in for OpenCode's plugin context and for quarkd.
+// The event shapes are OpenCode 2.6.7's. Run: node --test (Node 22.18+).
+import assert from "node:assert/strict";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, test } from "node:test";
+import { pathToFileURL } from "node:url";
+
+const SOURCE = new URL("../src/opencode_worker.ts", import.meta.url);
+const cleanups = [];
+afterEach(async () => {
+  for (const f of cleanups.splice(0).reverse()) await f();
+});
+
+async function until(what, check) {
+  for (let i = 0; i < 400; i++) {
+    if (check()) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.fail(`timed out waiting for ${what}`);
+}
+
+/** The plugin running in a fake OpenCode whose Quark server has `status`. */
+async function start({ status = { status: "connected" }, answer = () => 200 } = {}) {
+  const calls = [];
+  const quarkd = createServer((req, res) => {
+    const call = { name: req.url.split("/").pop(), key: req.headers["idempotency-key"] };
+    calls.push(call);
+    res.writeHead(answer(calls.length)).end("{}");
+  });
+  await new Promise((r) => quarkd.listen(0, "127.0.0.1", r));
+  cleanups.push(() => new Promise((r) => (quarkd.closeAllConnections(), quarkd.close(r))));
+  const dir = mkdtempSync(join(tmpdir(), "quark-opencode-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  copyFileSync(SOURCE, join(dir, "server.ts"));
+  process.env.QUARK_HOOK_URL = `http://127.0.0.1:${quarkd.address().port}/hooks/t1/g1`;
+  process.env.OPENCODE_CONFIG_CONTENT = "{}";
+  const { default: plugin } = await import(pathToFileURL(join(dir, "server.ts")).href);
+
+  const queue = [];
+  let wake = () => {};
+  let closed = false;
+  async function* subscribe({ types }) {
+    while (!closed) {
+      while (queue.length) {
+        const e = queue.shift();
+        if (types.includes(e.type)) yield e;
+      }
+      await new Promise((r) => (wake = r));
+    }
+  }
+  const unload = await plugin.setup({
+    options: { variable: "OPENCODE_CONFIG_CONTENT" },
+    event: { subscribe },
+    session: {
+      get: async ({ sessionID }) => ({
+        id: sessionID,
+        parentID: sessionID === "ses_child" ? "ses_main" : undefined,
+      }),
+    },
+    mcp: { list: async () => ({ data: [{ name: "theirs", status: { status: "failed" } }, { name: "quark", status }] }) },
+  });
+  cleanups.push(async () => {
+    closed = true;
+    const stopping = unload();
+    wake();
+    await stopping;
+  });
+  const emit = (type, data = {}, sessionID = "ses_main") => {
+    queue.push({ type: `session.${type}`, data: { sessionID, ...data } });
+    wake();
+  };
+  const message = (inboxID) => {
+    emit("inbox.enqueued", { inboxID, item: { type: "user" } });
+  };
+  const turns = () => calls.map((c) => c.name).filter((n) => n !== "ready");
+  return { calls, dir, emit, message, turns };
+}
+
+test("a turn is busy from its start to its end, however it ends", async () => {
+  const oc = await start();
+  for (const end of ["succeeded", "failed", "interrupted"]) {
+    oc.message(end);
+    oc.emit("execution.started");
+    oc.emit("inbox.delivered", { inboxID: end });
+    oc.emit(`execution.${end}`);
+  }
+  await until("three turns", () => oc.turns().length >= 6);
+  assert.deepEqual(oc.turns(), ["busy", "turn_end", "busy", "turn_end", "busy", "turn_end"]);
+});
+
+test("a message read in the middle of a turn is signalled once", async () => {
+  const oc = await start();
+  oc.message("brief");
+  oc.emit("execution.started");
+  oc.emit("inbox.delivered", { inboxID: "brief" });
+  oc.message("steer");
+  oc.emit("inbox.delivered", { inboxID: "steer" });
+  // OpenCode's own notes to the agent are nobody's message.
+  oc.emit("inbox.enqueued", { inboxID: "note", item: { type: "synthetic" } });
+  oc.emit("inbox.delivered", { inboxID: "note" });
+  oc.emit("execution.succeeded");
+  await until("the turn's end", () => oc.turns().includes("turn_end"));
+  assert.deepEqual(oc.turns(), ["busy", "busy", "turn_end"]);
+});
+
+test("a subagent's end is not the worker's", async () => {
+  const oc = await start();
+  oc.emit("execution.started");
+  oc.emit("execution.started", {}, "ses_child");
+  oc.emit("execution.succeeded", {}, "ses_child");
+  oc.emit("execution.succeeded");
+  await until("the turn's end", () => oc.turns().includes("turn_end"));
+  assert.deepEqual(oc.turns(), ["busy", "turn_end"]);
+});
+
+test("a signal quarkd could not record is sent again under the same key", async () => {
+  const oc = await start({ status: { status: "failed" }, answer: (n) => (n === 1 ? 503 : 200) });
+  oc.emit("execution.started");
+  oc.emit("execution.succeeded");
+  await until("the turn's end", () => oc.turns().includes("turn_end"));
+  assert.deepEqual(oc.turns(), ["busy", "busy", "turn_end"]);
+  assert.equal(oc.calls[0].key, oc.calls[1].key);
+  assert.notEqual(oc.calls[1].key, oc.calls[2].key);
+});
+
+test("it is ready once OpenCode has Quark's tools", async () => {
+  const oc = await start();
+  await until("ready", () => oc.calls.some((c) => c.name === "ready"));
+  assert.equal(existsSync(join(oc.dir, "problem")), false);
+  // An `opencode` the worker runs itself does not get Quark's configuration.
+  assert.equal(process.env.OPENCODE_CONFIG_CONTENT, undefined);
+});
+
+test("with no tools it says why, and still signals turns", async () => {
+  const oc = await start({ status: { status: "failed", error: "connection refused" } });
+  await until("the reason", () => existsSync(join(oc.dir, "problem")));
+  assert.match(readFileSync(join(oc.dir, "problem"), "utf8"), /MCP server \(failed: connection refused\)/);
+  oc.emit("execution.started");
+  oc.emit("execution.succeeded");
+  await until("the turn's end", () => oc.turns().includes("turn_end"));
+  assert.deepEqual(oc.calls.map((c) => c.name), ["busy", "turn_end"]);
+});

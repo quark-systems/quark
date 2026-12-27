@@ -6,6 +6,8 @@
 
 export * from "./client";
 export * from "./projects";
+export * from "./splits";
+export * from "./transfers";
 export * from "./tasks";
 export * from "./decisions";
 export * from "./memory";
@@ -32,8 +34,11 @@ export * from "./update";
 export * from "./activity";
 export * from "./sideChats";
 export * from "./systemHealth";
+export * from "./pairing";
 
 import { projectsApi } from "./projects";
+import { splitsApi } from "./splits";
+import { transfersApi } from "./transfers";
 import { tasksApi } from "./tasks";
 import { decisionsApi } from "./decisions";
 import { memoryApi } from "./memory";
@@ -60,9 +65,12 @@ import { updateApi } from "./update";
 import { activityApi } from "./activity";
 import { sideChatsApi } from "./sideChats";
 import { systemHealthApi } from "./systemHealth";
+import { pairingApi } from "./pairing";
 
 export const api = {
   ...projectsApi,
+  ...splitsApi,
+  ...transfersApi,
   ...tasksApi,
   ...decisionsApi,
   ...memoryApi,
@@ -89,4 +97,5 @@ export const api = {
   ...activityApi,
   ...sideChatsApi,
   ...systemHealthApi,
+  ...pairingApi,
 };

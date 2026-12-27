@@ -20,6 +20,10 @@ pub enum CoreError {
     /// The backing system failed (IO, a subprocess, a database).
     #[error("backend failed: {0}")]
     Backend(String),
+    /// The machine this needs is out of reach (asleep, or its link is down).
+    /// The same request can go through once it connects.
+    #[error("{0}")]
+    Unreachable(String),
     /// The operation is not supported by this implementation.
     #[error("unsupported: {0}")]
     Unsupported(String),

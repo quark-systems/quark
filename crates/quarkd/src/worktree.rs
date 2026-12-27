@@ -253,7 +253,9 @@ impl Git {
         let mut stderr = child.stderr.take().expect("piped stderr");
         let work = async {
             let mut out = Vec::new();
-            let mut buf = [0u8; 64 * 1024];
+            // On the heap: an array would be part of this future, and of every
+            // future that awaits it.
+            let mut buf = vec![0u8; 64 * 1024];
             let mut truncated = false;
             loop {
                 let n = stdout.read(&mut buf).await?;
@@ -594,6 +596,61 @@ mod tests {
         std::fs::write(main.join(".git/HEAD"), "0123abcd\n").unwrap();
         assert_eq!(current_branch(&main), None);
         assert_eq!(current_branch(dir.path()), None);
+    }
+
+    /// Callers nest these futures several calls deep, and an unoptimized build
+    /// copies each one onto the stack at every level, so a buffer kept inside
+    /// them overflows a runtime thread's 2 MiB stack.
+    #[test]
+    fn git_futures_stay_small() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::open(dir.path()).unwrap();
+        let sizes = [
+            ("run", std::mem::size_of_val(&git.run(&[], 0))),
+            ("changes", std::mem::size_of_val(&changes(dir.path()))),
+            ("diff", std::mem::size_of_val(&diff(dir.path(), None))),
+        ];
+        for (name, size) in sizes {
+            assert!(size < 16 * 1024, "{name} is {size} bytes: {sizes:?}");
+        }
+    }
+
+    /// The changed files of a real repository, read on a stack a quarter of a
+    /// runtime thread's.
+    #[test]
+    fn reads_changes_on_a_small_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "start"]);
+        std::fs::write(dir.path().join("new.txt"), "one\n").unwrap();
+        let path = dir.path().to_path_buf();
+        let changes = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(changes(&path))
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_eq!(changes.files.len(), 1);
+        assert_eq!(changes.files[0].path, "new.txt");
     }
 
     #[test]

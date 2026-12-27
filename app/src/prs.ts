@@ -1,5 +1,5 @@
 // PR center helpers: labels, colors and ordering for pull requests, checks and reviews.
-import type { Check, ChecksState, PullRequest, PullRequestState, Review, ReviewDecision } from "./api";
+import type { Check, ChecksState, PullRequest, PullRequestState, Review, ReviewDecision, ReviewRound } from "./api";
 
 export const PR_STATES: { id: PullRequestState; label: string }[] = [
   { id: "open", label: "Open" },
@@ -19,6 +19,7 @@ export const checksMeta: Record<ChecksState, { label: string; cls: string; glyph
   passing: { label: "Checks passing", cls: "green", glyph: "✓" },
   failing: { label: "Checks failing", cls: "red", glyph: "✗" },
   pending: { label: "Checks running", cls: "yellow", glyph: "●" },
+  cancelled: { label: "A check was cancelled", cls: "", glyph: "⊘" },
   none: { label: "No checks", cls: "", glyph: "–" },
 };
 
@@ -36,7 +37,7 @@ export function checkOutcome(c: Check): { label: string; cls: string; glyph: str
     case "pending": return { label: said ?? (c.started_at ? "running" : "queued"), cls: "yellow", glyph: "●" };
     case "success": return { label: said ?? "passed", cls: "green", glyph: "✓" };
     case "neutral": return { label: said ?? "neutral", cls: "", glyph: "–" };
-    case "cancelled": return { label: said ?? "cancelled", cls: "red", glyph: "✗" };
+    case "cancelled": return { label: said ?? "cancelled", cls: "", glyph: "⊘" };
     default: return { label: said ?? "failed", cls: "red", glyph: "✗" };
   }
 }
@@ -76,8 +77,10 @@ export function countByState(prs: PullRequest[], projectId: string | null): Reco
  * daemon's guarded merge refuses (not open, conflicting, not green); a soft one needs a second click.
  */
 export function mergeBlocker(pr: PullRequest, below?: PullRequest | null, closedBelow?: PullRequest | null): { reason: string; hard: boolean } | null {
-  if (pr.state === "draft") return { reason: "This PR is a draft.", hard: true };
-  if (pr.state !== "open") return { reason: `This PR is ${pr.state}.`, hard: true };
+  const round = pr.rounds?.[pr.rounds.length - 1];
+  // Quark marks a draft of its review loop ready when a person merges it anyway.
+  if (pr.state === "draft" && !round) return { reason: "This PR is a draft.", hard: true };
+  if (pr.state !== "open" && pr.state !== "draft") return { reason: `This PR is ${pr.state}.`, hard: true };
   if (below) return { reason: `Stacked on #${below.number}: merge that one first.`, hard: true };
   if (closedBelow) return {
     reason: `Stacked on #${closedBelow.number}, which was closed without merging: rebase this onto the default branch, retarget it, or close it.`,
@@ -86,8 +89,44 @@ export function mergeBlocker(pr: PullRequest, below?: PullRequest | null, closed
   if (pr.mergeable === "conflicting") return { reason: "This PR has merge conflicts.", hard: true };
   if (pr.checks_state === "failing") return { reason: "Checks are failing.", hard: true };
   if (pr.checks_state === "pending") return { reason: "Checks are still running.", hard: true };
+  if (pr.checks_state === "cancelled") return { reason: "A check was cancelled before it finished: it says nothing about the change, and it can be run again.", hard: true };
   if (pr.review_decision === "changes_requested") return { reason: "A reviewer requested changes.", hard: false };
+  if (round && !((round.state === "passed" || round.accepted_by) && round.head_sha === pr.head_sha)) return { reason: roundReason(round, pr), hard: false };
+  if (pr.state === "draft") return { reason: "This PR is still a draft.", hard: false };
   return null;
+}
+
+/**
+ * The automatic-merge wait to show for a pull request, or null when
+ * nothing waits. The daemon's text already says what waits and what
+ * the person can do, so an unknown kind still shows it; the `since`
+ * is appended here, in relative words.
+ */
+export function mergeWaitText(pr: PullRequest): string | null {
+  const w = pr.merge_wait;
+  if (!w || pr.state !== "open") return null;
+  return w.text;
+}
+
+/** When the wait began, in the reader's own time: a duration for a recent wait, a clock time otherwise (with the date when it was not today). A refusal is never a duration: it has been true since a clock time. */
+export function mergeWaitSinceLabel(pr: PullRequest): string | null {
+  const since = pr.merge_wait?.since;
+  if (!since) return null;
+  const t = Date.parse(since);
+  if (!Number.isFinite(t)) return null;
+  const mins = Math.max(0, Math.round((Date.now() - t) / 60000));
+  if (mins < 60 && pr.merge_wait?.kind !== "refused") return `Waiting for ${mins} min`;
+  const d = new Date(t);
+  const clock = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const now = new Date();
+  const today = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  return today ? `Since ${clock}` : `Since ${clock}, ${d.getDate()} ${d.toLocaleString("en-GB", { month: "short" })}`;
+}
+
+function roundReason(r: ReviewRound, pr: PullRequest): string {
+  if (r.head_sha !== pr.head_sha) return "The review loop has not judged the latest push.";
+  if (r.state === "running") return `Round ${r.number} of the review loop is running.`;
+  return r.state === "failed" ? `Round ${r.number} of the review loop failed.` : `Round ${r.number} of the review loop could not run.`;
 }
 
 /**
@@ -136,7 +175,7 @@ export const prTitle = (pr: PullRequest) => pr.title ?? `${pr.repo}#${pr.number}
 
 // ---- verification evidence (ADR-15) ----
 
-export const GATE_LABEL: Record<string, string> = { checks: "Repository checks", journeys: "Playwright journeys", holdout: "Holdout tests" };
+export const GATE_LABEL: Record<string, string> = { checks: "Repository checks", journeys: "Playwright journeys", holdout: "Holdout tests", review: "Review", verify: "Use of the app" };
 
 /** Colors an evidence state (run, gate or case); unknown states read as in progress. */
 export function evidenceOutcome(state: string): { cls: string; glyph: string; label: string } {
@@ -176,3 +215,14 @@ export function formatMs(ms: number): string {
 
 /** Playwright's hosted trace viewer loads a trace.zip by URL, in the browser. */
 export const traceViewerUrl = (traceUrl: string) => `https://trace.playwright.dev/?trace=${encodeURIComponent(traceUrl)}`;
+
+/** What to say above a list when GitHub couldn't be read for some of it: how many PRs may show an old state, and the
+ *  reason most of them share. A PR that GitHub says doesn't exist was read. */
+export function outOfDate(prs: PullRequest[]): { title: string; reason: string } | null {
+  const reasons = new Map<string, number>();
+  for (const pr of prs) if (pr.sync_error && !pr.missing) reasons.set(pr.sync_error, (reasons.get(pr.sync_error) ?? 0) + 1);
+  const n = [...reasons.values()].reduce((a, b) => a + b, 0);
+  if (!n) return null;
+  const [reason] = [...reasons].sort((a, b) => b[1] - a[1])[0];
+  return { title: n === 1 ? "1 PR may be out of date." : `${n} PRs may be out of date.`, reason: `Quark couldn't read GitHub: ${reason}` };
+}

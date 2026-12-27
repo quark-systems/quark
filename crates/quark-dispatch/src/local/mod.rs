@@ -326,6 +326,69 @@ async fn curl_get(
     Ok((code.trim().parse().unwrap_or(0), body.to_string()))
 }
 
+/// POSTs `body` as JSON with a bearer token (kept off the command line, as
+/// in [`curl_get`]) and answers the status and the response headers, with
+/// lower-case names. The body of the answer is dropped.
+async fn curl_post_headers(
+    curl: &str,
+    url: &str,
+    bearer: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+    timeout: Duration,
+) -> Result<(u16, std::collections::HashMap<String, String>), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = tokio::process::Command::new(curl);
+    cmd.args(["-sS", "--max-time"])
+        .arg(timeout.as_secs().max(1).to_string())
+        .args(["-o", "/dev/null", "-D", "-", "-w", "\n%{http_code}"])
+        .args(["-H", "Content-Type: application/json", "--data-raw"])
+        .arg(body);
+    for (k, v) in headers {
+        cmd.arg("-H").arg(format!("{k}: {v}"));
+    }
+    let mut child = cmd
+        .args(["-K", "-"])
+        .arg(url)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("{curl}: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("curl stdin")?;
+    let token: String = bearer
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\\')
+        .collect();
+    stdin
+        .write_all(format!("header = \"Authorization: Bearer {token}\"\n").as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    drop(stdin);
+    let out = tokio::time::timeout(timeout + Duration::from_secs(5), child.wait_with_output())
+        .await
+        .map_err(|_| format!("no answer within {}s", timeout.as_secs()))?
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err.lines().next().unwrap_or("").trim();
+        return Err(if line.is_empty() {
+            format!("curl exited {}", out.status)
+        } else {
+            line.to_string()
+        });
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (head, code) = text.rsplit_once('\n').unwrap_or(("", &text));
+    let found = head
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    Ok((code.trim().parse().unwrap_or(0), found))
+}
+
 /// RFC 3339 or epoch seconds (or milliseconds, also as a numeric string),
 /// as providers spell a reset.
 fn parse_time(v: &Value) -> Option<OffsetDateTime> {

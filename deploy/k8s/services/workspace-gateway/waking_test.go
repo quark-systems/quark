@@ -57,6 +57,25 @@ func (f *fakeWaker) Resume(context.Context, actorRef) error {
 	return err
 }
 
+// failedWake waits for g to note a failed Resume, which it does just after the fake's done says it returned.
+func failedWake(t *testing.T, g *gateway) wake {
+	t.Helper()
+	for range 500 {
+		g.mu.Lock()
+		w := g.wakes[testRef]
+		g.mu.Unlock()
+		if !w.ended.IsZero() {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	ok, w := g.awake(context.Background(), testRef)
+	if ok || w.err == nil {
+		t.Fatalf("want a failed wake, got ok=%v %+v", ok, w)
+	}
+	return w
+}
+
 func (f *fakeWaker) counts() (states, resumes int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -109,9 +128,9 @@ func TestAwakeFailedResumeShowsErrorAndBacksOff(t *testing.T) {
 	g := wakingGateway(f)
 	g.awake(context.Background(), testRef)
 	<-f.done
-	ok, w := g.awake(context.Background(), testRef)
-	if ok || w.err == nil || !strings.Contains(shortErr(w.err), "no worker has room") {
-		t.Fatalf("want the failure shown, got ok=%v %+v", ok, w)
+	w := failedWake(t, g)
+	if !strings.Contains(shortErr(w.err), "no worker has room") {
+		t.Fatalf("want the failure shown, got %+v", w)
 	}
 	if _, resumes := f.counts(); resumes != 1 {
 		t.Fatalf("within the backoff: want 1 resume, got %d", resumes)
@@ -231,7 +250,7 @@ func TestFullClusterWakeShowsAsAFailure(t *testing.T) {
 	g := wakingGateway(f)
 	g.awake(context.Background(), testRef)
 	<-f.done
-	_, w := g.awake(context.Background(), testRef)
+	w := failedWake(t, g)
 	rec := httptest.NewRecorder()
 	wakingPage(rec, w)
 	body := rec.Body.String()
@@ -252,5 +271,37 @@ func TestFullClusterWakeShowsAsAFailure(t *testing.T) {
 	wakingPage(rec, wake{})
 	if !strings.Contains(rec.Body.String(), `<h1 id="h">Waking Quark</h1>`) || rec.Header().Get(wakeHeaderErr) != "" {
 		t.Fatal("want no failure shown")
+	}
+}
+
+// A core that found no room is woken by the idle controller later; any other failure, and any other actor, is not.
+func TestACoreWithoutRoomKeepsWaking(t *testing.T) {
+	full := status.Error(codes.ResourceExhausted, "no worker has room for the actor")
+	for _, tc := range []struct {
+		name string
+		ref  actorRef
+		err  error
+		want string
+	}{
+		{"a core without room", clusterRef("dp_abc"), full, "dp_abc"},
+		{"a core that failed otherwise", clusterRef("dp_abc"), status.Error(codes.Internal, "broken"), ""},
+		{"no core", testRef, full, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+			f.resumeErr = tc.err
+			g := wakingGateway(f)
+			kept := make(chan string, 1)
+			g.retryWake = func(_ context.Context, dp string, _ time.Time) error { kept <- dp; return nil }
+			g.resume(tc.ref)
+			got := ""
+			select {
+			case got = <-kept:
+			case <-time.After(100 * time.Millisecond):
+			}
+			if got != tc.want {
+				t.Fatalf("kept waking %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

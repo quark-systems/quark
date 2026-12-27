@@ -142,6 +142,15 @@ impl ActivityModel {
             return;
         };
         let p = &e.payload;
+        // The review loop's reviewers are its rounds' to tell about.
+        let task = p.get("task").unwrap_or(p);
+        if matches!(
+            e.event_type,
+            EventType::TaskCreated | EventType::TaskStateChanged
+        ) && s(task, "kind") == Some("review")
+        {
+            return;
+        }
         if e.event_type == EventType::TaskCreated {
             if let Some(id) = s(p, "id") {
                 self.tasks.insert(
@@ -503,14 +512,20 @@ impl Fold {
                     "relaunch" => format!("Relaunched {who}"),
                     "cancel" => format!("Stopped {who}"),
                     "clear" => "Cleared finished workers".to_string(),
+                    "remove_pull_request" => "Removed a stray pull request".to_string(),
                     "withdraw_decision" => "Withdrew a question".to_string(),
                     "resolve_comment" => "Resolved a comment".to_string(),
                     "side_chat_status" => "Reported back to a side chat".to_string(),
                     "group" => "Looked at its group".to_string(),
                     "report_status" => "Reported to the program office".to_string(),
                     "group_memory" => "Read the group's memory".to_string(),
+                    "recall" => "Looked something up in Project memory".to_string(),
                     "send_to_team" => "Messaged a team".to_string(),
                     "handoff" => "Handed work to a team".to_string(),
+                    "split_plan" => "Read the split plan".to_string(),
+                    "propose_split" => "Changed the split plan".to_string(),
+                    "transfer_plan" => "Read the transfer plan".to_string(),
+                    "propose_transfer" => "Changed the transfer plan".to_string(),
                     _ => return vec![],
                 };
                 vec![(
@@ -622,6 +637,15 @@ impl Fold {
                             quark(),
                             format!("Checks passed on #{number}"),
                             ActivityStatus::Ok,
+                        ),
+                        "cancelled" => push(
+                            ActivityKind::ChecksCancelled,
+                            quark(),
+                            format!(
+                                "A check was cancelled on #{number} before it finished: \
+                                 it says nothing about the change, and it can be run again"
+                            ),
+                            ActivityStatus::Info,
                         ),
                         _ => {}
                     }

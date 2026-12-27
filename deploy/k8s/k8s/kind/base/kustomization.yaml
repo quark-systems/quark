@@ -11,6 +11,7 @@ resources:
   - networkpolicy.yaml
   - clusters.yaml
   - workerpool.yaml
+  - actor-disks.yaml
 patches:
   - path: gateway-patch.yaml
 # kind.py adds the persona templates. Egress is without the credential rules that need github-credential-provider

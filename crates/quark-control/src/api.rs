@@ -17,10 +17,22 @@ use crate::db::{Accept, DataPlane, DevicePoll, Heartbeat, LoginState, MemberChan
 use crate::github::{self, GitHubPerson};
 use crate::{
     secret, App, ACCESS_TTL, DEVICE_CODE_TTL, DEVICE_POLL_INTERVAL, INVITATION_TTL, LOGIN_CODE_TTL,
-    LOGIN_STATE_TTL, REFRESH_TTL,
+    LOGIN_STATE_TTL, REFRESH_RETRY, REFRESH_TTL,
 };
 
 pub(crate) type St = State<Arc<App>>;
+
+/// Answers of the API hold tokens: no client or proxy may keep a copy.
+async fn no_store(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let api = req.uri().path().starts_with("/v1/");
+    let mut r = next.run(req).await;
+    if api {
+        r.headers_mut()
+            .entry(axum::http::header::CACHE_CONTROL)
+            .or_insert(axum::http::HeaderValue::from_static("no-store"));
+    }
+    r
+}
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
@@ -69,6 +81,15 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/releases", get(crate::releases::list))
         // The instance admin's fleet view (deployment admins).
         .route("/v1/instance/fleet", get(crate::instance::fleet))
+        .route("/v1/instance/runtimes/{id}", get(crate::runtime_map::map))
+        .route(
+            "/v1/instance/runtimes/{id}/memory",
+            put(crate::runtime_map::set_memory),
+        )
+        .route(
+            "/v1/instance/nodes/{node}/hold",
+            put(crate::instance::hold_node).delete(crate::instance::release_node),
+        )
         .route("/v1/instance/alarms", get(crate::instance::alarms_now))
         .route("/v1/instance/history", get(crate::instance::history))
         .route(
@@ -78,6 +99,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/me/identities", get(my_identities))
         .route("/v1/me/sessions", get(my_sessions))
         .route("/v1/me/sessions/{id}", delete(end_my_session))
+        .route("/v1/me/devices", post(crate::push::register))
+        .route("/v1/me/devices/{id}", delete(crate::push::forget))
         .route("/v1/me/agents", get(my_agents))
         .route(
             "/v1/me/agents/{kind}",
@@ -235,6 +258,11 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/data-planes/{dp}/agent-policies",
             get(core_agent_policies),
         )
+        .route(
+            "/v1/data-planes/{dp}/devices",
+            get(crate::push::core_devices),
+        )
+        .route("/v1/data-planes/{dp}/push", post(crate::push::core_push))
         .route("/v1/data-planes/{dp}/machines", get(core_machines))
         .route(
             "/v1/data-planes/{dp}/machines/{name}",
@@ -248,6 +276,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/data-planes/{dp}/register", post(register))
         .route("/v1/data-planes/{dp}/heartbeat", post(heartbeat))
         .route("/v1/data-planes/{dp}/jwks.json", get(data_plane_jwks))
+        .layer(axum::middleware::from_fn(no_store))
         .with_state(app)
 }
 
@@ -549,18 +578,23 @@ async fn auth_callback(
         back.query_pairs_mut().append_pair("error", "access_denied");
         return Ok(Redirect::to(back.as_str()));
     };
-    let who = app
-        .idp
-        .identify(&code, &callback_url(&app))
-        .await
-        .map_err(|e| {
+    let who = match app.idp.identify(&code, &callback_url(&app)).await {
+        Ok(who) => who,
+        Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "identity provider refused sign-in");
-            ApiError::new(
+            // A browser gets a page to try again from. The apps only wait for a
+            // code, so their browser tab says what happened.
+            if login.redirect_uri == crate::web::done_url(&app) {
+                back.query_pairs_mut().append_pair("error", "idp");
+                return Ok(Redirect::to(back.as_str()));
+            }
+            return Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "idp",
                 "the identity provider refused the sign-in",
-            )
-        })?;
+            ));
+        }
+    };
     // An allowlisted Quark Cloud keeps out everyone it doesn't know, before
     // they get an account.
     if !crate::sign_in::may_sign_in(&app, app.idp.name(), &who.subject, who.login.as_deref())
@@ -608,19 +642,9 @@ pub(crate) struct Tokens {
     user: User,
 }
 
+/// The first token pair of a sign-in.
 async fn new_tokens(app: &App, user_id: &str, family: &str, device: &str) -> ApiResult<Tokens> {
-    if !crate::sign_in::user_may(app, user_id).await? {
-        return Err(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "not_invited",
-            "this Quark Cloud is invite-only, and you are no longer on its list",
-        ));
-    }
-    let user = app
-        .db
-        .user(user_id)
-        .await?
-        .ok_or_else(|| ApiError::unauthorized("no such user"))?;
+    let user = signed_in_user(app, user_id).await?;
     let refresh = secret::token("rt");
     app.db
         .put_refresh(
@@ -631,10 +655,30 @@ async fn new_tokens(app: &App, user_id: &str, family: &str, device: &str) -> Api
             OffsetDateTime::now_utc() + REFRESH_TTL,
         )
         .await?;
+    with_access(app, user, refresh)
+}
+
+/// The person `user_id`, while they may still use this Quark Cloud.
+async fn signed_in_user(app: &App, user_id: &str) -> ApiResult<User> {
+    if !crate::sign_in::user_may(app, user_id).await? {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "not_invited",
+            "this Quark Cloud is invite-only, and you are no longer on its list",
+        ));
+    }
+    app.db
+        .user(user_id)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("no such user"))
+}
+
+/// `refresh`, already stored, with an access token to go with it.
+fn with_access(app: &App, user: User, refresh: String) -> ApiResult<Tokens> {
     let access = app
         .issuer
         .session(
-            user_id,
+            &user.id,
             Some(&user.name),
             ACCESS_TTL,
             OffsetDateTime::now_utc(),
@@ -679,16 +723,21 @@ struct RefreshRequest {
 }
 
 async fn auth_refresh(State(app): St, Json(r): Json<RefreshRequest>) -> ApiResult<Json<Tokens>> {
+    let next = secret::token("rt");
     match app
         .db
-        .spend_refresh(&secret::hash(&r.refresh_token))
+        .rotate_refresh(
+            &secret::hash(&r.refresh_token),
+            &secret::hash(&next),
+            OffsetDateTime::now_utc() + REFRESH_TTL,
+            REFRESH_RETRY,
+        )
         .await?
     {
-        Spend::Ok {
-            family,
-            user_id,
-            device,
-        } => Ok(Json(new_tokens(&app, &user_id, &family, &device).await?)),
+        Spend::Ok { user_id } => {
+            let user = signed_in_user(&app, &user_id).await?;
+            Ok(Json(with_access(&app, user, next)?))
+        }
         Spend::Unknown => Err(ApiError::unauthorized("unknown or expired refresh token")),
         Spend::Replayed => {
             tracing::warn!("refresh token replayed; its sign-in is revoked");

@@ -320,7 +320,7 @@ pub fn shared(log: &SqliteEventLog) -> Arc<tokio::sync::Mutex<HostsModel>> {
         .clone()
 }
 
-fn rfc3339(t: OffsetDateTime) -> String {
+pub(crate) fn rfc3339(t: OffsetDateTime) -> String {
     t.format(&Rfc3339).unwrap_or_default()
 }
 

@@ -1,6 +1,7 @@
 import { onCluster } from "./cloud";
 import React, { useEffect } from "react";
 import { Command } from "cmdk";
+import { canSwitch } from "./connections";
 import { go, useRoute } from "./nav";
 import { runCommand } from "./components/CoordinatorCommand";
 import { COMMANDS, commandLabel, HINTS } from "./commands";
@@ -10,7 +11,10 @@ import { stateMeta } from "./util";
 import { setThemePreference, themePreference, ThemePreference } from "./theme";
 import { BeadText } from "./ui/BeadText";
 import { useShowHidden } from "./shell/reveal";
+import { SHIFT } from "./shell/askContext";
+import { toggleQuickAsk } from "./shell/QuickAsk";
 import { ProjectLabel, projectName } from "./ui";
+import { officeOf, teamsOf } from "./projectGroups";
 
 export function Palette({ onClose }: { onClose: () => void }) {
   const caps = useCapabilities();
@@ -51,12 +55,15 @@ export function Palette({ onClose }: { onClose: () => void }) {
             <Command.Group heading="Go to">
               <Command.Item value="all projects" onSelect={() => pick(() => go({ name: "projects" }))}>All projects</Command.Item>
               <Command.Item value="new project create" onSelect={() => pick(() => go({ name: "new" }))}>New project</Command.Item>
+              <Command.Item value="quick ask side chat question" onSelect={() => pick(() => window.setTimeout(toggleQuickAsk))}>Quick ask<span className="sub">{SHIFT}K · a side chat about what's on screen</span></Command.Item>
               {caps.import && <Command.Item value="import projects firstmate" onSelect={() => pick(() => go({ name: "import" }))}>Import projects</Command.Item>}
-              <Command.Item value="decisions inbox answer" onSelect={() => pick(() => go({ name: "inbox" }))}>
-                Decisions inbox<span className="sub">{open.length} open</span>
+              <Command.Item value="inbox needs you waiting answer" onSelect={() => pick(() => go({ name: "inbox" }))}>
+                Inbox<span className="sub">{open.length} {open.length === 1 ? "decision" : "decisions"} open</span>
               </Command.Item>
+              <Command.Item value="decision log answered rules" onSelect={() => pick(() => go({ name: "decisionlog" }))}>Decision log</Command.Item>
               <Command.Item value="pull requests pr center" onSelect={() => pick(() => go({ name: "prs" }))}>Pull requests</Command.Item>
               <Command.Item value="accounts agents logins pools quota" onSelect={() => pick(() => go({ name: "accounts" }))}>{onCluster() ? "Your agents" : "Accounts"}</Command.Item>
+              {canSwitch() && <Command.Item value="connections switch cloud sign in address this computer" onSelect={() => pick(() => go({ name: "connections" }))}>Connections</Command.Item>}
               <Command.Item value="dispatch app-wide rules tiers agents defaults" onSelect={() => pick(() => go({ name: "defaults" }))}>Dispatch</Command.Item>
               <Command.Item value="about quark version build commit what changed" onSelect={() => pick(() => go({ name: "about" }))}>About Quark</Command.Item>
               <Command.Item value="component catalogue design system ui parts" onSelect={() => pick(() => go({ name: "catalogue" }))}>Component catalogue</Command.Item>
@@ -91,8 +98,8 @@ export function Palette({ onClose }: { onClose: () => void }) {
             )}
             <Command.Group heading="Projects">
               {listed.map((p) => (
-                <Command.Item key={p.id} value={`project ${p.name} ${p.id}`} onSelect={() => pick(() => go({ name: "project", id: p.id }))}>
-                  <ProjectLabel project={p.id} /><span className="sub">{p.goal ?? ""}</span>
+                <Command.Item key={p.id} value={`project ${p.name} ${officeOf(projects, p.id)?.name ?? ""} ${p.id}`} onSelect={() => pick(() => go({ name: "project", id: p.id }))}>
+                  <ProjectLabel project={p.id} /><span className="sub">{officeOf(projects, p.id) ? `Team of ${officeOf(projects, p.id)!.name}` : teamsOf(projects, p.id).length ? "Program office" : p.goal ?? ""}</span>
                 </Command.Item>
               ))}
             </Command.Group>

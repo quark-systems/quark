@@ -30,9 +30,12 @@ export function ImagePreview({ images, initial = 0, title, open, onOpenChange }:
   useEffect(() => { if (open) setIndex(initial); }, [open, initial]);
   const image = images[Math.min(index, images.length - 1)];
 
+  const currentSrc = useRef<string | null>(null);
   const viewport = useRef<HTMLDivElement | null>(null);
   const [vp, setVp] = useState<Size>({ w: 0, h: 0 });
-  const [natural, setNatural] = useState<Size | null>(null);
+  // Kept with the image it measures: a cached image can load before an effect could clear the last one's.
+  const [measured, setMeasured] = useState<{ src: string; size: Size } | null>(null);
+  const natural = measured && measured.src === image?.src ? measured.size : null;
   const [view, setView] = useState<View>({ scale: 1, x: 0, y: 0 });
   // While true the image follows the viewport's size and refits when it switches.
   const [fitted, setFitted] = useState(true);
@@ -49,7 +52,6 @@ export function ImagePreview({ images, initial = 0, title, open, onOpenChange }:
     return () => ro.disconnect();
   }, [el]);
 
-  useEffect(() => { setNatural(null); }, [image?.src]);
   useEffect(() => { if (fitted && natural && vp.w) setView(fitView(natural, vp)); }, [fitted, natural, vp]);
 
   const apply = useCallback((next: View) => {
@@ -94,6 +96,7 @@ export function ImagePreview({ images, initial = 0, title, open, onOpenChange }:
   };
 
   if (!image) return null;
+  currentSrc.current = image.src;
   const size = natural ?? NO_SIZE;
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -140,7 +143,23 @@ export function ImagePreview({ images, initial = 0, title, open, onOpenChange }:
             onPointerCancel={() => { drag.current = null; setDragging(false); }}
             onDoubleClick={(e) => { if (atFit) showActual(fromCentre(e.clientX, e.clientY)); else showFit(); }}>
             <img key={image.src} src={image.src} alt={image.alt} draggable={false}
-              onLoad={(e) => { const t = e.currentTarget; setNatural(t.naturalWidth && t.naturalHeight ? { w: t.naturalWidth, h: t.naturalHeight } : NO_SIZE); }}
+              onLoad={(e) => {
+                const t = e.currentTarget;
+                const src = image.src;
+                // A load event can reach the page before the image has decoded
+                // (a cached blob inserted just now), when naturalWidth is
+                // still 0. Reading it then would stick with NO_SIZE for an
+                // image that does have a size, so wait for the decode itself
+                // and only fall back to NO_SIZE once it is done (an SVG
+                // without width and height has no natural size).
+                const record = () => {
+                  if (currentSrc.current !== src) return;
+                  setMeasured({ src, size: t.naturalWidth && t.naturalHeight ? { w: t.naturalWidth, h: t.naturalHeight } : NO_SIZE });
+                };
+                if (t.naturalWidth && t.naturalHeight) record();
+                else if (t.complete) record();
+                else t.decode().then(record, record);
+              }}
               // Sized rather than scaled with a transform, so an SVG is redrawn sharp at every zoom.
               style={{
                 position: "absolute", left: "50%", top: "50%", maxWidth: "none",

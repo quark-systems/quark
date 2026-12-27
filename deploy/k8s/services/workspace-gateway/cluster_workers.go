@@ -12,12 +12,12 @@ package main
 // The core relinks whenever its link drops (quarkd worker_hosts.rs start_relay); this gateway never redials on its
 // own, since a dial through the router resumes a suspended actor.
 //
-//	GET    /_clusters/<dp>/machines                 [{"name", "id", "state"}]
-//	GET    /_clusters/<dp>/machines/<name>          {"name", "id", "state"}, or 404
+//	GET    /_clusters/<dp>/machines                 [{"name", "id", "state", "node", "disk", "replace"}]
+//	GET    /_clusters/<dp>/machines/<name>          one of those, or 404
 //	PUT    /_clusters/<dp>/machines/<name>          create or wake it; returns once it runs
 //	POST   /_clusters/<dp>/machines/<name>/link     {"knock": "<the core's knock line>"}: 202, joined in the background
 //	POST   /_clusters/<dp>/machines/<name>/suspend  put it to sleep (its link goes with it)
-//	DELETE /_clusters/<dp>/machines/<name>          gone already is fine
+//	DELETE /_clusters/<dp>/machines/<name>          gone already is fine; 409 while its last save uploads
 //
 // All with Bearer CLUSTER_API_TOKEN: Quark Cloud passes on its cores' calls (quark-control, /v1/data-planes/<dp>/
 // machines), having checked the core's token for <dp>.
@@ -53,11 +53,19 @@ const coreNodePort = 8444
 // workerRelayPort is where a worker's quark-relay accepts the gateway's connection (workspace-entrypoint, worker role).
 const workerRelayPort = 8445
 
-// workerHostSuspendTimeout bounds a worker host's suspend: its memory snapshot and the upload (about 7 minutes for 24 GiB).
+// workerHostSuspendTimeout bounds a worker host's suspend: its memory snapshot (about 7 minutes for 24 GiB) and, when
+// that failed part-way, asking again (ateProvisioner.saveActor). The upload goes on after it.
 var workerHostSuspendTimeout = 30 * time.Minute
+
+// workerHostWakeTimeout bounds a worker host's wake, which outlives the request that asked for it.
+var workerHostWakeTimeout = 10 * time.Minute
 
 // linkBootWait bounds how long a link waits for a just-woken worker's relay to listen.
 var linkBootWait = 2 * time.Minute
+
+// noMachineRoom is the answer to waking a worker host while every machine is full. The core tells it by its first words
+// from a host that needs repair, and waits (quarkd worker_hosts.rs NO_ROOM).
+const noMachineRoom = "no machine has room for the worker host yet; ask again: it starts once one is added or has room"
 
 // machineName is a worker's name as the core gives it (a hosts.yaml machine).
 var machineName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$`)
@@ -66,6 +74,8 @@ var machineName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$`)
 type workerActors interface {
 	Actor(ctx context.Context, ref actorRef) (*ateapi.Actor, error)
 	Suspend(ctx context.Context, ref actorRef) error
+	// SuspendAsync returns once the snapshot is on the node: a worker host's upload takes too long to wait for.
+	SuspendAsync(ctx context.Context, ref actorRef) error
 	// Revert leaves the actor SUSPENDED at its last durable snapshot (ateProvisioner.Revert).
 	Revert(ctx context.Context, atespace, actor string) error
 	ListActors(ctx context.Context, atespace string) ([]*ateapi.Actor, error)
@@ -81,6 +91,7 @@ type clusterWorkers struct {
 	// hosts is how many worker hosts each core gets (CLUSTER_WORKER_HOSTS), told it with its settings; idleMinutes how
 	// long one sits idle before the core puts it to sleep (CLUSTER_WORKER_IDLE_MINUTES), 0 for quarkd's default.
 	hosts, idleMinutes int
+	disks              bool // new worker hosts get a disk
 
 	mu    sync.Mutex
 	links map[actorRef]*workerLink
@@ -122,13 +133,20 @@ type machineJSON struct {
 	Name  string `json:"name"`
 	ID    string `json:"id"`
 	State string `json:"state"`
+	Node  string `json:"node,omitempty"` // the Kubernetes node it runs on; none while asleep
+	// Disk: its files are on a disk and outlive a crash. Replace: it has none, and one made now would (worker_disks.go).
+	Disk    bool `json:"disk,omitempty"`
+	Replace bool `json:"replace,omitempty"`
 }
 
-func machineOf(a *ateapi.Actor) machineJSON {
+func (cw *clusterWorkers) machineOf(a *ateapi.Actor) machineJSON {
 	return machineJSON{
-		Name:  strings.TrimPrefix(a.GetMetadata().GetName(), workerPrefix),
-		ID:    a.GetMetadata().GetUid(),
-		State: strings.ToLower(strings.TrimPrefix(a.GetStatus().GetState().String(), "ACTOR_STATE_")),
+		Disk:    hasDisk(a),
+		Replace: cw.disks && !hasDisk(a),
+		Name:    strings.TrimPrefix(a.GetMetadata().GetName(), workerPrefix),
+		ID:      a.GetMetadata().GetUid(),
+		State:   strings.ToLower(strings.TrimPrefix(a.GetStatus().GetState().String(), "ACTOR_STATE_")),
+		Node:    a.GetStatus().GetWorkerAssignment().GetNodeName(),
 	}
 }
 
@@ -162,7 +180,7 @@ func (c *clusters) serveMachines(w http.ResponseWriter, r *http.Request, dp, res
 			clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
 			return
 		}
-		writeJSON(w, machineOf(a))
+		writeJSON(w, c.workers.machineOf(a))
 	case action == "" && r.Method == http.MethodPut:
 		// {"project": id} makes it a host for that project's workers alone, with its secrets (project_secrets.go).
 		// No body, or an older core: a host for any project.
@@ -193,8 +211,16 @@ func (c *clusters) serveMachines(w http.ResponseWriter, r *http.Request, dp, res
 			clusterError(w, http.StatusBadGateway, "provision_failed", "the org's agents: "+err.Error())
 			return
 		}
-		if err := c.g.prov.Provision(r.Context(), ref, workerTemplate, opts); err != nil {
+		// The wake runs on when the core goes away: the core's own snapshot cuts its connections, and a wake
+		// cancelled with one left the host asleep, or running with nobody asking for its link.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), workerHostWakeTimeout)
+		defer cancel()
+		if err := c.g.prov.Provision(ctx, ref, workerTemplate, opts); err != nil {
 			slog.Error("worker provision", "dp", dp, "machine", name, "err", err)
+			if status.Code(err) == codes.ResourceExhausted {
+				clusterError(w, http.StatusServiceUnavailable, "no_room", noMachineRoom)
+				return
+			}
 			clusterError(w, http.StatusBadGateway, "provision_failed", err.Error())
 			return
 		}
@@ -203,8 +229,14 @@ func (c *clusters) serveMachines(w http.ResponseWriter, r *http.Request, dp, res
 			clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
 			return
 		}
-		writeJSON(w, machineOf(a))
+		writeJSON(w, c.workers.machineOf(a))
 	case action == "" && r.Method == http.MethodDelete:
+		// Only the core's repair deletes one host, once a revert didn't help. It must not outrun a save that is still
+		// being uploaded either: deleting the actor deletes its snapshots. The core keeps waking the host meanwhile.
+		if a, err := c.workers.actors.Actor(r.Context(), ref); err == nil && awaitsSave(a) {
+			clusterError(w, http.StatusConflict, "cannot_delete", "its last save is still being uploaded")
+			return
+		}
 		c.workers.drop(ref)
 		if err := c.g.prov.Delete(r.Context(), ref); err != nil {
 			clusterError(w, http.StatusBadGateway, "delete_failed", err.Error())
@@ -226,7 +258,7 @@ func (c *clusters) serveMachines(w http.ResponseWriter, r *http.Request, dp, res
 		go func() {
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), workerHostSuspendTimeout)
 			defer cancel()
-			err := c.workers.actors.Suspend(ctx, ref)
+			err := c.workers.actors.SuspendAsync(ctx, ref)
 			if err != nil && status.Code(err) != codes.FailedPrecondition { // already suspended
 				slog.Warn("worker host suspend failed", "atespace", ref.atespace, "actor", ref.name, "err", err)
 			}
@@ -235,7 +267,12 @@ func (c *clusters) serveMachines(w http.ResponseWriter, r *http.Request, dp, res
 	case action == "revert" && r.Method == http.MethodPost:
 		// The core's repair of a worker host that won't come up (quarkd worker_hosts.rs Doctor): its broken run
 		// is thrown away and it sleeps at its last saved snapshot, to be woken again. Substrate refuses some
-		// states (a stuck SUSPENDING); the core then replaces the host.
+		// states (a stuck SUSPENDING); the core then replaces the host, unless it may have work of its own. A host
+		// whose newest save is still being uploaded is not reverted: that would throw the save away.
+		if a, err := c.workers.actors.Actor(r.Context(), ref); err == nil && awaitsSave(a) {
+			clusterError(w, http.StatusConflict, "cannot_revert", "its last save is still being uploaded")
+			return
+		}
 		c.workers.drop(ref)
 		err := c.workers.actors.Revert(r.Context(), ref.atespace, ref.name)
 		switch status.Code(err) {
@@ -277,7 +314,7 @@ func (c *clusters) listMachines(w http.ResponseWriter, r *http.Request, dp strin
 	out := []machineJSON{}
 	for _, a := range actors {
 		if strings.HasPrefix(a.GetMetadata().GetName(), workerPrefix) {
-			out = append(out, machineOf(a))
+			out = append(out, c.workers.machineOf(a))
 		}
 	}
 	writeJSON(w, out)
