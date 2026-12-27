@@ -25,6 +25,7 @@ page lists every merged pull request.
 
 ### Fixed
 
+- quarkd no longer logs "reading status file … No such file" every few seconds for each worker on a connected worker host that never wrote a status file.
 - Workers start again on a worker host that is still on an older release than the rest of the runtime, as when its upgrade failed. Every start there failed with "unknown field `fatal_patterns`". OpenCode workers still need the host upgraded.
 
 ## 0.5.0-beta.4

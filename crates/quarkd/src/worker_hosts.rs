@@ -711,8 +711,9 @@ const READ_FROM: &str = r#"f=$1; o=$2; [ -f "$f" ] || { echo 0; exit 0; }; n=$(w
 const READ_LOG: &str = r#"f=$1; o=$2; n=$(wc -c < "$f") || exit 1; [ "$n" -lt "$o" ] && o=0; echo "$o"; tail -c +"$((o + 1))" "$f" | head -c "$3""#;
 
 /// [`READ_FROM`] with the file's identity on a first line, then where
-/// reading starts, then the bytes. A missing file prints `0` for both.
-const READ_FROM_MARKED: &str = r#"f=$1; o=$2; if [ -f "$f" ]; then stat -c '%d:%i' "$f" 2>/dev/null || echo unknown; else echo missing; fi; n=$(wc -c < "$f" 2>/dev/null || echo 0); [ "$n" -lt "$o" ] && o=0; echo "$o"; [ -f "$f" ] && tail -c +"$((o + 1))" "$f""#;
+/// reading starts, then the bytes. A missing file is empty: a worker that
+/// reports through its tools never writes one.
+const READ_FROM_MARKED: &str = r#"f=$1; o=$2; [ -f "$f" ] || { echo missing; echo 0; exit 0; }; stat -c '%d:%i' "$f" 2>/dev/null || echo unknown; n=$(wc -c < "$f"); [ "$n" -lt "$o" ] && o=0; echo "$o"; tail -c +"$((o + 1))" "$f""#;
 
 fn parse_read_from_marked(out: &[u8]) -> Option<(u64, Vec<u8>, Option<String>)> {
     let first = out.iter().position(|b| *b == b'\n')?;
@@ -3424,7 +3425,10 @@ exit = "/exit"
                 [f.to_string_lossy().into_owned(), offset.to_string()],
             );
             let exec = &exec;
-            async move { parse_read_from_marked(&exec.run(&cmd).await.unwrap().stdout).unwrap() }
+            async move {
+                let out = exec.run(&cmd).await.unwrap().check("reading").unwrap();
+                parse_read_from_marked(&out.stdout).unwrap()
+            }
         };
         assert_eq!(read(0).await, (0, Vec::new(), None));
         std::fs::write(&f, "working: a\ndone: b\n").unwrap();

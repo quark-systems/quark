@@ -1,5 +1,5 @@
 """A stand-in for Anthropic's Messages API that runs next to a real Claude Code, in tests that need an agent but no
-account (kind-disk-test.py). It answers "ok"; a message with WORK in it gets a shell command that runs for ten minutes.
+account (disk-test.py). It answers "ok"; a message with WORK in it gets a shell command that runs for ten minutes.
 Every conversation it is sent is a line of the log.
 
   python3 scripted-model.py LOG      (on 127.0.0.1:18999)
