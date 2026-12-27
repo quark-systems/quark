@@ -1215,15 +1215,16 @@ impl GhForge {
             // is stored only after a reactions read succeeds) stays
             // moved: retry that too at most every five minutes, or
             // every refresh re-reads all the comment lists.
+            // Only a failed read records a try (below, with the
+            // missing parts): recording here would throttle the
+            // next count change too, even after a successful read.
             let thumbs_try_due = if thumbs_moved {
-                let mut tried = self.missing_tried.lock().unwrap();
-                match tried.get(url) {
-                    Some(at) if at.elapsed() < Duration::from_secs(300) => false,
-                    _ => {
-                        tried.insert(url.to_string(), Instant::now());
-                        true
-                    }
-                }
+                !self
+                    .missing_tried
+                    .lock()
+                    .unwrap()
+                    .get(url)
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(300))
             } else {
                 false
             };
@@ -2654,6 +2655,59 @@ mod tests {
         // Two comment reads only (first, then the moved count):
         // 2 x 4 api calls (three lists + the failed reactions read).
         assert_eq!(lines.iter().filter(|l| l.starts_with("api ")).count(), 8);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn two_thumbs_up_moves_within_five_minutes_both_reread() {
+        let _guard = HOLD_TEST.lock().unwrap();
+        quark_gh::reset_holds_for_tests();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let count = dir.path().join("count");
+        std::fs::write(&count, "0").unwrap();
+        let script = dir.path().join("gh");
+        // `updatedAt` never moves; the thumbs-up count goes 0, 1, 2
+        // and every reactions read succeeds. Each move must re-read,
+        // not only the first: the retry delay follows a failed read.
+        let groups1 = r#"[{"content":"THUMBS_UP","users":{"totalCount":1}}]"#;
+        let groups2 = r#"[{"content":"THUMBS_UP","users":{"totalCount":2}}]"#;
+        let json = r#"{"number":1,"title":"t","state":"OPEN","isDraft":false,"author":{"login":"a"},"headRefName":"f","baseRefName":"main","headRefOid":"abc","mergeable":"MERGEABLE","reviewDecision":"","additions":0,"deletions":0,"changedFiles":0,"createdAt":"2026-10-02T00:00:00Z","updatedAt":"2026-10-02T01:00:00Z","mergedAt":null,"closedAt":null,"statusCheckRollup":[],"reviews":[],"reactionGroups":GROUPS}"#;
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1\" in\n\
+                  pr) n=$(cat {count}); n=$((n + 1)); echo $n > {count}; if [ $n -ge 3 ]; then groups='{groups2}'; elif [ $n -ge 2 ]; then groups='{groups1}'; else groups='[]'; fi; printf '%s' '{json}' | sed \"s|GROUPS|$groups|\";;\n\
+                  api) echo '[]';;\nesac\n",
+                log = log.display(),
+                count = count.display(),
+                json = json,
+                groups1 = groups1,
+                groups2 = groups2,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = GhForge::new(script.display().to_string());
+        let url = "https://github.com/a/b/pull/1";
+        let forge: &dyn Forge = &gh;
+        forge.watch_cooldown(url, false, true);
+        for _ in 0..3 {
+            assert_eq!(
+                forge.pull_request(url).await.unwrap().reactions,
+                Some(vec![])
+            );
+        }
+        // Three comment reads: first, then each moved count.
+        assert_eq!(
+            sent(dir.path())
+                .iter()
+                .filter(|l| l.starts_with("api "))
+                .count(),
+            12
+        );
     }
 
     #[cfg(unix)]
