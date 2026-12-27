@@ -131,6 +131,30 @@ async fn a_workers_gh_never_waits_for_a_prompt() {
     assert!(keyring.prompts_shown() > 0);
 }
 
+/// A refreshable login in the file needs no advice from the shim; a
+/// login that is only in the keyring gets today's advice, and gh
+/// still runs.
+#[tokio::test]
+async fn the_shim_advises_only_when_the_login_is_not_in_the_file() {
+    let bus = Bus::start();
+    let keyring = FakeKeyring::start(&bus).await;
+    keyring.change(|k| k.locked = true);
+    let m = Machine::new(&bus.address);
+    fake::gh_login_refreshable(m.dir.path());
+    let out = said(m.command("gh", true).args(["auth", "token"]), LIMIT).await;
+    assert_eq!(out, Some(("file".into(), String::new())));
+
+    fake::gh_login(m.dir.path(), false);
+    let (_, why) = said(m.command("gh", true).args(["auth", "token"]), LIMIT)
+        .await
+        .unwrap();
+    assert!(why.contains("the system keyring is locked"), "{why}");
+    assert!(why.contains(quark_gh::SIGN_IN), "{why}");
+    // gh still ran: its own words follow the advice.
+    assert!(why.contains("To get started"), "{why}");
+    assert_eq!(keyring.prompts_shown(), 0, "nobody was asked");
+}
+
 /// The other ways a worker gets to `gh`: a login shell that sets `PATH`
 /// anew, and git, whose config names `gh` by its path. Through the
 /// environment a real quarkd gives what it starts.

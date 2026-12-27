@@ -670,26 +670,13 @@ impl Gh {
     /// Where `gh`'s config file says its logins are. The tokens themselves
     /// are never kept.
     fn logins(&self) -> Logins {
-        #[derive(serde::Deserialize)]
-        struct Host {
-            oauth_token: Option<serde::de::IgnoredAny>,
-        }
-        let hosts: BTreeMap<String, Host> = self
+        let Some(text) = self
             .config_dir()
             .and_then(|d| std::fs::read_to_string(d.join("hosts.yml")).ok())
-            .and_then(|s| serde_yaml_ng::from_str(&s).ok())
-            .unwrap_or_default();
-        let in_file = |h: &Host| h.oauth_token.is_some();
-        if hosts.is_empty() {
-            Logins::None
-        } else if hosts
-            .get("github.com")
-            .map_or_else(|| hosts.values().all(in_file), in_file)
-        {
-            Logins::InFile
-        } else {
-            Logins::NotInFile
-        }
+        else {
+            return Logins::None;
+        };
+        logins_from_yaml(&text)
     }
 
     fn config_dir(&self) -> Option<PathBuf> {
@@ -707,6 +694,108 @@ enum Logins {
     /// that host, those of every host it does know.
     InFile,
     NotInFile,
+}
+
+/// Where `hosts.yml` says the logins are, read as a generic YAML value so an
+/// odd or unknown key never fails the whole file or panics.
+///
+/// gh's shapes (checked against cli/cli's `internal/config`): the host
+/// itself carries `oauth_token` (the active copy `activateUser` mirrors in),
+/// and `users:` carries one entry per account, each with its own
+/// `oauth_token` or a `refreshable_oauth_token` record. `TokenForUser`
+/// resolves a user from their keyring slot, then their refreshable record,
+/// then their per-user `oauth_token`, and `ActiveToken` first tries the
+/// host-level token, then the user named by the host's `user:` field. So a
+/// host counts as in the file when the host, or that active user, has a
+/// non-empty `oauth_token` or a `refreshable_oauth_token` with a non-empty
+/// `access_token` or `refresh_token`; a token belonging only to another
+/// user does not count for the active one. An older layout has only the
+/// host-level `oauth_token` and no `users:`. Reading is generous beyond
+/// those shapes: any other non-empty key whose name contains `token`
+/// (except expiry-only keys) also counts, so a future gh shape does not
+/// get blamed on the keyring.
+fn logins_from_yaml(text: &str) -> Logins {
+    let Ok(serde_yaml_ng::Value::Mapping(hosts)) =
+        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text)
+    else {
+        return Logins::None;
+    };
+    if hosts.is_empty() {
+        return Logins::None;
+    }
+    let in_file = |v: &serde_yaml_ng::Value| host_in_file(v);
+    match hosts.get(serde_yaml_ng::Value::String("github.com".into())) {
+        Some(host) => {
+            if in_file(host) {
+                Logins::InFile
+            } else {
+                Logins::NotInFile
+            }
+        }
+        None => {
+            if hosts.values().all(in_file) {
+                Logins::InFile
+            } else {
+                Logins::NotInFile
+            }
+        }
+    }
+}
+
+/// Whether one host entry (or one entry under `users:`) holds a usable
+/// token in the file itself.
+fn host_in_file(v: &serde_yaml_ng::Value) -> bool {
+    if non_empty_str(v.get("oauth_token")) || unknown_token_key(v) {
+        return true;
+    }
+    // The active user, and only that user.
+    let Some(user) = v.get("user").and_then(serde_yaml_ng::Value::as_str) else {
+        return false;
+    };
+    if user.trim().is_empty() {
+        return false;
+    }
+    let Some(users) = v.get("users") else {
+        return false;
+    };
+    match users.get(serde_yaml_ng::Value::String(user.to_string())) {
+        Some(entry) => host_in_file(entry),
+        None => false,
+    }
+}
+
+fn non_empty_str(v: Option<&serde_yaml_ng::Value>) -> bool {
+    v.and_then(serde_yaml_ng::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// A token in the file under a name Quark does not know yet, so a future
+/// gh shape still counts as in the file instead of blaming the keyring:
+/// any key, at any depth except under `users:` (the active user is
+/// checked separately, so another user's token never counts for them),
+/// whose name contains `token` and that holds a non-empty string, or a
+/// mapping holding such a key. Keys that only describe a token's expiry
+/// (`..._expires_at`, `..._expires_in`) never count on their own.
+fn unknown_token_key(v: &serde_yaml_ng::Value) -> bool {
+    let Some(map) = v.as_mapping() else {
+        return false;
+    };
+    map.iter().any(|(k, child)| {
+        let Some(key) = k.as_str() else {
+            return false;
+        };
+        let lower = key.to_ascii_lowercase();
+        if lower == "users" {
+            return false;
+        }
+        if lower.contains("token")
+            && !lower.ends_with("_expires_at")
+            && !lower.ends_with("_expires_in")
+        {
+            return non_empty_str(Some(child)) || unknown_token_key(child);
+        }
+        child.as_mapping().is_some() && unknown_token_key(child)
+    })
 }
 
 /// Whether GitHub answered as it does to someone without a login, for whom
@@ -865,6 +954,105 @@ mod tests {
             ok,
             stderr: stderr.into(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn logins_from_yaml_shapes() {
+        // Older layout: host-level token only.
+        assert_eq!(
+            logins_from_yaml(
+                "github.com:\n    oauth_token: made-up\n    git_protocol: https\n    user: octo\n"
+            ),
+            Logins::InFile
+        );
+        // Secure storage: users entry with no token (keyring only).
+        assert_eq!(
+            logins_from_yaml("github.com:\n    user: octo\n    users:\n        octo:\n"),
+            Logins::NotInFile
+        );
+        // Per-user oauth_token for the active user.
+        assert_eq!(
+            logins_from_yaml("github.com:\n    user: octo\n    users:\n        octo:\n            oauth_token: made-up\n"),
+            Logins::InFile
+        );
+        // Refreshable only, as gh 2.108 writes it.
+        let refreshable = "github.com:\n    users:\n        someone:\n            refreshable_oauth_token:\n                access_token: made-up\n                refresh_token: made-up\n                expires_in: 28800\n                expires_at: 2026-12-27T01:33:21Z\n                refresh_token_expires_in: 15897600\n                refresh_token_expires_at: 2027-06-26T17:33:21Z\n    git_protocol: https\n    user: someone\n";
+        assert_eq!(logins_from_yaml(refreshable), Logins::InFile);
+        // Refresh token alone still counts as in the file.
+        assert_eq!(
+            logins_from_yaml("github.com:\n    user: octo\n    users:\n        octo:\n            refreshable_oauth_token:\n                refresh_token: made-up\n"),
+            Logins::InFile
+        );
+        // Only another user has a token: not the active one's.
+        assert_eq!(
+            logins_from_yaml("github.com:\n    user: octo\n    users:\n        other:\n            oauth_token: made-up\n        octo:\n"),
+            Logins::NotInFile
+        );
+        // Host-level refreshable record.
+        assert_eq!(
+            logins_from_yaml("github.com:\n    refreshable_oauth_token:\n        access_token: made-up\n    user: octo\n"),
+            Logins::InFile
+        );
+        // Empty tokens do not count.
+        assert_eq!(
+            logins_from_yaml("github.com:\n    oauth_token: ''\n    user: octo\n    users:\n        octo:\n            refreshable_oauth_token:\n                access_token: ''\n"),
+            Logins::NotInFile
+        );
+        // Unknown token-like keys and odd values do not panic or hide a real token.
+        assert_eq!(
+            logins_from_yaml("github.com:\n    some_new_token_key: made-up\n    oauth_token: 42\n    user: octo\n    users:\n        octo:\n            oauth_token: made-up\n"),
+            Logins::InFile
+        );
+        // A future gh shape: an unknown token key on the host, or only
+        // under the active user, counts as in the file.
+        assert_eq!(
+            logins_from_yaml("github.com:\n    future_token: made-up\n    user: octo\n"),
+            Logins::InFile
+        );
+        assert_eq!(
+            logins_from_yaml("github.com:\n    user: octo\n    users:\n        octo:\n            some_new_token: made-up\n"),
+            Logins::InFile
+        );
+        assert_eq!(
+            logins_from_yaml("github.com:\n    user: octo\n    users:\n        octo:\n            credential:\n                api_token: made-up\n"),
+            Logins::InFile
+        );
+        // Expiry-only keys do not count, and neither does an unknown
+        // token key belonging only to another user.
+        assert_eq!(
+            logins_from_yaml("github.com:\n    user: octo\n    users:\n        octo:\n            refresh_token_expires_at: 2099-01-01T00:00:00Z\n            token_expires_in: 28800\n"),
+            Logins::NotInFile
+        );
+        assert_eq!(
+            logins_from_yaml("github.com:\n    user: octo\n    users:\n        other:\n            future_token: made-up\n        octo:\n"),
+            Logins::NotInFile
+        );
+        // A user entry with no token key at all is still keyring-only.
+        assert_eq!(
+            logins_from_yaml("github.com:\n    user: octo\n    users:\n        octo:\n            git_protocol: https\n"),
+            Logins::NotInFile
+        );
+        assert_eq!(
+            logins_from_yaml("github.com:\n    oauth_token: 42\n"),
+            Logins::NotInFile
+        );
+        // No github.com: every host must be in the file.
+        assert_eq!(
+            logins_from_yaml("ghe.example:\n    oauth_token: made-up\n"),
+            Logins::InFile
+        );
+        assert_eq!(
+            logins_from_yaml("ghe.example:\n    user: octo\n"),
+            Logins::NotInFile
+        );
+        // Unreadable / odd files: no panic, no login.
+        for bad in ["", "not: [valid", "- just\n- a\n- list"] {
+            assert_eq!(logins_from_yaml(bad), Logins::None, "{bad:?}");
+        }
+        // A host present but with no usable token shape.
+        for odd in ["github.com: hello\n", "github.com:\n    users: []\n"] {
+            assert_eq!(logins_from_yaml(odd), Logins::NotInFile, "{odd:?}");
         }
     }
 
