@@ -139,6 +139,9 @@ impl NativeSupervision {
             .with_settle(Arc::new(quark_supervisor::ProductionSettle {
                 db: opencode_db,
             }))
+            .with_host_settle(Arc::new(crate::worker_hosts::RelayHostSettle {
+                places: Arc::new(places.clone()),
+            }))
             .with_conversations(Arc::new(Transcripts::from_env()))
             .with_launched(Arc::new(crate::project_secrets::LaunchedSecrets))
             .with_hosts(Arc::new(places.clone()))

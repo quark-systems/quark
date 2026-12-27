@@ -1,5 +1,9 @@
 //! Clearing a suspended OpenCode session, through OpenCode's own API.
 //!
+//! Shared by the supervisor on quarkd's machine and by the relay on a
+//! worker host: the host's own OpenCode database is settled in the same
+//! way, from the relay's one-shot `opencode-settle` command.
+//!
 //! A worker stopped or killed mid-turn leaves its session marked
 //! `time_suspended` in OpenCode's database (the mark is set while a session
 //! runs, and only a run that ends clears it). The next `opencode serve
@@ -77,27 +81,26 @@ pub fn boot_ms() -> Option<i64> {
     None
 }
 
-/// Claims made by Quark's own settle attempts, by session: a settle
+/// What Quark's own settle attempts remember, by session: a settle
 /// run claims the session itself, so a later retry must accept the
-/// claim it made rather than refusing it as another server's.
-static OWN_CLAIMS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
-    std::sync::OnceLock::new();
-
-fn own_claims() -> &'static std::sync::Mutex<std::collections::HashMap<String, i64>> {
-    OWN_CLAIMS.get_or_init(Default::default)
+/// claim it made rather than refusing it as another server's, and a
+/// switch back that did not complete must restore the remembered
+/// original rather than whatever the session currently shows (the
+/// dummy model). The supervisor keeps one in process; the relay, which
+/// settles one session per process, loads and saves it as JSON beside
+/// its own state so a retry there remembers the same way.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SettleState {
+    #[serde(default)]
+    pub claims: std::collections::HashMap<String, i64>,
+    #[serde(default)]
+    pub originals: std::collections::HashMap<String, quark_harness::opencode::SessionModel>,
 }
 
-/// Original models whose switch back did not complete, by session.
-/// A retry must restore these, not whatever the session currently
-/// shows (the dummy model).
-static ORIGINALS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, quark_harness::opencode::SessionModel>>,
-> = std::sync::OnceLock::new();
+static STATE: std::sync::OnceLock<std::sync::Mutex<SettleState>> = std::sync::OnceLock::new();
 
-fn originals() -> &'static std::sync::Mutex<
-    std::collections::HashMap<String, quark_harness::opencode::SessionModel>,
-> {
-    ORIGINALS.get_or_init(Default::default)
+fn state() -> &'static std::sync::Mutex<SettleState> {
+    STATE.get_or_init(Default::default)
 }
 
 /// Whether the last claim is safe to settle: this settle's own
@@ -135,7 +138,7 @@ pub fn claim_accepted(
 }
 
 /// What a settle attempt ended in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SettleOutcome {
     /// The mark was set, and is clear afterwards.
     Settled,
@@ -335,17 +338,32 @@ pub async fn settle(
     claim_deadline: Option<SystemTime>,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> SettleOutcome {
+    let mut remembered = state().lock().unwrap().clone();
+    let outcome = settle_with_state(db, session, claim_deadline, cancel, &mut remembered).await;
+    *state().lock().unwrap() = remembered;
+    outcome
+}
+
+/// [`settle`] over an explicit [`SettleState`], for a caller that
+/// persists it between attempts (the relay on a worker host).
+pub async fn settle_with_state(
+    db: &std::path::Path,
+    session: &str,
+    claim_deadline: Option<SystemTime>,
+    cancel: &std::sync::atomic::AtomicBool,
+    state: &mut SettleState,
+) -> SettleOutcome {
     // A previous attempt switched the model to the dummy provider
     // but did not switch it back. Its mark may already be clear, so
     // the mark check below must not run first: the session would be
     // skipped and left on the dummy model for good.
-    let remembered = originals().lock().unwrap().get(session).cloned();
+    let remembered = state.originals.get(session).cloned();
     if let Some(original) = remembered {
         let current = quark_harness::opencode::session_model(db, session);
         match remembered_action(current.as_ref()) {
             RememberedAction::RestoreOnly => {
                 if restore_model(db, session, &original).await {
-                    originals().lock().unwrap().remove(session);
+                    state.originals.remove(session);
                     return SettleOutcome::Settled;
                 }
                 // Still on the dummy model and the switch back
@@ -356,7 +374,7 @@ pub async fn settle(
             RememberedAction::DropAndContinue => {
                 // Resumed on its own model: the remembered one is
                 // stale, and an old model must never be put back.
-                originals().lock().unwrap().remove(session);
+                state.originals.remove(session);
             }
             RememberedAction::Retry => {
                 // The current model cannot be read: keep the
@@ -378,7 +396,7 @@ pub async fn settle(
     // server, so settling would start a second run beside it. A
     // claim this settle itself made earlier is accepted.
     let claim_before = quark_harness::opencode::session_claim_ms(db, session);
-    let own = own_claims().lock().unwrap().get(session).copied();
+    let own = state.claims.get(session).copied();
     if !claim_accepted(claim_before, claim_deadline, boot_ms(), own) {
         tracing::info!(
             session,
@@ -396,7 +414,7 @@ pub async fn settle(
     // The original model, whole (variant included): the settle run
     // switches away from it and back, and a model that cannot be read
     // is not switched at all.
-    let remembered = originals().lock().unwrap().get(session).cloned();
+    let remembered = state.originals.get(session).cloned();
     let Some(original) = remembered.or_else(|| quark_harness::opencode::session_model(db, session))
     else {
         tracing::warn!(session, "not settling: cannot read the session's model");
@@ -440,13 +458,10 @@ pub async fn settle(
         // Keep the original for a retry: the session may still be on
         // the dummy model, and reading it back as "original" would
         // restore nothing.
-        originals()
-            .lock()
-            .unwrap()
-            .insert(session.to_string(), original);
+        state.originals.insert(session.to_string(), original);
         return SettleOutcome::Failed;
     }
-    originals().lock().unwrap().remove(session);
+    state.originals.remove(session);
     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
         return SettleOutcome::Cancelled;
     }
@@ -455,16 +470,13 @@ pub async fn settle(
     if quark_harness::opencode::suspended_mark(db, session)
         == quark_harness::opencode::SuspendedMark::Unmarked
     {
-        own_claims().lock().unwrap().remove(session);
+        state.claims.remove(session);
         SettleOutcome::Settled
     } else {
         // Remember the claim this attempt made, so a retry accepts it.
         if let Some(claim) = quark_harness::opencode::session_claim_ms(db, session) {
             if Some(claim) != claim_before {
-                own_claims()
-                    .lock()
-                    .unwrap()
-                    .insert(session.to_string(), claim);
+                state.claims.insert(session.to_string(), claim);
             }
         }
         SettleOutcome::Failed

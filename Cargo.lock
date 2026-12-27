@@ -2161,6 +2161,7 @@ dependencies = [
  "quark-harness",
  "quark-redact",
  "quark-runtime",
+ "quark-settle",
  "quark-transcript",
  "quark-worktree",
  "rusqlite",
@@ -2206,6 +2207,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "quark-settle"
+version = "0.5.0-beta.4"
+dependencies = [
+ "async-trait",
+ "quark-harness",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "quark-supervisor"
 version = "0.5.0-beta.4"
 dependencies = [
@@ -2214,6 +2228,7 @@ dependencies = [
  "quark-eventlog",
  "quark-harness",
  "quark-sessions",
+ "quark-settle",
  "quark-systems",
  "quark-worker",
  "quark-worktree",

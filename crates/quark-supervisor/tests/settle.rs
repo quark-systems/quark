@@ -12,8 +12,8 @@ use common::{eventually, Env};
 use quark_core::{ProjectId, SessionBackend, TaskId};
 use quark_sessions::pty::PtySupervisor;
 use quark_supervisor::{
-    opencode_settle::SettleOutcome, Conversations, HostPlace, OpencodeSettle, Supervisor,
-    WorkerHosts, WorkerUrls,
+    opencode_settle::SettleOutcome, Conversations, HostOpencodeSettle, HostPlace, OpencodeSettle,
+    Supervisor, WorkerHosts, WorkerUrls,
 };
 
 struct AlwaysConversations;
@@ -404,6 +404,63 @@ async fn a_worker_host_session_is_not_queued() {
     sup.cancel(&p, &t).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     assert!(calls.lock().unwrap().is_empty(), "host session queued");
+}
+
+/// A host settle that records (host, session), like the local fake.
+struct RecordingHostSettle(Arc<Mutex<Vec<(String, String)>>>);
+
+#[async_trait]
+impl HostOpencodeSettle for RecordingHostSettle {
+    async fn settle(
+        &self,
+        host: &quark_core::HostId,
+        session: &str,
+        _deadline: Option<std::time::SystemTime>,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> SettleOutcome {
+        self.0
+            .lock()
+            .unwrap()
+            .push((host.as_str().to_string(), session.to_string()));
+        SettleOutcome::Settled
+    }
+}
+
+#[tokio::test]
+async fn a_worker_host_session_is_settled_through_the_host_settle() {
+    let env = Env::new();
+    let local = Arc::new(Mutex::new(Vec::new()));
+    let host_calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_hosts(Arc::new(OneHost {
+            place: Arc::new(LocalHost {
+                root: env.dir.path().join("host"),
+            }),
+        }))
+        .with_settle(Arc::new(RecordingSettle(local.clone())))
+        .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
+    let (p, t) = ids("t1");
+    let mut req = oc_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    sup.spawn(req).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.cancel(&p, &t).await.unwrap();
+    eventually("host session settled", async || {
+        host_calls
+            .lock()
+            .unwrap()
+            .contains(&("m1".to_string(), session.clone()))
+    })
+    .await;
+    // Only the recorded session of this worker, and never locally.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(host_calls.lock().unwrap().len(), 1);
+    assert!(
+        local.lock().unwrap().is_empty(),
+        "host session settled locally"
+    );
 }
 
 struct SkippingSettle(Arc<Mutex<Vec<String>>>);

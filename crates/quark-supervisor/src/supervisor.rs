@@ -474,10 +474,32 @@ pub trait OpencodeSettle: Send + Sync {
     ) -> crate::opencode_settle::SettleOutcome;
 }
 
+/// Settles one OpenCode session on a worker host, through its relay:
+/// the host's own database is settled in the same way as this
+/// machine's, from the same code. `None` from the relay (too old to
+/// know the request) is not a failure: the caller treats it as
+/// [`crate::opencode_settle::SettleOutcome::Skipped`], so it is not
+/// retried. An `Err` (the host is not connected, the link ended, the
+/// answer was unreadable) is retried with the same growing wait as a
+/// local settle, so a host that comes back settles its sessions.
+#[async_trait::async_trait]
+pub trait HostOpencodeSettle: Send + Sync {
+    async fn settle(
+        &self,
+        host: &HostId,
+        session: &str,
+        claim_deadline: Option<SystemTime>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> crate::opencode_settle::SettleOutcome;
+}
+
 /// One queued settle: the session, when Quark's run of it ended, the
 /// earliest next attempt, and how many attempts have been made.
 struct SettleEntry {
     session: String,
+    /// The worker host whose OpenCode database holds `session`, or
+    /// `None` for this machine.
+    host: Option<HostId>,
     claim_deadline: Option<SystemTime>,
     next_try: Instant,
     attempts: u32,
@@ -510,6 +532,8 @@ pub(crate) struct SettleState {
 struct SettleInner {
     pending: Vec<SettleEntry>,
     active: Option<(String, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    /// The host of the active settle, when it is a host one.
+    active_host: Option<HostId>,
     running: bool,
     /// Sessions a resume is holding: queued and started settles
     /// refuse them until the run ends.
@@ -816,6 +840,8 @@ pub struct Supervisor {
     handling: tokio::sync::Mutex<Seq>,
     /// Settles an OpenCode session, in the background, one at a time.
     settle: Option<Arc<dyn OpencodeSettle>>,
+    /// Settles an OpenCode session on a worker host, through its relay.
+    host_settle: Option<Arc<dyn HostOpencodeSettle>>,
     /// Shared queue state, so clones of the supervisor see one queue.
     settle_state: Arc<SettleState>,
     /// Notified with the tasks a pass recovered, so the daemon can
@@ -888,6 +914,7 @@ impl Supervisor {
             warm_backoff_after: WARM_BACKOFF,
             handling: tokio::sync::Mutex::new(handled),
             settle: None,
+            host_settle: None,
             settle_state: Arc::default(),
             recovered_hook: None,
             before_delivered: None,
@@ -898,6 +925,13 @@ impl Supervisor {
     /// sessions are left marked (tests that do not care).
     pub fn with_settle(mut self, settle: Arc<dyn OpencodeSettle>) -> Self {
         self.settle = Some(settle);
+        self
+    }
+
+    /// Use `settle` for OpenCode sessions that end on worker hosts.
+    /// Without one, host sessions are left marked.
+    pub fn with_host_settle(mut self, settle: Arc<dyn HostOpencodeSettle>) -> Self {
+        self.host_settle = Some(settle);
         self
     }
 
@@ -934,6 +968,30 @@ impl Supervisor {
         queue_settle_state(
             &self.settle_state,
             self.settle.clone(),
+            self.host_settle.clone(),
+            None,
+            session,
+            claim_deadline,
+        );
+    }
+
+    /// Queue `session` on worker host `host` for settling in the
+    /// background. The caller has established the run ended (its exit
+    /// was recorded); the settle decides by the host's database.
+    pub fn queue_host_settle(
+        &self,
+        host: &HostId,
+        session: &str,
+        claim_deadline: Option<SystemTime>,
+    ) {
+        if self.host_settle.is_none() {
+            return;
+        }
+        queue_settle_state(
+            &self.settle_state,
+            self.settle.clone(),
+            self.host_settle.clone(),
+            Some(host.clone()),
             session,
             claim_deadline,
         );
@@ -2847,13 +2905,16 @@ impl Supervisor {
                 .manifests
                 .resolve(&g.harness)
                 .is_some_and(|m| quark_harness::opencode::is_opencode(m))
-                && self
-                    .worker(project, task)
-                    .map(|w| w.assignment.host.is_none())
-                    .unwrap_or(false)
             {
                 release_held(&self.settle_state, session);
-                self.queue_settle(session, Some(SystemTime::now()));
+                match self
+                    .worker(project, task)
+                    .ok()
+                    .and_then(|w| w.assignment.host.clone())
+                {
+                    Some(host) => self.queue_host_settle(&host, session, Some(SystemTime::now())),
+                    None => self.queue_settle(session, Some(SystemTime::now())),
+                }
             }
         }
         Ok(())
@@ -3232,13 +3293,18 @@ impl Supervisor {
         // settling in the background: the settle decides by the mark
         // itself, and a generation still running is left to its
         // supervisor. Starting must not wait for any of it.
-        let local: HashSet<(ProjectId, TaskId)> = self
+        // Every task's host, as the fleet sees it now: a host session
+        // is queued on its host (retried until the host is reachable
+        // again), a local one here. A task moved since the generation
+        // ran is queued on its current host; an absent id there is
+        // unmarked and skipped, and the next exit queues it again.
+        let hosts_by_task: HashMap<(ProjectId, TaskId), Option<HostId>> = self
             .fleet
             .all()
             .into_iter()
-            .filter(|w| w.assignment.host.is_none())
-            .map(|w| (w.project, w.task))
+            .map(|w| ((w.project, w.task), w.assignment.host))
             .collect();
+
         let alive: HashSet<SessionId> = self
             .sessions
             .list()
@@ -3266,10 +3332,12 @@ impl Supervisor {
         let log = self.log.clone();
         let manifests = self.manifests.clone();
         let settle = self.settle.clone();
+        let host_settle = self.host_settle.clone();
         let state = self.settle_state.clone();
         tokio::spawn(async move {
             let mut after = quark_core::Seq::ZERO;
-            let mut by_generation: HashMap<String, (String, SessionId, String)> = HashMap::new();
+            let mut by_generation: HashMap<String, (ProjectId, TaskId, String, SessionId, String)> =
+                HashMap::new();
             let mut exits: HashMap<String, SystemTime> = HashMap::new();
             loop {
                 let Ok(events) = log.read(after, BATCH).await else {
@@ -3283,9 +3351,6 @@ impl Supervisor {
                     let Some(task) = &event.task else {
                         continue;
                     };
-                    if !local.contains(&(event.project.clone(), task.clone())) {
-                        continue;
-                    }
                     match event.kind.0.as_str() {
                         "supervisor.launched" => {
                             if let Ok(SupervisorEvent::Launched {
@@ -3296,7 +3361,16 @@ impl Supervisor {
                                 ..
                             }) = event.decode::<SupervisorEvent>()
                             {
-                                by_generation.insert(generation, (session, terminal, harness));
+                                by_generation.insert(
+                                    generation,
+                                    (
+                                        event.project.clone(),
+                                        task.clone(),
+                                        session,
+                                        terminal,
+                                        harness,
+                                    ),
+                                );
                             }
                         }
                         "supervisor.exited" => {
@@ -3323,7 +3397,7 @@ impl Supervisor {
             // The end of the last run of each session, across its
             // generations: the claim deadline for the settle.
             let mut last_exit: HashMap<String, SystemTime> = HashMap::new();
-            for (generation, (session, _, _)) in &by_generation {
+            for (generation, (_, _, session, _, _)) in &by_generation {
                 if let Some(at) = exits.get(generation) {
                     last_exit
                         .entry(session.clone())
@@ -3332,7 +3406,7 @@ impl Supervisor {
                 }
             }
             let mut queued: HashSet<String> = HashSet::new();
-            for (_, (session, terminal, harness)) in by_generation {
+            for (_, (project, task, session, terminal, harness)) in by_generation {
                 if live_sessions.contains(&session) || alive.contains(&terminal) {
                     continue;
                 }
@@ -3343,12 +3417,18 @@ impl Supervisor {
                     continue;
                 }
                 if queued.insert(session.clone()) {
-                    queue_settle_state(
-                        &state,
-                        settle.clone(),
-                        &session,
-                        last_exit.get(&session).copied(),
-                    );
+                    // Queue on the task's current host; a task the
+                    // fleet no longer knows has no host to queue on.
+                    if let Some(host) = hosts_by_task.get(&(project, task)) {
+                        queue_settle_state(
+                            &state,
+                            settle.clone(),
+                            host_settle.clone(),
+                            host.clone(),
+                            &session,
+                            last_exit.get(&session).copied(),
+                        );
+                    }
                 }
             }
         });
@@ -4448,10 +4528,14 @@ impl Supervisor {
                         .manifests
                         .resolve(&g.harness)
                         .is_some_and(|m| quark_harness::opencode::is_opencode(m))
-                        && w.assignment.host.is_none()
                     {
                         release_held(&self.settle_state, session);
-                        self.queue_settle(session, Some(SystemTime::now()));
+                        match &w.assignment.host {
+                            Some(host) => {
+                                self.queue_host_settle(host, session, Some(SystemTime::now()))
+                            }
+                            None => self.queue_settle(session, Some(SystemTime::now())),
+                        }
                     }
                 }
                 t.exited += 1;
@@ -5515,10 +5599,14 @@ fn release_held(state: &Arc<SettleState>, session: &str) {
 pub(crate) fn queue_settle_state(
     state: &Arc<SettleState>,
     settle: Option<Arc<dyn OpencodeSettle>>,
+    host_settle: Option<Arc<dyn HostOpencodeSettle>>,
+    host: Option<HostId>,
     session: &str,
     claim_deadline: Option<SystemTime>,
 ) {
-    let Some(settle) = settle else {
+    // A host session needs the host settle, a local one the local one;
+    // without the one it needs, nothing is queued.
+    if host.is_some() && host_settle.is_none() || host.is_none() && settle.is_none() {
         return;
     };
     let mut inner = state.inner.lock().unwrap();
@@ -5526,7 +5614,11 @@ pub(crate) fn queue_settle_state(
         return;
     }
     // Already pending: take the later deadline and make it due now.
-    if let Some(entry) = inner.pending.iter_mut().find(|e| e.session == session) {
+    if let Some(entry) = inner
+        .pending
+        .iter_mut()
+        .find(|e| e.session == session && e.host == host)
+    {
         if claim_deadline.is_some_and(|d| entry.claim_deadline.is_none_or(|old| d > old)) {
             entry.claim_deadline = claim_deadline;
         }
@@ -5537,7 +5629,7 @@ pub(crate) fn queue_settle_state(
     if inner
         .active
         .as_ref()
-        .is_some_and(|(active, _)| active == session)
+        .is_some_and(|(active, _)| active == session && inner.active_host == host)
     {
         if let Some(deadline) = claim_deadline {
             inner
@@ -5554,6 +5646,7 @@ pub(crate) fn queue_settle_state(
     }
     inner.pending.push(SettleEntry {
         session: session.to_string(),
+        host,
         claim_deadline,
         next_try: Instant::now(),
         attempts: 0,
@@ -5564,14 +5657,18 @@ pub(crate) fn queue_settle_state(
     inner.running = true;
     drop(inner);
     let state = state.clone();
-    tokio::spawn(settle_loop(state, settle));
+    tokio::spawn(settle_loop(state, settle, host_settle));
 }
 
 /// Drain the settle queue, one session at a time. Free, not a method,
 /// so the spawned task owns the shared state instead of borrowing a
 /// supervisor. A skipped or failed session is retried with a growing
 /// wait, capped, until it settles or runs out of attempts.
-async fn settle_loop(state: Arc<SettleState>, settle: Arc<dyn OpencodeSettle>) {
+async fn settle_loop(
+    state: Arc<SettleState>,
+    settle: Option<Arc<dyn OpencodeSettle>>,
+    host_settle: Option<Arc<dyn HostOpencodeSettle>>,
+) {
     loop {
         // Take the earliest due entry, atomically with the running
         // flag: a session queued while the queue drains is never
@@ -5593,6 +5690,7 @@ async fn settle_loop(state: Arc<SettleState>, settle: Arc<dyn OpencodeSettle>) {
                         (None, Some(Duration::ZERO))
                     } else {
                         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        inner.active_host = entry.host.clone();
                         inner.active = Some((entry.session.clone(), cancel.clone()));
                         (Some((entry, cancel)), None)
                     }
@@ -5623,16 +5721,31 @@ async fn settle_loop(state: Arc<SettleState>, settle: Arc<dyn OpencodeSettle>) {
         let Some((mut entry, cancel)) = entry else {
             return;
         };
-        let settle = settle.clone();
         let session = entry.session.clone();
         let claim_deadline = entry.claim_deadline;
+        let entry_host = entry.host.clone();
         let handle = tokio::spawn({
             let cancel = cancel.clone();
-            async move { settle.settle(&session, claim_deadline, &cancel).await }
+            let settle = settle.clone();
+            let host_settle = host_settle.clone();
+            async move {
+                match (entry_host, host_settle, settle) {
+                    (Some(host), Some(host_settle), _) => {
+                        host_settle
+                            .settle(&host, &session, claim_deadline, &cancel)
+                            .await
+                    }
+                    (None, _, Some(settle)) => {
+                        settle.settle(&session, claim_deadline, &cancel).await
+                    }
+                    _ => crate::opencode_settle::SettleOutcome::Skipped,
+                }
+            }
         });
         let outcome = handle.await;
         let mut inner = state.inner.lock().unwrap();
         inner.active = None;
+        inner.active_host = None;
         // A later deadline recorded while this ran applies to the retry.
         if let Some(newer) = inner.deadline_updates.remove(&entry.session) {
             if newer > entry.claim_deadline.unwrap_or(SystemTime::UNIX_EPOCH) {
@@ -5659,6 +5772,7 @@ async fn settle_loop(state: Arc<SettleState>, settle: Arc<dyn OpencodeSettle>) {
         }
         inner.pending.push(SettleEntry {
             session: entry.session,
+            host: entry.host,
             claim_deadline: entry.claim_deadline,
             next_try: Instant::now() + settle_retry_wait(attempts),
             attempts,
@@ -6325,11 +6439,25 @@ mod tests {
             .unwrap()
             .held
             .insert("ses_held".to_string());
-        queue_settle_state(&state, Some(Arc::new(NoopSettle)), "ses_held", None);
+        queue_settle_state(
+            &state,
+            Some(Arc::new(NoopSettle)),
+            None,
+            None,
+            "ses_held",
+            None,
+        );
         assert!(state.inner.lock().unwrap().pending.is_empty());
         // Released at the end of the run: queued again.
         release_held(&state, "ses_held");
-        queue_settle_state(&state, Some(Arc::new(NoopSettle)), "ses_held", None);
+        queue_settle_state(
+            &state,
+            Some(Arc::new(NoopSettle)),
+            None,
+            None,
+            "ses_held",
+            None,
+        );
         let inner = state.inner.lock().unwrap();
         assert_eq!(inner.pending.len() + inner.active.is_some() as usize, 1);
     }

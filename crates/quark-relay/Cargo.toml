@@ -18,6 +18,7 @@ quark-core.workspace = true
 quark-gh.workspace = true
 quark-runtime.workspace = true
 quark-harness.workspace = true
+quark-settle.workspace = true
 quark-transcript.workspace = true
 quark-worktree.workspace = true
 async-trait.workspace = true
@@ -30,6 +31,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+quark-harness.workspace = true
+quark-settle.workspace = true
 rusqlite.workspace = true
 tempfile = "3"
 tokio = { workspace = true }

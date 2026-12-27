@@ -15,6 +15,9 @@
 //! see `quark_relay::opencode`).
 //! `quark-relay opencode-session`: whether OpenCode's database holds one
 //! exact session id (JSON on stdin, see `quark_relay::opencode_session`).
+//! `quark-relay opencode-settle`: settle one of Quark's own ended
+//! workers' OpenCode sessions (JSON on stdin, see
+//! `quark_relay::opencode_settle`).
 //! `quark-relay worktree`: what a task's worktree holds that is not pushed
 //! (JSON on stdin, see `quark_relay::worktree`).
 //! `quark-relay gh-shim <gh arguments>`: a worker's `gh` (see
@@ -28,6 +31,7 @@ const USAGE: &str =
                      [--listen-port N] | quark-relay prepare | \
                      quark-relay conversation | quark-relay bob | \
                      quark-relay opencode | quark-relay opencode-session | \
+                     quark-relay opencode-settle | \
                      quark-relay worktree | quark-relay version";
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -119,6 +123,21 @@ async fn main() {
                 };
             let db = quark_transcript::opencode::db_from_env();
             let answer = quark_relay::opencode_session::run(&req, db.as_deref());
+            println!("{}", serde_json::to_string(&answer).unwrap_or_default());
+        }
+        Some("opencode-settle") => {
+            let req: quark_relay::opencode_settle::Request =
+                match serde_json::from_reader(std::io::stdin().lock()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("quark-relay opencode-settle: {e}");
+                        std::process::exit(2);
+                    }
+                };
+            let db = quark_transcript::opencode::db_from_env();
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let answer =
+                quark_relay::opencode_settle::run(&req, db.as_deref(), home.as_deref()).await;
             println!("{}", serde_json::to_string(&answer).unwrap_or_default());
         }
         Some("worktree") => {

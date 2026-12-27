@@ -525,6 +525,44 @@ impl Default for Places {
     }
 }
 
+/// Settles an OpenCode session on a worker host through its relay.
+/// A host that is not connected (or a link that ends mid-ask) is a
+/// retryable failure, not a loss: the supervisor's settle queue
+/// retries with a growing wait, so the session is settled when the
+/// host is reachable again. An older relay that does not know the
+/// request is `Skipped`, so it is not retried. A resume does not
+/// cancel a running host settle (the relay's own process is bound by
+/// its own timeout); `wait_or_cancel_settle` still waits for the
+/// attempt to finish before a resume launches.
+pub struct RelayHostSettle {
+    pub places: Arc<Places>,
+}
+
+#[async_trait::async_trait]
+impl quark_supervisor::HostOpencodeSettle for RelayHostSettle {
+    async fn settle(
+        &self,
+        host: &HostId,
+        session: &str,
+        claim_deadline: Option<std::time::SystemTime>,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> quark_supervisor::opencode_settle::SettleOutcome {
+        use quark_supervisor::opencode_settle::SettleOutcome;
+        let Some(place) = quark_supervisor::WorkerHosts::connected(self.places.as_ref(), host)
+        else {
+            return SettleOutcome::Failed;
+        };
+        match place.opencode_settle(session, claim_deadline).await {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => SettleOutcome::Skipped,
+            Err(e) => {
+                tracing::warn!(%host, session, error = %e, "could not settle an OpenCode session on its worker host");
+                SettleOutcome::Failed
+            }
+        }
+    }
+}
+
 /// A worker host as its connection last knew it.
 #[derive(Debug, Clone)]
 pub struct HostSeen {
@@ -1030,6 +1068,17 @@ impl quark_supervisor::HostPlace for Place {
         probe_opencode_config(self.exec.clone(), &self.home, TMUX_SOCKET).await
     }
 
+    /// Asks the host's relay to settle `session` in its own OpenCode
+    /// database. `None` when the relay is too old to know the
+    /// request (the usage line, as [`ask_opencode_session`]).
+    async fn opencode_settle(
+        &self,
+        session: &str,
+        claim_deadline: Option<std::time::SystemTime>,
+    ) -> quark_core::Result<Option<quark_supervisor::opencode_settle::SettleOutcome>> {
+        ask_opencode_settle(self.exec.as_ref(), &self.relay, session, claim_deadline).await
+    }
+
     /// Asks the host's relay what `worktree` holds that is not pushed.
     async fn unpushed_commits(
         &self,
@@ -1120,6 +1169,38 @@ async fn ask_opencode_session(
     let answer: quark_relay::opencode_session::Answer = serde_json::from_slice(&out.stdout)
         .map_err(|e| CoreError::Backend(format!("quark-relay opencode-session: {e}")))?;
     Ok(Some(answer.state))
+}
+
+/// Settle `session` in the host's OpenCode database, asked of its
+/// relay. `None` when the relay is too old to know the request.
+async fn ask_opencode_settle(
+    exec: &dyn Exec,
+    relay: &str,
+    session: &str,
+    claim_deadline: Option<std::time::SystemTime>,
+) -> quark_core::Result<Option<quark_supervisor::opencode_settle::SettleOutcome>> {
+    let req = quark_relay::opencode_settle::Request {
+        session: session.to_string(),
+        claim_deadline_ms: claim_deadline.and_then(|d| {
+            d.duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_millis() as i64)
+        }),
+    };
+    let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
+    let out = exec
+        .run(
+            &Cmd::new([relay, "opencode-settle"])
+                .stdin(body)
+                .timeout(quark_relay::opencode_settle::TIMEOUT + Duration::from_secs(15)),
+        )
+        .await?;
+    if !out.success() && out.stderr_str().starts_with("usage: quark-relay") {
+        return Ok(None);
+    }
+    let answer: quark_relay::opencode_settle::Answer = serde_json::from_slice(&out.stdout)
+        .map_err(|e| CoreError::Backend(format!("quark-relay opencode-settle: {e}")))?;
+    Ok(Some(answer.outcome))
 }
 
 /// Whether each OpenCode configuration variable is set in a session
@@ -2999,6 +3080,50 @@ exit = "/exit"
             "the relay link ended before the command finished".into(),
         )));
         assert!(ask_opencode_session(&lost, "/relay", "ses_1")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn opencode_settle_asks_the_relay_and_keeps_an_older_relay_apart() {
+        use quark_supervisor::opencode_settle::SettleOutcome;
+        let deadline = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2);
+        let got = ask_opencode_settle(
+            &ScriptedExec(answer(r#"{"outcome":"Settled"}"#)),
+            "/relay",
+            "ses_1",
+            Some(deadline),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, Some(SettleOutcome::Settled));
+        let got = ask_opencode_settle(
+            &ScriptedExec(answer(r#"{"outcome":"Failed","error":"timed out"}"#)),
+            "/relay",
+            "ses_1",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, Some(SettleOutcome::Failed));
+        // An older relay prints its usage and exits non-zero: `None`,
+        // so the caller skips it instead of retrying for good.
+        let old = ScriptedExec(Ok(quark_runtime::Output {
+            code: Some(2),
+            stdout: Vec::new(),
+            stderr: b"usage: quark-relay serve | ...".to_vec(),
+        }));
+        assert_eq!(
+            ask_opencode_settle(&old, "/relay", "ses_1", None)
+                .await
+                .unwrap(),
+            None
+        );
+        // A link lost mid-settle is an error, retried by the caller.
+        let lost = ScriptedExec(Err(CoreError::Backend(
+            "the relay link ended before the command finished".into(),
+        )));
+        assert!(ask_opencode_settle(&lost, "/relay", "ses_1", None)
             .await
             .is_err());
     }

@@ -1,0 +1,18 @@
+[package]
+name = "quark-settle"
+description = "Settle OpenCode sessions Quark's own stopped workers left marked suspended, so a server Quark did not start does not resume them. Shared by the supervisor on quarkd's machine and by the relay on a worker host."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+quark-harness.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true }
+tracing.workspace = true
+uuid = { workspace = true, features = ["v4"] }

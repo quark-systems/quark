@@ -148,6 +148,20 @@ pub trait HostPlace: Send + Sync {
         Ok(None)
     }
 
+    /// Settle one of Quark's own ended workers' OpenCode sessions in
+    /// the host's database, as on this machine. `None` when the
+    /// host's relay is too old to know the request: not a failure, so
+    /// the caller does not retry. An `Err` means the settle did not
+    /// run (the link ended, it timed out, or the answer was
+    /// unreadable) and is retried by the caller.
+    async fn opencode_settle(
+        &self,
+        _session: &str,
+        _claim_deadline: Option<std::time::SystemTime>,
+    ) -> Result<Option<crate::opencode_settle::SettleOutcome>> {
+        Ok(None)
+    }
+
     /// Commits in `worktree` that are on no remote, as the relay's
     /// `worktree` command reads them there (the same check as this
     /// machine's [`quark_worktree::checks::unpushed_commits_in`]).

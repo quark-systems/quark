@@ -27,7 +27,9 @@ pub mod events;
 mod fleet;
 pub mod hosts;
 pub mod launch;
-pub mod opencode_settle;
+// The settle code lives in `quark-settle`, shared with the relay on a
+// worker host; the path stays `quark_supervisor::opencode_settle`.
+pub use quark_settle as opencode_settle;
 pub mod prompt;
 pub mod pull_requests;
 mod ready;
@@ -46,7 +48,7 @@ pub use ready::dialog_key;
 pub use secrets::{Lookup, Secrets};
 pub use stall::WAKE_GAP;
 pub use supervisor::{
-    assert_isolated, BeforeDeliveredHook, Config, Conversations, HostWorktree, Launched, Nudge,
-    OpencodeSettle, ProductionSettle, Quiet, Relaunch, SpawnRequest, Supervisor, Tick, WorkerLimit,
-    PARK_AFTER,
+    assert_isolated, BeforeDeliveredHook, Config, Conversations, HostOpencodeSettle, HostWorktree,
+    Launched, Nudge, OpencodeSettle, ProductionSettle, Quiet, Relaunch, SpawnRequest, Supervisor,
+    Tick, WorkerLimit, PARK_AFTER,
 };
