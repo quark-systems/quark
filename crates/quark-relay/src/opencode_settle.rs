@@ -45,8 +45,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(240);
 pub const CANCEL_WAIT: Duration = Duration::from_secs(180);
 /// Longest to wait for another settle's lock before giving up.
 /// Milliseconds; tests shorten it.
-static LOCK_WAIT_MS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(30_000);
+static LOCK_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(30_000);
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -93,6 +92,11 @@ pub struct CancelAnswer {
     /// gone, so a resume may start beside nothing.
     #[serde(default)]
     pub clear: bool,
+    /// The session is on the settle dummy model with nothing
+    /// remembered to restore it: the resume must start a new
+    /// conversation instead of resuming on the dummy model.
+    #[serde(default)]
+    pub start_fresh: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -188,10 +192,15 @@ fn with_state_lock<T>(
 
 fn load_state(home: Option<&Path>) -> Result<SettleState, String> {
     with_state_lock(home, || {
-        Ok(state_path(home)
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default())
+        let Some(path) = state_path(home) else {
+            return Ok(Default::default());
+        };
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| format!("reading the settle state {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) => Err(format!("reading the settle state {}: {e}", path.display())),
+        }
     })
 }
 
@@ -207,10 +216,14 @@ fn save_session_state(
         let Some(path) = state_path(home) else {
             return Err("no home to save the settle state in".to_string());
         };
-        let mut disk: SettleState = state_path(home)
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let mut disk: SettleState = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| format!("reading the settle state {}: {e}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => {
+                return Err(format!("reading the settle state {}: {e}", path.display()));
+            }
+        };
         match state.claims.get(session) {
             Some(claim) => {
                 disk.claims.insert(session.to_string(), *claim);
@@ -350,6 +363,7 @@ pub async fn cancel(req: &CancelRequest, db: Option<&Path>, home: Option<&Path>)
         return CancelAnswer {
             cancelled: false,
             clear: false,
+            start_fresh: false,
             error: Some(format!("malformed OpenCode session id: {:?}", req.session)),
         };
     }
@@ -357,6 +371,7 @@ pub async fn cancel(req: &CancelRequest, db: Option<&Path>, home: Option<&Path>)
         return CancelAnswer {
             cancelled: false,
             clear: true,
+            start_fresh: false,
             error: Some("no home to look for a settle lock in".to_string()),
         };
     };
@@ -374,14 +389,22 @@ pub async fn cancel(req: &CancelRequest, db: Option<&Path>, home: Option<&Path>)
                 // remembered original before saying clear.
                 let restored = restore_if_left_on_dummy(db, &req.session, home).await;
                 return match restored {
-                    Ok(()) => CancelAnswer {
+                    Ok(RestoreVerdict::Clear) => CancelAnswer {
                         cancelled: true,
                         clear: true,
+                        start_fresh: false,
+                        error: None,
+                    },
+                    Ok(RestoreVerdict::StartFresh) => CancelAnswer {
+                        cancelled: true,
+                        clear: true,
+                        start_fresh: true,
                         error: None,
                     },
                     Err(e) => CancelAnswer {
                         cancelled: true,
                         clear: false,
+                        start_fresh: false,
                         error: Some(e),
                     },
                 };
@@ -391,6 +414,7 @@ pub async fn cancel(req: &CancelRequest, db: Option<&Path>, home: Option<&Path>)
                     return CancelAnswer {
                         cancelled: true,
                         clear: false,
+                        start_fresh: false,
                         error: Some("the settle did not stop in time".to_string()),
                     };
                 }
@@ -400,6 +424,7 @@ pub async fn cancel(req: &CancelRequest, db: Option<&Path>, home: Option<&Path>)
                 return CancelAnswer {
                     cancelled: true,
                     clear: false,
+                    start_fresh: false,
                     error: Some(format!("could not take the settle lock: {e}")),
                 }
             }
@@ -407,24 +432,43 @@ pub async fn cancel(req: &CancelRequest, db: Option<&Path>, home: Option<&Path>)
     }
 }
 
+/// What a cancel found when it took the session lock.
+enum RestoreVerdict {
+    /// Clear to resume as usual.
+    Clear,
+    /// The session is on the dummy model with nothing remembered
+    /// to restore it: start a new conversation instead.
+    StartFresh,
+}
+
 /// Restore a remembered original when `session` is still on the
 /// dummy model (a settle was killed after the switch). Not clear
 /// only when an original is remembered for the session and it
-/// cannot be confirmed as restored: with nothing remembered, a
+/// cannot be confirmed as restored. With nothing remembered, a
 /// session or database that is gone, or a session with no model
-/// stored is clear, and the resume's own existence check decides
-/// whether to start fresh.
+/// stored, the answer is clear (or start-fresh on the dummy model)
+/// and the resume's own existence check decides.
 async fn restore_if_left_on_dummy(
     db: Option<&Path>,
     session: &str,
     home: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<RestoreVerdict, String> {
     let mut state = load_state(home)?;
     let Some(original) = state.originals.get(session).cloned() else {
-        return Ok(());
+        let on_dummy = match db.and_then(|db| quark_harness::opencode::session_model(db, session)) {
+            Some(model) => model.provider == quark_settle::DUMMY_PROVIDER,
+            None => false,
+        };
+        return Ok(if on_dummy {
+            RestoreVerdict::StartFresh
+        } else {
+            RestoreVerdict::Clear
+        });
     };
     let Some(db) = db else {
-        return Err("an original model is remembered but OpenCode's data folder is not known".to_string());
+        return Err(
+            "an original model is remembered but OpenCode's data folder is not known".to_string(),
+        );
     };
     if quark_harness::opencode::session_state(db, session)
         == quark_harness::opencode::SessionState::Absent
@@ -433,13 +477,15 @@ async fn restore_if_left_on_dummy(
         // remembered original is stale.
         state.originals.remove(session);
         let _ = save_session_state(home, session, &state);
-        return Ok(());
+        return Ok(RestoreVerdict::Clear);
     }
     let Some(current) = quark_harness::opencode::session_model(db, session) else {
-        return Err("an original model is remembered but the session's model could not be read".to_string());
+        return Err(
+            "an original model is remembered but the session's model could not be read".to_string(),
+        );
     };
     if current.provider != quark_settle::DUMMY_PROVIDER {
-        return Ok(());
+        return Ok(RestoreVerdict::Clear);
     }
     // Restore on a fresh bare server, then drop the remembered
     // original only once the database shows it back.
@@ -449,12 +495,26 @@ async fn restore_if_left_on_dummy(
     }
     state.originals.remove(session);
     let _ = save_session_state(home, session, &state);
-    Ok(())
+    Ok(RestoreVerdict::Clear)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in `opencode` in the temp home, so tests that only
+    /// need the binary to be found do not need a real one (the
+    /// check machines have none). `find_opencode` accepts it.
+    fn stub_opencode(home: &Path) {
+        let bin = home.join(".opencode/bin/opencode");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
 
     #[test]
     fn a_malformed_id_and_no_database_fail_without_looking_up() {
@@ -487,6 +547,7 @@ mod tests {
         .unwrap();
         drop(con);
         let home = dir.path().join("home");
+        stub_opencode(&home);
         let got = run(
             &Request {
                 session: "ses_1".into(),
@@ -520,13 +581,15 @@ mod tests {
         drop(con);
         // A marked session needs a private server; a bound of one
         // millisecond cannot wait for one, so it fails at once.
+        let home = dir.path().join("home");
+        stub_opencode(&home);
         let got = run_with_timeout(
             &Request {
                 session: "ses_1".into(),
                 claim_deadline_ms: Some(2_000),
             },
             Some(&db),
-            None,
+            Some(&home),
             Duration::from_millis(1),
         )
         .await;
@@ -547,6 +610,7 @@ mod tests {
         .unwrap();
         drop(con);
         let home = dir.path().join("home");
+        stub_opencode(&home);
         let got = run(
             &Request {
                 session: "ses_1".into(),
@@ -583,7 +647,9 @@ mod tests {
         // rename onto it must fail: saving the original must fail,
         // and the model must not move.
         let home = dir.path().join("home");
+        stub_opencode(&home);
         std::fs::create_dir_all(home.join(".quark").join("settle-state.json")).unwrap();
+        assert!(save_session_state(Some(&home), "ses_1", &SettleState::default()).is_err());
         let got = run(
             &Request {
                 session: "ses_1".into(),
@@ -627,6 +693,7 @@ mod tests {
             CancelAnswer {
                 cancelled: true,
                 clear: true,
+                start_fresh: false,
                 error: None
             }
         );
@@ -672,6 +739,7 @@ mod tests {
         .unwrap();
         drop(con);
         let home = dir.path().join("home");
+        stub_opencode(&home);
         let marker = home.join(".quark/settle-locks/ses_1.cancel");
         std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
         std::fs::write(&marker, b"").unwrap();
@@ -731,6 +799,7 @@ mod tests {
         .unwrap();
         drop(con);
         let home = dir.path().join("home");
+        stub_opencode(&home);
         LOCK_WAIT_MS.store(200, std::sync::atomic::Ordering::Relaxed);
         let req = || Request {
             session: "ses_1".into(),
@@ -755,6 +824,48 @@ mod tests {
             lock_errors, 1,
             "exactly one settle must be turned away: {first:?} / {second:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_broken_state_file_is_not_overwritten_and_cancel_is_not_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, model TEXT); \
+             INSERT INTO session_v2 VALUES ('ses_1', '{\"providerID\":\"fake\",\"id\":\"test\"}');",
+        )
+        .unwrap();
+        drop(con);
+        let home = dir.path().join("home");
+        stub_opencode(&home);
+        std::fs::create_dir_all(home.join(".quark")).unwrap();
+        std::fs::write(home.join(".quark").join("settle-state.json"), b"not json").unwrap();
+        // A settle does not go on over a state file it cannot read.
+        let got = run(
+            &Request {
+                session: "ses_1".into(),
+                claim_deadline_ms: Some(1_000),
+            },
+            Some(&db),
+            Some(&home),
+        )
+        .await;
+        assert_eq!(got.outcome, SettleOutcome::Failed);
+        assert_eq!(
+            std::fs::read(home.join(".quark").join("settle-state.json")).unwrap(),
+            b"not json"
+        );
+        // And a cancel that cannot read it must not answer clear.
+        let got = cancel(
+            &CancelRequest {
+                session: "ses_1".into(),
+            },
+            Some(&db),
+            Some(&home),
+        )
+        .await;
+        assert!(!got.clear, "{got:?}");
     }
 
     fn futures_lite_block_on<F: std::future::Future>(f: F) -> F::Output {

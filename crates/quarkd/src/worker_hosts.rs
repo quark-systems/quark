@@ -1119,7 +1119,7 @@ impl quark_supervisor::HostPlace for Place {
         &self,
         session: &str,
         within: std::time::Duration,
-    ) -> quark_core::Result<Option<bool>> {
+    ) -> quark_core::Result<Option<quark_supervisor::SettleCancel>> {
         ask_opencode_settle_cancel(self.exec.as_ref(), &self.relay, session, within).await
     }
 
@@ -1254,7 +1254,7 @@ async fn ask_opencode_settle_cancel(
     relay: &str,
     session: &str,
     within: std::time::Duration,
-) -> quark_core::Result<Option<bool>> {
+) -> quark_core::Result<Option<quark_supervisor::SettleCancel>> {
     let req = quark_relay::opencode_settle::CancelRequest {
         session: session.to_string(),
     };
@@ -1278,7 +1278,13 @@ async fn ask_opencode_settle_cancel(
             "quark-relay opencode-settle-cancel: {error}"
         )));
     }
-    Ok(Some(answer.clear))
+    Ok(Some(if !answer.clear {
+        quark_supervisor::SettleCancel::NotClear
+    } else if answer.start_fresh {
+        quark_supervisor::SettleCancel::ClearStartFresh
+    } else {
+        quark_supervisor::SettleCancel::Clear
+    }))
 }
 
 /// Whether each OpenCode configuration variable is set in a session
@@ -3245,17 +3251,21 @@ exit = "/exit"
             while self.0.load(std::sync::atomic::Ordering::SeqCst) < 2 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Ok(Some(quark_supervisor::opencode_settle::SettleOutcome::Settled))
+            Ok(Some(
+                quark_supervisor::opencode_settle::SettleOutcome::Settled,
+            ))
         }
         async fn opencode_settle_cancel(
             &self,
             _session: &str,
             _within: std::time::Duration,
-        ) -> quark_core::Result<Option<bool>> {
-            // The first cancel answers clear too soon; the settle
-            // only ends after the second.
-            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            Ok(Some(n >= 2))
+        ) -> quark_core::Result<Option<quark_supervisor::SettleCancel>> {
+            // Every cancel answers clear too soon (the settle has
+            // not started yet); the settle only ends after the
+            // second one, so the old break-on-clear code would
+            // return and run the settle in full.
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some(quark_supervisor::SettleCancel::Clear))
         }
     }
 
@@ -3267,7 +3277,9 @@ exit = "/exit"
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let settle = {
             let cancel = cancel.clone();
-            tokio::spawn(async move { host_settle_with_cancel(place, "ses_1", None, &cancel).await })
+            tokio::spawn(
+                async move { host_settle_with_cancel(place, "ses_1", None, &cancel).await },
+            )
         };
         tokio::time::sleep(Duration::from_millis(200)).await;
         cancel.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3293,7 +3305,7 @@ exit = "/exit"
         )
         .await
         .unwrap();
-        assert_eq!(got, Some(true));
+        assert_eq!(got, Some(quark_supervisor::SettleCancel::Clear));
         let got = ask_opencode_settle_cancel(
             &ScriptedExec(answer(
                 r#"{"cancelled":true,"clear":false,"error":"the settle did not stop in time"}"#,

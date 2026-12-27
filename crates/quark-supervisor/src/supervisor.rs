@@ -669,7 +669,11 @@ impl OpencodeSettle for ProductionSettle {
         let Some(original) = state.originals.get(session).cloned() else {
             return DummyRestore::StartFresh;
         };
-        if !crate::opencode_settle::restore_original(db, session, &original).await {
+        // A slow start of the private server can fail a restore
+        // once; try again before dropping the conversation.
+        if !crate::opencode_settle::restore_original(db, session, &original).await
+            && !crate::opencode_settle::restore_original(db, session, &original).await
+        {
             return DummyRestore::StartFresh;
         }
         state.originals.remove(session);
@@ -1132,12 +1136,14 @@ impl Supervisor {
     /// there -- including one a lost link hid from this machine.
     /// `None` host is the local wait. An older relay never ran a
     /// settle, so it needs no wait.
+    /// Returns whether the session is on the dummy model with
+    /// nothing remembered: the caller starts fresh.
     pub async fn wait_or_cancel_settle_on(
         &self,
         host: Option<&HostId>,
         session: &str,
         within: Duration,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.wait_or_cancel_settle_on_within(host, session, within)
             .await
     }
@@ -1153,6 +1159,7 @@ impl Supervisor {
     ) -> Result<()> {
         self.wait_or_cancel_settle_on_within(None, session, within)
             .await
+            .map(|_| ())
     }
 
     async fn wait_or_cancel_settle_on_within(
@@ -1160,7 +1167,7 @@ impl Supervisor {
         host: Option<&HostId>,
         session: &str,
         within: Duration,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         {
             let mut inner = self.settle_state.inner.lock().unwrap();
             inner.pending.retain(|e| e.session != session);
@@ -1178,6 +1185,7 @@ impl Supervisor {
         // a resume (and the tick that launched it) for twice the
         // bound.
         let deadline = Instant::now() + within;
+        let mut start_fresh = false;
         if let Some(host) = host {
             // A host settle may outlive the local attempt (a lost
             // link counts it over while the relay's process runs
@@ -1189,8 +1197,11 @@ impl Supervisor {
                 Some(place) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     match place.opencode_settle_cancel(session, remaining).await {
-                        Ok(Some(true)) | Ok(None) => {}
-                        Ok(Some(false)) | Err(_) => {
+                        Ok(Some(crate::hosts::SettleCancel::Clear)) | Ok(None) => {}
+                        Ok(Some(crate::hosts::SettleCancel::ClearStartFresh)) => {
+                            start_fresh = true;
+                        }
+                        Ok(Some(crate::hosts::SettleCancel::NotClear)) | Err(_) => {
                             release_held(&self.settle_state, session);
                             return Err(CoreError::Backend(format!(
                                 "settling {session} on {host} did not stop in time; refusing to resume beside it"
@@ -1216,7 +1227,7 @@ impl Supervisor {
                 .as_ref()
                 .is_none_or(|(active, _)| active != session)
             {
-                return Ok(());
+                return Ok(start_fresh);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1930,24 +1941,42 @@ impl Supervisor {
                     session: session.clone(),
                     armed: true,
                 });
-                self.wait_or_cancel_settle_on(a.host.as_ref(), session, Duration::from_secs(60))
+                let start_fresh = self
+                    .wait_or_cancel_settle_on(a.host.as_ref(), session, Duration::from_secs(60))
                     .await?;
-                if a.host.is_none() {
-                    if let Some(settle) = &self.settle {
-                        if matches!(
-                            settle.restore_if_dummy(session).await,
-                            DummyRestore::StartFresh
-                        ) {
-                            tracing::warn!(
-                                %project,
-                                %task,
-                                session,
-                                "session is on the settle dummy model with no confirmed original; starting a new conversation"
-                            );
-                            resume = false;
-                            held_guard = None;
+                let dummy_start_fresh = if a.host.is_none() {
+                    match &self.settle {
+                        Some(settle) => {
+                            matches!(
+                                settle.restore_if_dummy(session).await,
+                                DummyRestore::StartFresh
+                            )
                         }
+                        None => false,
                     }
+                } else {
+                    start_fresh
+                };
+                if dummy_start_fresh {
+                    // Recorded in the task's log, as for a session
+                    // check that could not tell: the worker starts
+                    // a new conversation instead of resuming on
+                    // the settle dummy model.
+                    let _ = self
+                        .record(
+                            project,
+                            task,
+                            SupervisorEvent::ResumeUnknown {
+                                generation: w
+                                    .current
+                                    .as_ref()
+                                    .map(|g| g.id.clone())
+                                    .unwrap_or_default(),
+                            },
+                        )
+                        .await;
+                    resume = false;
+                    held_guard = None;
                 }
             }
         }
@@ -6686,11 +6715,9 @@ mod tests {
 
     fn db_model(db: &std::path::Path) -> String {
         let con = rusqlite::Connection::open(db).unwrap();
-        con.query_row(
-            "SELECT model FROM session_v2 WHERE id = 'ses_1'",
-            [],
-            |r| r.get(0),
-        )
+        con.query_row("SELECT model FROM session_v2 WHERE id = 'ses_1'", [], |r| {
+            r.get(0)
+        })
         .unwrap()
     }
 

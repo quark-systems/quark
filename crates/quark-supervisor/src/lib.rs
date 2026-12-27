@@ -41,15 +41,14 @@ mod supervisor;
 
 pub use events::{Assignment, Cause, SupervisorEvent};
 pub use fleet::{Fleet, Generation, Parked, Steer, SteerStatus, Unhealthy, WarningKind, Worker};
-pub use hosts::{HostPlace, Unpushed, WorkerHosts};
+pub use hosts::{HostPlace, SettleCancel, Unpushed, WorkerHosts};
 pub use launch::WorkerUrls;
 pub use pull_requests::{Claimed, PullRequestLookup, TaskWork};
 pub use ready::dialog_key;
 pub use secrets::{Lookup, Secrets};
 pub use stall::WAKE_GAP;
 pub use supervisor::{
-    assert_isolated, BeforeDeliveredHook, Config, Conversations, DummyRestore,
-    HostOpencodeSettle, HostWorktree,
-    Launched, Nudge, OpencodeSettle, ProductionSettle, Quiet, Relaunch, SpawnRequest, Supervisor,
-    Tick, WorkerLimit, PARK_AFTER,
+    assert_isolated, BeforeDeliveredHook, Config, Conversations, DummyRestore, HostOpencodeSettle,
+    HostWorktree, Launched, Nudge, OpencodeSettle, ProductionSettle, Quiet, Relaunch, SpawnRequest,
+    Supervisor, Tick, WorkerLimit, PARK_AFTER,
 };

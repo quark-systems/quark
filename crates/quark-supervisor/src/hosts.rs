@@ -163,15 +163,14 @@ pub trait HostPlace: Send + Sync {
     }
 
     /// Ask a settle of `session` running there to stop cleanly and
-    /// wait, bounded, until it has. `Some(true)` when no settle of
-    /// the session runs there any more, `Some(false)` when it did
-    /// not stop in time, `None` when the relay is too old to know
-    /// the request (it never ran a settle, so nothing waits).
+    /// wait, bounded, until it has. `None` when the relay is too
+    /// old to know the request (it never ran a settle, so nothing
+    /// waits).
     async fn opencode_settle_cancel(
         &self,
         _session: &str,
         _within: std::time::Duration,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Option<SettleCancel>> {
         Ok(None)
     }
 
@@ -209,6 +208,19 @@ pub trait HostPlace: Send + Sync {
         folder: &Path,
         env: &BTreeMap<String, String>,
     ) -> Result<Option<bool>>;
+}
+
+/// What a host's cancel of a settle found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleCancel {
+    /// Clear to resume as usual.
+    Clear,
+    /// Clear, but the session is on the settle dummy model with
+    /// nothing remembered to restore it: start a new conversation.
+    ClearStartFresh,
+    /// A settle did not stop in time, or a remembered original
+    /// could not be confirmed restored: do not resume beside it.
+    NotClear,
 }
 
 const AWS_CREDENTIALS_URI: &str = "AWS_CONTAINER_CREDENTIALS_FULL_URI";
