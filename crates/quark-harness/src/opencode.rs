@@ -705,7 +705,7 @@ mod tests {
                 messages: 1,
             })
         );
-            assert_eq!(session_activity(&db, "ses_absent"), None);
+        assert_eq!(session_activity(&db, "ses_absent"), None);
     }
 
     #[test]
