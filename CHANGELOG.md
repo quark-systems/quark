@@ -19,6 +19,7 @@ page lists every merged pull request.
 
 - When the terminal's code fails to load once, Quark now tries again by itself in browsers built on WebKit too, instead of waiting for you to press Retry. This was checked in WebKit on Linux, not in Safari itself.
 - HTML comments in Markdown are recognised more simply; text between two comments now shows.
+- quarkd no longer bundles the `rsa` crate: sign-in tokens are now checked with AWS-LC, a C library quarkd now compiles for itself (it previously used the `ring` library for its encrypted connections). The accepted token types are unchanged, but sign-in tokens signed with RSA keys smaller than 2048 bits, or larger than 8192 bits, are no longer accepted.
 - A merge cooldown no longer holds on a resolved review thread past the first page of threads, reads thread resolution from the pull request's own host, keeps the stored reactions when a reactions read cannot be parsed, and does not re-read every comment list on each refresh after a failed reactions read.
 - A pull request that merged while its worker host cannot be reached is reported to the coordinator once instead of about every pass, also when its task was cancelled, and its task finishes. If the host comes back with commits that were never pushed, its worktree is kept.
 - quarkd no longer logs "reading status file … No such file" every few seconds for each worker on a connected worker host that never wrote a status file.

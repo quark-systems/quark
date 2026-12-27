@@ -72,7 +72,7 @@ uuid = { workspace = true, features = ["v4"] }
 tracing-appender.workspace = true
 minisign-verify = "0.2"
 semver = "1"
-jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "10.3", default-features = false, features = ["aws_lc_rs"] }
 ring = "0.17"
 qrcode = { version = "0.14", default-features = false }
 hpke = { version = "0.14", default-features = false, features = ["alloc", "chacha", "x25519", "getrandom"] }
@@ -85,6 +85,7 @@ rustix = { version = "1.1", features = ["fs", "process"] }
 zbus = { version = "5.13", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
+aws-lc-rs = "1"
 time = { workspace = true, features = ["macros"] }
 http-body-util = "0.1.5"
 tokio-tungstenite.workspace = true
