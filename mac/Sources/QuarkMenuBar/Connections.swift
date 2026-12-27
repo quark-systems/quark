@@ -2,9 +2,10 @@ import Combine
 import Foundation
 import QuarkKit
 
-/// The other connections QuarkBar shows beside this Mac's quarkd: each Quark Cluster
-/// signed in from the desktop app (the shared connection list, crates/quark-client),
-/// with what waits on you there. Read every minute and whenever the list changes.
+/// The other connections QuarkBar shows beside this Mac's quarkd: each Quark Cluster and
+/// each Quark at another address added in the desktop app or the CLI (the shared connection
+/// list and sign-ins, crates/quark-client), with what waits on you there. Read every
+/// minute and whenever the list changes.
 @MainActor
 final class RemoteConnections: ObservableObject {
     struct Summary: Identifiable, Equatable {
@@ -19,18 +20,23 @@ final class RemoteConnections: ObservableObject {
         var connection: Connection
         var state: State
         var id: String { connection.id }
+        /// A Quark someone runs themselves, not one on Quark Cloud.
+        var isDirect: Bool { connection.isDirect }
     }
 
     @Published private(set) var summaries: [Summary] = []
 
     private let store: ConnectionStore
     private let cloud: QuarkCloud
+    private let signIns: DeviceSignIns
     private var watch: ConnectionWatch?
     private var poll: Task<Void, Never>?
 
     init(store: ConnectionStore = ConnectionStore()) {
         self.store = store
-        cloud = QuarkCloud(store: store, secrets: defaultSecrets(store: store))
+        let secrets = defaultSecrets(store: store)
+        cloud = QuarkCloud(store: store, secrets: secrets)
+        signIns = DeviceSignIns(store: store, secrets: secrets)
     }
 
     func start() {
@@ -45,17 +51,18 @@ final class RemoteConnections: ObservableObject {
         }
     }
 
-    /// The Clusters in the shared list, each asked what waits on you.
+    /// The connections in the shared list, each asked what waits on you: at once, so one out
+    /// of reach holds up no other.
     func load() async {
-        let clusters = ((try? store.list()) ?? []).filter { $0.kind == .cloud && $0.control != nil && $0.cluster != nil }
+        let others = ((try? store.list()) ?? []).filter { $0.isDirect || ($0.kind == .cloud && $0.control != nil && $0.cluster != nil) }
+        let reads = others.map { c in Task { await read(c) } }
         var next: [Summary] = []
-        for c in clusters {
-            next.append(Summary(connection: c, state: await read(c)))
-        }
+        for (c, state) in zip(others, reads) { next.append(Summary(connection: c, state: await state.value)) }
         if next != summaries { summaries = next }
     }
 
     private func read(_ c: Connection) async -> Summary.State {
+        if c.isDirect { return await readDirect(c) }
         guard let control = c.control, let cluster = c.cluster else { return .unreachable("not a Cluster") }
         if c.state?.signedIn == false { return .signedOut }
         do {
@@ -73,6 +80,17 @@ final class RemoteConnections: ObservableObject {
             return .asleep
         } catch let QuarkError.status(code, _) where code == 503 {
             return .asleep
+        } catch {
+            return .unreachable(error.localizedDescription)
+        }
+    }
+
+    private func readDirect(_ c: Connection) async -> Summary.State {
+        guard let base = c.url, base.scheme != nil else { return .unreachable("no address") }
+        do {
+            return .ok(needsYou: try await signIns.client(base).status().withoutHidden().attention.count)
+        } catch QuarkError.needsCode, QuarkError.status(401, _) {
+            return .signedOut
         } catch {
             return .unreachable(error.localizedDescription)
         }

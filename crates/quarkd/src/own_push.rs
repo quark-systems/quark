@@ -140,11 +140,14 @@ mod tests {
             public_key: key.into(),
             name: "Sam's iPhone".into(),
         };
-        let first = store.register_device(&device("a", "one")).unwrap();
+        let first = store.register_device(&device("a", "one"), None).unwrap();
         // Again at a new token, and once more after the app was installed again.
-        assert_eq!(store.register_device(&device("c", "one")).unwrap(), first);
-        let second = store.register_device(&device("c", "two")).unwrap();
-        let gone = store.register_device(&device("b", "three")).unwrap();
+        assert_eq!(
+            store.register_device(&device("c", "one"), None).unwrap(),
+            first
+        );
+        let second = store.register_device(&device("c", "two"), None).unwrap();
+        let gone = store.register_device(&device("b", "three"), None).unwrap();
         let own = Own {
             store: store.clone(),
             push: Arc::new(Apple),
@@ -170,5 +173,42 @@ mod tests {
             .unwrap();
         assert_eq!(sent, [Sent::Sent, Sent::Gone, Sent::Gone]);
         assert_eq!(own.devices().await.unwrap().len(), 1);
+    }
+    #[test]
+    fn ending_a_sign_in_ends_its_notifications() {
+        let store = Store::open_in_memory().unwrap();
+        let device = |key: &str| quark_systems::RegisterDevice {
+            push_token: key.repeat(32),
+            sandbox: false,
+            public_key: key.into(),
+            name: "Phone".into(),
+        };
+        for id in ["pd_1", "pd_2"] {
+            store.add_pairing_code(id, "9", "0").unwrap();
+            let row = crate::store::pairing::DeviceRow {
+                id: id.into(),
+                name: "Phone".into(),
+                kind: "phone".into(),
+                paired_at: "1".into(),
+                last_seen_at: "1".into(),
+            };
+            assert!(store.pair_device(id, &row, id).unwrap());
+        }
+        // Registered before it signed in, then with its first sign-in.
+        store.register_device(&device("a"), None).unwrap();
+        store.register_device(&device("a"), Some("pd_1")).unwrap();
+        let other = store.register_device(&device("b"), None).unwrap();
+        // It signed in again since: the old sign-in no longer matters to it.
+        let again = store.register_device(&device("c"), Some("pd_1")).unwrap();
+        store.register_device(&device("c"), Some("pd_2")).unwrap();
+        assert!(store.delete_paired_device("pd_1").unwrap());
+        let left: Vec<String> = store
+            .push_devices()
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(left.len(), 2);
+        assert!(left.contains(&other) && left.contains(&again));
     }
 }

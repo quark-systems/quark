@@ -13,16 +13,23 @@ struct SignInView: View {
     @State private var kind = Kind.cloud
     @State private var address: String
     @State private var name = ""
-    /// Signing in again: to the same Quark Cloud, not to something else.
-    private let isAgain: Bool
+    @State private var code = ""
+    /// The Quark at this address asked for a code, or one came in a link.
+    @State private var asksCode: Bool
+    /// Signing in again: to the same one, not to something else.
+    @State private var isAgain: Bool
     @State private var problem: String?
     @State private var isWorking = false
     @FocusState private var isTyping: Bool
     @FocusState private var isNaming: Bool
+    @FocusState private var isCoding: Bool
 
-    init(address: String = "") {
-        _address = State(initialValue: address)
-        isAgain = !address.isEmpty
+    init(again home: Home? = nil) {
+        _address = State(initialValue: home?.control ?? "")
+        _kind = State(initialValue: home?.isDirect == true ? .address : .cloud)
+        _name = State(initialValue: home?.label ?? "")
+        _asksCode = State(initialValue: home?.isDirect == true)
+        _isAgain = State(initialValue: home != nil)
     }
 
     var body: some View {
@@ -30,7 +37,7 @@ struct SignInView: View {
             VStack(alignment: .leading, spacing: 24) {
                 VStack(alignment: .leading, spacing: 10) {
                     Image("QuarkMark").resizable().frame(width: 56, height: 56).accessibilityHidden(true)
-                    Text(kind == .cloud ? "Sign in to Quark Cloud" : "Connect to your Quark").font(.largeTitle.bold())
+                    Text(kind == .cloud ? "Sign in to Quark Cloud" : isAgain ? "Sign in again" : "Connect to your Quark").font(.largeTitle.bold())
                     Text("Your projects, and whatever needs you, on this \(UIDevice.current.model).").foregroundStyle(.secondary)
                 }
                 if !isAgain {
@@ -59,34 +66,24 @@ struct SignInView: View {
                         : "A Quark you run yourself. Use https://, or http:// with a Tailscale machine's full name.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                if kind == .address {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Name (optional)").font(.subheadline.weight(.semibold))
-                        TextField("Workshop", text: $name)
-                            .textFieldStyle(.roundedBorder)
-                            .controlSize(.large)
-                            .submitLabel(.go)
-                            .focused($isNaming)
-                            .onSubmit(go)
-                            .accessibilityLabel("Name")
-                    }
-                }
+                if kind == .address, asksCode { codeField }
+                if kind == .address, !isAgain { nameField }
                 if let problem {
                     Label(problem, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.red)
                 }
                 Button(action: go) {
                     HStack {
                         if isWorking { ProgressView() }
-                        Text(kind == .cloud ? "Continue with GitHub" : "Connect").fontWeight(.semibold)
+                        Text(kind == .cloud ? "Continue with GitHub" : asksCode ? "Sign in" : "Connect").fontWeight(.semibold)
                     }
                     .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .disabled(isWorking || address.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(!canGo)
                 Text(kind == .cloud
                     ? "This \(UIDevice.current.model) gets its own sign-in, which you can end from your account. Your agents' sign-ins never come to it."
-                    : "There is no sign-in: anyone who can reach this address can use that Quark.")
+                    : "This \(UIDevice.current.model) gets its own sign-in with a code, which you can end from any device signed in to that Quark.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             .frame(maxWidth: 480)
@@ -95,19 +92,75 @@ struct SignInView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .defaultScrollAnchor(.center, for: .alignment)
+        .onAppear { model.forms += 1 }
+        .onDisappear { model.forms -= 1 }
+        .onChange(of: model.pairLink, initial: true) { _, link in
+            guard let link, !isWorking else { return }
+            model.pairLink = nil
+            // Another Quark than the one to sign in to again.
+            if isAgain, link.address != address {
+                isAgain = false
+                name = ""
+            }
+            kind = .address
+            address = link.address
+            code = link.code
+            asksCode = true
+            problem = nil
+        }
+        // The code asked for was the last address's.
+        .onChange(of: address) { if code.isEmpty { asksCode = isAgain } }
+    }
+
+    private var codeField: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Code").font(.subheadline.weight(.semibold))
+            TextField("XXXX-XXXX", text: $code)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.large)
+                .font(.body.monospaced())
+                .textContentType(.oneTimeCode)
+                .textInputAutocapitalization(.characters)
+                .autocorrectionDisabled()
+                .submitLabel(.go)
+                .focused($isCoding)
+                .onSubmit(go)
+                .accessibilityLabel("Code")
+            Text("Run quarkd pair on the computer this Quark runs on, or open Connections on a device that is signed in and choose Sign in a device. Type the code here, or scan its QR code with the Camera app.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private var nameField: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Name (optional)").font(.subheadline.weight(.semibold))
+            TextField("Workshop", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.large)
+                .submitLabel(.go)
+                .focused($isNaming)
+                .onSubmit(go)
+                .accessibilityLabel("Name")
+        }
+    }
+
+    private var canGo: Bool {
+        !isWorking && !address.trimmingCharacters(in: .whitespaces).isEmpty
+            && (kind == .cloud || !asksCode || !code.trimmingCharacters(in: .whitespaces).isEmpty)
     }
 
     private func go() {
-        guard !isWorking, !address.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        guard canGo else { return }
         isTyping = false
         isNaming = false
+        isCoding = false
         isWorking = true
         problem = nil
         Task {
             defer { isWorking = false }
             do {
                 if kind == .address {
-                    try await model.add(address: address, name: name)
+                    try await model.add(address: address, name: name, code: asksCode ? code : "")
                 } else {
                     try await model.signIn(address: address) {
                         try await browser.authenticate(using: $0, callbackURLScheme: CloudSignIn.scheme)
@@ -116,6 +169,9 @@ struct SignInView: View {
                 dismiss()
             } catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {
                 // Closed the sheet: nothing to explain.
+            } catch QuarkAddress.Problem.needsCode where !asksCode {
+                asksCode = true
+                isCoding = true
             } catch {
                 problem = error.localizedDescription
             }

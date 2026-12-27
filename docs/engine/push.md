@@ -32,9 +32,9 @@ Store the key's `.p8` file where only the user `quarkd` runs as can read it (`ch
 
 The key is read at start. If it can't be used, `quarkd` logs why and runs without notifications. A runtime of Quark Cloud's ignores these.
 
-`GET /v1/devices` lists the devices, and `DELETE /v1/devices/{id}` ends one's notifications. Removing the connection in the app does that too, when that Quark can be reached. A device whose app was removed is dropped when Apple says so. `quarkd` keeps the 20 devices seen last.
+`GET /v1/devices` lists the devices, and `DELETE /v1/devices/{id}` ends one's notifications. Removing the connection in the app does that too, when that Quark can be reached. A device whose app was removed is dropped when Apple says so, and one that registered with its [own sign-in](hosted-listener.md) when that sign-in ends. `quarkd` keeps the 20 devices seen last.
 
-Whoever may call that Quark's [hosted listener](hosted-listener.md) can register a device, as they can read everything else there.
+Whoever is signed in to that Quark's [hosted listener](hosted-listener.md) can register a device, as they can read everything else there.
 
 ## What is protected
 

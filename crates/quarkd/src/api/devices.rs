@@ -1,11 +1,12 @@
 //! The iPhones and iPads this quarkd notifies itself (`docs/engine/push.md`).
 
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{ErrorBody, NotifiedDevices, RegisterDevice, RegisteredDevice};
 
 use super::{db, ApiError, AppState};
+use crate::pairing::Access;
 
 /// Notify this device from now on, or at its new token. Safe to repeat.
 #[utoipa::path(
@@ -20,6 +21,7 @@ use super::{db, ApiError, AppState};
 )]
 pub async fn register(
     State(state): State<AppState>,
+    access: Option<Extension<Access>>,
     Json(input): Json<RegisterDevice>,
 ) -> Result<Json<RegisteredDevice>, ApiError> {
     if !quark_apns::is_push_token(&input.push_token) {
@@ -31,7 +33,13 @@ pub async fn register(
         ));
     }
     let id = if state.pushes {
-        Some(db(&state, move |s| s.register_device(&input)).await?)
+        let paired = access.map(|Extension(a)| a.device);
+        Some(
+            db(&state, move |s| {
+                s.register_device(&input, paired.as_deref())
+            })
+            .await?,
+        )
     } else {
         None
     };

@@ -10,6 +10,9 @@ public enum QuarkAddress {
         case notAnAddress
         case needsHTTPS
         case notQuark
+        /// It signs devices in with a code (`DeviceSignIns`).
+        case needsCode(URL)
+        /// Something in front of it asks who is calling.
         case wantsSignIn
         case noAnswer(String)
 
@@ -18,6 +21,7 @@ public enum QuarkAddress {
             case .notAnAddress: return "Enter the address of your Quark, such as https://quark.example.com."
             case .needsHTTPS: return "Use https:// here. Over Tailscale, http:// works with the machine's full name, ending in .ts.net."
             case .notQuark: return "Something other than Quark answered. If this is a Quark Cloud, choose Quark Cloud above."
+            case .needsCode: return "This Quark asks for a code to sign in."
             case .wantsSignIn: return "That address asks for a sign-in this app can't give."
             case let .noAnswer(why): return why
             }
@@ -60,11 +64,13 @@ public enum QuarkAddress {
     }
 
     /// The address in `typed` where a Quark answers, and what it said.
-    public static func find(_ typed: String, session: URLSession = .quark) async throws -> (address: URL, health: Health) {
+    public static func find(_ typed: String, signIns: DeviceSignIns) async throws -> (address: URL, health: Health) {
         var problem: Problem?
         for url in try parse(typed) {
             do {
-                return (url, try await QuarkClient(base: url, session: session).health(timeout: 10))
+                return (url, try await signIns.client(url).health(timeout: 10))
+            } catch QuarkError.needsCode {
+                throw Problem.needsCode(url)
             } catch let QuarkError.status(code, _) {
                 problem = code == 401 || code == 403 ? .wantsSignIn : .notQuark
             } catch is DecodingError {

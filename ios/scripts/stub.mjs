@@ -1,7 +1,8 @@
 // A Quark Cloud and one runtime behind it, made up, for the UI tests: enough of
 // crates/quark-control and quarkd's /v1 to sign in, read Projects, answer, chat and sleep.
 //   node ios/scripts/stub.mjs [port]
-// The same Quark answers without a sign-in under /direct, as one at its own address does.
+// The same Quark answers under /direct, as one at its own address does: it signs a device in
+// with the code BCDF-GHJK. /stub/sleep puts it to sleep; /stub/sign-out ends that device's sign-in.
 // Every request must carry its token in a header; one in a URL is refused.
 import { createHash } from "node:crypto";
 import http from "node:http";
@@ -20,6 +21,9 @@ const projects = [
 let seq = 100;
 let awake = true;
 let waking = 0;
+let paired = 0;
+const own = () => `Bearer qkd_stub${paired}`;
+let signedIn = false;
 const sockets = new Set();
 const answers = new Map();
 const decisions = [
@@ -154,6 +158,18 @@ async function cloud(req, res, path) {
 }
 
 async function runtime(req, res, path, query, direct) {
+  if (direct && path === "/v1/paired-devices/pair") {
+    const { code, name, kind } = await read(req);
+    if (code !== "BCDF-GHJK" || !name || !["phone", "tablet"].includes(kind)) return refuse(res, 400, "wrong_code", "that code doesn't work");
+    paired += 1;
+    signedIn = true;
+    return send(res, 201, { device: { id: `pd_${paired}`, name, kind }, token: `qkd_stub${paired}` });
+  }
+  if (direct && !(signedIn && req.headers.authorization === own())) return refuse(res, 401, paired ? "device_signed_out" : "pairing_required", "sign in with a code");
+  if (direct && path === "/v1/paired-devices/current") {
+    signedIn = false;
+    return send(res, 204);
+  }
   if (!direct && req.headers.authorization !== "Bearer stub-runtime") return refuse(res, 401, "unauthorized", "a token is required");
   if (path === "/_gateway/active") return send(res, 204);
   if (!awake) {
@@ -244,11 +260,17 @@ const server = http.createServer((req, res) => {
     for (const s of sockets) s.destroy();
     return send(res, 204);
   }
+  if (u.pathname === "/stub/sign-out") {
+    signedIn = false;
+    for (const s of sockets) s.destroy();
+    return send(res, 204);
+  }
   const m = /^\/(dp\/dp_1|direct)(\/.*)$/.exec(u.pathname);
   (m ? runtime(req, res, m[2], u.searchParams, m[1] === "direct") : cloud(req, res, u.pathname)).catch((e) => refuse(res, 500, "stub", String(e)));
 });
 server.on("upgrade", (req, socket) => {
-  if (!awake || (!req.url.startsWith("/direct/") && req.headers.authorization !== "Bearer stub-runtime")) return socket.destroy();
+  const direct = req.url.startsWith("/direct/");
+  if (!awake || req.headers.authorization !== (direct ? own() : "Bearer stub-runtime") || (direct && !signedIn)) return socket.destroy();
   const accept = createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   sockets.add(socket);

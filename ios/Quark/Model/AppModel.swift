@@ -24,10 +24,17 @@ final class AppModel {
     private(set) var lastAddress = ""
     /// What a notification asks to be shown, until it is.
     var opening: Place?
+    /// A sign-in code's link, scanned or tapped, until a form takes it.
+    var pairLink: PairLink?
+    /// Whether a form of its own is up for `pairLink`.
+    var isPairing = false
+    /// The sign-in forms on screen: one of them takes the link, or else a new one.
+    @ObservationIgnored var forms = 0
     @ObservationIgnored let notifications = Notifications()
 
     @ObservationIgnored private let files: Files
     @ObservationIgnored private let cloud: QuarkCloud
+    @ObservationIgnored private let signIns: DeviceSignIns
     @ObservationIgnored private let network = NWPathMonitor()
     @ObservationIgnored private var isActive = false
     /// Answers on their way from a notification: they go on without a window.
@@ -39,7 +46,9 @@ final class AppModel {
     init(files: Files = Files()) {
         self.files = files
         let store = ConnectionStore(dir: files.dir)
-        cloud = QuarkCloud(store: store, secrets: defaultSecrets(store: store))
+        let secrets = defaultSecrets(store: store)
+        cloud = QuarkCloud(store: store, secrets: secrets)
+        signIns = DeviceSignIns(store: store, secrets: secrets)
         if let saved = files.read(Saved.self, "homes.json") {
             homes = saved.homes
             if let h = homes.first(where: { $0.id == saved.current }) ?? homes.first { open(h) }
@@ -79,8 +88,14 @@ final class AppModel {
         return live
     }
 
-    /// A widget was tapped.
+    /// A widget was tapped, or a sign-in code's QR code was scanned. A code is only filled in:
+    /// the person sees the address before anything goes there.
     func follow(_ url: URL) async {
+        if let link = PairLink(url) {
+            pairLink = link
+            if forms == 0 { isPairing = true }
+            return
+        }
         guard url.scheme == "quark", url.host() == "open", let link = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
         let said = { (name: String) in link.queryItems?.first { $0.name == name }?.value }
         guard let project = said("project"), let place = Place(link: link.percentEncodedPath, title: said("title") ?? "", project: project) else { return }
@@ -92,7 +107,7 @@ final class AppModel {
     private func owner(of project: String) async -> Home? {
         if let home = homes.first(where: { LiveQuark.knows(project, in: $0, files: files) }) { return home }
         for home in homes {
-            if let client = home.directClient {
+            if let client = home.directClient(signIns) {
                 if let there = try? await client.projects(), there.contains(where: { $0.id == project }) { return home }
                 continue
             }
@@ -112,7 +127,7 @@ final class AppModel {
             if (try? await cloud.register(control, token: token, sandbox: sandbox, key: key)) == true { sends = true }
         }
         for home in homes where home.isDirect {
-            guard let client = home.directClient else { continue }
+            guard let client = home.directClient(signIns) else { continue }
             asked.insert(home.id)
             do {
                 let said = try await client.register(token: token, sandbox: sandbox, key: key, name: UIDevice.current.name)
@@ -157,14 +172,30 @@ final class AppModel {
         Task { await notifications.register() }
     }
 
-    /// Adds a Quark at its own address and shows it, once it answers there.
-    func add(address: String, name: String) async throws {
-        let found = try await QuarkAddress.find(address)
+    /// Adds a Quark at its own address and shows it, once it answers there. One that signs
+    /// devices in with a code takes `code`, once; without it this throws `needsCode`.
+    func add(address: String, name: String, code: String = "") async throws {
+        var found: (address: URL, health: Health)
+        do {
+            found = try await QuarkAddress.find(address, signIns: signIns)
+        } catch let QuarkAddress.Problem.needsCode(url) {
+            let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !code.isEmpty else { throw QuarkAddress.Problem.needsCode(url) }
+            let device = UIDevice.current
+            try await signIns.pair(url, code: code, name: device.name, kind: device.userInterfaceIdiom == .pad ? "tablet" : "phone")
+            found = try await QuarkAddress.find(url.absoluteString, signIns: signIns)
+        }
         if let why = found.health.tooOldOrNew { throw QuarkAddress.Problem.noAnswer(why) }
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let home = Home(control: found.address.absoluteString, label: name.isEmpty ? nil : name)
+        var home = Home(control: found.address.absoluteString, label: name.isEmpty ? nil : name)
         asked.remove(home.id)
-        if let i = homes.firstIndex(where: { $0.id == home.id }) { homes[i] = home } else { homes.append(home) }
+        if let i = homes.firstIndex(where: { $0.id == home.id }) {
+            home.label = home.label ?? homes[i].label
+            home.device = homes[i].device
+            homes[i] = home
+        } else {
+            homes.append(home)
+        }
         open(home)
     }
 
@@ -207,7 +238,14 @@ final class AppModel {
         homes.removeAll { ids.contains($0.id) }
         for h in kept {
             asked.remove(h.id)
-            if let client = h.directClient, let device = h.device { Task { try? await client.unregister(device: device) } }
+            if let address = URL(string: h.control), let client = h.directClient(signIns) {
+                // Its client keeps the token, to end the sign-in there as well.
+                try? signIns.forget(address)
+                Task {
+                    if let device = h.device { try? await client.unregister(device: device) }
+                    if client.bearer != nil { try? await client.endSignIn() }
+                }
+            }
             files.remove(Files.name("cache", h))
             files.remove(Files.name("outbox", h))
         }

@@ -16,7 +16,7 @@ struct Home: Codable, Equatable, Identifiable {
     /// This device, as a Quark at its own address that notifies it knows it.
     var device: String?
 
-    /// Whether the app reaches this Quark itself, with no Quark Cloud and no sign-in.
+    /// Whether the app reaches this Quark itself, with no Quark Cloud.
     var isDirect: Bool { org == nil }
     var id: String { org.map { "\(control)|\($0.id)" } ?? "daemon:\(control)" }
     var name: String { label ?? org?.name ?? host }
@@ -27,7 +27,7 @@ struct Home: Codable, Equatable, Identifiable {
     }
 
     /// Reaches a Quark at its own address.
-    var directClient: QuarkClient? { isDirect ? URL(string: control).map { QuarkClient(base: $0) } : nil }
+    func directClient(_ signIns: DeviceSignIns) -> QuarkClient? { isDirect ? URL(string: control).map(signIns.client) : nil }
 
     var isOnTailnet: Bool { isDirect && QuarkAddress.isOnTailnet(URL(string: control)?.host() ?? "") }
 }

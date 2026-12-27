@@ -10,7 +10,8 @@ public struct QuarkClient: Sendable {
 
     public var base: URL
     var session: URLSession
-    /// A Quark Cluster's token for each request (Cloud connections); nil for this Mac's quarkd.
+    /// The token for each request: a Quark Cluster's, or this device's own (`DeviceSignIns`); nil
+    /// for this Mac's quarkd.
     public var bearer: (@Sendable () async throws -> String)?
 
     public init(base: URL = QuarkClient.configuredBase(), session: URLSession = .quark,
@@ -165,6 +166,8 @@ public enum QuarkError: Error, Equatable, LocalizedError {
     case waking(String?)
     /// It is saving a snapshot and answers again in about a second.
     case saving
+    /// It signs devices in with a code, and this one has not signed in there, or its sign-in ended.
+    case needsCode
 
     /// What the gateway in front of a Quark on Quark Cloud says with a 503
     /// (deploy/k8s/services/workspace-gateway/clusters.go).
@@ -175,6 +178,7 @@ public enum QuarkError: Error, Equatable, LocalizedError {
             if http.value(forHTTPHeaderField: "x-quark-saving") == "1" { self = .saving; return }
             if detail?.code == "waking" { self = .waking(http.value(forHTTPHeaderField: "x-quark-wake-error")); return }
         }
+        if http.statusCode == 401, ["pairing_required", "device_signed_out"].contains(detail?.code) { self = .needsCode; return }
         self = .status(http.statusCode, detail?.message ?? String(decoding: data.prefix(300), as: UTF8.self))
     }
 
@@ -183,7 +187,7 @@ public enum QuarkError: Error, Equatable, LocalizedError {
         switch self {
         case .asleep, .waking, .saving: return true
         case let .status(code, _): return code == 408 || code == 429 || code >= 502
-        case .notHTTP: return false
+        case .notHTTP, .needsCode: return false
         }
     }
 
@@ -194,6 +198,7 @@ public enum QuarkError: Error, Equatable, LocalizedError {
         case .asleep: return "Quark is asleep"
         case let .waking(why): return why.map { "Quark is still waking: \($0)" } ?? "Quark is waking"
         case .saving: return "Quark is saving a snapshot"
+        case .needsCode: return "This device is not signed in to that Quark"
         }
     }
 }

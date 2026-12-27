@@ -14,12 +14,13 @@ page lists every merged pull request.
   `--hosted-listen` and nothing that checks its callers used to let in anyone
   who could reach it. Now each device signs in once with a code: run
   `quarkd pair` on the computer it runs on, and enter the code in the browser
-  page, in the desktop app, or in `quarkd connections add`. A signed-in device can
+  page, in the desktop app, on your iPhone or iPad, or in `quarkd connections add`. A signed-in device can
   let in another, with a code or a QR code. Connections and `quarkd devices`
   list the devices, and sign one out. **When you update:** every device is asked
-  for a code once. QuarkBar and the iPhone and iPad app can't enter one yet; to keep them
-  working until they can, start it with `--hosted-allow-anyone-unsafe`, which
-  checks nobody and warns at every start. `--hosted-oidc-issuer` and
+  for a code once. QuarkBar uses the desktop app's sign-in, and now lists your
+  Quarks at other addresses. An iPhone or iPad needs the app that comes with this
+  version; ending its sign-in ends its notifications. `--hosted-allow-anyone-unsafe`
+  checks nobody, and warns at every start. `--hosted-oidc-issuer` and
   `--hosted-trust-gateway` work as before, and a hosted core (`--role core`) is
   unaffected. See [Hosted listener](docs/engine/hosted-listener.md). Quark in a
   Kubernetes workspace can now save secrets, since its gateway checks every
