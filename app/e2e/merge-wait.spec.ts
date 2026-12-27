@@ -3,6 +3,14 @@ import { expect, test, type Page } from "@playwright/test";
 const DAEMON = "http://127.0.0.1:7392";
 const open = (page: Page, hash: string) => page.goto(`/?daemon=${DAEMON}` + hash);
 
+// servePrWaiting leaves a route handler that may still be in flight when a test
+// ends (the app can ask for pull requests again at any moment). Unrouting it
+// with ignoreErrors stops a late res.json() on a disposed response from
+// failing an otherwise passing test.
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
 // The demo daemon is shared by the whole run, and app.spec.ts merges this pull request, so
 // each test serves it as open again with the wait it is about.
 async function servePrWaiting(page: Page, merge_wait: Record<string, string>) {
