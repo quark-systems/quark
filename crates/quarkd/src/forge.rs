@@ -1013,11 +1013,11 @@ fn parses_thread_resolution_in_camel_case() {
         parse_thread_resolution(out).unwrap(),
         vec![
             ThreadResolved {
-                thread_id: "101".into(),
+                thread_id: "RC_101".into(),
                 resolved: true
             },
             ThreadResolved {
-                thread_id: "102".into(),
+                thread_id: "RC_102".into(),
                 resolved: false
             },
         ]
