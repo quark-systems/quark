@@ -205,14 +205,16 @@ impl NativeGuard {
         repo: &str,
         branch: &str,
     ) -> Result<MainStatus> {
-        self.set_target(
-            project.clone(),
-            Target {
-                repo: repo.to_string(),
-                branch: branch.to_string(),
-            },
-        );
-        let t = self.target(project)?;
+        // The target is built locally, never recorded: asking about one
+        // branch must not move the Project's merge target, which a
+        // concurrent merge into another base branch (between its own
+        // `set_target` and `decide`) and `episode`/`red_main_question`
+        // rely on. `observe_locked` advances only the asked branch's
+        // episode, under the guard's read turn.
+        let t = Target {
+            repo: repo.to_string(),
+            branch: branch.to_string(),
+        };
         let _turn = self.turn.lock().await;
         Ok(self.observe_locked(project, &t).await?.0.status)
     }
@@ -947,5 +949,52 @@ mod tests {
             guard.main_health(&p).await.unwrap(),
             MainHealth::Unknown { .. }
         ));
+    }
+    #[tokio::test]
+    async fn asking_about_another_branch_keeps_the_projects_target() {
+        let (forge, _log, guard, p) = setup();
+        // Main turns red and a merge decision opens its episode.
+        forge.set_tip("acme/app", "main", RED);
+        forge.set_checks(
+            RED,
+            vec![CheckRun::new(1, "ci", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_behind(RED, HEAD, 0);
+        assert!(!guard
+            .may_merge(&change(&p, "t1"), &passed(HEAD))
+            .await
+            .unwrap()
+            .allowed());
+        let target = guard.current_target(&p).unwrap();
+        let episode = guard.episode(&p).unwrap();
+        assert_eq!(
+            (target.repo.as_str(), target.branch.as_str()),
+            ("acme/app", "main")
+        );
+        // Ask about another base branch, green and then red: the
+        // question is answered, but the Project still merges into main
+        // and `episode` still names main's episode.
+        forge.set_tip("acme/app", "dev", FIXED);
+        forge.set_checks(
+            FIXED,
+            vec![CheckRun::new(2, "ci", "completed", Some("success"))],
+            vec![],
+        );
+        assert_eq!(
+            guard.base_standing(&p, "acme/app", "dev").await.unwrap(),
+            MainStatus::Clear
+        );
+        forge.set_checks(
+            FIXED,
+            vec![CheckRun::new(3, "ci", "completed", Some("failure"))],
+            vec![],
+        );
+        assert_eq!(
+            guard.base_standing(&p, "acme/app", "dev").await.unwrap(),
+            MainStatus::Red
+        );
+        assert_eq!(guard.current_target(&p).unwrap(), target);
+        assert_eq!(guard.episode(&p).unwrap(), episode);
     }
 }

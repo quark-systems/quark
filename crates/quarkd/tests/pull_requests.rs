@@ -3709,3 +3709,47 @@ async fn two_pull_requests_waiting_on_a_failing_base_merge_one_after_another() {
         .count();
     assert_eq!(merges, 2);
 }
+
+#[tokio::test]
+async fn a_main_failing_head_still_asks_after_a_hold_replaces_its_wait() {
+    let h = approved().await;
+    h.engine.refuse_merges_with_cause(Some((
+        "main is red",
+        false,
+        quark_verify::RefusalCause::MainFailing,
+    )));
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "main_failing");
+    // A hold replaces the stored wait.
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Please look again at this.",
+            TaskMessageStatus::Delivered,
+        )],
+    );
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "unanswered_message"
+    );
+    // The hold ends, main still red: no merge try is spent, the base
+    // question decides, and the wait is shown again.
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Please look again at this.",
+            TaskMessageStatus::Answered,
+        )],
+    );
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+    assert_eq!(h.engine.base_clear_asks(), 1);
+    let wait = merge_wait_of(&h).await.unwrap();
+    assert_eq!(wait["kind"], "main_failing");
+    assert!(wait["text"].as_str().unwrap().contains("try again"));
+}
