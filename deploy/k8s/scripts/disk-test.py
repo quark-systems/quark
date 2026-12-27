@@ -8,7 +8,12 @@
 
 """Break a worker host with a disk on the kind cluster in the ways hosts have broken, and check that its files stay.
 
-  scripts/kind-disk-test.py      (the "Cluster test" workflow's test; needs `kind.py up`)
+  scripts/disk-test.py      (the "Cluster test" workflow's test; needs `kind.py up`)
+  scripts/disk-test.py --context CLUSTER --in-use      (a cluster with real disks and people's runtimes on it)
+
+--in-use leaves out what would touch anything but the test host: 5, 6 and 7. The test host takes the room of one worker
+host, and a privileged pod in a namespace of its own reaches it on its node; both are deleted at the end. The disk is
+kept as long as any deleted host's (DISKS_KEEP_DELETED).
 
 Worker hosts are made and put to sleep through workspace-gateway's cluster API, as a core does. No core runs: this is
 about the files, and the one agent is started here, not by quarkd. The disk is a directory on the node (k8s/kind/base/actor-disks.yaml), so its speed says what
@@ -22,7 +27,9 @@ gVisor costs, not EBS.
 7. A host made without a disk is marked `replace`; deleted and made again it has one.
 """
 
+import argparse
 import base64
+import hashlib
 import json
 import re
 import subprocess
@@ -36,11 +43,16 @@ from pathlib import Path
 from rich.console import Console
 
 console = Console(width=160)
-CONTEXT, PORT = "kind-quark", 18090
+PORT = 18090
 DP, SPACE = "dp_disktest", "dp-disktest"
 ROOT = Path(__file__).resolve().parent.parent
-KUBECTL = ["kubectl", "--context", CONTEXT]
+KUBECTL = ["kubectl"]  # and the context (main)
 WORK = "/home/dev/.quark/work"
+
+# The way onto a node: a pod there that shares its processes, and enters its first one's namespaces.
+IMAGE = "public.ecr.aws/docker/library/busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
+NODES = "disk-test"  # the namespace
+ON_NODE = ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--"]
 
 # On the node: runs a command in the actor's first container. The sandbox belongs to the worker pod, whose namespaces
 # runsc needs; its command line names the actor's directory.
@@ -124,24 +136,59 @@ def state(name: str, *want: str) -> None:
     until(f"{name} {want}", lambda: ((m := call("GET", name)[1]).get("state") in want, m))
 
 
-def node_of(machine: dict) -> str:
-    return machine["node"]
+def on_node(machine: dict, *cmd: str, check: bool = True) -> str:
+    node = machine["node"]
+    pod = "node-" + hashlib.sha256(node.encode()).hexdigest()[:10]
+    if pod not in run(*KUBECTL, "-n", NODES, "get", "pods", "-o", "name", check=False):
+        docs = [
+            {
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {
+                    "name": NODES,
+                    "labels": {"pod-security.kubernetes.io/enforce": "privileged"},
+                },
+            },
+            {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": pod, "namespace": NODES},
+                "spec": {
+                    "nodeName": node,
+                    "hostPID": True,
+                    "restartPolicy": "Never",
+                    "automountServiceAccountToken": False,
+                    "activeDeadlineSeconds": 7200,
+                    "tolerations": [{"operator": "Exists"}],
+                    "containers": [
+                        {
+                            "name": "node",
+                            "image": IMAGE,
+                            "command": ["sleep", "7200"],
+                            "securityContext": {"privileged": True},
+                        }
+                    ],
+                },
+            },
+        ]
+        for doc in docs:
+            run(*KUBECTL, "apply", "-f", "-", stdin=json.dumps(doc))
+        run(*KUBECTL, "-n", NODES, "wait", "--for=condition=Ready", f"pod/{pod}", "--timeout=180s")
+    return run(*KUBECTL, "-n", NODES, "exec", pod, "--", *ON_NODE, *cmd, check=check)
 
 
 def inside(machine: dict, script: str, check: bool = True) -> str:
-    return run(
-        "docker", "exec", "-i", node_of(machine), "sh", "-c", EXEC, "sh", machine["id"], script, check=check
-    )
+    return on_node(machine, "sh", "-c", EXEC, "sh", machine["id"], script, check=check)
 
 
 def kill(machine: dict) -> None:
-    run("docker", "exec", node_of(machine), "sh", "-c", EXEC, "sh", machine["id"], "kill")
+    on_node(machine, "sh", "-c", EXEC, "sh", machine["id"], "kill")
 
 
 def kate() -> list[str]:
     commit = json.loads((ROOT / "k8s/substrate/release.json").read_text())["commit"]
     binary = Path.home() / f".cache/quark-k8s/kubectl-ate-{commit[:7]}"
-    return [str(binary), "--context", CONTEXT, "--preview"]
+    return [str(binary), *KUBECTL[1:], "--preview"]
 
 
 FILES = f"cd {WORK} && find . -type f | sort | xargs sha256sum | sha256sum"
@@ -258,8 +305,9 @@ def still_there(machine: dict, want: str, what: str) -> None:
     console.print(f"[green]{what}: the files are all there[/]")
 
 
-def main() -> int:
+def main(in_use: bool) -> int:
     forward()
+    assert call("GET", "w1")[0] == 404, "the test host is there already: delete it first"
     console.print("[bold]a new host[/]")
     m = wake("w1")
     assert m.get("disk"), f"made without a disk: {m}"
@@ -295,13 +343,14 @@ def main() -> int:
         state("w1", "crashed")
 
     def out_of_memory() -> None:
-        # More than the template's 3 GiB, held by one process.
-        inside(m, "head -c 6000000000 /dev/zero | tail -c 6000000000 | wc -c", check=False)
+        # Twice what the template allows, held by one process.
+        most = 2 * int(inside(m, "awk '/MemTotal/{print $2}' /proc/meminfo")) * 1024
+        inside(m, f"head -c {most} /dev/zero | tail -c {most} | wc -c", check=False)
         console.print(f"  then: {call('GET', 'w1')[1]}")
         # gVisor may end only that process; what is tested is the host itself going.
         if call("GET", "w1")[1].get("state") == "running":
             console.print("  [yellow]the sandbox outlived it[/]: filling /tmp, which is memory too")
-            inside(m, "head -c 6000000000 /dev/zero > /tmp/fill", check=False)
+            inside(m, f"head -c {most} /dev/zero > /tmp/fill", check=False)
         state("w1", "crashed")
 
     def sleep() -> None:
@@ -340,6 +389,8 @@ def main() -> int:
     agent_goes_on(m)
     broken("out of memory", out_of_memory)
     broken("asleep and awake", sleep)
+    if in_use:
+        return 0
     broken("save cut off", cut_sleep)
     broken("moved to a new template", new_template)
 
@@ -363,9 +414,19 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--context", default="kind-quark", help="kubectl context (default: %(default)s)")
+    p.add_argument("--in-use", action="store_true", help="touch nothing but the test host")
+    a = p.parse_args()
+    if not a.in_use and not a.context.startswith("kind-"):
+        raise SystemExit("not a kind cluster: --in-use")
+    KUBECTL += ["--context", a.context]
     TOKEN = token()
     try:
-        sys.exit(main())
+        sys.exit(main(a.in_use))
     finally:
-        for p in FORWARD:
-            p.terminate()
+        if a.in_use:
+            call("DELETE", "w1")
+        for f in FORWARD:
+            f.terminate()
+        run(*KUBECTL, "delete", "namespace", NODES, "--ignore-not-found", "--wait=false", check=False)
