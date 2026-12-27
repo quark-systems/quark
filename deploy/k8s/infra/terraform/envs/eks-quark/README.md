@@ -107,7 +107,8 @@ admins needs only `scripts/eks.py deploy`.
 
 `eks.py substrate` (part of `up`, not of `deploy`) installs the pinned Substrate release. An upgrade migrates its
 database, which can't be undone, and replaces every gVisor worker. Files are kept. Saved memory is not: runtimes and
-worker hosts start fresh when they next wake, so agents start again in their conversations.
+worker hosts start fresh when they next wake, so agents start again in their conversations. Until then `deploy` refuses
+a commit that pins another release than the one that runs.
 
 1. Pause the work, and wait until every worker host is asleep. The installer refuses while one is awake, being put to
    sleep, or its last save is still being uploaded (`--evict-worker-hosts` goes ahead and loses that work).

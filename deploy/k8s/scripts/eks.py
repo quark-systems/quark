@@ -83,6 +83,7 @@ import zlib
 from pathlib import Path
 
 import boto3
+import substrate_release
 import yaml
 from rich.console import Console
 
@@ -797,6 +798,13 @@ def verified_namespaces(docs: list[dict]) -> list[dict]:
 
 def deploy(inst: Instance, hotfix: bool = False) -> None:
     hotfix = release_guard(hotfix)
+    pin = substrate_release.load()
+    if substrate_release.upgrading(inst.cluster, pin):
+        # The worker pool names this commit's worker image: a new one replaces every worker, awake hosts and all.
+        raise SystemExit(
+            f"this commit needs Substrate {pin.version}, and the cluster runs another: `up` upgrades it (see "
+            "infra/terraform/envs/eks-quark/README.md). `deploy` changes nothing until then."
+        )
     o = inst.out()
     pinned = images(inst, hotfix)
     image_policy(inst)
