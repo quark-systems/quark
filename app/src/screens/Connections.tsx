@@ -6,6 +6,7 @@ import {
   addAddress, addressId, canOpenWindows, canSwitch, changeAddress, checkConnection, type Connection, type ConnectionCheck, forgetConnection,
   launchChoice, listConnections, parseAddress, rememberClusters, renameConnection, reportConnectionState, setLaunchChoice, switchTo,
 } from "../connections";
+import { connectionId } from "../api/client";
 import { openExternal } from "../links";
 import { go, href } from "../nav";
 import {
@@ -13,7 +14,7 @@ import {
   type RemoteDataPlane,
 } from "../remote";
 import { sameCloud, useSignIn } from "../shell/cloudSignIn";
-import { CodeField, isWholeCode, signInWithCode } from "../shell/EnterCode";
+import { CodeField, CodeForm, isWholeCode, signInWithCode } from "../shell/EnterCode";
 import { connectionIcon, openWindow, showConnection } from "../shell/ConnectionSwitcher";
 import { type ShownConnection, useConnections } from "../shell/connectionStatus";
 import { setDeviceCode, setPairLink, useDeviceCode, usePairLink } from "../shell/deviceCode";
@@ -106,7 +107,9 @@ function ConnectionRow({ x: { c, status, current }, open, narrow, onRemove }: { 
           <span className={`ui-dot ${status.tone}`} aria-hidden="true" /><Fit>{status.word}</Fit>
         </span>
       </a>
-      {current ? <span className="w-28 shrink-0 text-center text-s text-dim" data-testid="connections-current">In this window</span>
+      {current && c.kind !== "cloud" && status.word === "Signed out"
+        ? <span className="flex w-28 shrink-0 justify-center"><Button aria-label={`Sign in to ${c.name}`} onClick={() => go({ name: "connections", id: c.id })}>Sign in</Button></span>
+        : current ? <span className="w-28 shrink-0 text-center text-s text-dim" data-testid="connections-current">In this window</span>
         : <span className="flex w-28 shrink-0 justify-center"><Button aria-label={`Switch to ${c.name}`} onClick={() => stayAndSwitch(c)}>Switch</Button></span>}
       {canOpenWindows() && <IconButton label={`Open ${c.name} in a new window`} onClick={() => openWindow(c)}><Icon name="window" /></IconButton>}
       {c.id === "local" ? <span className="size-[30px] shrink-0" aria-hidden="true" />
@@ -224,7 +227,7 @@ export function checkFacts(c: Connection, r: ConnectionCheck): [PillState, strin
       ...(c.kind === "cloud" ? [["done", "Awake"] as [PillState, string]] : []),
     ];
     case "asleep": return [["done", "Quark Cloud answers"], ["idle", "Asleep. It wakes when you open it."]];
-    case "signed_out": return [["needs", r.needsCode ? "It asks this computer for a code. Switch to it to enter one." : "Signed out. Sign in to see its projects."]];
+    case "signed_out": return [["needs", r.needsCode ? "It asks this computer to sign in with a code." : "Signed out. Sign in to see its projects."]];
     case "down": return [["failed", `${r.detail ?? "Nothing answered"}.`.replace(/\.\.$/, ".")]];
   }
 }
@@ -252,6 +255,9 @@ function Status({ x: { c, status } }: { x: ShownConnection }) {
           <li key={text} className="flex min-w-0 items-center gap-2 text-fg"><StateShape state={state} /><span className="min-w-0 wrap-anywhere">{text}</span></li>
         ))}
       </ul>
+      {r?.state === "signed_out" && r.needsCode && (
+        <CodeForm address={c.address} onSignedIn={async () => { if (c.id === connectionId()) await start(); await check(); }} />
+      )}
     </section>
   );
 }

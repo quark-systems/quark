@@ -60,6 +60,9 @@ export function useConnections(): { list: ShownConnection[]; current: ShownConne
   }, [version, id, authExpired, asleep, saving, connected, health, error, projects, down]);
 }
 
+/** Screens that say something without the window's connection. */
+export const APART = new Set(["connections", "about", "updates", "catalogue", "notfound"]);
+
 export type Down = "down" | "signed_out" | "needs_code";
 
 /**

@@ -152,9 +152,8 @@ test("a page a Quark serves asks this browser for a code, and opens once it is r
   expect(paired.name).toMatch(/^Chrome on /);
 });
 
-test("the desktop app signs in with a code when adding an address, and again when it was signed out", async ({ page }) => {
-  const BOX = "http://127.0.0.1:7394";
-  await desktop(page, { connections: [local] });
+/** Keeps sign-ins with a code as the desktop shell does. */
+async function keepingSignIns(page: Page) {
   await page.addInitScript(() => {
     const w = window as any;
     const invoke = w.__TAURI_INTERNALS__.invoke;
@@ -169,6 +168,72 @@ test("the desktop app signs in with a code when adding an address, and again whe
       return "qkd_1";
     };
   });
+}
+
+const BOX = "http://127.0.0.1:7394";
+const box = { id: `daemon:${BOX}`, kind: "local", name: "Workshop", custom_name: "Workshop", address: BOX, last_used: "" };
+
+test("a window already open when its Quark starts asking for codes signs in from the bar, on any screen", async ({ page }) => {
+  await desktop(page, { connections: [local, box] });
+  await keepingSignIns(page);
+  // It let everyone in until now.
+  let asks = false;
+  await askingForCodes(page, BOX, (h) => !asks || h.authorization === "Bearer qkd_1");
+  for (const from of ["#/", "#/connections"]) {
+    asks = false;
+    await page.goto("about:blank");
+    await page.goto(`/?daemon=${BOX}${from}`);
+    await page.evaluate((k) => localStorage.removeItem(k), `token ${BOX}`);
+    // It has loaded; its event stream is not part of the stand-in.
+    await expect(page.getByTestId("connection-switcher")).toContainText("Reconnecting");
+    asks = true;
+    const bar = page.getByTestId("auth-expired-banner");
+    await expect(bar).toContainText("signed out", { timeout: 20_000 });
+    await bar.getByTestId("sign-in-again").click();
+    const ask = page.getByTestId("enter-code");
+    await ask.getByTestId("pair-code").fill("BCDF-GHJK");
+    await ask.getByTestId("pair-submit").click();
+    await expect(ask).toHaveCount(0);
+    await expect(bar).toHaveCount(0);
+  }
+});
+
+test("a connection's details take the code its Quark asks for", async ({ page }) => {
+  await desktop(page, { connections: [local, box] });
+  await keepingSignIns(page);
+  await askingForCodes(page, BOX, (h) => h.authorization === "Bearer qkd_1");
+  // From another connection, and from the one that is signed out.
+  for (const at of [HERE, BOX]) {
+    await page.goto("about:blank");
+    await page.goto(`/?daemon=${at}#/connections`);
+    const row = page.getByTestId(`connections-row-${box.id}`);
+    if (at === BOX) await row.getByRole("button", { name: "Sign in to Workshop" }).click();
+    else await row.getByRole("link").click();
+    const status = page.getByTestId("connection-status");
+    await expect(status).toContainText("It asks this computer to sign in with a code");
+    await status.getByTestId("pair-code").fill("BCDF-GHJK");
+    await status.getByTestId("pair-submit").click();
+    await expect(status).toContainText("Quark answers at this address");
+    await expect(status.getByTestId("pair-code")).toHaveCount(0);
+    await page.evaluate((k) => localStorage.removeItem(k), `token ${BOX}`);
+  }
+});
+
+test("a Quark behind a sign-in the app can't give says so and leads back", async ({ page }) => {
+  await desktop(page, { connections: [local, box] });
+  const headers = { "access-control-allow-origin": "*", "access-control-allow-headers": "*" };
+  await page.route(`${BOX}/v1/**`, (r) => r.fulfill({ status: r.request().method() === "OPTIONS" ? 204 : 401, body: "", headers }));
+  await page.goto(`/?daemon=${BOX}#/`);
+  const down = page.getByTestId("connection-down");
+  await expect(down).toContainText("Workshop refused this device");
+  await expect(down.getByTestId("connection-retry")).toBeVisible();
+  await expect(down.getByTestId("sign-in-again")).toHaveCount(0);
+  await expect(down.getByTestId("connection-back")).toBeVisible();
+});
+
+test("the desktop app signs in with a code when adding an address, and again when it was signed out", async ({ page }) => {
+  await desktop(page, { connections: [local] });
+  await keepingSignIns(page);
   let ended = false;
   await askingForCodes(page, BOX, (h) => !ended && h.authorization === "Bearer qkd_1");
   await open(page, "#/connections/add");

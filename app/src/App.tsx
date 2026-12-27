@@ -4,7 +4,7 @@ import { resumeWorkspace, useCapabilities, useStore } from "./store";
 import { QuarkLoader, WAKING_LINES } from "./ui/QuarkLoader";
 import { StatusBar } from "./shell/StatusBar";
 import { ConnectionDownBar, ConnectionDownPage } from "./shell/ConnectionDown";
-import { useDown } from "./shell/connectionStatus";
+import { APART, useDown } from "./shell/connectionStatus";
 import { watchDeviceLinks } from "./shell/deviceCode";
 import { LeftList } from "./shell/LeftList";
 import { Dock } from "./shell/Dock";
@@ -26,9 +26,6 @@ import { Banner, Button } from "./ui";
 import { ScreenBoundary } from "./shell/ScreenBoundary";
 import { HealthBanner } from "./shell/SystemHealth";
 import { UpdatedBar } from "./shell/UpdatedBar";
-
-/** Screens that say something without the window's connection. */
-const APART = new Set(["connections", "about", "updates", "catalogue", "notfound"]);
 
 export function App() {
   const [palette, setPalette] = useState(false);
