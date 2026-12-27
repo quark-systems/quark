@@ -332,9 +332,8 @@ pub enum MergeWaitKind {
     /// GitHub is limiting requests, so nothing is tried until `until`.
     RateLimited,
     /// The Project's cooldown after a pull request leaves draft (and
-    /// after any new head) has not run out yet, or a review comment on
-    /// the current head is still unanswered; nothing is tried until
-    /// `until`.
+    /// after any new head) has not run out yet; nothing is tried
+    /// until `until`.
     Cooldown,
     /// A review comment on the current head is still unanswered: no
     /// new push, no reply in its threads and no answered message.

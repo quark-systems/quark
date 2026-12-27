@@ -657,6 +657,29 @@ impl Store {
         })
     }
 
+    /// Replaces the recorded thread resolution for `id`.
+    pub fn apply_thread_resolved(
+        &self,
+        id: &str,
+        resolved: &[crate::forge::ThreadResolved],
+    ) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "DELETE FROM pr_thread_resolved WHERE pull_request_id = ?1",
+                [id],
+            )?;
+            for thread in resolved {
+                tx.execute(
+                    "INSERT INTO pr_thread_resolved (pull_request_id, thread_id, resolved)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT (pull_request_id, thread_id) DO UPDATE SET resolved = excluded.resolved",
+                    params![id, thread.thread_id, thread.resolved as i64],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// Records why reading a pull request failed. Emits `pr.updated` only
     /// when the reason changed.
     pub fn set_pr_sync_error(&self, id: &str, error: &str) -> Result<()> {

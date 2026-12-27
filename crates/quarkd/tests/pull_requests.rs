@@ -4433,14 +4433,17 @@ async fn a_review_without_threads_is_answered_by_answering_the_message() {
         "review_unanswered"
     );
     assert_eq!(h.engine.merge_attempts(), 0);
-    // The worker answers the message Quark sent it about the review.
+    // The worker answers the message Quark sent it about the review,
+    // built the way Quark builds it.
+    let stored = h
+        .store
+        .get_pull_request(&h.store.ensure_pull_requests().unwrap()[0].id)
+        .unwrap();
     h.engine.set_messages(
         "ship-pr-center",
         vec![steer(
             "m1",
-            &format!(
-                "matt commented on your pull request {URL}:\n\nPlease fix the empty cart message."
-            ),
+            &quarkd::pr_center::review_message(&stored, &stored.reviews[0]),
             TaskMessageStatus::Answered,
         )],
     );
@@ -4535,4 +4538,92 @@ async fn only_a_later_approval_answers_an_earlier_review() {
     h.forge.set(URL, pr);
     center_at(&h, later).refresh().await;
     assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn answering_an_earlier_review_does_not_answer_a_later_one_from_the_same_person() {
+    let h = approved().await;
+    set_cooldown(&h, 5, None);
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.reviews = vec![
+        Review {
+            id: "r1".into(),
+            author: Some("matt".into()),
+            state: ReviewState::Commented,
+            body: "First finding.".into(),
+            submitted_at: None,
+            commit: Some("abc123".into()),
+        },
+        Review {
+            id: "r2".into(),
+            author: Some("matt".into()),
+            state: ReviewState::Commented,
+            body: "Second finding.".into(),
+            submitted_at: None,
+            commit: Some("abc123".into()),
+        },
+    ];
+    h.forge.set(URL, pr);
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "review_unanswered"
+    );
+    // Only the first review's message is answered.
+    let stored = h
+        .store
+        .get_pull_request(&h.store.ensure_pull_requests().unwrap()[0].id)
+        .unwrap();
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            &quarkd::pr_center::review_message(&stored, &stored.reviews[0]),
+            TaskMessageStatus::Answered,
+        )],
+    );
+    center_at(&h, later).refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 0);
+    // Answering the second one's message releases the merge.
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![
+            steer(
+                "m1",
+                &quarkd::pr_center::review_message(&stored, &stored.reviews[0]),
+                TaskMessageStatus::Answered,
+            ),
+            steer(
+                "m2",
+                &quarkd::pr_center::review_message(&stored, &stored.reviews[1]),
+                TaskMessageStatus::Answered,
+            ),
+        ],
+    );
+    center_at(&h, later).refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn a_bot_review_with_threads_sends_nothing_and_does_not_hold_with_the_cooldown_off() {
+    let h = approved().await;
+    h.forge.set(URL, codex_review_pr());
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+    let told: Vec<String> = h
+        .engine
+        .writes()
+        .into_iter()
+        .filter_map(|w| match w {
+            StubWrite::Message { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !told
+            .iter()
+            .any(|t| t.contains("commented on your pull request")),
+        "{told:?}"
+    );
 }

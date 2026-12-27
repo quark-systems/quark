@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use quark_gh::Gh;
@@ -181,8 +181,13 @@ pub enum ForgeError {
 pub trait Forge: Send + Sync {
     /// Marks `url` watched for the merge cooldown, so a forge that
     /// reads reactions and thread resolution can fetch them for it.
-    /// The default watches nothing.
-    fn watch_cooldown(&self, _url: &str, _cooldown: bool, _reviewer: bool) {}
+    fn watch_cooldown(&self, url: &str, cooldown: bool, reviewer: bool);
+
+    /// Re-reads which inline threads of `url` are resolved, throttled
+    /// by the forge; `None` when throttled or the read failed.
+    async fn thread_resolution_now(&self, _url: &str) -> Option<Vec<ThreadResolved>> {
+        None
+    }
 
     /// The pull request at `url` as it is now. A background read during
     /// a rate-limit hold answers at once instead of running `gh`.
@@ -503,6 +508,8 @@ pub struct GhForge {
     /// pays nothing for them.
     cooldown_watched: std::sync::Arc<Mutex<HashSet<String>>>,
     reviewer_watched: std::sync::Arc<Mutex<HashSet<String>>>,
+    /// When thread resolution was last re-read out of band, by URL.
+    last_thread_fetch: std::sync::Arc<Mutex<HashMap<String, std::time::Instant>>>,
 }
 
 impl Default for GhForge {
@@ -553,30 +560,7 @@ impl GhForge {
             reaction_counts: Default::default(),
             cooldown_watched: Default::default(),
             reviewer_watched: Default::default(),
-        }
-    }
-
-    /// Marks `url` watched for the merge cooldown: reactions are
-    /// re-read when its thumbs-up count moves, and thread resolution
-    /// is read with its comments, only while `cooldown` (and
-    /// `reviewer`, for reactions) is on. Called by the PR center's
-    /// sync, which knows the Project's settings.
-    pub fn watch_cooldown(&self, url: &str, cooldown: bool, reviewer: bool) {
-        if cooldown {
-            self.cooldown_watched
-                .lock()
-                .unwrap()
-                .insert(url.to_string());
-        } else {
-            self.cooldown_watched.lock().unwrap().remove(url);
-        }
-        if reviewer {
-            self.reviewer_watched
-                .lock()
-                .unwrap()
-                .insert(url.to_string());
-        } else {
-            self.reviewer_watched.lock().unwrap().remove(url);
+            last_thread_fetch: Default::default(),
         }
     }
 
@@ -713,10 +697,13 @@ impl GhForge {
         } else {
             None
         };
-        let thread_resolved = if self.cooldown_watched.lock().unwrap().contains(url)
-            && comments.iter().any(|c| c.kind == PrCommentKind::Inline)
-        {
-            self.thread_resolution(&r, priority).await
+        let thread_resolved = if self.cooldown_watched.lock().unwrap().contains(url) {
+            if comments.iter().any(|c| c.kind == PrCommentKind::Inline) {
+                self.thread_resolution(&r, priority).await
+            } else {
+                // Read, and there is nothing to resolve.
+                Some(Vec::new())
+            }
         } else {
             None
         };
@@ -934,17 +921,20 @@ pub fn parse_gh_reactions(out: &[u8]) -> Result<Vec<PrReaction>, ForgeError> {
 }
 
 /// The thumbs-up count in a `gh pr view --json reactionGroups`
-/// answer, or `None` when the answer does not carry one.
+/// answer: `THUMBS_UP` is the group's content (not `+1`), and no
+/// group at all means 0. `None` when the answer does not parse or
+/// carries no `reactionGroups` list.
 fn thumbs_up_count(out: &[u8]) -> Option<u32> {
     let v: serde_json::Value = serde_json::from_slice(out).ok()?;
-    v.get("reactionGroups")?
-        .as_array()?
+    let groups = v.get("reactionGroups")?.as_array()?;
+    groups
         .iter()
-        .find(|g| g.get("content").and_then(serde_json::Value::as_str) == Some("+1"))
+        .find(|g| g.get("content").and_then(serde_json::Value::as_str) == Some("THUMBS_UP"))
         .and_then(|g| g.get("users"))
         .and_then(|u| u.get("totalCount"))
         .and_then(serde_json::Value::as_u64)
         .map(|n| n as u32)
+        .or(Some(0))
 }
 
 /// Parses a `gh api graphql` reviewThreads answer into which threads
@@ -1055,20 +1045,12 @@ impl GhForge {
         // pull request whose thumbs-up count moved re-reads its
         // reactions even when `updatedAt` is unchanged. The count
         // comes from the `pr view` call already made.
+        let current_count = thumbs_up_count(&out);
         let thumbs_moved = self.reviewer_watched.lock().unwrap().contains(url)
             && matches!(
-                (
-                    thumbs_up_count(&out),
-                    self.reaction_counts.lock().unwrap().get(url).copied()
-                ),
+                (current_count, self.reaction_counts.lock().unwrap().get(url).copied()),
                 (Some(count), Some(seen)) if count != seen
             );
-        if let Some(count) = thumbs_up_count(&out) {
-            self.reaction_counts
-                .lock()
-                .unwrap()
-                .insert(url.to_string(), count);
-        }
         // Closed pull requests never change: drop their cached comments.
         if pr.state.is_final() {
             self.comments.lock().unwrap().remove(url);
@@ -1089,7 +1071,13 @@ impl GhForge {
                 _ => None,
             });
         if let Some((c, r, tr)) = cached {
-            if !thumbs_moved {
+            // A watched pull request whose reactions or thread
+            // resolution were never read (the setting was turned on
+            // after the cache was filled) reads them now.
+            let missing_watched = (self.reviewer_watched.lock().unwrap().contains(url)
+                && r.is_none())
+                || (self.cooldown_watched.lock().unwrap().contains(url) && tr.is_none());
+            if !thumbs_moved && !missing_watched {
                 pr.comments = Some(c);
                 pr.reactions = r;
                 pr.thread_resolved = tr;
@@ -1104,6 +1092,17 @@ impl GhForge {
                         (pr.updated_at.clone(), c.clone(), r.clone(), tr.clone()),
                     );
                 }
+                // The count is stored only now that the reactions
+                // were read: storing it on the `pr view` alone would
+                // mean a failed reactions read is never retried.
+                if r.is_some() {
+                    if let Some(count) = current_count {
+                        self.reaction_counts
+                            .lock()
+                            .unwrap()
+                            .insert(url.to_string(), count);
+                    }
+                }
                 pr.comments = Some(c);
                 pr.reactions = r;
                 pr.thread_resolved = tr;
@@ -1116,6 +1115,47 @@ impl GhForge {
 
 #[async_trait]
 impl Forge for GhForge {
+    fn watch_cooldown(&self, url: &str, cooldown: bool, reviewer: bool) {
+        if cooldown {
+            self.cooldown_watched
+                .lock()
+                .unwrap()
+                .insert(url.to_string());
+        } else {
+            self.cooldown_watched.lock().unwrap().remove(url);
+        }
+        if reviewer {
+            self.reviewer_watched
+                .lock()
+                .unwrap()
+                .insert(url.to_string());
+        } else {
+            self.reviewer_watched.lock().unwrap().remove(url);
+        }
+    }
+
+    async fn thread_resolution_now(&self, url: &str) -> Option<Vec<ThreadResolved>> {
+        if !self.cooldown_watched.lock().unwrap().contains(url) {
+            return None;
+        }
+        {
+            let last = self.last_thread_fetch.lock().unwrap();
+            if last
+                .get(url)
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(300))
+            {
+                return None;
+            }
+        }
+        let r = PrRef::parse(url)?;
+        let resolved = self.thread_resolution(&r, false).await?;
+        self.last_thread_fetch
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), Instant::now());
+        Some(resolved)
+    }
+
     async fn close(&self, url: &str) -> Result<(), ForgeError> {
         Self::github(url)?;
         self.run_now(&["pr", "close", url]).await.map(drop)
@@ -1545,6 +1585,7 @@ impl StubForge {
 
 #[async_trait]
 impl Forge for StubForge {
+    fn watch_cooldown(&self, _url: &str, _cooldown: bool, _reviewer: bool) {}
     async fn close(&self, url: &str) -> Result<(), ForgeError> {
         let mut prs = self.prs.lock().unwrap();
         let pr = prs
@@ -2109,23 +2150,28 @@ mod tests {
         // `updatedAt` never moves; the thumbs-up count goes 0, 0, 1.
         // The second read is cached; the third re-reads the reactions
         // because the count in the `pr view` answer moved.
-        let json = r#"{"number":1,"title":"t","state":"OPEN","isDraft":false,"author":{"login":"a"},"headRefName":"f","baseRefName":"main","headRefOid":"abc","mergeable":"MERGEABLE","reviewDecision":"","additions":0,"deletions":0,"changedFiles":0,"createdAt":"2026-10-02T00:00:00Z","updatedAt":"2026-10-02T01:00:00Z","mergedAt":null,"closedAt":null,"statusCheckRollup":[],"reviews":[],"reactionGroups":[{"content":"+1","users":{"totalCount":UPS}}]}"#;
+        // Real answers from `gh pr view --json reactionGroups`:
+        // no reactions is `[]`, a thumbs up is THUMBS_UP.
+        let groups_json = r#"[{"content":"THUMBS_UP","users":{"totalCount":1}}]"#;
+        let json = r#"{"number":1,"title":"t","state":"OPEN","isDraft":false,"author":{"login":"a"},"headRefName":"f","baseRefName":"main","headRefOid":"abc","mergeable":"MERGEABLE","reviewDecision":"","additions":0,"deletions":0,"changedFiles":0,"createdAt":"2026-10-02T00:00:00Z","updatedAt":"2026-10-02T01:00:00Z","mergedAt":null,"closedAt":null,"statusCheckRollup":[],"reviews":[],"reactionGroups":GROUPS}"#;
         std::fs::write(
             &script,
             format!(
                 "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1\" in\n\
-                 pr) n=$(cat {count}); n=$((n + 1)); echo $n > {count}; if [ $n -ge 3 ]; then ups=1; else ups=0; fi; printf '%s' '{json}' | sed \"s/UPS/$ups/\";;\n\
+                 pr) n=$(cat {count}); n=$((n + 1)); echo $n > {count}; if [ $n -ge 3 ]; then groups='{groups_json}'; else groups='[]'; fi; printf '%s' '{json}' | sed \"s|GROUPS|$groups|\";;\n\
                  api) echo '[]';;\nesac\n",
                 log = log.display(),
                 count = count.display(),
                 json = json,
+                groups_json = groups_json,
             ),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let gh = GhForge::new(script.display().to_string());
         let url = "https://github.com/a/b/pull/1";
-        gh.watch_cooldown(url, true, true);
+        let forge: &dyn Forge = &gh;
+        forge.watch_cooldown(url, true, true);
         let _ = gh.pull_request(url).await.unwrap();
         let _ = gh.pull_request(url).await.unwrap();
         let _ = gh.pull_request(url).await.unwrap();
@@ -2133,6 +2179,44 @@ mod tests {
         // Two comment reads (first, then the moved thumbs-up count),
         // each with the reactions list: 2 x 4 api calls.
         assert_eq!(lines.iter().filter(|l| l.starts_with("api ")).count(), 8);
+    }
+
+    /// Live, read-only: the new reading code through `&dyn Forge`
+    /// against real pull requests. PR 828 is merged, so its comments
+    /// are never re-read (final states); its thumbs up is still
+    /// visible in `reactionGroups` (see `thumbs_up_count`'s test
+    /// data, taken from the real answer). PR 840 is open and
+    /// carries Codex review threads.
+    #[tokio::test]
+    #[ignore = "needs the real GitHub"]
+    async fn real_github_cooldown_reads() {
+        let gh = GhForge::new("gh");
+        let forge: &dyn Forge = &gh;
+        forge.watch_cooldown(
+            "https://github.com/quark-systems/quark/pull/828",
+            true,
+            true,
+        );
+        let merged = forge
+            .pull_request("https://github.com/quark-systems/quark/pull/828")
+            .await
+            .unwrap();
+        assert!(merged.state.is_final());
+        assert_eq!(merged.reactions, None);
+        forge.watch_cooldown(
+            "https://github.com/quark-systems/quark/pull/840",
+            true,
+            true,
+        );
+        let open = forge
+            .pull_request("https://github.com/quark-systems/quark/pull/840")
+            .await
+            .unwrap();
+        assert!(open.reactions.is_some());
+        assert!(open.thread_resolved.as_ref().is_some_and(|t| !t.is_empty()));
+        eprintln!("828 reactions: {:?}", merged.reactions);
+        eprintln!("840 reactions: {:?}", open.reactions);
+        eprintln!("840 thread_resolved: {:?}", open.thread_resolved);
     }
 
     #[cfg(unix)]
