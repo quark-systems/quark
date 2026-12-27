@@ -77,7 +77,11 @@ fn a_second_quarkd_that_fails_to_bind_leaves_the_notice_files_alone() {
     // The previous run ended in an oom-kill, recorded by ExecStopPost.
     std::fs::write(
         home.join("previous-run.json"),
-        r#"{"started_at":"2026-12-26T10:00:00Z","version":"0.5.0-beta.3"}"#,
+        // This build's version: another one would read as an update, not a crash.
+        format!(
+            r#"{{"started_at":"2026-12-26T10:00:00Z","version":"{}"}}"#,
+            env!("CARGO_PKG_VERSION")
+        ),
     )
     .unwrap();
     std::fs::write(home.join("last-stop-result"), "oom-kill").unwrap();
