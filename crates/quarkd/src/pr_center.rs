@@ -878,11 +878,6 @@ impl PrCenter {
         }
         for owner in ready {
             let pr = &owner.pull_request;
-            // The first pass after a limit lifts clears a rate-limit
-            // wait, so the hold or try below records what is true now.
-            if self.current_wait_kind(&pr.id).await == Some(MergeWaitKind::RateLimited) {
-                self.clear_wait(&pr.id).await;
-            }
             if crate::review_loop::holds(&self.store, pr).await {
                 self.clear_wait(&pr.id).await;
                 continue;
@@ -892,7 +887,15 @@ impl PrCenter {
             // past the head. A person's own Merge click never goes through
             // here, so it is not held.
             if !self.holds_merge(&owner).await {
+                // A hold records itself over a rate-limit wait, keeping
+                // the hold's start; clearing first would restart it.
                 continue;
+            }
+            // Only once a hold has let the pull request through is a
+            // rate-limit wait cleared, so the try below records what
+            // is true now.
+            if self.current_wait_kind(&pr.id).await == Some(MergeWaitKind::RateLimited) {
+                self.clear_wait(&pr.id).await;
             }
             let key = (pr.id.clone(), pr.head_sha.clone().unwrap_or_default());
             let tries = {
@@ -1792,10 +1795,12 @@ fn attempt_wait(e: &PrError) -> Option<(MergeWaitKind, String, Option<String>)> 
                 .to_string(),
             Some(head.clone()),
         )),
-        RefusalCause::RebasedGatesFailed => Some((
+        RefusalCause::RebasedGatesFailed(names) => Some((
             MergeWaitKind::Refused,
-            "Quark brought this up to date, but the checks it ran on the updated version did not pass. It won't try the same commits again \u{2014} push a fix, or merge by hand."
-                .to_string(),
+            format!(
+                "Quark brought this up to date, but the checks it ran on the updated version did not pass: {}. It won't try the same commits again \u{2014} push a fix, or merge by hand.",
+                name_list(names)
+            ),
             None,
         )),
         RefusalCause::Conflict => Some((
@@ -1804,16 +1809,27 @@ fn attempt_wait(e: &PrError) -> Option<(MergeWaitKind, String, Option<String>)> 
                 .to_string(),
             None,
         )),
-        RefusalCause::ChecksFailed => Some((
+        RefusalCause::ChecksFailed(names) => Some((
             MergeWaitKind::Refused,
-            "Some checks failed. Quark won't try the same commits again \u{2014} fix them and push, or merge by hand."
-                .to_string(),
+            if names.len() == 1 {
+                format!(
+                    "The check {} failed. Quark won't try the same commits again \u{2014} fix it and push, or merge by hand.",
+                    names[0]
+                )
+            } else {
+                format!(
+                    "The checks {} failed. Quark won't try the same commits again \u{2014} fix them and push, or merge by hand.",
+                    name_list(names)
+                )
+            },
             None,
         )),
-        RefusalCause::GatesFailed => Some((
+        RefusalCause::GatesFailed(names) => Some((
             MergeWaitKind::Refused,
-            "The checks Quark ran did not pass. Quark won't try the same commits again \u{2014} push a fix, or merge by hand."
-                .to_string(),
+            format!(
+                "The checks Quark ran did not pass: {}. Quark won't try the same commits again \u{2014} push a fix, or merge by hand.",
+                name_list(names)
+            ),
             None,
         )),
         RefusalCause::MethodNotAllowed => Some((
@@ -1847,16 +1863,37 @@ fn attempt_wait(e: &PrError) -> Option<(MergeWaitKind, String, Option<String>)> 
     }
 }
 
+/// Names up to three, then how many more: "a, b and 2 more".
+fn name_list(names: &[String]) -> String {
+    if names.is_empty() {
+        return "some checks".to_string();
+    }
+    let shown: Vec<&str> = names.iter().take(3).map(String::as_str).collect();
+    let mut out = shown.join(", ");
+    if names.len() > 3 {
+        out.push_str(&format!(", and {} more", names.len() - 3));
+    }
+    out
+}
+
 /// A refusal with its own reason, in plain words and without commit
-/// ids: what it was, then what the person can do.
+/// ids: the reason first (capital first), then what the person can
+/// do. The page title and row lead already say Quark can't merge
+/// this by itself, so the text does not repeat it.
 fn refused_text(reason: &str) -> String {
     let clean = clean_reason(reason);
     if clean.is_empty() {
-        "Quark can't merge this by itself. It won't try the same commits again \u{2014} merge by hand."
-            .to_string()
+        "It won't try the same commits again \u{2014} merge by hand.".to_string()
     } else {
+        let mut chars = clean.chars();
+        let first = chars
+            .next()
+            .unwrap_or_default()
+            .to_uppercase()
+            .collect::<String>();
         format!(
-            "Quark can't merge this by itself: {clean}. It won't try the same commits again \u{2014} fix what it names and push, or merge by hand."
+            "{first}{}. It won't try the same commits again \u{2014} fix what it names and push, or merge by hand.",
+            chars.as_str()
         )
     }
 }
@@ -2579,7 +2616,7 @@ mod tests {
                     cause,
                     RefusalCause::Refused
                         | RefusalCause::MainFailing
-                        | RefusalCause::RebasedGatesFailed
+                        | RefusalCause::RebasedGatesFailed(_)
                 ),
                 cause,
             })
@@ -2608,9 +2645,11 @@ mod tests {
             MergeWaitKind::Refused
         );
         assert_eq!(
-            attempt_wait(&refused(RefusalCause::RebasedGatesFailed))
-                .unwrap()
-                .0,
+            attempt_wait(&refused(RefusalCause::RebasedGatesFailed(vec![
+                "test".into()
+            ])))
+            .unwrap()
+            .0,
             MergeWaitKind::Refused
         );
         // Checks still running and a cancelled check show as themselves.
@@ -2619,19 +2658,32 @@ mod tests {
         // The frequent refusals name their cause in plain words.
         for (cause, want) in [
             (RefusalCause::Conflict, "does not merge cleanly"),
-            (RefusalCause::ChecksFailed, "Some checks failed"),
+            (
+                RefusalCause::ChecksFailed(vec!["CI / rust".into(), "CI / desktop-app".into()]),
+                "The checks CI / rust, CI / desktop-app failed",
+            ),
             (
                 RefusalCause::MethodNotAllowed,
                 "does not allow the merge method",
             ),
             (
-                RefusalCause::GatesFailed,
-                "The checks Quark ran did not pass",
+                RefusalCause::GatesFailed(vec!["test".into()]),
+                "The checks Quark ran did not pass: test",
             ),
         ] {
             let (_, text, _) = attempt_wait(&refused(cause)).unwrap();
             assert!(text.contains(want), "{text}");
         }
+        // More than three names are capped, with how many more.
+        let (_, text, _) = attempt_wait(&refused(RefusalCause::ChecksFailed(vec![
+            "a".into(),
+            "b".into(),
+            "c".into(),
+            "d".into(),
+            "e".into(),
+        ])))
+        .unwrap();
+        assert!(text.contains("a, b, c, and 2 more"), "{text}");
         // The base branch moved is not GitHub not answering.
         assert!(attempt_wait(&refused(RefusalCause::MainMoved))
             .unwrap()
@@ -2649,7 +2701,7 @@ mod tests {
             "abc12345 targets dev, not main: merged now it would not reach main".into(),
         ))
         .unwrap();
-        assert!(text.contains("targets dev"), "{text}");
+        assert!(text.contains("Targets dev"), "{text}");
         assert!(!text.contains("abc12345"), "{text}");
     }
 

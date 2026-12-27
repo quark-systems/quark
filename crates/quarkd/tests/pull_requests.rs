@@ -3475,6 +3475,10 @@ async fn a_rate_limit_between_hold_reports_gives_one_report_in_total() {
     );
     h.center.refresh().await;
     assert_eq!(held_reasons(&h).len(), 1);
+    let since = merge_wait_of(&h).await.unwrap()["since"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let limited = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
         .retry_after(Duration::ZERO)
         .hold_report_after(Duration::ZERO)
@@ -3482,10 +3486,10 @@ async fn a_rate_limit_between_hold_reports_gives_one_report_in_total() {
     limited.refresh().await;
     assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "rate_limited");
     h.center.refresh().await;
-    assert_eq!(
-        merge_wait_of(&h).await.unwrap()["kind"],
-        "unanswered_message"
-    );
+    let wait = merge_wait_of(&h).await.unwrap();
+    assert_eq!(wait["kind"], "unanswered_message");
+    // The hold's start is the one before the limit, not a new one.
+    assert_eq!(wait["since"], since);
     assert_eq!(held_reasons(&h).len(), 1);
 }
 

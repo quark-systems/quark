@@ -128,8 +128,9 @@ pub enum RefusalCause {
     /// waits for its checks.
     RebasedWaiting(String),
     /// The head was rebased and pushed, but the gates did not pass on
-    /// the new head: a refusal, not a wait.
-    RebasedGatesFailed,
+    /// the new head: a refusal, not a wait. Carries the failed
+    /// stages' summaries.
+    RebasedGatesFailed(Vec<String>),
     /// The pull request's own checks are still running.
     ChecksRunning,
     /// A check was cancelled before it finished.
@@ -142,12 +143,13 @@ pub enum RefusalCause {
     MainMoved,
     /// The head does not rebase cleanly onto the base branch.
     Conflict,
-    /// The pull request's own checks failed.
-    ChecksFailed,
+    /// The pull request's own checks failed. Carries their names.
+    ChecksFailed(Vec<String>),
     /// The repository does not allow the merge method that would be used.
     MethodNotAllowed,
-    /// The gates did not pass on the head that would merge.
-    GatesFailed,
+    /// The gates did not pass on the head that would merge. Carries
+    /// the failed stages' summaries.
+    GatesFailed(Vec<String>),
 }
 
 /// How an attempt ended.
@@ -498,6 +500,12 @@ impl GuardedMerge {
                 }
             ));
             let new_head = verdict.head.clone();
+            let failed: Vec<String> = verdict
+                .stages
+                .iter()
+                .filter(|s| !s.passed)
+                .map(|s| s.summary.clone())
+                .collect();
             return Ok(if passed {
                 Landing::waiting(
                     Some(verdict),
@@ -505,7 +513,11 @@ impl GuardedMerge {
                     RefusalCause::RebasedWaiting(new_head),
                 )
             } else {
-                Landing::refused(Some(verdict), reason, RefusalCause::RebasedGatesFailed)
+                Landing::refused(
+                    Some(verdict),
+                    reason,
+                    RefusalCause::RebasedGatesFailed(failed),
+                )
             });
         }
         if !verdict.passed() {
@@ -520,10 +532,11 @@ impl GuardedMerge {
                 short(&verdict.head),
                 failed.join("; ")
             );
+            let failed: Vec<String> = failed.iter().map(|s| s.to_string()).collect();
             return Ok(Landing::refused(
                 Some(verdict),
                 reason,
-                RefusalCause::GatesFailed,
+                RefusalCause::GatesFailed(failed),
             ));
         }
 
@@ -536,7 +549,7 @@ impl GuardedMerge {
                 return Ok(Landing::refused(
                     Some(verdict),
                     reason,
-                    RefusalCause::ChecksFailed,
+                    RefusalCause::ChecksFailed(own.red.clone()),
                 ));
             }
             HealthState::Pending => {
@@ -792,7 +805,7 @@ impl GuardedMerge {
                     failed.join("; "),
                     short(&merged_head)
                 ),
-                RefusalCause::RebasedGatesFailed,
+                RefusalCause::RebasedGatesFailed(failed),
             )));
         }
         // Rule 3, on the head that merges: a check that ran green on an
@@ -804,7 +817,7 @@ impl GuardedMerge {
                 return Ok(SameFilesOutcome::Done(Landing::refused(
                     Some(trial_verdict),
                     format!("its checks failed: {}", own.red.join(", ")),
-                    RefusalCause::ChecksFailed,
+                    RefusalCause::ChecksFailed(own.red.clone()),
                 )));
             }
             HealthState::Pending => {

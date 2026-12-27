@@ -24,7 +24,7 @@ test("a waiting automatic merge is shown in the row and on the page", async ({ p
 test("a refusal is not called a wait, in the row or on the page", async ({ page }) => {
   const refused = {
     kind: "refused",
-    text: "Some checks failed. Quark won't try the same commits again — fix them and push, or merge by hand.",
+     text: "The check CI / rust failed. Quark won't try the same commits again — fix them and push, or merge by hand.",
     since: new Date(Date.now() - 9 * 60000).toISOString(),
     head_sha: "9f1e2d3c4b",
   };
@@ -47,7 +47,7 @@ test("a refusal is not called a wait, in the row or on the page", async ({ page 
   const wait = row.getByTestId("pr-merge-wait");
   await expect(wait).toBeVisible();
   await expect(wait).toContainText("Quark can't merge this by itself");
-  await expect(wait).toContainText("Some checks failed");
+  await expect(wait).toContainText("The check CI / rust failed");
   await expect(wait).toContainText("Since");
   await expect(wait).not.toContainText("Waiting for");
   await row.click();
@@ -55,6 +55,6 @@ test("a refusal is not called a wait, in the row or on the page", async ({ page 
   const note = page.getByTestId("pr-merge-wait-note");
   await expect(note).toBeVisible();
   await expect(note).toContainText("Quark can't merge this by itself");
-  await expect(note).toContainText("Some checks failed");
+  await expect(note).toContainText("The check CI / rust failed");
   await expect(page.getByTestId("merge")).toBeEnabled();
 });
