@@ -149,47 +149,13 @@ pub fn session_state(db: &Path, id: &str) -> SessionState {
     if !db.exists() {
         return SessionState::Absent;
     }
-    if !db.is_file() {
-        return SessionState::Unknown;
-    }
-    use rusqlite::{params, Connection, OpenFlags};
-    let run = |immutable: bool| -> Result<bool, rusqlite::Error> {
-        let uri = format!(
-            "file:{}?{}",
-            percent_encode(db),
-            if immutable { "immutable=1" } else { "mode=ro" }
-        );
-        let con = Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-        )?;
-        con.busy_timeout(std::time::Duration::from_secs(2))?;
+    match read_only(db, |con| {
         let mut stmt = con.prepare("SELECT 1 FROM session_v2 WHERE id = ?1 LIMIT 1")?;
-        let found = stmt.exists(params![id])?;
-        drop(stmt);
-        Ok(found)
-    };
-    match run(false) {
+        stmt.exists(rusqlite::params![id])
+    }) {
         Ok(true) => SessionState::Present,
         Ok(false) => SessionState::Absent,
-        Err(_) => {
-            let wal = db.with_file_name(format!(
-                "{}-wal",
-                db.file_name().unwrap_or_default().to_string_lossy()
-            ));
-            // As in `quark_transcript::bob_db::read_only`: without the WAL
-            // file a read-only open would have to create `-shm`, and the
-            // main file already holds every committed page.
-            if !wal.exists() && is_wal(db) {
-                match run(true) {
-                    Ok(true) => SessionState::Present,
-                    Ok(false) => SessionState::Absent,
-                    Err(_) => SessionState::Unknown,
-                }
-            } else {
-                SessionState::Unknown
-            }
-        }
+        Err(_) => SessionState::Unknown,
     }
 }
 
@@ -197,6 +163,191 @@ pub fn session_state(db: &Path, id: &str) -> SessionState {
 /// fresh on anything but a proven [`SessionState::Present`].
 pub fn session_exists(db: &Path, id: &str) -> bool {
     session_state(db, id) == SessionState::Present
+}
+
+/// Whether a session carries OpenCode's suspended mark
+/// (`session_v2.time_suspended`, set while a session runs and only
+/// cleared by a run that ends). A settle is only needed, and only
+/// counts, when the mark is there and then gone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SuspendedMark {
+    Marked,
+    Unmarked,
+    #[default]
+    Unknown,
+}
+
+/// The suspended mark of `id` in the database at `db`, read-only and
+/// time-bounded as [`session_state`]. A session that is not there has
+/// no mark.
+pub fn suspended_mark(db: &Path, id: &str) -> SuspendedMark {
+    if !well_formed_session_id(id) {
+        return SuspendedMark::Unknown;
+    }
+    match read_only(db, |con| {
+        let mut stmt = con.prepare("SELECT time_suspended FROM session_v2 WHERE id = ?1")?;
+        let mut rows = stmt.query(rusqlite::params![id])?;
+        Ok(match rows.next()? {
+            Some(row) => row.get::<_, Option<i64>>(0)?,
+            None => return Ok(None),
+        })
+    }) {
+        Ok(Some(_)) => SuspendedMark::Marked,
+        Ok(None) => SuspendedMark::Unmarked,
+        Err(_) => SuspendedMark::Unknown,
+    }
+}
+
+/// The folder `id` was started in, or `None` when it is not there or
+/// the database cannot be read.
+pub fn session_directory(db: &Path, id: &str) -> Option<PathBuf> {
+    read_only(db, |con| {
+        let mut stmt = con.prepare("SELECT directory FROM session_v2 WHERE id = ?1")?;
+        Ok(stmt
+            .query_row(rusqlite::params![id], |row| row.get::<_, String>(0))
+            .ok()
+            .map(PathBuf::from))
+    })
+    .ok()
+    .flatten()
+}
+
+/// The provider id `id` runs on (`session_v2.model`, JSON with a
+/// `providerID`), or `None` when it is not there or unreadable.
+pub fn session_provider(db: &Path, id: &str) -> Option<String> {
+    let model = read_only(db, |con| {
+        let mut stmt = con.prepare("SELECT model FROM session_v2 WHERE id = ?1")?;
+        Ok(stmt
+            .query_row(rusqlite::params![id], |row| row.get::<_, Option<String>>(0))
+            .ok()
+            .flatten())
+    })
+    .ok()
+    .flatten()?;
+    serde_json::from_str::<serde_json::Value>(&model)
+        .ok()
+        .and_then(|v| {
+            v.get("providerID")
+                .and_then(|p| p.as_str().map(str::to_string))
+        })
+}
+
+/// The last claim time of `id` (`session_v2.time_busy`, moved when a
+/// server claims the session, including when another server resumes
+/// it), or `None` when it is not there or unreadable.
+pub fn session_claim_ms(db: &Path, id: &str) -> Option<i64> {
+    read_only(db, |con| {
+        let mut stmt = con.prepare("SELECT time_busy FROM session_v2 WHERE id = ?1")?;
+        Ok(stmt
+            .query_row(rusqlite::params![id], |row| row.get::<_, Option<i64>>(0))
+            .ok()
+            .flatten())
+    })
+    .ok()
+    .flatten()
+}
+
+/// A session's model: provider, id, and variant when it has one
+/// (such as `genesis/glimmer#xhigh`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionModel {
+    pub provider: String,
+    pub id: String,
+    pub variant: Option<String>,
+}
+
+/// The model of `id`, or `None` when it is not there or unreadable.
+pub fn session_model(db: &Path, id: &str) -> Option<SessionModel> {
+    let model = read_only(db, |con| {
+        let mut stmt = con.prepare("SELECT model FROM session_v2 WHERE id = ?1")?;
+        Ok(stmt
+            .query_row(rusqlite::params![id], |row| row.get::<_, Option<String>>(0))
+            .ok()
+            .flatten())
+    })
+    .ok()
+    .flatten()?;
+    let value = serde_json::from_str::<serde_json::Value>(&model).ok()?;
+    Some(SessionModel {
+        provider: value.get("providerID")?.as_str()?.to_string(),
+        id: value.get("id")?.as_str()?.to_string(),
+        variant: value
+            .get("variant")
+            .and_then(|v| v.as_str().map(str::to_string)),
+    })
+}
+
+/// What a session's rows look like at one moment, for telling a live
+/// session (its rows change) from a stopped one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionActivity {
+    pub time_updated: i64,
+    pub time_busy: Option<i64>,
+    pub messages: i64,
+}
+
+pub fn session_activity(db: &Path, id: &str) -> Option<SessionActivity> {
+    use rusqlite::OptionalExtension;
+    read_only(db, |con| {
+        let mut stmt = con.prepare(
+            "SELECT time_updated, time_busy,
+                    (SELECT COUNT(*) FROM session_message WHERE session_id = session_v2.id)
+             FROM session_v2 WHERE id = ?1",
+        )?;
+        stmt.query_row(rusqlite::params![id], |row| {
+            Ok(SessionActivity {
+                time_updated: row.get(0)?,
+                time_busy: row.get(1)?,
+                messages: row.get(2)?,
+            })
+        })
+        .optional()
+    })
+    .ok()
+    .flatten()
+}
+
+/// Open `db` read-only (with the WAL/immutable fallback of
+/// [`session_state`]) and run `f`, bounded by a two-second busy
+/// timeout. Never writes beside the database.
+fn read_only<T>(
+    db: &Path,
+    f: impl Fn(&rusqlite::Connection) -> Result<T, rusqlite::Error>,
+) -> Result<T, rusqlite::Error> {
+    if !db_is_readable_file(db) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let open = |immutable: bool| -> Result<rusqlite::Connection, rusqlite::Error> {
+        let uri = format!(
+            "file:{}?{}",
+            percent_encode(db),
+            if immutable { "immutable=1" } else { "mode=ro" }
+        );
+        let con = rusqlite::Connection::open_with_flags(
+            uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        con.busy_timeout(std::time::Duration::from_secs(2))?;
+        Ok(con)
+    };
+    match open(false).and_then(|con| f(&con)) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let wal = db.with_file_name(format!(
+                "{}-wal",
+                db.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            if !wal.exists() && is_wal(db) {
+                open(true).and_then(|con| f(&con))
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+fn db_is_readable_file(db: &Path) -> bool {
+    db.exists() && db.is_file()
 }
 
 fn percent_encode(p: &Path) -> String {
@@ -502,6 +653,43 @@ mod tests {
             [FILE_ENV]
         );
         assert!(wired(&[], &[CONTENT_ENV, FILE_ENV]).is_err());
+    }
+
+    #[test]
+    fn suspended_mark_and_activity_read_the_session_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL, \
+             time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, \
+             time_busy INTEGER, model TEXT, time_suspended INTEGER); \
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL); \
+             INSERT INTO session_v2 VALUES ('ses_marked', '/w', 1, 10, 10, '{\"providerID\":\"fake\",\"id\":\"test\"}', 10); \
+             INSERT INTO session_v2 VALUES ('ses_clean', '/w', 1, 20, NULL, NULL, NULL); \
+             INSERT INTO session_message VALUES ('m1', 'ses_marked', 1);",
+        )
+        .unwrap();
+        drop(con);
+        assert_eq!(suspended_mark(&db, "ses_marked"), SuspendedMark::Marked);
+        assert_eq!(suspended_mark(&db, "ses_clean"), SuspendedMark::Unmarked);
+        assert_eq!(suspended_mark(&db, "ses_absent"), SuspendedMark::Unmarked);
+        assert_eq!(suspended_mark(&db, "bad"), SuspendedMark::Unknown);
+        assert_eq!(
+            session_directory(&db, "ses_marked"),
+            Some(PathBuf::from("/w"))
+        );
+        assert_eq!(session_provider(&db, "ses_marked").as_deref(), Some("fake"));
+        assert_eq!(session_provider(&db, "ses_clean"), None);
+        assert_eq!(
+            session_activity(&db, "ses_marked"),
+            Some(SessionActivity {
+                time_updated: 10,
+                time_busy: Some(10),
+                messages: 1,
+            })
+        );
+        assert_eq!(session_activity(&db, "ses_absent"), None);
     }
 
     #[test]

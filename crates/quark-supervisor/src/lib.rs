@@ -27,6 +27,7 @@ pub mod events;
 mod fleet;
 pub mod hosts;
 pub mod launch;
+pub mod opencode_settle;
 pub mod prompt;
 pub mod pull_requests;
 mod ready;
@@ -46,5 +47,6 @@ pub use secrets::{Lookup, Secrets};
 pub use stall::WAKE_GAP;
 pub use supervisor::{
     assert_isolated, BeforeDeliveredHook, Config, Conversations, HostWorktree, Launched, Nudge,
-    Quiet, Relaunch, SpawnRequest, Supervisor, Tick, WorkerLimit, PARK_AFTER,
+    OpencodeSettle, ProductionSettle, Quiet, Relaunch, SpawnRequest, Supervisor, Tick, WorkerLimit,
+    PARK_AFTER,
 };

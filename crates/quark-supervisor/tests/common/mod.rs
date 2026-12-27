@@ -159,6 +159,39 @@ exit = "/exit"
             ))
             .unwrap()
         };
+        // Like OpenCode: Quark picks the session id, and the harness is
+        // wired through a plugin install, which is what the settle
+        // decision keys on.
+        let oc = quark_harness::parse(&format!(
+            r#"
+schema = 1
+id = "oc"
+name = "Fake OpenCode"
+efforts = ["low", "high"]
+[detect]
+bins = ["sh"]
+[launch]
+argv = ["sh", "{agent}", "--prompt={{prompt}}"]
+prompt_via = "argv"
+resume_argv = ["sh", "{agent}", "--prompt={{prompt}}"]
+optional = [["--model", "{{model}}"], ["--session", "{{agent_session}}"]]
+session_id = "ses_{{uuid}}"
+[hooks]
+install = "opencode-plugin"
+events = {{ Stop = "turn_end" }}
+[turn_signals]
+busy = "none"
+turn_end = "none"
+idle_patterns = ["fake agent ready"]
+stall_patterns = ["connection was interrupted"]
+fatal_patterns = ["Variant unavailable"]
+[keys]
+interrupt = ["Escape", "Escape"]
+exit = "/exit"
+"#,
+            agent = agent.display()
+        ))
+        .unwrap();
         let worktrees = Arc::new(GitWorktrees::new(dir.path().join("pool")));
         Self {
             manifests: Arc::new(ManifestRegistry::with([
@@ -167,6 +200,7 @@ exit = "/exit"
                 manifest("plain", "[]", "C-c"),
                 // Like Kiro: Escape interrupts a turn and leaves it running.
                 manifest("esc", r#"["low", "high"]"#, "Escape"),
+                oc,
                 ses,
                 prepared("claudeish", "claude-settings"),
                 prepared("bobish", "bob-settings"),
