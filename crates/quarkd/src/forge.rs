@@ -1029,17 +1029,14 @@ impl GhForge {
         // pull request whose thumbs-up count moved re-reads its
         // reactions even when `updatedAt` is unchanged. The count
         // comes from the `pr view` call already made.
-        let thumbs_moved = if self.reviewer_watched.lock().unwrap().contains(url) {
-            match (
-                thumbs_up_count(&out),
-                self.reaction_counts.lock().unwrap().get(url).copied(),
-            ) {
-                (Some(count), Some(seen)) if count != seen => true,
-                _ => false,
-            }
-        } else {
-            false
-        };
+        let thumbs_moved = self.reviewer_watched.lock().unwrap().contains(url)
+            && matches!(
+                (
+                    thumbs_up_count(&out),
+                    self.reaction_counts.lock().unwrap().get(url).copied()
+                ),
+                (Some(count), Some(seen)) if count != seen
+            );
         if let Some(count) = thumbs_up_count(&out) {
             self.reaction_counts
                 .lock()
