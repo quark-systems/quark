@@ -205,49 +205,18 @@ fn load_state(home: Option<&Path>) -> Result<SettleState, String> {
 }
 
 /// Save `state`'s entries for `session` only, merging into whatever
-/// is on disk, atomically (temporary file, then rename). An error
-/// means the original was not saved: the caller must not switch.
+/// is on disk, atomically (temporary file, then rename), under the
+/// shared short lock. An error means the original was not saved:
+/// the caller must not switch.
 fn save_session_state(
     home: Option<&Path>,
     session: &str,
     state: &SettleState,
 ) -> Result<(), String> {
-    with_state_lock(home, || {
-        let Some(path) = state_path(home) else {
-            return Err("no home to save the settle state in".to_string());
-        };
-        let mut disk: SettleState = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| format!("reading the settle state {}: {e}", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
-            Err(e) => {
-                return Err(format!("reading the settle state {}: {e}", path.display()));
-            }
-        };
-        match state.claims.get(session) {
-            Some(claim) => {
-                disk.claims.insert(session.to_string(), *claim);
-            }
-            None => {
-                disk.claims.remove(session);
-            }
-        }
-        match state.originals.get(session) {
-            Some(model) => {
-                disk.originals.insert(session.to_string(), model.clone());
-            }
-            None => {
-                disk.originals.remove(session);
-            }
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_vec(&disk).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
-    })
+    let Some(path) = state_path(home) else {
+        return Err("no home to save the settle state in".to_string());
+    };
+    quark_settle::persist_session_state(&path, session, state)
 }
 
 /// Settle `req` from the OpenCode database `db`, `None` when the host

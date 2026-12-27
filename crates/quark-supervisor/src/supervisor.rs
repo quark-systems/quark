@@ -599,21 +599,15 @@ impl ProductionSettle {
         }
     }
 
-    fn save_state(&self, state: &crate::opencode_settle::SettleState) -> Result<()> {
+    /// Merge only `session`'s entries into the state file, under
+    /// the shared short lock, so a concurrent save for another
+    /// session cannot delete or resurrect entries.
+    fn save_state(&self, session: &str, state: &crate::opencode_settle::SettleState) -> Result<()> {
         let Some(path) = &self.state_file else {
             return Ok(());
         };
-        let bytes = serde_json::to_vec(state)
-            .map_err(|e| CoreError::Backend(format!("writing the settle state: {e}")))?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| CoreError::Backend(format!("creating {}: {e}", parent.display())))?;
-        }
-        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, bytes)
-            .map_err(|e| CoreError::Backend(format!("writing {}: {e}", tmp.display())))?;
-        std::fs::rename(&tmp, path)
-            .map_err(|e| CoreError::Backend(format!("replacing {}: {e}", path.display())))
+        crate::opencode_settle::persist_session_state(path, session, state)
+            .map_err(CoreError::Backend)
     }
 }
 
@@ -638,7 +632,7 @@ impl OpencodeSettle for ProductionSettle {
         // The persist error stops the settle before the switch:
         // nothing is switched when the original cannot be saved.
         let mut persist = |state: &crate::opencode_settle::SettleState| -> Result<(), String> {
-            self.save_state(state).map_err(|e| e.to_string())
+            self.save_state(session, state).map_err(|e| e.to_string())
         };
         let outcome = crate::opencode_settle::settle_with_state(
             db,
@@ -649,7 +643,7 @@ impl OpencodeSettle for ProductionSettle {
             &mut persist,
         )
         .await;
-        if let Err(e) = self.save_state(&state) {
+        if let Err(e) = self.save_state(session, &state) {
             tracing::warn!(session, error = %e, "could not save the settle state after settling");
         }
         outcome
@@ -677,7 +671,7 @@ impl OpencodeSettle for ProductionSettle {
             return DummyRestore::StartFresh;
         }
         state.originals.remove(session);
-        let _ = self.save_state(&state);
+        let _ = self.save_state(session, &state);
         DummyRestore::Restored
     }
 }
@@ -6762,6 +6756,82 @@ mod tests {
         assert_eq!(outcome, crate::opencode_settle::SettleOutcome::Failed);
         assert_eq!(std::fs::read(&state_file).unwrap(), b"not json");
         assert_eq!(db_model(&db), r#"{"providerID":"fake","id":"test"}"#);
+    }
+
+    fn model(provider: &str) -> crate::opencode_settle::SettleState {
+        let mut state = crate::opencode_settle::SettleState::default();
+        state.originals.insert(
+            "ses_b".to_string(),
+            quark_harness::opencode::SessionModel {
+                provider: provider.into(),
+                id: "test".into(),
+                variant: None,
+            },
+        );
+        state
+    }
+
+    #[test]
+    fn a_save_for_one_session_keeps_another_saved_between_load_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("state.json");
+        let a = ProductionSettle {
+            db: None,
+            state_file: Some(state_file.clone()),
+        };
+        let b = ProductionSettle {
+            db: None,
+            state_file: Some(state_file.clone()),
+        };
+        // A loads (empty), B saves its original, then A saves its
+        // own: B's entry must survive.
+        let mut loaded_a = a.load_state().unwrap();
+        loaded_a.originals.insert(
+            "ses_a".to_string(),
+            quark_harness::opencode::SessionModel {
+                provider: "fake".into(),
+                id: "test".into(),
+                variant: None,
+            },
+        );
+        b.save_state("ses_b", &model("fake")).unwrap();
+        a.save_state("ses_a", &loaded_a).unwrap();
+        let disk = a.load_state().unwrap();
+        assert!(disk.originals.contains_key("ses_a"));
+        assert!(disk.originals.contains_key("ses_b"));
+    }
+
+    #[test]
+    fn a_save_for_one_session_does_not_resurrect_another_removed_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("state.json");
+        let a = ProductionSettle {
+            db: None,
+            state_file: Some(state_file.clone()),
+        };
+        let b = ProductionSettle {
+            db: None,
+            state_file: Some(state_file.clone()),
+        };
+        // Both load a state with B's original; B removes it and
+        // saves, then A saves its stale copy: B's entry stays gone.
+        let mut loaded_a = a.load_state().unwrap();
+        loaded_a.originals.insert(
+            "ses_a".to_string(),
+            quark_harness::opencode::SessionModel {
+                provider: "fake".into(),
+                id: "test".into(),
+                variant: None,
+            },
+        );
+        b.save_state("ses_b", &model("fake")).unwrap();
+        let mut loaded_b = b.load_state().unwrap();
+        loaded_b.originals.remove("ses_b");
+        b.save_state("ses_b", &loaded_b).unwrap();
+        a.save_state("ses_a", &loaded_a).unwrap();
+        let disk = a.load_state().unwrap();
+        assert!(disk.originals.contains_key("ses_a"));
+        assert!(!disk.originals.contains_key("ses_b"));
     }
 
     struct OfflineThenSettled(std::sync::Mutex<u32>);

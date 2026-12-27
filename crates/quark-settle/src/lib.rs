@@ -101,6 +101,71 @@ fn is_executable(path: &std::path::Path) -> bool {
     path.is_file()
 }
 
+/// Save `state`'s entries for `session` only into the state file
+/// at `path`, merging into whatever is on disk: read the file
+/// again, change those entries and write it, all under one short
+/// lock not held across an await. A settle of one session and a
+/// restore of another can therefore run together without either
+/// save deleting the other's entries. A missing file is an empty
+/// state; an unreadable or unparseable file is an error, so a
+/// save never writes over remembered originals it could not read.
+pub fn persist_session_state(
+    path: &std::path::Path,
+    session: &str,
+    state: &SettleState,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    let _lock = {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let lock_path = path.with_extension("lock");
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(&lock_path)
+            .map_err(|e| e.to_string())?;
+        // SAFETY: a plain flock on an fd this File owns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        file
+    };
+    let mut disk: SettleState = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| format!("reading the settle state {}: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettleState::default(),
+        Err(e) => return Err(format!("reading the settle state {}: {e}", path.display())),
+    };
+    match state.claims.get(session) {
+        Some(claim) => {
+            disk.claims.insert(session.to_string(), *claim);
+        }
+        None => {
+            disk.claims.remove(session);
+        }
+    }
+    match state.originals.get(session) {
+        Some(model) => {
+            disk.originals.insert(session.to_string(), model.clone());
+        }
+        None => {
+            disk.originals.remove(session);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec(&disk).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
 /// Whether the parent has changed since it was recorded before the
 /// fork: if it has, the parent died between fork and `pre_exec`.
 /// Comparing with 1 would be wrong where Quark or the relay itself
@@ -940,6 +1005,39 @@ mod tests {
             .unwrap()
             .iter()
             .all(|c| !c.starts_with("interrupt:")));
+    }
+
+    #[test]
+    fn persist_session_state_merges_only_its_session_and_errors_on_broken_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut a = SettleState::default();
+        a.originals.insert(
+            "ses_a".into(),
+            quark_harness::opencode::SessionModel {
+                provider: "fake".into(),
+                id: "test".into(),
+                variant: None,
+            },
+        );
+        persist_session_state(&path, "ses_a", &a).unwrap();
+        let mut b = SettleState::default();
+        b.originals.insert(
+            "ses_b".into(),
+            quark_harness::opencode::SessionModel {
+                provider: "fake".into(),
+                id: "test".into(),
+                variant: None,
+            },
+        );
+        persist_session_state(&path, "ses_b", &b).unwrap();
+        let disk: SettleState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(disk.originals.contains_key("ses_a"));
+        assert!(disk.originals.contains_key("ses_b"));
+        // A broken file is an error, not an empty state to write over.
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(persist_session_state(&path, "ses_a", &a).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not json");
     }
 
     #[test]
