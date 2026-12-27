@@ -13,8 +13,10 @@ export function MergeWaitNote({ pr }: { pr: PullRequest }) {
   const text = mergeWaitText(pr);
   if (!text) return null;
   const since = mergeWaitSinceLabel(pr);
+  // The daemon's rate-limit text already says nothing is tried; the
+  // until time is the only addition.
   const body = pr.merge_wait?.kind === "rate_limited" && pr.merge_wait.until
-    ? `${text} Nothing is tried until ${new Date(pr.merge_wait.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.`
+    ? `GitHub is limiting requests. Nothing is tried until ${new Date(pr.merge_wait.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.`
     : text;
   return (
     <div className="px-3 pt-2" data-testid="pr-merge-wait-note">
@@ -34,6 +36,8 @@ const ROW_LEAD: Record<string, string> = {
   main_failing: "Waiting: the base branch is failing",
   github_unavailable: "Waiting: GitHub did not answer",
   rate_limited: "Waiting: GitHub is limiting requests",
+  refused: "Quark can't merge this by itself",
+  merge_error: "Waiting: something went wrong",
 };
 
 /** The same wait, one truncated line in a pull request's row; full text on hover. */

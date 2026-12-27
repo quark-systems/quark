@@ -382,19 +382,31 @@ mod tests {
         migrate(&mut conn).unwrap();
         assert_eq!(usable_version(&conn).unwrap(), SCHEMA_VERSION);
         conn.execute(
-            "INSERT INTO pr_merge_waits (pull_request_id, head_sha, kind, text, since, until, reported)
-             VALUES ('pr1', 'h1', 'rate_limited', 'waiting', 't', 'u', 1)",
+            "INSERT INTO pr_merge_waits (pull_request_id, head_sha, kind, text, since, until)
+             VALUES ('pr1', 'h1', 'rate_limited', 'waiting', 't', 'u')",
             [],
         )
         .unwrap();
-        let (kind, reported): (String, i64) = conn
+        let kind: String = conn
             .query_row(
-                "SELECT kind, reported FROM pr_merge_waits WHERE pull_request_id = 'pr1'",
+                "SELECT kind FROM pr_merge_waits WHERE pull_request_id = 'pr1'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .unwrap();
-        assert_eq!((kind.as_str(), reported), ("rate_limited", 1));
+        assert_eq!(kind, "rate_limited");
+        conn.execute(
+            "INSERT INTO pr_merge_wait_reports (pull_request_id, head_sha, reported_at)
+             VALUES ('pr1', 'h1', 't')",
+            [],
+        )
+        .unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pr_merge_wait_reports", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 1);
     }
 
     #[test]

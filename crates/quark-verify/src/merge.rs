@@ -140,6 +140,14 @@ pub enum RefusalCause {
     ForgeUnavailable,
     /// The base branch moved while the gates ran.
     MainMoved,
+    /// The head does not rebase cleanly onto the base branch.
+    Conflict,
+    /// The pull request's own checks failed.
+    ChecksFailed,
+    /// The repository does not allow the merge method that would be used.
+    MethodNotAllowed,
+    /// The gates did not pass on the head that would merge.
+    GatesFailed,
 }
 
 /// How an attempt ended.
@@ -389,7 +397,13 @@ impl GuardedMerge {
         let method = match self.forge.merge_methods(&repo).await {
             Ok(allowed) => match MergeMethod::pick(req.method, &allowed) {
                 Ok(m) => m,
-                Err(reason) => return Ok(Landing::refused(None, reason, RefusalCause::Refused)),
+                Err(reason) => {
+                    return Ok(Landing::refused(
+                        None,
+                        reason,
+                        RefusalCause::MethodNotAllowed,
+                    ))
+                }
             },
             Err(e) => {
                 tracing::warn!(error = %e, repo, "could not read allowed merge methods");
@@ -456,7 +470,7 @@ impl GuardedMerge {
             return Ok(Landing::refused(
                 Some(verdict),
                 with_note(reason),
-                RefusalCause::Refused,
+                RefusalCause::Conflict,
             ));
         }
         if verdict.head != change.head {
@@ -509,7 +523,7 @@ impl GuardedMerge {
             return Ok(Landing::refused(
                 Some(verdict),
                 reason,
-                RefusalCause::Refused,
+                RefusalCause::GatesFailed,
             ));
         }
 
@@ -522,7 +536,7 @@ impl GuardedMerge {
                 return Ok(Landing::refused(
                     Some(verdict),
                     reason,
-                    RefusalCause::Refused,
+                    RefusalCause::ChecksFailed,
                 ));
             }
             HealthState::Pending => {
@@ -790,7 +804,7 @@ impl GuardedMerge {
                 return Ok(SameFilesOutcome::Done(Landing::refused(
                     Some(trial_verdict),
                     format!("its checks failed: {}", own.red.join(", ")),
-                    RefusalCause::Refused,
+                    RefusalCause::ChecksFailed,
                 )));
             }
             HealthState::Pending => {

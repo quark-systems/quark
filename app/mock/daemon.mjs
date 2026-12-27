@@ -1404,7 +1404,7 @@ function seed() {
     number: 2, title: "OpenAPI check in CI", head_ref: "quark/openapi-check", base_ref: "main", diff: DIFFS[0] + IMAGES_DIFF + TREE_DIFF,
     body: "Fails CI when `api/openapi.json` is stale, so the app's types never drift from the daemon.",
     checks: [ok("CI / rust"), ok("CI / desktop-app")], updated_at: minutesAgo(40), evidence: evidence("pr-1", false),
-    merge_wait: { kind: "unanswered_message", text: "Automatic merging is waiting: a message the worker has not answered: please look at the generated types again before this merges, there is one stale entry from the last run that needs your attention. It merges once the worker answers, or you can merge by hand.", since: minutesAgo(12), head_sha: "9f1e2d3c4b" },
+    merge_wait: { kind: "unanswered_message", text: "A message to the worker is still unanswered. It merges once the worker answers, or you can merge by hand.", since: minutesAgo(12), head_sha: "9f1e2d3c4b" },
     // The review loop: a failed round, then the push that passed, rebased since.
     rounds: [
       { id: "rnd-1", number: 1, head_sha: "1a2b3c4d5e", carried: false, state: "failed", error: null, report_url: "https://github.com/quark-systems/quark/pull/2#issuecomment-1",
@@ -1742,7 +1742,7 @@ function seedLongText() {
     checks: [{ name: "CI / " + LONG_PATH, status: "success", conclusion: null, details_url: LONG_URL, started_at: minutesAgo(5), completed_at: minutesAgo(4) }],
     reviews: [], evidence: null, opened_at: minutesAgo(20), updated_at: minutesAgo(3), merged_at: null, closed_at: null, synced_at: minutesAgo(1), sync_error: null,
     additions: 0, deletions: 0, changed_files: 0,
-    merge_wait: { kind: "rate_limited", text: "Automatic merging is waiting: GitHub is limiting requests, so nothing is tried until " + minutesAgo(-30) + ".", since: minutesAgo(9), until: minutesAgo(-30), head_sha: "78d565f0aa" },
+    merge_wait: { kind: "rate_limited", text: "GitHub is limiting requests.", since: minutesAgo(9), until: minutesAgo(-30), head_sha: "78d565f0aa" },
   };
   pr.url = `https://github.com/${pr.repo}/pull/${pr.number}`;
   pulls.set(pr.id, pr);

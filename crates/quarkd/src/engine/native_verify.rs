@@ -150,32 +150,7 @@ impl NativeVerify {
             } => Err(EngineError::MergeRefused {
                 reason,
                 retry,
-                cause: match cause {
-                    quark_verify::RefusalCause::Refused => {
-                        crate::engine::MergeRefusedCause::Refused
-                    }
-                    quark_verify::RefusalCause::RebasedWaiting(head) => {
-                        crate::engine::MergeRefusedCause::RebasedWaiting(head)
-                    }
-                    quark_verify::RefusalCause::RebasedGatesFailed => {
-                        crate::engine::MergeRefusedCause::RebasedGatesFailed
-                    }
-                    quark_verify::RefusalCause::ChecksRunning => {
-                        crate::engine::MergeRefusedCause::ChecksRunning
-                    }
-                    quark_verify::RefusalCause::CheckCancelled => {
-                        crate::engine::MergeRefusedCause::CheckCancelled
-                    }
-                    quark_verify::RefusalCause::MainFailing => {
-                        crate::engine::MergeRefusedCause::MainFailing
-                    }
-                    quark_verify::RefusalCause::ForgeUnavailable => {
-                        crate::engine::MergeRefusedCause::ForgeUnavailable
-                    }
-                    quark_verify::RefusalCause::MainMoved => {
-                        crate::engine::MergeRefusedCause::MainMoved
-                    }
-                },
+                cause,
             }),
         }
     }
@@ -225,32 +200,7 @@ impl NativeVerify {
             } => Err(EngineError::MergeRefused {
                 reason,
                 retry,
-                cause: match cause {
-                    quark_verify::RefusalCause::Refused => {
-                        crate::engine::MergeRefusedCause::Refused
-                    }
-                    quark_verify::RefusalCause::RebasedWaiting(head) => {
-                        crate::engine::MergeRefusedCause::RebasedWaiting(head)
-                    }
-                    quark_verify::RefusalCause::RebasedGatesFailed => {
-                        crate::engine::MergeRefusedCause::RebasedGatesFailed
-                    }
-                    quark_verify::RefusalCause::ChecksRunning => {
-                        crate::engine::MergeRefusedCause::ChecksRunning
-                    }
-                    quark_verify::RefusalCause::CheckCancelled => {
-                        crate::engine::MergeRefusedCause::CheckCancelled
-                    }
-                    quark_verify::RefusalCause::MainFailing => {
-                        crate::engine::MergeRefusedCause::MainFailing
-                    }
-                    quark_verify::RefusalCause::ForgeUnavailable => {
-                        crate::engine::MergeRefusedCause::ForgeUnavailable
-                    }
-                    quark_verify::RefusalCause::MainMoved => {
-                        crate::engine::MergeRefusedCause::MainMoved
-                    }
-                },
+                cause,
             }),
         }
     }

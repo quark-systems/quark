@@ -307,6 +307,8 @@ pub enum MergeWaitKind {
     MainFailing,
     /// GitHub did not answer the last try.
     GithubUnavailable,
+    /// Something else went wrong while merging the last try.
+    MergeError,
     /// The last try was refused for good, for the reason in `text`.
     Refused,
     /// GitHub is limiting requests, so nothing is tried until `until`.

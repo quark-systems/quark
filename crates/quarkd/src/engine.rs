@@ -311,22 +311,6 @@ pub enum StartOutcome {
     Escalated { reason: String },
 }
 
-/// Why a guarded merge refused, in typed form (see
-/// `quark_verify::RefusalCause`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MergeRefusedCause {
-    Refused,
-    /// Rebased and pushed; the new head waits for its checks.
-    RebasedWaiting(String),
-    /// Rebased and pushed, but the gates did not pass on the new head.
-    RebasedGatesFailed,
-    ChecksRunning,
-    CheckCancelled,
-    MainFailing,
-    ForgeUnavailable,
-    MainMoved,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     /// The request was refused before anything ran.
@@ -357,7 +341,7 @@ pub enum EngineError {
     MergeRefused {
         reason: String,
         retry: bool,
-        cause: MergeRefusedCause,
+        cause: quark_verify::RefusalCause,
     },
     #[error("could not parse engine output: {0}")]
     Parse(String),
@@ -1305,7 +1289,7 @@ pub struct StubEngine {
     write_error: Mutex<Option<String>>,
     /// The refusal every merge gets: its reason, and whether it ends on its
     /// own.
-    merge_refusal: Mutex<Option<(String, bool, MergeRefusedCause)>>,
+    merge_refusal: Mutex<Option<(String, bool, quark_verify::RefusalCause)>>,
     /// Merges asked for, refused or not.
     merge_attempts: Mutex<usize>,
     coordinators: Mutex<HashMap<String, String>>,
@@ -1540,16 +1524,19 @@ impl StubEngine {
                 r.to_string(),
                 retry,
                 if retry {
-                    MergeRefusedCause::MainMoved
+                    quark_verify::RefusalCause::MainMoved
                 } else {
-                    MergeRefusedCause::Refused
+                    quark_verify::RefusalCause::Refused
                 },
             )
         });
     }
 
     /// Refuse every later merge with an explicit typed cause.
-    pub fn refuse_merges_with_cause(&self, refusal: Option<(&str, bool, MergeRefusedCause)>) {
+    pub fn refuse_merges_with_cause(
+        &self,
+        refusal: Option<(&str, bool, quark_verify::RefusalCause)>,
+    ) {
         *self.merge_refusal.lock().unwrap() =
             refusal.map(|(r, retry, cause)| (r.to_string(), retry, cause));
     }

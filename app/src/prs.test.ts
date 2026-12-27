@@ -17,8 +17,11 @@ describe("mergeWaitText", () => {
     expect(mergeWaitText(pr({ merge_wait: { kind: "unpushed_commits", text: "the worker has commits that are not pushed yet.", since: new Date(Date.now() - 12 * 60000).toISOString() } }))).toBe("the worker has commits that are not pushed yet.");
   });
   it("labels a recent wait as a duration and an older one as a clock time", () => {
-    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "refused", text: "x", since: new Date(Date.now() - 12 * 60000).toISOString() } }))).toBe("Waiting for 12 min");
-    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "refused", text: "x", since: new Date(Date.now() - 3 * 3600000).toISOString() } }))).toMatch(/^Since \d\d:\d\d$/);
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "unpushed_commits", text: "x", since: new Date(Date.now() - 12 * 60000).toISOString() } }))).toBe("Waiting for 12 min");
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "unpushed_commits", text: "x", since: new Date(Date.now() - 3 * 3600000).toISOString() } }))).toMatch(/^Since \d\d:\d\d(,.+)?$/);
+    // A refusal is never a duration, and a wait from another day carries the date.
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "refused", text: "x", since: new Date(Date.now() - 12 * 60000).toISOString() } }))).toMatch(/^Since \d\d:\d\d$/);
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "refused", text: "x", since: new Date(Date.now() - 2 * 86400000).toISOString() } }))).toMatch(/^Since \d\d:\d\d, \d+ [A-Z][a-z]+$/);
   });
   it("shows the text for an unknown kind", () => {
     expect(mergeWaitText(pr({ merge_wait: { kind: "some_new_kind", text: "Automatic merging is waiting: something new." } }))).toBe("Automatic merging is waiting: something new.");

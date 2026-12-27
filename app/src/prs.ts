@@ -108,16 +108,19 @@ export function mergeWaitText(pr: PullRequest): string | null {
   return w.text;
 }
 
-/** When the wait began, in the reader's own time: a duration for a recent wait, a clock time otherwise. */
+/** When the wait began, in the reader's own time: a duration for a recent wait, a clock time otherwise (with the date when it was not today). A refusal is never a duration: it has been true since a clock time. */
 export function mergeWaitSinceLabel(pr: PullRequest): string | null {
   const since = pr.merge_wait?.since;
   if (!since) return null;
   const t = Date.parse(since);
   if (!Number.isFinite(t)) return null;
   const mins = Math.max(0, Math.round((Date.now() - t) / 60000));
-  if (mins < 60) return `Waiting for ${mins} min`;
+  if (mins < 60 && pr.merge_wait?.kind !== "refused") return `Waiting for ${mins} min`;
   const d = new Date(t);
-  return `Since ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const clock = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const now = new Date();
+  const today = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  return today ? `Since ${clock}` : `Since ${clock}, ${d.getDate()} ${d.toLocaleString("en-GB", { month: "short" })}`;
 }
 
 function roundReason(r: ReviewRound, pr: PullRequest): string {

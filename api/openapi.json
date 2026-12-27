@@ -22366,6 +22366,7 @@
           "brought_up_to_date",
           "main_failing",
           "github_unavailable",
+          "merge_error",
           "refused",
           "rate_limited"
         ]
