@@ -4696,3 +4696,110 @@ async fn a_kept_last_try_reason_comes_back_after_an_unanswered_review_replaces_i
     center_at(&h, later).refresh().await;
     assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "refused");
 }
+
+/// A thread resolved on GitHub without `updatedAt` moving releases
+/// the hold, through `sync` with the real `GhForge` and a fake `gh`.
+#[tokio::test]
+async fn sync_picks_up_a_resolved_thread_without_updated_at_moving() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let project = store
+        .create_project(CreateProject {
+            name: "Quark".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .update_project(
+            &project.id,
+            quark_systems::UpdateProject {
+                merge_cooldown_minutes: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .apply_snapshot(
+            &project.id,
+            &FleetSnapshot {
+                tasks: vec![EngineTask {
+                    id: "ship-pr-center".into(),
+                    title: "PR center".into(),
+                    kind: Some(TaskKind::Ship),
+                    state: TaskState::InReview,
+                    state_note: None,
+                    state_source: None,
+                    harness: Some("claude".into()),
+                    pull_request_url: Some(URL.into()),
+                    pull_request_urls: Vec::new(),
+                    terminal: None,
+                    worktree: None,
+                    worktree_at: None,
+                    agent_session: None,
+                    host: None,
+                    unhealthy: None,
+                    unanswered_since: None,
+                    parked_at: None,
+                    warnings: Vec::new(),
+                    session_ended: false,
+                }],
+            },
+        )
+        .unwrap();
+    let id = store.ensure_pull_requests().unwrap()[0].id.clone();
+    // The thread is unresolved until the flag file appears, then
+    // resolved; `updatedAt` never moves either way.
+    let flag = dir.path().join("resolved");
+    let script = dir.path().join("gh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n\
+             pr) echo '{{\"number\":16,\"title\":\"PR center\",\"body\":\"\",\"state\":\"OPEN\",\"isDraft\":false,\"author\":{{\"login\":\"claude\"}},\"headRefName\":\"claude/pr-center\",\"baseRefName\":\"main\",\"headRefOid\":\"abc123\",\"mergeable\":\"MERGEABLE\",\"reviewDecision\":\"\",\"additions\":10,\"deletions\":2,\"changedFiles\":2,\"createdAt\":\"2026-10-02T16:00:00Z\",\"updatedAt\":\"2026-10-02T16:10:00Z\",\"mergedAt\":null,\"closedAt\":null,\"statusCheckRollup\":[{{\"__typename\":\"CheckRun\",\"name\":\"CI / test\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"detailsUrl\":\"https://example.invalid/run/1\",\"startedAt\":\"2026-10-02T16:05:00Z\",\"completedAt\":\"2026-10-02T16:08:00Z\"}}],\"reviews\":[{{\"id\":\"PRR_100\",\"author\":{{\"login\":\"chatgpt-codex-connector\"}},\"state\":\"COMMENTED\",\"body\":\"One finding.\",\"submittedAt\":\"2026-10-02T16:20:00Z\",\"commit\":{{\"oid\":\"abc123\"}}}}],\"reactionGroups\":[]}}';;\n\
+             api) case \"$2\" in graphql) if [ -f {flag} ]; then res=true; else res=false; fi; echo \"{{\\\"data\\\":{{\\\"repository\\\":{{\\\"pullRequest\\\":{{\\\"reviewThreads\\\":{{\\\"nodes\\\":[{{\\\"isResolved\\\":$res,\\\"comments\\\":{{\\\"nodes\\\":[{{\\\"id\\\":\\\"RC_10\\\"}}]}}}}]}}}}}}}}}}\";; *) case \"$5\" in *pulls/16/comments*) echo '[{{\"id\":10,\"node_id\":\"RC_10\",\"user\":{{\"login\":\"chatgpt-codex-connector[bot]\"}},\"body\":\"Why?\",\"pull_request_review_id\":100,\"path\":\"src/a.rs\",\"line\":7,\"original_line\":5,\"side\":\"RIGHT\",\"commit_id\":\"abc123\",\"created_at\":\"2026-10-02T16:30:00Z\"}}]';; *pulls/16/reviews*) echo '[{{\"id\":100,\"node_id\":\"PRR_100\"}}]';; *) echo '[]';; esac;; esac;;\nesac\n",
+            flag = flag.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let gh = quarkd::forge::GhForge::new(script.display().to_string());
+    let forge: &dyn quarkd::forge::Forge = &gh;
+
+    // First sync: the thread is unresolved, as recorded.
+    quarkd::pr_center::sync(&store, forge, &id, URL)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.thread_resolved(&id).unwrap().get("RC_10"),
+        Some(&false)
+    );
+    // Waiting on the review, the thread is resolved on GitHub.
+    store
+        .set_merge_wait(
+            &id,
+            Some("abc123"),
+            None,
+            quark_systems::MergeWaitKind::ReviewUnanswered,
+            "A review comment on this pull request is still unanswered.",
+            None,
+        )
+        .unwrap();
+    std::fs::write(&flag, "").unwrap();
+    quarkd::pr_center::sync(&store, forge, &id, URL)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.thread_resolved(&id).unwrap().get("RC_10"),
+        Some(&true)
+    );
+    // The next refresh, still within the five minutes, keeps it.
+    quarkd::pr_center::sync(&store, forge, &id, URL)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.thread_resolved(&id).unwrap().get("RC_10"),
+        Some(&true)
+    );
+}

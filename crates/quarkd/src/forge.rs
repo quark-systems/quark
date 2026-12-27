@@ -510,6 +510,11 @@ pub struct GhForge {
     reviewer_watched: std::sync::Arc<Mutex<HashSet<String>>>,
     /// When thread resolution was last re-read out of band, by URL.
     last_thread_fetch: std::sync::Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// When a cached pull request was last re-read because a watched
+    /// part (reactions or thread resolution) was missing from it:
+    /// a failed read keeps the part missing, so this throttles the
+    /// retry to at most once every five minutes.
+    missing_tried: std::sync::Arc<Mutex<HashMap<String, std::time::Instant>>>,
 }
 
 impl Default for GhForge {
@@ -561,6 +566,7 @@ impl GhForge {
             cooldown_watched: Default::default(),
             reviewer_watched: Default::default(),
             last_thread_fetch: Default::default(),
+            missing_tried: Default::default(),
         }
     }
 
@@ -1079,7 +1085,19 @@ impl GhForge {
             let missing_watched = (self.reviewer_watched.lock().unwrap().contains(url)
                 && r.is_none())
                 || (self.cooldown_watched.lock().unwrap().contains(url) && tr.is_none());
-            if !thumbs_moved && !missing_watched {
+            let missing_try_due = if missing_watched {
+                let mut tried = self.missing_tried.lock().unwrap();
+                match tried.get(url) {
+                    Some(at) if at.elapsed() < Duration::from_secs(300) => false,
+                    _ => {
+                        tried.insert(url.to_string(), Instant::now());
+                        true
+                    }
+                }
+            } else {
+                false
+            };
+            if !thumbs_moved && (!missing_watched || !missing_try_due) {
                 pr.comments = Some(c);
                 pr.reactions = r;
                 pr.thread_resolved = tr;
@@ -1104,6 +1122,17 @@ impl GhForge {
                             .unwrap()
                             .insert(url.to_string(), count);
                     }
+                }
+                // A watched part that came back missing was tried
+                // now: record it, so the next refresh waits out the
+                // five minutes instead of re-reading at once.
+                if (self.reviewer_watched.lock().unwrap().contains(url) && r.is_none())
+                    || (self.cooldown_watched.lock().unwrap().contains(url) && tr.is_none())
+                {
+                    self.missing_tried
+                        .lock()
+                        .unwrap()
+                        .insert(url.to_string(), Instant::now());
                 }
                 pr.comments = Some(c);
                 pr.reactions = r;
@@ -1149,12 +1178,20 @@ impl Forge for GhForge {
                 return None;
             }
         }
-        let r = PrRef::parse(url)?;
-        let resolved = self.thread_resolution(&r, false).await?;
+        // The try is recorded before the fetch, so a failed read
+        // is retried no sooner than the next five minutes.
         self.last_thread_fetch
             .lock()
             .unwrap()
             .insert(url.to_string(), Instant::now());
+        let r = PrRef::parse(url)?;
+        let resolved = self.thread_resolution(&r, false).await?;
+        // Put the fresh answer in the comment cache too, so the next
+        // refresh within the throttle window does not bring the old
+        // one back.
+        if let Some(entry) = self.comments.lock().unwrap().get_mut(url) {
+            entry.3 = Some(resolved.clone());
+        }
         Some(resolved)
     }
 
@@ -2219,6 +2256,47 @@ mod tests {
         eprintln!("828 reactions: {:?}", merged.reactions);
         eprintln!("840 reactions: {:?}", open.reactions);
         eprintln!("840 thread_resolved: {:?}", open.thread_resolved);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn failed_reactions_and_thread_reads_are_retried_at_most_every_five_minutes() {
+        let _guard = HOLD_TEST.lock().unwrap();
+        quark_gh::reset_holds_for_tests();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = dir.path().join("gh");
+        // `updatedAt` never moves and the reactions and GraphQL
+        // reads always fail: the first read fills the comment
+        // cache with those parts missing, and the next reads must
+        // not re-read all comment lists for it.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\nfor a in \"$@\"; do case \"$a\" in *graphql*|*reactions*) exit 1;; esac; done\ncase \"$1\" in\n\
+                 pr) echo '{{\"number\":1,\"title\":\"t\",\"state\":\"OPEN\",\"isDraft\":false,\"author\":{{\"login\":\"a\"}},\"headRefName\":\"f\",\"baseRefName\":\"main\",\"headRefOid\":\"abc\",\"mergeable\":\"MERGEABLE\",\"reviewDecision\":\"\",\"additions\":0,\"deletions\":0,\"changedFiles\":0,\"createdAt\":\"2026-10-02T00:00:00Z\",\"updatedAt\":\"2026-10-02T01:00:00Z\",\"mergedAt\":null,\"closedAt\":null,\"statusCheckRollup\":[],\"reviews\":[],\"reactionGroups\":[]}}';;\n\
+                 api) case \"$5\" in *pulls/1/comments*) echo '[{{\"id\":10,\"node_id\":\"RC_10\",\"user\":{{\"login\":\"rev\"}},\"body\":\"Why?\",\"pull_request_review_id\":100,\"path\":\"src/a.rs\",\"line\":7,\"original_line\":5,\"side\":\"RIGHT\",\"commit_id\":\"abc\",\"created_at\":\"2026-10-02T10:30:00Z\"}}]';; *pulls/1/reviews*) echo '[{{\"id\":100,\"node_id\":\"PRR_100\"}}]';; *) echo '[]';; esac;;\nesac\n",
+                log = log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = GhForge::new(script.display().to_string());
+        let url = "https://github.com/a/b/pull/1";
+        let forge: &dyn Forge = &gh;
+        forge.watch_cooldown(url, true, true);
+        let first = forge.pull_request(url).await.unwrap();
+        assert_eq!(first.reactions, None);
+        assert_eq!(first.thread_resolved, None);
+        let _ = forge.pull_request(url).await.unwrap();
+        let _ = forge.pull_request(url).await.unwrap();
+        let lines = sent(dir.path());
+        assert_eq!(lines.iter().filter(|l| l.starts_with("pr ")).count(), 3);
+        // One comment read only: the failed parts are not retried
+        // within the five minutes.
+        assert_eq!(lines.iter().filter(|l| l.starts_with("api ")).count(), 5);
     }
 
     #[cfg(unix)]

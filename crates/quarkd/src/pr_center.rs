@@ -2860,12 +2860,9 @@ pub async fn sync(
         .unwrap_or(false);
         if waiting {
             if let Some(resolved) = forge.thread_resolution_now(url).await {
-                let store = store.clone();
-                let pid = id.to_string();
-                let _ = tokio::task::spawn_blocking(move || {
-                    store.apply_thread_resolved(&pid, &resolved)
-                })
-                .await;
+                if let Ok(pr) = read.as_mut() {
+                    pr.thread_resolved = Some(resolved);
+                }
             }
         }
     }
