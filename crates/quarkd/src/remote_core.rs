@@ -493,6 +493,9 @@ pub async fn require(State(auth): State<Arc<Auth>>, mut req: Request, next: Next
         );
     }
     let by_protocol = socket_protocols(&req).any(|p| p == SOCKET_PROTOCOL);
+    if let Some(person) = crate::person::Person::from_claims(&claims) {
+        req.extensions_mut().insert(person);
+    }
     req.extensions_mut().insert(claims);
     let mut r = next.run(req).await;
     if by_protocol && r.status() == StatusCode::SWITCHING_PROTOCOLS {

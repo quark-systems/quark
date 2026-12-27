@@ -301,6 +301,7 @@ async fn save(
     id: &str,
     input: SetProjectSecret,
     old: Option<ProjectSecretRow>,
+    audit: Option<crate::store::SecretChangeRecord>,
 ) -> Result<ProjectSecret, ApiError> {
     let credentials = state.accounts.credentials();
     let service = ps::service(project, id);
@@ -364,11 +365,19 @@ async fn save(
     let replacing = input.value.is_some();
     if replacing {
         // A new value: its stamp starts empty (see above).
-        db(state, move |s| s.put_project_secret(&kept)).await?;
+        db(state, move |s| match &audit {
+            Some(a) => s.put_project_secret_with_audit(&kept, a),
+            None => s.put_project_secret(&kept),
+        })
+        .await?;
     } else {
         // No new value: keep whatever stamp the database holds now, in
         // case a worker received the secret while this edit ran.
-        db(state, move |s| s.put_project_secret_keep_last_used(&kept)).await?;
+        db(state, move |s| match &audit {
+            Some(a) => s.put_project_secret_keep_last_used_with_audit(&kept, a),
+            None => s.put_project_secret_keep_last_used(&kept),
+        })
+        .await?;
     }
     if row.mode == "edge" {
         ps::ensure_host(project);
@@ -395,10 +404,13 @@ async fn save(
 pub async fn add_secret(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
     Path(id): Path<String>,
     Json(input): Json<SetProjectSecret>,
 ) -> Result<Json<ProjectSecret>, ApiError> {
     ensure_secrets(&rt)?;
+    let audit = super::secret_audit::AuditCall::new(person, access);
     let pid = id.clone();
     let others = db(&state, move |s| {
         s.get_project(&pid)?;
@@ -407,7 +419,16 @@ pub async fn add_secret(
     .await?;
     let (rules, edge) = rules().await?;
     let input = checked(input, &rules, edge, None, &others)?;
-    Ok(Json(save(&state, &id, &ps::new_id(), input, None).await?))
+    let secret_id = ps::new_id();
+    let record = audit.record(
+        "project_secret",
+        "created",
+        secret_id.clone(),
+        Some(id.clone()),
+    );
+    Ok(Json(
+        save(&state, &id, &secret_id, input, None, Some(record)).await?,
+    ))
 }
 
 /// Change one of the Project's secrets; no value keeps the one it has.
@@ -428,10 +449,13 @@ pub async fn add_secret(
 pub async fn change_secret(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
     Path((id, secret)): Path<(String, String)>,
     Json(input): Json<SetProjectSecret>,
 ) -> Result<Json<ProjectSecret>, ApiError> {
     ensure_secrets(&rt)?;
+    let audit = super::secret_audit::AuditCall::new(person, access);
     if !ps::id_ok(&secret) {
         return Err(ApiError::not_found());
     }
@@ -444,7 +468,15 @@ pub async fn change_secret(
     let old = old.ok_or_else(ApiError::not_found)?;
     let (rules, edge) = rules().await?;
     let input = checked(input, &rules, edge, Some(&old), &others)?;
-    Ok(Json(save(&state, &id, &secret, input, Some(old)).await?))
+    let record = audit.record(
+        "project_secret",
+        "replaced",
+        secret.clone(),
+        Some(id.clone()),
+    );
+    Ok(Json(
+        save(&state, &id, &secret, input, Some(old), Some(record)).await?,
+    ))
 }
 
 /// Remove one of the Project's secrets, and its value. Always allowed.
@@ -458,9 +490,12 @@ pub async fn change_secret(
 pub async fn remove_secret(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
     Path((id, secret)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     ensure_secrets(&rt)?;
+    let audit = super::secret_audit::AuditCall::new(person, access);
     if !ps::id_ok(&secret) {
         return Err(ApiError::not_found());
     }
@@ -486,8 +521,17 @@ pub async fn remove_secret(
             .await
             .map_err(store_failed)?;
     }
+    let record = audit.record(
+        "project_secret",
+        "deleted",
+        secret.clone(),
+        Some(id.clone()),
+    );
     let (pid, sid) = (id.clone(), secret.clone());
-    db(&state, move |s| s.delete_project_secret(&pid, &sid)).await?;
+    db(&state, move |s| {
+        s.delete_project_secret_with_audit(&pid, &sid, &record)
+    })
+    .await?;
     tracing::info!(project = %id, %secret, "removed a project secret");
     Ok(StatusCode::NO_CONTENT)
 }

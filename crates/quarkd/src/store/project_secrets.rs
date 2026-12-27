@@ -97,28 +97,19 @@ impl Store {
 
     /// Adds or replaces a secret's record.
     pub fn put_project_secret(&self, row: &ProjectSecretRow) -> Result<()> {
-        let hosts = serde_json::to_string(&row.hosts).unwrap_or_else(|_| "[]".into());
+        self.write(|tx, _| put_project_secret_tx(tx, row))
+    }
+
+    /// Adds or replaces a secret's record and its audit record in one
+    /// transaction.
+    pub fn put_project_secret_with_audit(
+        &self,
+        row: &ProjectSecretRow,
+        audit: &super::SecretChangeRecord,
+    ) -> Result<()> {
         self.write(|tx, _| {
-            tx.execute(
-                "INSERT INTO project_secrets (id, project_id, name, env, hosts, header, prefix, mode, hint, set_at, last_used)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                 ON CONFLICT (id) DO UPDATE SET name = ?3, env = ?4, hosts = ?5, header = ?6, prefix = ?7,
-                    mode = ?8, hint = ?9, set_at = ?10, last_used = ?11",
-                params![
-                    row.id,
-                    row.project_id,
-                    row.name,
-                    row.env,
-                    hosts,
-                    row.header,
-                    row.prefix,
-                    row.mode,
-                    row.hint,
-                    row.set_at,
-                    row.last_used
-                ],
-            )?;
-            Ok(())
+            put_project_secret_tx(tx, row)?;
+            audit.insert(tx)
         })
     }
 
@@ -128,29 +119,19 @@ impl Store {
     /// edit must not erase that stamp. The stamp is read in the same
     /// write, so nothing can slip between the read and the write.
     pub fn put_project_secret_keep_last_used(&self, row: &ProjectSecretRow) -> Result<()> {
-        let hosts = serde_json::to_string(&row.hosts).unwrap_or_else(|_| "[]".into());
+        self.write(|tx, _| put_project_secret_keep_last_used_tx(tx, row))
+    }
+
+    /// As [`Self::put_project_secret_keep_last_used`], with the audit
+    /// record in the same transaction.
+    pub fn put_project_secret_keep_last_used_with_audit(
+        &self,
+        row: &ProjectSecretRow,
+        audit: &super::SecretChangeRecord,
+    ) -> Result<()> {
         self.write(|tx, _| {
-            tx.execute(
-                "INSERT INTO project_secrets (id, project_id, name, env, hosts, header, prefix, mode, hint, set_at, last_used)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                 ON CONFLICT (id) DO UPDATE SET name = ?3, env = ?4, hosts = ?5, header = ?6, prefix = ?7,
-                    mode = ?8, hint = ?9, set_at = ?10,
-                    last_used = COALESCE(project_secrets.last_used, ?11)",
-                params![
-                    row.id,
-                    row.project_id,
-                    row.name,
-                    row.env,
-                    hosts,
-                    row.header,
-                    row.prefix,
-                    row.mode,
-                    row.hint,
-                    row.set_at,
-                    row.last_used
-                ],
-            )?;
-            Ok(())
+            put_project_secret_keep_last_used_tx(tx, row)?;
+            audit.insert(tx)
         })
     }
 
@@ -179,14 +160,82 @@ impl Store {
     }
 
     pub fn delete_project_secret(&self, project_id: &str, id: &str) -> Result<()> {
+        self.write(|tx, _| delete_project_secret_tx(tx, project_id, id))
+    }
+
+    /// Deletes a secret's record and writes its audit record in one
+    /// transaction.
+    pub fn delete_project_secret_with_audit(
+        &self,
+        project_id: &str,
+        id: &str,
+        audit: &super::SecretChangeRecord,
+    ) -> Result<()> {
         self.write(|tx, _| {
-            tx.execute(
-                "DELETE FROM project_secrets WHERE project_id = ?1 AND id = ?2",
-                params![project_id, id],
-            )?;
-            Ok(())
+            delete_project_secret_tx(tx, project_id, id)?;
+            audit.insert(tx)
         })
     }
+}
+
+fn put_project_secret_tx(tx: &rusqlite::Transaction, row: &ProjectSecretRow) -> Result<()> {
+    let hosts = serde_json::to_string(&row.hosts).unwrap_or_else(|_| "[]".into());
+    tx.execute(
+        "INSERT INTO project_secrets (id, project_id, name, env, hosts, header, prefix, mode, hint, set_at, last_used)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT (id) DO UPDATE SET name = ?3, env = ?4, hosts = ?5, header = ?6, prefix = ?7,
+            mode = ?8, hint = ?9, set_at = ?10, last_used = ?11",
+        params![
+            row.id,
+            row.project_id,
+            row.name,
+            row.env,
+            hosts,
+            row.header,
+            row.prefix,
+            row.mode,
+            row.hint,
+            row.set_at,
+            row.last_used
+        ],
+    )?;
+    Ok(())
+}
+
+fn put_project_secret_keep_last_used_tx(
+    tx: &rusqlite::Transaction,
+    row: &ProjectSecretRow,
+) -> Result<()> {
+    let hosts = serde_json::to_string(&row.hosts).unwrap_or_else(|_| "[]".into());
+    tx.execute(
+        "INSERT INTO project_secrets (id, project_id, name, env, hosts, header, prefix, mode, hint, set_at, last_used)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT (id) DO UPDATE SET name = ?3, env = ?4, hosts = ?5, header = ?6, prefix = ?7,
+            mode = ?8, hint = ?9, set_at = ?10,
+            last_used = COALESCE(project_secrets.last_used, ?11)",
+        params![
+            row.id,
+            row.project_id,
+            row.name,
+            row.env,
+            hosts,
+            row.header,
+            row.prefix,
+            row.mode,
+            row.hint,
+            row.set_at,
+            row.last_used
+        ],
+    )?;
+    Ok(())
+}
+
+fn delete_project_secret_tx(tx: &rusqlite::Transaction, project_id: &str, id: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM project_secrets WHERE project_id = ?1 AND id = ?2",
+        params![project_id, id],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

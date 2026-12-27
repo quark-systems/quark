@@ -190,6 +190,8 @@ pub async fn create(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     claims: Option<Extension<Claims>>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
     Json(input): Json<CreateAccount>,
 ) -> Result<(StatusCode, Json<Account>), ApiError> {
     let keyed = input
@@ -211,11 +213,29 @@ pub async fn create(
     if keyed {
         ensure_secrets(&rt)?;
     }
+    let had_token = input.token.as_deref().is_some_and(|t| !t.trim().is_empty());
+    let audit = super::secret_audit::AuditCall::new(person, access);
     let mut account = state.accounts.create(input).await?;
     // On a Quark Cluster the sign-in is the caller's own: only their
     // Projects' work runs under it.
     if let Some(c) = claims.as_deref() {
         account = state.accounts.set_owner(&account.id, owner_of(c)).await?;
+    }
+    if keyed {
+        audit
+            .record_after(
+                &state,
+                audit.record("account_key", "created", account.id.clone(), None),
+            )
+            .await;
+    }
+    if had_token {
+        audit
+            .record_after(
+                &state,
+                audit.record("account_host_token", "created", account.id.clone(), None),
+            )
+            .await;
     }
     let (accounts, id) = (state.accounts.clone(), account.id.clone());
     tokio::spawn(async move {
@@ -268,12 +288,17 @@ pub async fn delete(
     State(state): State<AppState>,
     Path(id): Path<String>,
     claims: Option<Extension<Claims>>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
 ) -> Result<StatusCode, ApiError> {
     ensure_may_change(&state, claims.as_deref(), &id).await?;
+    let audit = super::secret_audit::AuditCall::new(person, access);
+    let before = account_secrets_kept(&state, &id).await;
     let (_, plan, _) = gather(&state, &id, AccountChangeAction::Remove).await?;
     account_change::check(&plan, &BTreeMap::new())
         .map_err(|e| ApiError::new(StatusCode::CONFLICT, "needs_disposition", e))?;
     state.accounts.delete(&id).await?;
+    record_account_secrets_deleted(&state, &audit, &id, before).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -325,14 +350,32 @@ pub async fn set_key(
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
     claims: Option<Extension<Claims>>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
     Json(input): Json<SetAccountKey>,
 ) -> Result<Json<Account>, ApiError> {
     ensure_may_change(&state, claims.as_deref(), &id).await?;
     ensure_secrets(&rt)?;
+    let audit = super::secret_audit::AuditCall::new(person, access);
     let harness = state.accounts.get(&id).await?.harness;
     ensure_allowed(&harness, crate::agent_policies::Way::ApiKey)?;
     ensure_kept_here(&harness)?;
+    let existed = db(&state, |s| s.default_account_keys())
+        .await
+        .map(|keys| keys.contains(&id))
+        .unwrap_or(false);
     let account = state.accounts.set_default_key(&id, &input.api_key).await?;
+    audit
+        .record_after(
+            &state,
+            audit.record(
+                "account_key",
+                if existed { "replaced" } else { "created" },
+                id.clone(),
+                None,
+            ),
+        )
+        .await;
     let accounts = state.accounts.clone();
     tokio::spawn(async move {
         if let Err(e) = accounts.refresh_quota(Some(&id)).await {
@@ -360,10 +403,20 @@ pub async fn clear_key(
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
     claims: Option<Extension<Claims>>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
 ) -> Result<Json<Account>, ApiError> {
     ensure_may_change(&state, claims.as_deref(), &id).await?;
     ensure_secrets(&rt)?;
-    Ok(Json(state.accounts.clear_default_key(&id).await?))
+    let audit = super::secret_audit::AuditCall::new(person, access);
+    let account = state.accounts.clear_default_key(&id).await?;
+    audit
+        .record_after(
+            &state,
+            audit.record("account_key", "deleted", id.clone(), None),
+        )
+        .await;
+    Ok(Json(account))
 }
 
 /// Keep a token the account's workers sign in with on worker hosts, where
@@ -387,16 +440,40 @@ pub async fn set_host_token(
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
     claims: Option<Extension<Claims>>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
     Json(input): Json<quark_systems::SetCredential>,
 ) -> Result<Json<Account>, ApiError> {
     ensure_may_change(&state, claims.as_deref(), &id).await?;
     ensure_secrets(&rt)?;
+    let audit = super::secret_audit::AuditCall::new(person, access);
     let harness = state.accounts.get(&id).await?.harness;
     ensure_allowed(&harness, crate::agent_policies::Way::Subscription)?;
     ensure_kept_here(&harness)?;
-    Ok(Json(
-        state.accounts.set_host_token(&id, &input.token).await?,
-    ))
+    let existed = state
+        .accounts
+        .credentials()
+        .kept(
+            crate::credentials::ACCOUNT,
+            &id,
+            crate::credentials::HOST_TOKEN,
+        )
+        .ok()
+        .flatten()
+        .is_some();
+    let account = state.accounts.set_host_token(&id, &input.token).await?;
+    audit
+        .record_after(
+            &state,
+            audit.record(
+                "account_host_token",
+                if existed { "replaced" } else { "created" },
+                id.clone(),
+                None,
+            ),
+        )
+        .await;
+    Ok(Json(account))
 }
 
 /// Forget the account's host token: its workers no longer start on worker
@@ -417,10 +494,65 @@ pub async fn clear_host_token(
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
     claims: Option<Extension<Claims>>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
 ) -> Result<Json<Account>, ApiError> {
     ensure_may_change(&state, claims.as_deref(), &id).await?;
     ensure_secrets(&rt)?;
-    Ok(Json(state.accounts.clear_host_token(&id).await?))
+    let audit = super::secret_audit::AuditCall::new(person, access);
+    let account = state.accounts.clear_host_token(&id).await?;
+    audit
+        .record_after(
+            &state,
+            audit.record("account_host_token", "deleted", id.clone(), None),
+        )
+        .await;
+    Ok(Json(account))
+}
+
+/// What secrets an account holds, before it is deleted: whether it is a
+/// non-default key account, and which credential kinds it keeps. Read
+/// before the deletion, which forgets them.
+async fn account_secrets_kept(state: &AppState, id: &str) -> (bool, Vec<String>) {
+    let account = state.accounts.get(id).await.ok();
+    let has_key = account.as_ref().is_some_and(|a| a.api_key && !a.default);
+    let id2 = id.to_string();
+    let kinds = db(state, move |s| {
+        Ok(s.credentials()?
+            .into_iter()
+            .filter(|r| r.scope == crate::credentials::ACCOUNT && r.owner == id2)
+            .map(|r| r.kind)
+            .collect::<Vec<_>>())
+    })
+    .await
+    .unwrap_or_default();
+    (has_key, kinds)
+}
+
+async fn record_account_secrets_deleted(
+    state: &AppState,
+    audit: &super::secret_audit::AuditCall,
+    id: &str,
+    before: (bool, Vec<String>),
+) {
+    if before.0 {
+        audit
+            .record_after(
+                state,
+                audit.record("account_key", "deleted", id.to_string(), None),
+            )
+            .await;
+    }
+    for kind in before.1 {
+        let kind = if kind == crate::credentials::HOST_TOKEN {
+            "account_host_token"
+        } else {
+            "account_key"
+        };
+        audit
+            .record_after(state, audit.record(kind, "deleted", id.to_string(), None))
+            .await;
+    }
 }
 
 /// What disabling or removing an account touches, before anything changes.
@@ -515,9 +647,13 @@ pub async fn remove(
     State(state): State<AppState>,
     Path(id): Path<String>,
     claims: Option<Extension<Claims>>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
     Json(input): Json<ApplyAccountChange>,
 ) -> Result<Json<AccountChangeOutcome>, ApiError> {
     ensure_may_change(&state, claims.as_deref(), &id).await?;
+    let audit = super::secret_audit::AuditCall::new(person, access);
+    let before = account_secrets_kept(&state, &id).await;
     let changed = settle(
         &state,
         &id,
@@ -526,6 +662,9 @@ pub async fn remove(
     )
     .await?;
     let removed = state.accounts.remove_when_idle(&id).await?;
+    if removed {
+        record_account_secrets_deleted(&state, &audit, &id, before).await;
+    }
     let account = if removed {
         None
     } else {

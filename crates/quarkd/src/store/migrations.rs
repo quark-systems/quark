@@ -137,6 +137,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0089_pr_merge_waits", additive),
     migration!("0090_leftovers_unknown_tells", additive),
     migration!("0091_merge_cooldown", additive),
+    migration!("0092_secret_audit", additive),
 ];
 
 /// The schema version a fully migrated database has.

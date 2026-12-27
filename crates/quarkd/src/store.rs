@@ -55,6 +55,7 @@ mod request_answers;
 mod review_escalations;
 mod review_rounds;
 mod screen_prompts;
+mod secret_audit;
 mod side_chats;
 mod switches;
 mod task_issues;
@@ -82,6 +83,7 @@ pub use pull_requests::{
 pub use request_answers::RequestAnswer;
 pub use review_escalations::{escalated_pull_request, Dispute, DISPUTED};
 pub use screen_prompts::{coordinator_prompt_key, CoordinatorPrompt};
+pub use secret_audit::{SecretAuditRow, SecretChangeRecord};
 pub use side_chats::{
     one_line as side_chat_one_line, BriefBody, MessageExtra, SideChatSession, COMMENT_ANCHOR,
     ISSUE_DRAFT_ANCHOR,

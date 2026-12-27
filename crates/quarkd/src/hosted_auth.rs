@@ -217,8 +217,11 @@ async fn check(mut req: Request, next: Next, verifier: &OidcVerifier) -> Respons
         return unauthorized("token_missing", "a signed-in ID token is required");
     }
     match verifier.verify(token).await {
-        Ok(()) => {
+        Ok(person) => {
             req.headers_mut().remove(&name);
+            if let Some(person) = person {
+                req.extensions_mut().insert(person);
+            }
             next.run(req).await
         }
         Err(e) => {
@@ -246,6 +249,12 @@ struct Discovery {
 
 #[derive(Deserialize)]
 struct IdClaims {
+    #[serde(default)]
+    iss: Option<String>,
+    #[serde(default)]
+    sub: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default)]
     email: Option<String>,
     #[serde(default)]
@@ -280,8 +289,11 @@ impl OidcVerifier {
         }
     }
 
-    /// Accepts the token, or says why not.
-    pub async fn verify(&self, token: &str) -> Result<()> {
+    /// Accepts the token, or says why not. On success, the verified
+    /// person, or `None` when the token carries no `sub`: a token
+    /// without one still gets in, as before, but names no one. Only
+    /// verified claims are used, never a header.
+    pub async fn verify(&self, token: &str) -> Result<Option<crate::person::Person>> {
         let head = decode_header(token).context("not a JWT")?;
         let kid = head.kid.clone().context("token names no key (kid)")?;
         let key = match self.key(&kid).await {
@@ -327,7 +339,27 @@ impl OidcVerifier {
                 bail!("{email} may not use this workspace");
             }
         }
-        Ok(())
+        // Record the email only when it would pass today's own email
+        // check: present, verified, and (when an allowlist is set) on it.
+        let email = claims
+            .email
+            .clone()
+            .filter(|_| claims.email_verified != Some(false))
+            .filter(|e| {
+                self.config.emails.is_empty()
+                    || self.config.emails.contains(&e.to_ascii_lowercase())
+            });
+        // The issuer is the verified token's `iss` (already checked
+        // against the configured issuer), exactly as written.
+        Ok(match claims.sub {
+            Some(sub) => crate::person::Person::from_oidc(
+                claims.iss.unwrap_or_else(|| self.config.issuer.clone()),
+                sub,
+                claims.name.clone(),
+                email,
+            ),
+            None => None,
+        })
     }
 
     async fn key(&self, kid: &str) -> Option<DecodingKey> {
@@ -734,6 +766,67 @@ mod tests {
             f(&mut self);
             self
         }
+    }
+
+    #[tokio::test]
+    async fn verify_reports_the_verified_person_and_no_one_without_sub() {
+        let rsa = rsa_key();
+        let verifier = verifier_with(rsa.1.clone()).await;
+        let with_sub = claims(now() + 300).modify(|c| {
+            c["sub"] = json!("user_42");
+            c["name"] = json!("Ada Lovelace");
+            c["email"] = json!("ada@example.com");
+        });
+        let person = verifier
+            .verify(&sign(Alg::RS256, &rsa.0, &with_sub))
+            .await
+            .unwrap()
+            .expect("a token with sub names a person");
+        assert_eq!(person.issuer, ISSUER);
+        assert_eq!(person.subject, "user_42");
+        assert_eq!(person.name.as_deref(), Some("Ada Lovelace"));
+        assert_eq!(person.email.as_deref(), Some("ada@example.com"));
+        assert_eq!(person.proof, crate::person::Proof::Oidc);
+        // No sub: still gets in, but names no one.
+        assert!(verifier
+            .verify(&sign(Alg::RS256, &rsa.0, &claims(now() + 300)))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn verify_drops_an_unverified_or_unlisted_email() {
+        let rsa = rsa_key();
+        let mut config = test_config();
+        config.emails = vec!["ada@example.com".into()];
+        let verifier = OidcVerifier::new(config);
+        let mut keys_guard = verifier.keys.write().await;
+        keys_guard.set = serde_json::from_value(rsa.1.clone()).unwrap();
+        keys_guard.fetched = Some(Instant::now());
+        drop(keys_guard);
+        let bad = claims(now() + 300).modify(|c| {
+            c["sub"] = json!("user_42");
+            c["email"] = json!("ada@example.com");
+            c["email_verified"] = json!(false);
+        });
+        assert!(verifier
+            .verify(&sign(Alg::RS256, &rsa.0, &bad))
+            .await
+            .is_err());
+        // With no allowlist, an unverified email is not recorded.
+        let verifier = verifier_with(rsa.1).await;
+        let unverified = claims(now() + 300).modify(|c| {
+            c["sub"] = json!("user_42");
+            c["email"] = json!("ada@example.com");
+            c["email_verified"] = json!(false);
+        });
+        let person = verifier
+            .verify(&sign(Alg::RS256, &rsa.0, &unverified))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(person.email, None);
     }
 
     #[test]

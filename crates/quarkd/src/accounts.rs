@@ -1030,6 +1030,22 @@ impl Accounts {
         let done = blocking(move || store.finish_removals()).await?;
         for id in &done {
             tracing::info!(account = %id, "removed the account now that its work finished");
+            // Secrets this account held, before they go. No person is
+            // known here: the removal was requested earlier, and this
+            // cleanup runs on its own.
+            let held_credentials = self
+                .store
+                .credentials()
+                .map(|rows| {
+                    rows.into_iter()
+                        .filter(|r| r.scope == credentials::ACCOUNT && &r.owner == id)
+                        .map(|r| r.kind)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let had_key = rows
+                .iter()
+                .any(|r| &r.id == id && r.key_service().is_some());
             self.forget_quota_order(id).await;
             self.announce(id, AccountChange::Removed).await;
             self.credentials
@@ -1042,6 +1058,29 @@ impl Accounts {
                 if let Err(e) = self.secrets.delete(&key_service(&r.id)).await {
                     tracing::warn!(account = %id, error = %e, "could not remove the account's key from where it is kept");
                 }
+            }
+            let record = |kind: &'static str| {
+                let record = crate::store::SecretChangeRecord {
+                    project_id: None,
+                    kind,
+                    action: "deleted",
+                    secret_name: id.clone(),
+                    person: None,
+                    provenance: crate::person::Provenance::Unknown,
+                };
+                if let Err(e) = self.store.record_secret_change(&record) {
+                    tracing::error!(kind, project = "", error = %e, "could not record who changed a secret");
+                }
+            };
+            if had_key {
+                record("account_key");
+            }
+            for kind in held_credentials {
+                record(if kind == credentials::HOST_TOKEN {
+                    "account_host_token"
+                } else {
+                    "account_key"
+                });
             }
         }
         Ok(done)

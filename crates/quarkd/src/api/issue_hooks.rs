@@ -139,9 +139,12 @@ pub async fn tracker_hook(
 pub async fn make_hook(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
     Path(id): Path<String>,
 ) -> Result<Json<IssueHook>, ApiError> {
     ensure_secrets(&rt)?;
+    let audit = super::secret_audit::AuditCall::new(person, access);
     let pid = id.clone();
     super::db(&state, move |s| s.get_project(&pid)).await?;
     let tracking = issues(&state).tracking(&id);
@@ -157,11 +160,29 @@ pub async fn make_hook(
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
+    let existed = state
+        .accounts
+        .credentials()
+        .kept(PROJECT, &id, HOOK_SECRET)
+        .ok()
+        .flatten()
+        .is_some();
     state
         .accounts
         .credentials()
         .set(PROJECT, &id, HOOK_SECRET, &secret)
         .await?;
+    audit
+        .record_after(
+            &state,
+            audit.record(
+                "project_credential",
+                if existed { "replaced" } else { "created" },
+                HOOK_SECRET.to_string(),
+                Some(id.clone()),
+            ),
+        )
+        .await;
     let path = format!("/v1/hooks/issues/{id}");
     Ok(Json(IssueHook {
         how: how(&tracking, &path),

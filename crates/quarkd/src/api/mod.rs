@@ -50,6 +50,7 @@ mod project_transfer;
 pub mod pull_requests;
 mod repositories;
 mod routes;
+mod secret_audit;
 mod setup;
 mod side_chats;
 mod status;

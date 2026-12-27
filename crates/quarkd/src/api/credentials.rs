@@ -68,15 +68,37 @@ pub async fn set_github_token(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
     Json(input): Json<SetCredential>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
+    let audit = super::secret_audit::AuditCall::new(person, access);
     credentials(&state, &id).await?;
+    let existed = state
+        .accounts
+        .credentials()
+        .kept(PROJECT, &id, GITHUB_TOKEN)
+        .ok()
+        .flatten()
+        .is_some();
     state
         .accounts
         .credentials()
         .set(PROJECT, &id, GITHUB_TOKEN, &input.token)
         .await?;
+    let action = if existed { "replaced" } else { "created" };
+    audit
+        .record_after(
+            &state,
+            audit.record(
+                "project_credential",
+                action,
+                GITHUB_TOKEN.to_string(),
+                Some(id.clone()),
+            ),
+        )
+        .await;
     tracing::info!(project = %id, "kept a GitHub token for the Project");
     Ok(Json(credentials(&state, &id).await?))
 }
@@ -96,14 +118,28 @@ pub async fn clear_github_token(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
+    let audit = super::secret_audit::AuditCall::new(person, access);
     credentials(&state, &id).await?;
     state
         .accounts
         .credentials()
         .clear(PROJECT, &id, GITHUB_TOKEN)
         .await?;
+    audit
+        .record_after(
+            &state,
+            audit.record(
+                "project_credential",
+                "deleted",
+                GITHUB_TOKEN.to_string(),
+                Some(id.clone()),
+            ),
+        )
+        .await;
     Ok(Json(credentials(&state, &id).await?))
 }
 
@@ -126,15 +162,37 @@ pub async fn set_jira_token(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
     Json(input): Json<SetCredential>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
+    let audit = super::secret_audit::AuditCall::new(person, access);
     credentials(&state, &id).await?;
+    let existed = state
+        .accounts
+        .credentials()
+        .kept(PROJECT, &id, JIRA_TOKEN)
+        .ok()
+        .flatten()
+        .is_some();
     state
         .accounts
         .credentials()
         .set(PROJECT, &id, JIRA_TOKEN, &input.token)
         .await?;
+    let action = if existed { "replaced" } else { "created" };
+    audit
+        .record_after(
+            &state,
+            audit.record(
+                "project_credential",
+                action,
+                JIRA_TOKEN.to_string(),
+                Some(id.clone()),
+            ),
+        )
+        .await;
     tracing::info!(project = %id, "kept a Jira token for the Project");
     Ok(Json(credentials(&state, &id).await?))
 }
@@ -154,14 +212,28 @@ pub async fn clear_jira_token(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
+    let audit = super::secret_audit::AuditCall::new(person, access);
     credentials(&state, &id).await?;
     state
         .accounts
         .credentials()
         .clear(PROJECT, &id, JIRA_TOKEN)
         .await?;
+    audit
+        .record_after(
+            &state,
+            audit.record(
+                "project_credential",
+                "deleted",
+                JIRA_TOKEN.to_string(),
+                Some(id.clone()),
+            ),
+        )
+        .await;
     Ok(Json(credentials(&state, &id).await?))
 }
 
@@ -183,15 +255,37 @@ pub async fn set_linear_token(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
     Json(input): Json<SetCredential>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
+    let audit = super::secret_audit::AuditCall::new(person, access);
     credentials(&state, &id).await?;
+    let existed = state
+        .accounts
+        .credentials()
+        .kept(PROJECT, &id, LINEAR_TOKEN)
+        .ok()
+        .flatten()
+        .is_some();
     state
         .accounts
         .credentials()
         .set(PROJECT, &id, LINEAR_TOKEN, &input.token)
         .await?;
+    let action = if existed { "replaced" } else { "created" };
+    audit
+        .record_after(
+            &state,
+            audit.record(
+                "project_credential",
+                action,
+                LINEAR_TOKEN.to_string(),
+                Some(id.clone()),
+            ),
+        )
+        .await;
     tracing::info!(project = %id, "kept a Linear key for the Project");
     Ok(Json(credentials(&state, &id).await?))
 }
@@ -211,14 +305,28 @@ pub async fn clear_linear_token(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
+    let audit = super::secret_audit::AuditCall::new(person, access);
     credentials(&state, &id).await?;
     state
         .accounts
         .credentials()
         .clear(PROJECT, &id, LINEAR_TOKEN)
         .await?;
+    audit
+        .record_after(
+            &state,
+            audit.record(
+                "project_credential",
+                "deleted",
+                LINEAR_TOKEN.to_string(),
+                Some(id.clone()),
+            ),
+        )
+        .await;
     Ok(Json(credentials(&state, &id).await?))
 }
 

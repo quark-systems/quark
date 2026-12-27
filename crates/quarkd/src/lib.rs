@@ -78,6 +78,7 @@ pub mod overview;
 pub mod own_push;
 pub mod pairing;
 pub mod pairing_cli;
+pub mod person;
 pub mod person_agents;
 pub mod pr_center;
 pub mod pr_conflicts;
