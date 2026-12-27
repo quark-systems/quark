@@ -384,8 +384,9 @@ def substrate(inst: Instance) -> None:
     run([f"{s}/bootstrap_substrate_db.py", "--context", inst.cluster, *inst.common(), *tf])
     run([f"{s}/egress_ca.py", "restore", "--context", inst.cluster, *inst.common()])
     apply_docs(inst, [d for d in yaml.safe_load_all((MANIFESTS / "operator.yaml").read_text()) if d])
-    run([f"{s}/install_substrate.py", "--context", inst.cluster, *inst.common(), *tf,
-         "--bootstrap-owners", OPERATOR_PRINCIPAL])  # fmt: skip
+    with operator_token(inst) as tok:
+        run([f"{s}/install_substrate.py", "--context", inst.cluster, *inst.common(), *tf,
+             "--bootstrap-owners", OPERATOR_PRINCIPAL, "--ate-token-file", str(tok)])  # fmt: skip
     run([f"{s}/egress_ca.py", "backup", "--context", inst.cluster, *inst.common()])
 
 

@@ -98,7 +98,7 @@ variable "worker_dirty_bytes" {
 variable "substrate_image_tag" {
   description = "Substrate release whose images are mirrored into ECR (ATE_IMAGE_TAG)."
   type        = string
-  default     = "v1.0.1"
+  default     = "v1.1.0"
 }
 
 variable "rds_instance_class" {

@@ -1,6 +1,7 @@
 # Quark Cloud and what its Clusters run on, on a kind cluster inside a GitHub runner, built from the chosen branch
 # (deploy/k8s/scripts/kind.py, the same as `just kind-up` on a laptop): Substrate suspends and resumes an actor, then
-# Quark Cloud comes up and one test command runs against it. Started by hand; takes about 25 minutes. No secrets, no AWS.
+# Quark Cloud comes up and one test command runs against it. With upgrade_from it instead upgrades Substrate under sleeping actors.
+# Started by hand; takes about 25 minutes. No secrets, no AWS.
 name: Cluster test
 
 on:
@@ -13,6 +14,9 @@ on:
         description: Only Substrate, without Quark Cloud and the test command
         type: boolean
         default: false
+      upgrade_from:
+        description: Only this - upgrade Substrate from what this commit pins, with actors on it (kind-upgrade-test.py)
+        default: ""
 
 permissions:
   contents: read
@@ -53,17 +57,20 @@ jobs:
         run: |
           # On the host's network, so that it reaches the local registry at localhost.
           docker buildx create --name "$QUARK_K8S_BUILDER" --driver docker-container --driver-opt network=host
-          scripts/kind.py up --substrate-only
+          if [ -n "$UPGRADE_FROM" ]; then scripts/kind-upgrade-test.py "$UPGRADE_FROM"; else scripts/kind.py up --substrate-only; fi
+        env:
+          UPGRADE_FROM: ${{ inputs.upgrade_from }}
       - name: Suspend and resume an actor
+        if: ${{ !inputs.upgrade_from }}
         run: |
           scripts/kind.py demo
           # Quark's worker pool needs the memory the demo's takes.
           kubectl --context kind-quark delete namespace ate-demo-counter --timeout=5m
       - name: Start Quark Cloud
-        if: ${{ !inputs.substrate_only }}
+        if: ${{ !inputs.substrate_only && !inputs.upgrade_from }}
         run: scripts/kind.py up
       - name: Test
-        if: ${{ !inputs.substrate_only }}
+        if: ${{ !inputs.substrate_only && !inputs.upgrade_from }}
         env:
           TEST: ${{ inputs.test }}
         run: bash -euo pipefail -c "$TEST"
