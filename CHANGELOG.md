@@ -22,7 +22,8 @@ page lists every merged pull request.
   page, in the desktop app, on your iPhone or iPad, or in `quarkd connections add`. A signed-in device can
   let in another, with a code or a QR code. Connections and `quarkd devices`
   list the devices, and sign one out. **When you update:** every device is asked
-  for a code once. QuarkBar uses the desktop app's sign-in, and now lists your
+  for a code once, so update the desktop app first: older ones, 0.5.0-beta.3
+  included, can't enter it. QuarkBar uses the desktop app's sign-in, and now lists your
   Quarks at other addresses. An iPhone or iPad needs the app that comes with this
   version; ending its sign-in ends its notifications. `--hosted-allow-anyone-unsafe`
   checks nobody, and warns at every start. `--hosted-oidc-issuer` and
@@ -45,6 +46,7 @@ page lists every merged pull request.
 - A cancelled check is no longer read as a failure. A pull request whose newest run of a check was cancelled before it finished now shows its own "cancelled" state, does not merge, and is told to the worker in plain words: the cancellation says nothing about the change, and the check can be run again (no push is asked for). A run cancelled because a newer push or a newer run of the same check overtook it no longer counts at all: the newest run decides. A cancelled check on main no longer opens or closes a failing-main episode. A skipped check still lets a pull request merge while main is clear, but never counts as fixing a check that fails on main, and the refusal says when the failing check was skipped on the pull request.
 - The iPhone and iPad app shows that same cancelled state, instead of "No checks": a cancelled check is neutral there, never red, and is not counted as failed or asked to be fixed; a failing check still wins over a cancelled one.
 - Automatic merges no longer wait on Quark's own rebases, and main's own commits are no longer recorded as leftovers after a merge: each rebase Quark pushes is recorded (old head to new head) before the push, and the local-work check ignores worktrees still on those heads and commits on the base branch as last fetched from the forge.
+- A desktop signed out of your own Quark always has a way back in: Connections and a connection's details take the code there, and a refusal that has nothing to do with a code no longer offers a browser sign-in that can't work.
 - `quarkd connections sign-in` on Linux keeps the sign-in. It was lost when the command ended.
 - Waking or recovering an OpenCode worker no longer starts a new conversation when the session check merely cannot tell — a locked or unreadable database, or a lost link. Quark asks again on later ticks for about a minute, resuming the same conversation if it becomes readable, and only then starts fresh, saying so in the task's log. Opening a paused worker's terminal is remembered, so ticks carry it through the wait. A session that is gone, or a relay too old to answer, still starts fresh at once.
 - OpenCode workers on a worker host no longer lose the host's own `OPENCODE_CONFIG_CONTENT` or `OPENCODE_CONFIG`: Quark first checks, in a session made as the worker's, whether each is set there, and uses the other variable (or neither, when it cannot tell) just as on its own machine.

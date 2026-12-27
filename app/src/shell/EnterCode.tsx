@@ -48,9 +48,8 @@ export async function signInWithCode(address: string, code: string): Promise<voi
   }
 }
 
-export function EnterCodePage() {
-  const { c } = useConnections().current;
-  const back = wayBack(c.id);
+/** Signs this device in to the Quark at `address`; `children` go beside the button. */
+export function CodeForm({ address, onSignedIn, children }: { address: string; onSignedIn: () => void | Promise<void>; children?: React.ReactNode }) {
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -59,23 +58,35 @@ export function EnterCodePage() {
     if (busy || !isWholeCode(code)) return;
     setBusy(true); setError(null);
     try {
-      await signInWithCode(c.address, code);
-      await start();
+      await signInWithCode(address, code);
+      await onSignedIn();
     } catch (err) { setError(errText(err)); } finally { setBusy(false); }
   };
   return (
+    <form onSubmit={(e) => void submit(e)} className="m-0 flex min-w-0 flex-col gap-3.5">
+      <CodeField value={code} error={error} disabled={busy} onChange={(v) => { setCode(v); setError(null); }} />
+      <div className="flex flex-wrap gap-2 pt-1">
+        <Button type="submit" kind="primary" disabled={busy || !isWholeCode(code)} data-testid="pair-submit">{busy ? "Signing in…" : "Sign in"}</Button>
+        {children}
+      </div>
+    </form>
+  );
+}
+
+export function EnterCodePage() {
+  const { c } = useConnections().current;
+  const back = wayBack(c.id);
+  return (
     <div className="screen scroll grid place-items-center p-7" data-testid="enter-code">
-      <form onSubmit={(e) => void submit(e)} className="m-0 flex w-full max-w-[480px] min-w-0 flex-col gap-3.5 font-sans text-control text-dim">
+      <div className="flex w-full max-w-[480px] min-w-0 flex-col gap-3.5 font-sans text-control text-dim">
         <StateShape state="needs" className="scale-150" />
         <h1 className="m-0 font-sans text-[22px] leading-[1.3] font-semibold text-fg"><Fit>{`Sign in to ${c.name}`}</Fit></h1>
         <p className="m-0 leading-normal wrap-anywhere">Each device signs in to this Quark once, with a code of its own.</p>
-        <CodeField value={code} error={error} disabled={busy} onChange={(v) => { setCode(v); setError(null); }} />
-        <div className="flex flex-wrap gap-2 pt-1">
-          <Button type="submit" kind="primary" disabled={busy || !isWholeCode(code)} data-testid="pair-submit">{busy ? "Signing in…" : "Sign in"}</Button>
+        <CodeForm address={c.address} onSignedIn={start}>
           {!isHostedPage() && back && <Button data-testid="connection-back" onClick={() => showConnection(back)}>{`Switch to ${back.name}`}</Button>}
           {!isHostedPage() && <Button kind="quiet" onClick={() => go({ name: "connections", id: c.id })}>Edit connection</Button>}
-        </div>
-      </form>
+        </CodeForm>
+      </div>
     </div>
   );
 }
