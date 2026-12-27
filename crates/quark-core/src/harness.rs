@@ -345,7 +345,11 @@ pub struct TurnSignals {
     /// (`Variant unavailable for genesis/glimmer: low`). Carrying on does
     /// not help, and neither does asking again: the worker is marked
     /// unhealthy and its task blocked at once, with the line as the reason.
-    #[serde(default)]
+    ///
+    /// Left out when empty: a worker host's relay can be a release behind
+    /// quarkd, and refuses a manifest with a field it doesn't know. The same
+    /// goes for any field added here later.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fatal_patterns: Vec<String>,
 }
 
@@ -505,6 +509,16 @@ mod tests {
             "keys": { "interrupt": ["Escape"], "exit": "/exit" }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn an_older_relay_can_read_a_manifest_that_names_no_fatal_patterns() {
+        let mut m = claude();
+        let signals =
+            |m: &HarnessManifest| serde_json::to_value(m).unwrap()["turn_signals"].clone();
+        assert!(signals(&m).get("fatal_patterns").is_none());
+        m.turn_signals.fatal_patterns = vec!["Variant unavailable".into()];
+        assert_eq!(signals(&m)["fatal_patterns"][0], "Variant unavailable");
     }
 
     #[test]
