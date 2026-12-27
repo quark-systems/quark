@@ -3,7 +3,10 @@
 # deploy/k8s/images/base (Containerfile ARGs, mise.toml, sha256sums.txt) and bumped by deploy/k8s/scripts/image-bump-*.py.
 # The Rust and npm dependencies below are checked weekly, grouped into one pull request per manifest for minor and
 # patch updates, with major updates left out and a 7-day cooldown before a release is proposed. Security updates
-# are not held back by the grouping, the major-update exclusion, or the cooldown.
+# are not held back by the grouping, the major-update exclusion, or the cooldown, so a
+# security update is proposed at once. It still fails the lockfile-age check
+# (.github/workflows/lockfile-age.yml) until someone adds an exception line
+# naming the exact package and version in .github/lockfile-age-exceptions.txt.
 # Cooldown only filters the version Dependabot selects for a named dependency:
 # for cargo, `cargo update -p` then re-resolves indirect packages to the newest
 # compatible versions, so a young indirect package can still land. The

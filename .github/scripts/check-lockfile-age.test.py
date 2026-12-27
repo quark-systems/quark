@@ -15,21 +15,51 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "check-lockfile-age.py"
 NOW = "2026-12-27T12:00:00Z"  # a Sunday; ages below are relative to it
+REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
 
 def cargo_lock(*packages):
+    """Each package: (name, version) or (name, version, source, checksum)."""
     blocks = ['version = 4\n']
-    for name, version in packages:
-        blocks.append(
-            f'[[package]]\nname = "{name}"\nversion = "{version}"\n'
-            'source = "registry+https://github.com/rust-lang/crates.io-index"\n')
+    for package in packages:
+        name, version = package[0], package[1]
+        source = package[2] if len(package) > 2 else REGISTRY
+        checksum = package[3] if len(package) > 3 else f"cksum-{name}-{version}"
+        block = f'[[package]]\nname = "{name}"\nversion = "{version}"\n'
+        if source:
+            block += f'source = "{source}"\n'
+        if checksum:
+            block += f'checksum = "{checksum}"\n'
+        blocks.append(block)
     return "\n".join(blocks)
 
 
 def npm_lock(*packages):
+    """Each package: (name, version) with registry defaults, or a dict
+    with name, version, key (the node_modules path), resolved,
+    integrity, link, inBundle or name_field (the entry's `name`)."""
     entries = {}
-    for name, version in packages:
-        entries[f"node_modules/{name}"] = {"version": version}
+    for package in packages:
+        if isinstance(package, dict):
+            entry = {
+                "version": package["version"],
+                "resolved": package.get("resolved", f"https://registry.npmjs.org/{package['name']}/-/{package['name']}.tgz"),
+            }
+            if "integrity" in package:
+                entry["integrity"] = package["integrity"]
+            if package.get("link"):
+                entry["link"] = True
+            if package.get("inBundle"):
+                entry["inBundle"] = True
+            if "name_field" in package:
+                entry["name"] = package["name_field"]
+            key = f"node_modules/{package.get('key', package['name'])}"
+        else:
+            name, version = package
+            entry = {"version": version,
+                     "resolved": f"https://registry.npmjs.org/{name}/-/{name}.tgz"}
+            key = f"node_modules/{name}"
+        entries[key] = entry
     return json.dumps({"lockfileVersion": 3, "packages": entries})
 
 
@@ -108,6 +138,7 @@ class LockfileAgeTest(unittest.TestCase):
             exceptions="cargo uuid 1.30.0 CVE-2026-0001 security fix, must ship now\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("excepted", result.stdout)
+        self.assertIn("CVE-2026-0001", result.stdout)
 
     def test_exception_for_other_version_does_not_pass(self):
         result = self.run_check(
@@ -125,6 +156,123 @@ class LockfileAgeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("react 19.2.0", result.stderr)
 
+    def test_no_lockfile_change_passes_without_lookups(self):
+        result = self.run_check(
+            {"Cargo.lock": cargo_lock(("uuid", "1.30.0"))},
+            {"Cargo.lock": cargo_lock(("uuid", "1.30.0"))},
+            {})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("no lockfile entry was added or changed", result.stdout)
+
+    def test_unchanged_young_version_is_not_rechecked(self):
+        # The base already had the young version; this pull request did
+        # not add or change it, so no lookup is made.
+        result = self.run_check(
+            {"Cargo.lock": cargo_lock(("uuid", "1.30.0"))},
+            {"Cargo.lock": cargo_lock(("uuid", "1.30.0"), ("syn", "3.0.10"))},
+            {"cargo:syn": {"3.0.10": {"pubtime": "2026-01-01T00:00:00Z", "yanked": False}}})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_new_git_source_package_fails(self):
+        result = self.run_check(
+            {"Cargo.lock": cargo_lock(("serde", "1.0.228"))},
+            {"Cargo.lock": cargo_lock(("serde", "1.0.228"),
+                                      ("evil", "0.1.0",
+                                       "git+https://github.com/example/evil?rev=abc123"))},
+            {})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("evil 0.1.0", result.stderr)
+        self.assertIn("not crates.io", result.stderr)
+
+    def test_source_moving_from_crates_io_to_git_fails(self):
+        result = self.run_check(
+            {"Cargo.lock": cargo_lock(("uuid", "1.30.0"))},
+            {"Cargo.lock": cargo_lock(("uuid", "1.30.0",
+                                       "git+https://github.com/example/uuid?rev=abc123"))},
+            {})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("uuid 1.30.0", result.stderr)
+        self.assertIn("not crates.io", result.stderr)
+
+    def test_checksum_change_at_same_version_fails(self):
+        result = self.run_check(
+            {"Cargo.lock": cargo_lock(("uuid", "1.30.0", REGISTRY, "aaa"))},
+            {"Cargo.lock": cargo_lock(("uuid", "1.30.0", REGISTRY, "bbb"))},
+            {})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("checksum changed", result.stderr)
+
+    def test_other_cargo_registry_fails(self):
+        result = self.run_check(
+            {"Cargo.lock": cargo_lock(("serde", "1.0.228"))},
+            {"Cargo.lock": cargo_lock(("serde", "1.0.228"),
+                                      ("uuid", "1.30.0",
+                                       "registry+https://example.invalid/index"))},
+            {})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("uuid 1.30.0", result.stderr)
+        self.assertIn("not crates.io", result.stderr)
+
+    def test_workspace_and_path_packages_are_allowed(self):
+        result = self.run_check(
+            {"Cargo.lock": cargo_lock(("serde", "1.0.228"))},
+            {"Cargo.lock": cargo_lock(("serde", "1.0.228"),
+                                      ("quarkd", "0.1.0", "", ""))},
+            {})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_npm_resolved_moving_to_another_host_fails(self):
+        result = self.run_check(
+            {"app/package-lock.json": npm_lock(("react", "19.0.0"))},
+            {"app/package-lock.json": npm_lock(
+                {"name": "react", "version": "19.0.0",
+                 "resolved": "https://mirror.example.invalid/react-19.0.0.tgz"})},
+            {})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("react 19.0.0", result.stderr)
+        self.assertIn("not registry.npmjs.org", result.stderr)
+
+    def test_npm_integrity_change_at_same_version_fails(self):
+        result = self.run_check(
+            {"app/package-lock.json": npm_lock(
+                {"name": "react", "version": "19.0.0", "integrity": "sha512-aaa"})},
+            {"app/package-lock.json": npm_lock(
+                {"name": "react", "version": "19.0.0", "integrity": "sha512-bbb"})},
+            {})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("integrity changed", result.stderr)
+
+    def test_npm_integrity_added_where_there_was_none_passes(self):
+        result = self.run_check(
+            {"app/package-lock.json": npm_lock(("react", "19.0.0"))},
+            {"app/package-lock.json": npm_lock(
+                {"name": "react", "version": "19.0.0", "integrity": "sha512-aaa"})},
+            {})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_npm_links_and_bundled_packages_are_allowed(self):
+        result = self.run_check(
+            {"app/package-lock.json": npm_lock(("react", "19.0.0"))},
+            {"app/package-lock.json": npm_lock(
+                ("react", "19.0.0"),
+                {"name": "local-pkg", "version": "1.0.0", "link": True,
+                 "resolved": "file:../local-pkg"},
+                {"name": "bundled", "version": "1.0.0", "inBundle": True})},
+            {})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_npm_alias_is_looked_up_under_its_name_field(self):
+        # The lockfile key is the alias; the entry's `name` is the real
+        # package, and only the real name has a recorded answer.
+        result = self.run_check(
+            {"app/package-lock.json": npm_lock(("react", "19.0.0"))},
+            {"app/package-lock.json": npm_lock(
+                {"name": "my-react", "key": "my-react", "version": "19.2.0",
+                 "name_field": "react"})},
+            {"npm:react": {"19.2.0": "2026-12-10T00:00:00.000Z"}})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("react 19.2.0", result.stdout)
+
     def test_same_name_in_both_ecosystems_uses_each_registry(self):
         # `uuid` exists in both registries with different versions; the
         # Cargo lookup must not answer the npm lookup.
@@ -137,23 +285,6 @@ class LockfileAgeTest(unittest.TestCase):
              "npm:uuid": {"11.0.0": "2026-12-10T00:00:00.000Z"}})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("uuid 11.0.0", result.stdout)
-
-    def test_no_lockfile_change_passes_without_lookups(self):
-        result = self.run_check(
-            {"Cargo.lock": cargo_lock(("uuid", "1.30.0"))},
-            {"Cargo.lock": cargo_lock(("uuid", "1.30.0"))},
-            {})
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("no lockfile version was added or changed", result.stdout)
-
-    def test_unchanged_young_version_is_not_rechecked(self):
-        # The base already had the young version; this pull request did
-        # not add or change it, so no lookup is made.
-        result = self.run_check(
-            {"Cargo.lock": cargo_lock(("uuid", "1.30.0"))},
-            {"Cargo.lock": cargo_lock(("uuid", "1.30.0"), ("syn", "3.0.10"))},
-            {"cargo:syn": {"3.0.10": {"pubtime": "2026-01-01T00:00:00Z", "yanked": False}}})
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

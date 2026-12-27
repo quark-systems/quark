@@ -16,18 +16,28 @@ dependabot.yml setting closes the cargo hole: `cooldown` include/exclude
 match dependency names only, and there is no indirect-dependency switch.
 
 This check compares each lockfile the pull request changes against the
-merge base and looks only at versions added or changed, indirect
-packages included. Publish dates come from the crates.io sparse index
-(one request per crate; each entry carries `pubtime` and `yanked`) and
-from the npm registry packument (`time` per version). Requests are paced
-to about one a second with a generic User-Agent. A date that cannot be
-read after three tries fails the check: guessing old would defeat it.
+merge base. It looks only at what the pull request adds or changes:
+name and version, plus source and checksum for cargo and resolved and
+integrity for npm. Anything new or changed that does not come from
+crates.io or registry.npmjs.org fails, as does a checksum or integrity
+that changes for the same version, so a change this check cannot judge
+never passes silently. Workspace and path packages, npm links and
+packages bundled inside another package stay allowed.
+
+Publish dates come from the crates.io sparse index (one request per
+crate; each entry carries `pubtime` and `yanked`) and from the npm
+registry packument (`time` per version). The sparse index is served as
+static files, apart from the crates.io API's one-request-per-second
+limit, so index requests run up to four at a time. A date that cannot
+be read after three tries fails the check: guessing old would defeat it.
 
 An urgent security fix can pass by adding one line to
 .github/lockfile-age-exceptions.txt naming the ecosystem, package,
 exact version and a reason. Dependabot only ever writes manifests and
 lockfiles, so it cannot add to that file by itself; the line is part of
-the pull request diff, where a reviewer sees it.
+the pull request diff, where a reviewer sees it. Security updates are
+proposed at once, but they still fail this check until someone adds
+that line.
 
 Inputs (git mode, what the workflow uses):
   --base-ref REF   merge base of the pull request (origin/<base>)
@@ -41,20 +51,24 @@ import argparse
 import json
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
 MIN_AGE_SECONDS = 7 * 24 * 60 * 60
 MAX_ATTEMPTS = 3
-MIN_INTERVAL_SECONDS = 1.0  # crates.io's limit, about one request a second
-NPM_INTERVAL_SECONDS = 0.2  # the npm registry has no such limit
+MAX_WORKERS = 4
+NPM_INTERVAL_SECONDS = 0.2  # the npm registry has no one-per-second limit
 USER_AGENT = "lockfile-age-check"
 EXCEPTIONS_FILE = ".github/lockfile-age-exceptions.txt"
 LOCKFILES = ("Cargo.lock", "app/src-tauri/Cargo.lock", "app/package-lock.json")
+CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+NPM_REGISTRY_HOST = "registry.npmjs.org"
 
 
 def parse_time(text):
@@ -69,19 +83,20 @@ def format_age(seconds):
 
 # --- parsing lockfiles -------------------------------------------------
 
-def cargo_packages(text):
-    """(name, version) pairs for registry packages in a Cargo.lock.
-
-    Cargo.lock entries are plain `key = "value"` lines under each
-    [[package]] heading, so read them directly instead of depending on
-    tomllib (Python 3.11+)."""
-    found = set()
+def parse_cargo(text):
+    """Identity -> entry for a Cargo.lock. Identity is
+    (name, version, source): a source move at the same version is a new
+    entry, not an unchanged one. Cargo.lock entries are plain
+    `key = "value"` lines under each [[package]] heading, so read them
+    directly instead of depending on tomllib (Python 3.11+)."""
+    entries = {}
     current = {}
+
     def flush():
-        # Path/workspace packages have no source and no registry publish date.
-        if current.get("name") and current.get("version") \
-                and str(current.get("source", "")).startswith("registry+"):
-            found.add((current["name"], current["version"]))
+        if current.get("name") and current.get("version"):
+            entries[(current["name"], current["version"],
+                     current.get("source", ""))] = dict(current)
+
     for line in text.splitlines():
         line = line.strip()
         if line == "[[package]]":
@@ -91,40 +106,104 @@ def cargo_packages(text):
             key, _, value = line.partition("=")
             current[key.strip()] = value.strip().strip('"')
     flush()
-    return found
+    return entries
 
 
-def npm_packages(text):
-    """(name, version) pairs in a package-lock.json."""
-    found = set()
+def parse_npm(text):
+    """Identity -> entry for a package-lock.json. Identity is
+    (name, version, resolved), where name is the entry's own `name`
+    field when present (an alias entry's real name), not the path key.
+    A resolved move at the same version is a new entry."""
+    entries = {}
     for key, entry in json.loads(text).get("packages", {}).items():
         if not key.startswith("node_modules/"):
             continue
-        name = key[len("node_modules/"):].split("node_modules/")[-1]
-        if entry.get("version"):
-            found.add((name, entry["version"]))
-    return found
+        if not entry.get("version"):
+            continue
+        name = entry.get("name") or key[len("node_modules/"):].split("node_modules/")[-1]
+        entries[(name, entry["version"], entry.get("resolved", ""))] = dict(entry)
+    return entries
 
 
 PARSERS = {
-    "Cargo.lock": ("cargo", cargo_packages),
-    "app/src-tauri/Cargo.lock": ("cargo", cargo_packages),
-    "app/package-lock.json": ("npm", npm_packages),
+    "Cargo.lock": ("cargo", parse_cargo),
+    "app/src-tauri/Cargo.lock": ("cargo", parse_cargo),
+    "app/package-lock.json": ("npm", parse_npm),
 }
 
 
-def changed_versions(base_text, head_text, path):
-    _, parse = PARSERS[path]
-    head = parse(head_text)
-    base = parse(base_text) if base_text else set()
-    return sorted(head - base)
+def cargo_items(base_text, head_text, path):
+    base, head = parse_cargo(base_text), parse_cargo(head_text)
+    items = []
+    for identity in sorted(head):
+        entry = head[identity]
+        name, version, source = identity
+        if identity not in base:
+            if not source:
+                continue  # workspace and path packages: nothing to judge
+            if source != CRATES_IO_SOURCE:
+                items.append({"path": path, "ecosystem": "cargo", "name": name,
+                              "version": version, "kind": "fail",
+                              "reason": f"new package {name} {version} comes from "
+                                        f"{source}, not crates.io"})
+            else:
+                items.append({"path": path, "ecosystem": "cargo", "name": name,
+                              "version": version, "kind": "age"})
+        elif entry.get("checksum") and base[identity].get("checksum") \
+                and entry["checksum"] != base[identity]["checksum"]:
+            items.append({"path": path, "ecosystem": "cargo", "name": name,
+                          "version": version, "kind": "fail",
+                          "reason": f"checksum changed for {name} {version} "
+                                    f"at the same version"})
+    return items
+
+
+def npm_items(base_text, head_text, path):
+    base, head = parse_npm(base_text), parse_npm(head_text)
+    items = []
+    for identity in sorted(head):
+        entry = head[identity]
+        name, version, resolved = identity
+        if entry.get("link") or entry.get("inBundle"):
+            continue  # local links and bundled packages: nothing to judge
+        if identity not in base:
+            host = urllib.parse.urlparse(resolved).hostname if resolved else None
+            if host != NPM_REGISTRY_HOST:
+                items.append({"path": path, "ecosystem": "npm", "name": name,
+                              "version": version, "kind": "fail",
+                              "reason": f"new package {name} {version} resolves to "
+                                        f"{resolved or '(no resolved URL)'}, "
+                                        f"not {NPM_REGISTRY_HOST}"})
+            else:
+                items.append({"path": path, "ecosystem": "npm", "name": name,
+                              "version": version, "kind": "age"})
+        elif entry.get("integrity") and base[identity].get("integrity") \
+                and entry["integrity"] != base[identity]["integrity"]:
+            # An integrity added where there was none is fine; a changed
+            # one for the same version is not.
+            items.append({"path": path, "ecosystem": "npm", "name": name,
+                          "version": version, "kind": "fail",
+                          "reason": f"integrity changed for {name} {version} "
+                                    f"at the same version"})
+    return items
+
+
+DIFFERS = {
+    "Cargo.lock": cargo_items,
+    "app/src-tauri/Cargo.lock": cargo_items,
+    "app/package-lock.json": npm_items,
+}
+
+
+def changed_items(base_text, head_text, path):
+    return DIFFERS[path](base_text, head_text, path)
 
 
 # --- exceptions ----------------------------------------------------------
 
 def parse_exceptions(text):
-    """Set of (ecosystem, name, version) with a non-empty reason."""
-    allowed = set()
+    """(ecosystem, name, version) -> reason, for lines with a reason."""
+    allowed = {}
     if not text:
         return allowed
     for line in text.splitlines():
@@ -133,7 +212,7 @@ def parse_exceptions(text):
             continue
         parts = line.split(None, 3)
         if len(parts) == 4 and parts[0] in ("cargo", "npm") and parts[3].strip():
-            allowed.add((parts[0], parts[1], parts[2]))
+            allowed[(parts[0], parts[1], parts[2])] = parts[3].strip()
     return allowed
 
 
@@ -150,124 +229,159 @@ def sparse_index_url(name):
     return f"https://index.crates.io/{name[:2]}/{name[2:4]}/{name}"
 
 
-class LookupError(Exception):
-    pass
+class PublishDateUnreadable(Exception):
+    """A publish date (or yanked flag) could not be read from a registry."""
 
 
 class Registry:
-    """One request per package, paced, retried. `fixtures` (tests) maps
+    """One request per package, retried. `fixtures` (tests) maps
     "cargo:<name>" to {version: {"pubtime": ..., "yanked": bool}} and
-    "npm:<name>" to {version: "<iso time>"}."""
+    "npm:<name>" to {version: "<iso time>"}. Lookups run up to
+    MAX_WORKERS at a time; only the npm registry lookup is paced."""
 
     def __init__(self, fixtures=None):
         self._fixtures = fixtures
         self._cache = {}
-        self._last_request = 0.0
+        self._lock = threading.Lock()
+        self._last_npm_request = 0.0
 
-    def _get(self, url, interval):
-        wait = interval - (time.monotonic() - self._last_request)
-        if wait > 0:
-            time.sleep(wait)
-        self._last_request = time.monotonic()
+    def _get(self, url, pace_seconds):
+        if pace_seconds:
+            with self._lock:
+                wait = pace_seconds - (time.monotonic() - self._last_npm_request)
+                if wait > 0:
+                    time.sleep(wait)
+                self._last_npm_request = time.monotonic()
         request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(request, timeout=20) as response:
             return response.read().decode()
 
-    def _fetch_json(self, url, interval=MIN_INTERVAL_SECONDS):
+    def _fetch(self, url, pace_seconds=0.0):
         error = None
         for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
-                return self._get(url, interval)
+                return self._get(url, pace_seconds)
             except (urllib.error.URLError, OSError, TimeoutError) as exc:
                 error = exc
                 if attempt < MAX_ATTEMPTS:
-                    time.sleep(interval)
-        raise LookupError(f"could not read {url} after {MAX_ATTEMPTS} tries: {error}")
+                    time.sleep(pace_seconds or 0.5)
+        raise PublishDateUnreadable(
+            f"could not read {url} after {MAX_ATTEMPTS} tries: {error}")
 
-    def crate(self, name, version):
-        """(pubtime, yanked) for a crate version, from one index request."""
+    def crate_versions(self, name):
+        """Version -> (pubtime, yanked) for one crate, from one index request."""
         if ("cargo", name) in self._cache:
-            data = self._cache[("cargo", name)]
-        elif self._fixtures is not None:
+            return self._cache[("cargo", name)]
+        if self._fixtures is not None:
             data = self._fixtures.get(f"cargo:{name}")
             if data is None:
-                raise LookupError(f"no recorded answer for cargo:{name} in fixtures")
+                raise PublishDateUnreadable(f"no recorded answer for cargo:{name} in fixtures")
             self._cache[("cargo", name)] = data
-        else:
-            data = {}
-            for line in self._fetch_json(sparse_index_url(name)).splitlines():
-                if line.strip():
-                    entry = json.loads(line)
-                    data[entry["vers"]] = (entry.get("pubtime"), bool(entry.get("yanked")))
-            self._cache[("cargo", name)] = data
+            return data
+        data = {}
+        for line in self._fetch(sparse_index_url(name)).splitlines():
+            if line.strip():
+                entry = json.loads(line)
+                data[entry["vers"]] = (entry.get("pubtime"), bool(entry.get("yanked")))
+        self._cache[("cargo", name)] = data
+        return data
+
+    def crate(self, name, version):
+        data = self.crate_versions(name)
         if version not in data:
-            raise LookupError(f"crates.io index has no {name} {version}")
+            raise PublishDateUnreadable(f"crates.io index has no {name} {version}")
         entry = data[version]
         if isinstance(entry, dict):  # recorded answers use the index's keys
             entry = (entry.get("pubtime"), bool(entry.get("yanked")))
         pubtime, yanked = entry
         if not pubtime:
-            raise LookupError(f"crates.io index has no publish date for {name} {version}")
+            raise PublishDateUnreadable(
+                f"crates.io index has no publish date for {name} {version}")
         return parse_time(pubtime), yanked
 
-    def npm_version(self, name, version):
-        # Keyed by ecosystem as well as name: the same name can exist in
-        # both registries (e.g. `uuid`), with different versions.
+    def npm_times(self, name):
         if ("npm", name) in self._cache:
-            times = self._cache[("npm", name)]
-        elif self._fixtures is not None:
+            return self._cache[("npm", name)]
+        if self._fixtures is not None:
             times = self._fixtures.get(f"npm:{name}")
             if times is None:
-                raise LookupError(f"no recorded answer for npm:{name} in fixtures")
+                raise PublishDateUnreadable(f"no recorded answer for npm:{name} in fixtures")
             self._cache[("npm", name)] = times
-        else:
-            url = "https://registry.npmjs.org/" + urllib.parse.quote(name, safe="")
-            times = json.loads(self._fetch_json(url, NPM_INTERVAL_SECONDS)).get("time", {})
-            self._cache[("npm", name)] = times
+            return times
+        url = "https://registry.npmjs.org/" + urllib.parse.quote(name, safe="")
+        times = json.loads(self._fetch(url, NPM_INTERVAL_SECONDS)).get("time", {})
+        self._cache[("npm", name)] = times
+        return times
+
+    def npm_version(self, name, version):
+        times = self.npm_times(name)
         if version not in times:
-            raise LookupError(f"npm registry has no publish date for {name} {version}")
+            raise PublishDateUnreadable(f"npm registry has no publish date for {name} {version}")
         return parse_time(times[version])
 
 
 # --- check -----------------------------------------------------------------
 
-def check(changes, registry, exceptions, now):
-    """changes: [(path, [(name, version), ...])]. Returns (problems, lines)."""
-    problems = []
-    lines = []
-    for path, versions in changes:
-        ecosystem = PARSERS[path][0]
-        for name, version in versions:
-            key = (ecosystem, name, version)
-            if key in exceptions:
-                lines.append(f"ok: {path}: {name} {version} excepted (see {EXCEPTIONS_FILE})")
-                continue
+def check(items, registry, exceptions, now):
+    """Items from changed_items. Returns (problems, lines). Age lookups
+    for distinct packages are fetched in parallel first, so the number
+    of packages does not cost one request-time each in sequence."""
+    problems, lines = [], []
+    age_items = [item for item in items if item["kind"] == "age"
+                 and (item["ecosystem"], item["name"], item["version"]) not in exceptions]
+    wanted = sorted({(item["ecosystem"], item["name"]) for item in age_items})
+    if wanted:
+        # Best effort only: a package that cannot be read here is
+        # reported, item by item, below. Fetching in parallel first
+        # keeps the number of packages from costing a request-time
+        # each in sequence.
+        def fetch(pair):
             try:
-                if ecosystem == "cargo":
-                    published, yanked = registry.crate(name, version)
-                else:
-                    published = registry.npm_version(name, version)
-                    yanked = False
-            except LookupError as exc:
-                problems.append(f"FAIL: {path}: {name} {version}: {exc}")
-                continue
-            age = (now - published).total_seconds()
-            if yanked:
-                problems.append(
-                    f"FAIL: {path}: {name} {version}: yanked (published {published.isoformat()}, "
-                    f"age {format_age(age)}); yanked versions are never accepted")
-                continue
-            if age < MIN_AGE_SECONDS:
-                old_enough_at = datetime.fromtimestamp(
-                    published.timestamp() + MIN_AGE_SECONDS, tz=timezone.utc)
-                problems.append(
-                    f"FAIL: {path}: {name} {version}: published {published.isoformat()}, "
-                    f"age {format_age(age)} (< 7 days); old enough from "
-                    f"{old_enough_at.isoformat()}, or add an exception to {EXCEPTIONS_FILE}")
+                return registry.crate_versions(pair[1]) if pair[0] == "cargo" \
+                    else registry.npm_times(pair[1])
+            except PublishDateUnreadable:
+                return None
+
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            list(pool.map(fetch, wanted))
+    for item in items:
+        path, name, version = item["path"], item["name"], item["version"]
+        if item["kind"] == "fail":
+            problems.append(f"FAIL: {path}: {item['reason']}")
+            continue
+        reason = exceptions.get((item["ecosystem"], name, version))
+        if reason is not None:
+            lines.append(f"ok: {path}: {name} {version} excepted as a security "
+                         f"update: {reason} (see {EXCEPTIONS_FILE})")
+            continue
+        try:
+            if item["ecosystem"] == "cargo":
+                published, yanked = registry.crate(name, version)
             else:
-                lines.append(
-                    f"ok: {path}: {name} {version}: published {published.isoformat()}, "
-                    f"age {format_age(age)} (>= 7 days, old enough)")
+                published = registry.npm_version(name, version)
+                yanked = False
+        except PublishDateUnreadable as exc:
+            problems.append(f"FAIL: {path}: {name} {version}: {exc}")
+            continue
+        age = (now - published).total_seconds()
+        if yanked:
+            problems.append(
+                f"FAIL: {path}: {name} {version}: yanked (published {published.isoformat()}, "
+                f"age {format_age(age)}); yanked versions are never accepted")
+            continue
+        if age < MIN_AGE_SECONDS:
+            old_enough_at = datetime.fromtimestamp(
+                published.timestamp() + MIN_AGE_SECONDS, tz=timezone.utc)
+            problems.append(
+                f"FAIL: {path}: {name} {version}: published {published.isoformat()}, "
+                f"age {format_age(age)} (< 7 days); old enough from "
+                f"{old_enough_at.isoformat()}, or add an exception to {EXCEPTIONS_FILE} "
+                f"(security updates are proposed at once, but still fail this check "
+                f"until excepted)")
+        else:
+            lines.append(
+                f"ok: {path}: {name} {version}: published {published.isoformat()}, "
+                f"age {format_age(age)} (>= 7 days, old enough)")
     return problems, lines
 
 
@@ -282,7 +396,7 @@ def git_show(ref, path):
 
 
 def collect_changes(args):
-    changes = []
+    items = []
     if args.base_dir or args.head_dir:
         for path in LOCKFILES:
             head_file = Path(args.head_dir or ".") / path
@@ -290,18 +404,14 @@ def collect_changes(args):
                 continue
             base_file = Path(args.base_dir or ".") / path
             base_text = base_file.read_text() if base_file.exists() else ""
-            added = changed_versions(base_text, head_file.read_text(), path)
-            if added:
-                changes.append((path, added))
-        return changes
+            items.extend(changed_items(base_text, head_file.read_text(), path))
+        return items
     base = subprocess.run(
         ["git", "merge-base", args.base_ref, args.head_ref],
         capture_output=True, text=True, check=True).stdout.strip()
     for path in LOCKFILES:
-        added = changed_versions(git_show(base, path), git_show(args.head_ref, path), path)
-        if added:
-            changes.append((path, added))
-    return changes
+        items.extend(changed_items(git_show(base, path), git_show(args.head_ref, path), path))
+    return items
 
 
 def main(argv=None):
@@ -322,20 +432,21 @@ def main(argv=None):
     fixtures = json.loads(Path(args.fixtures).read_text()) if args.fixtures else None
     now = parse_time(args.now) if args.now else datetime.now(timezone.utc)
 
-    changes = collect_changes(args)
-    if not changes:
-        print("ok: no lockfile version was added or changed")
+    items = collect_changes(args)
+    if not items:
+        print("ok: no lockfile entry was added or changed")
         return 0
-    problems, lines = check(changes, Registry(fixtures), parse_exceptions(exceptions_text), now)
+    problems, lines = check(items, Registry(fixtures), parse_exceptions(exceptions_text), now)
     for line in lines:
         print(line)
     for problem in problems:
         print(problem, file=sys.stderr)
     if problems:
-        print(f"FAIL: {len(problems)} lockfile version(s) are too young, yanked, or unreadable",
-              file=sys.stderr)
+        print(f"FAIL: {len(problems)} lockfile entry(ies) are too young, yanked, "
+              f"from the wrong registry, or unreadable", file=sys.stderr)
         return 1
-    print("ok: every added or changed lockfile version is at least 7 days old and not yanked")
+    print("ok: every added or changed lockfile entry is at least 7 days old, "
+          "not yanked, and from its registry")
     return 0
 
 
