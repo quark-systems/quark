@@ -186,20 +186,20 @@ class Registry:
 
     def crate(self, name, version):
         """(pubtime, yanked) for a crate version, from one index request."""
-        if name in self._cache:
-            data = self._cache[name]
+        if ("cargo", name) in self._cache:
+            data = self._cache[("cargo", name)]
         elif self._fixtures is not None:
             data = self._fixtures.get(f"cargo:{name}")
             if data is None:
                 raise LookupError(f"no recorded answer for cargo:{name} in fixtures")
-            self._cache[name] = data
+            self._cache[("cargo", name)] = data
         else:
             data = {}
             for line in self._fetch_json(sparse_index_url(name)).splitlines():
                 if line.strip():
                     entry = json.loads(line)
                     data[entry["vers"]] = (entry.get("pubtime"), bool(entry.get("yanked")))
-            self._cache[name] = data
+            self._cache[("cargo", name)] = data
         if version not in data:
             raise LookupError(f"crates.io index has no {name} {version}")
         entry = data[version]
@@ -211,17 +211,19 @@ class Registry:
         return parse_time(pubtime), yanked
 
     def npm_version(self, name, version):
-        if name in self._cache:
-            times = self._cache[name]
+        # Keyed by ecosystem as well as name: the same name can exist in
+        # both registries (e.g. `uuid`), with different versions.
+        if ("npm", name) in self._cache:
+            times = self._cache[("npm", name)]
         elif self._fixtures is not None:
             times = self._fixtures.get(f"npm:{name}")
             if times is None:
                 raise LookupError(f"no recorded answer for npm:{name} in fixtures")
-            self._cache[name] = times
+            self._cache[("npm", name)] = times
         else:
             url = "https://registry.npmjs.org/" + urllib.parse.quote(name, safe="")
             times = json.loads(self._fetch_json(url, NPM_INTERVAL_SECONDS)).get("time", {})
-            self._cache[name] = times
+            self._cache[("npm", name)] = times
         if version not in times:
             raise LookupError(f"npm registry has no publish date for {name} {version}")
         return parse_time(times[version])

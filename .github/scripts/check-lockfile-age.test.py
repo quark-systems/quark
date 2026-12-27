@@ -125,6 +125,19 @@ class LockfileAgeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("react 19.2.0", result.stderr)
 
+    def test_same_name_in_both_ecosystems_uses_each_registry(self):
+        # `uuid` exists in both registries with different versions; the
+        # Cargo lookup must not answer the npm lookup.
+        result = self.run_check(
+            {"Cargo.lock": cargo_lock(("uuid", "1.29.3")),
+             "app/package-lock.json": npm_lock(("uuid", "10.0.0"))},
+            {"Cargo.lock": cargo_lock(("uuid", "1.30.0")),
+             "app/package-lock.json": npm_lock(("uuid", "11.0.0"))},
+            {"cargo:uuid": {"1.30.0": {"pubtime": "2026-12-10T00:00:00Z", "yanked": False}},
+             "npm:uuid": {"11.0.0": "2026-12-10T00:00:00.000Z"}})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("uuid 11.0.0", result.stdout)
+
     def test_no_lockfile_change_passes_without_lookups(self):
         result = self.run_check(
             {"Cargo.lock": cargo_lock(("uuid", "1.30.0"))},
