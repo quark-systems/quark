@@ -3,8 +3,9 @@
 #
 #   <cluster>-github-logs    reads pods and their logs (AmazonEKSViewPolicy: no Kubernetes secrets)
 #   <cluster>-github-deploy  runs `eks.py deploy`: admin inside the cluster, but in AWS only what a release touches
-#   <cluster>-github-infra   runs `eks.py plan` and `apply` (only with infra = true). Terraform manages this whole
-#                            environment, IAM included, so this role is an administrator of the account
+#   <cluster>-github-infra   runs `eks.py plan`, `apply` and `up` (only with infra = true). Terraform manages this whole
+#                            environment, IAM included, so this role is an administrator of the account, and it is
+#                            one of the cluster too: `up` upgrades Substrate and the cluster's add-ons
 #
 # Whoever can get a trusted subject can use the role. Give deploy_subjects a GitHub environment with required reviewers
 # (repo:OWNER/REPO:environment:NAME) so that a person approves each run; a branch subject trusts everyone who can push.
@@ -56,7 +57,7 @@ locals {
   )
 
   # The operator keeps the key the module gives whoever runs Terraform (cluster_creator), so naming them replaces
-  # nothing. infra needs no entry: Terraform calls AWS, not the Kubernetes API.
+  # nothing.
   cluster_access = merge(
     var.operator_role_arn == "" ? {} : {
       cluster_creator = { role = var.operator_role_arn, key = "admin", policy = "AmazonEKSClusterAdminPolicy" }
@@ -64,6 +65,9 @@ locals {
     local.github ? {
       github_logs   = { role = aws_iam_role.github["logs"].arn, key = "view", policy = "AmazonEKSViewPolicy" }
       github_deploy = { role = aws_iam_role.github["deploy"].arn, key = "admin", policy = "AmazonEKSClusterAdminPolicy" }
+    } : {},
+    local.github_infra ? {
+      github_infra = { role = aws_iam_role.github["infra"].arn, key = "admin", policy = "AmazonEKSClusterAdminPolicy" }
     } : {},
   )
 }

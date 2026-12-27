@@ -266,6 +266,27 @@ def kubeconfig(inst: Instance) -> None:
     run([str(ROOT / "scripts/eks_tunnel.py"), "kubeconfig", "--cluster", inst.cluster, *inst.common()])
 
 
+def leaves_zones(nodes: list[dict], zone: str) -> list[str]:
+    """The gVisor nodes that a rule for that one zone replaces (Karpenter drift)."""
+    return sorted(
+        n["metadata"]["name"]
+        for n in nodes
+        if zone and n["metadata"].get("labels", {}).get("topology.kubernetes.io/zone") != zone
+    )
+
+
+def keep_worker_hosts(inst: Instance, zone: str) -> None:
+    """Stops before a new zone rule replaces a node, and with it a worker host that is awake or not saved yet."""
+    nodes = json.loads(
+        run(inst.kc("get", "nodes", "-l", "ate.dev/sandboxClass=gvisor", "-o", "json"), capture=True)
+    )
+    if going := leaves_zones(nodes["items"], zone):
+        console.print(f"gVisor nodes outside {zone} are replaced: {', '.join(going)}")
+        with operator_token(inst) as tok:
+            run([str(ROOT / "scripts/install_substrate.py"), "--context", inst.cluster, *inst.common(),
+                 "--tf-dir", str(TF_DIR), "--ate-token-file", str(tok), "--check-worker-hosts"])  # fmt: skip
+
+
 def karpenter(inst: Instance) -> None:
     o = inst.out()
     run(["helm", "--kube-context", inst.cluster, "upgrade", "--install", "karpenter",
@@ -275,6 +296,7 @@ def karpenter(inst: Instance) -> None:
          "--set", "serviceAccount.name=karpenter",
          "--set", "controller.resources.requests.cpu=500m", "--set", "controller.resources.requests.memory=512Mi",
          "--wait"])  # fmt: skip
+    keep_worker_hosts(inst, o.get("worker_zone") or "")
     types = o["worker_instance_types"]
     # One worker pod per node, so the limit is nodes x the largest type's vCPUs (r8g.4xlarge: 16).
     text = fill(
