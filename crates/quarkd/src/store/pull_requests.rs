@@ -2230,11 +2230,7 @@ fn load_comments(c: &Connection, pr: &str) -> Result<Vec<PrComment>> {
 /// stored head (the `pr_rebases` chain), which keeps its start: a
 /// rebase Quark did to merge must not keep a pull request waiting
 /// for ever.
-fn apply_merge_cooldown(
-    tx: &Transaction,
-    old: &PullRequest,
-    pr: &ForgePr,
-) -> Result<()> {
+fn apply_merge_cooldown(tx: &Transaction, old: &PullRequest, pr: &ForgePr) -> Result<()> {
     let minutes: u32 = tx
         .query_row(
             "SELECT spec FROM projects WHERE id = ?1",
@@ -2244,12 +2240,16 @@ fn apply_merge_cooldown(
         .optional()?
         .flatten()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("merge_cooldown_minutes").and_then(serde_json::Value::as_u64))
+        .and_then(|v| {
+            v.get("merge_cooldown_minutes")
+                .and_then(serde_json::Value::as_u64)
+        })
         .unwrap_or(0) as u32;
     if minutes == 0 || pr.state.is_final() || pr.state == PullRequestState::Draft {
-        tx.execute("DELETE FROM pr_merge_cooldowns WHERE pull_request_id = ?1", [
-            &old.id,
-        ])?;
+        tx.execute(
+            "DELETE FROM pr_merge_cooldowns WHERE pull_request_id = ?1",
+            [&old.id],
+        )?;
         return Ok(());
     }
     let existing: Option<(Option<String>, String)> = tx
@@ -2301,7 +2301,14 @@ fn apply_merge_cooldown(
          VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (pull_request_id) DO UPDATE SET head_sha = excluded.head_sha,
              from_sha = excluded.from_sha, since = excluded.since",
-        params![old.id, pr.head_sha, (pr.head_sha != old.head_sha).then(|| old.head_sha.clone()).flatten(), since],
+        params![
+            old.id,
+            pr.head_sha,
+            (pr.head_sha != old.head_sha)
+                .then(|| old.head_sha.clone())
+                .flatten(),
+            since
+        ],
     )?;
     Ok(())
 }
@@ -2981,9 +2988,9 @@ mod tests {
         }
     }
 
-
     #[test]
-    fn merge_cooldown_epoch_starts_on_leaving_draft_keeps_on_quarks_rebase_and_restarts_on_a_push() {
+    fn merge_cooldown_epoch_starts_on_leaving_draft_keeps_on_quarks_rebase_and_restarts_on_a_push()
+    {
         let (store, project_id) = store_with_pr();
         store
             .update_project(
@@ -3000,13 +3007,20 @@ mod tests {
         draft.state = PullRequestState::Draft;
         store.apply_forge_pr(&id, &draft).unwrap();
         assert!(store.merge_cooldown(&id).unwrap().is_none());
-        store.apply_forge_pr(&id, &forge_pr(CheckStatus::Success)).unwrap();
+        store
+            .apply_forge_pr(&id, &forge_pr(CheckStatus::Success))
+            .unwrap();
         let epoch = store.merge_cooldown(&id).unwrap().unwrap();
         assert_eq!(epoch.head_sha.as_deref(), Some("abc"));
         let first_since = epoch.since.clone();
         // The same head keeps the epoch.
-        store.apply_forge_pr(&id, &forge_pr(CheckStatus::Success)).unwrap();
-        assert_eq!(store.merge_cooldown(&id).unwrap().unwrap().since, first_since);
+        store
+            .apply_forge_pr(&id, &forge_pr(CheckStatus::Success))
+            .unwrap();
+        assert_eq!(
+            store.merge_cooldown(&id).unwrap().unwrap().since,
+            first_since
+        );
         // Quark's own rebase keeps it too.
         store.record_pr_rebase(&url, "abc", "rebased").unwrap();
         let mut rebased = forge_pr(CheckStatus::Success);

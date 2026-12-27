@@ -635,13 +635,14 @@ impl GhForge {
         let comments = parse_gh_comments(&issue, &inline, &reviews)?;
         // A failed reactions read keeps the comments: a thumbs up only
         // ends a cooldown early, never holds anything up.
-        let reactions = match page(format!("{base}/issues/{}/reactions?per_page=100", r.number)).await {
-            Ok(out) => parse_gh_reactions(&out).unwrap_or_default(),
-            Err(e) => {
-                tracing::debug!(pr = url, error = %e, "pull request reactions not read");
-                Vec::new()
-            }
-        };
+        let reactions =
+            match page(format!("{base}/issues/{}/reactions?per_page=100", r.number)).await {
+                Ok(out) => parse_gh_reactions(&out).unwrap_or_default(),
+                Err(e) => {
+                    tracing::debug!(pr = url, error = %e, "pull request reactions not read");
+                    Vec::new()
+                }
+            };
         Ok((comments, reactions))
     }
 }
@@ -811,15 +812,17 @@ pub fn parse_gh_reactions(out: &[u8]) -> Result<Vec<PrReaction>, ForgeError> {
         content: String,
         created_at: Option<String>,
     }
-    let rows: Vec<RestReaction> = serde_json::from_slice(out)
-        .map_err(|e| ForgeError::Parse(e.to_string()))?;
+    let rows: Vec<RestReaction> =
+        serde_json::from_slice(out).map_err(|e| ForgeError::Parse(e.to_string()))?;
     Ok(rows
         .into_iter()
-        .filter_map(|r| r.user.map(|u| PrReaction {
-            user: u.login,
-            content: r.content,
-            created_at: r.created_at,
-        }))
+        .filter_map(|r| {
+            r.user.map(|u| PrReaction {
+                user: u.login,
+                content: r.content,
+                created_at: r.created_at,
+            })
+        })
         .collect())
 }
 
@@ -851,15 +854,15 @@ impl GhForge {
         // only the three comment lists are skipped while a known
         // `updatedAt` is unchanged, since GitHub moves it on any new
         // comment or push. A missing `updatedAt` never counts as unchanged.
-        let cached =
-            self.comments
-                .lock()
-                .unwrap()
-                .get(url)
-                .and_then(|(at, c, r)| match (at, &pr.updated_at) {
-                    (Some(at), Some(now)) if at == now => Some((c.clone(), r.clone())),
-                    _ => None,
-                });
+        let cached = self
+            .comments
+            .lock()
+            .unwrap()
+            .get(url)
+            .and_then(|(at, c, r)| match (at, &pr.updated_at) {
+                (Some(at), Some(now)) if at == now => Some((c.clone(), r.clone())),
+                _ => None,
+            });
         if let Some((c, r)) = cached {
             pr.comments = Some(c);
             pr.reactions = Some(r);
@@ -868,10 +871,10 @@ impl GhForge {
         match self.comments(url, priority).await {
             Ok((c, r)) => {
                 if pr.updated_at.is_some() {
-                    self.comments
-                        .lock()
-                        .unwrap()
-                        .insert(url.to_string(), (pr.updated_at.clone(), c.clone(), r.clone()));
+                    self.comments.lock().unwrap().insert(
+                        url.to_string(),
+                        (pr.updated_at.clone(), c.clone(), r.clone()),
+                    );
                 }
                 pr.comments = Some(c);
                 pr.reactions = Some(r);

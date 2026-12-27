@@ -205,7 +205,10 @@ impl PrCenter {
     }
 
     /// The clock the merge cooldown reads (tests).
-    pub fn now_for_tests(mut self, now: impl Fn() -> time::OffsetDateTime + Send + Sync + 'static) -> Self {
+    pub fn now_for_tests(
+        mut self,
+        now: impl Fn() -> time::OffsetDateTime + Send + Sync + 'static,
+    ) -> Self {
         self.now = Arc::new(now);
         self
     }
@@ -1351,7 +1354,8 @@ impl PrCenter {
         };
         let store = self.store.clone();
         let project_id = pr.project_id.clone();
-        let Ok(Ok(project)) = tokio::task::spawn_blocking(move || store.get_project(&project_id)).await
+        let Ok(Ok(project)) =
+            tokio::task::spawn_blocking(move || store.get_project(&project_id)).await
         else {
             return true;
         };
@@ -1378,11 +1382,7 @@ impl PrCenter {
         };
         let until_dt = since + time::Duration::minutes(i64::from(minutes));
         let until = until_dt.format(&Rfc3339).unwrap_or_default();
-        let clock = format!(
-            "{:02}:{:02}",
-            until_dt.hour(),
-            until_dt.minute()
-        );
+        let clock = format!("{:02}:{:02}", until_dt.hour(), until_dt.minute());
         let unanswered_review = pr.reviews.iter().any(|r| asks_worker(pr, r));
         if unanswered_review {
             self.set_wait(
@@ -1396,7 +1396,10 @@ impl PrCenter {
             .await;
             return false;
         }
-        if self.cooldown_answered_early(&project.merge_cooldown_reviewer, pr, &since).await {
+        if self
+            .cooldown_answered_early(&project.merge_cooldown_reviewer, pr, &since)
+            .await
+        {
             if self.current_wait_kind(&pr.id).await == Some(MergeWaitKind::Cooldown) {
                 self.clear_wait(&pr.id).await;
             }
@@ -1457,8 +1460,7 @@ impl PrCenter {
         reactions.iter().any(|r| {
             r.user == reviewer
                 && r.content == "+1"
-                && r
-                    .created_at
+                && r.created_at
                     .as_deref()
                     .and_then(|c| time::OffsetDateTime::parse(c, &Rfc3339).ok())
                     .is_some_and(|at| at > *since)

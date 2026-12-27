@@ -4154,8 +4154,7 @@ fn set_cooldown(h: &Harness, minutes: u32, reviewer: Option<&str>) {
 }
 
 fn center_at(h: &Harness, at: time::OffsetDateTime) -> PrCenter {
-    PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
-        .now_for_tests(move || at)
+    PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone()).now_for_tests(move || at)
 }
 
 #[tokio::test]
@@ -4255,7 +4254,11 @@ async fn an_unanswered_review_comment_holds_past_the_cooldown_and_reaches_the_wo
             _ => None,
         })
         .collect();
-    assert!(told.iter().any(|t| t.contains("commented on your pull request")), "{told:?}");
+    assert!(
+        told.iter()
+            .any(|t| t.contains("commented on your pull request")),
+        "{told:?}"
+    );
     // A new push answers the review: the epoch restarts and the
     // cooldown runs again, then the merge goes through.
     let mut pushed = forge_pr(PullRequestState::Open, CheckStatus::Success);
