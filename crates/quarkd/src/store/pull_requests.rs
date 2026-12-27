@@ -59,8 +59,6 @@ pub struct MergeTellState {
     /// shows open or in draft. A pull request never read from the forge
     /// does not count; it may not exist at all.
     pub has_open_sibling: bool,
-    /// Leftovers are currently recorded for the pull request.
-    pub has_leftovers: bool,
 }
 
 /// A merged pull request the Project's coordinator opened itself and has
@@ -1108,15 +1106,14 @@ impl Store {
         landed: bool,
     ) -> Result<MergeTellState> {
         self.read(|c| {
-            let (told, other, pre_feature, has_leftovers) = c
+            let (told, other, pre_feature) = c
                 .query_row(
                     "SELECT EXISTS (SELECT 1 FROM merge_tells
                         WHERE pull_request_id = ?1 AND task_id = ?2 AND landed = ?3),
                             (SELECT landed FROM merge_tells
                               WHERE pull_request_id = ?1 AND task_id = ?2 AND landed <> ?3
                               LIMIT 1),
-                            pr.pre_feature_merged,
-                            pr.leftovers IS NOT NULL AND pr.leftovers <> ''
+                            pr.pre_feature_merged
                      FROM pull_requests pr WHERE pr.id = ?1",
                     params![pr_id, task_id, landed as i64],
                     |r| {
@@ -1124,12 +1121,11 @@ impl Store {
                             r.get::<_, bool>(0)?,
                             r.get::<_, Option<i64>>(1)?,
                             r.get::<_, bool>(2)?,
-                            r.get::<_, bool>(3)?,
                         ))
                     },
                 )
                 .optional()?
-                .unwrap_or((false, None, false, false));
+                .unwrap_or((false, None, false));
             let has_open_sibling = c.query_row(
                 "SELECT EXISTS (SELECT 1 FROM task_pull_requests tp
                     JOIN pull_requests pr ON pr.url = tp.url
@@ -1143,7 +1139,6 @@ impl Store {
                 other: other.map(|v| v != 0),
                 pre_feature,
                 has_open_sibling,
-                has_leftovers,
             })
         })
     }
@@ -1186,6 +1181,48 @@ impl Store {
                 params![pr_id, now_rfc3339()],
             )?;
             Ok(())
+        })
+    }
+
+    /// Whether the coordinator was told that pull request `pr_id`'s
+    /// leftovers could not be told about (the `Unknown` give-up), so
+    /// the leftovers are never looked at again. Kept in
+    /// `host_unasked_tells` alongside host-unasked tellings: both
+    /// record that a check that could not be made was reported once
+    /// for this pull request, and neither is a merge telling.
+    pub fn leftovers_unknown_told(&self, pr_id: &str) -> Result<bool> {
+        self.read(|c| -> Result<bool> {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM host_unasked_tells WHERE pull_request_id = ?1)",
+                [pr_id],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+    }
+
+    /// Records that the coordinator was told pull request `pr_id`'s
+    /// leftovers could not be told about, so a restart does not look
+    /// at them again or report a second time.
+    pub fn mark_leftovers_unknown_told(&self, pr_id: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "INSERT OR IGNORE INTO host_unasked_tells (pull_request_id, told_at)
+                 VALUES (?1, ?2)",
+                params![pr_id, now_rfc3339()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Whether task `task_id` has landed (see [`TASK_LANDED`]).
+    pub fn task_landed(&self, task_id: &str) -> Result<bool> {
+        self.read(|c| {
+            Ok(c.query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM tasks WHERE id = ?1 AND {TASK_LANDED})"),
+                [task_id],
+                |r| r.get(0),
+            )?)
         })
     }
 
