@@ -715,7 +715,7 @@ impl GhForge {
     /// `None` on any failure, which keeps the ones recorded.
     async fn thread_resolution(&self, r: &PrRef, priority: bool) -> Option<Vec<ThreadResolved>> {
         let (owner, repo) = r.repo.split_once('/')?;
-        let query = "query($owner:String!,$repo:String!,$number:Int!){ repository(owner:$owner,name:$repo){ pullRequest(number:$number){ reviewThreads(first:100){ nodes { isResolved comments(first:1){ nodes { databaseId } } } } } } }";
+        let query = "query($owner:String!,$repo:String!,$number:Int!){ repository(owner:$owner,name:$repo){ pullRequest(number:$number){ reviewThreads(first:100){ nodes { isResolved comments(first:1){ nodes { id } } } } } } }";
         let args = [
             "api",
             "graphql",
@@ -976,7 +976,9 @@ pub fn parse_thread_resolution(out: &[u8]) -> Result<Vec<ThreadResolved>, ForgeE
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct GqlComment {
-        database_id: u64,
+        // The GraphQL node id: the same `id` the REST comment lists
+        // carry as `node_id`, which `conversation` keys threads by.
+        id: String,
     }
     let response: GqlResponse =
         serde_json::from_slice(out).map_err(|e| ForgeError::Parse(e.to_string()))?;
@@ -994,7 +996,7 @@ pub fn parse_thread_resolution(out: &[u8]) -> Result<Vec<ThreadResolved>, ForgeE
                 .into_iter()
                 .next()
                 .map(|c| ThreadResolved {
-                    thread_id: c.database_id.to_string(),
+                    thread_id: c.id,
                     resolved: th.is_resolved,
                 })
         })
@@ -1004,8 +1006,8 @@ pub fn parse_thread_resolution(out: &[u8]) -> Result<Vec<ThreadResolved>, ForgeE
 #[test]
 fn parses_thread_resolution_in_camel_case() {
     let out = br#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[
-        {"isResolved":true,"comments":{"nodes":[{"databaseId":101}]}},
-        {"isResolved":false,"comments":{"nodes":[{"databaseId":102}]}}
+        {"isResolved":true,"comments":{"nodes":[{"id":"RC_101"}]}},
+        {"isResolved":false,"comments":{"nodes":[{"id":"RC_102"}]}}
     ]}}}}}"#;
     assert_eq!(
         parse_thread_resolution(out).unwrap(),
