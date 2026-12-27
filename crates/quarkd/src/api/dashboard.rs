@@ -98,7 +98,17 @@ pub async fn patch(
         }
         None => project,
     };
-    let project = if input.merge_recheck.is_some() || input.merge_recheck_exempt.is_some() {
+    let project = if input.merge_cooldown_minutes.is_some()
+        || input.merge_cooldown_reviewer.is_some()
+    {
+        let update = UpdateProject {
+            merge_cooldown_minutes: input.merge_cooldown_minutes,
+            merge_cooldown_reviewer: input.merge_cooldown_reviewer,
+            ..Default::default()
+        };
+        let pid = id.clone();
+        db(&state, move |s| s.update_project(&pid, update)).await?
+    } else if input.merge_recheck.is_some() || input.merge_recheck_exempt.is_some() {
         let update = UpdateProject {
             merge_recheck: input.merge_recheck,
             merge_recheck_exempt: input.merge_recheck_exempt,
@@ -226,6 +236,8 @@ async fn read(state: &AppState, project: Project) -> Result<ProjectSettings, Api
     Ok(ProjectSettings {
         project_id: project.id,
         standing_approval: project.standing_approval,
+        merge_cooldown_minutes: project.merge_cooldown_minutes,
+        merge_cooldown_reviewer: project.merge_cooldown_reviewer,
         merge_recheck: project.merge_recheck,
         merge_recheck_exempt: project.merge_recheck_exempt,
         delivery: project.delivery.unwrap_or(DeliveryPolicy::Gated),

@@ -56,6 +56,10 @@ export interface MemorySummary { entries: number; proposals_to_review: number }
 export interface CompactionSettings { auto: boolean; at_percent: number }
 export interface ProjectSettings {
   project_id: string; standing_approval: boolean;
+  /** Minutes after leaving draft before standing approval may merge; absent or 0 is off. */
+  merge_cooldown_minutes?: number;
+  /** Login whose review or thumbs up on the current head ends the cooldown early. */
+  merge_cooldown_reviewer?: string | null;
   /** Absent from an older daemon: `always`. */
   merge_recheck?: MergeRecheck;
   /** Absent from an older daemon: `CHANGELOG.md`. */
@@ -74,7 +78,7 @@ export interface CloudAccountChoice { id: string; name: string; account: string;
 export interface ProjectCloudAccount { account: string | null; accounts: CloudAccountChoice[]; unavailable?: unknown; region?: string | null }
 export interface HoldoutChange { source: string; enabled: boolean }
 export interface UpdateProjectSettings {
-  standing_approval?: boolean; merge_recheck?: MergeRecheck; merge_recheck_exempt?: string[];
+  standing_approval?: boolean; merge_cooldown_minutes?: number; merge_cooldown_reviewer?: string | null; merge_recheck?: MergeRecheck; merge_recheck_exempt?: string[];
   holdout?: HoldoutChange[]; review_loop?: ReviewLoopSettings; revision?: string | null; compaction?: CompactionSettings;
 }
 

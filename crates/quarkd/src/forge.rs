@@ -72,6 +72,16 @@ impl PrRef {
     }
 }
 
+/// One reaction on a pull request, as the forge reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrReaction {
+    /// Forge login of whoever reacted.
+    pub user: String,
+    /// The reaction, e.g. `+1` for a thumbs up.
+    pub content: String,
+    pub created_at: Option<String>,
+}
+
 /// A pull request as the forge reports it now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForgePr {
@@ -97,6 +107,9 @@ pub struct ForgePr {
     /// Every comment, on the conversation and inline; `None` when they were
     /// not read, which keeps the ones recorded.
     pub comments: Option<Vec<PrComment>>,
+    /// Reactions on the pull request, read with its comments; `None`
+    /// when they were not read, which keeps the ones recorded.
+    pub reactions: Option<Vec<PrReaction>>,
     /// The repository's default branch, where a change has landed; `None`
     /// when it was not read, which keeps the one recorded.
     pub default_branch: Option<String>,
@@ -447,7 +460,7 @@ fn is_app_token_refusal(e: &ForgeError) -> bool {
 }
 
 /// Comments read for a pull request, with the `updatedAt` read with them.
-type CachedComments = (Option<String>, Vec<PrComment>);
+type CachedComments = (Option<String>, Vec<PrComment>, Vec<PrReaction>);
 
 /// GitHub through the `gh` CLI.
 #[derive(Debug, Clone)]
@@ -588,8 +601,13 @@ impl GhForge {
     /// Every comment on the pull request at `url`: its conversation
     /// comments and its inline review comments, through the REST API. The
     /// reviews are read too, to name each inline comment's review by the id
-    /// `gh pr view` gives it.
-    async fn comments(&self, url: &str, priority: bool) -> Result<Vec<PrComment>, ForgeError> {
+    /// `gh pr view` gives it. Reactions ride the same read: they cost no
+    /// extra request on a refresh whose `updatedAt` has not moved.
+    async fn comments(
+        &self,
+        url: &str,
+        priority: bool,
+    ) -> Result<(Vec<PrComment>, Vec<PrReaction>), ForgeError> {
         let r = PrRef::parse(url).ok_or_else(|| ForgeError::Parse(url.into()))?;
         let page = |path: String| {
             let host = r.host.clone();
@@ -614,7 +632,17 @@ impl GhForge {
         let issue = page(format!("{base}/issues/{}/comments?per_page=100", r.number)).await?;
         let inline = page(format!("{base}/pulls/{}/comments?per_page=100", r.number)).await?;
         let reviews = page(format!("{base}/pulls/{}/reviews?per_page=100", r.number)).await?;
-        parse_gh_comments(&issue, &inline, &reviews)
+        let comments = parse_gh_comments(&issue, &inline, &reviews)?;
+        // A failed reactions read keeps the comments: a thumbs up only
+        // ends a cooldown early, never holds anything up.
+        let reactions = match page(format!("{base}/issues/{}/reactions?per_page=100", r.number)).await {
+            Ok(out) => parse_gh_reactions(&out).unwrap_or_default(),
+            Err(e) => {
+                tracing::debug!(pr = url, error = %e, "pull request reactions not read");
+                Vec::new()
+            }
+        };
+        Ok((comments, reactions))
     }
 }
 
@@ -775,6 +803,26 @@ pub fn parse_gh_comments(
     Ok(out)
 }
 
+/// Parses `gh api .../issues/{n}/reactions` output.
+pub fn parse_gh_reactions(out: &[u8]) -> Result<Vec<PrReaction>, ForgeError> {
+    #[derive(Deserialize)]
+    struct RestReaction {
+        user: Option<GhLogin>,
+        content: String,
+        created_at: Option<String>,
+    }
+    let rows: Vec<RestReaction> = serde_json::from_slice(out)
+        .map_err(|e| ForgeError::Parse(e.to_string()))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| r.user.map(|u| PrReaction {
+            user: u.login,
+            content: r.content,
+            created_at: r.created_at,
+        }))
+        .collect())
+}
+
 impl GhForge {
     async fn pull_request_priority(
         &self,
@@ -808,23 +856,25 @@ impl GhForge {
                 .lock()
                 .unwrap()
                 .get(url)
-                .and_then(|(at, c)| match (at, &pr.updated_at) {
-                    (Some(at), Some(now)) if at == now => Some(c.clone()),
+                .and_then(|(at, c, r)| match (at, &pr.updated_at) {
+                    (Some(at), Some(now)) if at == now => Some((c.clone(), r.clone())),
                     _ => None,
                 });
-        if let Some(c) = cached {
+        if let Some((c, r)) = cached {
             pr.comments = Some(c);
+            pr.reactions = Some(r);
             return Ok(pr);
         }
         match self.comments(url, priority).await {
-            Ok(c) => {
+            Ok((c, r)) => {
                 if pr.updated_at.is_some() {
                     self.comments
                         .lock()
                         .unwrap()
-                        .insert(url.to_string(), (pr.updated_at.clone(), c.clone()));
+                        .insert(url.to_string(), (pr.updated_at.clone(), c.clone(), r.clone()));
                 }
                 pr.comments = Some(c);
+                pr.reactions = Some(r);
             }
             Err(e) => tracing::debug!(pr = url, error = %e, "pull request comments not read"),
         }
@@ -1577,6 +1627,7 @@ pub fn parse_gh_view(bytes: &[u8]) -> Result<ForgePr, ForgeError> {
         checks,
         reviews,
         comments: None,
+        reactions: None,
         default_branch: None,
     })
 }
@@ -1796,8 +1847,9 @@ mod tests {
         let gh = GhForge::new(script.display().to_string());
         // Eight open pull requests, read three times each (three 30 s
         // refreshes): before, 96 gh calls (24 pr views + 72 api reads);
-        // after, 48 (24 pr views + 24 api reads, comments only once).
-        // At 120 refreshes an hour that is 960 calls, not 3840.
+        // after, 56 (24 pr views + 32 api reads: the three comment lists
+        // and reactions, once each, not on every refresh).
+        // At 120 refreshes an hour that is 1120 calls, not 3840.
         for n in 1..=8 {
             let url = format!("https://github.com/a/b/pull/{n}");
             for _ in 0..3 {
@@ -1806,7 +1858,7 @@ mod tests {
         }
         let lines = sent(dir.path());
         assert_eq!(lines.iter().filter(|l| l.starts_with("pr ")).count(), 24);
-        assert_eq!(lines.iter().filter(|l| l.starts_with("api ")).count(), 24);
+        assert_eq!(lines.iter().filter(|l| l.starts_with("api ")).count(), 32);
     }
 
     #[cfg(unix)]

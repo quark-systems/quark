@@ -313,6 +313,11 @@ pub enum MergeWaitKind {
     Refused,
     /// GitHub is limiting requests, so nothing is tried until `until`.
     RateLimited,
+    /// The Project's cooldown after a pull request leaves draft (and
+    /// after any new head) has not run out yet, or a review comment on
+    /// the current head is still unanswered; nothing is tried until
+    /// `until`.
+    Cooldown,
 }
 
 /// Why automatic merging waits on a pull request, and since when.

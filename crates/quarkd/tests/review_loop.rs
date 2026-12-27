@@ -64,6 +64,7 @@ fn forge_pr(head: &str, state: PullRequestState) -> ForgePr {
         title: "Change".into(),
         body: String::new(),
         comments: None,
+        reactions: None,
         default_branch: None,
         author: Some("matt".into()),
         state,

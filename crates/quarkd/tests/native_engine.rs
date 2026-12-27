@@ -1084,6 +1084,7 @@ async fn standing_approval_merges_a_rebased_head_once_its_checks_pass() {
         title: "task t1".into(),
         body: String::new(),
         comments: None,
+        reactions: None,
         default_branch: None,
         author: None,
         state: PullRequestState::Open,
@@ -1893,6 +1894,7 @@ async fn a_pull_request_given_by_number_is_looked_up() {
             checks: vec![],
             reviews: vec![],
             comments: None,
+            reactions: None,
             default_branch: None,
         };
         forge.set(&url(n), pr);

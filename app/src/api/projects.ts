@@ -55,6 +55,10 @@ export interface Project {
   agent_config?: AgentConfig | null; dispatch_preset?: DispatchPreset | null; delivery?: DeliveryPolicy | null;
   /** PR center: merge this Project's green PRs without asking (the engine's yolo posture). */
   standing_approval?: boolean | null;
+  /** Minutes after leaving draft before standing approval may merge; absent or 0 is off. */
+  merge_cooldown_minutes?: number | null;
+  /** Login whose review or thumbs up on the current head ends the cooldown early. */
+  merge_cooldown_reviewer?: string | null;
   /** When a merge re-checks a finished PR whose base moved on; absent is `always`. */
   merge_recheck?: MergeRecheck | null;
   /** Files left out of the `same_files` comparison; absent is `CHANGELOG.md`. */

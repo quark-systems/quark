@@ -115,6 +115,8 @@ pub struct PrCenter {
     hold_report_after: Duration,
     /// When GitHub is limiting requests, for standing approval.
     limiting: Arc<dyn Fn() -> Option<std::time::Instant> + Send + Sync>,
+    /// Now, for the merge cooldown's expiry; the real clock unless set.
+    now: Arc<dyn Fn() -> time::OffsetDateTime + Send + Sync>,
 }
 
 /// How the leftovers of a merged pull request stand.
@@ -198,7 +200,14 @@ impl PrCenter {
             leftovers_unknown_reported: Mutex::default(),
             hold_report_after: HOLD_REPORT_AFTER,
             limiting: Arc::new(quark_gh::limiting_until),
+            now: Arc::new(time::OffsetDateTime::now_utc),
         }
+    }
+
+    /// The clock the merge cooldown reads (tests).
+    pub fn now_for_tests(mut self, now: impl Fn() -> time::OffsetDateTime + Send + Sync + 'static) -> Self {
+        self.now = Arc::new(now);
+        self
     }
 
     /// Report GitHub as limiting until the given instant (tests).
@@ -988,6 +997,13 @@ impl PrCenter {
                 self.clear_wait(&pr.id).await;
                 continue;
             }
+            // The merge cooldown: a pull request out of draft on one
+            // head for the Project's minutes, or an early answer from
+            // its named reviewer. A person's own merge click never
+            // goes through here, so it is not held.
+            if !self.cooldown_open(&owner).await {
+                continue;
+            }
             // An automatic merge waits while the worker still has a message
             // from the coordinator or a person unanswered, or local commits
             // past the head. A person's own Merge click never goes through
@@ -1322,6 +1338,134 @@ impl PrCenter {
             .ok()
             .and_then(Result::ok)
             .flatten()
+    /// Whether the merge cooldown lets `owner`'s automatic merge go
+    /// ahead. A cooldown wait is recorded (with `until`) while it
+    /// holds, and cleared once it passes or the named reviewer
+    /// answers early. An unanswered review comment on the current
+    /// head holds past the cooldown until the worker answers it (a
+    /// new push), the same reviews `tell_workers` already sends.
+    async fn cooldown_open(&self, owner: &PrOwner) -> bool {
+        let pr = &owner.pull_request;
+        let Some(head) = pr.head_sha.as_deref() else {
+            return true;
+        };
+        let store = self.store.clone();
+        let project_id = pr.project_id.clone();
+        let Ok(Ok(project)) = tokio::task::spawn_blocking(move || store.get_project(&project_id)).await
+        else {
+            return true;
+        };
+        let minutes = project.merge_cooldown_minutes;
+        if minutes == 0 {
+            if self.current_wait_kind(&pr.id).await == Some(MergeWaitKind::Cooldown) {
+                self.clear_wait(&pr.id).await;
+            }
+            return true;
+        }
+        let store = self.store.clone();
+        let id = pr.id.clone();
+        let Ok(Ok(Some(epoch))) =
+            tokio::task::spawn_blocking(move || store.merge_cooldown(&id)).await
+        else {
+            return true;
+        };
+        if epoch.head_sha.as_deref() != Some(head) {
+            return true;
+        }
+        use time::format_description::well_known::Rfc3339;
+        let Ok(since) = time::OffsetDateTime::parse(&epoch.since, &Rfc3339) else {
+            return true;
+        };
+        let until_dt = since + time::Duration::minutes(i64::from(minutes));
+        let until = until_dt.format(&Rfc3339).unwrap_or_default();
+        let clock = format!(
+            "{:02}:{:02}",
+            until_dt.hour(),
+            until_dt.minute()
+        );
+        let unanswered_review = pr.reviews.iter().any(|r| asks_worker(pr, r));
+        if unanswered_review {
+            self.set_wait(
+                &pr.id,
+                Some(head),
+                None,
+                MergeWaitKind::Cooldown,
+                "A review comment on this pull request is still unanswered. It merges once the worker answers, or you can merge by hand.",
+                Some(&until),
+            )
+            .await;
+            return false;
+        }
+        if self.cooldown_answered_early(&project.merge_cooldown_reviewer, pr, &since).await {
+            if self.current_wait_kind(&pr.id).await == Some(MergeWaitKind::Cooldown) {
+                self.clear_wait(&pr.id).await;
+            }
+            return true;
+        }
+        if (self.now)() >= until_dt {
+            if self.current_wait_kind(&pr.id).await == Some(MergeWaitKind::Cooldown) {
+                self.clear_wait(&pr.id).await;
+            }
+            return true;
+        }
+        self.set_wait(
+            &pr.id,
+            Some(head),
+            None,
+            MergeWaitKind::Cooldown,
+            &format!(
+                "Quark is waiting out the Project's {minutes}-minute cooldown before merging. It merges automatically at {clock}, or you can merge by hand."
+            ),
+            Some(&until),
+        )
+        .await;
+        false
+    }
+
+    /// Whether the Project's named reviewer has answered the current
+    /// head early: a review left on it, or a thumbs up given after
+    /// the cooldown began (the head has not moved since, so that is
+    /// after it was pushed). A silent reviewer never answers, and
+    /// never blocks beyond the cooldown itself.
+    async fn cooldown_answered_early(
+        &self,
+        reviewer: &Option<String>,
+        pr: &PullRequest,
+        since: &time::OffsetDateTime,
+    ) -> bool {
+        let Some(reviewer) = reviewer.as_deref() else {
+            return false;
+        };
+        let Some(head) = pr.head_sha.as_deref() else {
+            return false;
+        };
+        if pr.reviews.iter().any(|r| {
+            r.author.as_deref() == Some(reviewer)
+                && r.commit.as_deref() == Some(head)
+                && matches!(
+                    r.state,
+                    ReviewState::Approved
+                        | ReviewState::Commented if r.body.trim().is_empty()
+                )
+        }) {
+            return true;
+        }
+        use time::format_description::well_known::Rfc3339;
+        let store = self.store.clone();
+        let id = pr.id.clone();
+        let Ok(Ok(reactions)) = tokio::task::spawn_blocking(move || store.reactions_for(&id)).await
+        else {
+            return false;
+        };
+        reactions.iter().any(|r| {
+            r.user == reviewer
+                && r.content == "+1"
+                && r
+                    .created_at
+                    .as_deref()
+                    .and_then(|c| time::OffsetDateTime::parse(c, &Rfc3339).ok())
+                    .is_some_and(|at| at > *since)
+        })
     }
 
     /// Whether `owner`'s automatic merge may go ahead: nothing holds it.

@@ -555,6 +555,8 @@ impl Store {
                 delivery: input.delivery,
                 project_repo_path: None,
                 standing_approval: false,
+                merge_cooldown_minutes: 0,
+                merge_cooldown_reviewer: None,
                 merge_recheck: Default::default(),
                 merge_recheck_exempt: quark_systems::default_merge_recheck_exempt(),
                 merge_targets: Default::default(),
@@ -734,6 +736,26 @@ impl Store {
             }
             if let Some(on) = input.standing_approval {
                 project.standing_approval = on;
+            }
+            if let Some(minutes) = input.merge_cooldown_minutes {
+                if minutes > quark_systems::MAX_MERGE_COOLDOWN_MINUTES {
+                    return Err(StoreError::Invalid(format!(
+                        "merge_cooldown_minutes must be from 0 to {}",
+                        quark_systems::MAX_MERGE_COOLDOWN_MINUTES
+                    )));
+                }
+                project.merge_cooldown_minutes = minutes;
+            }
+            if let Some(reviewer) = input.merge_cooldown_reviewer {
+                let reviewer = reviewer.trim();
+                if reviewer.len() > 39 {
+                    return Err(StoreError::Invalid(
+                        "merge_cooldown_reviewer must be a GitHub login of at most 39 characters"
+                            .into(),
+                    ));
+                }
+                project.merge_cooldown_reviewer =
+                    (!reviewer.is_empty()).then(|| reviewer.to_string());
             }
             if let Some(mode) = input.merge_recheck {
                 project.merge_recheck = mode;
@@ -2417,6 +2439,10 @@ struct ProjectSpec {
     #[serde(default, skip_serializing_if = "is_default")]
     merge_targets: MergeTargets,
     #[serde(default, skip_serializing_if = "is_default")]
+    merge_cooldown_minutes: u32,
+    #[serde(default)]
+    merge_cooldown_reviewer: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
     merge_recheck: quark_systems::MergeRecheck,
     #[serde(
         default = "default_merge_recheck_exempt_spec",
@@ -2444,6 +2470,8 @@ fn spec_json(p: &Project) -> Result<String> {
         dispatch_preset: p.dispatch_preset,
         delivery: p.delivery,
         merge_targets: p.merge_targets.clone(),
+        merge_cooldown_minutes: p.merge_cooldown_minutes,
+        merge_cooldown_reviewer: p.merge_cooldown_reviewer.clone(),
         merge_recheck: p.merge_recheck,
         merge_recheck_exempt: p.merge_recheck_exempt.clone(),
     })?)
@@ -2498,6 +2526,8 @@ fn project_from_row(r: &Row) -> rusqlite::Result<Project> {
         merge_targets: spec.merge_targets,
         project_repo_path: r.get(9)?,
         standing_approval: r.get(10)?,
+        merge_cooldown_minutes: spec.merge_cooldown_minutes,
+        merge_cooldown_reviewer: spec.merge_cooldown_reviewer,
         merge_recheck: spec.merge_recheck,
         merge_recheck_exempt: spec.merge_recheck_exempt,
         archived_at: r.get(11)?,

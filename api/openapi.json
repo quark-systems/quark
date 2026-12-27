@@ -22368,7 +22368,8 @@
           "github_unavailable",
           "merge_error",
           "refused",
-          "rate_limited"
+          "rate_limited",
+          "cooldown"
         ]
       },
       "Mergeability": {
@@ -23686,6 +23687,19 @@
           "id": {
             "type": "string"
           },
+          "merge_cooldown_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Minutes after a pull request leaves draft, with its head\nunchanged, before standing approval may merge it. `0` (the\ndefault) turns the cooldown off.",
+            "minimum": 0
+          },
+          "merge_cooldown_reviewer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Forge login whose review or thumbs up on the current head ends\nthe cooldown early, e.g. `chatgpt-codex-connector`. `None`\nmeans no named reviewer: the cooldown always runs its course."
+          },
           "merge_recheck": {
             "$ref": "#/components/schemas/MergeRecheck",
             "description": "When a merge re-checks a finished pull request whose base has moved\non. `always` (the default) rebases and re-checks; `same_files`\nmerges on the checks the head already passed when main changed no\nfile the pull request changes."
@@ -24457,6 +24471,19 @@
           },
           "memory": {
             "$ref": "#/components/schemas/MemorySummary"
+          },
+          "merge_cooldown_minutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Minutes after leaving draft before standing approval may merge;\n`0` turns the cooldown off.",
+            "minimum": 0
+          },
+          "merge_cooldown_reviewer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Forge login whose review or thumbs up on the current head ends\nthe cooldown early; absent means no named reviewer."
           },
           "merge_recheck": {
             "$ref": "#/components/schemas/MergeRecheck",
@@ -29330,6 +29357,22 @@
             ],
             "description": "The colour that glyph is drawn in; an empty string clears it."
           },
+          "merge_cooldown_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Minutes after leaving draft before standing approval may merge;\n`0` turns the cooldown off. At most\n[`MAX_MERGE_COOLDOWN_MINUTES`].",
+            "minimum": 0
+          },
+          "merge_cooldown_reviewer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Forge login whose review or thumbs up on the current head ends\nthe cooldown early; an empty string clears it."
+          },
           "merge_recheck": {
             "oneOf": [
               {
@@ -29404,6 +29447,22 @@
               "$ref": "#/components/schemas/HoldoutChange"
             },
             "description": "Turn holdout tests on or off per source. Written to `project.yaml`\nin one commit on the Project repo's `main`; the engine takes the new\ngates on the daemon's next refresh."
+          },
+          "merge_cooldown_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Minutes after leaving draft before standing approval may merge;\n`0` turns the cooldown off. At most\n[`crate::MAX_MERGE_COOLDOWN_MINUTES`].",
+            "minimum": 0
+          },
+          "merge_cooldown_reviewer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Forge login whose review or thumbs up on the current head ends\nthe cooldown early; an empty string clears it."
           },
           "merge_recheck": {
             "oneOf": [

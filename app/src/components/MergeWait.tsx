@@ -49,6 +49,7 @@ const ROW_LEAD: Record<string, string> = {
   rate_limited: "Waiting: GitHub is limiting requests",
   refused: "Quark can't merge this by itself",
   merge_error: "Waiting: something went wrong",
+  cooldown: "Waiting: cooldown before merging",
 };
 
 /** The same wait, one truncated line in a pull request's row; full text on hover. */

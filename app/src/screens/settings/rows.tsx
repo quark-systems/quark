@@ -130,6 +130,7 @@ const PARTS: Record<string, (p: RowProps) => Parts> = {
   holdout: ({ ctx }) => ({ children: <Holdout ctx={ctx} /> }),
   "review-loop": ({ ctx }) => ({ children: <ReviewLoop ctx={ctx} /> }),
   "merge-when-green": ({ ctx }) => ({ control: <MergeWhenGreen project={ctx.project} /> }),
+  "merge-cooldown": ({ ctx }) => ({ children: <MergeCooldown ctx={ctx} /> }),
   "recheck-before-merge": ({ ctx }) => ({ children: <RecheckBeforeMerge ctx={ctx} /> }),
   "merge-targets": ({ ctx }) => ({ children: <MergeTargets project={ctx.project} /> }),
 
@@ -250,6 +251,53 @@ function MergeWhenGreen({ project }: { project: Project }) {
       <Toggle checked={on} disabled={busy} onCheckedChange={(next) => void set(next)} label="Merge pull requests when checks pass"
         testid="merge-when-green-toggle" />
     </span>
+  );
+}
+
+function MergeCooldown({ ctx }: { ctx: SettingsCtx }) {
+  const s = ctx.settings;
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const minutes = s?.merge_cooldown_minutes ?? ctx.project.merge_cooldown_minutes ?? 0;
+  const reviewer = s?.merge_cooldown_reviewer ?? ctx.project.merge_cooldown_reviewer ?? null;
+  const [mins, setMins] = useState(String(minutes));
+  const [who, setWho] = useState(reviewer ?? "");
+  useEffect(() => { setMins(String(minutes)); }, [minutes]);
+  useEffect(() => { setWho(reviewer ?? ""); }, [reviewer]);
+  if (!s) return <Loading />;
+  const parsed = Number(mins);
+  const valid = mins !== "" && Number.isInteger(parsed) && parsed >= 0 && parsed <= 120;
+  const changed = valid && (parsed !== minutes || who.trim() !== (reviewer ?? ""));
+  const save = async () => {
+    setBusy(true); setErr(null);
+    try {
+      ctx.setSettings(await api.updateProjectSettings(ctx.pid, {
+        merge_cooldown_minutes: parsed,
+        merge_cooldown_reviewer: who.trim() || null,
+      }));
+    } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
+  };
+  return (
+    <div className="flex flex-col gap-2" data-testid="merge-cooldown">
+      {err && <FormError>{err}</FormError>}
+      <div className="flex flex-wrap items-center gap-2 font-sans text-control text-fg">
+        <span>Wait</span>
+        <TextInput mono value={mins} inputMode="numeric" className="w-16" disabled={busy} invalid={!valid}
+          aria-label="Cooldown in minutes before automatic merging" data-testid="merge-cooldown-minutes"
+          onChange={(e) => setMins(e.target.value.trim())}
+          onKeyDown={(e) => { if (e.key === "Enter" && changed) void save(); }} />
+        <span>minutes after a pull request leaves draft before merging by itself (0 turns it off)</span>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 font-sans text-control text-fg">
+        <span>Reviewer whose answer ends the wait early (for example, chatgpt-codex-connector), or leave blank</span>
+        <TextInput value={who} disabled={busy} className="w-64"
+          aria-label="Reviewer who ends the cooldown early" data-testid="merge-cooldown-reviewer"
+          onChange={(e) => setWho(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter" && changed) void save(); }} />
+      </div>
+      {changed && <span><Button kind="primary" disabled={busy} onClick={() => void save()} data-testid="merge-cooldown-save">Save</Button></span>}
+      {!valid && <FormError>Use a whole number from 0 to 120.</FormError>}
+    </div>
   );
 }
 
