@@ -49,6 +49,14 @@ test("a tab left open across an update offers a reload, which keeps the draft an
   expect(loads).toBe(2);
 });
 
+test("a terminal whose code fails once opens by itself, without Retry", async ({ page }) => {
+  let asked = 0;
+  await page.route(XTERM, (r) => (asked++ === 0 ? r.fulfill({ status: 500 }) : r.fallback()));
+  await openWorker(page);
+  await expect.poll(terminalText(page)).toMatch(DRAWN);
+  await expect(page.getByTestId("terminal-failed")).toHaveCount(0);
+});
+
 test("a terminal whose code didn't load opens with Retry, and claims no update", async ({ page }) => {
   await page.route(XTERM, (r) => r.fulfill({ status: 500 }));
   await openWorker(page);
