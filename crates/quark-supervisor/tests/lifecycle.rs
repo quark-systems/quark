@@ -2061,7 +2061,7 @@ async fn a_status_file_cut_after_delivery_answers_from_the_new_contents() {
         quark_supervisor::SteerStatus::Delivered
     );
     // Cut in place (same file) to a short new line.
-    std::fs::write(&g.dir.join("status"), "working: after the cut\n").unwrap();
+    std::fs::write(g.dir.join("status"), "working: after the cut\n").unwrap();
     sup.tick().await.unwrap();
     assert_eq!(
         sup.task(&p, &t).unwrap().1.steers[0].status(),
@@ -2139,7 +2139,7 @@ async fn a_cut_host_status_file_before_the_steer_keeps_the_gap_guard() {
         "working: a long line that the poll before the cut consumes",
     );
     sup.tick().await.unwrap();
-    std::fs::write(&g.dir.join("status"), "working: after the cut\n").unwrap();
+    std::fs::write(g.dir.join("status"), "working: after the cut\n").unwrap();
     sup.tick().await.unwrap();
     sup.steer(&p, &t, "while busy").await.unwrap();
     sup.tick().await.unwrap();
