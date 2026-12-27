@@ -153,7 +153,9 @@ async fn main() {
                     }
                 };
             let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-            let answer = quark_relay::opencode_settle::cancel(&req, home.as_deref()).await;
+            let db = quark_transcript::opencode::db_from_env();
+            let answer =
+                quark_relay::opencode_settle::cancel(&req, db.as_deref(), home.as_deref()).await;
             println!("{}", serde_json::to_string(&answer).unwrap_or_default());
         }
         Some("worktree") => {

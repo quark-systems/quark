@@ -101,26 +101,45 @@ fn is_executable(path: &std::path::Path) -> bool {
     path.is_file()
 }
 
+/// Whether the parent has changed since it was recorded before the
+/// fork: if it has, the parent died between fork and `pre_exec`.
+/// Comparing with 1 would be wrong where Quark or the relay itself
+/// runs as process 1 of a container.
+fn parent_changed(recorded: i32, current: i32) -> bool {
+    recorded != current
+}
+
 /// Die with the parent: if this process is killed (SIGKILL, so no
 /// `kill_on_drop` runs), the kernel ends the child too, so a private
-/// `opencode serve` is never left running on the host.
+/// `opencode serve` is never left running. `recorded` is the
+/// parent's pid taken before the fork; if the child already has a
+/// different parent, the parent died in between and the child ends
+/// itself at once.
+///
+/// `PR_SET_PDEATHSIG` fires when the *thread* that set it ends, not
+/// the process, so the children are only ever spawned from threads
+/// that outlive the settle: tokio worker threads and the runtime's
+/// main thread, which live until the process ends. A child spawned
+/// from a short-lived thread would be killed when that thread
+/// ended, even though the settle was still running.
 #[cfg(target_os = "linux")]
-fn die_with_parent() -> std::io::Result<()> {
-    unsafe {
-        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-            return Err(std::io::Error::last_os_error());
+fn die_with_parent(recorded: i32) -> impl FnMut() -> std::io::Result<()> + Send + Sync {
+    move || {
+        unsafe {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if parent_changed(recorded, libc::getppid()) {
+                libc::raise(libc::SIGTERM);
+            }
         }
-        // The parent may have died between fork and here.
-        if libc::getppid() == 1 {
-            libc::raise(libc::SIGTERM);
-        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn die_with_parent() -> std::io::Result<()> {
-    Ok(())
+fn die_with_parent(_recorded: i32) -> impl FnMut() -> std::io::Result<()> + Send + Sync {
+    || Ok(())
 }
 
 /// This machine's last boot, in epoch milliseconds.
@@ -382,8 +401,9 @@ fn remembered_action(current: Option<&quark_harness::opencode::SessionModel>) ->
 /// Switch `session` back to `original` on a fresh private bare
 /// server, and verify the database shows the original afterwards.
 /// A fresh server resumes nothing, so the switch is safe however
-/// the previous server's run ended.
-async fn restore_model(
+/// the previous server's run ended. Public so a cancel on a worker
+/// host can restore a remembered original before a resume starts.
+pub async fn restore_original(
     db: &std::path::Path,
     session: &str,
     original: &quark_harness::opencode::SessionModel,
@@ -446,7 +466,7 @@ pub async fn settle_with_state(
         let current = quark_harness::opencode::session_model(db, session);
         match remembered_action(current.as_ref()) {
             RememberedAction::RestoreOnly => {
-                if restore_model(db, session, &original).await {
+                if restore_original(db, session, &original).await {
                     state.originals.remove(session);
                     return SettleOutcome::Settled;
                 }
@@ -562,7 +582,7 @@ pub async fn settle_with_state(
     // switch back there is safe however the run ended.
     let _ = api.interrupt(session).await;
     api.kill().await;
-    let restored = restore_model(db, session, &original).await;
+    let restored = restore_original(db, session, &original).await;
     if !restored {
         // Keep the original for a retry: the session may still be on
         // the dummy model, and reading it back as "original" would
@@ -609,8 +629,6 @@ async fn start_private_server(session: &str) -> Option<PrivateServer> {
     };
     let port = port.to_string();
     let settle_config = settle_config();
-    // `Command` borrows its program until `spawn`; leak the one
-    // allocation so the command outlives this statement.
     let mut child = {
         let args = ["serve", "--port", port.as_str(), "--hostname", "127.0.0.1"];
         let mut cmd = tokio::process::Command::new(&binary);
@@ -621,7 +639,7 @@ async fn start_private_server(session: &str) -> Option<PrivateServer> {
         cmd.kill_on_drop(true);
         #[cfg(unix)]
         unsafe {
-            cmd.pre_exec(die_with_parent);
+            cmd.pre_exec(die_with_parent(std::process::id() as i32));
         }
         cmd.spawn()
     }
@@ -690,7 +708,7 @@ impl CliApi {
             .kill_on_drop(true);
         #[cfg(unix)]
         unsafe {
-            cmd.pre_exec(die_with_parent);
+            cmd.pre_exec(die_with_parent(std::process::id() as i32));
         }
         for (k, v) in params {
             cmd.args(["--param", &format!("{k}={v}")]);
@@ -922,6 +940,15 @@ mod tests {
             .unwrap()
             .iter()
             .all(|c| !c.starts_with("interrupt:")));
+    }
+
+    #[test]
+    fn a_parent_whose_pid_is_one_is_not_taken_for_a_dead_parent() {
+        // Quark or the relay may itself be process 1: still alive.
+        assert!(!parent_changed(1, 1));
+        // A different parent means the recorded one died.
+        assert!(parent_changed(1, 2));
+        assert!(parent_changed(42, 1));
     }
 
     #[test]

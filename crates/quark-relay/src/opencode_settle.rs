@@ -12,18 +12,21 @@
 //! watches, and the settle interrupts its run, switches the model
 //! back and ends its server before releasing the lock.
 //!
-//! A settle holds a per-session lock directory under the host's home
-//! (`.quark/settle-locks/<session>.lock/`) for the whole run, so two
-//! settle processes cannot settle one session at once, and a resume
-//! can tell whether a settle still runs there after a lost link or a
-//! quarkd restart: the lock goes away when the process does (a lock
-//! whose process is gone is stale and is removed). The settle's
+//! A settle holds a `flock` on a per-session lock file under the
+//! host's home (`.quark/settle-locks/<session>.lock`) for the whole
+//! run, so two settle processes cannot settle one session at once,
+//! and a resume can tell whether a settle still runs there after a
+//! lost link or a quarkd restart: the kernel releases the lock when
+//! the process ends, however it ends. The lock file is never
+//! deleted, so two processes can never take each other's. The
+//! settle's
 //! remembered claims and original models live in
 //! `.quark/settle-state.json`, written atomically (temporary file,
 //! then rename) and merged under a short state lock, so a retry
 //! remembers what a previous attempt made even when that attempt was
 //! killed after switching the model.
 
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -42,8 +45,6 @@ pub const TIMEOUT: Duration = Duration::from_secs(240);
 pub const CANCEL_WAIT: Duration = Duration::from_secs(180);
 /// Longest to wait for another settle's lock before giving up.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
-/// A lock older than this (with no live process behind it) is stale.
-const LOCK_STALE: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -94,124 +95,101 @@ pub struct CancelAnswer {
     pub error: Option<String>,
 }
 
-fn locks_dir(home: Option<&Path>) -> Option<PathBuf> {
-    home.map(|h| h.join(".quark").join("settle-locks"))
-}
-
-fn lock_dir(home: Option<&Path>, session: &str) -> Option<PathBuf> {
-    locks_dir(home).map(|d| d.join(format!("{session}.lock")))
-}
-
 fn state_path(home: Option<&Path>) -> Option<PathBuf> {
     home.map(|h| h.join(".quark").join("settle-state.json"))
 }
 
-/// Whether `pid` still runs. `/proc` on Linux; without it, assume
-/// alive and let the age check decide.
-fn pid_alive(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        Path::new("/proc").join(pid.to_string()).exists()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        true
-    }
-}
+/// An exclusive `flock` on a file that is never deleted: the
+/// kernel releases it when the process ends, however it ends, so
+/// a killed settle leaves the session lockable at once. The
+/// descriptor is opened close-on-exec, so children of the settle
+/// (the private `opencode serve`) do not inherit it and hold the
+/// lock past their parent.
+struct FileLock(std::fs::File);
 
-/// A lock whose process is gone, or that is older than a settle
-/// could run, is stale and may be taken.
-fn lock_stale(dir: &Path) -> bool {
-    let Some(pid) = std::fs::read_to_string(dir.join("pid"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-    else {
-        return false;
-    };
-    if !pid_alive(pid) {
-        return true;
-    }
-    std::fs::metadata(dir)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age > LOCK_STALE)
-}
-
-/// The per-session lock, held by [`run`] for the whole settle and
-/// released when the process ends (normally, by dropping this; after
-/// a kill, by the stale check above).
-struct SessionLock {
-    dir: PathBuf,
-}
-
-impl Drop for SessionLock {
+impl Drop for FileLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // SAFETY: a plain flock on an fd this File owns.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
-fn acquire_lock(dir: &Path) -> Option<SessionLock> {
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent).ok()?;
+fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(path)
+}
+
+/// Take `path` exclusively, waiting up to `wait`. `None` when
+/// another process holds it for the whole wait; an error when the
+/// file cannot be opened at all.
+fn acquire_flock(path: &Path, wait: Duration) -> std::io::Result<Option<FileLock>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
-    let deadline = Instant::now() + LOCK_WAIT;
+    let file = open_lock_file(path)?;
+    let deadline = Instant::now() + wait;
     loop {
-        match std::fs::create_dir(dir) {
-            Ok(()) => {
-                let _ = std::fs::write(dir.join("pid"), std::process::id().to_string());
-                return Some(SessionLock {
-                    dir: dir.to_path_buf(),
-                });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if lock_stale(dir) {
-                    let _ = std::fs::remove_dir_all(dir);
-                    continue;
-                }
-                if Instant::now() >= deadline {
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(_) => return None,
+        // SAFETY: a plain flock on an fd this File owns.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(FileLock(file)));
         }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EWOULDBLOCK)
+            && std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN)
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
-/// Acquire the short lock serializing state-file reads and writes.
-fn with_state_lock<T>(home: Option<&Path>, f: impl FnOnce() -> T) -> T {
-    let Some(dir) = home.map(|h| h.join(".quark").join("settle-state.lock")) else {
+fn lock_file(home: Option<&Path>, session: &str) -> Option<PathBuf> {
+    home.map(|h| {
+        h.join(".quark")
+            .join("settle-locks")
+            .join(format!("{session}.lock"))
+    })
+}
+
+fn cancel_marker(home: Option<&Path>, session: &str) -> Option<PathBuf> {
+    home.map(|h| {
+        h.join(".quark")
+            .join("settle-locks")
+            .join(format!("{session}.cancel"))
+    })
+}
+
+/// Run `f` under the short lock serializing state-file reads and
+/// writes. An error means the lock could not be taken: the caller
+/// must not go on without it, since two writers could interleave.
+fn with_state_lock<T>(
+    home: Option<&Path>,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let Some(path) = home.map(|h| h.join(".quark").join("settle-state.lock")) else {
         return f();
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match std::fs::create_dir(&dir) {
-            Ok(()) => {
-                let _ = std::fs::write(dir.join("pid"), std::process::id().to_string());
-                let out = f();
-                let _ = std::fs::remove_dir_all(&dir);
-                return out;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if lock_stale(&dir) || Instant::now() >= deadline {
-                    let _ = std::fs::remove_dir_all(&dir);
-                    continue;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(_) => return f(),
-        }
-    }
+    let Some(_lock) = acquire_flock(&path, Duration::from_secs(10)).map_err(|e| e.to_string())?
+    else {
+        return Err("could not take the settle state lock".to_string());
+    };
+    f()
 }
 
-fn load_state(home: Option<&Path>) -> SettleState {
+fn load_state(home: Option<&Path>) -> Result<SettleState, String> {
     with_state_lock(home, || {
-        state_path(home)
+        Ok(state_path(home)
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+            .unwrap_or_default())
     })
 }
 
@@ -283,24 +261,27 @@ pub async fn run_with_timeout(
     }
     // Without a home there is no lock to hold: the settle runs
     // in memory only, as before.
-    let lock = match lock_dir(home, &req.session) {
-        Some(dir) => match acquire_lock(&dir) {
-            Some(lock) => Some(lock),
-            None => {
+    let _lock = match lock_file(home, &req.session) {
+        Some(path) => match acquire_flock(&path, LOCK_WAIT) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => {
                 return Answer::failed(
                     "another settle of this session is running, or its lock could not be taken",
                 )
             }
+            Err(e) => return Answer::failed(format!("could not take the settle lock: {e}")),
         },
         None => None,
     };
     let cancel = Arc::new(AtomicBool::new(false));
-    if let Some(lock) = &lock {
+    if let Some(marker) = cancel_marker(home, &req.session) {
+        // A marker left by an earlier cancel must not stop this
+        // settle: only the holder may clear it.
+        let _ = std::fs::remove_file(&marker);
         let cancel = cancel.clone();
-        let lock_dir = lock.dir.clone();
         tokio::spawn(async move {
             while !cancel.load(Ordering::SeqCst) {
-                if lock_dir.join("cancel").exists() {
+                if marker.exists() {
                     cancel.store(true, Ordering::SeqCst);
                     return;
                 }
@@ -315,7 +296,10 @@ pub async fn run_with_timeout(
             Some(SystemTime::UNIX_EPOCH + Duration::from_millis(ms as u64))
         }
     });
-    let mut state = load_state(home);
+    let mut state = match load_state(home) {
+        Ok(state) => state,
+        Err(e) => return Answer::failed(e),
+    };
     let session = req.session.clone();
     let mut persist = |state: &SettleState| save_session_state(home, &session, state);
     let outcome = match tokio::time::timeout(
@@ -351,9 +335,12 @@ pub async fn run_with_timeout(
 }
 
 /// Ask a running settle of `session` to stop cleanly and wait,
-/// bounded, until its lock is gone. No lock means no settle runs
-/// there, and the session is clear to resume.
-pub async fn cancel(req: &CancelRequest, home: Option<&Path>) -> CancelAnswer {
+/// bounded, until it has. Before answering `clear`, take the
+/// session lock (which proves no settle runs there) and restore a
+/// remembered original if the session was left on the dummy model
+/// by a killed settle: a resume must never start on the dummy
+/// model. If that restore fails, the answer is not clear.
+pub async fn cancel(req: &CancelRequest, db: Option<&Path>, home: Option<&Path>) -> CancelAnswer {
     if !well_formed_session_id(&req.session) {
         return CancelAnswer {
             cancelled: false,
@@ -361,53 +348,93 @@ pub async fn cancel(req: &CancelRequest, home: Option<&Path>) -> CancelAnswer {
             error: Some(format!("malformed OpenCode session id: {:?}", req.session)),
         };
     }
-    let Some(dir) = lock_dir(home, &req.session) else {
+    let Some(path) = lock_file(home, &req.session) else {
         return CancelAnswer {
             cancelled: false,
             clear: true,
             error: Some("no home to look for a settle lock in".to_string()),
         };
     };
-    if !dir.exists() {
-        return CancelAnswer {
-            cancelled: false,
-            clear: true,
-            error: None,
-        };
+    if let Some(marker) = cancel_marker(home, &req.session) {
+        if let Some(parent) = marker.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&marker, b"");
     }
-    if lock_stale(&dir) {
-        let _ = std::fs::remove_dir_all(&dir);
-        return CancelAnswer {
-            cancelled: false,
-            clear: true,
-            error: None,
-        };
-    }
-    let _ = std::fs::write(dir.join("cancel"), b"");
     let deadline = Instant::now() + CANCEL_WAIT;
-    while Instant::now() < deadline {
-        if !dir.exists() {
-            return CancelAnswer {
-                cancelled: true,
-                clear: true,
-                error: None,
-            };
+    loop {
+        match acquire_flock(&path, Duration::from_millis(200)) {
+            Ok(Some(_lock)) => {
+                // No settle holds the lock now. Restore a
+                // remembered original before saying clear.
+                let restored = restore_if_left_on_dummy(db, &req.session, home).await;
+                return match restored {
+                    Ok(()) => CancelAnswer {
+                        cancelled: true,
+                        clear: true,
+                        error: None,
+                    },
+                    Err(e) => CancelAnswer {
+                        cancelled: true,
+                        clear: false,
+                        error: Some(e),
+                    },
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return CancelAnswer {
+                        cancelled: true,
+                        clear: false,
+                        error: Some("the settle did not stop in time".to_string()),
+                    };
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(e) => {
+                return CancelAnswer {
+                    cancelled: true,
+                    clear: false,
+                    error: Some(format!("could not take the settle lock: {e}")),
+                }
+            }
         }
-        if lock_stale(&dir) {
-            let _ = std::fs::remove_dir_all(&dir);
-            return CancelAnswer {
-                cancelled: true,
-                clear: true,
-                error: None,
-            };
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    CancelAnswer {
-        cancelled: true,
-        clear: false,
-        error: Some("the settle did not stop in time".to_string()),
+}
+
+/// Restore a remembered original when `session` is still on the
+/// dummy model (a settle was killed after the switch). Ok when
+/// there is nothing to restore or the restore succeeded.
+async fn restore_if_left_on_dummy(
+    db: Option<&Path>,
+    session: &str,
+    home: Option<&Path>,
+) -> Result<(), String> {
+    let Some(db) = db else {
+        return Err("OpenCode's data folder is not known".to_string());
+    };
+    let current = quark_harness::opencode::session_model(db, session);
+    let Some(current) = current else {
+        return Err("the session's model could not be read".to_string());
+    };
+    if current.provider != quark_settle::DUMMY_PROVIDER {
+        return Ok(());
     }
+    let mut state = load_state(home)?;
+    let Some(original) = state.originals.get(session).cloned() else {
+        return Err(format!(
+            "session {session} is on the settle dummy model with no remembered original"
+        ));
+    };
+    // Restore on a fresh bare server, then drop the remembered
+    // original only once the database shows it back.
+    let restored = quark_settle::restore_original(db, session, &original).await;
+    if !restored {
+        return Err(format!("could not restore {session}'s model"));
+    }
+    state.originals.remove(session);
+    let _ = save_session_state(home, session, &state);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -564,21 +591,87 @@ mod tests {
     #[tokio::test]
     async fn cancel_with_no_lock_is_clear() {
         let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, model TEXT); \
+             INSERT INTO session_v2 VALUES ('ses_1', '{\"providerID\":\"fake\",\"id\":\"test\"}');",
+        )
+        .unwrap();
+        drop(con);
         let got = cancel(
             &CancelRequest {
                 session: "ses_1".into(),
             },
+            Some(&db),
             Some(dir.path()),
         )
         .await;
         assert_eq!(
             got,
             CancelAnswer {
-                cancelled: false,
+                cancelled: true,
                 clear: true,
                 error: None
             }
         );
+        // A second lock attempt right after is free: the first
+        // cancel released it, and the lock file is still there.
+        assert!(dir.path().join(".quark/settle-locks/ses_1.lock").exists());
+        assert!(acquire_flock(
+            &dir.path().join(".quark/settle-locks/ses_1.lock"),
+            Duration::from_millis(10)
+        )
+        .unwrap()
+        .is_some());
+    }
+
+    #[test]
+    fn a_held_flock_is_free_at_once_when_its_holder_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ses_1.lock");
+        let first = acquire_flock(&path, Duration::from_millis(10))
+            .unwrap()
+            .unwrap();
+        // A second holder waits and gives up while the first holds it.
+        assert!(acquire_flock(&path, Duration::from_millis(100))
+            .unwrap()
+            .is_none());
+        drop(first);
+        // The kernel released it: lockable at once, file still there.
+        assert!(acquire_flock(&path, Duration::from_millis(10))
+            .unwrap()
+            .is_some());
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn an_old_cancel_marker_does_not_cancel_a_new_settle() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_suspended INTEGER, time_busy INTEGER, model TEXT); \
+             INSERT INTO session_v2 VALUES ('ses_1', NULL, NULL, NULL);",
+        )
+        .unwrap();
+        drop(con);
+        let home = dir.path().join("home");
+        let marker = home.join(".quark/settle-locks/ses_1.cancel");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, b"").unwrap();
+        let got = run(
+            &Request {
+                session: "ses_1".into(),
+                claim_deadline_ms: Some(1_000),
+            },
+            Some(&db),
+            Some(&home),
+        )
+        .await;
+        // The marker was cleared when the settle took the lock, so
+        // the unmarked session is skipped, not cancelled.
+        assert_eq!(got.outcome, SettleOutcome::Skipped);
     }
 
     fn futures_lite_block_on<F: std::future::Future>(f: F) -> F::Output {

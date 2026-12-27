@@ -556,13 +556,23 @@ impl quark_supervisor::HostOpencodeSettle for RelayHostSettle {
         // cancel file and stops cleanly (interrupted, model
         // switched back, server ended) instead of running on.
         let mut settle_fut = Box::pin(place.opencode_settle(session, claim_deadline));
+        let mut cancelling = false;
         let result = loop {
             tokio::select! {
                 result = &mut settle_fut => break result,
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {
                     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                        let _ = place.opencode_settle_cancel(session).await;
-                        break settle_fut.await;
+                        // A cancel sent before the settle took its
+                        // lock is lost (the relay answers clear and
+                        // the settle then runs in full), so keep
+                        // sending until it has ended.
+                        if !cancelling {
+                            cancelling = true;
+                        }
+                        match place.opencode_settle_cancel(session, Duration::from_secs(30)).await {
+                            Ok(Some(true)) | Ok(None) => break settle_fut.await,
+                            _ => tokio::time::sleep(Duration::from_millis(1000)).await,
+                        }
                     }
                 }
             }
@@ -1097,8 +1107,12 @@ impl quark_supervisor::HostPlace for Place {
         ask_opencode_settle(self.exec.as_ref(), &self.relay, session, claim_deadline).await
     }
 
-    async fn opencode_settle_cancel(&self, session: &str) -> quark_core::Result<Option<bool>> {
-        ask_opencode_settle_cancel(self.exec.as_ref(), &self.relay, session).await
+    async fn opencode_settle_cancel(
+        &self,
+        session: &str,
+        within: std::time::Duration,
+    ) -> quark_core::Result<Option<bool>> {
+        ask_opencode_settle_cancel(self.exec.as_ref(), &self.relay, session, within).await
     }
 
     /// Asks the host's relay what `worktree` holds that is not pushed.
@@ -1231,6 +1245,7 @@ async fn ask_opencode_settle_cancel(
     exec: &dyn Exec,
     relay: &str,
     session: &str,
+    within: std::time::Duration,
 ) -> quark_core::Result<Option<bool>> {
     let req = quark_relay::opencode_settle::CancelRequest {
         session: session.to_string(),
@@ -1240,7 +1255,9 @@ async fn ask_opencode_settle_cancel(
         .run(
             &Cmd::new([relay, "opencode-settle-cancel"])
                 .stdin(body)
-                .timeout(quark_relay::opencode_settle::CANCEL_WAIT + Duration::from_secs(15)),
+                .timeout(
+                    within.min(quark_relay::opencode_settle::CANCEL_WAIT) + Duration::from_secs(15),
+                ),
         )
         .await?;
     if !out.success() && out.stderr_str().starts_with("usage: quark-relay") {
@@ -3187,6 +3204,7 @@ exit = "/exit"
             &ScriptedExec(answer(r#"{"cancelled":true,"clear":true}"#)),
             "/relay",
             "ses_1",
+            Duration::from_secs(30),
         )
         .await
         .unwrap();
@@ -3197,6 +3215,7 @@ exit = "/exit"
             )),
             "/relay",
             "ses_1",
+            Duration::from_secs(30),
         )
         .await;
         assert!(got.is_err(), "an uncleared settle is an error, not a clear");
@@ -3206,7 +3225,7 @@ exit = "/exit"
             stderr: b"usage: quark-relay serve | ...".to_vec(),
         }));
         assert_eq!(
-            ask_opencode_settle_cancel(&old, "/relay", "ses_1")
+            ask_opencode_settle_cancel(&old, "/relay", "ses_1", Duration::from_secs(30))
                 .await
                 .unwrap(),
             None

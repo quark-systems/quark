@@ -472,6 +472,15 @@ pub trait OpencodeSettle: Send + Sync {
         claim_deadline: Option<SystemTime>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> crate::opencode_settle::SettleOutcome;
+
+    /// Restore a remembered original if `session` was left on the
+    /// settle dummy model by a killed settle, before a resume
+    /// starts on it. Err when the session is on the dummy model
+    /// and no original is remembered: the resume must not run on
+    /// the dummy model.
+    async fn restore_if_dummy(&self, _session: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Settles one OpenCode session on a worker host, through its relay:
@@ -561,8 +570,38 @@ fn settle_retry_wait(attempts: u32) -> Duration {
 }
 
 /// The production [`OpencodeSettle`], over OpenCode's database.
+/// Its remembered claims and original models are kept in
+/// `state_file`, written atomically before a switch to the dummy
+/// model, so a killed settle is restored by the next one (the
+/// in-process state alone would be lost with the process).
 pub struct ProductionSettle {
     pub db: Option<PathBuf>,
+    pub state_file: Option<PathBuf>,
+}
+
+impl ProductionSettle {
+    fn load_state(&self) -> crate::opencode_settle::SettleState {
+        self.state_file
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_state(&self, state: &crate::opencode_settle::SettleState) {
+        let Some(path) = &self.state_file else {
+            return;
+        };
+        if let Ok(bytes) = serde_json::to_vec(state) {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -573,10 +612,51 @@ impl OpencodeSettle for ProductionSettle {
         claim_deadline: Option<SystemTime>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> crate::opencode_settle::SettleOutcome {
-        match &self.db {
-            Some(db) => crate::opencode_settle::settle(db, session, claim_deadline, cancel).await,
-            None => crate::opencode_settle::SettleOutcome::Skipped,
+        let Some(db) = &self.db else {
+            return crate::opencode_settle::SettleOutcome::Skipped;
+        };
+        let mut state = self.load_state();
+        let mut persist = |state: &crate::opencode_settle::SettleState| -> Result<(), String> {
+            self.save_state(state);
+            Ok(())
+        };
+        let outcome = crate::opencode_settle::settle_with_state(
+            db,
+            session,
+            claim_deadline,
+            cancel,
+            &mut state,
+            &mut persist,
+        )
+        .await;
+        self.save_state(&state);
+        outcome
+    }
+
+    async fn restore_if_dummy(&self, session: &str) -> Result<()> {
+        let Some(db) = &self.db else {
+            return Ok(());
+        };
+        let Some(current) = quark_harness::opencode::session_model(db, session) else {
+            return Ok(());
+        };
+        if current.provider != crate::opencode_settle::DUMMY_PROVIDER {
+            return Ok(());
         }
+        let mut state = self.load_state();
+        let Some(original) = state.originals.get(session).cloned() else {
+            return Err(CoreError::Backend(format!(
+                "session {session} is on the settle dummy model with no remembered original; refusing to resume on it"
+            )));
+        };
+        if !crate::opencode_settle::restore_original(db, session, &original).await {
+            return Err(CoreError::Backend(format!(
+                "could not restore {session}'s model before resuming"
+            )));
+        }
+        state.originals.remove(session);
+        self.save_state(&state);
+        Ok(())
     }
 }
 
@@ -1063,6 +1143,11 @@ impl Supervisor {
                 }
             }
         }
+        // One deadline for the whole wait: the host cancel and the
+        // local active check share it, so a slow host cannot hold
+        // a resume (and the tick that launched it) for twice the
+        // bound.
+        let deadline = Instant::now() + within;
         if let Some(host) = host {
             // A host settle may outlive the local attempt (a lost
             // link counts it over while the relay's process runs
@@ -1071,15 +1156,18 @@ impl Supervisor {
             // active check can say "nothing running".
             let place = self.hosts.as_ref().and_then(|hosts| hosts.connected(host));
             match place {
-                Some(place) => match place.opencode_settle_cancel(session).await {
-                    Ok(Some(true)) | Ok(None) => {}
-                    Ok(Some(false)) | Err(_) => {
-                        release_held(&self.settle_state, session);
-                        return Err(CoreError::Backend(format!(
-                            "settling {session} on {host} did not stop in time; refusing to resume beside it"
-                        )));
+                Some(place) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    match place.opencode_settle_cancel(session, remaining).await {
+                        Ok(Some(true)) | Ok(None) => {}
+                        Ok(Some(false)) | Err(_) => {
+                            release_held(&self.settle_state, session);
+                            return Err(CoreError::Backend(format!(
+                                "settling {session} on {host} did not stop in time; refusing to resume beside it"
+                            )));
+                        }
                     }
-                },
+                }
                 None => {
                     release_held(&self.settle_state, session);
                     return Err(CoreError::Backend(format!(
@@ -1088,7 +1176,6 @@ impl Supervisor {
                 }
             }
         }
-        let deadline = Instant::now() + within;
         while Instant::now() < deadline {
             if self
                 .settle_state
@@ -1813,18 +1900,13 @@ impl Supervisor {
                     session: session.clone(),
                     armed: true,
                 });
-                self.wait_or_cancel_settle_on(
-                    a.host.as_ref(),
-                    session,
-                    // A host settle is stopped by the relay, bounded
-                    // there; give it longer than a local one.
-                    if a.host.is_some() {
-                        Duration::from_secs(180)
-                    } else {
-                        Duration::from_secs(60)
-                    },
-                )
-                .await?;
+                self.wait_or_cancel_settle_on(a.host.as_ref(), session, Duration::from_secs(60))
+                    .await?;
+                if a.host.is_none() {
+                    if let Some(settle) = &self.settle {
+                        settle.restore_if_dummy(session).await?;
+                    }
+                }
             }
         }
         if resume && manifest.launch.session_id.is_some() && carried.is_none() {

@@ -369,7 +369,11 @@ impl HostPlace for LocalHost {
         Ok(None)
     }
 
-    async fn opencode_settle_cancel(&self, session: &str) -> quark_core::Result<Option<bool>> {
+    async fn opencode_settle_cancel(
+        &self,
+        session: &str,
+        _within: std::time::Duration,
+    ) -> quark_core::Result<Option<bool>> {
         self.cancelled.lock().unwrap().push(session.to_string());
         Ok(Some(true))
     }

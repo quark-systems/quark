@@ -343,6 +343,7 @@ async fn a_settle_killed_after_the_switch_is_restored_by_the_next_attempt() {
     wait_for_dummy(&db, "ses_relay_killed");
     proc.kill().unwrap();
     let _ = proc.wait();
+    assert_no_private_serve();
 
     // The original was saved before the switch.
     let saved: quark_settle::SettleState = serde_json::from_slice(
@@ -451,7 +452,117 @@ async fn a_cancel_stops_a_running_settle_cleanly() {
             variant: None,
         })
     );
-    assert!(!home
+    // The lock file stays (it is never deleted), but the flock
+    // is released, so a new settle can take it at once.
+    assert!(home
         .join(".quark/settle-locks/ses_relay_cancel.lock")
         .exists());
+}
+
+fn assert_no_private_serve() {
+    // A leftover private server means the parent-death signal did
+    // not fire. Ours is the only one with the settle-only dummy
+    // provider in its environment, so the user's own servers do
+    // not count. Give the signal a moment to land.
+    for _ in 0..30 {
+        let Ok(out) = std::process::Command::new("pgrep")
+            .args(["-f", "opencode serve"])
+            .output()
+        else {
+            return;
+        };
+        if out.status.success() {
+            let mut left = false;
+            for pid in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                if let Ok(env) = std::fs::read(format!("/proc/{pid}/environ")) {
+                    if env
+                        .windows(b"quark-settle".len())
+                        .any(|w| w == b"quark-settle")
+                    {
+                        left = true;
+                    }
+                }
+            }
+            if !left {
+                return;
+            }
+        } else {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("a private opencode serve is still running");
+}
+
+#[tokio::test]
+#[ignore = "needs opencode 2.6.7 on PATH; uses only a temporary home"]
+async fn a_cancel_after_a_killed_settle_restores_the_model() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let port = fake_provider(hits).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cfg_dir = home.join(".config/opencode");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("opencode.json"),
+        format!(
+            r#"{{"providers":{{"fake":{{"name":"Fake","package":"@ai-sdk/openai-compatible","settings":{{"baseURL":"http://127.0.0.1:{port}/v1","apiKey":"test"}},"models":{{"test":{{"name":"test","limit":{{"context":100000,"output":1000}}}}}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let env = env_for(&home);
+    let (mut child, _password, db) =
+        marked_session(&env, 19_001, "ses_relay_cancel_after_kill").await;
+    child.kill().unwrap();
+    let _ = child.wait();
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_quark-relay"));
+    cmd.args(["opencode-settle"]).envs(&env);
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+    let mut proc = cmd.spawn().unwrap();
+    use std::io::Write;
+    let deadline = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    proc.stdin
+        .take()
+        .unwrap()
+        .write_all(
+            format!(
+                r#"{{"session":"ses_relay_cancel_after_kill","claim_deadline_ms":{deadline}}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    wait_for_dummy(&db, "ses_relay_cancel_after_kill");
+    proc.kill().unwrap();
+    let _ = proc.wait();
+    assert_no_private_serve();
+
+    // No settle runs now, but the session is on the dummy model:
+    // cancel must restore the remembered original, not say clear.
+    let out = relay_cmd(
+        &env,
+        &["opencode-settle-cancel"],
+        r#"{"session":"ses_relay_cancel_after_kill"}"#,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let answer: quark_relay::opencode_settle::CancelAnswer =
+        serde_json::from_slice(&out.stdout).unwrap();
+    assert!(answer.clear, "{answer:?}");
+    assert_eq!(
+        quark_harness::opencode::session_model(&db, "ses_relay_cancel_after_kill"),
+        Some(quark_harness::opencode::SessionModel {
+            provider: "fake".into(),
+            id: "test".into(),
+            variant: None,
+        })
+    );
 }

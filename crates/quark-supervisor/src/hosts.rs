@@ -167,7 +167,11 @@ pub trait HostPlace: Send + Sync {
     /// the session runs there any more, `Some(false)` when it did
     /// not stop in time, `None` when the relay is too old to know
     /// the request (it never ran a settle, so nothing waits).
-    async fn opencode_settle_cancel(&self, _session: &str) -> Result<Option<bool>> {
+    async fn opencode_settle_cancel(
+        &self,
+        _session: &str,
+        _within: std::time::Duration,
+    ) -> Result<Option<bool>> {
         Ok(None)
     }
 
