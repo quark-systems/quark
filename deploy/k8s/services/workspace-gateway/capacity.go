@@ -225,8 +225,8 @@ func emptyWorker(w *ateapi.Worker, actors []*ateapi.Actor) bool {
 			return false
 		}
 		// Asleep with its snapshot still on the node: its upload may not be done, and until then the node has the only
-		// copy. A crashed actor only remembers its node; it goes back to a snapshot in object storage.
-		if st.GetAssignedNode() == w.GetNodeName() && st.GetState() != ateapi.ActorState_ACTOR_STATE_CRASHED {
+		// copy. A crashed actor only remembers its node, unless its last save is still being uploaded from there.
+		if st.GetAssignedNode() == w.GetNodeName() && (st.GetState() != ateapi.ActorState_ACTOR_STATE_CRASHED || savePending(a)) {
 			return false
 		}
 	}

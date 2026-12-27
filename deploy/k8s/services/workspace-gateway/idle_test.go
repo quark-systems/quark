@@ -28,8 +28,11 @@ type fakeIdleActors struct {
 	act       quarkActivity
 	probeErr  error
 	resumeErr error
-	sigterm   time.Time // GET /eviction; not recorded in calls (every RUNNING check makes it)
-	calls     []string
+	// suspendErr fails Suspend, leaving the actor in suspendLeaves (unless unspecified).
+	suspendErr    error
+	suspendLeaves ateapi.ActorState
+	sigterm       time.Time // GET /eviction; not recorded in calls (every RUNNING check makes it)
+	calls         []string
 }
 
 func (f *fakeIdleActors) rec(c string) {
@@ -40,8 +43,18 @@ func (f *fakeIdleActors) rec(c string) {
 func (f *fakeIdleActors) ActorState(context.Context, actorRef) (ateapi.ActorState, error) {
 	return f.state, nil
 }
-func (f *fakeIdleActors) Suspend(context.Context, actorRef) error { f.rec("suspend"); return nil }
-func (f *fakeIdleActors) Resume(context.Context, actorRef) error  { f.rec("resume"); return f.resumeErr }
+func (f *fakeIdleActors) Suspend(context.Context, actorRef) error {
+	f.rec("suspend")
+	if f.suspendErr != nil && f.suspendLeaves != ateapi.ActorState_ACTOR_STATE_UNSPECIFIED {
+		f.state = f.suspendLeaves
+	}
+	return f.suspendErr
+}
+func (f *fakeIdleActors) FinishSuspend(context.Context, actorRef) error {
+	f.rec("finish-suspend")
+	return nil
+}
+func (f *fakeIdleActors) Resume(context.Context, actorRef) error { f.rec("resume"); return f.resumeErr }
 func (f *fakeIdleActors) Eviction(context.Context, actorRef) (time.Time, error) {
 	return f.sigterm, nil
 }
@@ -501,6 +514,37 @@ func TestDDBIdleStore(t *testing.T) {
 	if str(u.Key, "pk") != idleLeaseKey || aws.ToString(u.UpdateExpression) != "SET #e = :zero" ||
 		aws.ToString(u.ConditionExpression) != "#h = :me" || str(u.ExpressionAttributeValues, ":me") != "gw-1" {
 		t.Fatalf("release %+v", u)
+	}
+}
+
+// A suspend left part-way is finished by later ticks, which don't know what it was for: its wake is recorded at once.
+func TestASuspendLeftPartWayKeepsItsWake(t *testing.T) {
+	next := idleNow.Add(2 * time.Hour)
+	quiet := quarkActivity{LastActivity: ago(45 * time.Minute).Unix(), NextScheduled: next.Unix()}
+	busy := quarkActivity{LastActivity: ago(time.Minute).Unix(), Busy: true}
+	suspending, running := ateapi.ActorState_ACTOR_STATE_SUSPENDING, ateapi.ActorState_ACTOR_STATE_RUNNING
+	for _, tc := range []struct {
+		name    string
+		act     quarkActivity
+		sigterm time.Time
+		leaves  ateapi.ActorState
+		store   []string
+		wake    time.Time
+	}{
+		{"idle", quiet, time.Time{}, suspending, []string{"suspended"}, next},
+		{"idle, never began", quiet, time.Time{}, running, nil, time.Time{}},
+		{"eviction", quiet, ago(time.Minute), suspending, []string{"evicted"}, next},
+		{"eviction mid-run: back at once", busy, ago(time.Minute), suspending, []string{"evicted"}, idleNow},
+		{"eviction, never began: tried again", busy, ago(time.Minute), running, nil, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, ac, st, _ := idleSetup(idleWorkspace{AwakeSince: ago(time.Hour)}, running, tc.act, nil)
+			ac.sigterm, ac.suspendErr, ac.suspendLeaves = tc.sigterm, status.Error(codes.DeadlineExceeded, "uploading"), tc.leaves
+			c.tick(context.Background())
+			if !slices.Equal(st.calls, tc.store) || !st.wake.Equal(tc.wake) {
+				t.Errorf("store %v, wake %v; want %v, %v", st.calls, st.wake, tc.store, tc.wake)
+			}
+		})
 	}
 }
 

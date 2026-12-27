@@ -199,7 +199,15 @@ browser ─▶ Envoy Gateway `edge` ─▶ oauth2-proxy (SSO) ─▶ workspace-g
   if the pool is full, `idle_wake_at` retries it like a scheduled wake, for an hour. One that wasn't stays suspended
   until the user comes back, or wakes for its next scheduled task. Logged as `evict-suspend`. Images 0.3.0 and older
   answer 404 (their PID1 is the old app server, which exits on SIGTERM). On shutdown the controller expires its lease, so the
-  other replica takes over at its next tick instead of after 12 min.
+  other replica takes over at its next tick instead of after 14 min.
+* **Saves that fail part-way** (`provision.go` `saveActor`). Substrate ends every call after 10 minutes, and that is
+  compiled in. A synchronous suspend must fit the checkpoint and its whole upload in it, which a 24 GiB worker host does
+  not. So worker hosts are suspended with `DURABILITY_MODE_ASYNCHRONOUS`: the call ends once the checkpoint is on the node,
+  and atelet uploads it from there, trying again until it is in S3. An actor left `SUSPENDING` still has its finished
+  checkpoint on the node; suspending it again records that one rather than take another. The gateway does so within the
+  suspend, at the actor's next wake or upgrade, and at each idle tick (cores and workspaces). Until the upload is done the
+  node has the only copy: the autoscaler keeps that worker, `POST …/revert` and `DELETE` answer 409, and a crashed worker host waits up
+  to 30 minutes for it before it goes back to the snapshot before.
 * The gateway serves `/quark8s/healthz` directly and accepts `/_gateway/healthz` for older probe manifests.
 * **quark8s pages live under `/quark8s/`** and share the theme in `ui.go`. Old `/quark8s/` links redirect to their
   new paths with their query strings. Forms preserve their method and body through a 308 redirect.
