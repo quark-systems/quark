@@ -136,7 +136,7 @@ impl Steer {
         // delivery, or the file could not be read) the sequence guard
         // above is all there is.
         if let (Some(mark), Some(file)) = (&self.delivered_mark, file) {
-            if mark.identity == file.identity && file.len <= mark.len {
+            if mark.identity == file.identity && file.epoch == mark.epoch && file.len <= mark.len {
                 return;
             }
         }

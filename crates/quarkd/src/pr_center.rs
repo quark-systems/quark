@@ -93,6 +93,9 @@ pub struct PrCenter {
     forge: Arc<dyn Forge>,
     /// Standing approval's tries, by `(pull request id, head sha)`.
     attempted: Mutex<HashMap<(String, String), Attempt>>,
+    /// A last-try wait a temporary hold overwrote, by `(pull request id,
+    /// head sha)`, restored when the hold clears so the reason survives.
+    preserved_waits: Mutex<HashMap<(String, String), (MergeWaitKind, String)>>,
     /// [`RETRY_AFTER`], unless set otherwise.
     retry_after: Duration,
     /// `(pull request id, head sha, problem)` its worker was told of.
@@ -186,6 +189,7 @@ impl PrCenter {
             engine,
             forge,
             attempted: Mutex::default(),
+            preserved_waits: Mutex::default(),
             retry_after: RETRY_AFTER,
             flagged: Mutex::default(),
             mentioned_uncommitted: Mutex::default(),
@@ -898,8 +902,21 @@ impl PrCenter {
     }
 
     async fn standing_approval(&self) {
+        // While GitHub is limiting, the syncs above fail and mark these
+        // pull requests with a sync error: use the display-only list that
+        // includes them, so the rate-limit wait is shown (and existing
+        // waits are not swept) instead of the ready list that excludes
+        // them. Nothing merges on this pass either way.
+        let limiting = (self.limiting)().is_some();
         let store = self.store.clone();
-        let ready = match tokio::task::spawn_blocking(move || store.standing_approval_ready()).await
+        let ready = match tokio::task::spawn_blocking(move || {
+            if limiting {
+                store.standing_approval_waiting()
+            } else {
+                store.standing_approval_ready()
+            }
+        })
+        .await
         {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
@@ -1009,6 +1026,8 @@ impl PrCenter {
                 );
                 (tries, main_failing)
             };
+            // A new try supersedes any last-try reason a hold preserved.
+            self.preserved_waits.lock().unwrap().remove(&key);
             // A repeat of a head refused only because its base branch
             // was failing asks only how the base stands, and runs the
             // merge only when the base is no longer failing or a person
@@ -1268,6 +1287,43 @@ impl PrCenter {
     /// The wait is recorded on the pull request, with when it started,
     /// so the app can show it and a restart neither loses it nor
     /// reports it again.
+    /// Keep a last-try wait a hold is about to overwrite, so it can be
+    /// restored when the hold clears. A hold wait already showing is
+    /// left alone, so a kept reason is not replaced by the hold's.
+    async fn preserve_last_try(&self, id: &str, head: Option<&str>) {
+        let Some(wait) = self.current_wait(id).await else {
+            return;
+        };
+        if matches!(
+            wait.kind,
+            MergeWaitKind::UnansweredMessage
+                | MergeWaitKind::UnpushedCommits
+                | MergeWaitKind::CheckUnknown
+                | MergeWaitKind::HostUnasked
+        ) {
+            return;
+        }
+        if let Some(head) = head {
+            self.preserved_waits
+                .lock()
+                .unwrap()
+                .insert((id.to_string(), head.to_string()), (wait.kind, wait.text));
+        }
+    }
+
+    async fn restore_preserved(&self, id: &str, head: Option<&str>) {
+        let Some(head) = head else { return };
+        let Some((kind, text)) = self
+            .preserved_waits
+            .lock()
+            .unwrap()
+            .remove(&(id.to_string(), head.to_string()))
+        else {
+            return;
+        };
+        self.set_wait(id, Some(head), None, kind, &text, None).await;
+    }
+
     async fn holds_merge(&self, owner: &PrOwner) -> bool {
         let pr = &owner.pull_request;
         let found = self.merge_holds(owner).await;
@@ -1277,7 +1333,10 @@ impl PrCenter {
         if found.blocking.is_empty() && !found.host_unasked {
             // Only a hold wait goes: a last-try wait stays until a
             // merge, a new head, or a later try that ends differently.
+            // One a hold overwrote is restored here; its head has not
+            // been tried again (the attempt record still says so).
             self.clear_hold_wait(&pr.id).await;
+            self.restore_preserved(&pr.id, pr.head_sha.as_deref()).await;
             // Messages the worker can no longer answer do not hold, but
             // the coordinator hears of them once per head.
             if !found.unanswerable.is_empty() {
@@ -1303,6 +1362,7 @@ impl PrCenter {
                 return true;
             }
             let text = "The worker host could not be asked whether the worker has unpushed commits. Quark will ask again, or you can merge by hand.";
+            self.preserve_last_try(&pr.id, pr.head_sha.as_deref()).await;
             let Some((wait, reported)) = self
                 .set_wait(
                     &pr.id,
@@ -1350,6 +1410,7 @@ impl PrCenter {
             return true;
         }
         let (kind, text) = hold_wait(&found);
+        self.preserve_last_try(&pr.id, pr.head_sha.as_deref()).await;
         let Some((wait, reported)) = self
             .set_wait(&pr.id, pr.head_sha.as_deref(), None, kind, &text, None)
             .await

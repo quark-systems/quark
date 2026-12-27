@@ -415,6 +415,12 @@ pub struct StatusFile {
     path: PathBuf,
     who: WorkerIdentity,
     offset: u64,
+    /// Cuts in place seen so far: each time a read starts below the
+    /// cursor, the file was shortened and its next lines are new.
+    epoch: u64,
+    /// The length of a cut a delivery mark already adopted, so the
+    /// next read does not count that same cut again.
+    pending_cut_len: Option<u64>,
     repo: Option<String>,
 }
 
@@ -425,6 +431,8 @@ impl StatusFile {
             path: path.into(),
             who: who.via_file(),
             offset: 0,
+            epoch: 0,
+            pending_cut_len: None,
             repo: None,
         }
     }
@@ -452,13 +460,28 @@ impl StatusFile {
     }
 
     /// The file as it stands now: identity and length. `None` when it is
-    /// missing or its identity cannot be read.
-    pub fn mark(&self) -> Option<StatusMark> {
+    /// missing or its identity cannot be read. A file shorter than the
+    /// cursor was cut before this mark: adopt the cut here, so the
+    /// mark guards the cut file's lines and the next read does not
+    /// count the same cut again.
+    pub fn mark(&mut self) -> Option<StatusMark> {
         let md = std::fs::metadata(&self.path).ok()?;
+        if md.len() < self.offset {
+            self.epoch += 1;
+            self.pending_cut_len = Some(md.len());
+        }
         Some(StatusMark {
             identity: identity_of(&md)?,
             len: md.len(),
+            epoch: self.epoch,
         })
+    }
+
+    /// Records that a delivery mark on a file read elsewhere adopted a
+    /// cut at `len`, so the next read does not count that same cut.
+    pub fn adopt_cut(&mut self, len: u64) {
+        self.epoch += 1;
+        self.pending_cut_len = Some(len);
     }
 
     /// The file's path, as the worker writes it.
@@ -476,6 +499,20 @@ impl StatusFile {
         (start, bytes, identity): (u64, Vec<u8>, Option<String>),
         recorder: &Recorder,
     ) -> Result<Polled> {
+        // Reading from below the cursor means the file was cut in place:
+        // the lines that follow belong to a new epoch, not to the old
+        // contents a delivery mark may still name by length. A cut a
+        // delivery mark already adopted is not counted again, unless
+        // the file was cut again below that length.
+        if start < self.offset {
+            if self
+                .pending_cut_len
+                .is_none_or(|len| start + (bytes.len() as u64) < len)
+            {
+                self.epoch += 1;
+            }
+            self.pending_cut_len = None;
+        }
         self.offset = start;
         let mut polled = Polled::default();
         let mut at = start;
@@ -495,6 +532,7 @@ impl StatusFile {
                         envelope.file = Some(StatusMark {
                             identity: identity.clone(),
                             len: at + end as u64 + 1,
+                            epoch: self.epoch,
                         });
                     }
                     match recorder.receive_as(id, envelope).await {

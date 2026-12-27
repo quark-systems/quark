@@ -389,6 +389,7 @@ pub fn wire(
     dir: &Path,
     env: &BTreeMap<String, String>,
     inherited: &BTreeSet<String>,
+    on_host: bool,
 ) -> Option<Result<Wiring, String>> {
     m.hooks.as_ref().filter(|h| h.install == OPENCODE)?;
     let taken = |name: &str| {
@@ -404,10 +405,16 @@ pub fn wire(
         files.push((file.clone(), config(dir, FILE_ENV)));
         (FILE_ENV, file.to_string_lossy().into_owned())
     } else {
+        // The variables live where the worker starts: on a worker host,
+        // restarting Quark on its own machine changes nothing there.
+        let fix = if on_host {
+            "Unset one of them in the worker host's session environment, then start the worker again."
+        } else {
+            "Unset one of them in the environment Quark runs in, restart Quark, then start the worker again."
+        };
         return Some(Err(format!(
             "Both {CONTENT_ENV} and {FILE_ENV} are set, so this worker has no Quark tools or \
-             turn signals. Quark may not notice when it is busy or done. Unset one of them in \
-             the environment Quark runs in, restart Quark, then start the worker again."
+             turn signals. Quark may not notice when it is busy or done. {fix}"
         )));
     };
     Some(Ok(Wiring {
@@ -446,11 +453,19 @@ mod tests {
     const DIR: &str = "/state/p/t1/g1/tools";
 
     fn wired(env: &[(&str, &str)], inherited: &[&str]) -> Result<Wiring, String> {
+        wired_on_host(env, inherited, false)
+    }
+
+    fn wired_on_host(
+        env: &[(&str, &str)],
+        inherited: &[&str],
+        on_host: bool,
+    ) -> Result<Wiring, String> {
         let reg = ManifestRegistry::builtin();
         let env = env.iter().map(|(k, v)| (k.to_string(), v.to_string()));
         let inherited = inherited.iter().map(|k| k.to_string()).collect();
         let m = reg.get("opencode").unwrap();
-        wire(m, Path::new(DIR), &env.collect(), &inherited).expect("OpenCode is wired")
+        wire(m, Path::new(DIR), &env.collect(), &inherited, on_host).expect("OpenCode is wired")
     }
 
     fn check_config(text: &str) {
@@ -656,6 +671,7 @@ mod tests {
     }
 
     #[test]
+
     fn suspended_mark_and_activity_read_the_session_row() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("opencode.db");
@@ -689,7 +705,19 @@ mod tests {
                 messages: 1,
             })
         );
-        assert_eq!(session_activity(&db, "ses_absent"), None);
+            assert_eq!(session_activity(&db, "ses_absent"), None);
+    }
+
+    #[test]
+    fn both_variables_set_points_at_where_the_worker_starts() {
+        let local = wired(&[], &[CONTENT_ENV, FILE_ENV]).unwrap_err();
+        assert!(local.contains("restart Quark"), "{local}");
+        let hosted = wired_on_host(&[], &[CONTENT_ENV, FILE_ENV], true).unwrap_err();
+        assert!(
+            hosted.contains("worker host's session environment"),
+            "{hosted}"
+        );
+        assert!(!hosted.contains("restart Quark"), "{hosted}");
     }
 
     #[test]
@@ -697,7 +725,7 @@ mod tests {
         let reg = ManifestRegistry::builtin();
         for m in crate::builtin().iter().filter(|m| m.id != "opencode") {
             let m = reg.get(&m.id).unwrap();
-            let got = wire(m, Path::new(DIR), &BTreeMap::new(), &BTreeSet::new());
+            let got = wire(m, Path::new(DIR), &BTreeMap::new(), &BTreeSet::new(), false);
             assert!(got.is_none(), "{}", m.id);
         }
     }

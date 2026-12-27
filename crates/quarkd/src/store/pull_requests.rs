@@ -1388,19 +1388,35 @@ impl Store {
     /// holding them. A cancelled task's pull request waits for a person:
     /// the cancel said stop, so only someone choosing to merge lands it.
     pub fn standing_approval_ready(&self) -> Result<Vec<PrOwner>> {
+        self.standing_approval_list(false)
+    }
+
+    /// Like [`Self::standing_approval_ready`] but including pull requests
+    /// whose last read failed: while GitHub is limiting, those reads fail
+    /// with a sync error, and the rate-limit wait must still be shown for
+    /// them. Callers use this only to display a wait, never to merge.
+    pub fn standing_approval_waiting(&self) -> Result<Vec<PrOwner>> {
+        self.standing_approval_list(true)
+    }
+
+    fn standing_approval_list(&self, include_sync_error: bool) -> Result<Vec<PrOwner>> {
+        let sync_error = if include_sync_error {
+            ""
+        } else {
+            "AND pr.sync_error IS NULL "
+        };
         let ids: Vec<String> = self.read(|c| {
-            let mut stmt = c.prepare(concat!(
+            let mut stmt = c.prepare(&format!(
                 "SELECT pr.id FROM pull_requests pr JOIN projects p ON p.id = pr.project_id
                  WHERE p.standing_approval = 1 AND pr.state = 'open'
                    AND pr.mergeable = 'mergeable' AND pr.checks_state = 'passing'
                    AND pr.review_decision IN ('approved', 'none')
-                   AND pr.task_id IS NOT NULL AND pr.sync_error IS NULL
-                   AND (pr.default_branch IS NULL OR pr.base_ref IS NULL OR ",
-                is_target!("pr"),
-                ")
+                   AND pr.task_id IS NOT NULL {sync_error}
+                   AND (pr.default_branch IS NULL OR pr.base_ref IS NULL OR {})
                    AND NOT EXISTS (SELECT 1 FROM tasks t
                        WHERE t.id = pr.task_id AND t.state = 'cancelled')
-                 ORDER BY pr.created_at, pr.id"
+                 ORDER BY pr.created_at, pr.id",
+                is_target!("pr")
             ))?;
             let rows = stmt.query_map([], |r| r.get(0))?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -3072,6 +3088,28 @@ mod tests {
         store.finish_landed().unwrap();
         assert_eq!(pr_task(&store, &project_id).state, TaskState::Done);
         assert!(store.stranded_untold().unwrap().is_empty());
+    }
+
+    #[test]
+    fn waiting_includes_a_sync_error_ready_does_not() {
+        let (store, project_id) = store_with_pr();
+        let id = store.ensure_pull_requests().unwrap()[0].id.clone();
+        store
+            .apply_forge_pr(&id, &forge_pr(CheckStatus::Success))
+            .unwrap();
+        store
+            .update_project(
+                &project_id,
+                quark_systems::UpdateProject {
+                    standing_approval: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(store.standing_approval_ready().unwrap().len(), 1);
+        store.set_pr_sync_error(&id, "rate limited").unwrap();
+        assert!(store.standing_approval_ready().unwrap().is_empty());
+        assert_eq!(store.standing_approval_waiting().unwrap().len(), 1);
     }
 
     #[test]

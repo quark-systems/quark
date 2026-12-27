@@ -1750,6 +1750,7 @@ impl Supervisor {
             extra_env: &env,
             inherited: &inherited,
             config_unknown,
+            on_host: place.is_some(),
             agent_session: agent_session.as_deref(),
             urls: urls.as_ref().or(self.config.worker_urls.as_ref()),
             token: Some(&token),
@@ -3648,18 +3649,35 @@ impl Supervisor {
         host: Option<HostId>,
     ) -> Option<quark_core::worker::StatusMark> {
         match host {
-            None => self
-                .watches
-                .lock()
-                .unwrap()
-                .get(key)
-                .filter(|w| w.generation == g.id)
-                .map(|w| w.status.mark())
-                .unwrap_or(None),
-            Some(h) => match self.hosts.as_ref().and_then(|w| w.connected(&h)) {
-                Some(place) => place.file_mark(&g.status_file()).await.ok().flatten(),
-                None => None,
-            },
+            None => {
+                let mut watches = self.watches.lock().unwrap();
+                watches
+                    .get_mut(key)
+                    .filter(|w| w.generation == g.id)
+                    .and_then(|w| w.status.mark())
+            }
+            Some(h) => {
+                let place = self.hosts.as_ref().and_then(|w| w.connected(&h))?;
+                let mut mark = place.file_mark(&g.status_file()).await.ok().flatten()?;
+                // A host file shorter than the cursor was cut before
+                // this mark: adopt the cut, as a local mark does.
+                let cut = self
+                    .watches
+                    .lock()
+                    .unwrap()
+                    .get(key)
+                    .filter(|w| w.generation == g.id)
+                    .map(|w| mark.len < w.status.offset())
+                    .unwrap_or(false);
+                if cut {
+                    mark.epoch += 1;
+                    let mut watches = self.watches.lock().unwrap();
+                    if let Some(w) = watches.get_mut(key).filter(|w| w.generation == g.id) {
+                        w.status.adopt_cut(mark.len);
+                    }
+                }
+                Some(mark)
+            }
         }
     }
 

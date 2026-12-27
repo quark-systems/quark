@@ -2040,6 +2040,35 @@ async fn a_cut_status_file_in_the_gap_does_not_answer_until_past_the_mark() {
     );
 }
 
+/// The status file cut in place after delivery: the new line is shorter
+/// than the delivery's mark, but it was written after the message was
+/// typed, so it answers.
+#[tokio::test]
+async fn a_status_file_cut_after_delivery_answers_from_the_new_contents() {
+    let env = Env::new();
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    append_status(
+        &g.dir.join("status"),
+        "working: a long line that the poll before delivery consumes",
+    );
+    sup.tick().await.unwrap();
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Delivered
+    );
+    // Cut in place (same file) to a short new line.
+    std::fs::write(&g.dir.join("status"), "working: after the cut\n").unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Answered
+    );
+}
+
 /// On a worker host, a gap line does not answer either: the delivery's
 /// mark is read through the host, as are the lines.
 #[tokio::test]
@@ -2888,6 +2917,7 @@ impl quark_supervisor::HostPlace for HereAsThere {
             .map(|md| quark_core::worker::StatusMark {
                 identity: format!("{}:{}", md.dev(), md.ino()),
                 len: md.len(),
+                epoch: 0,
             }))
     }
 
