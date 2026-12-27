@@ -470,6 +470,7 @@ pub trait OpencodeSettle: Send + Sync {
         &self,
         session: &str,
         claim_deadline: Option<SystemTime>,
+        cancel: &std::sync::atomic::AtomicBool,
     ) -> crate::opencode_settle::SettleOutcome;
 }
 
@@ -492,10 +493,12 @@ struct SettleState {
 #[derive(Default)]
 struct SettleInner {
     pending: Vec<SettleEntry>,
-    active: Option<(String, tokio::task::AbortHandle)>,
+    active: Option<(
+        String,
+        tokio::task::AbortHandle,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )>,
     running: bool,
-    /// Sessions whose running settle was aborted for a resume.
-    cancelled: std::collections::HashSet<String>,
 }
 
 /// Most attempts at settling one session before it is left marked.
@@ -519,9 +522,10 @@ impl OpencodeSettle for ProductionSettle {
         &self,
         session: &str,
         claim_deadline: Option<SystemTime>,
+        cancel: &std::sync::atomic::AtomicBool,
     ) -> crate::opencode_settle::SettleOutcome {
         match &self.db {
-            Some(db) => crate::opencode_settle::settle(db, session, claim_deadline).await,
+            Some(db) => crate::opencode_settle::settle(db, session, claim_deadline, cancel).await,
             None => crate::opencode_settle::SettleOutcome::Skipped,
         }
     }
@@ -879,7 +883,6 @@ impl Supervisor {
         self
     }
 
-    /// Queue `session` for settling in the background, one at a time.
     /// Queue `session` for settling in the background, one at a time,
     /// with `claim_deadline` when Quark's own run of it ended. Never
     /// waits for the settle itself, so a stop, cancel, relaunch or
@@ -919,29 +922,20 @@ impl Supervisor {
     }
 
     /// Cancel a settle of `session`, whether queued or running, and
-    /// wait until its server is gone, so a resume never starts beside
-    /// it. Aborting drops the settle's server child (`kill_on_drop`),
-    /// and the loop clears `active` only after the task ends.
+    /// wait until it has stopped cleanly (run interrupted, model
+    /// switched back, server ended), so a resume never starts beside
+    /// it. The settle is asked, not aborted, so its cleanup runs.
     pub async fn wait_or_cancel_settle(&self, session: &str) {
-        let handle = {
+        {
             let mut inner = self.settle_state.inner.lock().unwrap();
             inner.pending.retain(|e| e.session != session);
-            if inner
-                .active
-                .as_ref()
-                .is_some_and(|(active, _)| active == session)
-            {
-                inner.cancelled.insert(session.to_string());
+            if let Some((active, _, cancel)) = &inner.active {
+                if active == session {
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
             }
-            match &inner.active {
-                Some((active, handle)) if active == session => Some(handle.clone()),
-                _ => None,
-            }
-        };
-        if let Some(handle) = handle {
-            handle.abort();
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             if self
                 .settle_state
@@ -950,7 +944,7 @@ impl Supervisor {
                 .unwrap()
                 .active
                 .as_ref()
-                .is_none_or(|(active, _)| active != session)
+                .is_none_or(|(active, _, _)| active != session)
             {
                 return;
             }
@@ -3217,7 +3211,8 @@ impl Supervisor {
         let state = self.settle_state.clone();
         tokio::spawn(async move {
             let mut after = quark_core::Seq::ZERO;
-            let mut sessions = BTreeSet::new();
+            let mut by_generation: HashMap<String, (String, SessionId, String)> = HashMap::new();
+            let mut exits: HashMap<String, SystemTime> = HashMap::new();
             loop {
                 let Ok(events) = log.read(after, BATCH).await else {
                     return;
@@ -3227,38 +3222,76 @@ impl Supervisor {
                 }
                 for event in &events {
                     after = event.seq;
-                    if let Some(task) = &event.task {
-                        if local.contains(&(event.project.clone(), task.clone()))
-                            && event.kind.0 == "supervisor.launched"
-                        {
+                    let Some(task) = &event.task else {
+                        continue;
+                    };
+                    if !local.contains(&(event.project.clone(), task.clone())) {
+                        continue;
+                    }
+                    match event.kind.0.as_str() {
+                        "supervisor.launched" => {
                             if let Ok(SupervisorEvent::Launched {
+                                generation,
                                 agent_session: Some(session),
                                 session: terminal,
                                 harness,
                                 ..
                             }) = event.decode::<SupervisorEvent>()
                             {
-                                if !live_sessions.contains(&session)
-                                    && !alive.contains(&terminal)
-                                    && manifests
-                                        .resolve(&harness)
-                                        .is_some_and(|m| quark_harness::opencode::is_opencode(m))
-                                {
-                                    sessions.insert(session);
-                                }
+                                by_generation.insert(generation, (session, terminal, harness));
                             }
                         }
+                        "supervisor.exited" => {
+                            if let Ok(SupervisorEvent::Exited { generation, .. }) =
+                                event.decode::<SupervisorEvent>()
+                            {
+                                exits
+                                    .entry(generation)
+                                    .and_modify(|at| *at = (*at).max(SystemTime::from(event.ts)))
+                                    .or_insert_with(|| SystemTime::from(event.ts));
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if events.len() < BATCH {
                     break;
                 }
             }
-            // Sessions of generations with a live terminal are never
-            // queued: collect them all first, then leave those out.
-            // (Checked again by the claim rule at settle time.)
-            for session in sessions {
-                queue_settle_state(&state, settle.clone(), &session, None);
+            // Queue each recorded session once, with the end of its
+            // last run as the claim deadline. Sessions of generations
+            // with a live terminal are left out whatever older events
+            // say (a resumed worker keeps its id).
+            // The end of the last run of each session, across its
+            // generations: the claim deadline for the settle.
+            let mut last_exit: HashMap<String, SystemTime> = HashMap::new();
+            for (generation, (session, _, _)) in &by_generation {
+                if let Some(at) = exits.get(generation) {
+                    last_exit
+                        .entry(session.clone())
+                        .and_modify(|prev| *prev = (*prev).max(*at))
+                        .or_insert(*at);
+                }
+            }
+            let mut queued: HashSet<String> = HashSet::new();
+            for (_, (session, terminal, harness)) in by_generation {
+                if live_sessions.contains(&session) || alive.contains(&terminal) {
+                    continue;
+                }
+                if !manifests
+                    .resolve(&harness)
+                    .is_some_and(|m| quark_harness::opencode::is_opencode(m))
+                {
+                    continue;
+                }
+                if queued.insert(session.clone()) {
+                    queue_settle_state(
+                        &state,
+                        settle.clone(),
+                        &session,
+                        last_exit.get(&session).copied(),
+                    );
+                }
             }
         });
         Ok(killed)
@@ -4318,6 +4351,19 @@ impl Supervisor {
                     },
                 )
                 .await?;
+                // Queue the session wherever the end is recorded, not
+                // only in `stop`: a worker that crashed and was then
+                // relaunched fresh or given up never goes through it.
+                if let Some(session) = &g.agent_session {
+                    if self
+                        .manifests
+                        .resolve(&g.harness)
+                        .is_some_and(|m| quark_harness::opencode::is_opencode(m))
+                        && w.assignment.host.is_none()
+                    {
+                        self.queue_settle(session, Some(SystemTime::now()));
+                    }
+                }
                 t.exited += 1;
                 // The worker ended while it was asking: its question
                 // closes, it does not wait for a new generation.
@@ -5385,7 +5431,7 @@ fn queue_settle_state(
         || inner
             .active
             .as_ref()
-            .is_some_and(|(active, _)| active == session)
+            .is_some_and(|(active, _, _)| active == session)
     {
         return;
     }
@@ -5452,19 +5498,26 @@ async fn settle_loop(state: Arc<SettleState>, settle: Arc<dyn OpencodeSettle>) {
         let settle = settle.clone();
         let session = entry.session.clone();
         let claim_deadline = entry.claim_deadline;
-        let handle = tokio::spawn(async move { settle.settle(&session, claim_deadline).await });
-        state
-            .inner
-            .lock()
-            .unwrap()
-            .active
-            .replace((entry.session.clone(), handle.abort_handle()));
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = tokio::spawn({
+            let cancel = cancel.clone();
+            async move { settle.settle(&session, claim_deadline, &cancel).await }
+        });
+        state.inner.lock().unwrap().active.replace((
+            entry.session.clone(),
+            handle.abort_handle(),
+            cancel,
+        ));
         let outcome = handle.await;
         let mut inner = state.inner.lock().unwrap();
         inner.active = None;
-        let cancelled = inner.cancelled.remove(&entry.session);
         let outcome = outcome.unwrap_or(crate::opencode_settle::SettleOutcome::Failed);
-        if cancelled {
+        if outcome == crate::opencode_settle::SettleOutcome::Cancelled {
+            continue;
+        }
+        if outcome == crate::opencode_settle::SettleOutcome::Skipped {
+            // Unmarked: finished. No retry, no log line above debug.
+            tracing::debug!(session = %entry.session, "OpenCode session already unmarked");
             continue;
         }
         tracing::info!(session = %entry.session, ?outcome, "OpenCode session settle finished");

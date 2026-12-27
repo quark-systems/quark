@@ -247,9 +247,17 @@ pub fn session_claim_ms(db: &Path, id: &str) -> Option<i64> {
     .flatten()
 }
 
-/// The `(providerID, id)` of `id`'s model, or `None` when it is not
-/// there or unreadable.
-pub fn session_model(db: &Path, id: &str) -> Option<(String, String)> {
+/// A session's model: provider, id, and variant when it has one
+/// (such as `genesis/glimmer#xhigh`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionModel {
+    pub provider: String,
+    pub id: String,
+    pub variant: Option<String>,
+}
+
+/// The model of `id`, or `None` when it is not there or unreadable.
+pub fn session_model(db: &Path, id: &str) -> Option<SessionModel> {
     let model = read_only(db, |con| {
         let mut stmt = con.prepare("SELECT model FROM session_v2 WHERE id = ?1")?;
         Ok(stmt
@@ -260,10 +268,13 @@ pub fn session_model(db: &Path, id: &str) -> Option<(String, String)> {
     .ok()
     .flatten()?;
     let value = serde_json::from_str::<serde_json::Value>(&model).ok()?;
-    Some((
-        value.get("providerID")?.as_str()?.to_string(),
-        value.get("id")?.as_str()?.to_string(),
-    ))
+    Some(SessionModel {
+        provider: value.get("providerID")?.as_str()?.to_string(),
+        id: value.get("id")?.as_str()?.to_string(),
+        variant: value
+            .get("variant")
+            .and_then(|v| v.as_str().map(str::to_string)),
+    })
 }
 
 /// What a session's rows look like at one moment, for telling a live

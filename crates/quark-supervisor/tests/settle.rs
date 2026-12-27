@@ -49,6 +49,7 @@ impl OpencodeSettle for RecordingSettle {
         &self,
         session: &str,
         _deadline: Option<std::time::SystemTime>,
+        _cancel: &std::sync::atomic::AtomicBool,
     ) -> SettleOutcome {
         self.0.lock().unwrap().push(session.to_string());
         SettleOutcome::Settled
@@ -239,17 +240,87 @@ async fn a_resumed_worker_is_not_settled_when_the_supervisor_restarts() {
     );
 }
 
+/// A settle that runs until asked to cancel, then reports Cancelled
+/// (as the production one does after interrupting and switching back).
+struct SlowSettle(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl OpencodeSettle for SlowSettle {
+    async fn settle(
+        &self,
+        session: &str,
+        _deadline: Option<std::time::SystemTime>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> SettleOutcome {
+        self.0.lock().unwrap().push(format!("started:{session}"));
+        while !cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        self.0.lock().unwrap().push(format!("cancelled:{session}"));
+        SettleOutcome::Cancelled
+    }
+}
+
 #[tokio::test]
-async fn a_queued_settle_is_cancelled_by_a_resume() {
+async fn a_running_settle_is_cancelled_cleanly_by_a_resume() {
     let env = Env::new();
-    let (sup, calls) = settle_sup(&env).await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_settle(Arc::new(SlowSettle(calls.clone())));
     let (p, t) = ids("t1");
     sup.spawn(oc_request(&env, "t1")).await.unwrap();
     let session = agent_session(&sup, &p, &t);
-    sup.queue_settle(&session, Some(std::time::SystemTime::now()));
+    // Ending the worker queues a settle; it starts and blocks.
+    sup.cancel(&p, &t).await.unwrap();
+    eventually("settle running", async || {
+        calls
+            .lock()
+            .unwrap()
+            .contains(&format!("started:{session}"))
+    })
+    .await;
+    // A resume cancels it: asked, not aborted, and waited for.
     sup.wait_or_cancel_settle(&session).await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(calls.lock().unwrap().is_empty());
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .contains(&format!("cancelled:{session}")),
+        "{:?}",
+        calls.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_waiting_settle_is_cancelled_by_a_resume() {
+    let env = Env::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_settle(Arc::new(SlowSettle(calls.clone())));
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let first = agent_session(&sup, &p, &t);
+    sup.cancel(&p, &t).await.unwrap();
+    eventually("first settle running", async || {
+        calls.lock().unwrap().contains(&format!("started:{first}"))
+    })
+    .await;
+    // Queue a second session behind the running one, then cancel it
+    // before it starts: it must never run.
+    let second = "ses_waiting_1".to_string();
+    sup.queue_settle(&second, Some(std::time::SystemTime::now()));
+    sup.wait_or_cancel_settle(&second).await;
+    sup.wait_or_cancel_settle(&first).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !calls.lock().unwrap().contains(&format!("started:{second}")),
+        "{:?}",
+        calls.lock().unwrap()
+    );
 }
 
 /// A host whose files live on this machine, for the host test.
@@ -333,4 +404,110 @@ async fn a_worker_host_session_is_not_queued() {
     sup.cancel(&p, &t).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     assert!(calls.lock().unwrap().is_empty(), "host session queued");
+}
+
+struct SkippingSettle(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl OpencodeSettle for SkippingSettle {
+    async fn settle(
+        &self,
+        session: &str,
+        _deadline: Option<std::time::SystemTime>,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> SettleOutcome {
+        self.0.lock().unwrap().push(session.to_string());
+        SettleOutcome::Skipped
+    }
+}
+
+#[tokio::test]
+async fn an_unmarked_session_is_not_retried() {
+    let env = Env::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_settle(Arc::new(SkippingSettle(calls.clone())));
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.cancel(&p, &t).await.unwrap();
+    eventually("skipped once", async || {
+        calls.lock().unwrap().contains(&session)
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| **c == session)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_running_settle_is_not_queued_twice() {
+    let env = Env::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_settle(Arc::new(SlowSettle(calls.clone())));
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.cancel(&p, &t).await.unwrap();
+    eventually("settle running", async || {
+        calls
+            .lock()
+            .unwrap()
+            .contains(&format!("started:{session}"))
+    })
+    .await;
+    sup.queue_settle(&session, Some(std::time::SystemTime::now()));
+    sup.wait_or_cancel_settle(&session).await;
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == &format!("started:{session}"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn recover_requeues_a_session_whose_end_was_recorded() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (p, t) = ids("t1");
+    {
+        let sup = env
+            .supervisor_with(pty.clone(), env.config())
+            .await
+            .with_settle(Arc::new(RecordingSettle(calls.clone())));
+        sup.spawn(oc_request(&env, "t1")).await.unwrap();
+        let session = agent_session(&sup, &p, &t);
+        sup.cancel(&p, &t).await.unwrap();
+        eventually("settled at stop", async || {
+            calls.lock().unwrap().contains(&session)
+        })
+        .await;
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+    let sup2 = env
+        .supervisor_with(pty, env.config())
+        .await
+        .with_settle(Arc::new(RecordingSettle(calls.clone())));
+    sup2.recover().await.unwrap();
+    eventually("settled again at start", async || {
+        calls.lock().unwrap().len() >= 2
+    })
+    .await;
 }
