@@ -1,8 +1,8 @@
 diff --git i/cmd/ate-setup/internal/config/config.go w/cmd/ate-setup/internal/config/config.go
-index 30bcd18a..3e2cb52a 100644
+index 58c57983b..4cbea9b32 100644
 --- i/cmd/ate-setup/internal/config/config.go
 +++ w/cmd/ate-setup/internal/config/config.go
-@@ -89,6 +89,10 @@ type Config struct {
+@@ -94,6 +94,10 @@ type Config struct {
  	// Kind selects the local Kind install profile (ATE_INSTALL_KIND).
  	Kind bool
  
@@ -13,7 +13,7 @@ index 30bcd18a..3e2cb52a 100644
  	// Namespace is the namespace the control plane is installed into, from
  	// ATE_NAMESPACE. It defaults to the canonical installdefaults.SystemNamespace,
  	// so an install that does not set it is unaffected. The checked-in manifests
-@@ -306,7 +310,7 @@ func (c *Config) TransferServiceAccount() string {
+@@ -334,7 +338,7 @@ func (c *Config) TransferServiceAccount() string {
  // exchange impersonates the account and refuses to start without one.
  // ate-setup installs GCS everywhere but kind, which uses S3.
  func (c *Config) RequireTransferServiceAccount() error {
@@ -23,10 +23,10 @@ index 30bcd18a..3e2cb52a 100644
  	}
  	if c.TransferGSAName == "" {
 diff --git i/cmd/ate-setup/internal/config/load.go w/cmd/ate-setup/internal/config/load.go
-index c9410fab..365f68b4 100644
+index bffedff35..90d7d2f77 100644
 --- i/cmd/ate-setup/internal/config/load.go
 +++ w/cmd/ate-setup/internal/config/load.go
-@@ -215,6 +215,7 @@ func buildConfig(root string, env map[string]string, r *Resolved) (*Config, erro
+@@ -227,6 +227,7 @@ func buildConfig(root string, env map[string]string, r *Resolved) (*Config, erro
  	cfg := &Config{
  		Root:              root,
  		Kind:              r.Bool("kindCluster.enabled"),
@@ -34,8 +34,8 @@ index c9410fab..365f68b4 100644
  		Namespace:         r.String("namespace"),
  		Kubeconfig:        kubeconfig,
  		Context:           r.String("context"),
-@@ -394,6 +395,17 @@ func validateResolved(cfg *Config, r *Resolved) error {
- 		return &InvalidError{Value: dataplane, Want: RouterEnvoy + " or " + RouterAgentgateway}
+@@ -420,6 +421,17 @@ func validateResolved(cfg *Config, r *Resolved) error {
+ 		return err
  	}
  
 +	if cfg.AWS {
@@ -53,7 +53,7 @@ index c9410fab..365f68b4 100644
  		switch ipType.Raw {
  		case CloudSQLIPTypePrivate, CloudSQLIPTypePublic, CloudSQLIPTypePSC:
 diff --git i/cmd/ate-setup/internal/config/setting.go w/cmd/ate-setup/internal/config/setting.go
-index cb3dfd15..2fcfc03e 100644
+index f83360fad..b5584a225 100644
 --- i/cmd/ate-setup/internal/config/setting.go
 +++ w/cmd/ate-setup/internal/config/setting.go
 @@ -78,6 +78,10 @@ var Registry = []Setting{
@@ -68,10 +68,10 @@ index cb3dfd15..2fcfc03e 100644
  		Key: "kindCluster.name", Env: "KIND_CLUSTER_NAME", Flag: "kind-cluster-name", Kind: KindString, Default: "kind",
  		Usage: "Name of the Kind cluster to target",
 diff --git i/cmd/ate-setup/internal/steps/deploy.go w/cmd/ate-setup/internal/steps/deploy.go
-index b1f9c4fe..c98e27d3 100644
+index ce6237834..3bd6bb6db 100644
 --- i/cmd/ate-setup/internal/steps/deploy.go
 +++ w/cmd/ate-setup/internal/steps/deploy.go
-@@ -372,6 +372,9 @@ func (e *Env) DeployAteAPIServer(ctx context.Context) error {
+@@ -473,6 +473,9 @@ func (e *Env) DeployAteAPIServer(ctx context.Context) error {
  
  // apiServerManifestPath is the ate-api-server manifest for the environment.
  func (e *Env) apiServerManifestPath() string {
@@ -81,7 +81,7 @@ index b1f9c4fe..c98e27d3 100644
  	if e.Cfg.Kind {
  		return e.Cfg.Manifest("kind", "ate-api-server")
  	}
-@@ -542,6 +545,9 @@ func (e *Env) DeployAtelet(ctx context.Context) error {
+@@ -643,6 +646,9 @@ func (e *Env) DeployAtelet(ctx context.Context) error {
  
  // ateletManifestPath is the atelet manifest for the environment.
  func (e *Env) ateletManifestPath() string {
@@ -92,10 +92,10 @@ index b1f9c4fe..c98e27d3 100644
  		return e.Cfg.Manifest("kind", "atelet")
  	}
 diff --git i/cmd/ate-setup/internal/steps/overlay.go w/cmd/ate-setup/internal/steps/overlay.go
-index 2fbaf8ca..7ddb7cb0 100644
+index 24395fcd1..68a614c06 100644
 --- i/cmd/ate-setup/internal/steps/overlay.go
 +++ w/cmd/ate-setup/internal/steps/overlay.go
-@@ -87,6 +87,9 @@ func (e *Env) components() []string {
+@@ -111,6 +111,9 @@ func (e *Env) components() []string {
  // steps.
  func SystemOverlay(cfg *config.Config) string {
  	switch {
@@ -105,7 +105,7 @@ index 2fbaf8ca..7ddb7cb0 100644
  	case cfg.Router == config.RouterAgentgateway && cfg.Kind:
  		return installDir + "/kind-agentgateway"
  	case cfg.Router == config.RouterAgentgateway:
-@@ -591,6 +594,9 @@ func (e *Env) applyAtenetEgress(ctx context.Context, providers []config.Credenti
+@@ -824,6 +827,9 @@ func (e *Env) applyAtenetEgress(ctx context.Context, providers []config.Credenti
  // right copy themselves: applying the base file on a kind cluster would
  // overwrite it with the GKE endpoint and break telemetry everywhere at once.
  func (e *Env) otelConfigPath() string {
@@ -116,10 +116,10 @@ index 2fbaf8ca..7ddb7cb0 100644
  		return e.Cfg.Manifest("kind", "ate-otel-config.yaml")
  	}
 diff --git i/cmd/ate-setup/internal/steps/overlay_test.go w/cmd/ate-setup/internal/steps/overlay_test.go
-index ab735825..aed664ce 100644
+index 80135635c..7b3fc0b2a 100644
 --- i/cmd/ate-setup/internal/steps/overlay_test.go
 +++ w/cmd/ate-setup/internal/steps/overlay_test.go
-@@ -363,6 +363,28 @@ func TestSystemOverlayDefaultIsBase(t *testing.T) {
+@@ -369,6 +369,28 @@ func TestSystemOverlayDefaultIsBase(t *testing.T) {
  	}
  }
  

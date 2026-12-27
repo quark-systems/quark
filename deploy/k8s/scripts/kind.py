@@ -353,8 +353,7 @@ def ate_setup(env: dict, *args: str) -> None:
 
 
 def install_substrate(env: dict) -> None:
-    ate_setup(
-        env,
+    settings = [
         "--image-repo",
         IMAGE_REPO,
         "--image-tag",
@@ -364,9 +363,18 @@ def install_substrate(env: dict) -> None:
         "--credential-provider",
         json.dumps(CREDENTIAL_PROVIDER, separators=(",", ":")),
         "deploy",
-        "ate-system",
-        "--sandbox-classes=gvisor",
-    )
+    ]
+    if _pilot.substrate_release.upgrading(CONTEXT, RELEASE):
+        if not os.environ.get("QUARK_K8S_EVICT_WORKER_HOSTS"):
+            _pilot.refuse_awake_hosts(SRC, env, CONTEXT, None, "QUARK_K8S_EVICT_WORKER_HOSTS=1")
+        _pilot.substrate_release.ordered_upgrade(
+            CONTEXT,
+            RELEASE,
+            RELEASE.image_ref("ateworker-gvisor"),
+            lambda component: ate_setup(env, *settings, component),
+            console.print,
+        )
+    ate_setup(env, *settings, "ate-system", "--sandbox-classes=gvisor")
     if problems := _pilot.substrate_release.running_image_problems(CONTEXT, RELEASE):
         raise SystemExit("Substrate images that are not the pinned digests:\n  " + "\n  ".join(problems))
 
