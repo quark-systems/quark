@@ -33,6 +33,7 @@ page lists every merged pull request.
 
 ### Fixed
 
+- A merged pull request is no longer reported again after each restart when Quark can't tell whether anything was left.
 - An account's quota no longer goes back to an older reading when two readings overlapped.
 - A `gh` sign-in kept only as a refreshable token in `hosts.yml` (gh 2.108, with no `oauth_token`) is now recognised as in the file, so Quark no longer warns about a possible system-keyring sign-in before every `gh` command or in place of a real 401/403/404 reason, and Copilot usage can use its unexpired access token.
 - A message to a worker no longer shows as answered by a status-file report the worker wrote before the message was typed, even when Quark only read that report afterwards.

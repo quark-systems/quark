@@ -1184,6 +1184,48 @@ impl Store {
         })
     }
 
+    /// Whether the coordinator was told that pull request `pr_id`'s
+    /// leftovers could not be told about (the `Unknown` give-up), so
+    /// the leftovers are never looked at again. Kept apart from
+    /// `host_unasked_tells`: a host that could not be asked about an
+    /// open pull request says nothing about its leftovers once it
+    /// merges, which must still be looked at.
+    pub fn leftovers_unknown_told(&self, pr_id: &str) -> Result<bool> {
+        self.read(|c| -> Result<bool> {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM leftovers_unknown_tells WHERE pull_request_id = ?1)",
+                [pr_id],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+    }
+
+    /// Records that the coordinator was told pull request `pr_id`'s
+    /// leftovers could not be told about, so a restart does not look
+    /// at them again or report a second time.
+    pub fn mark_leftovers_unknown_told(&self, pr_id: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "INSERT OR IGNORE INTO leftovers_unknown_tells (pull_request_id, told_at)
+                 VALUES (?1, ?2)",
+                params![pr_id, now_rfc3339()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Whether task `task_id` has landed (see [`TASK_LANDED`]).
+    pub fn task_landed(&self, task_id: &str) -> Result<bool> {
+        self.read(|c| {
+            Ok(c.query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM tasks WHERE id = ?1 AND {TASK_LANDED})"),
+                [task_id],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// Records that Quark rebased `url` from `from_sha` to `to_sha` and
     /// pushed it. Written before the push, so a crash between the two
     /// cannot lose the fact that Quark did the rebase.

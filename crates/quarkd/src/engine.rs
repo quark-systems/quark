@@ -1358,6 +1358,8 @@ pub struct StubEngine {
     warm_local_work: Mutex<HashMap<(String, String), LocalWork>>,
     /// Every query `local_work` was asked with, as `(task, head, query)`.
     local_work_queries: Mutex<Vec<(String, String, quark_worktree::checks::LocalWorkQuery)>>,
+    /// Fail the next clean merge telling (empty leftovers) once.
+    fail_next_clean_tell: Mutex<bool>,
 }
 
 impl StubEngine {
@@ -1530,6 +1532,11 @@ impl StubEngine {
     /// Writes received so far, oldest first.
     pub fn writes(&self) -> Vec<StubWrite> {
         self.writes.lock().unwrap().clone()
+    }
+
+    /// Fail the next merge telling with no leftovers, once.
+    pub fn fail_next_clean_tell(&self) {
+        *self.fail_next_clean_tell.lock().unwrap() = true;
     }
 
     /// Make every later write fail as an engine command error.
@@ -1963,6 +1970,10 @@ impl EngineAdapter for StubEngine {
         url: &str,
         left: &[String],
     ) -> Result<(), EngineError> {
+        if left.is_empty() && *self.fail_next_clean_tell.lock().unwrap() {
+            *self.fail_next_clean_tell.lock().unwrap() = false;
+            return Err(EngineError::Command("clean telling refused".into()));
+        }
         self.accept(StubWrite::PullRequestMerged {
             task_id: task_id.into(),
             url: url.into(),

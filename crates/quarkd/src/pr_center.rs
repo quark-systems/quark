@@ -313,7 +313,16 @@ impl PrCenter {
             // about that work, and the engine does not finish the task
             // while the other pull request is open. A merge from before
             // the hold rules is told the same way.
-            let left = if state.has_open_sibling || state.pre_feature {
+            // Leftovers given up as unknowable (`Unknown` in
+            // `clear_leftovers`): the report went out and the
+            // leftovers were cleared, but the engine may still owe
+            // a clean telling (its telling failed, or this is a
+            // task the give-up did not tell). Tell cleanly, without
+            // looking at the leftovers again.
+            let left = if self.leftovers_unknown_told(&pr.id).await
+                || state.has_open_sibling
+                || state.pre_feature
+            {
                 Vec::new()
             } else {
                 self.merge_left(&owner).await
@@ -445,6 +454,65 @@ impl PrCenter {
                 tracing::warn!(pr = %pr_id, error = %e, "host-unasked telling not recorded")
             }
         }
+    }
+
+    /// Whether the coordinator was told this pull request's leftovers
+    /// could not be told about. In the store, so a restart does not
+    /// look at them again.
+    async fn leftovers_unknown_told(&self, pr_id: &str) -> bool {
+        let store = self.store.clone();
+        let id = pr_id.to_string();
+        match tokio::task::spawn_blocking(move || store.leftovers_unknown_told(&id)).await {
+            Ok(Ok(told)) => told,
+            _ => false,
+        }
+    }
+
+    /// Records that the coordinator was told this pull request's
+    /// leftovers could not be told about.
+    async fn mark_leftovers_unknown_told(&self, pr_id: &str) {
+        let store = self.store.clone();
+        let id = pr_id.to_string();
+        match tokio::task::spawn_blocking(move || store.mark_leftovers_unknown_told(&id)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(pr = %pr_id, error = %e, "unknown-leftovers telling not recorded")
+            }
+            Err(e) => {
+                tracing::warn!(pr = %pr_id, error = %e, "unknown-leftovers telling not recorded")
+            }
+        }
+    }
+
+    /// Records a clean telling of `owner`'s merge, in the `landed`
+    /// state the merge has now that its leftovers are cleared. A
+    /// lookup failure records nothing, so `merged_outside` tells
+    /// (and records) it instead.
+    async fn record_clean_tell(&self, owner: &PrOwner) {
+        let Some(t) = owner.task.as_ref() else { return };
+        let (project_id, engine_id, pr_id) = (
+            t.project_id.clone(),
+            t.engine_id.clone(),
+            owner.pull_request.id.clone(),
+        );
+        let store = self.store.clone();
+        let Ok(Ok(Some(task_id))) =
+            tokio::task::spawn_blocking(move || store.task_id_for_engine(&project_id, &engine_id))
+                .await
+        else {
+            return;
+        };
+        let store = self.store.clone();
+        let tid = task_id.clone();
+        let Ok(Ok(landed)) = tokio::task::spawn_blocking(move || store.task_landed(&tid)).await
+        else {
+            return;
+        };
+        let store = self.store.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            store.mark_merge_told_for_task(&pr_id, &task_id, landed)
+        })
+        .await;
     }
 
     /// Ask a worker host about an open or draft pull request's head
@@ -1409,7 +1477,14 @@ impl PrCenter {
                     .is_some_and(|task| task.state == quark_systems::TaskState::Cancelled),
                 None => false,
             };
-            if !cancelled {
+            // Given up as unknowable before (the report went out and
+            // the clean telling is owed or done): do not look at the
+            // leftovers again; just clear and tell cleanly below.
+            let already_given_up = self.leftovers_unknown_told(&id).await;
+            // The `Unknown` give-up below reports once, records that
+            // durably, then clears and tells the engine cleanly.
+            let mut give_up = already_given_up;
+            if !cancelled && !already_given_up {
                 match self.leftovers_made(&owner).await {
                     LeftoversState::Made => {
                         // Messages the worker never answered still get
@@ -1531,6 +1606,10 @@ impl PrCenter {
                                 .lock()
                                 .unwrap()
                                 .insert(id.clone());
+                            // Durably: a restart must not report again
+                            // or look at the leftovers again.
+                            self.mark_leftovers_unknown_told(&id).await;
+                            give_up = true;
                         }
                     }
                 }
@@ -1539,6 +1618,40 @@ impl PrCenter {
             let pid = id.clone();
             match tokio::task::spawn_blocking(move || store.clear_merge_left(&pid)).await {
                 Ok(Ok(())) => {
+                    if give_up {
+                        // Forget the telling made with leftovers (its
+                        // `landed` row may already say the merge
+                        // landed), then tell the engine cleanly now.
+                        // Only a successful clean telling is recorded,
+                        // in the `landed` state after the clearing, so
+                        // a failure repeats just this telling next
+                        // pass, via `merged_outside`, not the report.
+                        let store = self.store.clone();
+                        let pid = id.clone();
+                        let _ = tokio::task::spawn_blocking(move || store.forget_merge_tells(&pid))
+                            .await;
+                        if let Ok((ws, task)) = owner_target(&owner) {
+                            match self
+                                .engine
+                                .pull_request_merged_with_left(
+                                    &ws,
+                                    &task,
+                                    &owner.pull_request.url,
+                                    &[],
+                                )
+                                .await
+                            {
+                                Ok(()) => self.record_clean_tell(&owner).await,
+                                Err(e) => tracing::warn!(
+                                    pr = %owner.pull_request.url,
+                                    error = %e,
+                                    "engine not told cleanly of a merge given up as unknowable"
+                                ),
+                            }
+                        }
+                        tracing::info!(pr = %id, "leftovers cleared");
+                        continue;
+                    }
                     // The merge was told with leftovers; tell it again
                     // cleanly now that they are made, so the engine
                     // completes the task instead of staying unfinished.
