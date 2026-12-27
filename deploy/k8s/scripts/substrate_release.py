@@ -239,14 +239,17 @@ def upgrading(context: str, rel: Release) -> bool:
 
 
 def ordered_upgrade_needed(running: list[dict], rel: Release) -> bool:
-    """Whether the cluster runs an earlier ate-api-server (running: ate-system's Deployments).
+    """Whether Substrate is there and any of it is of another release (running: ate-system's Deployments).
 
-    It is the last of upstream's ordered steps that must not get ahead of another, so an upgrade that stopped before it
-    starts over, and a fresh install or a re-run needs no order."""
+    atenet comes after all the ordered steps, so an upgrade that stopped at any of them starts over: each step waits
+    for what is unfinished and leaves the rest as it is. A fresh install or a re-run needs no order."""
+    if not any(d["metadata"]["name"] == "ate-api-server" for d in running):
+        return False
     for d in running:
-        if d["metadata"]["name"] == "ate-api-server":
-            images = [c["image"] for c in d["spec"]["template"]["spec"]["containers"]]
-            return not any(i.endswith(rel.images["ateapi"]) for i in images)
+        for c in d["spec"]["template"]["spec"]["containers"]:
+            name = c["image"].split("@")[0].split("/")[-1].split(":")[0]
+            if name in rel.images and not c["image"].endswith(rel.images[name]):
+                return True
     return False
 
 
@@ -375,13 +378,17 @@ def selftest() -> None:
         TF_TAG.search('variable "substrate_image_tag" {\n  type = string\n  default = "v9.9.9"\n}')[1]
         == "v9.9.9"
     )
-    api = lambda digest: {
-        "metadata": {"name": "ate-api-server"},
-        "spec": {"template": {"spec": {"containers": [{"image": f"r/ateapi@{digest}"}]}}},
+    runs = lambda deployment, image, digest: {
+        "metadata": {"name": deployment},
+        "spec": {"template": {"spec": {"containers": [{"image": f"r/{image}@{digest}"}]}}},
     }
+    old = "sha256:" + "0" * 64
+    api = runs("ate-api-server", "ateapi", rel.images["ateapi"])
+    router = runs("atenet-router", "atenet", rel.images["atenet"])
     assert not ordered_upgrade_needed([], rel), "a fresh install"
-    assert not ordered_upgrade_needed([api(rel.images["ateapi"])], rel), "a re-run"
-    assert ordered_upgrade_needed([api("sha256:" + "0" * 64)], rel)
+    assert not ordered_upgrade_needed([api, router, runs("postgres", "postgres", old)], rel), "a re-run"
+    assert ordered_upgrade_needed([runs("ate-api-server", "ateapi", old), router], rel)
+    assert ordered_upgrade_needed([api, runs("atenet-router", "atenet", old)], rel), "stopped after the API"
     pool = {"metadata": {"namespace": "n", "name": "p"}}
     rolled = {
         "metadata": {"namespace": "n", "name": "p", "generation": 2},
