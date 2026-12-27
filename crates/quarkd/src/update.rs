@@ -763,7 +763,10 @@ mod tests {
 
     impl Signer {
         fn new() -> Self {
-            Signer(minisign::KeyPair::generate_unencrypted_keypair().unwrap())
+            Signer(
+                minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+                    .unwrap(),
+            )
         }
         fn pubkey(&self) -> String {
             b64(&self.0.pk.to_box().unwrap().to_string())

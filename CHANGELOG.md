@@ -11,6 +11,7 @@ page lists every merged pull request.
 ### Changed
 
 - The desktop app and its build tools are on newer versions of the libraries they already use, with no change to how Quark works.
+- Updated the main Rust dependencies to newer versions that had been out for at least a week, keeping the same set as Dependabot's grouped update but holding back two packages that were too new. The minimum Rust version needed is now 1.89.
 
 ### Added
 
