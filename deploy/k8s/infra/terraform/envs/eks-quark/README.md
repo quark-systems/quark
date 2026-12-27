@@ -48,7 +48,7 @@ port-forward.
 Later releases can run from GitHub Actions in that private repo instead of someone's machine, with no AWS key stored:
 set `operator_role_arn` and `github_actions` (see `example.tfvars`), apply once by hand, and have its workflows assume
 the roles in the `github_actions_role_arns` output. `logs` reads pods and logs, `deploy` runs `eks.py deploy`, and the
-optional `infra` applies Terraform and so administers the account. Trust `deploy` through a GitHub environment with
+optional `infra` applies Terraform and runs `eks.py up`, and so administers the account and the cluster. Trust `deploy` through a GitHub environment with
 required reviewers, so that a person approves each run. The roles trust exact subjects: a repo's own `sub` claim may
 carry owner and repo ids (`repo:OWNER@ID/REPO@ID:...`), and changes when the repo is transferred or renamed.
 
@@ -113,12 +113,15 @@ worker hosts start fresh when they next wake, so agents start again in their con
    sleep, or its last save is still being uploaded (`--evict-worker-hosts` goes ahead and loses that work).
 2. `aws rds create-db-snapshot --db-instance-identifier <cluster>-substrate --db-snapshot-identifier <name>`, and wait
    for it.
-3. `eks.py up`. It installs Substrate before the gateway that needs it.
+3. `eks.py up`. It installs Substrate before the gateway that needs it. From GitHub Actions it takes the `infra` role:
+   `deploy` can't read the database's logins or write the gVisor assets. Keep the work paused until it is done.
 
 ## Disks for worker hosts
 
 With `worker_host_disk_gib` a new worker host's home folder is an EBS disk, so clones, builds and conversations outlive
-a crash. All gVisor workers are then in `worker_zone`; put it where the workers are now, or they are replaced.
+a crash. All gVisor workers are then in `worker_zone`. Those in another zone are replaced, so choose the one most are
+in. `eks.py karpenter` (part of `up`) refuses while a worker host is awake or its save is still being uploaded.
+Karpenter leaves nodes marked `karpenter.sh/do-not-disrupt` where they are: remove the mark first.
 
 1. Set both variables, then `eks.py plan` and `apply` (the disk adapter's IAM role).
 2. `eks.py up`, for the zone rule (`karpenter`), Substrate and the gateway's settings.

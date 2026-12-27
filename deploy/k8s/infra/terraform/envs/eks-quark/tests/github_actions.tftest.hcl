@@ -252,6 +252,10 @@ run "infra_is_the_only_account_admin" {
     condition     = aws_iam_role_policy_attachment.github_infra[0].role == "eks-quark-github-infra" && aws_iam_role_policy_attachment.github_infra[0].policy_arn == "arn:aws:iam::aws:policy/AdministratorAccess"
     error_message = "Only the infra role may administer the account."
   }
+  assert {
+    condition     = local.cluster_access["github_infra"].policy == "AmazonEKSClusterAdminPolicy" && local.cluster_access["github_logs"].policy == "AmazonEKSViewPolicy"
+    error_message = "eks.py up runs as the infra role, so it must administer the cluster too."
+  }
 }
 
 run "operator_keeps_cluster_admin" {

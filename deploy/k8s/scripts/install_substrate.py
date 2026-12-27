@@ -107,7 +107,7 @@ def refuse_awake_hosts(src: Path, env: dict, context: str, token_file: str | Non
         )
     if awake := substrate_release.awake_hosts(actors):
         raise SystemExit(
-            f"worker hosts are awake: {', '.join(awake)}. This upgrade replaces every worker, and they would go back to "
+            f"worker hosts are awake: {', '.join(awake)}. Workers are about to be replaced, and they would go back to "
             f"their last save. Put them to sleep first, or go ahead anyway with {override}."
         )
 
@@ -151,6 +151,11 @@ def main() -> int:
         action="store_true",
         help="upgrade although worker hosts are awake: they go back to their last save",
     )
+    p.add_argument(
+        "--check-worker-hosts",
+        action="store_true",
+        help="install nothing: only fail if replacing the workers now would lose a worker host's work",
+    )
     a = p.parse_args()
 
     env0 = {
@@ -171,7 +176,7 @@ def main() -> int:
             ).stdout
         ).items()
     }
-    if tfo["substrate_image_tag"] != RELEASE.version:
+    if not a.check_worker_hosts and tfo["substrate_image_tag"] != RELEASE.version:
         raise SystemExit(
             f"terraform output substrate_image_tag is {tfo['substrate_image_tag']}, release.json pins {RELEASE.version}: "
             "terraform apply first"
@@ -193,6 +198,11 @@ def main() -> int:
     substrate_release.check_checkout(work, RELEASE)
     if not a.src:
         run(["git", "apply", str(SUBSTRATE / "patches/ate-setup-aws.patch")], cwd=work)
+    if a.check_worker_hosts:
+        refuse_awake_hosts(
+            work, env0, a.context, a.ate_token_file, "kubectl, by editing the NodePool's zone rule"
+        )
+        return 0
     dst = work / "manifests/ate-install/aws"
     run(["rm", "-rf", str(dst)])
     run(["cp", "-R", str(SUBSTRATE / "overlay/aws"), str(dst)])
