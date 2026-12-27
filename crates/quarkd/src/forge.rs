@@ -516,11 +516,16 @@ pub struct GhForge {
     /// When thread resolution was last re-read out of band, by URL.
     last_thread_fetch: std::sync::Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// When a cached pull request was last re-read because a watched
-    /// part (reactions or thread resolution) was missing from it, or
-    /// because a thumbs-up count had moved: a failed read keeps the
-    /// part missing (and the count unstored), so this throttles the
+    /// part (reactions or thread resolution) was missing from it: a
+    /// failed read keeps the part missing, so this throttles the
     /// retry to at most once every five minutes.
     missing_tried: std::sync::Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// When a reactions re-read after a thumbs-up count moved last
+    /// failed, by URL. Kept apart from `missing_tried`: a failed
+    /// thread-resolution read must not suppress a reactions
+    /// re-read, and a failed reactions read must not suppress a
+    /// thread-resolution retry.
+    reaction_tried: std::sync::Arc<Mutex<HashMap<String, std::time::Instant>>>,
 }
 
 impl Default for GhForge {
@@ -573,6 +578,7 @@ impl GhForge {
             reviewer_watched: Default::default(),
             last_thread_fetch: Default::default(),
             missing_tried: Default::default(),
+            reaction_tried: Default::default(),
         }
     }
 
@@ -1220,7 +1226,7 @@ impl GhForge {
             // next count change too, even after a successful read.
             let thumbs_try_due = if thumbs_moved {
                 !self
-                    .missing_tried
+                    .reaction_tried
                     .lock()
                     .unwrap()
                     .get(url)
@@ -1261,6 +1267,14 @@ impl GhForge {
                     || (self.cooldown_watched.lock().unwrap().contains(url) && tr.is_none())
                 {
                     self.missing_tried
+                        .lock()
+                        .unwrap()
+                        .insert(url.to_string(), Instant::now());
+                }
+                // A failed reactions read throttles only the next
+                // thumbs-up re-read; see `reaction_tried`.
+                if self.reviewer_watched.lock().unwrap().contains(url) && r.is_none() {
+                    self.reaction_tried
                         .lock()
                         .unwrap()
                         .insert(url.to_string(), Instant::now());
@@ -2707,6 +2721,62 @@ mod tests {
                 .filter(|l| l.starts_with("api "))
                 .count(),
             12
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_failed_thread_read_does_not_throttle_a_thumbs_up_reread() {
+        let _guard = HOLD_TEST.lock().unwrap();
+        quark_gh::reset_holds_for_tests();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let count = dir.path().join("count");
+        std::fs::write(&count, "0").unwrap();
+        let script = dir.path().join("gh");
+        // Both watches on. The GraphQL thread read always fails,
+        // but reactions succeed; the thumbs-up count then moves
+        // 0 to 1 with `updatedAt` unchanged. The thread failure
+        // must not suppress the reactions re-read.
+        let groups1 = r#"[{"content":"THUMBS_UP","users":{"totalCount":1}}]"#;
+        let json = r#"{"number":1,"title":"t","state":"OPEN","isDraft":false,"author":{"login":"a"},"headRefName":"f","baseRefName":"main","headRefOid":"abc","mergeable":"MERGEABLE","reviewDecision":"","additions":0,"deletions":0,"changedFiles":0,"createdAt":"2026-10-02T00:00:00Z","updatedAt":"2026-10-02T01:00:00Z","mergedAt":null,"closedAt":null,"statusCheckRollup":[],"reviews":[],"reactionGroups":GROUPS}"#;
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1\" in\n\
+                  pr) n=$(cat {count}); n=$((n + 1)); echo $n > {count}; if [ $n -ge 2 ]; then groups='{groups1}'; else groups='[]'; fi; printf '%s' '{json}' | sed \"s|GROUPS|$groups|\";;\n\
+                  api) for a in \"$@\"; do case \"$a\" in *graphql*) exit 1;; esac; done; case \"$*\" in *pulls/1/comments*) echo '{inline}';; *pulls/1/reviews*) echo '{reviews}';; *) echo '[]';; esac;;\nesac\n",
+                log = log.display(),
+                count = count.display(),
+                json = json,
+                groups1 = groups1,
+                inline = INLINE_JSON,
+                reviews = REVIEWS_JSON,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = GhForge::new(script.display().to_string());
+        let url = "https://github.com/a/b/pull/1";
+        let forge: &dyn Forge = &gh;
+        forge.watch_cooldown(url, true, true);
+        let first = forge.pull_request(url).await.unwrap();
+        assert_eq!(first.reactions, Some(vec![]));
+        assert_eq!(first.thread_resolved, None);
+        let second = forge.pull_request(url).await.unwrap();
+        assert_eq!(second.reactions, Some(vec![]));
+        assert_eq!(second.thread_resolved, None);
+        // Two full reads (3 lists + reactions + the failed GraphQL
+        // read each): the moved count re-read despite the thread
+        // failure on the first read.
+        assert_eq!(
+            sent(dir.path())
+                .iter()
+                .filter(|l| l.starts_with("api "))
+                .count(),
+            10
         );
     }
 
