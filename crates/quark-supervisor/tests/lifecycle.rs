@@ -397,6 +397,14 @@ async fn a_gone_session_starts_fresh_instead_of_creating_it() {
     .await;
 }
 
+/// A session check window short enough to wait out. Ticks further apart than it start it again, so it must stay well
+/// above how long a tick takes on a busy machine.
+const SHORT_WINDOW_MS: u64 = 1500;
+
+async fn past_short_window() {
+    tokio::time::sleep(std::time::Duration::from_millis(SHORT_WINDOW_MS + 100)).await;
+}
+
 fn retry_config(env: &Env, window_ms: u64) -> quark_supervisor::Config {
     let mut c = env.config();
     c.session_check_window = std::time::Duration::from_millis(window_ms);
@@ -473,15 +481,15 @@ async fn a_cannot_tell_session_check_for_good_starts_fresh_and_says_so() {
     let known = ById::new();
     known.cannot_tell(true);
     let sup = env
-        .supervisor_with(pty.clone(), retry_config(&env, 300))
+        .supervisor_with(pty.clone(), retry_config(&env, SHORT_WINDOW_MS))
         .await
         .with_conversations(Arc::new(known.shared()));
     sup.recover().await.unwrap();
     pty.kill(&first.session).await.unwrap();
     assert_eq!(sup.tick().await.unwrap().recovered, 0);
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    past_short_window().await;
     // Several asks, spread over the window, before fresh.
-    for _ in 0..10 {
+    for _ in 0..40 {
         if sup.tick().await.unwrap().recovered == 1 {
             break;
         }
@@ -3795,7 +3803,7 @@ async fn a_parked_worker_waits_for_a_cannot_tell_check_then_wakes_on_the_same_id
 #[tokio::test]
 async fn a_parked_worker_whose_check_cannot_tell_for_good_wakes_fresh() {
     let env = Env::new();
-    let mut config = retry_config(&env, 300);
+    let mut config = retry_config(&env, SHORT_WINDOW_MS);
     config.park_after = Some(std::time::Duration::ZERO);
     let known = ById::new();
     let sup = env
@@ -3821,8 +3829,8 @@ async fn a_parked_worker_whose_check_cannot_tell_for_good_wakes_fresh() {
     known.cannot_tell(true);
     sup.steer(&p, &t, "fix the failing check").await.unwrap();
     assert_eq!(sup.tick().await.unwrap().woken, 0);
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    for _ in 0..10 {
+    past_short_window().await;
+    for _ in 0..40 {
         if sup.tick().await.unwrap().woken == 1 {
             break;
         }
@@ -3901,7 +3909,7 @@ async fn opening_a_paused_worker_while_locked_resumes_when_readable() {
 #[tokio::test]
 async fn opening_a_paused_worker_while_locked_for_good_wakes_fresh_once() {
     let env = Env::new();
-    let mut config = retry_config(&env, 300);
+    let mut config = retry_config(&env, SHORT_WINDOW_MS);
     config.park_after = Some(std::time::Duration::ZERO);
     let known = ById::new();
     let sup = env
@@ -3926,8 +3934,8 @@ async fn opening_a_paused_worker_while_locked_for_good_wakes_fresh_once() {
     .await;
     known.cannot_tell(true);
     assert!(!sup.wake_now(&p, &t).await.unwrap());
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    for _ in 0..10 {
+    past_short_window().await;
+    for _ in 0..40 {
         if sup.tick().await.unwrap().woken == 1 {
             break;
         }
@@ -3951,7 +3959,7 @@ async fn opening_a_paused_worker_while_locked_for_good_wakes_fresh_once() {
 #[tokio::test]
 async fn a_stale_pending_check_starts_its_window_again() {
     let env = Env::new();
-    let mut config = retry_config(&env, 300);
+    let mut config = retry_config(&env, SHORT_WINDOW_MS);
     config.park_after = Some(std::time::Duration::ZERO);
     let known = ById::new();
     let sup = env
@@ -3984,7 +3992,7 @@ async fn a_stale_pending_check_starts_its_window_again() {
     );
     // Longer than the window since the last ask: the next tick restarts
     // the window instead of starting fresh.
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    past_short_window().await;
     assert_eq!(sup.tick().await.unwrap().woken, 0);
     assert_eq!(
         sup.task(&p, &t).unwrap().1.resume_pending().unwrap().checks,
@@ -3992,8 +4000,8 @@ async fn a_stale_pending_check_starts_its_window_again() {
     );
     assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
     // Several asks over a fresh window, then fresh.
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    for _ in 0..10 {
+    past_short_window().await;
+    for _ in 0..40 {
         if sup.tick().await.unwrap().woken == 1 {
             break;
         }
@@ -4009,7 +4017,7 @@ async fn a_stale_pending_check_starts_its_window_again() {
 #[tokio::test]
 async fn a_withdrawn_message_drops_the_pending_check() {
     let env = Env::new();
-    let mut config = retry_config(&env, 300);
+    let mut config = retry_config(&env, SHORT_WINDOW_MS);
     config.park_after = Some(std::time::Duration::ZERO);
     let known = ById::new();
     let sup = env
@@ -4040,7 +4048,7 @@ async fn a_withdrawn_message_drops_the_pending_check() {
     assert_eq!(sup.tick().await.unwrap().woken, 0);
     assert!(sup.task(&p, &t).unwrap().1.resume_pending().is_none());
     // A new message much later gets a full window again, not the stale one.
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    past_short_window().await;
     sup.steer(&p, &t, "try again").await.unwrap();
     assert_eq!(sup.tick().await.unwrap().woken, 0);
     // Steer itself asks once, then the tick again: a fresh window, still
@@ -4264,7 +4272,7 @@ async fn a_session_id_worker_on_a_worker_host_starts_fresh_after_a_cannot_tell_w
         let pty = Arc::new(PtySupervisor::new());
         let there = env.dir.path().join("there");
         let sup = env
-            .supervisor_with(pty.clone(), retry_config(&env, 300))
+            .supervisor_with(pty.clone(), retry_config(&env, SHORT_WINDOW_MS))
             .await
             .with_hosts(Arc::new(HereAsThere {
                 root: there.clone(),
@@ -4279,8 +4287,8 @@ async fn a_session_id_worker_on_a_worker_host_starts_fresh_after_a_cannot_tell_w
         std::fs::write(there.join(marker), "").unwrap();
         pty.kill(&first.session).await.unwrap();
         assert_eq!(sup.tick().await.unwrap().recovered, 0, "{marker}");
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        for _ in 0..10 {
+        past_short_window().await;
+        for _ in 0..40 {
             if sup.tick().await.unwrap().recovered == 1 {
                 break;
             }
