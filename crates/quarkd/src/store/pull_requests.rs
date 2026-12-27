@@ -1326,9 +1326,9 @@ impl Store {
         })
     }
 
-    /// Whether the coordinator was told that pull request `pr_id`'s
-    /// leftovers could not be told about (the `Unknown` give-up), so
-    /// the leftovers are never looked at again. Kept apart from
+    /// Whether pull request `pr_id`'s leftovers are settled (made, given
+    /// up as unknowable, or its task was cancelled), so the leftovers
+    /// are never looked at again. Kept apart from
     /// `host_unasked_tells`: a host that could not be asked about an
     /// open pull request says nothing about its leftovers once it
     /// merges, which must still be looked at.
@@ -1343,9 +1343,8 @@ impl Store {
         })
     }
 
-    /// Records that the coordinator was told pull request `pr_id`'s
-    /// leftovers could not be told about, so a restart does not look
-    /// at them again or report a second time.
+    /// Records that pull request `pr_id`'s leftovers are settled, so a
+    /// restart does not look at them again or report a second time.
     pub fn mark_leftovers_unknown_told(&self, pr_id: &str) -> Result<()> {
         self.write(|tx, _| {
             tx.execute(

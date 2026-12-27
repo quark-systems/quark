@@ -1583,6 +1583,126 @@ async fn host_unasked_leftovers_finish_after_the_report_limit() {
     assert!(held[0].contains("could not be asked"), "{held:?}");
 }
 
+/// Passes until nothing changes, then more, with a restart in between:
+/// the merge is told with what was left once, and cleanly once.
+async fn stays_settled(h: &Harness, task_id: &str) {
+    h.center.refresh().await;
+    h.center.refresh().await;
+    let merges = merged_writes(h);
+    let held = held_reasons(h);
+    assert_eq!(
+        merges.iter().filter(|left| !left.is_empty()).count(),
+        1,
+        "{merges:?}"
+    );
+    assert!(merges.last().unwrap().is_empty(), "{merges:?}");
+    let center = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    for _ in 0..3 {
+        h.center.refresh().await;
+        center.refresh().await;
+    }
+    assert_eq!(merged_writes(h), merges);
+    assert_eq!(held_reasons(h), held);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+    assert_eq!(h.store.get_task(task_id).unwrap().state, TaskState::Done);
+}
+
+#[tokio::test]
+async fn a_host_that_never_answers_is_told_once_after_a_merge() {
+    let h = harness().await;
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    assert_eq!(held_reasons(&h).len(), 1);
+    stays_settled(&h, &task_id).await;
+    assert_eq!(held_reasons(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn a_host_unasked_before_the_merge_is_told_once_after_it() {
+    let h = approved().await;
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    h.center.refresh().await;
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    stays_settled(&h, &task_id).await;
+    assert_eq!(held_reasons(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn a_cancelled_task_on_a_host_that_never_answers_is_told_once() {
+    let h = harness().await;
+    let waiting = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::from_secs(60 * 60));
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    waiting.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    // Still within the wait: told what was left, and kept open.
+    assert_eq!(h.store.leftovers_ids().unwrap().len(), 1);
+    h.store
+        .apply_snapshot(
+            &h.project_id,
+            &FleetSnapshot {
+                tasks: vec![EngineTask {
+                    id: "ship-pr-center".into(),
+                    title: "PR center".into(),
+                    kind: Some(TaskKind::Ship),
+                    state: TaskState::Cancelled,
+                    state_note: None,
+                    state_source: None,
+                    harness: Some("claude".into()),
+                    pull_request_url: Some(URL.into()),
+                    pull_request_urls: vec![URL.into()],
+                    terminal: None,
+                    worktree: None,
+                    worktree_at: None,
+                    agent_session: None,
+                    host: None,
+                    unhealthy: None,
+                    unanswered_since: None,
+                    parked_at: None,
+                    warnings: Vec::new(),
+                    session_ended: false,
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        h.store.get_task(&task_id).unwrap().state,
+        TaskState::Cancelled
+    );
+    waiting.refresh().await;
+    waiting.refresh().await;
+    let merges = merged_writes(&h);
+    for _ in 0..3 {
+        waiting.refresh().await;
+    }
+    assert_eq!(merged_writes(&h), merges);
+    assert_eq!(
+        merges.iter().filter(|left| !left.is_empty()).count(),
+        1,
+        "{merges:?}"
+    );
+    assert!(held_reasons(&h).is_empty());
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+}
+
 #[tokio::test]
 async fn uncommitted_changes_do_not_hold_but_are_mentioned() {
     let h = approved().await;
