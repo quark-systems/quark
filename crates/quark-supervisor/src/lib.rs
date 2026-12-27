@@ -48,7 +48,8 @@ pub use ready::dialog_key;
 pub use secrets::{Lookup, Secrets};
 pub use stall::WAKE_GAP;
 pub use supervisor::{
-    assert_isolated, BeforeDeliveredHook, Config, Conversations, HostOpencodeSettle, HostWorktree,
+    assert_isolated, BeforeDeliveredHook, Config, Conversations, DummyRestore,
+    HostOpencodeSettle, HostWorktree,
     Launched, Nudge, OpencodeSettle, ProductionSettle, Quiet, Relaunch, SpawnRequest, Supervisor,
     Tick, WorkerLimit, PARK_AFTER,
 };

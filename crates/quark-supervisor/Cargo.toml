@@ -26,6 +26,7 @@ sha2 = "0.10"
 vt100 = "0.16"
 
 [dev-dependencies]
+rusqlite.workspace = true
 quark-harness.workspace = true
 quark-sessions.workspace = true
 quark-worktree.workspace = true

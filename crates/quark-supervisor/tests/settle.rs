@@ -327,6 +327,8 @@ async fn a_waiting_settle_is_cancelled_by_a_resume() {
 struct LocalHost {
     root: std::path::PathBuf,
     cancelled: Arc<Mutex<Vec<String>>>,
+    /// When set, the host says the session is gone.
+    session_gone: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait]
@@ -369,6 +371,26 @@ impl HostPlace for LocalHost {
         Ok(None)
     }
 
+    async fn has_conversation(
+        &self,
+        _manifest: &quark_core::harness::HarnessManifest,
+        _cwd: &std::path::Path,
+        _since: Option<std::time::SystemTime>,
+    ) -> quark_core::Result<bool> {
+        Ok(true)
+    }
+
+    async fn opencode_session_exists(
+        &self,
+        _session: &str,
+    ) -> quark_core::Result<Option<quark_harness::opencode::SessionState>> {
+        Ok(Some(if self.session_gone.load(std::sync::atomic::Ordering::SeqCst) {
+            quark_harness::opencode::SessionState::Absent
+        } else {
+            quark_harness::opencode::SessionState::Present
+        }))
+    }
+
     async fn opencode_settle_cancel(
         &self,
         session: &str,
@@ -405,6 +427,7 @@ async fn a_worker_host_session_is_not_queued_without_a_host_settle() {
             place: Arc::new(LocalHost {
                 root: env.dir.path().join("host"),
                 cancelled: Arc::default(),
+                session_gone: Arc::default(),
             }),
         }))
         .with_settle(Arc::new(RecordingSettle(calls.clone())));
@@ -449,6 +472,7 @@ async fn a_worker_host_session_is_settled_through_the_host_settle() {
             place: Arc::new(LocalHost {
                 root: env.dir.path().join("host"),
                 cancelled: Arc::default(),
+                session_gone: Arc::default(),
             }),
         }))
         .with_settle(Arc::new(RecordingSettle(local.clone())))
@@ -815,6 +839,7 @@ async fn a_host_session_is_queued_at_recover() {
                 place: Arc::new(LocalHost {
                     root: env.dir.path().join("host"),
                     cancelled: Arc::default(),
+                session_gone: Arc::default(),
                 }),
             }))
             .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
@@ -837,6 +862,7 @@ async fn a_host_session_is_queued_at_recover() {
             place: Arc::new(LocalHost {
                 root: env.dir.path().join("host"),
                 cancelled: Arc::default(),
+                session_gone: Arc::default(),
             }),
         }))
         .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
@@ -863,6 +889,7 @@ async fn a_live_host_session_is_not_queued_at_recover() {
                 place: Arc::new(LocalHost {
                     root: env.dir.path().join("host"),
                     cancelled: Arc::default(),
+                session_gone: Arc::default(),
                 }),
             }))
             .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
@@ -878,6 +905,7 @@ async fn a_live_host_session_is_not_queued_at_recover() {
             place: Arc::new(LocalHost {
                 root: env.dir.path().join("host"),
                 cancelled: Arc::default(),
+                session_gone: Arc::default(),
             }),
         }))
         .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
@@ -918,6 +946,7 @@ async fn an_older_relay_host_settle_is_tried_once() {
             place: Arc::new(LocalHost {
                 root: env.dir.path().join("host"),
                 cancelled: Arc::default(),
+                session_gone: Arc::default(),
             }),
         }))
         .with_host_settle(Arc::new(OldRelay));
@@ -967,6 +996,7 @@ async fn a_cancel_during_a_host_settle_stops_it() {
             place: Arc::new(LocalHost {
                 root: env.dir.path().join("host"),
                 cancelled: Arc::default(),
+                session_gone: Arc::default(),
             }),
         }))
         .with_host_settle(Arc::new(BlockingHostSettle(calls.clone())));
@@ -1025,6 +1055,7 @@ async fn a_resume_after_a_lost_link_waits_for_the_host_settle() {
     let place = Arc::new(LocalHost {
         root: env.dir.path().join("host"),
         cancelled: Arc::default(),
+                session_gone: Arc::default(),
     });
     let sup = env
         .supervisor(Arc::new(PtySupervisor::new()))
@@ -1059,4 +1090,48 @@ async fn a_resume_after_a_lost_link_waits_for_the_host_settle() {
     // The wait asked the host even though no local attempt was
     // active: the link had counted the settle over while the
     // relay's process kept running there.
+}
+
+#[tokio::test]
+async fn a_resume_on_a_host_whose_session_is_gone_starts_fresh() {
+    // The host's relay answers "no" for the session (the default
+    // HostPlace answers not-proven, which is fresh at once): the
+    // worker starts a new conversation instead of resuming the
+    // gone id.
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    let place = Arc::new(LocalHost {
+        root: env.dir.path().join("host"),
+        cancelled: Arc::default(),
+        session_gone: Arc::default(),
+    });
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(OneHost { place: place.clone() }))
+        .with_conversations(Arc::new(AlwaysConversations));
+    let (p, t) = ids("t1");
+    let mut req = oc_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    sup.spawn(req).await.unwrap();
+    let old = agent_session(&sup, &p, &t);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    // Waking asks the host whether the session still exists; the
+    // host says gone, so a new conversation starts instead of
+    // resuming the gone id.
+    place
+        .session_gone
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(sup.wake_now(&p, &t).await.unwrap());
+    eventually("new generation", async || {
+        sup.tick().await.unwrap();
+        agent_session(&sup, &p, &t) != old
+    })
+    .await;
 }

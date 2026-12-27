@@ -44,7 +44,9 @@ pub const TIMEOUT: Duration = Duration::from_secs(240);
 /// Longest a cancel waits for a settle's lock to go away.
 pub const CANCEL_WAIT: Duration = Duration::from_secs(180);
 /// Longest to wait for another settle's lock before giving up.
-const LOCK_WAIT: Duration = Duration::from_secs(30);
+/// Milliseconds; tests shorten it.
+static LOCK_WAIT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(30_000);
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -262,7 +264,10 @@ pub async fn run_with_timeout(
     // Without a home there is no lock to hold: the settle runs
     // in memory only, as before.
     let _lock = match lock_file(home, &req.session) {
-        Some(path) => match acquire_flock(&path, LOCK_WAIT) {
+        Some(path) => match acquire_flock(
+            &path,
+            Duration::from_millis(LOCK_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed)),
+        ) {
             Ok(Some(lock)) => Some(lock),
             Ok(None) => {
                 return Answer::failed(
@@ -403,29 +408,39 @@ pub async fn cancel(req: &CancelRequest, db: Option<&Path>, home: Option<&Path>)
 }
 
 /// Restore a remembered original when `session` is still on the
-/// dummy model (a settle was killed after the switch). Ok when
-/// there is nothing to restore or the restore succeeded.
+/// dummy model (a settle was killed after the switch). Not clear
+/// only when an original is remembered for the session and it
+/// cannot be confirmed as restored: with nothing remembered, a
+/// session or database that is gone, or a session with no model
+/// stored is clear, and the resume's own existence check decides
+/// whether to start fresh.
 async fn restore_if_left_on_dummy(
     db: Option<&Path>,
     session: &str,
     home: Option<&Path>,
 ) -> Result<(), String> {
-    let Some(db) = db else {
-        return Err("OpenCode's data folder is not known".to_string());
+    let mut state = load_state(home)?;
+    let Some(original) = state.originals.get(session).cloned() else {
+        return Ok(());
     };
-    let current = quark_harness::opencode::session_model(db, session);
-    let Some(current) = current else {
-        return Err("the session's model could not be read".to_string());
+    let Some(db) = db else {
+        return Err("an original model is remembered but OpenCode's data folder is not known".to_string());
+    };
+    if quark_harness::opencode::session_state(db, session)
+        == quark_harness::opencode::SessionState::Absent
+    {
+        // The session is gone: starting fresh is right, and the
+        // remembered original is stale.
+        state.originals.remove(session);
+        let _ = save_session_state(home, session, &state);
+        return Ok(());
+    }
+    let Some(current) = quark_harness::opencode::session_model(db, session) else {
+        return Err("an original model is remembered but the session's model could not be read".to_string());
     };
     if current.provider != quark_settle::DUMMY_PROVIDER {
         return Ok(());
     }
-    let mut state = load_state(home)?;
-    let Some(original) = state.originals.get(session).cloned() else {
-        return Err(format!(
-            "session {session} is on the settle dummy model with no remembered original"
-        ));
-    };
     // Restore on a fresh bare server, then drop the remembered
     // original only once the database shows it back.
     let restored = quark_settle::restore_original(db, session, &original).await;
@@ -672,6 +687,74 @@ mod tests {
         // The marker was cleared when the settle took the lock, so
         // the unmarked session is skipped, not cancelled.
         assert_eq!(got.outcome, SettleOutcome::Skipped);
+    }
+
+    #[tokio::test]
+    async fn cancel_is_clear_when_the_session_or_model_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, model TEXT); \
+             INSERT INTO session_v2 VALUES ('ses_nomodel', NULL);",
+        )
+        .unwrap();
+        drop(con);
+        let home = dir.path().join("home");
+        for (session, database) in [
+            ("ses_absent", Some(db.as_path())),
+            ("ses_nomodel", Some(db.as_path())),
+            ("ses_absent", None),
+        ] {
+            let got = cancel(
+                &CancelRequest {
+                    session: session.into(),
+                },
+                database,
+                Some(&home),
+            )
+            .await;
+            assert!(got.clear, "{session} db={database:?}: {got:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn two_settles_started_together_only_one_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_suspended INTEGER, time_busy INTEGER, model TEXT, time_updated INTEGER); \
+             CREATE TABLE session_message (session_id TEXT); \
+             INSERT INTO session_v2 VALUES ('ses_1', 1000, 1500, '{\"providerID\":\"fake\",\"id\":\"test\"}', 1000);",
+        )
+        .unwrap();
+        drop(con);
+        let home = dir.path().join("home");
+        LOCK_WAIT_MS.store(200, std::sync::atomic::Ordering::Relaxed);
+        let req = || Request {
+            session: "ses_1".into(),
+            claim_deadline_ms: Some(2_000),
+        };
+        let req_a = req();
+        let req_b = req();
+        let (first, second) = tokio::join!(
+            run_with_timeout(&req_a, Some(&db), Some(&home), Duration::from_secs(5)),
+            run_with_timeout(&req_b, Some(&db), Some(&home), Duration::from_secs(5)),
+        );
+        LOCK_WAIT_MS.store(30_000, std::sync::atomic::Ordering::Relaxed);
+        let lock_errors = [&first, &second]
+            .iter()
+            .filter(|a| {
+                a.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("another settle"))
+            })
+            .count();
+        assert_eq!(
+            lock_errors, 1,
+            "exactly one settle must be turned away: {first:?} / {second:?}"
+        );
     }
 
     fn futures_lite_block_on<F: std::future::Future>(f: F) -> F::Output {

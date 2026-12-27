@@ -475,11 +475,12 @@ pub trait OpencodeSettle: Send + Sync {
 
     /// Restore a remembered original if `session` was left on the
     /// settle dummy model by a killed settle, before a resume
-    /// starts on it. Err when the session is on the dummy model
-    /// and no original is remembered: the resume must not run on
-    /// the dummy model.
-    async fn restore_if_dummy(&self, _session: &str) -> Result<()> {
-        Ok(())
+    /// starts on it. `StartFresh` when the session is on the dummy
+    /// model and cannot be confirmed restored (no remembered
+    /// original, or the restore failed): the caller starts a new
+    /// conversation instead of resuming on the dummy model.
+    async fn restore_if_dummy(&self, _session: &str) -> DummyRestore {
+        DummyRestore::NotDummy
     }
 }
 
@@ -580,27 +581,39 @@ pub struct ProductionSettle {
 }
 
 impl ProductionSettle {
-    fn load_state(&self) -> crate::opencode_settle::SettleState {
-        self.state_file
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+    /// A missing state file is an empty state. A file that cannot
+    /// be read or parsed is an error: going on would write a new
+    /// file over the remembered originals.
+    fn load_state(&self) -> Result<crate::opencode_settle::SettleState> {
+        let Some(path) = &self.state_file else {
+            return Ok(Default::default());
+        };
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| CoreError::Backend(format!("reading the settle state: {e}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) => Err(CoreError::Backend(format!(
+                "reading the settle state {}: {e}",
+                path.display()
+            ))),
+        }
     }
 
-    fn save_state(&self, state: &crate::opencode_settle::SettleState) {
+    fn save_state(&self, state: &crate::opencode_settle::SettleState) -> Result<()> {
         let Some(path) = &self.state_file else {
-            return;
+            return Ok(());
         };
-        if let Ok(bytes) = serde_json::to_vec(state) {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
-            }
+        let bytes = serde_json::to_vec(state)
+            .map_err(|e| CoreError::Backend(format!("writing the settle state: {e}")))?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| CoreError::Backend(format!("creating {}: {e}", parent.display())))?;
         }
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, bytes)
+            .map_err(|e| CoreError::Backend(format!("writing {}: {e}", tmp.display())))?;
+        std::fs::rename(&tmp, path)
+            .map_err(|e| CoreError::Backend(format!("replacing {}: {e}", path.display())))
     }
 }
 
@@ -615,10 +628,17 @@ impl OpencodeSettle for ProductionSettle {
         let Some(db) = &self.db else {
             return crate::opencode_settle::SettleOutcome::Skipped;
         };
-        let mut state = self.load_state();
+        let mut state = match self.load_state() {
+            Ok(state) => state,
+            Err(e) => {
+                tracing::warn!(session, error = %e, "not settling: cannot read the settle state");
+                return crate::opencode_settle::SettleOutcome::Failed;
+            }
+        };
+        // The persist error stops the settle before the switch:
+        // nothing is switched when the original cannot be saved.
         let mut persist = |state: &crate::opencode_settle::SettleState| -> Result<(), String> {
-            self.save_state(state);
-            Ok(())
+            self.save_state(state).map_err(|e| e.to_string())
         };
         let outcome = crate::opencode_settle::settle_with_state(
             db,
@@ -629,35 +649,45 @@ impl OpencodeSettle for ProductionSettle {
             &mut persist,
         )
         .await;
-        self.save_state(&state);
+        if let Err(e) = self.save_state(&state) {
+            tracing::warn!(session, error = %e, "could not save the settle state after settling");
+        }
         outcome
     }
 
-    async fn restore_if_dummy(&self, session: &str) -> Result<()> {
+    async fn restore_if_dummy(&self, session: &str) -> DummyRestore {
         let Some(db) = &self.db else {
-            return Ok(());
+            return DummyRestore::NotDummy;
         };
         let Some(current) = quark_harness::opencode::session_model(db, session) else {
-            return Ok(());
+            return DummyRestore::NotDummy;
         };
         if current.provider != crate::opencode_settle::DUMMY_PROVIDER {
-            return Ok(());
+            return DummyRestore::NotDummy;
         }
-        let mut state = self.load_state();
+        let mut state = self.load_state().unwrap_or_default();
         let Some(original) = state.originals.get(session).cloned() else {
-            return Err(CoreError::Backend(format!(
-                "session {session} is on the settle dummy model with no remembered original; refusing to resume on it"
-            )));
+            return DummyRestore::StartFresh;
         };
         if !crate::opencode_settle::restore_original(db, session, &original).await {
-            return Err(CoreError::Backend(format!(
-                "could not restore {session}'s model before resuming"
-            )));
+            return DummyRestore::StartFresh;
         }
         state.originals.remove(session);
-        self.save_state(&state);
-        Ok(())
+        let _ = self.save_state(&state);
+        DummyRestore::Restored
     }
+}
+
+/// What [`OpencodeSettle::restore_if_dummy`] found for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DummyRestore {
+    /// The session is not on the dummy model: resume as usual.
+    NotDummy,
+    /// A remembered original was switched back: resume as usual.
+    Restored,
+    /// The session is on the dummy model and cannot be confirmed
+    /// restored: start a new conversation instead.
+    StartFresh,
 }
 
 /// Whether a harness has a conversation to continue in a directory, read
@@ -1904,7 +1934,19 @@ impl Supervisor {
                     .await?;
                 if a.host.is_none() {
                     if let Some(settle) = &self.settle {
-                        settle.restore_if_dummy(session).await?;
+                        if matches!(
+                            settle.restore_if_dummy(session).await,
+                            DummyRestore::StartFresh
+                        ) {
+                            tracing::warn!(
+                                %project,
+                                %task,
+                                session,
+                                "session is on the settle dummy model with no confirmed original; starting a new conversation"
+                            );
+                            resume = false;
+                            held_guard = None;
+                        }
                     }
                 }
             }
@@ -6628,6 +6670,71 @@ mod tests {
         );
         let inner = state.inner.lock().unwrap();
         assert_eq!(inner.pending.len() + inner.active.is_some() as usize, 1);
+    }
+
+    fn marked_db(dir: &std::path::Path) -> std::path::PathBuf {
+        let db = dir.join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_suspended INTEGER, time_busy INTEGER, model TEXT, time_updated INTEGER); \
+             CREATE TABLE session_message (session_id TEXT); \
+             INSERT INTO session_v2 VALUES ('ses_1', 1000, 1500, '{\"providerID\":\"fake\",\"id\":\"test\"}', 1000);",
+        )
+        .unwrap();
+        db
+    }
+
+    fn db_model(db: &std::path::Path) -> String {
+        let con = rusqlite::Connection::open(db).unwrap();
+        con.query_row(
+            "SELECT model FROM session_v2 WHERE id = 'ses_1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_local_settle_with_an_unwritable_state_file_does_not_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = marked_db(dir.path());
+        // The state file's parent is a file, so saving fails.
+        std::fs::write(dir.path().join("blocker"), b"").unwrap();
+        let settle = ProductionSettle {
+            db: Some(db.clone()),
+            state_file: Some(dir.path().join("blocker").join("state.json")),
+        };
+        let outcome = settle
+            .settle(
+                "ses_1",
+                Some(std::time::SystemTime::now()),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .await;
+        assert_eq!(outcome, crate::opencode_settle::SettleOutcome::Failed);
+        assert_eq!(db_model(&db), r#"{"providerID":"fake","id":"test"}"#);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_local_state_file_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = marked_db(dir.path());
+        let state_file = dir.path().join("state.json");
+        std::fs::write(&state_file, b"not json").unwrap();
+        let settle = ProductionSettle {
+            db: Some(db.clone()),
+            state_file: Some(state_file.clone()),
+        };
+        let outcome = settle
+            .settle(
+                "ses_1",
+                Some(std::time::SystemTime::now()),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .await;
+        assert_eq!(outcome, crate::opencode_settle::SettleOutcome::Failed);
+        assert_eq!(std::fs::read(&state_file).unwrap(), b"not json");
+        assert_eq!(db_model(&db), r#"{"providerID":"fake","id":"test"}"#);
     }
 
     struct OfflineThenSettled(std::sync::Mutex<u32>);
