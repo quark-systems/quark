@@ -56,6 +56,54 @@ fn exe(path: &Path, body: &str) {
 /// Claude Code installed and logged in on a fake machine; the engine
 /// carries `forwarded` account variables.
 fn setup_with(forwarded: &'static [&'static str]) -> Setup {
+    let quota = Arc::new(StubQuota::new());
+    let (dir, app, store, engine, accounts, secrets, projector) = build(forwarded, quota.clone());
+    Setup {
+        projector,
+        dir,
+        app,
+        store,
+        engine,
+        quota,
+        secrets,
+        accounts,
+    }
+}
+
+/// A setup whose quota reader is held by the test, so reads can be
+/// held and released in a chosen order.
+struct Gated {
+    dir: tempfile::TempDir,
+    store: Arc<Store>,
+    accounts: Arc<Accounts>,
+    gate: Arc<GateQuota>,
+}
+
+fn setup_gated(forwarded: &'static [&'static str]) -> Gated {
+    let gate = Arc::new(GateQuota::new());
+    let (dir, _app, store, _engine, accounts, _secrets, _projector) =
+        build(forwarded, gate.clone());
+    Gated {
+        dir,
+        store,
+        accounts,
+        gate,
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn build(
+    forwarded: &'static [&'static str],
+    quota: Arc<dyn quarkd::accounts::QuotaReader>,
+) -> (
+    tempfile::TempDir,
+    Router,
+    Arc<Store>,
+    Arc<StubEngine>,
+    Arc<Accounts>,
+    Arc<MemorySecrets>,
+    Projector,
+) {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");
     let home = dir.path().join("home");
@@ -71,10 +119,9 @@ fn setup_with(forwarded: &'static [&'static str]) -> Setup {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let engine = Arc::new(StubEngine::new());
     let harnesses = Arc::new(HarnessRegistry::new(quarkd::harness::builtin(), env));
-    let quota = Arc::new(StubQuota::new());
     let secrets = Arc::new(MemorySecrets::new());
     let accounts = Arc::new(
-        Accounts::new(store.clone(), harnesses.clone(), quota.clone(), forwarded)
+        Accounts::new(store.clone(), harnesses.clone(), quota, forwarded)
             .with_secrets(secrets.clone()),
     );
     let app = api::router(AppState {
@@ -94,17 +141,9 @@ fn setup_with(forwarded: &'static [&'static str]) -> Setup {
         side_chats: None,
         pushes: false,
     });
-    Setup {
-        projector: Projector::new(store.clone(), engine.clone())
-            .with_session_roots(Default::default()),
-        dir,
-        app,
-        store,
-        engine,
-        quota,
-        secrets,
-        accounts,
-    }
+    let projector =
+        Projector::new(store.clone(), engine.clone()).with_session_roots(Default::default());
+    (dir, app, store, engine, accounts, secrets, projector)
 }
 
 fn setup() -> Setup {
@@ -148,6 +187,182 @@ fn reading(provider: &str, remaining: f64) -> Result<String, String> {
         }]
     })
     .to_string())
+}
+
+/// A quota reader the test holds and releases per read: the first
+/// `count` reads of a held key wait until released, then answer with a
+/// reading that rises with how many reads of that key have started
+/// (20, then 80). Later reads answer at once.
+#[derive(Default)]
+struct GateQuota {
+    /// How many of the first reads of each key wait.
+    held: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    /// How many of those have been released.
+    released: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    notify: tokio::sync::Notify,
+    calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+}
+
+impl GateQuota {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn hold(&self, key: &str, count: usize) {
+        self.held.lock().unwrap().insert(key.into(), count);
+    }
+
+    /// Releases the first `upto` reads of `key`.
+    async fn release_upto(&self, key: &str, upto: usize) {
+        let mut released = self.released.lock().unwrap();
+        *released.entry(key.into()).or_default() = (*released.get(key).unwrap_or(&0)).max(upto);
+        self.notify.notify_waiters();
+    }
+
+    /// Waits until at least `n` reads of `key` have started.
+    async fn wait_started(&self, key: &str, n: usize) {
+        loop {
+            if self
+                .calls
+                .lock()
+                .unwrap()
+                .get(key)
+                .is_some_and(|started| *started >= n)
+            {
+                return;
+            }
+            self.notify.notified().await;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl quarkd::accounts::QuotaReader for GateQuota {
+    async fn read(
+        &self,
+        _provider: &str,
+        _env_var: &str,
+        _config_dir: &Path,
+        _default: bool,
+    ) -> Result<String, String> {
+        Err("no reading".into())
+    }
+
+    async fn read_key(&self, provider: &str, key: &str) -> Result<String, String> {
+        let n = {
+            let mut calls = self.calls.lock().unwrap();
+            let n = calls.entry(key.into()).or_default();
+            *n += 1;
+            *n
+        };
+        self.notify.notify_waiters();
+        if n <= self.held.lock().unwrap().get(key).copied().unwrap_or(0) {
+            while self.released.lock().unwrap().get(key).copied().unwrap_or(0) < n {
+                self.notify.notified().await;
+            }
+        }
+        Ok(json!({
+            "schemaVersion": 5,
+            "providers": [{
+                "provider": provider,
+                "state": {"status": "fresh"},
+                "quotaSemantics": {"status": "known", "effectiveAvailability": [
+                    {"scope": "all_models", "status": "known",
+                     "effectivePercentRemaining": if n == 1 { 20.0 } else { 80.0 }}]},
+                "bob": {"allowanceCoins": 3000, "periodEnd": "2026-11-01T00:00:00Z"}
+            }]
+        })
+        .to_string())
+    }
+}
+
+#[tokio::test]
+async fn quota_reads_store_in_start_order_not_finish_order() {
+    let s = setup_gated(&[
+        "CLAUDE_CONFIG_DIR",
+        "QUARK_SECRET_BOB_API_KEY",
+        "BOBSHELL_API_KEY",
+        "BOB_TEAM_ID",
+    ]);
+    exe(&s.dir.path().join("bin/bob"), "echo 2.0.8");
+    // Created directly, so no detached refresh starts a read of its
+    // own: the only reads are the ones this test starts.
+    let create_bob = |key: &'static str| {
+        let accounts = s.accounts.clone();
+        async move {
+            accounts
+                .create(
+                    serde_json::from_value(json!({
+                        "harness": "bob", "api_key": key, "team_id": "team-7",
+                        "pools": ["bob"]
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap()
+                .id
+        }
+    };
+    let refresh = |id: String| {
+        let accounts = s.accounts.clone();
+        tokio::spawn(async move { accounts.refresh_quota(Some(&id)).await })
+    };
+    let stored = |id: &str| {
+        let accounts = s.accounts.clone();
+        let id = id.to_string();
+        async move { accounts.get(&id).await.unwrap().quota.remaining_percent }
+    };
+
+    // A slow first read of an account does not hold up a second read of
+    // the same account, and when the older read ends last its reading
+    // does not replace the newer one.
+    const KEY: &str = "bob_ak_one1";
+    let id = create_bob(KEY).await;
+    s.gate.hold(KEY, 1);
+    let older = refresh(id.clone());
+    s.gate.wait_started(KEY, 1).await;
+    let newer = refresh(id.clone());
+    newer.await.unwrap().unwrap();
+    assert_eq!(stored(&id).await, Some(80.0));
+    assert!(
+        !older.is_finished(),
+        "the older read must still be held while the newer one finished"
+    );
+    s.gate.release_upto(KEY, 1).await;
+    older.await.unwrap().unwrap();
+    assert_eq!(
+        stored(&id).await,
+        Some(80.0),
+        "the older read must not replace the newer one"
+    );
+
+    // Both reads overlap: the older, released first, is stored (20),
+    // and then the newer, released second, replaces it (80).
+    const KEY2: &str = "bob_ak_two2";
+    let id2 = create_bob(KEY2).await;
+    s.gate.hold(KEY2, 2);
+    let older = refresh(id2.clone());
+    s.gate.wait_started(KEY2, 1).await;
+    let newer = refresh(id2.clone());
+    s.gate.wait_started(KEY2, 2).await;
+    s.gate.release_upto(KEY2, 1).await;
+    older.await.unwrap().unwrap();
+    assert_eq!(stored(&id2).await, Some(20.0));
+    s.gate.release_upto(KEY2, 2).await;
+    newer.await.unwrap().unwrap();
+    assert_eq!(stored(&id2).await, Some(80.0));
+
+    // Removing an account while its read runs is not an error, and the
+    // read stores nothing for the account that is gone.
+    const KEY3: &str = "bob_ak_thr3";
+    let id3 = create_bob(KEY3).await;
+    s.gate.hold(KEY3, 1);
+    let in_flight = refresh(id3.clone());
+    s.gate.wait_started(KEY3, 1).await;
+    s.accounts.delete(&id3).await.unwrap();
+    s.gate.release_upto(KEY3, 1).await;
+    in_flight.await.unwrap().unwrap();
+    assert_eq!(s.store.account_quota(&id3).unwrap(), None);
 }
 
 fn quota_events(store: &Store) -> Vec<Value> {
@@ -1011,11 +1226,14 @@ async fn a_default_account_signs_in_with_a_kept_key() {
     let kept = s.accounts.get("default-kiro").await.unwrap();
     assert_eq!(kept.quota.state, quark_systems::QuotaState::Known);
     assert_eq!(kept.quota.remaining_percent, Some(70.0));
-    assert!(kept
-        .quota
-        .detail
-        .as_deref()
-        .is_some_and(|d| d.contains("did not answer")));
+    assert!(
+        kept.quota
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("did not answer")),
+        "kept quota: {:?}",
+        kept.quota
+    );
 
     // Forgetting it goes back to the environment's login.
     let (status, account) = call(&s.app, "DELETE", "/v1/accounts/default-kiro/key", None).await;
