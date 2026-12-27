@@ -30,7 +30,7 @@ describe("settings registry", () => {
     const s = suggest("merg", {});
     expect(s[0]).toMatchObject({ kind: "group", group: { id: "merging" } });
     const settings = s.filter((x) => x.kind === "setting").map((x) => x.kind === "setting" && x.setting.id);
-    expect(settings.slice(0, 3)).toEqual(["merge-when-green", "recheck-before-merge", "merge-targets"]);
+    expect(settings.slice(0, 4)).toEqual(["merge-when-green", "merge-cooldown", "recheck-before-merge", "merge-targets"]);
   });
 
   it("suggests what needs attention before the usual ones when the box is empty", () => {

@@ -1650,6 +1650,29 @@ test("settings: grouped, searchable, filterable; a suggestion jumps to its setti
   s = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/settings")).json());
   expect(s.standing_approval).toBe(!before);
 
+  // A merge cooldown waits after leaving draft; a named reviewer ends
+  // it early, and clearing the reviewer sticks on the daemon.
+  await page.getByTestId("setting-merge-cooldown").scrollIntoViewIfNeeded();
+  await page.getByTestId("merge-cooldown-minutes").fill("5");
+  await page.getByTestId("merge-cooldown-reviewer").fill("chatgpt-codex-connector[bot]");
+  await page.getByTestId("merge-cooldown-save").click();
+  s = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/settings")).json());
+  expect(s.merge_cooldown_minutes).toBe(5);
+  expect(s.merge_cooldown_reviewer).toBe("chatgpt-codex-connector[bot]");
+  await page.getByTestId("merge-cooldown-reviewer").fill("");
+  await page.getByTestId("merge-cooldown-save").click();
+  s = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/settings")).json());
+  expect(s.merge_cooldown_reviewer).toBeNull();
+  expect(s.merge_cooldown_minutes).toBe(5);
+  // A value outside 0-120 is not offered as a save.
+  await page.getByTestId("merge-cooldown-minutes").fill("121");
+  await expect(page.getByTestId("merge-cooldown-save")).toHaveCount(0);
+  await page.getByTestId("merge-cooldown-minutes").fill("0");
+  await page.getByTestId("merge-cooldown-save").click();
+  s = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/settings")).json());
+  expect(s.merge_cooldown_minutes).toBe(0);
+  if (process.env.SHOTS) await page.getByTestId("setting-merge-cooldown").screenshot({ path: `${process.env.SHOTS}/merge-cooldown.png` });
+
   // Re-check before a merge defaults to Always; switching to the same-files
   // choice shows the files left out, and sticks on the daemon.
   await expect(page.getByTestId("recheck-before-merge-select")).toContainText("Always");

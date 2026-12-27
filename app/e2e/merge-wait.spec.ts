@@ -68,3 +68,48 @@ test("a refusal is not called a wait, in the row or on the page", async ({ page 
   await expect(note).toContainText("The check CI / rust failed");
   await expect(page.getByTestId("merge")).toBeEnabled();
 });
+
+test("a cooldown wait says when it merges, in the reader's own time", async ({ page }) => {
+  const until = new Date(Date.now() + 42 * 60000).toISOString();
+  await servePrWaiting(page, {
+    kind: "cooldown",
+    text: "Quark is waiting out the Project's 5-minute cooldown before merging. It merges automatically, or you can merge by hand.",
+    since: new Date(Date.now() - 3 * 60000).toISOString(),
+    until,
+    head_sha: "9f1e2d3c4b",
+  });
+  await open(page, "#/prs");
+  const row = page.getByTestId("pr-row").filter({ hasText: "OpenAPI check in CI" }).first();
+  const wait = row.getByTestId("pr-merge-wait");
+  await expect(wait).toBeVisible();
+  await expect(wait).toContainText("Waiting: cooldown before merging");
+  await expect(wait).toContainText("Merges automatically at");
+  await expect(wait).toContainText(new Date(until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+  await expect(wait).toHaveAttribute("title", /Merges automatically at/);
+  await row.click();
+  const note = page.getByTestId("pr-merge-wait-note");
+  await expect(note).toBeVisible();
+  await expect(note).toContainText("Merges automatically at");
+  await expect(page.getByTestId("merge")).toBeEnabled();
+  if (process.env.SHOTS) await page.getByTestId("pr-merge-wait-note").screenshot({ path: `${process.env.SHOTS}/merge-wait-cooldown.png` });
+});
+
+test("an unanswered review wait has its own words and no until time", async ({ page }) => {
+  await servePrWaiting(page, {
+    kind: "review_unanswered",
+    text: "A review comment on this pull request is still unanswered. It merges once the worker answers, or you can merge by hand.",
+    since: new Date(Date.now() - 8 * 60000).toISOString(),
+    head_sha: "9f1e2d3c4b",
+  });
+  await open(page, "#/prs");
+  const row = page.getByTestId("pr-row").filter({ hasText: "OpenAPI check in CI" }).first();
+  const wait = row.getByTestId("pr-merge-wait");
+  await expect(wait).toBeVisible();
+  await expect(wait).toContainText("Waiting: a review comment is unanswered");
+  await expect(wait).not.toContainText("Merges automatically at");
+  await row.click();
+  const note = page.getByTestId("pr-merge-wait-note");
+  await expect(note).toBeVisible();
+  await expect(note).toContainText("still unanswered");
+  if (process.env.SHOTS) await page.getByTestId("pr-merge-wait-note").screenshot({ path: `${process.env.SHOTS}/merge-wait-review-unanswered.png` });
+});

@@ -24,11 +24,13 @@ export function MergeWaitNote({ pr }: { pr: PullRequest }) {
   if (!text) return null;
   const since = mergeWaitSinceLabel(pr);
   const exact = mergeWaitExactSince(pr);
-  // The daemon's rate-limit text already says nothing is tried; the
-  // until time is the only addition.
+  // The daemon's texts say nothing is tried; the until time, in the
+  // reader's own time, is the addition.
   const body = pr.merge_wait?.kind === "rate_limited" && pr.merge_wait.until
     ? `GitHub is limiting requests. Nothing is tried until ${new Date(pr.merge_wait.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.`
-    : text;
+    : pr.merge_wait?.kind === "cooldown" && pr.merge_wait.until
+      ? `${text} Merges automatically at ${new Date(pr.merge_wait.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.`
+      : text;
   return (
     <div className="px-3 pt-2" data-testid="pr-merge-wait-note" title={exact ?? undefined}>
       <Banner tone="warn" title={isRefusal(pr) ? "Quark can't merge this by itself" : "Automatic merging is waiting"}>
@@ -49,6 +51,8 @@ const ROW_LEAD: Record<string, string> = {
   rate_limited: "Waiting: GitHub is limiting requests",
   refused: "Quark can't merge this by itself",
   merge_error: "Waiting: something went wrong",
+  cooldown: "Waiting: cooldown before merging",
+  review_unanswered: "Waiting: a review comment is unanswered",
 };
 
 /** The same wait, one truncated line in a pull request's row; full text on hover. */
@@ -59,7 +63,9 @@ export function MergeWaitRow({ pr }: { pr: PullRequest }) {
   const since = mergeWaitSinceLabel(pr);
   const exact = mergeWaitExactSince(pr);
   const lead = pr.merge_wait?.kind ? ROW_LEAD[pr.merge_wait.kind] ?? "Waiting" : "Waiting";
-  const line = `${lead} — ${text}${since ? ` ${since}.` : ""}`;
-  const hover = `${lead} — ${text}${exact ? ` ${exact}.` : ""}`;
+  const until = pr.merge_wait?.kind === "cooldown" && pr.merge_wait.until
+    ? ` Merges automatically at ${new Date(pr.merge_wait.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.` : "";
+  const line = `${lead} — ${text}${until}${since ? ` ${since}.` : ""}`;
+  const hover = `${lead} — ${text}${until}${exact ? ` ${exact}.` : ""}`;
   return <div className="pr-wait ellipsis" title={hover} data-testid="pr-merge-wait">{line}</div>;
 }
