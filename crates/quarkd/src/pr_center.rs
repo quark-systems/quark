@@ -1499,13 +1499,21 @@ impl PrCenter {
         let Some(head) = pr.head_sha.as_deref() else {
             return false;
         };
-        if pr.reviews.iter().any(|r| {
-            r.commit.as_deref() == Some(head)
-                && r.state == ReviewState::Approved
-                && r.author.as_deref() != pr.author.as_deref()
-        }) {
-            return false;
-        }
+        // A later approval on the head answers earlier reviews;
+        // one submitted before a review does not answer it.
+        use time::format_description::well_known::Rfc3339;
+        let parsed = |s: &Option<String>| {
+            s.as_deref()
+                .and_then(|v| time::OffsetDateTime::parse(v, &Rfc3339).ok())
+        };
+        let superseded = |r: &Review| {
+            pr.reviews.iter().any(|a| {
+                a.commit.as_deref() == Some(head)
+                    && a.state == ReviewState::Approved
+                    && a.author.as_deref() != pr.author.as_deref()
+                    && matches!((parsed(&r.submitted_at), parsed(&a.submitted_at)), (Some(before), Some(after)) if after > before)
+            })
+        };
         let store = self.store.clone();
         let id = pr.id.clone();
         let conversation =
@@ -1546,6 +1554,9 @@ impl PrCenter {
             .and_then(Result::ok)
             .unwrap_or_default();
         for r in asking {
+            if superseded(r) {
+                continue;
+            }
             match threads_of.get(&r.id) {
                 Some(threads) if !threads.is_empty() => {
                     if threads.iter().any(|th| {
@@ -2647,10 +2658,10 @@ fn asks_worker(pr: &PullRequest, r: &Review, threaded: &std::collections::HashSe
         ReviewState::ChangesRequested => true,
         ReviewState::Commented => {
             // A person's comment asks; a bot's plain comment does not,
-            // but a bot review that started inline threads (Codex's
-            // findings) does.
-            !r.body.trim().is_empty()
-                && (!r.author.as_deref().is_some_and(is_bot) || threaded.contains(&r.id))
+            // but a review that started inline threads (Codex's
+            // findings, even with no summary body) does.
+            threaded.contains(&r.id)
+                || (!r.body.trim().is_empty() && !r.author.as_deref().is_some_and(is_bot))
         }
         _ => false,
     }
@@ -2685,8 +2696,8 @@ fn review_message(pr: &PullRequest, r: &Review) -> String {
         "{who} {what} your pull request {url}{quoted}\n\nRead every comment on it, inline ones \
          too (`gh pr view {url} --comments`, and `gh api repos/{}/pulls/{}/comments`). Make \
          the changes it asks for on the same branch and push, then reply on each thread with \
-         what you did or why not.",
-        pr.repo, pr.number
+         what you did or why not.\n\nReview {} on this head.",
+        pr.repo, pr.number, r.id
     )
 }
 

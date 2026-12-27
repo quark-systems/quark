@@ -4466,3 +4466,73 @@ async fn turning_the_cooldown_on_while_a_green_pull_request_is_open_waits() {
     assert_eq!(h.engine.merge_attempts(), 1);
     assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "cooldown");
 }
+
+#[tokio::test]
+async fn an_empty_body_review_with_threads_is_findings_not_an_answer() {
+    let h = approved().await;
+    set_cooldown(&h, 5, Some("chatgpt-codex-connector"));
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.reviews = vec![Review {
+        id: "r1".into(),
+        author: Some("chatgpt-codex-connector[bot]".into()),
+        state: ReviewState::Commented,
+        body: String::new(),
+        submitted_at: None,
+        commit: Some("abc123".into()),
+    }];
+    pr.comments = Some(vec![inline_comment(
+        "c1",
+        "chatgpt-codex-connector[bot]",
+        "r1",
+        None,
+    )]);
+    h.forge.set(URL, pr);
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "review_unanswered"
+    );
+    assert_eq!(h.engine.merge_attempts(), 0);
+}
+
+#[tokio::test]
+async fn only_a_later_approval_answers_an_earlier_review() {
+    let asking = |at: &str| Review {
+        id: "r1".into(),
+        author: Some("matt".into()),
+        state: ReviewState::Commented,
+        body: "Please fix the empty cart message.".into(),
+        submitted_at: Some(at.into()),
+        commit: Some("abc123".into()),
+    };
+    let approval = |at: &str| Review {
+        id: "r2".into(),
+        author: Some("other".into()),
+        state: ReviewState::Approved,
+        body: String::new(),
+        submitted_at: Some(at.into()),
+        commit: Some("abc123".into()),
+    };
+    // Approval before the review: still holds.
+    let h = approved().await;
+    set_cooldown(&h, 5, None);
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.reviews = vec![
+        asking("2026-10-02T16:20:00Z"),
+        approval("2026-10-02T16:10:00Z"),
+    ];
+    h.forge.set(URL, pr);
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 0);
+    // Approval after the review answers it.
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.reviews = vec![
+        asking("2026-10-02T16:20:00Z"),
+        approval("2026-10-02T16:30:00Z"),
+    ];
+    h.forge.set(URL, pr);
+    center_at(&h, later).refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+}

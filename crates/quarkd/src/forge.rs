@@ -955,14 +955,17 @@ pub fn parse_thread_resolution(out: &[u8]) -> Result<Vec<ThreadResolved>, ForgeE
         data: GqlData,
     }
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct GqlData {
         repository: Option<GqlRepository>,
     }
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct GqlRepository {
         pull_request: Option<GqlPullRequest>,
     }
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct GqlPullRequest {
         review_threads: GqlThreads,
     }
@@ -971,6 +974,7 @@ pub fn parse_thread_resolution(out: &[u8]) -> Result<Vec<ThreadResolved>, ForgeE
         nodes: Vec<GqlThread>,
     }
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct GqlThread {
         is_resolved: bool,
         comments: GqlComments,
@@ -980,6 +984,7 @@ pub fn parse_thread_resolution(out: &[u8]) -> Result<Vec<ThreadResolved>, ForgeE
         nodes: Vec<GqlComment>,
     }
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct GqlComment {
         database_id: u64,
     }
@@ -1004,6 +1009,27 @@ pub fn parse_thread_resolution(out: &[u8]) -> Result<Vec<ThreadResolved>, ForgeE
                 })
         })
         .collect())
+}
+
+#[test]
+fn parses_thread_resolution_in_camel_case() {
+    let out = br#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[
+        {"isResolved":true,"comments":{"nodes":[{"databaseId":101}]}},
+        {"isResolved":false,"comments":{"nodes":[{"databaseId":102}]}}
+    ]}}}}}"#;
+    assert_eq!(
+        parse_thread_resolution(out).unwrap(),
+        vec![
+            ThreadResolved {
+                thread_id: "101".into(),
+                resolved: true
+            },
+            ThreadResolved {
+                thread_id: "102".into(),
+                resolved: false
+            },
+        ]
+    );
 }
 
 impl GhForge {
