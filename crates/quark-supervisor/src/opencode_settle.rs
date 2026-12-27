@@ -36,7 +36,32 @@ pub fn dead_provider_config(providers: &[String]) -> String {
             json!({"settings": {"baseURL": "http://127.0.0.1:1/v1", "apiKey": "quark-settle"}}),
         );
     }
-    json!({"providers": map}).to_string()
+    // No plugins and no MCP servers in the private server: the settle
+    // run needs neither, and a plugin or server from the person's
+    // configuration must not act in it.
+    json!({"providers": map, "plugin": [], "mcp": {"servers": {}}}).to_string()
+}
+
+/// What a settle attempt ended in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleOutcome {
+    /// The mark was set, and is clear afterwards.
+    Settled,
+    /// Not settled, and no harm done: unmarked, live, or a provider
+    /// that cannot be blocked for sure.
+    Skipped,
+    /// The mark was set but the settle did not clear it.
+    Failed,
+}
+
+/// Whether a session should be settled: marked, not live, and its
+/// provider can be blocked by the dead-provider override.
+pub fn should_settle(
+    mark: quark_harness::opencode::SuspendedMark,
+    live_changed: bool,
+    provider_blockable: bool,
+) -> bool {
+    mark == quark_harness::opencode::SuspendedMark::Marked && !live_changed && provider_blockable
 }
 
 /// The provider ids in `opencode models` output (`provider/model` lines).
@@ -121,20 +146,58 @@ pub async fn settle_with_wait(api: &dyn SettleApi, session: &str, wait: Duration
     false
 }
 
-/// The provider ids `opencode models` lists, or `None` when the binary
-/// cannot say: settling without the dead-provider override could reach a
-/// real provider, so the caller leaves the session marked instead.
-pub async fn discover_providers() -> Option<Vec<String>> {
-    let out = tokio::process::Command::new("opencode")
-        .arg("models")
-        .output()
+/// The provider ids in `opencode debug config` output: the providers
+/// in each loaded document (the person's and a project folder's), so a
+/// project-level provider is covered too.
+pub fn providers_from_debug_config(text: &str) -> Vec<String> {
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    if let Ok(Value::Array(docs)) = serde_json::from_str::<Value>(text) {
+        for doc in docs {
+            if let Some(providers) = doc
+                .get("info")
+                .and_then(|i| i.get("providers"))
+                .and_then(Value::as_object)
+            {
+                out.extend(providers.keys().cloned());
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// The providers a session in `dir` can use, or `None` when OpenCode
+/// cannot say: settling without the dead-provider override could reach
+/// a real provider, so the caller leaves the session marked instead.
+/// Bounded: a stuck `opencode` cannot block the settle.
+pub async fn discover_providers(dir: Option<&std::path::Path>) -> Option<Vec<String>> {
+    let mut cmd = tokio::process::Command::new("opencode");
+    cmd.args(["debug", "config", "--standalone"])
+        .kill_on_drop(true);
+    if let Some(dir) = dir {
+        cmd.current_dir(dir);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
         .await
+        .ok()?
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let providers = provider_ids(&String::from_utf8_lossy(&out.stdout));
+    let providers = providers_from_debug_config(&String::from_utf8_lossy(&out.stdout));
     (!providers.is_empty()).then_some(providers)
+}
+
+/// Whether the session's rows changed during a one-second watch: a
+/// session live in another server writes as it works. A stopped one
+/// does not change. Relies on `time_updated`/`time_busy`/message count
+/// moving while a turn runs; a live session between turns can look
+/// stopped, so callers re-check right before starting.
+pub async fn session_is_live(db: &std::path::Path, session: &str) -> bool {
+    let Some(first) = quark_harness::opencode::session_activity(db, session) else {
+        return false;
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    quark_harness::opencode::session_activity(db, session).is_some_and(|second| second != first)
 }
 
 /// A free local port for the private server.
@@ -146,15 +209,45 @@ fn free_port() -> Option<u16> {
         .map(|a| a.port())
 }
 
-/// Settle one OpenCode session on a private bare server. Never starts
-/// `--service`, and never names any session but `session`.
-pub async fn settle(session: &str) -> bool {
-    let Some(providers) = discover_providers().await else {
+/// Settle one OpenCode session on a private bare server, decided by
+/// its suspended mark in the database at `db`. Never starts
+/// `--service`, and never names any session but `session`. The whole
+/// settle is bounded, and the server is killed on every exit path.
+pub async fn settle(db: &std::path::Path, session: &str) -> SettleOutcome {
+    let mark = quark_harness::opencode::suspended_mark(db, session);
+    if mark == quark_harness::opencode::SuspendedMark::Unmarked {
+        return SettleOutcome::Skipped;
+    }
+    if mark == quark_harness::opencode::SuspendedMark::Unknown {
+        tracing::warn!(session, "not settling: cannot read the suspended mark");
+        return SettleOutcome::Failed;
+    }
+    let dir = quark_harness::opencode::session_directory(db, session);
+    if session_is_live(db, session).await {
+        tracing::info!(
+            session,
+            "not settling yet: the session is live in another server"
+        );
+        return SettleOutcome::Skipped;
+    }
+    let Some(providers) = discover_providers(dir.as_deref()).await else {
         tracing::warn!(session, "not settling: cannot list OpenCode providers");
-        return false;
+        return SettleOutcome::Failed;
     };
+    // Only a provider from a loaded configuration can be blocked by
+    // the override. A built-in provider's endpoint is not in
+    // `settings`, so it cannot be blocked for sure.
+    let blockable = quark_harness::opencode::session_provider(db, session)
+        .is_some_and(|provider| providers.contains(&provider));
+    if !should_settle(mark, false, blockable) {
+        tracing::warn!(
+            session,
+            "not settling: its provider cannot be blocked for sure"
+        );
+        return SettleOutcome::Skipped;
+    }
     let Some(port) = free_port() else {
-        return false;
+        return SettleOutcome::Failed;
     };
     let mut child = match tokio::process::Command::new("opencode")
         .args([
@@ -165,45 +258,62 @@ pub async fn settle(session: &str) -> bool {
             "127.0.0.1",
         ])
         .env("OPENCODE_CONFIG_CONTENT", dead_provider_config(&providers))
+        // Second barrier: even a provider the override missed cannot
+        // leave the machine through a proxy.
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("ALL_PROXY", "http://127.0.0.1:1")
+        .env("NO_PROXY", "127.0.0.1,localhost")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
         .spawn()
     {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(session, error = %e, "not settling: cannot start a private OpenCode server");
-            return false;
+            return SettleOutcome::Failed;
         }
     };
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill().await;
-        return false;
+        return SettleOutcome::Failed;
     };
     // Wait for the listening line, which carries the password.
-    let password = async {
+    let password = tokio::time::timeout(Duration::from_secs(15), async {
         use tokio::io::{AsyncBufReadExt, BufReader};
         let mut lines = BufReader::new(&mut stdout).lines();
-        let mut got = None;
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(pw) = server_password(&line) {
-                got = Some(pw);
-                break;
+                return Some(pw);
             }
         }
-        got
-    }
-    .await;
+        None
+    })
+    .await
+    .ok()
+    .flatten();
     let Some(password) = password else {
         let _ = child.kill().await;
-        return false;
+        return SettleOutcome::Failed;
     };
     let api = CliApi {
         base: format!("http://127.0.0.1:{port}"),
         password,
     };
-    let settled = settle_with(&api, session).await;
+    let ran = tokio::time::timeout(Duration::from_secs(90), settle_with(&api, session))
+        .await
+        .unwrap_or(false);
     let _ = child.kill().await;
-    settled
+    // Settled only when the mark is clear afterwards.
+    if ran
+        && quark_harness::opencode::suspended_mark(db, session)
+            == quark_harness::opencode::SuspendedMark::Unmarked
+    {
+        SettleOutcome::Settled
+    } else {
+        SettleOutcome::Failed
+    }
 }
 
 /// [`SettleApi`] over the `opencode api` CLI, against one private server.
@@ -221,14 +331,18 @@ impl CliApi {
     ) -> Result<String, String> {
         let mut cmd = tokio::process::Command::new("opencode");
         cmd.args(["api", "--server", &self.base, operation])
-            .env("OPENCODE_PASSWORD", &self.password);
+            .env("OPENCODE_PASSWORD", &self.password)
+            .kill_on_drop(true);
         for (k, v) in params {
             cmd.args(["--param", &format!("{k}={v}")]);
         }
         if let Some(data) = data {
             cmd.args(["--data", &data.to_string()]);
         }
-        let out = cmd.output().await.map_err(|e| e.to_string())?;
+        let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+            .await
+            .map_err(|_| "opencode api timed out".to_string())?
+            .map_err(|e| e.to_string())?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).into_owned());
         }
@@ -416,6 +530,29 @@ mod tests {
             .unwrap()
             .iter()
             .all(|c| !c.starts_with("interrupt:")));
+    }
+
+    #[test]
+    fn only_a_marked_idle_blockable_session_is_settled() {
+        use quark_harness::opencode::SuspendedMark::*;
+        assert!(should_settle(Marked, false, true));
+        assert!(!should_settle(Unmarked, false, true));
+        assert!(!should_settle(Unknown, false, true));
+        assert!(!should_settle(Marked, true, true));
+        assert!(!should_settle(Marked, false, false));
+    }
+
+    #[test]
+    fn providers_come_from_loaded_documents_including_a_project() {
+        let text = r#"[
+          {"type": "document", "path": "/home/u/.config/opencode/opencode.json",
+           "info": {"providers": {"fake": {}}}},
+          {"type": "document", "path": "/work/opencode.json",
+           "info": {"providers": {"proj": {}, "fake": {}}}},
+          {"type": "directory", "path": "/work"}
+        ]"#;
+        assert_eq!(providers_from_debug_config(text), ["fake", "proj"]);
+        assert!(providers_from_debug_config("not json").is_empty());
     }
 
     #[test]
