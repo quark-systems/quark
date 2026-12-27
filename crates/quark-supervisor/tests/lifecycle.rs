@@ -2096,19 +2096,15 @@ async fn two_marks_over_one_cut_do_not_answer_either_message() {
             .iter()
             .all(|s| s.status() == quark_supervisor::SteerStatus::Delivered),
         "{:?}",
-        w.steers
-            .iter()
-            .map(|s| s.status())
-            .collect::<Vec<_>>()
+        w.steers.iter().map(|s| s.status()).collect::<Vec<_>>()
     );
     append_status(&g.dir.join("status"), "working: after both marks");
     sup.tick().await.unwrap();
     let w = sup.task(&p, &t).unwrap().1;
-    assert!(
-        w.steers
-            .iter()
-            .all(|s| s.status() == quark_supervisor::SteerStatus::Answered)
-    );
+    assert!(w
+        .steers
+        .iter()
+        .all(|s| s.status() == quark_supervisor::SteerStatus::Answered));
 }
 
 /// Two messages delivered over one cut on a worker host: the same,
@@ -2150,10 +2146,7 @@ async fn two_marks_over_one_cut_on_a_worker_host_answer_neither() {
             .iter()
             .all(|s| s.status() == quark_supervisor::SteerStatus::Delivered),
         "{:?}",
-        w.steers
-            .iter()
-            .map(|s| s.status())
-            .collect::<Vec<_>>()
+        w.steers.iter().map(|s| s.status()).collect::<Vec<_>>()
     );
 }
 

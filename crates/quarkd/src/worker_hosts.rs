@@ -955,6 +955,7 @@ impl quark_supervisor::HostPlace for Place {
             .map(|(identity, len)| quark_core::worker::StatusMark {
                 identity: identity.into(),
                 len,
+                epoch: 0,
             }))
     }
 

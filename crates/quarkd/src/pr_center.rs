@@ -1306,10 +1306,11 @@ impl PrCenter {
         };
         let store = self.store.clone();
         let id = id.to_string();
-        if let Err(e) = tokio::task::spawn_blocking(move || store.restore_merge_wait(&id, &row))
-            .await
+        let id_for_log = id.clone();
+        if let Err(e) =
+            tokio::task::spawn_blocking(move || store.restore_merge_wait(&id, &row)).await
         {
-            tracing::warn!(pr = %id, error = %e, "last-try wait not restored");
+            tracing::warn!(pr = %id_for_log, error = %e, "last-try wait not restored");
         }
     }
 
