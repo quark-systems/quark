@@ -146,10 +146,10 @@ export function ImagePreview({ images, initial = 0, title, open, onOpenChange }:
               onLoad={(e) => {
                 const t = e.currentTarget;
                 const src = image.src;
-                // A load event can reach the page before the image has decoded
-                // (a cached blob inserted just now), when naturalWidth is
-                // still 0. Reading it then would stick with NO_SIZE for an
-                // image that does have a size, so wait for the decode itself
+                // Guard against a load event that arrives while the image
+                // has no size yet: naturalWidth and naturalHeight are still
+                // 0, and recording then would stick with NO_SIZE for an
+                // image that may have a size. Wait for the decode itself
                 // and only fall back to NO_SIZE once it is done (an SVG
                 // without width and height has no natural size).
                 const record = () => {
