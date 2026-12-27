@@ -511,3 +511,155 @@ async fn recover_requeues_a_session_whose_end_was_recorded() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_held_session_is_not_queued_until_its_run_ends() {
+    let env = Env::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_settle(Arc::new(SlowSettle(calls.clone())));
+    let (p1, t1) = ids("t1");
+    let (p2, t2) = ids("t2");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let first = agent_session(&sup, &p1, &t1);
+    sup.cancel(&p1, &t1).await.unwrap();
+    eventually("first settle running", async || {
+        calls.lock().unwrap().contains(&format!("started:{first}"))
+    })
+    .await;
+    sup.spawn(oc_request(&env, "t2")).await.unwrap();
+    let second = agent_session(&sup, &p2, &t2);
+    // Hold the second: a resume is coming. Queueing must not start it.
+    sup.wait_or_cancel_settle(&second).await;
+    sup.queue_settle(&second, Some(std::time::SystemTime::now()));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !calls.lock().unwrap().contains(&format!("started:{second}")),
+        "{:?}",
+        calls.lock().unwrap()
+    );
+    // Let the first settle finish being cancelled, then end the
+    // second run by killing its terminal: the tick's Exited path
+    // drops the hold and queues it.
+    sup.wait_or_cancel_settle(&first).await;
+    let terminal = sup.task(&p2, &t2).unwrap().1.current.unwrap().session;
+    pty.kill(&terminal).await.unwrap();
+    sup.tick().await.unwrap();
+    eventually("second settled after its run ended", async || {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == &format!("started:{second}"))
+    })
+    .await;
+}
+
+type DeadlineCalls = Arc<Mutex<Vec<(String, Option<std::time::SystemTime>)>>>;
+
+struct DeadlineFake {
+    calls: DeadlineCalls,
+}
+
+#[async_trait]
+impl OpencodeSettle for DeadlineFake {
+    async fn settle(
+        &self,
+        session: &str,
+        deadline: Option<std::time::SystemTime>,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> SettleOutcome {
+        let mut calls = self.calls.lock().unwrap();
+        calls.push((session.to_string(), deadline));
+        if calls.len() == 1 {
+            SettleOutcome::Failed
+        } else {
+            SettleOutcome::Settled
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_later_deadline_on_a_pending_session_makes_it_due() {
+    let env = Env::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_settle(Arc::new(DeadlineFake {
+            calls: calls.clone(),
+        }));
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    sup.cancel(&p, &t).await.unwrap();
+    // The first attempt fails and is re-queued with a long wait. A
+    // re-queue with a later deadline must be taken (not dropped
+    // because it is already pending) and made due now.
+    eventually("first attempt", async || !calls.lock().unwrap().is_empty()).await;
+    let early = calls.lock().unwrap()[0].1;
+    assert!(early.is_some());
+    sup.queue_settle(&session, Some(later));
+    eventually("second attempt with the later deadline", async || {
+        calls.lock().unwrap().len() >= 2
+    })
+    .await;
+    assert_eq!(calls.lock().unwrap()[1].1, Some(later));
+}
+
+struct SlowDeadlineFake {
+    calls: DeadlineCalls,
+}
+
+#[async_trait]
+impl OpencodeSettle for SlowDeadlineFake {
+    async fn settle(
+        &self,
+        session: &str,
+        deadline: Option<std::time::SystemTime>,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> SettleOutcome {
+        let first = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((session.to_string(), deadline));
+            calls.len() == 1
+        };
+        if first {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            SettleOutcome::Failed
+        } else {
+            SettleOutcome::Settled
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_later_deadline_on_an_active_session_is_kept_for_the_retry() {
+    let env = Env::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_settle(Arc::new(SlowDeadlineFake {
+            calls: calls.clone(),
+        }));
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    let later = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_000);
+    sup.cancel(&p, &t).await.unwrap();
+    eventually("first attempt running", async || {
+        !calls.lock().unwrap().is_empty()
+    })
+    .await;
+    sup.queue_settle(&session, Some(later));
+    // The retry wait is long; the later deadline is kept for it
+    // through the deadline update, so a second queue while the
+    // first is still active must not start a duplicate attempt.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}

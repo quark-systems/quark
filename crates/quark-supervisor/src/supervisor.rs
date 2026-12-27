@@ -502,7 +502,7 @@ impl Drop for HeldGuard {
 /// The background settle queue's shared state, under one lock so
 /// pending, active and running change together.
 #[derive(Default)]
-struct SettleState {
+pub(crate) struct SettleState {
     inner: Mutex<SettleInner>,
 }
 
@@ -5449,14 +5449,14 @@ impl Supervisor {
     }
 }
 
-/// Queue `session` on `state`, starting the drain loop if needed.
-/// Shared by the supervisor's queue and `recover`'s background scan.
 /// Drop a session from the held set, at the end of its run.
 fn release_held(state: &Arc<SettleState>, session: &str) {
     state.inner.lock().unwrap().held.remove(session);
 }
 
-fn queue_settle_state(
+/// Queue `session` on `state`, starting the drain loop if needed.
+/// Shared by the supervisor's queue and `recover`'s background scan.
+pub(crate) fn queue_settle_state(
     state: &Arc<SettleState>,
     settle: Option<Arc<dyn OpencodeSettle>>,
     session: &str,
@@ -5559,7 +5559,9 @@ async fn settle_loop(state: Arc<SettleState>, settle: Arc<dyn OpencodeSettle>) {
             }
         };
         if let Some(wait) = wait {
-            tokio::time::sleep(wait).await;
+            // Poll, so a re-queue that makes an entry due now is
+            // picked up at once instead of after the whole wait.
+            tokio::time::sleep(wait.min(Duration::from_millis(200))).await;
             continue;
         }
         let Some((mut entry, cancel)) = entry else {
@@ -6256,5 +6258,39 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join(".git"), "gitdir: x").unwrap();
         assert!(assert_isolated(&nested, &repo).is_err());
+    }
+    #[tokio::test]
+    async fn a_held_session_is_not_queued_by_the_scan_path() {
+        let state = Arc::new(SettleState::default());
+        // Held (a resume is coming): the scan's queue must refuse.
+        state
+            .inner
+            .lock()
+            .unwrap()
+            .held
+            .insert("ses_held".to_string());
+        queue_settle_state(&state, Some(Arc::new(NoopSettle)), "ses_held", None);
+        assert!(state.inner.lock().unwrap().pending.is_empty());
+        // Released at the end of the run: queued again.
+        release_held(&state, "ses_held");
+        queue_settle_state(&state, Some(Arc::new(NoopSettle)), "ses_held", None);
+        let inner = state.inner.lock().unwrap();
+        assert_eq!(inner.pending.len() + inner.active.is_some() as usize, 1);
+    }
+
+    struct NoopSettle;
+
+    #[async_trait::async_trait]
+    impl OpencodeSettle for NoopSettle {
+        async fn settle(
+            &self,
+            _session: &str,
+            _deadline: Option<SystemTime>,
+            _cancel: &std::sync::atomic::AtomicBool,
+        ) -> crate::opencode_settle::SettleOutcome {
+            // Block so the entry stays visible to the test.
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            crate::opencode_settle::SettleOutcome::Settled
+        }
     }
 }

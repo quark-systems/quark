@@ -44,27 +44,36 @@ pub fn settle_config() -> String {
 pub const DUMMY_PROVIDER: &str = "quark-settle";
 pub const DUMMY_MODEL: &str = "dummy";
 
-/// This machine's last boot, in epoch milliseconds: `btime` in
-/// `/proc/stat` on Linux, `kern.boottime` on macOS.
+/// The boot time in `sysctl -n kern.boottime` output
+/// (`{ sec = 1700000000, usec = 0 }`), in epoch milliseconds.
+pub fn parse_boottime(text: &str) -> Option<i64> {
+    let sec = text.split('=').nth(1)?.split(',').next()?.trim();
+    sec.parse::<i64>().ok().map(|s| s * 1000)
+}
+
+/// This machine's last boot, in epoch milliseconds.
+#[cfg(target_os = "linux")]
 pub fn boot_ms() -> Option<i64> {
-    if let Ok(stat) = std::fs::read_to_string("/proc/stat") {
-        for line in stat.lines() {
-            if let Some(rest) = line.strip_prefix("btime ") {
-                return rest.trim().parse::<i64>().ok().map(|s| s * 1000);
-            }
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    for line in stat.lines() {
+        if let Some(rest) = line.strip_prefix("btime ") {
+            return rest.trim().parse::<i64>().ok().map(|s| s * 1000);
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        let out = std::process::Command::new("sysctl")
-            .args(["-n", "kern.boottime"])
-            .output()
-            .ok()?;
-        // `{ sec = 1700000000, usec = 0 }`
-        let text = String::from_utf8_lossy(&out.stdout);
-        let sec = text.split('=').nth(1)?.split(',').next()?.trim();
-        return sec.parse::<i64>().ok().map(|s| s * 1000);
-    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub fn boot_ms() -> Option<i64> {
+    let out = std::process::Command::new("sysctl")
+        .args(["-n", "kern.boottime"])
+        .output()
+        .ok()?;
+    parse_boottime(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn boot_ms() -> Option<i64> {
     None
 }
 
@@ -78,12 +87,6 @@ fn own_claims() -> &'static std::sync::Mutex<std::collections::HashMap<String, i
     OWN_CLAIMS.get_or_init(Default::default)
 }
 
-/// Whether the last claim (`time_busy`) is safe to settle: it falls
-/// inside a run of Quark's own that has ended (`claim_deadline`), or
-/// before this machine last booted. A later claim was made by another
-/// server after Quark's run ended, so settling would start a second
-/// run beside it. With no recorded end, only a pre-boot claim is
-/// safe: the safe side.
 /// Whether the last claim is safe to settle: this settle's own
 /// earlier claim, or one inside Quark's own run that has ended
 /// (`claim_deadline`), or before boot. A later claim was made by
@@ -334,20 +337,17 @@ pub async fn settle(
         )
         .await;
     }
-    // Only switch back once the run is confirmed stopped: switching
-    // while it still runs would let a later model call use the
-    // original provider. If it cannot be confirmed, end this server
-    // and switch back on a fresh bare one, which resumes nothing.
-    let stopped = confirm_stopped(&api, session).await;
-    if stopped {
-        let _ = api.switch_model(session, &original).await;
-        api.kill().await;
-    } else {
-        api.kill().await;
-        if let Some(mut fresh) = start_private_server(session).await {
-            let _ = fresh.switch_model(session, &original).await;
-            fresh.kill().await;
-        }
+    // Always interrupt, end this server, and switch back on a fresh
+    // bare one. The run may not have started yet when the settle was
+    // cancelled, so confirming "not running" here proves nothing: on
+    // this server it could start after the switch back and call the
+    // original provider. A fresh server resumes nothing, so the
+    // switch back there is safe however the run ended.
+    let _ = api.interrupt(session).await;
+    api.kill().await;
+    if let Some(mut fresh) = start_private_server(session).await {
+        let _ = fresh.switch_model(session, &original).await;
+        fresh.kill().await;
     }
     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
         return SettleOutcome::Cancelled;
@@ -432,22 +432,6 @@ impl PrivateServer {
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
     }
-}
-
-/// Interrupt the session and confirm it is not running, within ten
-/// seconds. The interrupt is always sent first, however the run
-/// ended.
-async fn confirm_stopped(api: &CliApi, session: &str) -> bool {
-    let _ = api.interrupt(session).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while tokio::time::Instant::now() < deadline {
-        match api.running(session).await {
-            Ok(false) => return true,
-            Ok(true) => tokio::time::sleep(Duration::from_millis(200)).await,
-            Err(_) => return false,
-        }
-    }
-    false
 }
 
 /// [`SettleApi`] over the `opencode api` CLI, against one private server.
@@ -697,6 +681,16 @@ mod tests {
             .unwrap()
             .iter()
             .all(|c| !c.starts_with("interrupt:")));
+    }
+
+    #[test]
+    fn boottime_parses_the_sysctl_output() {
+        assert_eq!(
+            parse_boottime("{ sec = 1700000000, usec = 0 }"),
+            Some(1_700_000_000_000)
+        );
+        assert_eq!(parse_boottime("garbage"), None);
+        assert_eq!(parse_boottime(""), None);
     }
 
     #[test]
