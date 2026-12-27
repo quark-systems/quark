@@ -593,6 +593,15 @@ impl EngineAdapter for NativeEngine {
         }))
     }
 
+    async fn base_clear(
+        &self,
+        project_id: &str,
+        repo: &str,
+        base: &str,
+    ) -> Result<bool, EngineError> {
+        self.verify.base_clear(project_id, repo, base).await
+    }
+
     async fn merge_pull_request(
         &self,
         ws: &WorkspaceRef,

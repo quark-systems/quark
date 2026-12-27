@@ -596,6 +596,22 @@ impl NativeVerify {
         self.merge.guard().answer(decision).await.map_err(core)
     }
 
+    /// Whether `repo`'s `base` branch may be merged into without a full
+    /// merge try: its newest checks pass, or a person overrode the
+    /// red-main guardrail. Only the guard's reading of the base branch
+    /// is spent; see [`GuardedMerge::base_clear`].
+    pub async fn base_clear(
+        &self,
+        project_id: &str,
+        repo: &str,
+        base: &str,
+    ) -> Result<bool, EngineError> {
+        self.merge
+            .base_clear(&ProjectId::new(project_id.to_string()), repo, base)
+            .await
+            .map_err(core)
+    }
+
     /// Standing approval is recorded per repo in the event log.
     pub async fn set_standing_approval(
         &self,
