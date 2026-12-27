@@ -8,6 +8,10 @@ page lists every merged pull request.
 
 ## Unreleased
 
+### Changed
+
+- The desktop app and its build tools are on newer versions of the libraries they already use, with no change to how Quark works.
+
 ### Added
 
 - Dependabot checks the Rust dependencies (both `Cargo.lock` files) and the app's npm dependencies weekly, grouping minor and patch updates into one pull request per manifest, leaving major updates out and waiting seven days after a release before proposing it. Security updates are not held back by this.
