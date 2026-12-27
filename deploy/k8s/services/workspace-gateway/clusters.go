@@ -437,10 +437,12 @@ func (c *clusters) suspend(w http.ResponseWriter, r *http.Request, dp string) {
 		return
 	}
 	for _, ref := range refs {
+		suspend := c.workers.actors.Suspend
 		if ref.name != clusterRef(dp).name {
 			c.workers.drop(ref)
+			suspend = c.workers.actors.SuspendAsync
 		}
-		err := c.workers.actors.Suspend(r.Context(), ref)
+		err := suspend(r.Context(), ref)
 		if code := status.Code(err); err != nil && code != codes.FailedPrecondition && code != codes.NotFound {
 			clusterError(w, http.StatusBadGateway, "suspend_failed", err.Error())
 			return

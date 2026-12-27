@@ -25,6 +25,8 @@ type fakeWorkerActors struct {
 	// hold, when set, makes a suspend wait for it; suspendErr is its context's error then.
 	hold       chan struct{}
 	suspendErr error
+	async      []actorRef // those of suspended that didn't wait for the upload
+	snapshots  map[actorRef][]*ateapi.Snapshot
 }
 
 // suspendedCount waits a moment for a suspend, which runs apart from its request.
@@ -51,7 +53,7 @@ func (f *fakeWorkerActors) Actor(_ context.Context, ref actorRef) (*ateapi.Actor
 		return nil, status.Error(codes.NotFound, "no actor")
 	}
 	return &ateapi.Actor{Metadata: &ateapi.ResourceMetadata{Atespace: ref.atespace, Name: ref.name, Uid: "uid-" + ref.name},
-		Status: &ateapi.ActorStatus{State: st}}, nil
+		Status: &ateapi.ActorStatus{State: st, Snapshots: f.snapshots[ref]}}, nil
 }
 
 func (f *fakeWorkerActors) Suspend(ctx context.Context, ref actorRef) error {
@@ -64,6 +66,13 @@ func (f *fakeWorkerActors) Suspend(ctx context.Context, ref actorRef) error {
 	f.suspendErr = ctx.Err()
 	f.actors[ref] = ateapi.ActorState_ACTOR_STATE_SUSPENDED
 	return nil
+}
+
+func (f *fakeWorkerActors) SuspendAsync(ctx context.Context, ref actorRef) error {
+	f.mu.Lock()
+	f.async = append(f.async, ref)
+	f.mu.Unlock()
+	return f.Suspend(ctx, ref)
 }
 
 func (f *fakeWorkerActors) Revert(_ context.Context, atespace, actor string) error {
@@ -297,6 +306,9 @@ func TestClusterSleepsAndUpgradesWithItsWorkerHosts(t *testing.T) {
 	if got := actors.suspended; len(got) != 2 || got[0] != w1 || got[1] != core {
 		t.Fatalf("suspended %v, want the worker host then the core", got)
 	}
+	if got := actors.async; len(got) != 1 || got[0] != w1 {
+		t.Fatalf("suspended asynchronously %v, want the worker host only", got)
+	}
 	// No upgrader: this Quark Cluster can't upgrade.
 	if w := f.do("POST", "/_clusters/dp_abc/upgrade", "svc-token", ""); w.Code != 501 {
 		t.Fatalf("upgrade without an upgrader: %d", w.Code)
@@ -385,6 +397,18 @@ func TestAWorkerHostIsRevertedForItsCore(t *testing.T) {
 	}
 	if w := f.do("POST", "/_clusters/dp_abc/machines/w9/revert", "svc-token", ""); w.Code != 404 {
 		t.Fatalf("revert of no such machine: %d", w.Code)
+	}
+	// Its newest save is on its node only: a revert would throw that away.
+	w3 := actorRef{"dp-abc", "w-w3"}
+	actors.actors[w3] = ateapi.ActorState_ACTOR_STATE_CRASHED
+	actors.snapshots = map[actorRef][]*ateapi.Snapshot{w3: {savedOn("", 7, true), savedOn("node-1", 8, false)}}
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w3/revert", "svc-token", ""); w.Code != 409 ||
+		actors.actors[w3] != ateapi.ActorState_ACTOR_STATE_CRASHED {
+		t.Fatalf("revert while its save uploads: %d %s", w.Code, w.Body)
+	}
+	actors.snapshots[w3][1] = savedOn("node-1", 8, true)
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w3/revert", "svc-token", ""); w.Code != 204 {
+		t.Fatalf("revert once uploaded: %d %s", w.Code, w.Body)
 	}
 	if w := f.do("POST", "/_clusters/dp_abc/machines/w1/revert", "", ""); w.Code != 401 {
 		t.Fatalf("revert without the token: %d", w.Code)

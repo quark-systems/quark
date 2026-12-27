@@ -41,7 +41,11 @@ func (f *fakeIdleActors) ActorState(context.Context, actorRef) (ateapi.ActorStat
 	return f.state, nil
 }
 func (f *fakeIdleActors) Suspend(context.Context, actorRef) error { f.rec("suspend"); return nil }
-func (f *fakeIdleActors) Resume(context.Context, actorRef) error  { f.rec("resume"); return f.resumeErr }
+func (f *fakeIdleActors) FinishSuspend(context.Context, actorRef) error {
+	f.rec("finish-suspend")
+	return nil
+}
+func (f *fakeIdleActors) Resume(context.Context, actorRef) error { f.rec("resume"); return f.resumeErr }
 func (f *fakeIdleActors) Eviction(context.Context, actorRef) (time.Time, error) {
 	return f.sigterm, nil
 }

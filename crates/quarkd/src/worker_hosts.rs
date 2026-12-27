@@ -96,7 +96,8 @@ pub const TMUX_SOCKET: &str = "quark";
 const REPAIR_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// Longest a worker host takes to go to sleep (a 24 GiB host's snapshot is
-/// about 7 minutes). One still going to sleep after this is stuck, and is
+/// about 7 minutes). Each wake meanwhile has the gateway finish a sleep that
+/// failed part-way, so one still going to sleep after this is stuck, and is
 /// replaced at once: Substrate can't revert a sleep that never finished.
 const SLEEP_MAX: Duration = Duration::from_secs(15 * 60);
 
@@ -107,7 +108,8 @@ enum Repair {
     /// machine that runs, whose newest work the next steps would lose.
     #[default]
     Nap,
-    /// Back to its last saved state (a crashed run or a stuck sleep thrown away).
+    /// Back to its last saved state: what it did since is thrown away. Not while
+    /// that may have work that is nowhere else.
     Revert,
     /// A fresh machine; worktrees come back from their checkpoints. Not while
     /// the host may have work that is nowhere else.
@@ -116,6 +118,13 @@ enum Repair {
     GiveUp,
     /// Said so.
     Done,
+}
+
+impl Repair {
+    /// Whether the step throws away what only the host has.
+    fn loses_work(self) -> bool {
+        matches!(self, Self::Revert | Self::Replace)
+    }
 }
 
 /// When a worker host that keeps failing to come up is due its next repair
@@ -1755,7 +1764,7 @@ impl Connection {
                             doctor.due(now, self.machine_runs().await)
                         }
                     };
-                    if step == Some(Repair::Replace) {
+                    if step.is_some_and(Repair::loses_work) {
                         held = self.held();
                         if held.is_some() {
                             doctor.hold();
@@ -1903,7 +1912,7 @@ impl Connection {
             .map(|t| t.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        tracing::error!(host = %self.host.id, tasks = %tasks, "worker host is still stuck; not replacing it, because it may have work that isn't on GitHub");
+        tracing::error!(host = %self.host.id, tasks = %tasks, "worker host is still stuck; not reverting or replacing it, because it may have work that isn't on GitHub");
         Some(format!(
             "Quark could not repair this worker host, and keeps it because it may have work that \
              isn't on GitHub yet, of: {tasks}. It is replaced once those tasks are cleared"
@@ -2607,6 +2616,20 @@ pub(crate) mod tests {
         .await;
         assert!(format!("{:#}", got.err().unwrap()).contains("did not dial in"));
         assert!(b.0.load(std::sync::atomic::Ordering::Relaxed) >= 3);
+    }
+
+    #[test]
+    fn only_the_steps_that_lose_work_are_held_for_it() {
+        assert!(Repair::Revert.loses_work() && Repair::Replace.loses_work());
+        assert!(!Repair::Nap.loses_work() && !Repair::GiveUp.loses_work());
+
+        // A held revert is not skipped to: once released, a fresh host is next.
+        let t0 = Instant::now();
+        let mut d = Doctor::default();
+        assert_eq!(d.due(t0, false), None);
+        assert_eq!(d.due(t0 + REPAIR_AFTER, false), Some(Repair::Revert));
+        d.hold();
+        assert_eq!(d.due(t0 + REPAIR_AFTER * 2, false), Some(Repair::Replace));
     }
 
     #[test]

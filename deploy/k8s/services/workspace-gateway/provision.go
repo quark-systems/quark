@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -366,6 +367,10 @@ func (p *ateProvisioner) Provision(ctx context.Context, ref actorRef, persona st
 			if resumed { // crashed again after our resume: don't loop
 				return fmt.Errorf("actor is %s", st)
 			}
+			// A revert goes back to the last snapshot in object storage, and drops a newer one still uploading.
+			if persona == workerTemplate && savePending(a) && time.Since(crashTime(a)) < crashedSaveWait {
+				return fmt.Errorf("actor is %s: its last save is still being uploaded; wake it again once that is done", st)
+			}
 			if _, err := c.RevertActor(ctx, &ateapi.RevertActorRequest{Actor: obj}); err != nil {
 				return fmt.Errorf("revert crashed actor: %w", err)
 			}
@@ -373,12 +378,20 @@ func (p *ateProvisioner) Provision(ctx context.Context, ref actorRef, persona st
 		case ateapi.ActorState_ACTOR_STATE_DELETING:
 			return fmt.Errorf("actor is %s", st)
 		case ateapi.ActorState_ACTOR_STATE_SUSPENDING:
-			// A worker host still writing its snapshot (minutes, at 24 GiB): answer its core now rather than hold
-			// it; the core tries again, and replaces a host stuck like this (quarkd worker_hosts.rs SLEEP_MAX).
-			// Cores and workspaces wait: a person is behind those wakes.
-			if !resumed && persona == workerTemplate {
-				return fmt.Errorf("actor is %s: still going to sleep; wake it again once it is asleep", st)
+			if resumed {
+				break
 			}
+			// Still saving, or a save that failed part-way: only asking again finishes that one.
+			err := finishSuspend(ctx, c, obj)
+			if err == nil {
+				continue // SUSPENDED now
+			}
+			// Answer a worker host's core now rather than hold it for the minutes a save takes; it tries again.
+			// Cores and workspaces wait: a person is behind those wakes.
+			if persona == workerTemplate {
+				return fmt.Errorf("actor is %s: still going to sleep; wake it again once it is asleep: %w", st, err)
+			}
+			slog.Info("waiting for an actor's suspend", "actor", ref.atespace+"/"+ref.name, "err", err)
 		}
 		select {
 		case <-ctx.Done():
@@ -439,15 +452,26 @@ func (p *ateProvisioner) UpgradeSized(ctx context.Context, ref actorRef, persona
 	switch st := a.GetStatus().GetState(); st {
 	case ateapi.ActorState_ACTOR_STATE_RUNNING:
 		step("Saving a snapshot of your workspace")
-		if _, err := c.SuspendActor(ctx, &ateapi.SuspendActorRequest{Actor: obj,
-			Options: &ateapi.SuspendOptions{Mode: ateapi.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS}}); err != nil {
+		mode := ateapi.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS
+		if persona == workerTemplate { // too big to upload in time (saveActor)
+			mode = ateapi.DurabilityMode_DURABILITY_MODE_ASYNCHRONOUS
+		}
+		if err := p.saveActor(ctx, c, obj, mode); err != nil {
 			return fmt.Errorf("suspend actor: %w", err)
 		}
 	case ateapi.ActorState_ACTOR_STATE_CRASHED: // back to SUSPENDED at its last durable snapshot
+		if persona == workerTemplate && savePending(a) && time.Since(crashTime(a)) < crashedSaveWait {
+			return fmt.Errorf("actor is %s: its last save is still being uploaded; try again once that is done", st)
+		}
 		if _, err := c.RevertActor(ctx, &ateapi.RevertActorRequest{Actor: obj}); err != nil {
 			return fmt.Errorf("revert crashed actor: %w", err)
 		}
-	case ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_SUSPENDING:
+	case ateapi.ActorState_ACTOR_STATE_SUSPENDED:
+	case ateapi.ActorState_ACTOR_STATE_SUSPENDING: // being saved, or a save that failed part-way
+		step("Saving a snapshot of your workspace")
+		if err := p.saveActor(ctx, c, obj, ateapi.DurabilityMode_DURABILITY_MODE_ASYNCHRONOUS); err != nil {
+			return fmt.Errorf("finish the suspend: %w", err)
+		}
 	default: // resuming, deleting, ...: not something to repoint now
 		return fmt.Errorf("actor is %s; try again in a minute", st)
 	}
@@ -565,7 +589,8 @@ func (p *ateProvisioner) ActorState(ctx context.Context, ref actorRef) (ateapi.A
 	return a.GetStatus().GetState(), err
 }
 
-// Suspend is a synchronous suspend: it returns once the snapshot is in S3, so a lost node can't take it along.
+// Suspend is a synchronous suspend: it returns once the snapshot is in S3, so a lost node can't take it along. One that
+// takes too long is finished as SuspendAsync does (saveActor).
 func (p *ateProvisioner) Suspend(ctx context.Context, ref actorRef) error {
 	return p.suspend(ctx, ref, ateapi.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS)
 }
@@ -581,9 +606,80 @@ func (p *ateProvisioner) suspend(ctx context.Context, ref actorRef, mode ateapi.
 		return err
 	}
 	defer done()
-	_, err = c.SuspendActor(ctx, &ateapi.SuspendActorRequest{Actor: &ateapi.ObjectRef{Atespace: ref.atespace, Name: ref.name},
-		Options: &ateapi.SuspendOptions{Mode: mode}})
+	return p.saveActor(ctx, c, &ateapi.ObjectRef{Atespace: ref.atespace, Name: ref.name}, mode)
+}
+
+// saveActor suspends an actor, and carries on with a suspend that failed part-way.
+//
+// Substrate ends every call after 10 minutes (ateapi maxRPCDeadline, not configurable). A synchronous suspend must fit
+// the checkpoint and its whole upload in that, which a 24 GiB worker host doesn't; the actor is then left SUSPENDING
+// with a finished checkpoint on its node only, and nothing but another SuspendActor moves it on. That one takes no new
+// checkpoint: the node hands out the one it has. Asked asynchronously, it returns once that is recorded, and atelet
+// uploads it in the background, with a time limit that grows with its size, until it is in S3.
+func (p *ateProvisioner) saveActor(ctx context.Context, c ateapi.ControlClient, obj *ateapi.ObjectRef, mode ateapi.DurabilityMode) error {
+	for {
+		_, err := c.SuspendActor(ctx, &ateapi.SuspendActorRequest{Actor: obj, Options: &ateapi.SuspendOptions{Mode: mode}})
+		if code := status.Code(err); err == nil || code == codes.FailedPrecondition || code == codes.NotFound {
+			return err
+		}
+		a, gerr := c.GetActor(ctx, &ateapi.GetActorRequest{Actor: obj})
+		if gerr != nil {
+			return err
+		}
+		switch a.GetStatus().GetState() {
+		case ateapi.ActorState_ACTOR_STATE_SUSPENDED:
+			return nil
+		case ateapi.ActorState_ACTOR_STATE_SUSPENDING:
+		default: // crashed, or never began
+			return err
+		}
+		slog.Warn("suspend not finished; asking again", "actor", obj.GetAtespace()+"/"+obj.GetName(), "err", err)
+		mode = ateapi.DurabilityMode_DURABILITY_MODE_ASYNCHRONOUS
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(p.pollEvery):
+		}
+	}
+}
+
+// finishSuspend asks once more for the suspend of a SUSPENDING actor (saveActor). ABORTED: one is still running.
+func finishSuspend(ctx context.Context, c ateapi.ControlClient, obj *ateapi.ObjectRef) error {
+	_, err := c.SuspendActor(ctx, &ateapi.SuspendActorRequest{Actor: obj,
+		Options: &ateapi.SuspendOptions{Mode: ateapi.DurabilityMode_DURABILITY_MODE_ASYNCHRONOUS}})
 	return err
+}
+
+// FinishSuspend is finishSuspend for the idle controller, which finds the actors nobody waits for.
+func (p *ateProvisioner) FinishSuspend(ctx context.Context, ref actorRef) error {
+	c, done, err := p.client()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return finishSuspend(ctx, c, &ateapi.ObjectRef{Atespace: ref.atespace, Name: ref.name})
+}
+
+// crashedSaveWait is how long a crashed worker host waits for its last save's upload before it goes back to the one
+// before: atelet's first tries for 24 GiB, and the 5 minutes before it starts, fit in it.
+const crashedSaveWait = 30 * time.Minute
+
+// savePending: a's newest snapshot is on its node only, its upload not done. Reverting or losing the node loses it.
+func savePending(a *ateapi.Actor) bool {
+	var newest *ateapi.Snapshot
+	for _, s := range a.GetStatus().GetSnapshots() {
+		if s.GetLocality() != "" && (newest == nil || s.GetGeneration() > newest.GetGeneration()) {
+			newest = s
+		}
+	}
+	return newest != nil && newest.GetDurableSnapshot().GetState() == ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_PENDING
+}
+
+func crashTime(a *ateapi.Actor) time.Time {
+	if t := a.GetStatus().GetCrash().GetCrashTime(); t != nil {
+		return t.AsTime()
+	}
+	return time.Time{}
 }
 
 // Resume starts a suspended actor; ABORTED (someone else is resuming it) counts as done.

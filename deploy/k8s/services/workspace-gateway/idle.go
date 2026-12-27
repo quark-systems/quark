@@ -43,17 +43,22 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	ateapi "go.ate.dev/substrate/api/ateapi/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
-	idleLeaseKey   = "META#idle-leader"
-	staleInFlight  = time.Hour        // same rule as the admin dashboard (admin.go readRealtime)
-	stuckRun       = 6 * time.Hour    // a run "in progress" with no Quark event for this long is stuck, not busy
-	scheduledSoon  = 5 * time.Minute  // don't suspend when a scheduled task is due this soon
-	wakeEarly      = 2 * time.Minute  // resume this long before a scheduled task
-	wakeGiveUp     = time.Hour        // stop retrying a wake (pool full) this long after the task was due
-	suspendTimeout = 10 * time.Minute // a sync suspend uploads the snapshot to S3
-	idleWorkers    = 4                // workspaces checked at once
+	idleLeaseKey  = "META#idle-leader"
+	staleInFlight = time.Hour       // same rule as the admin dashboard (admin.go readRealtime)
+	stuckRun      = 6 * time.Hour   // a run "in progress" with no Quark event for this long is stuck, not busy
+	scheduledSoon = 5 * time.Minute // don't suspend when a scheduled task is due this soon
+	wakeEarly     = 2 * time.Minute // resume this long before a scheduled task
+	wakeGiveUp    = time.Hour       // stop retrying a wake (pool full) this long after the task was due
+	// A sync suspend uploads the snapshot to S3. Substrate gives up after 10 minutes; the rest is for finishing one it
+	// gave up on (provision.go saveActor).
+	suspendTimeout = 12 * time.Minute
+	finishTimeout  = time.Minute
+	idleWorkers    = 4 // workspaces checked at once
 	// After a SIGTERM, wait at most this long for a Bedrock stream to end before suspending (a suspend cuts it). Leaves
 	// the 30-minute eviction window room for a slow sync suspend (suspendTimeout) and a missed tick.
 	evictBedrockWait = 10 * time.Minute
@@ -176,6 +181,8 @@ type idleWorkspace struct {
 type idleActors interface {
 	ActorState(ctx context.Context, ref actorRef) (ateapi.ActorState, error)
 	Suspend(ctx context.Context, ref actorRef) error
+	// FinishSuspend asks again for a suspend that failed part-way; ABORTED while one is still running.
+	FinishSuspend(ctx context.Context, ref actorRef) error
 	Resume(ctx context.Context, ref actorRef) error
 	Activity(ctx context.Context, ref actorRef) (quarkActivity, error)
 	// Eviction is when the workspace's PID1 last got SIGTERM (zero: never, or an image without GET /eviction).
@@ -314,6 +321,13 @@ func (c *idleController) check(ctx context.Context, w idleWorkspace, b bedrockAc
 			return
 		}
 		c.checkRunning(ctx, w, b, now)
+	case ateapi.ActorState_ACTOR_STATE_SUSPENDING:
+		// Being saved, or left like this by a suspend that failed part-way, which nothing else would move on.
+		fctx, cancel := context.WithTimeout(ctx, finishTimeout)
+		defer cancel()
+		if err := c.actors.FinishSuspend(fctx, w.Ref); err != nil && status.Code(err) != codes.Aborted {
+			slog.Warn("idle finish suspend", "user", w.User, "err", err)
+		}
 	case ateapi.ActorState_ACTOR_STATE_SUSPENDED:
 		if !w.AwakeSince.IsZero() {
 			if err := c.store.MarkAsleep(ctx, w.Key); err != nil {
