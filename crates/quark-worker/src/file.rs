@@ -466,7 +466,11 @@ impl StatusFile {
     /// count the same cut again.
     pub fn mark(&mut self) -> Option<StatusMark> {
         let md = std::fs::metadata(&self.path).ok()?;
-        if md.len() < self.offset {
+        // Count a cut only when the file is shorter than the cut
+        // already adopted: two marks before the next read see the
+        // same cut, and counting it twice would make lines already
+        // in the file look newer than the first mark.
+        if md.len() < self.offset && self.pending_cut_len.is_none_or(|len| md.len() < len) {
             self.epoch += 1;
             self.pending_cut_len = Some(md.len());
         }
@@ -479,9 +483,14 @@ impl StatusFile {
 
     /// Records that a delivery mark on a file read elsewhere adopted a
     /// cut at `len`, so the next read does not count that same cut.
-    pub fn adopt_cut(&mut self, len: u64) {
-        self.epoch += 1;
-        self.pending_cut_len = Some(len);
+    /// Returns the reader's epoch after adopting it. A cut at or
+    /// above one already adopted is not counted again.
+    pub fn adopt_cut(&mut self, len: u64) -> u64 {
+        if self.pending_cut_len.is_none_or(|adopted| len < adopted) {
+            self.epoch += 1;
+            self.pending_cut_len = Some(len);
+        }
+        self.epoch
     }
 
     /// Cuts in place seen so far, for a delivery mark read elsewhere.

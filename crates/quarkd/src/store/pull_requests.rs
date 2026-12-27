@@ -45,6 +45,18 @@ pub struct PrOwner {
     pub task: Option<TaskTarget>,
 }
 
+/// One wait row as stored, including `from_sha`, which the
+/// app-facing [`MergeWait`] does not carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeWaitRow {
+    pub kind: MergeWaitKind,
+    pub text: String,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub head_sha: Option<String>,
+    pub from_sha: Option<String>,
+}
+
 /// What the store knows about telling the engine of a merge, from
 /// [`Store::merge_tell_state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -821,6 +833,46 @@ impl Store {
                 },
                 reported,
             ))
+        })
+    }
+
+    /// The wait row on `id`, if any.
+    pub fn merge_wait_row(&self, id: &str) -> Result<Option<MergeWaitRow>> {
+        self.read(|c| {
+            #[allow(clippy::type_complexity)]
+            let row: Option<(String, String, Option<String>, Option<String>, Option<String>, Option<String>)> = c
+                .query_row(
+                    "SELECT kind, text, since, until, head_sha, from_sha FROM pr_merge_waits WHERE pull_request_id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()?;
+            Ok(row.map(|(kind, text, since, until, head_sha, from_sha)| MergeWaitRow {
+                kind: parse_enum(&kind).unwrap_or(MergeWaitKind::Refused),
+                text,
+                since,
+                until,
+                head_sha,
+                from_sha,
+            }))
+        })
+    }
+
+    /// Puts a wait row back exactly as it was: kind, text, `since`,
+    /// `until`, head and `from_sha`. Emits `pr.updated`.
+    pub fn restore_merge_wait(&self, id: &str, row: &MergeWaitRow) -> Result<()> {
+        let kind_name = enum_str(&row.kind)?;
+        self.write(|tx, events| {
+            tx.execute(
+                "INSERT INTO pr_merge_waits (pull_request_id, head_sha, from_sha, kind, text, since, until)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (pull_request_id) DO UPDATE SET head_sha = excluded.head_sha,
+                     from_sha = excluded.from_sha, kind = excluded.kind, text = excluded.text,
+                     since = excluded.since, until = excluded.until",
+                params![id, row.head_sha, row.from_sha, kind_name, row.text, row.since, row.until],
+            )?;
+            emit_pr(tx, events, id)?;
+            Ok(())
         })
     }
 

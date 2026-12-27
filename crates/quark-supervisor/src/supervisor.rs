@@ -3663,20 +3663,32 @@ impl Supervisor {
                 // on the reader's, or lines from a file cut and polled
                 // earlier look newer than the mark. A file shorter
                 // than the cursor was cut before this mark: adopt it.
-                let (base, cut) = self
+                // A file shorter than the cursor was cut before this
+                // mark: adopt it through the reader, which counts a
+                // cut only once. Otherwise the mark takes the
+                // reader's epoch as it stands.
+                let cut = self
                     .watches
                     .lock()
                     .unwrap()
                     .get(key)
                     .filter(|w| w.generation == g.id)
-                    .map(|w| (w.status.epoch(), mark.len < w.status.offset()))
-                    .unwrap_or((0, false));
-                mark.epoch = base + u64::from(cut);
+                    .map(|w| mark.len < w.status.offset())
+                    .unwrap_or(false);
                 if cut {
                     let mut watches = self.watches.lock().unwrap();
                     if let Some(w) = watches.get_mut(key).filter(|w| w.generation == g.id) {
-                        w.status.adopt_cut(mark.len);
+                        mark.epoch = w.status.adopt_cut(mark.len);
                     }
+                } else {
+                    mark.epoch = self
+                        .watches
+                        .lock()
+                        .unwrap()
+                        .get(key)
+                        .filter(|w| w.generation == g.id)
+                        .map(|w| w.status.epoch())
+                        .unwrap_or(0);
                 }
                 Some(mark)
             }

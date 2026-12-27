@@ -3963,7 +3963,10 @@ async fn a_refusal_survives_a_temporary_hold_and_shows_again() {
         quark_verify::RefusalCause::Refused,
     )));
     h.center.refresh().await;
-    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "refused");
+    let since = merge_wait_of(&h).await.unwrap()["since"]
+        .as_str()
+        .unwrap()
+        .to_string();
     // A temporary hold overwrites the refusal while it lasts.
     h.engine.set_messages(
         "ship-pr-center",
@@ -3989,7 +3992,10 @@ async fn a_refusal_survives_a_temporary_hold_and_shows_again() {
         )],
     );
     h.center.refresh().await;
-    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "refused");
+    let wait = merge_wait_of(&h).await.unwrap();
+    assert_eq!(wait["kind"], "refused");
+    // Restored as it was: the age counts from the original refusal.
+    assert_eq!(wait["since"], since);
     assert_eq!(h.engine.merge_attempts(), 1);
 }
 

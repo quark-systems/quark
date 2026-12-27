@@ -18,9 +18,13 @@ describe("mergeWaitText", () => {
   });
   it("labels every wait relative, with the exact time for hover", () => {
     expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "unpushed_commits", text: "x", since: new Date(Date.now() - 12 * 60000).toISOString() } }))).toBe("Waiting for 12 min");
-    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "unpushed_commits", text: "x", since: new Date(Date.now() - 3 * 3600000).toISOString() } }))).toBe("Waiting for 3 hr");
-    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "refused", text: "x", since: new Date(Date.now() - 12 * 60000).toISOString() } }))).toBe("Waiting for 12 min");
-    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "refused", text: "x", since: new Date(Date.now() - 2 * 86400000).toISOString() } }))).toBe("Waiting for 2 days");
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "unpushed_commits", text: "x", since: new Date(Date.now() - 3600000).toISOString() } }))).toBe("Waiting for 1 hr");
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "unpushed_commits", text: "x", since: new Date(Date.now() - 86400000).toISOString() } }))).toBe("Waiting for 1 day");
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "unpushed_commits", text: "x", since: new Date(Date.now() - 2 * 86400000).toISOString() } }))).toBe("Waiting for 2 days");
+    // A refusal is not a wait: an age, not "Waiting for".
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "refused", text: "x", since: new Date(Date.now() - 5 * 60000).toISOString() } }))).toBe("5 min ago");
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "refused", text: "x", since: new Date(Date.now() - 86400000).toISOString() } }))).toBe("1 day ago");
+    expect(mergeWaitSinceLabel(pr({ merge_wait: { kind: "refused", text: "x", since: new Date(Date.now() - 2 * 86400000).toISOString() } }))).toBe("2 days ago");
     expect(mergeWaitExactSince(pr({ merge_wait: { kind: "refused", text: "x", since: new Date(Date.now() - 2 * 86400000).toISOString() } }))).toMatch(/^Since \d\d:\d\d, \d+ [A-Z][a-z]+ \d{4}$/);
   });
   it("shows the text for an unknown kind", () => {

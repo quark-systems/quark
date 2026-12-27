@@ -108,17 +108,19 @@ export function mergeWaitText(pr: PullRequest): string | null {
   return w.text;
 }
 
-/** When the wait began, relative: "Waiting for 12 min", "Waiting for 3 hr", "Waiting for 2 days". The exact time goes on hover (see mergeWaitExactSince). */
+/** When the wait began, relative: "Waiting for 12 min", "Waiting for 3 hr", "Waiting for 2 days". A refusal is not a wait, so it reads as an age: "5 min ago". The exact time goes on hover (see mergeWaitExactSince). */
 export function mergeWaitSinceLabel(pr: PullRequest): string | null {
   const since = pr.merge_wait?.since;
   if (!since) return null;
   const t = Date.parse(since);
   if (!Number.isFinite(t)) return null;
   const mins = Math.max(0, Math.round((Date.now() - t) / 60000));
-  if (mins < 60) return `Waiting for ${mins} min`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `Waiting for ${hours} hr`;
-  return `Waiting for ${Math.floor(hours / 24)} days`;
+  const age = mins < 60
+    ? `${mins} min`
+    : Math.floor(mins / 60) < 24
+      ? `${Math.floor(mins / 60)} hr`
+      : `${Math.floor(mins / 1440)} day${Math.floor(mins / 1440) === 1 ? "" : "s"}`;
+  return pr.merge_wait?.kind === "refused" ? `${age} ago` : `Waiting for ${age}`;
 }
 
 /** The exact start time of the wait, for hover: always a clock time with the date. */

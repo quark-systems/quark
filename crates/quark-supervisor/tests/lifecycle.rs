@@ -2069,6 +2069,94 @@ async fn a_status_file_cut_after_delivery_answers_from_the_new_contents() {
     );
 }
 
+/// Two messages delivered over one cut, before the next read: the cut
+/// counts once, so the line already in the cut file answers neither.
+#[tokio::test]
+async fn two_marks_over_one_cut_do_not_answer_either_message() {
+    let env = Env::new();
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_before_delivered_hook(std::sync::Arc::new(|path: &std::path::Path| {
+            std::fs::write(path, "working: an old line in the cut file\n").unwrap();
+        }));
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    append_status(
+        &g.dir.join("status"),
+        "working: a long line that the poll before delivery consumes",
+    );
+    sup.tick().await.unwrap();
+    sup.steer(&p, &t, "first").await.unwrap();
+    sup.steer(&p, &t, "second").await.unwrap();
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    assert!(
+        w.steers
+            .iter()
+            .all(|s| s.status() == quark_supervisor::SteerStatus::Delivered),
+        "{:?}",
+        w.steers
+            .iter()
+            .map(|s| s.status())
+            .collect::<Vec<_>>()
+    );
+    append_status(&g.dir.join("status"), "working: after both marks");
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    assert!(
+        w.steers
+            .iter()
+            .all(|s| s.status() == quark_supervisor::SteerStatus::Answered)
+    );
+}
+
+/// Two messages delivered over one cut on a worker host: the same,
+/// through the host's mark.
+#[tokio::test]
+async fn two_marks_over_one_cut_on_a_worker_host_answer_neither() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    std::fs::create_dir_all(&there).unwrap();
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }))
+        .with_before_delivered_hook(std::sync::Arc::new(|path: &std::path::Path| {
+            std::fs::write(path, "working: an old line in the cut file\n").unwrap();
+        }));
+    let (p, t) = ids("t1");
+    let g = sup
+        .spawn(host_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    append_status(
+        &g.dir.join("status"),
+        "working: a long line that the poll before delivery consumes",
+    );
+    sup.tick().await.unwrap();
+    sup.steer(&p, &t, "first").await.unwrap();
+    sup.steer(&p, &t, "second").await.unwrap();
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    assert!(
+        w.steers
+            .iter()
+            .all(|s| s.status() == quark_supervisor::SteerStatus::Delivered),
+        "{:?}",
+        w.steers
+            .iter()
+            .map(|s| s.status())
+            .collect::<Vec<_>>()
+    );
+}
+
 /// On a worker host, a gap line does not answer either: the delivery's
 /// mark is read through the host, as are the lines.
 #[tokio::test]
