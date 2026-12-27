@@ -1187,7 +1187,8 @@ def deployed_templates() -> dict[str, dict]:
 
 
 # The last part: a Quark Cluster core's copy with that many GiB (services/workspace-gateway/core_memory.go).
-TEMPLATE_NAME = re.compile(r"workspace-([a-z0-9-]+?)-v\d+(?:-m(\d+)g)?")
+# Or a worker host's copy with a disk of that many GiB and that class (worker_disks.go onDisk).
+TEMPLATE_NAME = re.compile(r"workspace-([a-z0-9-]+?)-v\d+(?:-m(\d+)g|-disk(\d+)g-([0-9a-f]{8}))?")
 
 
 def persona_of(actor: dict) -> str | None:
@@ -1207,6 +1208,28 @@ def sized_like(actor: dict, template: dict) -> dict:
     }
 
 
+def on_disk_like(actor: dict, template: dict) -> dict:
+    """The template with its home on the disk the actor has, as worker_disks.go's onDisk makes it: an actor's volumes
+    can't change."""
+    m = TEMPLATE_NAME.fullmatch(actor["actorTemplate"]["name"])
+    if not m or not m[3]:
+        return template
+    t = json.loads(json.dumps(template))
+    t["metadata"]["name"] += f"-disk{m[3]}g-{m[4]}"
+    home = next(v for v in t["volumes"] if v["name"] == "home")
+    del home["durableDir"]
+    home["external"] = {
+        "template": {
+            "capacityBytes": int(m[3]) << 30,
+            "externalVolumeClass": {"name": f"quark-disk-{m[4]}"},
+        }
+    }
+    t["volumes"].append({"name": "saved", "durableDir": {}})
+    t["containers"][0]["volumeMounts"].append({"name": "saved", "mountPath": "/var/lib/quark-saved"})
+    t["snapshotConfig"]["preferredFidelity"] = "SNAPSHOT_FIDELITY_VOLUMES"
+    return t
+
+
 def outdated_workspaces() -> list[tuple[dict, dict, str]]:
     """(actor, the template it should be on, that template's persona) for each workspace, Quark Cluster core or worker
     host on another template: an older image, an edited persona, or a persona that is gone, which becomes the default one."""
@@ -1218,7 +1241,7 @@ def outdated_workspaces() -> list[tuple[dict, dict, str]]:
         if old in CLUSTER_TEMPLATES and old not in templates:
             continue
         persona = old if old in templates else DEFAULT_PERSONA
-        template = sized_like(a, templates[persona])
+        template = on_disk_like(a, sized_like(a, templates[persona]))
         if template["metadata"]["name"] != a["actorTemplate"]["name"]:
             found.append((a, template, persona))
     return found
@@ -1233,7 +1256,8 @@ def move_workspace(actor: dict, template: dict) -> None:
         with tempfile.NamedTemporaryFile("w", suffix=".yaml") as f:
             yaml.safe_dump(template | {"metadata": template["metadata"] | {"atespace": space}}, f)
             f.flush()
-            run([*kate, "create", "actor-template", "-f", f.name], capture=True)
+            # --preview: a worker host's disk is a preview feature.
+            run([*kate, "--preview", "create", "actor-template", "-f", f.name], capture=True)
     # An open browser tab can wake it again between the two steps, and then the second one is refused.
     for _ in range(5):
         state = json.loads(run([*kate, "get", "actor", name, "-a", space, "-o", "json"], capture=True))
@@ -1242,7 +1266,7 @@ def move_workspace(actor: dict, template: dict) -> None:
             out([*kate, "suspend", "actor", name, "-a", space, "--mode=sync"])
         elif state == "ACTOR_STATE_CRASHED":  # back to its last snapshot
             out([*kate, "revert", "actor", name, "-a", space])
-        if out([*kate, "update", "actor", name, "-a", space, "--template", new])[0] == 0:
+        if out([*kate, "--preview", "update", "actor", name, "-a", space, "--template", new])[0] == 0:
             console.print(f"[green]{space}/{name}[/]: {actor['actorTemplate']['name']} -> {new}")
             return
         time.sleep(2)
@@ -1678,6 +1702,12 @@ def selftest() -> None:
     assert big["metadata"]["name"] == "workspace-quark-core-v8-m48g"
     assert big["resources"]["limits"]["memoryBytes"] == 48 << 30
     assert sized_like({"actorTemplate": {"name": "workspace-quark-core-v7"}}, core) == core
+    host, worker = "workspace-quark-worker-v7-disk20g-0123abcd", load_templates()["quark-worker"]
+    moved = on_disk_like({"actorTemplate": {"name": host}}, worker)
+    assert persona_of({"actorTemplate": {"name": host}}) == "quark-worker"
+    assert moved["metadata"]["name"] == worker["metadata"]["name"] + "-disk20g-0123abcd"
+    assert moved["volumes"][0]["external"]["template"]["capacityBytes"] == 20 << 30, moved["volumes"]
+    assert on_disk_like({"actorTemplate": {"name": "workspace-quark-worker-v7"}}, worker) == worker
     assert reserved(16, 28949872, 14, 14) == {"cpu": "2", "memory": "14269808Ki"}
     assert reserved(8, 8 * 2**20, 14, 14) == {"cpu": "0", "memory": "0Ki"}  # smaller host: nothing to reserve
     assert kib("14Gi") == kib("14680064Ki") == 14 * 2**20
