@@ -33,6 +33,8 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Take over leaves when the terminal is gone: a 404 on terminal input now shows that the terminal has ended and turns
+  typing off, instead of keeping the Take over highlight and sending every further key into the dead route (quark#548).
 - A large worker host on Quark Cloud no longer gets stuck going to sleep, for an upgrade or when idle, because its save took too long to upload. The upload now goes on in the background, a save that failed part-way is finished from the copy on its machine, and the host is not put back to an older save while the newer one is still uploading.
 - Signing in to Quark Cloud tries once more when GitHub refuses to say who signed in, records GitHub's reason in the server's log, and shows a page to try again from instead of a raw error.
 - A merged pull request is no longer reported again after each restart when Quark can't tell whether anything was left.
