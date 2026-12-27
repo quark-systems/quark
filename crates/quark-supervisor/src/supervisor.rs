@@ -483,6 +483,22 @@ struct SettleEntry {
     attempts: u32,
 }
 
+/// Releases a session's hold when a launch fails before the run is
+/// recorded. A recorded launch keeps the hold until the run ends.
+struct HeldGuard {
+    state: Arc<SettleState>,
+    session: String,
+    armed: bool,
+}
+
+impl Drop for HeldGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            release_held(&self.state, &self.session);
+        }
+    }
+}
+
 /// The background settle queue's shared state, under one lock so
 /// pending, active and running change together.
 #[derive(Default)]
@@ -493,12 +509,14 @@ struct SettleState {
 #[derive(Default)]
 struct SettleInner {
     pending: Vec<SettleEntry>,
-    active: Option<(
-        String,
-        tokio::task::AbortHandle,
-        std::sync::Arc<std::sync::atomic::AtomicBool>,
-    )>,
+    active: Option<(String, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     running: bool,
+    /// Sessions a resume is holding: queued and started settles
+    /// refuse them until the run ends.
+    held: std::collections::HashSet<String>,
+    /// A later claim deadline for a session whose settle is active,
+    /// kept for its retry.
+    deadline_updates: std::collections::HashMap<String, SystemTime>,
 }
 
 /// Most attempts at settling one session before it is left marked.
@@ -929,7 +947,10 @@ impl Supervisor {
         {
             let mut inner = self.settle_state.inner.lock().unwrap();
             inner.pending.retain(|e| e.session != session);
-            if let Some((active, _, cancel)) = &inner.active {
+            // Held from the same lock section as the cancel: a scan
+            // queueing in between cannot slip past the resume.
+            inner.held.insert(session.to_string());
+            if let Some((active, cancel)) = &inner.active {
                 if active == session {
                     cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -944,7 +965,7 @@ impl Supervisor {
                 .unwrap()
                 .active
                 .as_ref()
-                .is_none_or(|(active, _, _)| active != session)
+                .is_none_or(|(active, _)| active != session)
             {
                 return;
             }
@@ -1640,11 +1661,18 @@ impl Supervisor {
             .filter(|g| g.harness == harness)
             .and_then(|g| g.agent_session.clone());
         let mut resume = resume;
-        // A resume never races a settle of the same session: wait for
-        // one in flight, or cancel one that has not started.
+        // A resume never races a settle of the same session: cancel
+        // one in flight (asked, not aborted) or one that has not
+        // started, and hold the session until the run ends.
+        let mut held_guard = None;
         if resume {
             if let Some(session) = &carried {
                 self.wait_or_cancel_settle(session).await;
+                held_guard = Some(HeldGuard {
+                    state: self.settle_state.clone(),
+                    session: session.clone(),
+                    armed: true,
+                });
             }
         }
         if resume && manifest.launch.session_id.is_some() && carried.is_none() {
@@ -1917,6 +1945,10 @@ impl Supervisor {
             },
         )
         .await?;
+        // The run is recorded: the hold lasts until its end.
+        if let Some(guard) = &mut held_guard {
+            guard.armed = false;
+        }
         for (reason, kind) in warnings {
             self.record(
                 project,
@@ -2795,6 +2827,7 @@ impl Supervisor {
                     .map(|w| w.assignment.host.is_none())
                     .unwrap_or(false)
             {
+                release_held(&self.settle_state, session);
                 self.queue_settle(session, Some(SystemTime::now()));
             }
         }
@@ -4361,6 +4394,7 @@ impl Supervisor {
                         .is_some_and(|m| quark_harness::opencode::is_opencode(m))
                         && w.assignment.host.is_none()
                     {
+                        release_held(&self.settle_state, session);
                         self.queue_settle(session, Some(SystemTime::now()));
                     }
                 }
@@ -5417,6 +5451,11 @@ impl Supervisor {
 
 /// Queue `session` on `state`, starting the drain loop if needed.
 /// Shared by the supervisor's queue and `recover`'s background scan.
+/// Drop a session from the held set, at the end of its run.
+fn release_held(state: &Arc<SettleState>, session: &str) {
+    state.inner.lock().unwrap().held.remove(session);
+}
+
 fn queue_settle_state(
     state: &Arc<SettleState>,
     settle: Option<Arc<dyn OpencodeSettle>>,
@@ -5427,12 +5466,34 @@ fn queue_settle_state(
         return;
     };
     let mut inner = state.inner.lock().unwrap();
-    if inner.pending.iter().any(|e| e.session == session)
-        || inner
-            .active
-            .as_ref()
-            .is_some_and(|(active, _, _)| active == session)
+    if inner.held.contains(session) {
+        return;
+    }
+    // Already pending: take the later deadline and make it due now.
+    if let Some(entry) = inner.pending.iter_mut().find(|e| e.session == session) {
+        if claim_deadline.is_some_and(|d| entry.claim_deadline.is_none_or(|old| d > old)) {
+            entry.claim_deadline = claim_deadline;
+        }
+        entry.next_try = Instant::now();
+        return;
+    }
+    // Active: keep the new deadline for its retry.
+    if inner
+        .active
+        .as_ref()
+        .is_some_and(|(active, _)| active == session)
     {
+        if let Some(deadline) = claim_deadline {
+            inner
+                .deadline_updates
+                .entry(session.to_string())
+                .and_modify(|old| {
+                    if deadline > *old {
+                        *old = deadline;
+                    }
+                })
+                .or_insert(deadline);
+        }
         return;
     }
     inner.pending.push(SettleEntry {
@@ -5470,7 +5531,16 @@ async fn settle_loop(state: Arc<SettleState>, settle: Arc<dyn OpencodeSettle>) {
                 .min_by_key(|(_, e)| e.next_try)
                 .map(|(i, _)| i);
             match pos {
-                Some(i) => (Some(inner.pending.remove(i)), None),
+                Some(i) => {
+                    let entry = inner.pending.remove(i);
+                    if inner.held.contains(&entry.session) {
+                        (None, Some(Duration::ZERO))
+                    } else {
+                        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        inner.active = Some((entry.session.clone(), cancel.clone()));
+                        (Some((entry, cancel)), None)
+                    }
+                }
                 None if inner.pending.is_empty() => {
                     inner.running = false;
                     (None, None)
@@ -5492,25 +5562,25 @@ async fn settle_loop(state: Arc<SettleState>, settle: Arc<dyn OpencodeSettle>) {
             tokio::time::sleep(wait).await;
             continue;
         }
-        let Some(entry) = entry else {
+        let Some((mut entry, cancel)) = entry else {
             return;
         };
         let settle = settle.clone();
         let session = entry.session.clone();
         let claim_deadline = entry.claim_deadline;
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let handle = tokio::spawn({
             let cancel = cancel.clone();
             async move { settle.settle(&session, claim_deadline, &cancel).await }
         });
-        state.inner.lock().unwrap().active.replace((
-            entry.session.clone(),
-            handle.abort_handle(),
-            cancel,
-        ));
         let outcome = handle.await;
         let mut inner = state.inner.lock().unwrap();
         inner.active = None;
+        // A later deadline recorded while this ran applies to the retry.
+        if let Some(newer) = inner.deadline_updates.remove(&entry.session) {
+            if newer > entry.claim_deadline.unwrap_or(SystemTime::UNIX_EPOCH) {
+                entry.claim_deadline = Some(newer);
+            }
+        }
         let outcome = outcome.unwrap_or(crate::opencode_settle::SettleOutcome::Failed);
         if outcome == crate::opencode_settle::SettleOutcome::Cancelled {
             continue;

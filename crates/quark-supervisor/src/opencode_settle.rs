@@ -6,10 +6,11 @@
 //! --service` Quark did not start then resumes every marked session, not
 //! just workers'. Quark therefore never starts `--service` against the
 //! shared database, and settles its own sessions itself: on a private
-//! bare server (which resumes nothing by itself), with every provider
-//! pointed at a closed local port, one synthetic message starts the named
-//! session and an interrupt ends it, which clears the mark. No request
-//! reaches a real provider and no tool from the old turn runs.
+//! bare server (which resumes nothing by itself), it switches the named
+//! session to a settle-only dummy provider, starts it with one synthetic
+//! message and interrupts it, then switches the model back, which clears
+//! the mark. No request reaches a real provider and no tool from the old
+//! turn runs.
 //!
 //! Only the session id Quark recorded is ever named. Other sessions in
 //! the database — the person's own, or one live in another server — are
@@ -83,14 +84,6 @@ fn own_claims() -> &'static std::sync::Mutex<std::collections::HashMap<String, i
 /// server after Quark's run ended, so settling would start a second
 /// run beside it. With no recorded end, only a pre-boot claim is
 /// safe: the safe side.
-pub fn claim_is_safe(
-    claim_ms: Option<i64>,
-    claim_deadline: Option<SystemTime>,
-    boot: Option<i64>,
-) -> bool {
-    claim_accepted(claim_ms, claim_deadline, boot, None)
-}
-
 /// Whether the last claim is safe to settle: this settle's own
 /// earlier claim, or one inside Quark's own run that has ended
 /// (`claim_deadline`), or before boot. A later claim was made by
@@ -320,54 +313,8 @@ pub async fn settle(
         tracing::warn!(session, "not settling: cannot read the session's model");
         return SettleOutcome::Failed;
     };
-    let Some(port) = free_port() else {
+    let Some(mut api) = start_private_server(session).await else {
         return SettleOutcome::Failed;
-    };
-    let mut child = match tokio::process::Command::new("opencode")
-        .args([
-            "serve",
-            "--port",
-            &port.to_string(),
-            "--hostname",
-            "127.0.0.1",
-        ])
-        .env("OPENCODE_CONFIG_CONTENT", settle_config())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(session, error = %e, "not settling: cannot start a private OpenCode server");
-            return SettleOutcome::Failed;
-        }
-    };
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill().await;
-        return SettleOutcome::Failed;
-    };
-    // Wait for the listening line, which carries the password.
-    let password = tokio::time::timeout(Duration::from_secs(15), async {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut lines = BufReader::new(&mut stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(pw) = server_password(&line) {
-                return Some(pw);
-            }
-        }
-        None
-    })
-    .await
-    .ok()
-    .flatten();
-    let Some(password) = password else {
-        let _ = child.kill().await;
-        return SettleOutcome::Failed;
-    };
-    let api = CliApi {
-        base: format!("http://127.0.0.1:{port}"),
-        password,
     };
     let dummy = quark_harness::opencode::SessionModel {
         provider: DUMMY_PROVIDER.into(),
@@ -375,25 +322,33 @@ pub async fn settle(
         variant: None,
     };
     if api.switch_model(session, &dummy).await.is_err() {
-        let _ = child.kill().await;
+        api.kill().await;
         return SettleOutcome::Failed;
     }
-    let cancelled = cancel.load(std::sync::atomic::Ordering::SeqCst);
-    let _ran = if cancelled {
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
         let _ = api.interrupt(session).await;
-        false
     } else {
-        tokio::time::timeout(
+        let _ = tokio::time::timeout(
             Duration::from_secs(90),
-            settle_with_cancel(&api, session, cancel),
+            settle_with_cancel(&api.api, session, cancel),
         )
-        .await
-        .unwrap_or(false)
-    };
-    // Always switch back, including on cancellation, before the
-    // server ends.
-    let _ = api.switch_model(session, &original).await;
-    let _ = child.kill().await;
+        .await;
+    }
+    // Only switch back once the run is confirmed stopped: switching
+    // while it still runs would let a later model call use the
+    // original provider. If it cannot be confirmed, end this server
+    // and switch back on a fresh bare one, which resumes nothing.
+    let stopped = confirm_stopped(&api, session).await;
+    if stopped {
+        let _ = api.switch_model(session, &original).await;
+        api.kill().await;
+    } else {
+        api.kill().await;
+        if let Some(mut fresh) = start_private_server(session).await {
+            let _ = fresh.switch_model(session, &original).await;
+            fresh.kill().await;
+        }
+    }
     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
         return SettleOutcome::Cancelled;
     }
@@ -416,6 +371,83 @@ pub async fn settle(
         }
         SettleOutcome::Failed
     }
+}
+
+/// Start a private bare `opencode serve` (never `--service`) with
+/// only the dummy provider configured, and wait for its password.
+async fn start_private_server(session: &str) -> Option<PrivateServer> {
+    let port = free_port()?;
+    let mut child = tokio::process::Command::new("opencode")
+        .args([
+            "serve",
+            "--port",
+            &port.to_string(),
+            "--hostname",
+            "127.0.0.1",
+        ])
+        .env("OPENCODE_CONFIG_CONTENT", settle_config())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| tracing::warn!(session, error = %e, "not settling: cannot start a private OpenCode server"))
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let password = tokio::time::timeout(Duration::from_secs(15), async {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(&mut stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(pw) = server_password(&line) {
+                return Some(pw);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()?;
+    Some(PrivateServer {
+        child,
+        api: CliApi {
+            base: format!("http://127.0.0.1:{port}"),
+            password,
+        },
+    })
+}
+
+struct PrivateServer {
+    child: tokio::process::Child,
+    api: CliApi,
+}
+
+impl std::ops::Deref for PrivateServer {
+    type Target = CliApi;
+    fn deref(&self) -> &CliApi {
+        &self.api
+    }
+}
+
+impl PrivateServer {
+    async fn kill(&mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+}
+
+/// Interrupt the session and confirm it is not running, within ten
+/// seconds. The interrupt is always sent first, however the run
+/// ended.
+async fn confirm_stopped(api: &CliApi, session: &str) -> bool {
+    let _ = api.interrupt(session).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        match api.running(session).await {
+            Ok(false) => return true,
+            Ok(true) => tokio::time::sleep(Duration::from_millis(200)).await,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// [`SettleApi`] over the `opencode api` CLI, against one private server.
@@ -672,14 +704,14 @@ mod tests {
         let boot = Some(1_000);
         let ended = SystemTime::UNIX_EPOCH + Duration::from_millis(2_000);
         // Claimed inside Quark's run: safe.
-        assert!(claim_is_safe(Some(1_500), Some(ended), boot));
+        assert!(claim_accepted(Some(1_500), Some(ended), boot, None));
         // Claimed after Quark's run ended: another server.
-        assert!(!claim_is_safe(Some(2_500), Some(ended), boot));
+        assert!(!claim_accepted(Some(2_500), Some(ended), boot, None));
         // Before boot: Quark's run died with the machine.
-        assert!(claim_is_safe(Some(500), None, boot));
+        assert!(claim_accepted(Some(500), None, boot, None));
         // After boot with no recorded end: the safe side is no.
-        assert!(!claim_is_safe(Some(1_500), None, boot));
-        assert!(!claim_is_safe(None, Some(ended), boot));
+        assert!(!claim_accepted(Some(1_500), None, boot, None));
+        assert!(!claim_accepted(None, Some(ended), boot, None));
         // A claim this settle made itself is accepted on a retry,
         // even though it is later than the deadline.
         assert!(claim_accepted(Some(2_500), Some(ended), boot, Some(2_500)));
