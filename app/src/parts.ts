@@ -86,12 +86,20 @@ export async function loadPart<M extends object, K extends keyof M & string>(loa
   try {
     return (await load())[name];
   } catch (e) {
-    const url = isLoadFailure(e) ? /https?:\/\/\S+/.exec((e as Error).message)?.[0] : undefined;
-    if (url) {
-      try {
-        const part = await again(`${url}${url.includes("?") ? "&" : "?"}again=${++tries}`) as M;
-        if (name in part) return part[name];
-      } catch { /* the first error says it */ }
+    if (isLoadFailure(e)) {
+      const url = /https?:\/\/\S+/.exec((e as Error).message)?.[0];
+      if (url) {
+        try {
+          const part = await again(`${url}${url.includes("?") ? "&" : "?"}again=${++tries}`) as M;
+          if (name in part) return part[name];
+        } catch { /* the first error says it */ }
+      } else {
+        // WebKit says only "Importing a module script failed." — no address to ask under
+        // another name. Asking again is the retry: a browser that remembers the failure
+        // answers from memory without a request, so it costs nothing there, and one that
+        // does not (WebKit, Firefox) gets a real second request.
+        try { return (await load())[name]; } catch { /* the first error says it */ }
+      }
     }
     throw await partError(e);
   }
