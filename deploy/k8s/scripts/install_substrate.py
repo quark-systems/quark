@@ -99,7 +99,13 @@ def refuse_awake_hosts(src: Path, env: dict, context: str, token_file: str | Non
     )  # fmt: skip
     if r.returncode:
         raise SystemExit(f"listing actors failed: {r.stderr.strip()}")
-    if awake := substrate_release.awake_hosts(json.loads(r.stdout).get("actors", [])):
+    actors = json.loads(r.stdout).get("actors", [])
+    if saving := substrate_release.saving_hosts(actors):
+        raise SystemExit(
+            f"worker hosts' last saves are still being uploaded: {', '.join(saving)}. They are on one node only until "
+            f"then. Try again once they are done, or go ahead anyway with {override}."
+        )
+    if awake := substrate_release.awake_hosts(actors):
         raise SystemExit(
             f"worker hosts are awake: {', '.join(awake)}. This upgrade replaces every worker, and they would go back to "
             f"their last save. Put them to sleep first, or go ahead anyway with {override}."

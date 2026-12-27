@@ -280,6 +280,18 @@ def pools_left(pools: list[dict], deployments: list[dict], pods: list[dict], ima
     return left
 
 
+def saving_hosts(actors: list[dict]) -> list[str]:
+    """Worker hosts whose newest save is on its node only, its upload not done (provision.go savePending)."""
+    saving = []
+    for a in actors:
+        saves = [s for s in a.get("status", {}).get("snapshots", []) if s.get("locality")]
+        newest = max(saves, key=lambda s: int(s.get("generation", 0)), default={})
+        state = newest.get("durableSnapshot", {}).get("state")
+        if a["metadata"]["name"].startswith("w-") and state == "SNAPSHOT_STORAGE_STATE_PENDING":
+            saving.append(f"{a['metadata']['atespace']}/{a['metadata']['name']}")
+    return sorted(saving)
+
+
 def awake_hosts(actors: list[dict]) -> list[str]:
     """Worker hosts (w-<name>) that a worker pool roll would kill. The gateway puts cores to sleep when their worker
     goes away (idle.go, Eviction); nothing does that for worker hosts, and one saved too late loses its files."""
@@ -411,4 +423,12 @@ def selftest() -> None:
         "status": {"state": f"ACTOR_STATE_{state}"},
     }
     assert awake_hosts([actor("w-1", "SUSPENDED"), actor("core", "RUNNING"), actor("w-3", "CRASHED")]) == []
+    save = lambda generation, state: {
+        "locality": "n",
+        "generation": str(generation),
+        "durableSnapshot": {"state": f"SNAPSHOT_STORAGE_STATE_{state}"},
+    }
+    host = lambda *saves: {**actor("w-1", "SUSPENDED"), "status": {"snapshots": list(saves)}}
+    assert saving_hosts([host(save(9, "COMPLETED"), save(10, "PENDING"))]) == ["c/w-1"]
+    assert saving_hosts([host(save(9, "PENDING"), save(10, "COMPLETED")), host()]) == []
     assert awake_hosts([actor("w-2", "SUSPENDING"), actor("w-1", "RUNNING")]) == ["c/w-1", "c/w-2"]
