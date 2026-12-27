@@ -274,6 +274,14 @@ impl QuotaReader for StubQuota {
     }
 }
 
+/// How far quota reads of one account have got: `next` numbers the
+/// next read to start, `stored` the newest read stored so far.
+#[derive(Default)]
+struct QuotaOrder {
+    next: u64,
+    stored: u64,
+}
+
 /// Accounts, pools, leases and quota.
 pub struct Accounts {
     store: Arc<Store>,
@@ -288,6 +296,11 @@ pub struct Accounts {
     /// Serializes choices so two starts never pick the same idle account
     /// from stale counts.
     lease_lock: tokio::sync::Mutex<()>,
+    /// Per-account ordering of quota reads, taken only to store a
+    /// reading: each read is numbered when it starts, and a read whose
+    /// number is older than the last one stored is dropped, so a slow
+    /// background refresh cannot overwrite a newer reading.
+    quota_order: tokio::sync::Mutex<std::collections::HashMap<String, QuotaOrder>>,
     /// A data plane's core: no one logs in here, so harnesses' own logins
     /// are not accounts (only a kept key makes one).
     on_core: bool,
@@ -312,6 +325,7 @@ impl Accounts {
             secrets,
             forwarded,
             lease_lock: tokio::sync::Mutex::new(()),
+            quota_order: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             on_core: false,
             home: None,
         }
@@ -957,6 +971,7 @@ impl Accounts {
         let (store, id2) = (self.store.clone(), id.to_string());
         blocking(move || store.delete_account(&id2)).await?;
         self.forget_key(&account).await;
+        self.forget_quota_order(id).await;
         self.announce(id, AccountChange::Removed).await;
         Ok(())
     }
@@ -994,6 +1009,7 @@ impl Accounts {
             blocking(move || store.remove_account_when_idle(&id2, &now_rfc3339())).await?;
         if removed {
             self.forget_key(&account).await;
+            self.forget_quota_order(id).await;
         }
         let change = if removed {
             AccountChange::Removed
@@ -1014,6 +1030,7 @@ impl Accounts {
         let done = blocking(move || store.finish_removals()).await?;
         for id in &done {
             tracing::info!(account = %id, "removed the account now that its work finished");
+            self.forget_quota_order(id).await;
             self.announce(id, AccountChange::Removed).await;
             self.credentials
                 .forget_owner(credentials::ACCOUNT, id)
@@ -1388,10 +1405,17 @@ impl Accounts {
         self.get(id).await
     }
 
+    /// Drops `id`'s quota-order entry, when an account is removed.
+    async fn forget_quota_order(&self, id: &str) {
+        self.quota_order.lock().await.remove(id);
+    }
+
     async fn read_quota(&self, only: Option<&str>, grant: bool) -> Result<()> {
         // Accounts are read side by side: one slow reader (Kiro's /usage
         // with an API key takes tens of seconds) must not hold up the rest,
-        // nor an API call waiting on all of them.
+        // nor an API call waiting on all of them. Reads of one account
+        // also run side by side; only their stores are ordered, in
+        // `read_account_quota`.
         let reads = self
             .list()
             .await?
@@ -1412,6 +1436,15 @@ impl Accounts {
         };
         let Some(provider) = h.quota_provider() else {
             return Ok(());
+        };
+        // Number this read before taking the account's key or login, so
+        // a read that starts later is always newer than this one, even
+        // if it finishes first.
+        let seq = {
+            let mut orders = self.quota_order.lock().await;
+            let order = orders.entry(account.id.clone()).or_default();
+            order.next += 1;
+            order.next
         };
         let var = h.account_env().unwrap_or_default();
         // A single-account harness's login is wherever the harness
@@ -1464,9 +1497,48 @@ impl Accounts {
             checked_at: Some(now_rfc3339()),
             ..quota
         };
-        let quota = keep_last_reading(&account.quota, quota, OffsetDateTime::now_utc());
-        let (store, id, harness) = (self.store.clone(), account.id.clone(), account.harness);
+        // Store under the short lock, only if no read that started
+        // later has already stored one. `keep_last_reading`
+        // takes the quota stored now, not the one from when this read
+        // began, so a failed read keeps the newest reading, not an
+        // older one this read overtook.
+        let mut orders = self.quota_order.lock().await;
+        if orders.get(&account.id).is_some_and(|o| o.stored > seq) {
+            return Ok(());
+        }
+        let (store, id, harness, is_default) = (
+            self.store.clone(),
+            account.id.clone(),
+            account.harness.clone(),
+            account.default,
+        );
+        let (exists, current) = {
+            let (store, id) = (store.clone(), id.clone());
+            blocking(move || {
+                let exists = match is_default {
+                    true => true,
+                    false => match store.account_row(&id) {
+                        Ok(_) => true,
+                        Err(StoreError::NotFound) => false,
+                        Err(e) => return Err(e),
+                    },
+                };
+                Ok::<_, StoreError>((exists, store.account_quota(&id)?))
+            })
+            .await?
+        };
+        if !exists {
+            // Removed while this read ran: not an error, and its order
+            // entry goes with it.
+            orders.remove(&id);
+            return Ok(());
+        }
+        let last = current.unwrap_or_else(|| AccountQuota::empty(QuotaState::Pending, None));
+        let quota = keep_last_reading(&last, quota, OffsetDateTime::now_utc());
         blocking(move || store.set_account_quota(&id, &harness, &quota)).await?;
+        if let Some(order) = orders.get_mut(&account.id) {
+            order.stored = seq;
+        }
         Ok(())
     }
 

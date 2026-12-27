@@ -329,6 +329,22 @@ impl Store {
         self.read(active_leases)
     }
 
+    /// The latest quota reading stored for one account id, if any.
+    pub fn account_quota(&self, id: &str) -> Result<Option<AccountQuota>> {
+        self.read(|c| {
+            let json = c
+                .query_row(
+                    "SELECT quota FROM account_quota WHERE account_id = ?1",
+                    [id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(json
+                .map(|j| serde_json::from_str::<AccountQuota>(&j))
+                .transpose()?)
+        })
+    }
+
     /// The latest quota reading per account id.
     pub fn account_quotas(&self) -> Result<HashMap<String, AccountQuota>> {
         self.read(|c| {
