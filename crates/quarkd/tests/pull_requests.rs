@@ -139,6 +139,7 @@ fn forge_pr(state: PullRequestState, check: CheckStatus) -> ForgePr {
         body: String::new(),
         comments: None,
         reactions: None,
+        thread_resolved: None,
         default_branch: None,
         author: Some("claude".into()),
         state,
@@ -1881,6 +1882,7 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
              DROP TABLE pr_merge_waits;
              DROP TABLE pr_merge_cooldowns;
              DROP TABLE pr_reactions;
+             DROP TABLE pr_thread_resolved;
              DROP TABLE pr_merge_wait_reports;
              DROP TABLE pr_rebases;
              PRAGMA user_version = 83;",
@@ -4204,7 +4206,7 @@ async fn named_reviewers_thumbs_up_ends_the_cooldown_early() {
     set_cooldown(&h, 5, Some("chatgpt-codex-connector"));
     let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
     pr.reactions = Some(vec![quarkd::forge::PrReaction {
-        user: "chatgpt-codex-connector".into(),
+        user: "chatgpt-codex-connector[bot]".into(),
         content: "+1".into(),
         created_at: Some("2999-01-01T00:00:00Z".into()),
     }]);
@@ -4243,7 +4245,10 @@ async fn an_unanswered_review_comment_holds_past_the_cooldown_and_reaches_the_wo
     h.forge.set(URL, pr);
     let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
     center_at(&h, later).refresh().await;
-    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "cooldown");
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "review_unanswered"
+    );
     assert_eq!(h.engine.merge_attempts(), 0);
     let told: Vec<String> = h
         .engine
@@ -4313,4 +4318,151 @@ async fn a_persons_merge_click_is_not_held_by_the_cooldown() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+fn inline_comment(id: &str, author: &str, review_id: &str, in_reply_to: Option<&str>) -> PrComment {
+    PrComment {
+        id: id.into(),
+        kind: PrCommentKind::Inline,
+        author: Some(author.into()),
+        body: "A finding.".into(),
+        created_at: Some("2026-10-02T16:20:00Z".into()),
+        updated_at: None,
+        url: None,
+        review_id: Some(review_id.into()),
+        path: Some("src/lib.rs".into()),
+        line: Some(10),
+        original_line: Some(10),
+        side: Some(DiffSide::New),
+        commit: Some("abc123".into()),
+        in_reply_to: in_reply_to.map(str::to_string),
+    }
+}
+
+fn codex_review_pr() -> ForgePr {
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.reviews = vec![Review {
+        id: "r1".into(),
+        author: Some("chatgpt-codex-connector[bot]".into()),
+        state: ReviewState::Commented,
+        body: "One finding: the empty cart message is stale.".into(),
+        submitted_at: None,
+        commit: Some("abc123".into()),
+    }];
+    pr.comments = Some(vec![inline_comment(
+        "c1",
+        "chatgpt-codex-connector[bot]",
+        "r1",
+        None,
+    )]);
+    pr
+}
+
+#[tokio::test]
+async fn codex_findings_hold_until_the_worker_answers_a_thread() {
+    let h = approved().await;
+    set_cooldown(&h, 5, Some("chatgpt-codex-connector"));
+    h.forge.set(URL, codex_review_pr());
+    h.center.refresh().await;
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "review_unanswered"
+    );
+    assert_eq!(h.engine.merge_attempts(), 0);
+    // The worker is told about the review, as review comments are today.
+    let told: Vec<String> = h
+        .engine
+        .writes()
+        .into_iter()
+        .filter_map(|w| match w {
+            StubWrite::Message { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        told.iter()
+            .any(|t| t.contains("commented on your pull request")),
+        "{told:?}"
+    );
+    // The worker answers the thread from the account that opened the
+    // pull request, and pushes nothing.
+    let mut answered = codex_review_pr();
+    answered.comments = Some(vec![
+        inline_comment("c1", "chatgpt-codex-connector[bot]", "r1", None),
+        inline_comment("c2", "claude", "r1", Some("c1")),
+    ]);
+    h.forge.set(URL, answered);
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn a_resolved_thread_answers_the_review() {
+    let h = approved().await;
+    set_cooldown(&h, 5, None);
+    let mut pr = codex_review_pr();
+    pr.thread_resolved = Some(vec![quarkd::forge::ThreadResolved {
+        thread_id: "c1".into(),
+        resolved: true,
+    }]);
+    h.forge.set(URL, pr);
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn a_review_without_threads_is_answered_by_answering_the_message() {
+    let h = approved().await;
+    set_cooldown(&h, 5, None);
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.reviews = vec![Review {
+        id: "r1".into(),
+        author: Some("matt".into()),
+        state: ReviewState::Commented,
+        body: "Please fix the empty cart message.".into(),
+        submitted_at: None,
+        commit: Some("abc123".into()),
+    }];
+    h.forge.set(URL, pr);
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "review_unanswered"
+    );
+    assert_eq!(h.engine.merge_attempts(), 0);
+    // The worker answers the message Quark sent it about the review.
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            &format!(
+                "matt commented on your pull request {URL}:\n\nPlease fix the empty cart message."
+            ),
+            TaskMessageStatus::Answered,
+        )],
+    );
+    center_at(&h, later).refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn turning_the_cooldown_on_while_a_green_pull_request_is_open_waits() {
+    let h = approved().await;
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+    set_cooldown(&h, 5, None);
+    // The next forge read fails, so no epoch is recorded yet: the
+    // merge waits instead of going through at once.
+    h.forge.set_rate_limited(URL, true);
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+    h.forge.set_rate_limited(URL, false);
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "cooldown");
 }

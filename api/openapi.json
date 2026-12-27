@@ -22369,7 +22369,8 @@
           "merge_error",
           "refused",
           "rate_limited",
-          "cooldown"
+          "cooldown",
+          "review_unanswered"
         ]
       },
       "Mergeability": {

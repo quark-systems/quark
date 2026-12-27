@@ -887,7 +887,23 @@ impl PrCenter {
                 }
                 None => None,
             };
-            for (on, problem, message) in worker_problems(pr) {
+            let threaded: std::collections::HashSet<String> = {
+                let store = self.store.clone();
+                let id = pr.id.clone();
+                tokio::task::spawn_blocking(move || store.pull_request_conversation(&id))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|conv| {
+                        conv.entries
+                            .iter()
+                            .filter(|e| !e.threads.is_empty())
+                            .filter_map(|e| e.review.as_ref().map(|r| r.id.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            for (on, problem, message) in worker_problems(pr, &threaded) {
                 // The note goes at the end: `automatic_message` recognises
                 // Quark's own messages by how they start, and a note in
                 // front would make them look like a person's message.
@@ -1345,8 +1361,10 @@ impl PrCenter {
     /// ahead. A cooldown wait is recorded (with `until`) while it
     /// holds, and cleared once it passes or the named reviewer
     /// answers early. An unanswered review comment on the current
-    /// head holds past the cooldown until the worker answers it (a
-    /// new push), the same reviews `tell_workers` already sends.
+    /// head holds past the cooldown (see [`Self::unanswered_review`]).
+    /// When the epoch is not recorded yet (the setting was just
+    /// turned on, or a read failed), the merge waits: the next
+    /// refresh records the start.
     async fn cooldown_open(&self, owner: &PrOwner) -> bool {
         let pr = &owner.pull_request;
         let Some(head) = pr.head_sha.as_deref() else {
@@ -1357,10 +1375,18 @@ impl PrCenter {
         let Ok(Ok(project)) =
             tokio::task::spawn_blocking(move || store.get_project(&project_id)).await
         else {
-            return true;
+            self.set_wait(
+                &pr.id,
+                Some(head),
+                None,
+                MergeWaitKind::Cooldown,
+                "Quark is recording when this pull request left draft, so the cooldown can run. It merges automatically once that is recorded, or you can merge by hand.",
+                None,
+            )
+            .await;
+            return false;
         };
-        let minutes = project.merge_cooldown_minutes;
-        if minutes == 0 {
+        if project.merge_cooldown_minutes == 0 {
             if self.current_wait_kind(&pr.id).await == Some(MergeWaitKind::Cooldown) {
                 self.clear_wait(&pr.id).await;
             }
@@ -1368,30 +1394,56 @@ impl PrCenter {
         }
         let store = self.store.clone();
         let id = pr.id.clone();
-        let Ok(Ok(Some(epoch))) =
-            tokio::task::spawn_blocking(move || store.merge_cooldown(&id)).await
-        else {
-            return true;
-        };
-        if epoch.head_sha.as_deref() != Some(head) {
-            return true;
-        }
-        use time::format_description::well_known::Rfc3339;
-        let Ok(since) = time::OffsetDateTime::parse(&epoch.since, &Rfc3339) else {
-            return true;
-        };
-        let until_dt = since + time::Duration::minutes(i64::from(minutes));
-        let until = until_dt.format(&Rfc3339).unwrap_or_default();
-        let clock = format!("{:02}:{:02}", until_dt.hour(), until_dt.minute());
-        let unanswered_review = pr.reviews.iter().any(|r| asks_worker(pr, r));
-        if unanswered_review {
+        let epoch = tokio::task::spawn_blocking(move || store.merge_cooldown(&id))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+        let Some(epoch) = epoch else {
             self.set_wait(
                 &pr.id,
                 Some(head),
                 None,
                 MergeWaitKind::Cooldown,
+                "Quark is recording when this pull request left draft, so the cooldown can run. It merges automatically once that is recorded, or you can merge by hand.",
+                None,
+            )
+            .await;
+            return false;
+        };
+        if epoch.head_sha.as_deref() != Some(head) {
+            self.set_wait(
+                &pr.id,
+                Some(head),
+                None,
+                MergeWaitKind::Cooldown,
+                "Quark is recording when this pull request left draft, so the cooldown can run. It merges automatically once that is recorded, or you can merge by hand.",
+                None,
+            )
+            .await;
+            return false;
+        }
+        use time::format_description::well_known::Rfc3339;
+        let Ok(since) = time::OffsetDateTime::parse(&epoch.since, &Rfc3339) else {
+            self.set_wait(
+                &pr.id,
+                Some(head),
+                None,
+                MergeWaitKind::Cooldown,
+                "Quark is recording when this pull request left draft, so the cooldown can run. It merges automatically once that is recorded, or you can merge by hand.",
+                None,
+            )
+            .await;
+            return false;
+        };
+        if self.unanswered_review(owner, pr).await {
+            self.set_wait(
+                &pr.id,
+                Some(head),
+                None,
+                MergeWaitKind::ReviewUnanswered,
                 "A review comment on this pull request is still unanswered. It merges once the worker answers, or you can merge by hand.",
-                Some(&until),
+                None,
             )
             .await;
             return false;
@@ -1400,29 +1452,137 @@ impl PrCenter {
             .cooldown_answered_early(&project.merge_cooldown_reviewer, pr, &since)
             .await
         {
-            if self.current_wait_kind(&pr.id).await == Some(MergeWaitKind::Cooldown) {
+            if matches!(
+                self.current_wait_kind(&pr.id).await,
+                Some(MergeWaitKind::Cooldown) | Some(MergeWaitKind::ReviewUnanswered)
+            ) {
                 self.clear_wait(&pr.id).await;
             }
             return true;
         }
+        let until_dt = since + time::Duration::minutes(i64::from(project.merge_cooldown_minutes));
         if (self.now)() >= until_dt {
-            if self.current_wait_kind(&pr.id).await == Some(MergeWaitKind::Cooldown) {
+            if matches!(
+                self.current_wait_kind(&pr.id).await,
+                Some(MergeWaitKind::Cooldown) | Some(MergeWaitKind::ReviewUnanswered)
+            ) {
                 self.clear_wait(&pr.id).await;
             }
             return true;
         }
+        let until = until_dt.format(&Rfc3339).unwrap_or_default();
         self.set_wait(
             &pr.id,
             Some(head),
             None,
             MergeWaitKind::Cooldown,
             &format!(
-                "Quark is waiting out the Project's {minutes}-minute cooldown before merging. It merges automatically at {clock}, or you can merge by hand."
+                "Quark is waiting out the Project's {}-minute cooldown before merging. It merges automatically, or you can merge by hand.",
+                project.merge_cooldown_minutes
             ),
             Some(&until),
         )
         .await;
         false
+    }
+
+    /// Whether a review on the current head still asks for something
+    /// the worker has not answered. A new push answers every review
+    /// (its commit no longer matches the head). With inline threads,
+    /// every thread must be resolved or have a later reply, by
+    /// anyone: workers reply from the account that opened the pull
+    /// request as often as from another. Without inline threads, the
+    /// message Quark sent the worker about the review must be
+    /// answered. A later approval on the head by anyone but the
+    /// author answers earlier reviews.
+    async fn unanswered_review(&self, owner: &PrOwner, pr: &PullRequest) -> bool {
+        let Some(head) = pr.head_sha.as_deref() else {
+            return false;
+        };
+        if pr.reviews.iter().any(|r| {
+            r.commit.as_deref() == Some(head)
+                && r.state == ReviewState::Approved
+                && r.author.as_deref() != pr.author.as_deref()
+        }) {
+            return false;
+        }
+        let store = self.store.clone();
+        let id = pr.id.clone();
+        let conversation =
+            tokio::task::spawn_blocking(move || store.pull_request_conversation(&id))
+                .await
+                .ok()
+                .and_then(Result::ok);
+        let Some(conversation) = conversation else {
+            // Threads unknown: hold if any review asks, rather than
+            // merge over findings the worker may not have answered.
+            let threaded = std::collections::HashSet::new();
+            return pr.reviews.iter().any(|r| asks_worker(pr, r, &threaded));
+        };
+        let threads_of: std::collections::HashMap<String, Vec<quark_systems::PrThread>> =
+            conversation
+                .entries
+                .iter()
+                .filter_map(|e| e.review.as_ref().map(|r| (r.id.clone(), e.threads.clone())))
+                .collect();
+        let threaded: std::collections::HashSet<String> = threads_of
+            .iter()
+            .filter(|(_, th)| !th.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let asking: Vec<&Review> = pr
+            .reviews
+            .iter()
+            .filter(|r| asks_worker(pr, r, &threaded))
+            .collect();
+        if asking.is_empty() {
+            return false;
+        }
+        let store = self.store.clone();
+        let id = pr.id.clone();
+        let resolved = tokio::task::spawn_blocking(move || store.thread_resolved(&id))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        for r in asking {
+            match threads_of.get(&r.id) {
+                Some(threads) if !threads.is_empty() => {
+                    if threads.iter().any(|th| {
+                        !resolved.get(&th.id).copied().unwrap_or(false) && th.comments.len() <= 1
+                    }) {
+                        return true;
+                    }
+                }
+                _ => {
+                    if !self.review_message_answered(owner, pr, r).await {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the worker has answered the message Quark sent it
+    /// about review `r`. No such message yet, or a message that is
+    /// still unanswered, counts as not answered.
+    async fn review_message_answered(&self, owner: &PrOwner, pr: &PullRequest, r: &Review) -> bool {
+        let Ok((ws, task)) = owner_target(owner) else {
+            return false;
+        };
+        let who = r.author.as_deref().unwrap_or("A reviewer");
+        let what = match r.state {
+            ReviewState::ChangesRequested => "requested changes on",
+            _ => "commented on",
+        };
+        let prefix = format!("{who} {what} your pull request {}", pr.url);
+        match self.engine.messages(&ws, &task).await {
+            Ok(messages) => messages
+                .iter()
+                .any(|m| m.text.starts_with(&prefix) && m.status == TaskMessageStatus::Answered),
+            Err(_) => false,
+        }
     }
 
     /// Whether the Project's named reviewer has answered the current
@@ -1443,7 +1603,9 @@ impl PrCenter {
             return false;
         };
         if pr.reviews.iter().any(|r| {
-            r.author.as_deref() == Some(reviewer)
+            r.author
+                .as_deref()
+                .is_some_and(|a| quark_systems::same_login(a, reviewer))
                 && r.commit.as_deref() == Some(head)
                 && (r.state == ReviewState::Approved
                     || (r.state == ReviewState::Commented && r.body.trim().is_empty()))
@@ -1458,7 +1620,7 @@ impl PrCenter {
             return false;
         };
         reactions.iter().any(|r| {
-            r.user == reviewer
+            quark_systems::same_login(&r.user, reviewer)
                 && r.content == "+1"
                 && r.created_at
                     .as_deref()
@@ -2449,12 +2611,15 @@ fn ends_on_its_own(e: &PrError) -> bool {
 /// Everything `pr`'s worker should be told, each once: what it is about
 /// (the head commit for a conflict or failed checks, the review's id for a
 /// review), what kind, and the message.
-fn worker_problems(pr: &PullRequest) -> Vec<(String, &'static str, String)> {
+fn worker_problems(
+    pr: &PullRequest,
+    threaded: &std::collections::HashSet<String>,
+) -> Vec<(String, &'static str, String)> {
     let mut out = Vec::new();
     if let Some((problem, message)) = worker_problem(pr) {
         out.push((pr.head_sha.clone().unwrap_or_default(), problem, message));
     }
-    for r in pr.reviews.iter().filter(|r| asks_worker(pr, r)) {
+    for r in pr.reviews.iter().filter(|r| asks_worker(pr, r, threaded)) {
         out.push((r.id.clone(), "review", review_message(pr, r)));
     }
     out
@@ -2467,7 +2632,7 @@ const REVIEW_QUOTE: usize = 4000;
 /// or a comment with something to say from a person, on the head as it is
 /// now (a push answers the reviews before it). The author's own reviews,
 /// and bots' comments, are left out.
-fn asks_worker(pr: &PullRequest, r: &Review) -> bool {
+fn asks_worker(pr: &PullRequest, r: &Review, threaded: &std::collections::HashSet<String>) -> bool {
     if r.commit.is_none() || r.commit != pr.head_sha {
         return false;
     }
@@ -2481,7 +2646,11 @@ fn asks_worker(pr: &PullRequest, r: &Review) -> bool {
     match r.state {
         ReviewState::ChangesRequested => true,
         ReviewState::Commented => {
-            !r.body.trim().is_empty() && !r.author.as_deref().is_some_and(is_bot)
+            // A person's comment asks; a bot's plain comment does not,
+            // but a bot review that started inline threads (Codex's
+            // findings) does.
+            !r.body.trim().is_empty()
+                && (!r.author.as_deref().is_some_and(is_bot) || threaded.contains(&r.id))
         }
         _ => false,
     }
@@ -2614,6 +2783,29 @@ pub async fn sync(
     id: &str,
     url: &str,
 ) -> Result<PullRequest, PrError> {
+    // Reactions and thread resolution are read only for a Project
+    // with the cooldown on (and a named reviewer, for reactions);
+    // the forge keeps the flags until the next sync of this pull
+    // request, and a failed read leaves the last ones in place.
+    {
+        let pid = id.to_string();
+        let store1 = store.clone();
+        if let Ok(Ok(owner)) =
+            tokio::task::spawn_blocking(move || store1.pull_request_owner(&pid)).await
+        {
+            let project_id = owner.pull_request.project_id.clone();
+            let store = store.clone();
+            if let Ok(Ok(project)) =
+                tokio::task::spawn_blocking(move || store.get_project(&project_id)).await
+            {
+                forge.watch_cooldown(
+                    url,
+                    project.merge_cooldown_minutes > 0,
+                    project.merge_cooldown_minutes > 0 && project.merge_cooldown_reviewer.is_some(),
+                );
+            }
+        }
+    }
     let mut read = forge.pull_request(url).await;
     // A failed read of the default branch keeps the one recorded.
     if let Ok(pr) = read.as_mut() {
@@ -2909,7 +3101,7 @@ mod tests {
             started_at: None,
             completed_at: None,
         }];
-        let problems = worker_problems(&pr);
+        let problems = worker_problems(&pr, &std::collections::HashSet::new());
         assert_eq!(problems.len(), 1);
         assert_eq!(problems[0].1, "cancelled");
         assert!(
@@ -2959,7 +3151,7 @@ mod tests {
             ),
             check("CI / desktop-app", None),
         ];
-        let problems = worker_problems(&pr);
+        let problems = worker_problems(&pr, &std::collections::HashSet::new());
         assert_eq!(problems.len(), 1);
         assert!(
             problems[0]
@@ -3009,7 +3201,7 @@ mod tests {
             // The worker's own account.
             review("r7", "quark-bot", ReviewState::Commented, "Self note", "h2"),
         ]);
-        let told: Vec<(String, &str)> = worker_problems(&pr)
+        let told: Vec<(String, &str)> = worker_problems(&pr, &std::collections::HashSet::new())
             .into_iter()
             .map(|(on, kind, _)| (on, kind))
             .collect();
@@ -3017,7 +3209,7 @@ mod tests {
             told,
             [("r1".to_string(), "review"), ("r4".to_string(), "review")]
         );
-        let (_, _, message) = &worker_problems(&pr)[0];
+        let (_, _, message) = &worker_problems(&pr, &std::collections::HashSet::new())[0];
         assert!(
             message.starts_with(
                 "matt requested changes on your pull request https://github.com/o/r/pull/7:\n\nRename it."

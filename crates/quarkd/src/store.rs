@@ -748,7 +748,9 @@ impl Store {
             }
             if let Some(reviewer) = input.merge_cooldown_reviewer {
                 let reviewer = reviewer.trim();
-                if reviewer.len() > 39 {
+                // The `[bot]` suffix GitHub adds to bot logins does not
+                // count: the login itself is at most 39 characters.
+                if quark_systems::login_base(reviewer).len() > 39 {
                     return Err(StoreError::Invalid(
                         "merge_cooldown_reviewer must be a GitHub login of at most 39 characters"
                             .into(),

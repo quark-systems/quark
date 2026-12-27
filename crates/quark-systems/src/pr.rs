@@ -41,6 +41,24 @@ impl PullRequestState {
     }
 }
 
+/// A forge login without a bot suffix, as written, e.g.
+/// `chatgpt-codex-connector[bot]` becomes `chatgpt-codex-connector`.
+/// GitHub names the same bot `chatgpt-codex-connector` in some reads
+/// and `chatgpt-codex-connector[bot]` in others.
+pub fn login_base(login: &str) -> &str {
+    login
+        .strip_suffix("[bot]")
+        .or_else(|| login.strip_suffix("[BOT]"))
+        .unwrap_or(login)
+}
+
+/// Whether two forge logins name the same account, ignoring a `[bot]`
+/// suffix and case, so a setting written either way matches either
+/// form the forge uses.
+pub fn same_login(a: &str, b: &str) -> bool {
+    login_base(a).eq_ignore_ascii_case(login_base(b))
+}
+
 /// Whether the forge can merge the head into the base without conflicts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -318,6 +336,10 @@ pub enum MergeWaitKind {
     /// the current head is still unanswered; nothing is tried until
     /// `until`.
     Cooldown,
+    /// A review comment on the current head is still unanswered: no
+    /// new push, no reply in its threads and no answered message.
+    /// Nothing happens at a time, so this wait carries no `until`.
+    ReviewUnanswered,
 }
 
 /// Why automatic merging waits on a pull request, and since when.

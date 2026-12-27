@@ -510,6 +510,20 @@ impl Store {
                     )?;
                 }
             }
+            if let Some(resolved) = &pr.thread_resolved {
+                tx.execute(
+                    "DELETE FROM pr_thread_resolved WHERE pull_request_id = ?1",
+                    [id],
+                )?;
+                for thread in resolved {
+                    tx.execute(
+                        "INSERT INTO pr_thread_resolved (pull_request_id, thread_id, resolved)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT (pull_request_id, thread_id) DO UPDATE SET resolved = excluded.resolved",
+                        params![id, thread.thread_id, thread.resolved as i64],
+                    )?;
+                }
+            }
             apply_merge_cooldown(tx, &old, pr)?;
 
             // A wait belongs to one open head: it goes when the pull
@@ -624,6 +638,20 @@ impl Store {
                     content: r.get(1)?,
                     created_at: r.get(2)?,
                 })
+            })?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    /// Which inline threads of `id` the forge last reported resolved,
+    /// keyed by the first comment's id.
+    pub fn thread_resolved(&self, id: &str) -> Result<std::collections::HashMap<String, bool>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT thread_id, resolved FROM pr_thread_resolved WHERE pull_request_id = ?1",
+            )?;
+            let rows = stmt.query_map([id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
             })?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         })
@@ -2822,6 +2850,7 @@ mod tests {
             body: String::new(),
             comments: None,
             reactions: None,
+            thread_resolved: None,
             default_branch: None,
             author: Some("claude".into()),
             state: PullRequestState::Open,

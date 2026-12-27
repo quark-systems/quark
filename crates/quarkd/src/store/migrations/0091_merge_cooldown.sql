@@ -20,3 +20,12 @@ CREATE TABLE pr_reactions (
     created_at TEXT,
     PRIMARY KEY (pull_request_id, user, content)
 );
+-- Which inline review threads the forge last reported resolved,
+-- keyed by the first comment's id. A thread answered this way (or
+-- with a later reply) does not hold an automatic merge.
+CREATE TABLE pr_thread_resolved (
+    pull_request_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    resolved INTEGER NOT NULL,
+    PRIMARY KEY (pull_request_id, thread_id)
+);

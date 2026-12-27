@@ -508,6 +508,7 @@ function settingsOf(proj) {
   const rules = rulesOf(proj);
   return {
     project_id: proj.id, standing_approval: proj.standing_approval,
+    merge_cooldown_minutes: proj.merge_cooldown_minutes ?? 0, merge_cooldown_reviewer: proj.merge_cooldown_reviewer ?? null,
     merge_recheck: proj.merge_recheck ?? "always", merge_recheck_exempt: proj.merge_recheck_exempt ?? ["CHANGELOG.md"],
     delivery: proj.delivery ?? "gated",
     agent_config: proj.agent_config, compaction: compactionOf(proj.id), verification: verificationOf(proj),
@@ -2330,6 +2331,14 @@ const server = http.createServer(async (req, res) => {
       proj.standing_approval = b.standing_approval;
       proj.updated_at = now();
       emit("project.updated", { ...proj }, proj.id);
+    }
+    if (b.merge_cooldown_minutes !== undefined) {
+      if (!Number.isInteger(b.merge_cooldown_minutes) || b.merge_cooldown_minutes < 0 || b.merge_cooldown_minutes > 120) return invalid(res, "merge_cooldown_minutes must be a whole number from 0 to 120");
+      proj.merge_cooldown_minutes = b.merge_cooldown_minutes;
+    }
+    if (b.merge_cooldown_reviewer !== undefined) {
+      if (typeof b.merge_cooldown_reviewer !== "string" || b.merge_cooldown_reviewer.replace(/\[bot\]$/i, "").length > 39) return invalid(res, "merge_cooldown_reviewer must be a GitHub login of at most 39 characters");
+      proj.merge_cooldown_reviewer = b.merge_cooldown_reviewer.trim() || null;
     }
     if (b.merge_recheck !== undefined) {
       if (!["always", "same_files"].includes(b.merge_recheck)) return invalid(res, "merge_recheck must be always or same_files");
