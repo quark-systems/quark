@@ -138,6 +138,15 @@ impl NativeSupervision {
             .await?
             .with_settle(Arc::new(quark_supervisor::ProductionSettle {
                 db: opencode_db,
+                state_file: Some(
+                    config
+                        .home
+                        .join("workers")
+                        .join("opencode-settle-state.json"),
+                ),
+            }))
+            .with_host_settle(Arc::new(crate::worker_hosts::RelayHostSettle {
+                places: Arc::new(places.clone()),
             }))
             .with_conversations(Arc::new(Transcripts::from_env()))
             .with_launched(Arc::new(crate::project_secrets::LaunchedSecrets))

@@ -472,12 +472,44 @@ pub trait OpencodeSettle: Send + Sync {
         claim_deadline: Option<SystemTime>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> crate::opencode_settle::SettleOutcome;
+
+    /// Restore a remembered original if `session` was left on the
+    /// settle dummy model by a killed settle, before a resume
+    /// starts on it. `StartFresh` when the session is on the dummy
+    /// model and cannot be confirmed restored (no remembered
+    /// original, or the restore failed): the caller starts a new
+    /// conversation instead of resuming on the dummy model.
+    async fn restore_if_dummy(&self, _session: &str) -> DummyRestore {
+        DummyRestore::NotDummy
+    }
+}
+
+/// Settles one OpenCode session on a worker host, through its relay:
+/// the host's own database is settled in the same way as this
+/// machine's, from the same code. `None` from the relay (too old to
+/// know the request) is not a failure: the caller treats it as
+/// [`crate::opencode_settle::SettleOutcome::Skipped`], so it is not
+/// retried. An `Err` (the host is not connected, the link ended, the
+/// answer was unreadable) is retried with the same growing wait as a
+/// local settle, so a host that comes back settles its sessions.
+#[async_trait::async_trait]
+pub trait HostOpencodeSettle: Send + Sync {
+    async fn settle(
+        &self,
+        host: &HostId,
+        session: &str,
+        claim_deadline: Option<SystemTime>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> crate::opencode_settle::SettleOutcome;
 }
 
 /// One queued settle: the session, when Quark's run of it ended, the
 /// earliest next attempt, and how many attempts have been made.
 struct SettleEntry {
     session: String,
+    /// The worker host whose OpenCode database holds `session`, or
+    /// `None` for this machine.
+    host: Option<HostId>,
     claim_deadline: Option<SystemTime>,
     next_try: Instant,
     attempts: u32,
@@ -510,6 +542,8 @@ pub(crate) struct SettleState {
 struct SettleInner {
     pending: Vec<SettleEntry>,
     active: Option<(String, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    /// The host of the active settle, when it is a host one.
+    active_host: Option<HostId>,
     running: bool,
     /// Sessions a resume is holding: queued and started settles
     /// refuse them until the run ends.
@@ -522,6 +556,13 @@ struct SettleInner {
 /// Most attempts at settling one session before it is left marked.
 const MAX_SETTLE_ATTEMPTS: u32 = 12;
 
+/// How long to wait before retrying a settle that never reached its
+/// host: it does not count towards `MAX_SETTLE_ATTEMPTS`, so a host
+/// asleep for days is settled when it comes back. Milliseconds;
+/// tests shorten it.
+pub(crate) static OFFLINE_WAIT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(15 * 60 * 1000);
+
 /// The wait before the next attempt after `attempts` failures:
 /// growing, capped.
 fn settle_retry_wait(attempts: u32) -> Duration {
@@ -530,8 +571,44 @@ fn settle_retry_wait(attempts: u32) -> Duration {
 }
 
 /// The production [`OpencodeSettle`], over OpenCode's database.
+/// Its remembered claims and original models are kept in
+/// `state_file`, written atomically before a switch to the dummy
+/// model, so a killed settle is restored by the next one (the
+/// in-process state alone would be lost with the process).
 pub struct ProductionSettle {
     pub db: Option<PathBuf>,
+    pub state_file: Option<PathBuf>,
+}
+
+impl ProductionSettle {
+    /// A missing state file is an empty state. A file that cannot
+    /// be read or parsed is an error: going on would write a new
+    /// file over the remembered originals.
+    fn load_state(&self) -> Result<crate::opencode_settle::SettleState> {
+        let Some(path) = &self.state_file else {
+            return Ok(Default::default());
+        };
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| CoreError::Backend(format!("reading the settle state: {e}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) => Err(CoreError::Backend(format!(
+                "reading the settle state {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+
+    /// Merge only `session`'s entries into the state file, under
+    /// the shared short lock, so a concurrent save for another
+    /// session cannot delete or resurrect entries.
+    fn save_state(&self, session: &str, state: &crate::opencode_settle::SettleState) -> Result<()> {
+        let Some(path) = &self.state_file else {
+            return Ok(());
+        };
+        crate::opencode_settle::persist_session_state(path, session, state)
+            .map_err(CoreError::Backend)
+    }
 }
 
 #[async_trait::async_trait]
@@ -542,11 +619,73 @@ impl OpencodeSettle for ProductionSettle {
         claim_deadline: Option<SystemTime>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> crate::opencode_settle::SettleOutcome {
-        match &self.db {
-            Some(db) => crate::opencode_settle::settle(db, session, claim_deadline, cancel).await,
-            None => crate::opencode_settle::SettleOutcome::Skipped,
+        let Some(db) = &self.db else {
+            return crate::opencode_settle::SettleOutcome::Skipped;
+        };
+        let mut state = match self.load_state() {
+            Ok(state) => state,
+            Err(e) => {
+                tracing::warn!(session, error = %e, "not settling: cannot read the settle state");
+                return crate::opencode_settle::SettleOutcome::Failed;
+            }
+        };
+        // The persist error stops the settle before the switch:
+        // nothing is switched when the original cannot be saved.
+        let mut persist = |state: &crate::opencode_settle::SettleState| -> Result<(), String> {
+            self.save_state(session, state).map_err(|e| e.to_string())
+        };
+        let outcome = crate::opencode_settle::settle_with_state(
+            db,
+            session,
+            claim_deadline,
+            cancel,
+            &mut state,
+            &mut persist,
+        )
+        .await;
+        if let Err(e) = self.save_state(session, &state) {
+            tracing::warn!(session, error = %e, "could not save the settle state after settling");
         }
+        outcome
     }
+
+    async fn restore_if_dummy(&self, session: &str) -> DummyRestore {
+        let Some(db) = &self.db else {
+            return DummyRestore::NotDummy;
+        };
+        let Some(current) = quark_harness::opencode::session_model(db, session) else {
+            return DummyRestore::NotDummy;
+        };
+        if current.provider != crate::opencode_settle::DUMMY_PROVIDER {
+            return DummyRestore::NotDummy;
+        }
+        let mut state = self.load_state().unwrap_or_default();
+        let Some(original) = state.originals.get(session).cloned() else {
+            return DummyRestore::StartFresh;
+        };
+        // A slow start of the private server can fail a restore
+        // once; try again before dropping the conversation.
+        if !crate::opencode_settle::restore_original(db, session, &original).await
+            && !crate::opencode_settle::restore_original(db, session, &original).await
+        {
+            return DummyRestore::StartFresh;
+        }
+        state.originals.remove(session);
+        let _ = self.save_state(session, &state);
+        DummyRestore::Restored
+    }
+}
+
+/// What [`OpencodeSettle::restore_if_dummy`] found for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DummyRestore {
+    /// The session is not on the dummy model: resume as usual.
+    NotDummy,
+    /// A remembered original was switched back: resume as usual.
+    Restored,
+    /// The session is on the dummy model and cannot be confirmed
+    /// restored: start a new conversation instead.
+    StartFresh,
 }
 
 /// Whether a harness has a conversation to continue in a directory, read
@@ -816,6 +955,8 @@ pub struct Supervisor {
     handling: tokio::sync::Mutex<Seq>,
     /// Settles an OpenCode session, in the background, one at a time.
     settle: Option<Arc<dyn OpencodeSettle>>,
+    /// Settles an OpenCode session on a worker host, through its relay.
+    host_settle: Option<Arc<dyn HostOpencodeSettle>>,
     /// Shared queue state, so clones of the supervisor see one queue.
     settle_state: Arc<SettleState>,
     /// Notified with the tasks a pass recovered, so the daemon can
@@ -888,6 +1029,7 @@ impl Supervisor {
             warm_backoff_after: WARM_BACKOFF,
             handling: tokio::sync::Mutex::new(handled),
             settle: None,
+            host_settle: None,
             settle_state: Arc::default(),
             recovered_hook: None,
             before_delivered: None,
@@ -898,6 +1040,13 @@ impl Supervisor {
     /// sessions are left marked (tests that do not care).
     pub fn with_settle(mut self, settle: Arc<dyn OpencodeSettle>) -> Self {
         self.settle = Some(settle);
+        self
+    }
+
+    /// Use `settle` for OpenCode sessions that end on worker hosts.
+    /// Without one, host sessions are left marked.
+    pub fn with_host_settle(mut self, settle: Arc<dyn HostOpencodeSettle>) -> Self {
+        self.host_settle = Some(settle);
         self
     }
 
@@ -934,6 +1083,30 @@ impl Supervisor {
         queue_settle_state(
             &self.settle_state,
             self.settle.clone(),
+            self.host_settle.clone(),
+            None,
+            session,
+            claim_deadline,
+        );
+    }
+
+    /// Queue `session` on worker host `host` for settling in the
+    /// background. The caller has established the run ended (its exit
+    /// was recorded); the settle decides by the host's database.
+    pub fn queue_host_settle(
+        &self,
+        host: &HostId,
+        session: &str,
+        claim_deadline: Option<SystemTime>,
+    ) {
+        if self.host_settle.is_none() {
+            return;
+        }
+        queue_settle_state(
+            &self.settle_state,
+            self.settle.clone(),
+            self.host_settle.clone(),
+            Some(host.clone()),
             session,
             claim_deadline,
         );
@@ -950,6 +1123,25 @@ impl Supervisor {
             .await
     }
 
+    /// As [`Self::wait_or_cancel_settle`], for a session on worker
+    /// host `host`: the cancel is also sent to the host, where it
+    /// stops the relay's settle cleanly and waits until its lock is
+    /// gone, so a resume never starts beside a settle still running
+    /// there -- including one a lost link hid from this machine.
+    /// `None` host is the local wait. An older relay never ran a
+    /// settle, so it needs no wait.
+    /// Returns whether the session is on the dummy model with
+    /// nothing remembered: the caller starts fresh.
+    pub async fn wait_or_cancel_settle_on(
+        &self,
+        host: Option<&HostId>,
+        session: &str,
+        within: Duration,
+    ) -> Result<bool> {
+        self.wait_or_cancel_settle_on_within(host, session, within)
+            .await
+    }
+
     /// As [`Self::wait_or_cancel_settle`], with a shorter bound for
     /// tests. On timeout the hold is released before returning Err:
     /// the settle may still be running, but leaving the session held
@@ -959,6 +1151,17 @@ impl Supervisor {
         session: &str,
         within: Duration,
     ) -> Result<()> {
+        self.wait_or_cancel_settle_on_within(None, session, within)
+            .await
+            .map(|_| ())
+    }
+
+    async fn wait_or_cancel_settle_on_within(
+        &self,
+        host: Option<&HostId>,
+        session: &str,
+        within: Duration,
+    ) -> Result<bool> {
         {
             let mut inner = self.settle_state.inner.lock().unwrap();
             inner.pending.retain(|e| e.session != session);
@@ -971,7 +1174,43 @@ impl Supervisor {
                 }
             }
         }
+        // One deadline for the whole wait: the host cancel and the
+        // local active check share it, so a slow host cannot hold
+        // a resume (and the tick that launched it) for twice the
+        // bound.
         let deadline = Instant::now() + within;
+        let mut start_fresh = false;
+        if let Some(host) = host {
+            // A host settle may outlive the local attempt (a lost
+            // link counts it over while the relay's process runs
+            // on), so ask the host itself first: cancel it and wait,
+            // bounded, until its lock is gone, before any local
+            // active check can say "nothing running".
+            let place = self.hosts.as_ref().and_then(|hosts| hosts.connected(host));
+            match place {
+                Some(place) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    match place.opencode_settle_cancel(session, remaining).await {
+                        Ok(Some(crate::hosts::SettleCancel::Clear)) | Ok(None) => {}
+                        Ok(Some(crate::hosts::SettleCancel::ClearStartFresh)) => {
+                            start_fresh = true;
+                        }
+                        Ok(Some(crate::hosts::SettleCancel::NotClear)) | Err(_) => {
+                            release_held(&self.settle_state, session);
+                            return Err(CoreError::Backend(format!(
+                                "settling {session} on {host} did not stop in time; refusing to resume beside it"
+                            )));
+                        }
+                    }
+                }
+                None => {
+                    release_held(&self.settle_state, session);
+                    return Err(CoreError::Backend(format!(
+                        "worker host {host} is not connected; refusing to resume beside a possible settle"
+                    )));
+                }
+            }
+        }
         while Instant::now() < deadline {
             if self
                 .settle_state
@@ -982,7 +1221,7 @@ impl Supervisor {
                 .as_ref()
                 .is_none_or(|(active, _)| active != session)
             {
-                return Ok(());
+                return Ok(start_fresh);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1696,7 +1935,43 @@ impl Supervisor {
                     session: session.clone(),
                     armed: true,
                 });
-                self.wait_or_cancel_settle(session).await?;
+                let start_fresh = self
+                    .wait_or_cancel_settle_on(a.host.as_ref(), session, Duration::from_secs(60))
+                    .await?;
+                let dummy_start_fresh = if a.host.is_none() {
+                    match &self.settle {
+                        Some(settle) => {
+                            matches!(
+                                settle.restore_if_dummy(session).await,
+                                DummyRestore::StartFresh
+                            )
+                        }
+                        None => false,
+                    }
+                } else {
+                    start_fresh
+                };
+                if dummy_start_fresh {
+                    // Recorded in the task's log, as for a session
+                    // check that could not tell: the worker starts
+                    // a new conversation instead of resuming on
+                    // the settle dummy model.
+                    let _ = self
+                        .record(
+                            project,
+                            task,
+                            SupervisorEvent::ResumeUnknown {
+                                generation: w
+                                    .current
+                                    .as_ref()
+                                    .map(|g| g.id.clone())
+                                    .unwrap_or_default(),
+                            },
+                        )
+                        .await;
+                    resume = false;
+                    held_guard = None;
+                }
             }
         }
         if resume && manifest.launch.session_id.is_some() && carried.is_none() {
@@ -2847,13 +3122,16 @@ impl Supervisor {
                 .manifests
                 .resolve(&g.harness)
                 .is_some_and(|m| quark_harness::opencode::is_opencode(m))
-                && self
-                    .worker(project, task)
-                    .map(|w| w.assignment.host.is_none())
-                    .unwrap_or(false)
             {
                 release_held(&self.settle_state, session);
-                self.queue_settle(session, Some(SystemTime::now()));
+                match self
+                    .worker(project, task)
+                    .ok()
+                    .and_then(|w| w.assignment.host.clone())
+                {
+                    Some(host) => self.queue_host_settle(&host, session, Some(SystemTime::now())),
+                    None => self.queue_settle(session, Some(SystemTime::now())),
+                }
             }
         }
         Ok(())
@@ -3232,13 +3510,18 @@ impl Supervisor {
         // settling in the background: the settle decides by the mark
         // itself, and a generation still running is left to its
         // supervisor. Starting must not wait for any of it.
-        let local: HashSet<(ProjectId, TaskId)> = self
+        // Every task's host, as the fleet sees it now: a host session
+        // is queued on its host (retried until the host is reachable
+        // again), a local one here. A task moved since the generation
+        // ran is queued on its current host; an absent id there is
+        // unmarked and skipped, and the next exit queues it again.
+        let hosts_by_task: HashMap<(ProjectId, TaskId), Option<HostId>> = self
             .fleet
             .all()
             .into_iter()
-            .filter(|w| w.assignment.host.is_none())
-            .map(|w| (w.project, w.task))
+            .map(|w| ((w.project, w.task), w.assignment.host))
             .collect();
+
         let alive: HashSet<SessionId> = self
             .sessions
             .list()
@@ -3266,10 +3549,12 @@ impl Supervisor {
         let log = self.log.clone();
         let manifests = self.manifests.clone();
         let settle = self.settle.clone();
+        let host_settle = self.host_settle.clone();
         let state = self.settle_state.clone();
         tokio::spawn(async move {
             let mut after = quark_core::Seq::ZERO;
-            let mut by_generation: HashMap<String, (String, SessionId, String)> = HashMap::new();
+            let mut by_generation: HashMap<String, (ProjectId, TaskId, String, SessionId, String)> =
+                HashMap::new();
             let mut exits: HashMap<String, SystemTime> = HashMap::new();
             loop {
                 let Ok(events) = log.read(after, BATCH).await else {
@@ -3283,9 +3568,6 @@ impl Supervisor {
                     let Some(task) = &event.task else {
                         continue;
                     };
-                    if !local.contains(&(event.project.clone(), task.clone())) {
-                        continue;
-                    }
                     match event.kind.0.as_str() {
                         "supervisor.launched" => {
                             if let Ok(SupervisorEvent::Launched {
@@ -3296,7 +3578,16 @@ impl Supervisor {
                                 ..
                             }) = event.decode::<SupervisorEvent>()
                             {
-                                by_generation.insert(generation, (session, terminal, harness));
+                                by_generation.insert(
+                                    generation,
+                                    (
+                                        event.project.clone(),
+                                        task.clone(),
+                                        session,
+                                        terminal,
+                                        harness,
+                                    ),
+                                );
                             }
                         }
                         "supervisor.exited" => {
@@ -3323,7 +3614,7 @@ impl Supervisor {
             // The end of the last run of each session, across its
             // generations: the claim deadline for the settle.
             let mut last_exit: HashMap<String, SystemTime> = HashMap::new();
-            for (generation, (session, _, _)) in &by_generation {
+            for (generation, (_, _, session, _, _)) in &by_generation {
                 if let Some(at) = exits.get(generation) {
                     last_exit
                         .entry(session.clone())
@@ -3332,7 +3623,7 @@ impl Supervisor {
                 }
             }
             let mut queued: HashSet<String> = HashSet::new();
-            for (_, (session, terminal, harness)) in by_generation {
+            for (_, (project, task, session, terminal, harness)) in by_generation {
                 if live_sessions.contains(&session) || alive.contains(&terminal) {
                     continue;
                 }
@@ -3343,12 +3634,18 @@ impl Supervisor {
                     continue;
                 }
                 if queued.insert(session.clone()) {
-                    queue_settle_state(
-                        &state,
-                        settle.clone(),
-                        &session,
-                        last_exit.get(&session).copied(),
-                    );
+                    // Queue on the task's current host; a task the
+                    // fleet no longer knows has no host to queue on.
+                    if let Some(host) = hosts_by_task.get(&(project, task)) {
+                        queue_settle_state(
+                            &state,
+                            settle.clone(),
+                            host_settle.clone(),
+                            host.clone(),
+                            &session,
+                            last_exit.get(&session).copied(),
+                        );
+                    }
                 }
             }
         });
@@ -4448,10 +4745,14 @@ impl Supervisor {
                         .manifests
                         .resolve(&g.harness)
                         .is_some_and(|m| quark_harness::opencode::is_opencode(m))
-                        && w.assignment.host.is_none()
                     {
                         release_held(&self.settle_state, session);
-                        self.queue_settle(session, Some(SystemTime::now()));
+                        match &w.assignment.host {
+                            Some(host) => {
+                                self.queue_host_settle(host, session, Some(SystemTime::now()))
+                            }
+                            None => self.queue_settle(session, Some(SystemTime::now())),
+                        }
                     }
                 }
                 t.exited += 1;
@@ -5515,10 +5816,14 @@ fn release_held(state: &Arc<SettleState>, session: &str) {
 pub(crate) fn queue_settle_state(
     state: &Arc<SettleState>,
     settle: Option<Arc<dyn OpencodeSettle>>,
+    host_settle: Option<Arc<dyn HostOpencodeSettle>>,
+    host: Option<HostId>,
     session: &str,
     claim_deadline: Option<SystemTime>,
 ) {
-    let Some(settle) = settle else {
+    // A host session needs the host settle, a local one the local one;
+    // without the one it needs, nothing is queued.
+    if host.is_some() && host_settle.is_none() || host.is_none() && settle.is_none() {
         return;
     };
     let mut inner = state.inner.lock().unwrap();
@@ -5526,7 +5831,11 @@ pub(crate) fn queue_settle_state(
         return;
     }
     // Already pending: take the later deadline and make it due now.
-    if let Some(entry) = inner.pending.iter_mut().find(|e| e.session == session) {
+    if let Some(entry) = inner
+        .pending
+        .iter_mut()
+        .find(|e| e.session == session && e.host == host)
+    {
         if claim_deadline.is_some_and(|d| entry.claim_deadline.is_none_or(|old| d > old)) {
             entry.claim_deadline = claim_deadline;
         }
@@ -5537,7 +5846,7 @@ pub(crate) fn queue_settle_state(
     if inner
         .active
         .as_ref()
-        .is_some_and(|(active, _)| active == session)
+        .is_some_and(|(active, _)| active == session && inner.active_host == host)
     {
         if let Some(deadline) = claim_deadline {
             inner
@@ -5554,6 +5863,7 @@ pub(crate) fn queue_settle_state(
     }
     inner.pending.push(SettleEntry {
         session: session.to_string(),
+        host,
         claim_deadline,
         next_try: Instant::now(),
         attempts: 0,
@@ -5564,14 +5874,18 @@ pub(crate) fn queue_settle_state(
     inner.running = true;
     drop(inner);
     let state = state.clone();
-    tokio::spawn(settle_loop(state, settle));
+    tokio::spawn(settle_loop(state, settle, host_settle));
 }
 
 /// Drain the settle queue, one session at a time. Free, not a method,
 /// so the spawned task owns the shared state instead of borrowing a
 /// supervisor. A skipped or failed session is retried with a growing
 /// wait, capped, until it settles or runs out of attempts.
-async fn settle_loop(state: Arc<SettleState>, settle: Arc<dyn OpencodeSettle>) {
+async fn settle_loop(
+    state: Arc<SettleState>,
+    settle: Option<Arc<dyn OpencodeSettle>>,
+    host_settle: Option<Arc<dyn HostOpencodeSettle>>,
+) {
     loop {
         // Take the earliest due entry, atomically with the running
         // flag: a session queued while the queue drains is never
@@ -5593,6 +5907,7 @@ async fn settle_loop(state: Arc<SettleState>, settle: Arc<dyn OpencodeSettle>) {
                         (None, Some(Duration::ZERO))
                     } else {
                         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        inner.active_host = entry.host.clone();
                         inner.active = Some((entry.session.clone(), cancel.clone()));
                         (Some((entry, cancel)), None)
                     }
@@ -5623,16 +5938,31 @@ async fn settle_loop(state: Arc<SettleState>, settle: Arc<dyn OpencodeSettle>) {
         let Some((mut entry, cancel)) = entry else {
             return;
         };
-        let settle = settle.clone();
         let session = entry.session.clone();
         let claim_deadline = entry.claim_deadline;
+        let entry_host = entry.host.clone();
         let handle = tokio::spawn({
             let cancel = cancel.clone();
-            async move { settle.settle(&session, claim_deadline, &cancel).await }
+            let settle = settle.clone();
+            let host_settle = host_settle.clone();
+            async move {
+                match (entry_host, host_settle, settle) {
+                    (Some(host), Some(host_settle), _) => {
+                        host_settle
+                            .settle(&host, &session, claim_deadline, &cancel)
+                            .await
+                    }
+                    (None, _, Some(settle)) => {
+                        settle.settle(&session, claim_deadline, &cancel).await
+                    }
+                    _ => crate::opencode_settle::SettleOutcome::Skipped,
+                }
+            }
         });
         let outcome = handle.await;
         let mut inner = state.inner.lock().unwrap();
         inner.active = None;
+        inner.active_host = None;
         // A later deadline recorded while this ran applies to the retry.
         if let Some(newer) = inner.deadline_updates.remove(&entry.session) {
             if newer > entry.claim_deadline.unwrap_or(SystemTime::UNIX_EPOCH) {
@@ -5648,6 +5978,22 @@ async fn settle_loop(state: Arc<SettleState>, settle: Arc<dyn OpencodeSettle>) {
             tracing::debug!(session = %entry.session, "OpenCode session already unmarked");
             continue;
         }
+        if outcome == crate::opencode_settle::SettleOutcome::Unreached {
+            // Never reached the host: not an attempt. Keep trying at
+            // the longest wait until it connects.
+            tracing::debug!(session = %entry.session, "OpenCode session settle did not reach its host; retrying without counting an attempt");
+            inner.pending.push(SettleEntry {
+                session: entry.session,
+                host: entry.host,
+                claim_deadline: entry.claim_deadline,
+                next_try: Instant::now()
+                    + Duration::from_millis(
+                        OFFLINE_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed),
+                    ),
+                attempts: entry.attempts,
+            });
+            continue;
+        }
         tracing::info!(session = %entry.session, ?outcome, "OpenCode session settle finished");
         if outcome == crate::opencode_settle::SettleOutcome::Settled {
             continue;
@@ -5659,6 +6005,7 @@ async fn settle_loop(state: Arc<SettleState>, settle: Arc<dyn OpencodeSettle>) {
         }
         inner.pending.push(SettleEntry {
             session: entry.session,
+            host: entry.host,
             claim_deadline: entry.claim_deadline,
             next_try: Instant::now() + settle_retry_wait(attempts),
             attempts,
@@ -6325,13 +6672,213 @@ mod tests {
             .unwrap()
             .held
             .insert("ses_held".to_string());
-        queue_settle_state(&state, Some(Arc::new(NoopSettle)), "ses_held", None);
+        queue_settle_state(
+            &state,
+            Some(Arc::new(NoopSettle)),
+            None,
+            None,
+            "ses_held",
+            None,
+        );
         assert!(state.inner.lock().unwrap().pending.is_empty());
         // Released at the end of the run: queued again.
         release_held(&state, "ses_held");
-        queue_settle_state(&state, Some(Arc::new(NoopSettle)), "ses_held", None);
+        queue_settle_state(
+            &state,
+            Some(Arc::new(NoopSettle)),
+            None,
+            None,
+            "ses_held",
+            None,
+        );
         let inner = state.inner.lock().unwrap();
         assert_eq!(inner.pending.len() + inner.active.is_some() as usize, 1);
+    }
+
+    fn marked_db(dir: &std::path::Path) -> std::path::PathBuf {
+        let db = dir.join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_suspended INTEGER, time_busy INTEGER, model TEXT, time_updated INTEGER); \
+             CREATE TABLE session_message (session_id TEXT); \
+             INSERT INTO session_v2 VALUES ('ses_1', 1000, 1500, '{\"providerID\":\"fake\",\"id\":\"test\"}', 1000);",
+        )
+        .unwrap();
+        db
+    }
+
+    fn db_model(db: &std::path::Path) -> String {
+        let con = rusqlite::Connection::open(db).unwrap();
+        con.query_row("SELECT model FROM session_v2 WHERE id = 'ses_1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_local_settle_with_an_unwritable_state_file_does_not_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = marked_db(dir.path());
+        // The state file's parent is a file, so saving fails.
+        std::fs::write(dir.path().join("blocker"), b"").unwrap();
+        let settle = ProductionSettle {
+            db: Some(db.clone()),
+            state_file: Some(dir.path().join("blocker").join("state.json")),
+        };
+        let outcome = settle
+            .settle(
+                "ses_1",
+                Some(std::time::SystemTime::now()),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .await;
+        assert_eq!(outcome, crate::opencode_settle::SettleOutcome::Failed);
+        assert_eq!(db_model(&db), r#"{"providerID":"fake","id":"test"}"#);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_local_state_file_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = marked_db(dir.path());
+        let state_file = dir.path().join("state.json");
+        std::fs::write(&state_file, b"not json").unwrap();
+        let settle = ProductionSettle {
+            db: Some(db.clone()),
+            state_file: Some(state_file.clone()),
+        };
+        let outcome = settle
+            .settle(
+                "ses_1",
+                Some(std::time::SystemTime::now()),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .await;
+        assert_eq!(outcome, crate::opencode_settle::SettleOutcome::Failed);
+        assert_eq!(std::fs::read(&state_file).unwrap(), b"not json");
+        assert_eq!(db_model(&db), r#"{"providerID":"fake","id":"test"}"#);
+    }
+
+    fn model(provider: &str) -> crate::opencode_settle::SettleState {
+        let mut state = crate::opencode_settle::SettleState::default();
+        state.originals.insert(
+            "ses_b".to_string(),
+            quark_harness::opencode::SessionModel {
+                provider: provider.into(),
+                id: "test".into(),
+                variant: None,
+            },
+        );
+        state
+    }
+
+    #[test]
+    fn a_save_for_one_session_keeps_another_saved_between_load_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("state.json");
+        let a = ProductionSettle {
+            db: None,
+            state_file: Some(state_file.clone()),
+        };
+        let b = ProductionSettle {
+            db: None,
+            state_file: Some(state_file.clone()),
+        };
+        // A loads (empty), B saves its original, then A saves its
+        // own: B's entry must survive.
+        let mut loaded_a = a.load_state().unwrap();
+        loaded_a.originals.insert(
+            "ses_a".to_string(),
+            quark_harness::opencode::SessionModel {
+                provider: "fake".into(),
+                id: "test".into(),
+                variant: None,
+            },
+        );
+        b.save_state("ses_b", &model("fake")).unwrap();
+        a.save_state("ses_a", &loaded_a).unwrap();
+        let disk = a.load_state().unwrap();
+        assert!(disk.originals.contains_key("ses_a"));
+        assert!(disk.originals.contains_key("ses_b"));
+    }
+
+    #[test]
+    fn a_save_for_one_session_does_not_resurrect_another_removed_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("state.json");
+        let a = ProductionSettle {
+            db: None,
+            state_file: Some(state_file.clone()),
+        };
+        let b = ProductionSettle {
+            db: None,
+            state_file: Some(state_file.clone()),
+        };
+        // Both load a state with B's original; B removes it and
+        // saves, then A saves its stale copy: B's entry stays gone.
+        let mut loaded_a = a.load_state().unwrap();
+        loaded_a.originals.insert(
+            "ses_a".to_string(),
+            quark_harness::opencode::SessionModel {
+                provider: "fake".into(),
+                id: "test".into(),
+                variant: None,
+            },
+        );
+        b.save_state("ses_b", &model("fake")).unwrap();
+        let mut loaded_b = b.load_state().unwrap();
+        loaded_b.originals.remove("ses_b");
+        b.save_state("ses_b", &loaded_b).unwrap();
+        a.save_state("ses_a", &loaded_a).unwrap();
+        let disk = a.load_state().unwrap();
+        assert!(disk.originals.contains_key("ses_a"));
+        assert!(!disk.originals.contains_key("ses_b"));
+    }
+
+    struct OfflineThenSettled(std::sync::Mutex<u32>);
+
+    #[async_trait::async_trait]
+    impl HostOpencodeSettle for OfflineThenSettled {
+        async fn settle(
+            &self,
+            _host: &HostId,
+            _session: &str,
+            _deadline: Option<SystemTime>,
+            _cancel: &std::sync::atomic::AtomicBool,
+        ) -> crate::opencode_settle::SettleOutcome {
+            let mut n = self.0.lock().unwrap();
+            *n += 1;
+            if *n <= 15 {
+                crate::opencode_settle::SettleOutcome::Unreached
+            } else {
+                crate::opencode_settle::SettleOutcome::Settled
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreached_host_settle_is_retried_past_the_attempt_limit() {
+        // 15 misses, more than MAX_SETTLE_ATTEMPTS, then a hit: an
+        // attempt that never reached the host must not count.
+        OFFLINE_WAIT_MS.store(10, std::sync::atomic::Ordering::Relaxed);
+        let state = Arc::new(SettleState::default());
+        let settle = Arc::new(OfflineThenSettled(std::sync::Mutex::new(0)));
+        queue_settle_state(
+            &state,
+            None,
+            Some(settle.clone() as Arc<dyn HostOpencodeSettle>),
+            Some(HostId::from("m1")),
+            "ses_offline",
+            None,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if *settle.0.lock().unwrap() >= 16 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*settle.0.lock().unwrap(), 16);
+        OFFLINE_WAIT_MS.store(15 * 60 * 1000, std::sync::atomic::Ordering::Relaxed);
     }
 
     struct NoopSettle;

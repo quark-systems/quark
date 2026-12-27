@@ -1,5 +1,9 @@
 //! Clearing a suspended OpenCode session, through OpenCode's own API.
 //!
+//! Shared by the supervisor on quarkd's machine and by the relay on a
+//! worker host: the host's own OpenCode database is settled in the same
+//! way, from the relay's one-shot `opencode-settle` command.
+//!
 //! A worker stopped or killed mid-turn leaves its session marked
 //! `time_suspended` in OpenCode's database (the mark is set while a session
 //! runs, and only a run that ends clears it). The next `opencode serve
@@ -51,6 +55,158 @@ pub fn parse_boottime(text: &str) -> Option<i64> {
     sec.parse::<i64>().ok().map(|s| s * 1000)
 }
 
+/// Where `opencode` is: first on `PATH`, then the per-user install
+/// locations a login shell may not put on `PATH` (the installer's
+/// `~/.opencode/bin`, and `~/.local/bin`). The relay's environment
+/// comes from its carrier, which is not a login shell, so `PATH`
+/// alone is not enough on a worker host. `home` is `HOME`, or the
+/// process's own when `None` is not wanted: callers pass the home
+/// they settle from, so tests stay in a temporary one.
+pub fn find_opencode(home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    if let Some(found) = which("opencode") {
+        return Some(found);
+    }
+    let owned_home;
+    let home = match home {
+        Some(h) => h,
+        None => {
+            owned_home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+            &owned_home
+        }
+    };
+    for rel in [".opencode/bin/opencode", ".local/bin/opencode"] {
+        let candidate = home.join(rel);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn which(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|p| is_executable(p))
+}
+
+#[cfg(unix)]
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &std::path::Path) -> bool {
+    path.is_file()
+}
+
+/// Save `state`'s entries for `session` only into the state file
+/// at `path`, merging into whatever is on disk: read the file
+/// again, change those entries and write it, all under one short
+/// lock not held across an await. A settle of one session and a
+/// restore of another can therefore run together without either
+/// save deleting the other's entries. A missing file is an empty
+/// state; an unreadable or unparseable file is an error, so a
+/// save never writes over remembered originals it could not read.
+pub fn persist_session_state(
+    path: &std::path::Path,
+    session: &str,
+    state: &SettleState,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    let _lock = {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let lock_path = path.with_extension("lock");
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(&lock_path)
+            .map_err(|e| e.to_string())?;
+        // SAFETY: a plain flock on an fd this File owns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        file
+    };
+    let mut disk: SettleState = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| format!("reading the settle state {}: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettleState::default(),
+        Err(e) => return Err(format!("reading the settle state {}: {e}", path.display())),
+    };
+    match state.claims.get(session) {
+        Some(claim) => {
+            disk.claims.insert(session.to_string(), *claim);
+        }
+        None => {
+            disk.claims.remove(session);
+        }
+    }
+    match state.originals.get(session) {
+        Some(model) => {
+            disk.originals.insert(session.to_string(), model.clone());
+        }
+        None => {
+            disk.originals.remove(session);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec(&disk).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Whether the parent has changed since it was recorded before the
+/// fork: if it has, the parent died between fork and `pre_exec`.
+/// Comparing with 1 would be wrong where Quark or the relay itself
+/// runs as process 1 of a container.
+fn parent_changed(recorded: i32, current: i32) -> bool {
+    recorded != current
+}
+
+/// Die with the parent: if this process is killed (SIGKILL, so no
+/// `kill_on_drop` runs), the kernel ends the child too, so a private
+/// `opencode serve` is never left running. `recorded` is the
+/// parent's pid taken before the fork; if the child already has a
+/// different parent, the parent died in between and the child ends
+/// itself at once.
+///
+/// `PR_SET_PDEATHSIG` fires when the *thread* that set it ends, not
+/// the process, so the children are only ever spawned from threads
+/// that outlive the settle: tokio worker threads and the runtime's
+/// main thread, which live until the process ends. A child spawned
+/// from a short-lived thread would be killed when that thread
+/// ended, even though the settle was still running.
+#[cfg(target_os = "linux")]
+fn die_with_parent(recorded: i32) -> impl FnMut() -> std::io::Result<()> + Send + Sync {
+    move || {
+        unsafe {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if parent_changed(recorded, libc::getppid()) {
+                libc::raise(libc::SIGTERM);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn die_with_parent(_recorded: i32) -> impl FnMut() -> std::io::Result<()> + Send + Sync {
+    || Ok(())
+}
+
 /// This machine's last boot, in epoch milliseconds.
 #[cfg(target_os = "linux")]
 pub fn boot_ms() -> Option<i64> {
@@ -77,27 +233,26 @@ pub fn boot_ms() -> Option<i64> {
     None
 }
 
-/// Claims made by Quark's own settle attempts, by session: a settle
+/// What Quark's own settle attempts remember, by session: a settle
 /// run claims the session itself, so a later retry must accept the
-/// claim it made rather than refusing it as another server's.
-static OWN_CLAIMS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
-    std::sync::OnceLock::new();
-
-fn own_claims() -> &'static std::sync::Mutex<std::collections::HashMap<String, i64>> {
-    OWN_CLAIMS.get_or_init(Default::default)
+/// claim it made rather than refusing it as another server's, and a
+/// switch back that did not complete must restore the remembered
+/// original rather than whatever the session currently shows (the
+/// dummy model). The supervisor keeps one in process; the relay, which
+/// settles one session per process, loads and saves it as JSON beside
+/// its own state so a retry there remembers the same way.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SettleState {
+    #[serde(default)]
+    pub claims: std::collections::HashMap<String, i64>,
+    #[serde(default)]
+    pub originals: std::collections::HashMap<String, quark_harness::opencode::SessionModel>,
 }
 
-/// Original models whose switch back did not complete, by session.
-/// A retry must restore these, not whatever the session currently
-/// shows (the dummy model).
-static ORIGINALS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, quark_harness::opencode::SessionModel>>,
-> = std::sync::OnceLock::new();
+static STATE: std::sync::OnceLock<std::sync::Mutex<SettleState>> = std::sync::OnceLock::new();
 
-fn originals() -> &'static std::sync::Mutex<
-    std::collections::HashMap<String, quark_harness::opencode::SessionModel>,
-> {
-    ORIGINALS.get_or_init(Default::default)
+fn state() -> &'static std::sync::Mutex<SettleState> {
+    STATE.get_or_init(Default::default)
 }
 
 /// Whether the last claim is safe to settle: this settle's own
@@ -135,7 +290,7 @@ pub fn claim_accepted(
 }
 
 /// What a settle attempt ended in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SettleOutcome {
     /// The mark was set, and is clear afterwards.
     Settled,
@@ -147,6 +302,9 @@ pub enum SettleOutcome {
     Live,
     /// The mark was set but the settle did not clear it.
     Failed,
+    /// The settle never reached the host (it was not connected).
+    /// Not an attempt: the caller retries without counting it.
+    Unreached,
     /// Cancelled for a resume: the run was interrupted, the model
     /// switched back and the server ended. Not retried.
     Cancelled,
@@ -308,8 +466,9 @@ fn remembered_action(current: Option<&quark_harness::opencode::SessionModel>) ->
 /// Switch `session` back to `original` on a fresh private bare
 /// server, and verify the database shows the original afterwards.
 /// A fresh server resumes nothing, so the switch is safe however
-/// the previous server's run ended.
-async fn restore_model(
+/// the previous server's run ended. Public so a cancel on a worker
+/// host can restore a remembered original before a resume starts.
+pub async fn restore_original(
     db: &std::path::Path,
     session: &str,
     original: &quark_harness::opencode::SessionModel,
@@ -335,17 +494,45 @@ pub async fn settle(
     claim_deadline: Option<SystemTime>,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> SettleOutcome {
+    let mut remembered = state().lock().unwrap().clone();
+    let mut persist = |s: &SettleState| -> Result<(), String> {
+        *state().lock().unwrap() = s.clone();
+        Ok(())
+    };
+    let outcome = settle_with_state(
+        db,
+        session,
+        claim_deadline,
+        cancel,
+        &mut remembered,
+        &mut persist,
+    )
+    .await;
+    *state().lock().unwrap() = remembered;
+    outcome
+}
+
+/// [`settle`] over an explicit [`SettleState`], for a caller that
+/// persists it between attempts (the relay on a worker host).
+pub async fn settle_with_state(
+    db: &std::path::Path,
+    session: &str,
+    claim_deadline: Option<SystemTime>,
+    cancel: &std::sync::atomic::AtomicBool,
+    state: &mut SettleState,
+    persist: &mut (dyn FnMut(&SettleState) -> Result<(), String> + Send),
+) -> SettleOutcome {
     // A previous attempt switched the model to the dummy provider
     // but did not switch it back. Its mark may already be clear, so
     // the mark check below must not run first: the session would be
     // skipped and left on the dummy model for good.
-    let remembered = originals().lock().unwrap().get(session).cloned();
+    let remembered = state.originals.get(session).cloned();
     if let Some(original) = remembered {
         let current = quark_harness::opencode::session_model(db, session);
         match remembered_action(current.as_ref()) {
             RememberedAction::RestoreOnly => {
-                if restore_model(db, session, &original).await {
-                    originals().lock().unwrap().remove(session);
+                if restore_original(db, session, &original).await {
+                    state.originals.remove(session);
                     return SettleOutcome::Settled;
                 }
                 // Still on the dummy model and the switch back
@@ -356,7 +543,7 @@ pub async fn settle(
             RememberedAction::DropAndContinue => {
                 // Resumed on its own model: the remembered one is
                 // stale, and an old model must never be put back.
-                originals().lock().unwrap().remove(session);
+                state.originals.remove(session);
             }
             RememberedAction::Retry => {
                 // The current model cannot be read: keep the
@@ -378,7 +565,7 @@ pub async fn settle(
     // server, so settling would start a second run beside it. A
     // claim this settle itself made earlier is accepted.
     let claim_before = quark_harness::opencode::session_claim_ms(db, session);
-    let own = own_claims().lock().unwrap().get(session).copied();
+    let own = state.claims.get(session).copied();
     if !claim_accepted(claim_before, claim_deadline, boot_ms(), own) {
         tracing::info!(
             session,
@@ -396,16 +583,41 @@ pub async fn settle(
     // The original model, whole (variant included): the settle run
     // switches away from it and back, and a model that cannot be read
     // is not switched at all.
-    let remembered = originals().lock().unwrap().get(session).cloned();
-    let Some(original) = remembered.or_else(|| quark_harness::opencode::session_model(db, session))
-    else {
+    let current_model = quark_harness::opencode::session_model(db, session);
+    let remembered = state.originals.get(session).cloned();
+    let Some(original) = remembered.clone().or_else(|| current_model.clone()) else {
         tracing::warn!(session, "not settling: cannot read the session's model");
         return SettleOutcome::Failed;
     };
     // Already on the dummy model: a previous attempt left it there,
     // and the remembered original is the only safe one to restore.
-    let already_dummy = quark_harness::opencode::session_model(db, session)
+    // With nothing remembered the dummy model itself must never be
+    // taken as the original: restoring it would leave the session
+    // on the dummy model for good.
+    let already_dummy = current_model
+        .as_ref()
         .is_some_and(|m| m.provider == DUMMY_PROVIDER);
+    if already_dummy && remembered.is_none() {
+        tracing::warn!(
+            session,
+            "not settling: session is on the settle dummy model with no remembered original; refusing to switch"
+        );
+        return SettleOutcome::Failed;
+    }
+    // Make the original durable BEFORE switching: if this process is
+    // killed (a lost link, a timeout) after the switch, the next
+    // attempt must still know what to switch back to. If it cannot
+    // be saved, do not switch at all.
+    if !already_dummy {
+        state
+            .originals
+            .insert(session.to_string(), original.clone());
+        if let Err(e) = persist(state) {
+            state.originals.remove(session);
+            tracing::warn!(session, error = %e, "not settling: cannot save the session's original model before switching");
+            return SettleOutcome::Failed;
+        }
+    }
     let Some(mut api) = start_private_server(session).await else {
         return SettleOutcome::Failed;
     };
@@ -435,61 +647,69 @@ pub async fn settle(
     // switch back there is safe however the run ended.
     let _ = api.interrupt(session).await;
     api.kill().await;
-    let restored = restore_model(db, session, &original).await;
+    let restored = restore_original(db, session, &original).await;
     if !restored {
         // Keep the original for a retry: the session may still be on
         // the dummy model, and reading it back as "original" would
-        // restore nothing.
-        originals()
-            .lock()
-            .unwrap()
-            .insert(session.to_string(), original);
+        // restore nothing. It was saved before the switch; save
+        // again in case a fresh server start overwrote the state.
+        state.originals.insert(session.to_string(), original);
+        let _ = persist(state);
         return SettleOutcome::Failed;
     }
-    originals().lock().unwrap().remove(session);
+    state.originals.remove(session);
+    // Persist the removal; if it fails the next attempt restores
+    // the same original again, which is safe.
+    let _ = persist(state);
     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
         return SettleOutcome::Cancelled;
     }
     // Settled only when the mark is clear afterwards, whether or not
     // a poll caught the run.
-    if quark_harness::opencode::suspended_mark(db, session)
+    let outcome = if quark_harness::opencode::suspended_mark(db, session)
         == quark_harness::opencode::SuspendedMark::Unmarked
     {
-        own_claims().lock().unwrap().remove(session);
+        state.claims.remove(session);
         SettleOutcome::Settled
     } else {
         // Remember the claim this attempt made, so a retry accepts it.
         if let Some(claim) = quark_harness::opencode::session_claim_ms(db, session) {
             if Some(claim) != claim_before {
-                own_claims()
-                    .lock()
-                    .unwrap()
-                    .insert(session.to_string(), claim);
+                state.claims.insert(session.to_string(), claim);
             }
         }
         SettleOutcome::Failed
-    }
+    };
+    let _ = persist(state);
+    outcome
 }
 
 /// Start a private bare `opencode serve` (never `--service`) with
 /// only the dummy provider configured, and wait for its password.
 async fn start_private_server(session: &str) -> Option<PrivateServer> {
     let port = free_port()?;
-    let mut child = tokio::process::Command::new("opencode")
-        .args([
-            "serve",
-            "--port",
-            &port.to_string(),
-            "--hostname",
-            "127.0.0.1",
-        ])
-        .env("OPENCODE_CONFIG_CONTENT", settle_config())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| tracing::warn!(session, error = %e, "not settling: cannot start a private OpenCode server"))
-        .ok()?;
+    let Some(binary) = find_opencode(None) else {
+        tracing::warn!(session, "not settling: opencode not found on PATH or in $HOME/.opencode/bin or $HOME/.local/bin");
+        return None;
+    };
+    let port = port.to_string();
+    let settle_config = settle_config();
+    let mut child = {
+        let args = ["serve", "--port", port.as_str(), "--hostname", "127.0.0.1"];
+        let mut cmd = tokio::process::Command::new(&binary);
+        cmd.args(args);
+        cmd.env("OPENCODE_CONFIG_CONTENT", &settle_config);
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::null());
+        cmd.kill_on_drop(true);
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(die_with_parent(std::process::id() as i32));
+        }
+        cmd.spawn()
+    }
+    .map_err(|e| tracing::warn!(session, error = %e, "not settling: cannot start a private OpenCode server"))
+    .ok()?;
     let mut stdout = child.stdout.take()?;
     let password = tokio::time::timeout(Duration::from_secs(15), async {
         use tokio::io::{AsyncBufReadExt, BufReader};
@@ -509,6 +729,7 @@ async fn start_private_server(session: &str) -> Option<PrivateServer> {
         api: CliApi {
             base: format!("http://127.0.0.1:{port}"),
             password,
+            binary: binary.clone(),
         },
     })
 }
@@ -536,6 +757,7 @@ impl PrivateServer {
 struct CliApi {
     base: String,
     password: String,
+    binary: std::path::PathBuf,
 }
 
 impl CliApi {
@@ -545,10 +767,14 @@ impl CliApi {
         params: &[(&str, &str)],
         data: Option<Value>,
     ) -> Result<String, String> {
-        let mut cmd = tokio::process::Command::new("opencode");
+        let mut cmd = tokio::process::Command::new(&self.binary);
         cmd.args(["api", "--server", &self.base, operation])
             .env("OPENCODE_PASSWORD", &self.password)
             .kill_on_drop(true);
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(die_with_parent(std::process::id() as i32));
+        }
         for (k, v) in params {
             cmd.args(["--param", &format!("{k}={v}")]);
         }
@@ -779,6 +1005,48 @@ mod tests {
             .unwrap()
             .iter()
             .all(|c| !c.starts_with("interrupt:")));
+    }
+
+    #[test]
+    fn persist_session_state_merges_only_its_session_and_errors_on_broken_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut a = SettleState::default();
+        a.originals.insert(
+            "ses_a".into(),
+            quark_harness::opencode::SessionModel {
+                provider: "fake".into(),
+                id: "test".into(),
+                variant: None,
+            },
+        );
+        persist_session_state(&path, "ses_a", &a).unwrap();
+        let mut b = SettleState::default();
+        b.originals.insert(
+            "ses_b".into(),
+            quark_harness::opencode::SessionModel {
+                provider: "fake".into(),
+                id: "test".into(),
+                variant: None,
+            },
+        );
+        persist_session_state(&path, "ses_b", &b).unwrap();
+        let disk: SettleState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(disk.originals.contains_key("ses_a"));
+        assert!(disk.originals.contains_key("ses_b"));
+        // A broken file is an error, not an empty state to write over.
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(persist_session_state(&path, "ses_a", &a).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+    }
+
+    #[test]
+    fn a_parent_whose_pid_is_one_is_not_taken_for_a_dead_parent() {
+        // Quark or the relay may itself be process 1: still alive.
+        assert!(!parent_changed(1, 1));
+        // A different parent means the recorded one died.
+        assert!(parent_changed(1, 2));
+        assert!(parent_changed(42, 1));
     }
 
     #[test]

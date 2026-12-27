@@ -525,6 +525,80 @@ impl Default for Places {
     }
 }
 
+/// Settles an OpenCode session on a worker host through its relay.
+/// A host that is not connected is `Unreached`, not an attempt: the
+/// supervisor's settle queue retries it without counting it, so a
+/// host asleep for days is settled when it comes back. An older
+/// relay that does not know the request is `Skipped`, so it is not
+/// retried. A cancel is sent to the host, where the relay's settle
+/// stops cleanly and its lock goes away; a resume also asks the
+/// host directly, so a settle a lost link hid from this machine is
+/// still stopped before a resume starts beside it.
+pub struct RelayHostSettle {
+    pub places: Arc<Places>,
+}
+
+#[async_trait::async_trait]
+impl quark_supervisor::HostOpencodeSettle for RelayHostSettle {
+    async fn settle(
+        &self,
+        host: &HostId,
+        session: &str,
+        claim_deadline: Option<std::time::SystemTime>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> quark_supervisor::opencode_settle::SettleOutcome {
+        let Some(place) = quark_supervisor::WorkerHosts::connected(self.places.as_ref(), host)
+        else {
+            return quark_supervisor::opencode_settle::SettleOutcome::Unreached;
+        };
+        let result = host_settle_with_cancel(place, session, claim_deadline, cancel).await;
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return quark_supervisor::opencode_settle::SettleOutcome::Cancelled;
+        }
+        match result {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => quark_supervisor::opencode_settle::SettleOutcome::Skipped,
+            Err(e) => {
+                tracing::warn!(%host, session, error = %e, "could not settle an OpenCode session on its worker host");
+                quark_supervisor::opencode_settle::SettleOutcome::Failed
+            }
+        }
+    }
+}
+
+/// Settle `session` on `place`, forwarding a cancel to the host:
+/// the settle there watches a cancel file and stops cleanly
+/// (interrupted, model switched back, server ended) instead of
+/// running on. A cancel sent before the settle took its lock is
+/// lost (the relay takes the free lock and answers clear, and the
+/// settle then runs in full), so stop only when the settle future
+/// itself has ended: after any answer except an older relay's
+/// `None`, wait about a second and send again while still
+/// polling the settle.
+async fn host_settle_with_cancel(
+    place: std::sync::Arc<dyn quark_supervisor::HostPlace>,
+    session: &str,
+    claim_deadline: Option<std::time::SystemTime>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> quark_core::Result<Option<quark_supervisor::opencode_settle::SettleOutcome>> {
+    let mut settle_fut = Box::pin(place.opencode_settle(session, claim_deadline));
+    loop {
+        tokio::select! {
+            result = &mut settle_fut => break result,
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    match place.opencode_settle_cancel(session, Duration::from_secs(30)).await {
+                        Ok(None) => break settle_fut.await,
+                        Ok(_) | Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(1000)).await
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A worker host as its connection last knew it.
 #[derive(Debug, Clone)]
 pub struct HostSeen {
@@ -1030,6 +1104,25 @@ impl quark_supervisor::HostPlace for Place {
         probe_opencode_config(self.exec.clone(), &self.home, TMUX_SOCKET).await
     }
 
+    /// Asks the host's relay to settle `session` in its own OpenCode
+    /// database. `None` when the relay is too old to know the
+    /// request (the usage line, as [`ask_opencode_session`]).
+    async fn opencode_settle(
+        &self,
+        session: &str,
+        claim_deadline: Option<std::time::SystemTime>,
+    ) -> quark_core::Result<Option<quark_supervisor::opencode_settle::SettleOutcome>> {
+        ask_opencode_settle(self.exec.as_ref(), &self.relay, session, claim_deadline).await
+    }
+
+    async fn opencode_settle_cancel(
+        &self,
+        session: &str,
+        within: std::time::Duration,
+    ) -> quark_core::Result<Option<quark_supervisor::SettleCancel>> {
+        ask_opencode_settle_cancel(self.exec.as_ref(), &self.relay, session, within).await
+    }
+
     /// Asks the host's relay what `worktree` holds that is not pushed.
     async fn unpushed_commits(
         &self,
@@ -1120,6 +1213,78 @@ async fn ask_opencode_session(
     let answer: quark_relay::opencode_session::Answer = serde_json::from_slice(&out.stdout)
         .map_err(|e| CoreError::Backend(format!("quark-relay opencode-session: {e}")))?;
     Ok(Some(answer.state))
+}
+
+/// Settle `session` in the host's OpenCode database, asked of its
+/// relay. `None` when the relay is too old to know the request.
+async fn ask_opencode_settle(
+    exec: &dyn Exec,
+    relay: &str,
+    session: &str,
+    claim_deadline: Option<std::time::SystemTime>,
+) -> quark_core::Result<Option<quark_supervisor::opencode_settle::SettleOutcome>> {
+    let req = quark_relay::opencode_settle::Request {
+        session: session.to_string(),
+        claim_deadline_ms: claim_deadline.and_then(|d| {
+            d.duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_millis() as i64)
+        }),
+    };
+    let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
+    let out = exec
+        .run(
+            &Cmd::new([relay, "opencode-settle"])
+                .stdin(body)
+                .timeout(quark_relay::opencode_settle::TIMEOUT + Duration::from_secs(15)),
+        )
+        .await?;
+    if !out.success() && out.stderr_str().starts_with("usage: quark-relay") {
+        return Ok(None);
+    }
+    let answer: quark_relay::opencode_settle::Answer = serde_json::from_slice(&out.stdout)
+        .map_err(|e| CoreError::Backend(format!("quark-relay opencode-settle: {e}")))?;
+    Ok(Some(answer.outcome))
+}
+
+/// Cancel a settle of `session` on the host, asked of its relay.
+/// `None` when the relay is too old to know the request.
+async fn ask_opencode_settle_cancel(
+    exec: &dyn Exec,
+    relay: &str,
+    session: &str,
+    within: std::time::Duration,
+) -> quark_core::Result<Option<quark_supervisor::SettleCancel>> {
+    let req = quark_relay::opencode_settle::CancelRequest {
+        session: session.to_string(),
+    };
+    let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
+    let out = exec
+        .run(
+            &Cmd::new([relay, "opencode-settle-cancel"])
+                .stdin(body)
+                .timeout(
+                    within.min(quark_relay::opencode_settle::CANCEL_WAIT) + Duration::from_secs(15),
+                ),
+        )
+        .await?;
+    if !out.success() && out.stderr_str().starts_with("usage: quark-relay") {
+        return Ok(None);
+    }
+    let answer: quark_relay::opencode_settle::CancelAnswer = serde_json::from_slice(&out.stdout)
+        .map_err(|e| CoreError::Backend(format!("quark-relay opencode-settle-cancel: {e}")))?;
+    if let Some(error) = answer.error {
+        return Err(CoreError::Backend(format!(
+            "quark-relay opencode-settle-cancel: {error}"
+        )));
+    }
+    Ok(Some(if !answer.clear {
+        quark_supervisor::SettleCancel::NotClear
+    } else if answer.start_fresh {
+        quark_supervisor::SettleCancel::ClearStartFresh
+    } else {
+        quark_supervisor::SettleCancel::Clear
+    }))
 }
 
 /// Whether each OpenCode configuration variable is set in a session
@@ -3001,6 +3166,167 @@ exit = "/exit"
         assert!(ask_opencode_session(&lost, "/relay", "ses_1")
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn opencode_settle_asks_the_relay_and_keeps_an_older_relay_apart() {
+        use quark_supervisor::opencode_settle::SettleOutcome;
+        let deadline = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2);
+        let got = ask_opencode_settle(
+            &ScriptedExec(answer(r#"{"outcome":"Settled"}"#)),
+            "/relay",
+            "ses_1",
+            Some(deadline),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, Some(SettleOutcome::Settled));
+        let got = ask_opencode_settle(
+            &ScriptedExec(answer(r#"{"outcome":"Failed","error":"timed out"}"#)),
+            "/relay",
+            "ses_1",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, Some(SettleOutcome::Failed));
+        // An older relay prints its usage and exits non-zero: `None`,
+        // so the caller skips it instead of retrying for good.
+        let old = ScriptedExec(Ok(quark_runtime::Output {
+            code: Some(2),
+            stdout: Vec::new(),
+            stderr: b"usage: quark-relay serve | ...".to_vec(),
+        }));
+        assert_eq!(
+            ask_opencode_settle(&old, "/relay", "ses_1", None)
+                .await
+                .unwrap(),
+            None
+        );
+        // A link lost mid-settle is an error, retried by the caller.
+        let lost = ScriptedExec(Err(CoreError::Backend(
+            "the relay link ended before the command finished".into(),
+        )));
+        assert!(ask_opencode_settle(&lost, "/relay", "ses_1", None)
+            .await
+            .is_err());
+    }
+
+    /// A place whose settle ends only after a second cancel, the
+    /// first answering clear because the settle had not started.
+    struct SlowPlace(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl quark_supervisor::HostPlace for SlowPlace {
+        fn state_dir(&self) -> PathBuf {
+            PathBuf::from("/tmp")
+        }
+        fn worker_urls(&self) -> quark_supervisor::WorkerUrls {
+            quark_supervisor::WorkerUrls {
+                base: "http://127.0.0.1:1".into(),
+            }
+        }
+        async fn write_private(&self, _p: &Path, _b: &[u8]) -> quark_core::Result<()> {
+            Ok(())
+        }
+        async fn read_from(&self, _p: &Path, _o: u64) -> quark_core::Result<(u64, Vec<u8>)> {
+            Ok((0, vec![]))
+        }
+        async fn remove(&self, _p: &Path) -> quark_core::Result<()> {
+            Ok(())
+        }
+        async fn prepare(
+            &self,
+            _m: &quark_core::HarnessManifest,
+            _f: &Path,
+            _e: &BTreeMap<String, String>,
+        ) -> quark_core::Result<Option<bool>> {
+            Ok(None)
+        }
+        async fn opencode_settle(
+            &self,
+            _session: &str,
+            _deadline: Option<std::time::SystemTime>,
+        ) -> quark_core::Result<Option<quark_supervisor::opencode_settle::SettleOutcome>> {
+            while self.0.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok(Some(
+                quark_supervisor::opencode_settle::SettleOutcome::Settled,
+            ))
+        }
+        async fn opencode_settle_cancel(
+            &self,
+            _session: &str,
+            _within: std::time::Duration,
+        ) -> quark_core::Result<Option<quark_supervisor::SettleCancel>> {
+            // Every cancel answers clear too soon (the settle has
+            // not started yet); the settle only ends after the
+            // second one, so the old break-on-clear code would
+            // return and run the settle in full.
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some(quark_supervisor::SettleCancel::Clear))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_sent_before_the_settle_started_is_sent_again() {
+        let cancels = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let place: std::sync::Arc<dyn quark_supervisor::HostPlace> =
+            std::sync::Arc::new(SlowPlace(cancels.clone()));
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let settle = {
+            let cancel = cancel.clone();
+            tokio::spawn(
+                async move { host_settle_with_cancel(place, "ses_1", None, &cancel).await },
+            )
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let got = tokio::time::timeout(Duration::from_secs(10), settle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            got,
+            Some(quark_supervisor::opencode_settle::SettleOutcome::Settled)
+        );
+        assert!(cancels.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn opencode_settle_cancel_keeps_an_older_relay_apart() {
+        let got = ask_opencode_settle_cancel(
+            &ScriptedExec(answer(r#"{"cancelled":true,"clear":true}"#)),
+            "/relay",
+            "ses_1",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, Some(quark_supervisor::SettleCancel::Clear));
+        let got = ask_opencode_settle_cancel(
+            &ScriptedExec(answer(
+                r#"{"cancelled":true,"clear":false,"error":"the settle did not stop in time"}"#,
+            )),
+            "/relay",
+            "ses_1",
+            Duration::from_secs(30),
+        )
+        .await;
+        assert!(got.is_err(), "an uncleared settle is an error, not a clear");
+        let old = ScriptedExec(Ok(quark_runtime::Output {
+            code: Some(2),
+            stdout: Vec::new(),
+            stderr: b"usage: quark-relay serve | ...".to_vec(),
+        }));
+        assert_eq!(
+            ask_opencode_settle_cancel(&old, "/relay", "ses_1", Duration::from_secs(30))
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     /// This machine, in `home`, with `vars` in every command's

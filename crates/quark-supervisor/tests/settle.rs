@@ -12,8 +12,8 @@ use common::{eventually, Env};
 use quark_core::{ProjectId, SessionBackend, TaskId};
 use quark_sessions::pty::PtySupervisor;
 use quark_supervisor::{
-    opencode_settle::SettleOutcome, Conversations, HostPlace, OpencodeSettle, Supervisor,
-    WorkerHosts, WorkerUrls,
+    opencode_settle::SettleOutcome, Conversations, HostOpencodeSettle, HostPlace, OpencodeSettle,
+    Supervisor, WorkerHosts, WorkerUrls,
 };
 
 struct AlwaysConversations;
@@ -326,6 +326,12 @@ async fn a_waiting_settle_is_cancelled_by_a_resume() {
 /// A host whose files live on this machine, for the host test.
 struct LocalHost {
     root: std::path::PathBuf,
+    cancelled: Arc<Mutex<Vec<String>>>,
+    /// When set, the host says the session is gone.
+    session_gone: Arc<std::sync::atomic::AtomicBool>,
+    /// When set, the host cancel reports the session on the
+    /// dummy model with nothing remembered.
+    start_fresh: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait]
@@ -367,6 +373,43 @@ impl HostPlace for LocalHost {
     ) -> quark_core::Result<Option<bool>> {
         Ok(None)
     }
+
+    async fn has_conversation(
+        &self,
+        _manifest: &quark_core::harness::HarnessManifest,
+        _cwd: &std::path::Path,
+        _since: Option<std::time::SystemTime>,
+    ) -> quark_core::Result<bool> {
+        Ok(true)
+    }
+
+    async fn opencode_session_exists(
+        &self,
+        _session: &str,
+    ) -> quark_core::Result<Option<quark_harness::opencode::SessionState>> {
+        Ok(Some(
+            if self.session_gone.load(std::sync::atomic::Ordering::SeqCst) {
+                quark_harness::opencode::SessionState::Absent
+            } else {
+                quark_harness::opencode::SessionState::Present
+            },
+        ))
+    }
+
+    async fn opencode_settle_cancel(
+        &self,
+        session: &str,
+        _within: std::time::Duration,
+    ) -> quark_core::Result<Option<quark_supervisor::SettleCancel>> {
+        self.cancelled.lock().unwrap().push(session.to_string());
+        Ok(Some(
+            if self.start_fresh.load(std::sync::atomic::Ordering::SeqCst) {
+                quark_supervisor::SettleCancel::ClearStartFresh
+            } else {
+                quark_supervisor::SettleCancel::Clear
+            },
+        ))
+    }
 }
 
 struct OneHost {
@@ -385,7 +428,7 @@ impl WorkerHosts for OneHost {
 }
 
 #[tokio::test]
-async fn a_worker_host_session_is_not_queued() {
+async fn a_worker_host_session_is_not_queued_without_a_host_settle() {
     let env = Env::new();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let sup = env
@@ -394,6 +437,9 @@ async fn a_worker_host_session_is_not_queued() {
         .with_hosts(Arc::new(OneHost {
             place: Arc::new(LocalHost {
                 root: env.dir.path().join("host"),
+                cancelled: Arc::default(),
+                session_gone: Arc::default(),
+                start_fresh: Arc::default(),
             }),
         }))
         .with_settle(Arc::new(RecordingSettle(calls.clone())));
@@ -404,6 +450,66 @@ async fn a_worker_host_session_is_not_queued() {
     sup.cancel(&p, &t).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     assert!(calls.lock().unwrap().is_empty(), "host session queued");
+}
+
+/// A host settle that records (host, session), like the local fake.
+struct RecordingHostSettle(Arc<Mutex<Vec<(String, String)>>>);
+
+#[async_trait]
+impl HostOpencodeSettle for RecordingHostSettle {
+    async fn settle(
+        &self,
+        host: &quark_core::HostId,
+        session: &str,
+        _deadline: Option<std::time::SystemTime>,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> SettleOutcome {
+        self.0
+            .lock()
+            .unwrap()
+            .push((host.as_str().to_string(), session.to_string()));
+        SettleOutcome::Settled
+    }
+}
+
+#[tokio::test]
+async fn a_worker_host_session_is_settled_through_the_host_settle() {
+    let env = Env::new();
+    let local = Arc::new(Mutex::new(Vec::new()));
+    let host_calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_hosts(Arc::new(OneHost {
+            place: Arc::new(LocalHost {
+                root: env.dir.path().join("host"),
+                cancelled: Arc::default(),
+                session_gone: Arc::default(),
+                start_fresh: Arc::default(),
+            }),
+        }))
+        .with_settle(Arc::new(RecordingSettle(local.clone())))
+        .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
+    let (p, t) = ids("t1");
+    let mut req = oc_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    sup.spawn(req).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.cancel(&p, &t).await.unwrap();
+    eventually("host session settled", async || {
+        host_calls
+            .lock()
+            .unwrap()
+            .contains(&("m1".to_string(), session.clone()))
+    })
+    .await;
+    // Only the recorded session of this worker, and never locally.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(host_calls.lock().unwrap().len(), 1);
+    assert!(
+        local.lock().unwrap().is_empty(),
+        "host session settled locally"
+    );
 }
 
 struct SkippingSettle(Arc<Mutex<Vec<String>>>);
@@ -731,4 +837,370 @@ async fn a_later_deadline_on_an_active_session_is_kept_for_the_retry() {
     // first is still active must not start a duplicate attempt.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_host_session_is_queued_at_recover() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let host_calls = Arc::new(Mutex::new(Vec::new()));
+    let session = {
+        let sup = env
+            .supervisor_with(pty.clone(), env.config())
+            .await
+            .with_hosts(Arc::new(OneHost {
+                place: Arc::new(LocalHost {
+                    root: env.dir.path().join("host"),
+                    cancelled: Arc::default(),
+                    session_gone: Arc::default(),
+                    start_fresh: Arc::default(),
+                }),
+            }))
+            .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
+        let (p, t) = ids("t1");
+        let mut req = oc_request(&env, "t1");
+        req.assignment.host = Some(quark_core::HostId::from("m1"));
+        sup.spawn(req).await.unwrap();
+        let session = agent_session(&sup, &p, &t);
+        // Killed out from under the supervisor, as at quarkd start.
+        let session_id = sup.task(&p, &t).unwrap().1.current.unwrap().session.clone();
+        pty.kill(&session_id).await.unwrap();
+        session
+    };
+    // A fresh supervisor on the same log: recover queues the host
+    // session on its host.
+    let sup2 = env
+        .supervisor_with(pty, env.config())
+        .await
+        .with_hosts(Arc::new(OneHost {
+            place: Arc::new(LocalHost {
+                root: env.dir.path().join("host"),
+                cancelled: Arc::default(),
+                session_gone: Arc::default(),
+                start_fresh: Arc::default(),
+            }),
+        }))
+        .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
+    sup2.recover().await.unwrap();
+    eventually("host session settled at start", async || {
+        host_calls
+            .lock()
+            .unwrap()
+            .contains(&("m1".to_string(), session.clone()))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_live_host_session_is_not_queued_at_recover() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let host_calls = Arc::new(Mutex::new(Vec::new()));
+    {
+        let sup = env
+            .supervisor_with(pty.clone(), env.config())
+            .await
+            .with_hosts(Arc::new(OneHost {
+                place: Arc::new(LocalHost {
+                    root: env.dir.path().join("host"),
+                    cancelled: Arc::default(),
+                    session_gone: Arc::default(),
+                    start_fresh: Arc::default(),
+                }),
+            }))
+            .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
+        let mut req = oc_request(&env, "t1");
+        req.assignment.host = Some(quark_core::HostId::from("m1"));
+        sup.spawn(req).await.unwrap();
+        // Still running: a restart must not settle it.
+    }
+    let sup2 = env
+        .supervisor_with(pty, env.config())
+        .await
+        .with_hosts(Arc::new(OneHost {
+            place: Arc::new(LocalHost {
+                root: env.dir.path().join("host"),
+                cancelled: Arc::default(),
+                session_gone: Arc::default(),
+                start_fresh: Arc::default(),
+            }),
+        }))
+        .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
+    sup2.recover().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        host_calls.lock().unwrap().is_empty(),
+        "live host session queued"
+    );
+}
+
+#[tokio::test]
+async fn an_older_relay_host_settle_is_tried_once() {
+    // A relay too old to know the request reports Skipped: the
+    // queue must try it once, not retry for good.
+    struct OldRelay;
+    #[async_trait]
+    impl HostOpencodeSettle for OldRelay {
+        async fn settle(
+            &self,
+            _host: &quark_core::HostId,
+            _session: &str,
+            _deadline: Option<std::time::SystemTime>,
+            _cancel: &std::sync::atomic::AtomicBool,
+        ) -> SettleOutcome {
+            OLD_RELAY_CALLS.with(|c| c.set(c.get() + 1));
+            SettleOutcome::Skipped
+        }
+    }
+    thread_local! {
+        static OLD_RELAY_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let env = Env::new();
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_hosts(Arc::new(OneHost {
+            place: Arc::new(LocalHost {
+                root: env.dir.path().join("host"),
+                cancelled: Arc::default(),
+                session_gone: Arc::default(),
+                start_fresh: Arc::default(),
+            }),
+        }))
+        .with_host_settle(Arc::new(OldRelay));
+    let (p, t) = ids("t1");
+    let mut req = oc_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    sup.spawn(req).await.unwrap();
+    sup.cancel(&p, &t).await.unwrap();
+    eventually("older relay tried", async || {
+        OLD_RELAY_CALLS.with(|c| c.get() > 0)
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(OLD_RELAY_CALLS.with(|c| c.get()), 1);
+}
+
+/// A host settle that waits for its cancel, like the relay's does
+/// after the cancel file appears.
+struct BlockingHostSettle(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl HostOpencodeSettle for BlockingHostSettle {
+    async fn settle(
+        &self,
+        _host: &quark_core::HostId,
+        session: &str,
+        _deadline: Option<std::time::SystemTime>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> SettleOutcome {
+        self.0.lock().unwrap().push(format!("started:{session}"));
+        while !cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        self.0.lock().unwrap().push(format!("cancelled:{session}"));
+        SettleOutcome::Cancelled
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_during_a_host_settle_stops_it() {
+    let env = Env::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_hosts(Arc::new(OneHost {
+            place: Arc::new(LocalHost {
+                root: env.dir.path().join("host"),
+                cancelled: Arc::default(),
+                session_gone: Arc::default(),
+                start_fresh: Arc::default(),
+            }),
+        }))
+        .with_host_settle(Arc::new(BlockingHostSettle(calls.clone())));
+    let (p, t) = ids("t1");
+    let mut req = oc_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    sup.spawn(req).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.cancel(&p, &t).await.unwrap();
+    eventually("host settle running", async || {
+        calls
+            .lock()
+            .unwrap()
+            .contains(&format!("started:{session}"))
+    })
+    .await;
+    sup.wait_or_cancel_settle_on(
+        Some(&quark_core::HostId::from("m1")),
+        &session,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .contains(&format!("cancelled:{session}")),
+        "{:?}",
+        calls.lock().unwrap()
+    );
+}
+
+/// A host settle that reports failure at once (the link dropped)
+/// while its process on the host keeps running.
+struct LostLinkHostSettle(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl HostOpencodeSettle for LostLinkHostSettle {
+    async fn settle(
+        &self,
+        _host: &quark_core::HostId,
+        _session: &str,
+        _deadline: Option<std::time::SystemTime>,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> SettleOutcome {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        SettleOutcome::Failed
+    }
+}
+
+#[tokio::test]
+async fn a_resume_after_a_lost_link_waits_for_the_host_settle() {
+    let env = Env::new();
+    let remote_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let place = Arc::new(LocalHost {
+        root: env.dir.path().join("host"),
+        cancelled: Arc::default(),
+        session_gone: Arc::default(),
+        start_fresh: Arc::default(),
+    });
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_hosts(Arc::new(OneHost {
+            place: place.clone(),
+        }))
+        .with_host_settle(Arc::new(LostLinkHostSettle(remote_running.clone())));
+    let (p, t) = ids("t1");
+    let mut req = oc_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    sup.spawn(req).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.cancel(&p, &t).await.unwrap();
+    eventually("settle reported over, remote still running", async || {
+        remote_running.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    // No local attempt is active any more, but the host still
+    // runs a settle: the wait must ask the host and stop it.
+    sup.wait_or_cancel_settle_on(
+        Some(&quark_core::HostId::from("m1")),
+        &session,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(
+        place.cancelled.lock().unwrap().contains(&session),
+        "the host was never asked to stop its settle"
+    );
+    // The wait asked the host even though no local attempt was
+    // active: the link had counted the settle over while the
+    // relay's process kept running there.
+}
+
+#[tokio::test]
+async fn a_resume_on_a_host_whose_session_is_gone_starts_fresh() {
+    // The host's relay answers "no" for the session (the default
+    // HostPlace answers not-proven, which is fresh at once): the
+    // worker starts a new conversation instead of resuming the
+    // gone id.
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    let place = Arc::new(LocalHost {
+        root: env.dir.path().join("host"),
+        cancelled: Arc::default(),
+        session_gone: Arc::default(),
+        start_fresh: Arc::default(),
+    });
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(OneHost {
+            place: place.clone(),
+        }))
+        .with_conversations(Arc::new(AlwaysConversations));
+    let (p, t) = ids("t1");
+    let mut req = oc_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    sup.spawn(req).await.unwrap();
+    let old = agent_session(&sup, &p, &t);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    // Waking asks the host whether the session still exists; the
+    // host says gone, so a new conversation starts instead of
+    // resuming the gone id.
+    place
+        .session_gone
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(sup.wake_now(&p, &t).await.unwrap());
+    eventually("new generation", async || {
+        sup.tick().await.unwrap();
+        agent_session(&sup, &p, &t) != old
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_host_resume_on_the_dummy_model_starts_fresh() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    let place = Arc::new(LocalHost {
+        root: env.dir.path().join("host"),
+        cancelled: Arc::default(),
+        session_gone: Arc::default(),
+        start_fresh: Arc::default(),
+    });
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(OneHost {
+            place: place.clone(),
+        }))
+        .with_conversations(Arc::new(AlwaysConversations));
+    let (p, t) = ids("t1");
+    let mut req = oc_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    sup.spawn(req).await.unwrap();
+    let old = agent_session(&sup, &p, &t);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    // The cancel says the session is on the dummy model: the
+    // wake must start a new conversation, not resume on it.
+    place
+        .start_fresh
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(sup.wake_now(&p, &t).await.unwrap());
+    eventually("new generation", async || {
+        sup.tick().await.unwrap();
+        agent_session(&sup, &p, &t) != old
+    })
+    .await;
+    assert!(
+        !place.cancelled.lock().unwrap().is_empty(),
+        "the wake never asked the host to cancel a settle"
+    );
 }

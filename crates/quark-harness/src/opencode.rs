@@ -249,7 +249,7 @@ pub fn session_claim_ms(db: &Path, id: &str) -> Option<i64> {
 
 /// A session's model: provider, id, and variant when it has one
 /// (such as `genesis/glimmer#xhigh`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionModel {
     pub provider: String,
     pub id: String,
