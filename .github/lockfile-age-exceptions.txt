@@ -1,0 +1,10 @@
+# Urgent fixes that may land before the seven-day wait in
+# check-lockfile-age.py. One line per fix, in this form:
+#
+#   cargo <package> <exact version> <reason>
+#   npm <package> <exact version> <reason>
+#
+# The line must be part of the pull request diff, so a reviewer sees it.
+# Dependabot only ever writes manifests and lockfiles, so it cannot add
+# a line here by itself. An exception covers only the exact package and
+# version named; remove the line once the version is old enough.

@@ -15,6 +15,7 @@ page lists every merged pull request.
 ### Added
 
 - Dependabot checks the Rust dependencies (both `Cargo.lock` files) and the app's npm dependencies weekly, grouping minor and patch updates into one pull request per manifest, leaving major updates out and waiting seven days after a release before proposing it. Security updates are not held back by this.
+- A pull request that adds or changes a lockfile version published less than seven days ago, or a yanked one, now fails a check, including indirect packages Dependabot's cooldown does not cover. An urgent security fix can pass by naming the exact package and version in `.github/lockfile-age-exceptions.txt`, where a reviewer sees it.
 - A Project can wait out a cooldown in minutes after a pull request leaves draft, with its head unchanged, before Quark merges it by itself, so a review that starts when the pull request turns green can come back before the merge. 0 (the default) turns it off. A named reviewer’s answer on the current head ends the wait early, and a review comment still unanswered holds it. Your own merge is never held by it.
 - On a Quark Cluster, worker hosts can keep their files on disks of their own (`worker_host_disk_gib`), so clones, builds and
   conversations outlive a crash. A host from before is replaced once it is idle with nothing on it that is only there.

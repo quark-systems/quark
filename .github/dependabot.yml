@@ -4,6 +4,10 @@
 # The Rust and npm dependencies below are checked weekly, grouped into one pull request per manifest for minor and
 # patch updates, with major updates left out and a 7-day cooldown before a release is proposed. Security updates
 # are not held back by the grouping, the major-update exclusion, or the cooldown.
+# Cooldown only filters the version Dependabot selects for a named dependency:
+# for cargo, `cargo update -p` then re-resolves indirect packages to the newest
+# compatible versions, so a young indirect package can still land. The
+# lockfile-age check (.github/workflows/lockfile-age.yml) covers that gap.
 version: 2
 updates:
   - package-ecosystem: github-actions
