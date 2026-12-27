@@ -16,6 +16,7 @@ import (
 	ateapi "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type fakeWorkerActors struct {
@@ -27,6 +28,7 @@ type fakeWorkerActors struct {
 	suspendErr error
 	async      []actorRef // those of suspended that didn't wait for the upload
 	snapshots  map[actorRef][]*ateapi.Snapshot
+	crashedFor time.Duration // how long ago the CRASHED ones crashed
 }
 
 // suspendedCount waits a moment for a suspend, which runs apart from its request.
@@ -52,8 +54,12 @@ func (f *fakeWorkerActors) Actor(_ context.Context, ref actorRef) (*ateapi.Actor
 	if !ok {
 		return nil, status.Error(codes.NotFound, "no actor")
 	}
-	return &ateapi.Actor{Metadata: &ateapi.ResourceMetadata{Atespace: ref.atespace, Name: ref.name, Uid: "uid-" + ref.name},
-		Status: &ateapi.ActorStatus{State: st, Snapshots: f.snapshots[ref]}}, nil
+	a := &ateapi.Actor{Metadata: &ateapi.ResourceMetadata{Atespace: ref.atespace, Name: ref.name, Uid: "uid-" + ref.name},
+		Status: &ateapi.ActorStatus{State: st, Snapshots: f.snapshots[ref]}}
+	if st == ateapi.ActorState_ACTOR_STATE_CRASHED {
+		a.Status.Crash = &ateapi.ActorCrash{CrashTime: timestamppb.New(time.Now().Add(-f.crashedFor))}
+	}
+	return a, nil
 }
 
 func (f *fakeWorkerActors) Suspend(ctx context.Context, ref actorRef) error {
@@ -406,6 +412,15 @@ func TestAWorkerHostIsRevertedForItsCore(t *testing.T) {
 		actors.actors[w3] != ateapi.ActorState_ACTOR_STATE_CRASHED {
 		t.Fatalf("revert while its save uploads: %d %s", w.Code, w.Body)
 	}
+	// Nor may the core's next step, a fresh host, throw it away; but it is not waited for for ever.
+	if w := f.do("DELETE", "/_clusters/dp_abc/machines/w3", "svc-token", ""); w.Code != 409 {
+		t.Fatalf("delete while its save uploads: %d %s", w.Code, w.Body)
+	}
+	actors.crashedFor = crashedSaveWait + time.Minute
+	if w := f.do("DELETE", "/_clusters/dp_abc/machines/w3", "svc-token", ""); w.Code != 204 {
+		t.Fatalf("delete of a save that never uploads: %d %s", w.Code, w.Body)
+	}
+	actors.crashedFor = 0
 	actors.snapshots[w3][1] = savedOn("node-1", 8, true)
 	if w := f.do("POST", "/_clusters/dp_abc/machines/w3/revert", "svc-token", ""); w.Code != 204 {
 		t.Fatalf("revert once uploaded: %d %s", w.Code, w.Body)

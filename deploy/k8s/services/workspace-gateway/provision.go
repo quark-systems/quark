@@ -368,7 +368,7 @@ func (p *ateProvisioner) Provision(ctx context.Context, ref actorRef, persona st
 				return fmt.Errorf("actor is %s", st)
 			}
 			// A revert goes back to the last snapshot in object storage, and drops a newer one still uploading.
-			if persona == workerTemplate && savePending(a) && time.Since(crashTime(a)) < crashedSaveWait {
+			if persona == workerTemplate && awaitsSave(a) {
 				return fmt.Errorf("actor is %s: its last save is still being uploaded; wake it again once that is done", st)
 			}
 			if _, err := c.RevertActor(ctx, &ateapi.RevertActorRequest{Actor: obj}); err != nil {
@@ -460,7 +460,7 @@ func (p *ateProvisioner) UpgradeSized(ctx context.Context, ref actorRef, persona
 			return fmt.Errorf("suspend actor: %w", err)
 		}
 	case ateapi.ActorState_ACTOR_STATE_CRASHED: // back to SUSPENDED at its last durable snapshot
-		if persona == workerTemplate && savePending(a) && time.Since(crashTime(a)) < crashedSaveWait {
+		if persona == workerTemplate && awaitsSave(a) {
 			return fmt.Errorf("actor is %s: its last save is still being uploaded; try again once that is done", st)
 		}
 		if _, err := c.RevertActor(ctx, &ateapi.RevertActorRequest{Actor: obj}); err != nil {
@@ -673,6 +673,12 @@ func savePending(a *ateapi.Actor) bool {
 		}
 	}
 	return newest != nil && newest.GetDurableSnapshot().GetState() == ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_PENDING
+}
+
+// awaitsSave: a's newest save is still being uploaded and worth waiting for: a crashed actor's only for crashedSaveWait.
+func awaitsSave(a *ateapi.Actor) bool {
+	return savePending(a) && (a.GetStatus().GetState() != ateapi.ActorState_ACTOR_STATE_CRASHED ||
+		time.Since(crashTime(a)) < crashedSaveWait)
 }
 
 func crashTime(a *ateapi.Actor) time.Time {

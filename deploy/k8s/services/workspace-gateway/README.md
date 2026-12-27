@@ -206,7 +206,7 @@ browser ─▶ Envoy Gateway `edge` ─▶ oauth2-proxy (SSO) ─▶ workspace-g
   and atelet uploads it from there, trying again until it is in S3. An actor left `SUSPENDING` still has its finished
   checkpoint on the node; suspending it again records that one rather than take another. The gateway does so within the
   suspend, at the actor's next wake or upgrade, and at each idle tick (cores and workspaces). Until the upload is done the
-  node has the only copy: the autoscaler keeps that worker, `POST …/revert` answers 409, and a crashed worker host waits up
+  node has the only copy: the autoscaler keeps that worker, `POST …/revert` and `DELETE` answer 409, and a crashed worker host waits up
   to 30 minutes for it before it goes back to the snapshot before.
 * The gateway serves `/quark8s/healthz` directly and accepts `/_gateway/healthz` for older probe manifests.
 * **quark8s pages live under `/quark8s/`** and share the theme in `ui.go`. Old `/quark8s/` links redirect to their

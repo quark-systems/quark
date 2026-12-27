@@ -17,7 +17,7 @@ package main
 //	PUT    /_clusters/<dp>/machines/<name>          create or wake it; returns once it runs
 //	POST   /_clusters/<dp>/machines/<name>/link     {"knock": "<the core's knock line>"}: 202, joined in the background
 //	POST   /_clusters/<dp>/machines/<name>/suspend  put it to sleep (its link goes with it)
-//	DELETE /_clusters/<dp>/machines/<name>          gone already is fine
+//	DELETE /_clusters/<dp>/machines/<name>          gone already is fine; 409 while its last save uploads
 //
 // All with Bearer CLUSTER_API_TOKEN: Quark Cloud passes on its cores' calls (quark-control, /v1/data-planes/<dp>/
 // machines), having checked the core's token for <dp>.
@@ -225,6 +225,12 @@ func (c *clusters) serveMachines(w http.ResponseWriter, r *http.Request, dp, res
 		}
 		writeJSON(w, machineOf(a))
 	case action == "" && r.Method == http.MethodDelete:
+		// Only the core's repair deletes one host, once a revert didn't help. It must not outrun a save that is still
+		// being uploaded either: deleting the actor deletes its snapshots. The core keeps waking the host meanwhile.
+		if a, err := c.workers.actors.Actor(r.Context(), ref); err == nil && awaitsSave(a) {
+			clusterError(w, http.StatusConflict, "cannot_delete", "its last save is still being uploaded")
+			return
+		}
 		c.workers.drop(ref)
 		if err := c.g.prov.Delete(r.Context(), ref); err != nil {
 			clusterError(w, http.StatusBadGateway, "delete_failed", err.Error())
@@ -257,7 +263,7 @@ func (c *clusters) serveMachines(w http.ResponseWriter, r *http.Request, dp, res
 		// is thrown away and it sleeps at its last saved snapshot, to be woken again. Substrate refuses some
 		// states (a stuck SUSPENDING); the core then replaces the host, unless it may have work of its own. A host
 		// whose newest save is still being uploaded is not reverted: that would throw the save away.
-		if a, err := c.workers.actors.Actor(r.Context(), ref); err == nil && savePending(a) {
+		if a, err := c.workers.actors.Actor(r.Context(), ref); err == nil && awaitsSave(a) {
 			clusterError(w, http.StatusConflict, "cannot_revert", "its last save is still being uploaded")
 			return
 		}

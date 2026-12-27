@@ -400,6 +400,11 @@ func (c *idleController) suspend(ctx context.Context, w idleWorkspace, now, quie
 		slog.Error("idle suspend", "user", w.User, "err", err)
 		e.Result, e.Detail = "failed", err.Error()
 		c.log(e)
+		if c.saving(ctx, w) {
+			if err := c.store.MarkSuspended(ctx, w.Key, now, next); err != nil {
+				slog.Error("idle mark suspended", "user", w.User, "err", err)
+			}
+		}
 		return
 	}
 	if err := c.store.MarkSuspended(ctx, w.Key, now, next); err != nil {
@@ -407,6 +412,13 @@ func (c *idleController) suspend(ctx context.Context, w idleWorkspace, now, quie
 	}
 	slog.Info("idle suspend", "user", w.User, "detail", e.Detail, "took", c.now().Sub(start).Round(time.Millisecond))
 	c.log(e)
+}
+
+// saving: whether a suspend that failed left the actor SUSPENDING. Later ticks finish that one (check), without what
+// this one knew, so it is recorded now: when to wake it, and that an eviction was handled.
+func (c *idleController) saving(ctx context.Context, w idleWorkspace) bool {
+	st, err := c.actors.ActorState(ctx, w.Ref)
+	return err == nil && st == ateapi.ActorState_ACTOR_STATE_SUSPENDING
 }
 
 // suspendSSOStale enforces the 24 h corporate SSO hard sleep: suspends even if Quark is busy, waiting at most
@@ -479,6 +491,15 @@ func (c *idleController) evicting(ctx context.Context, w idleWorkspace, b bedroc
 		slog.Error("eviction suspend", "user", w.User, "err", err)
 		e.Result, e.Detail = "failed", err.Error()
 		c.log(e)
+		if c.saving(ctx, w) {
+			at := c.now()
+			if busy {
+				wake = at
+			}
+			if err := c.store.MarkEvicted(ctx, w.Key, at, wake); err != nil {
+				slog.Error("eviction mark suspended", "user", w.User, "err", err)
+			}
+		}
 		return true
 	}
 	done := c.now()
