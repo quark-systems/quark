@@ -3551,3 +3551,140 @@ async fn a_brought_up_to_date_wait_keeps_while_still_at_the_old_commit() {
         "brought_up_to_date"
     );
 }
+
+#[tokio::test]
+async fn a_main_failing_refusal_is_tried_again_until_it_merges() {
+    let h = approved().await;
+    h.engine.refuse_merges_with_cause(Some((
+        "main is red",
+        false,
+        quark_verify::RefusalCause::MainFailing,
+    )));
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+    let wait = merge_wait_of(&h).await.unwrap();
+    assert_eq!(wait["kind"], "main_failing");
+    assert!(
+        wait["text"].as_str().unwrap().contains("try again"),
+        "{}",
+        wait["text"]
+    );
+    let since = wait["since"].as_str().unwrap().to_string();
+    // Still red: tried again by itself, keeping the wait's start.
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 2);
+    assert_eq!(merge_wait_of(&h).await.unwrap()["since"], since);
+    // Main is green again: the same head merges and the wait goes.
+    h.engine.refuse_merges_with_cause(None);
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 3);
+    assert!(merge_wait_of(&h).await.is_none());
+}
+
+#[tokio::test]
+async fn a_main_failing_wait_survives_a_restart_and_is_tried_again() {
+    let h = approved().await;
+    h.engine.refuse_merges_with_cause(Some((
+        "main is red",
+        false,
+        quark_verify::RefusalCause::MainFailing,
+    )));
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+    let since = merge_wait_of(&h).await.unwrap()["since"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // A fresh PR center over the same store: the wait and its start are
+    // kept, and the head is tried again.
+    let center = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 2);
+    let wait = merge_wait_of(&h).await.unwrap();
+    assert_eq!(wait["kind"], "main_failing");
+    assert_eq!(wait["since"], since);
+}
+
+#[tokio::test]
+async fn a_refusal_other_than_a_failing_base_is_not_tried_again() {
+    let h = approved().await;
+    h.engine.refuse_merges_with_cause(Some((
+        "its checks failed",
+        false,
+        quark_verify::RefusalCause::ChecksFailed(vec!["CI / test".into()]),
+    )));
+    h.center.refresh().await;
+    h.center.refresh().await;
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "refused");
+}
+
+#[tokio::test]
+async fn two_pull_requests_waiting_on_a_failing_base_merge_one_after_another() {
+    const SECOND: &str = "https://github.com/quark-systems/quark/pull/17";
+    let h = harness().await;
+    h.store
+        .update_project(
+            &h.project_id,
+            quark_systems::UpdateProject {
+                standing_approval: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let task = |id: &str, url: &str| EngineTask {
+        id: id.into(),
+        title: id.into(),
+        kind: Some(TaskKind::Ship),
+        state: TaskState::InReview,
+        state_note: None,
+        state_source: None,
+        harness: Some("claude".into()),
+        pull_request_url: Some(url.into()),
+        pull_request_urls: Vec::new(),
+        terminal: None,
+        worktree: None,
+        worktree_at: None,
+        agent_session: None,
+        host: None,
+        unhealthy: None,
+        unanswered_since: None,
+        parked_at: None,
+        warnings: Vec::new(),
+        session_ended: false,
+    };
+    h.store
+        .apply_snapshot(
+            &h.project_id,
+            &FleetSnapshot {
+                tasks: vec![task("ship-pr-center", URL), task("ship-second", SECOND)],
+            },
+        )
+        .unwrap();
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.forge.set(
+        SECOND,
+        forge_pr(PullRequestState::Open, CheckStatus::Success),
+    );
+    h.engine.refuse_merges_with_cause(Some((
+        "main is red",
+        false,
+        quark_verify::RefusalCause::MainFailing,
+    )));
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 2);
+    // The base passes: both merge, one after another in the same pass.
+    h.engine.refuse_merges_with_cause(None);
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 4);
+    let writes = h.engine.writes();
+    let merges = writes
+        .iter()
+        .filter(|w| matches!(w, StubWrite::MergePullRequest { .. }))
+        .count();
+    assert_eq!(merges, 2);
+}

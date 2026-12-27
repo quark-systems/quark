@@ -11,6 +11,7 @@ page lists every merged pull request.
 ### Added
 
 - A pull request whose automatic merge is waiting now says so in the PR list and on its page, with what waits and since when.
+- A pull request whose automatic merge waits only because its base branch is failing is tried again by itself once the base passes.
 
 ### Security
 

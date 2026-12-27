@@ -15,9 +15,13 @@
 //! Standing approval: for each Project that has it on, every open pull
 //! request that is mergeable, green and not held by a review is merged
 //! through the engine's guarded merge. A head the merge refuses for good
-//! (failed gates or checks, a conflict, a red main) is tried once, so the
-//! refusal is not repeated until the pull request moves, and is logged as a
-//! warning.
+//! (failed gates or checks, a conflict) is tried once, so the refusal is
+//! not repeated until the pull request moves, and is logged as a warning.
+//! A head refused only because its base branch is failing is tried again
+//! on the backoff below, keeping its wait's `since` while the base stays
+//! red: the merge itself still refuses while the base is red, and only
+//! the guard lets a try through once the base passes or a person
+//! overrode it.
 //!
 //! A try that ends on its own is tried again without anyone asking, and is
 //! logged as information, not trouble: the merge pushed a rebased head that
@@ -897,6 +901,20 @@ impl PrCenter {
             if self.current_wait_kind(&pr.id).await == Some(MergeWaitKind::RateLimited) {
                 self.clear_wait(&pr.id).await;
             }
+            // A head refused only because its base branch was failing is
+            // tried again, on the backoff below. The recorded wait is what
+            // survives a restart: while it is younger than the first
+            // backoff step, a fresh daemon does not spend a merge try on
+            // it either; past that, it probes once and the backoff
+            // resumes from the try.
+            if let Some(wait) = self.current_wait(&pr.id).await {
+                if wait.kind == MergeWaitKind::MainFailing
+                    && wait.head_sha.as_deref() == pr.head_sha.as_deref()
+                    && !main_wait_due(&wait, self.retry_after)
+                {
+                    continue;
+                }
+            }
             let key = (pr.id.clone(), pr.head_sha.clone().unwrap_or_default());
             let tries = {
                 let mut attempted = self.attempted.lock().unwrap();
@@ -953,6 +971,42 @@ impl PrCenter {
                     .await;
                 }
                 None => self.clear_wait(&pr.id).await,
+            }
+            // A refusal only because the base branch was failing ends
+            // with no one acting on the pull request, like a try that
+            // ends on its own: schedule the next try on the same
+            // backoff, instead of keeping the head refused for good.
+            // The merge itself still refuses while the base is red,
+            // and only the guard lets a try through once it passes or
+            // a person overrode it. The wait keeps its `since` while
+            // the base stays red, and goes when the head merges.
+            if is_main_failing(&e) {
+                let tries = tries + 1;
+                let wait = retry_wait(self.retry_after, tries);
+                self.attempted.lock().unwrap().insert(
+                    key,
+                    Attempt {
+                        unfinished: tries,
+                        again: Some(Instant::now() + wait),
+                    },
+                );
+                if tries < QUIET_TRIES {
+                    tracing::info!(
+                        pr = %pr.url,
+                        reason = %e,
+                        retry_in_s = wait.as_secs(),
+                        "standing approval merge waits on the base branch; it will be tried again"
+                    );
+                } else {
+                    tracing::warn!(
+                        pr = %pr.url,
+                        error = %e,
+                        tries,
+                        retry_in_s = wait.as_secs(),
+                        "standing approval merge keeps waiting on the base branch"
+                    );
+                }
+                continue;
             }
             if !ends_on_its_own(&e) {
                 tracing::warn!(pr = %pr.url, error = %e, "standing approval merge refused");
@@ -1029,6 +1083,16 @@ impl PrCenter {
                 None
             }
         }
+    }
+
+    async fn current_wait(&self, id: &str) -> Option<quark_systems::MergeWait> {
+        let store = self.store.clone();
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || store.get_merge_wait(&id))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
     }
 
     async fn current_wait_kind(&self, id: &str) -> Option<MergeWaitKind> {
@@ -1840,7 +1904,7 @@ fn attempt_wait(e: &PrError) -> Option<(MergeWaitKind, String, Option<String>)> 
         )),
         RefusalCause::MainFailing => Some((
             MergeWaitKind::MainFailing,
-            "The base branch is failing. Quark doesn't try again by itself yet: merge by hand once it passes."
+            "The base branch is failing. Quark will try again once it passes, or you can merge by hand."
                 .to_string(),
             None,
         )),
@@ -1932,6 +1996,28 @@ fn until_rfc3339(until: std::time::Instant) -> String {
     (time::OffsetDateTime::now_utc() + time::Duration::seconds(secs as i64))
         .format(&time::format_description::well_known::Rfc3339)
         .expect("RFC 3339 formatting never fails for UTC")
+}
+
+/// Whether `e` refused a merge only because its base branch was failing.
+/// Such a refusal is not final for the head: standing approval tries the
+/// head again once the base passes or a person overrode the guardrail.
+fn is_main_failing(e: &PrError) -> bool {
+    matches!(
+        e,
+        PrError::Engine(EngineError::MergeRefused {
+            cause: quark_verify::RefusalCause::MainFailing,
+            ..
+        })
+    )
+}
+
+/// Whether a recorded base-branch wait is due for a probe after a restart:
+/// not before the first backoff step has passed since the wait began.
+/// Within a daemon run the `attempted` backoff governs instead, so this
+/// only stops a fresh daemon spending a try at once on a wait that has
+/// barely begun.
+fn main_wait_due(wait: &quark_systems::MergeWait, after: Duration) -> bool {
+    after.is_zero() || wait_since_elapsed(wait) >= after
 }
 
 /// Whether a merge that failed with `e` can go through later with no one
