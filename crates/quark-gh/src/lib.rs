@@ -710,7 +710,10 @@ enum Logins {
 /// non-empty `oauth_token` or a `refreshable_oauth_token` with a non-empty
 /// `access_token` or `refresh_token`; a token belonging only to another
 /// user does not count for the active one. An older layout has only the
-/// host-level `oauth_token` and no `users:`.
+/// host-level `oauth_token` and no `users:`. Reading is generous beyond
+/// those shapes: any other non-empty key whose name contains `token`
+/// (except expiry-only keys) also counts, so a future gh shape does not
+/// get blamed on the keyring.
 fn logins_from_yaml(text: &str) -> Logins {
     let Ok(serde_yaml_ng::Value::Mapping(hosts)) =
         serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text)
@@ -742,7 +745,7 @@ fn logins_from_yaml(text: &str) -> Logins {
 /// Whether one host entry (or one entry under `users:`) holds a usable
 /// token in the file itself.
 fn host_in_file(v: &serde_yaml_ng::Value) -> bool {
-    if non_empty_str(v.get("oauth_token")) || refreshable_in_file(v) {
+    if non_empty_str(v.get("oauth_token")) || unknown_token_key(v) {
         return true;
     }
     // The active user, and only that user.
@@ -756,7 +759,7 @@ fn host_in_file(v: &serde_yaml_ng::Value) -> bool {
         return false;
     };
     match users.get(serde_yaml_ng::Value::String(user.to_string())) {
-        Some(entry) => non_empty_str(entry.get("oauth_token")) || refreshable_in_file(entry),
+        Some(entry) => host_in_file(entry),
         None => false,
     }
 }
@@ -766,17 +769,39 @@ fn non_empty_str(v: Option<&serde_yaml_ng::Value>) -> bool {
         .is_some_and(|s| !s.trim().is_empty())
 }
 
-fn refreshable_in_file(v: &serde_yaml_ng::Value) -> bool {
-    let Some(rec) = v.get("refreshable_oauth_token") else {
+/// A token in the file under a name Quark does not know yet, so a future
+/// gh shape still counts as in the file instead of blaming the keyring:
+/// any key, at any depth except under `users:` (the active user is
+/// checked separately, so another user's token never counts for them),
+/// whose name contains `token` and that holds a non-empty string, or a
+/// mapping holding such a key. Keys that only describe a token's expiry
+/// (`..._expires_at`, `..._expires_in`) never count on their own.
+fn unknown_token_key(v: &serde_yaml_ng::Value) -> bool {
+    let Some(map) = v.as_mapping() else {
         return false;
     };
-    non_empty_str(rec.get("access_token")) || non_empty_str(rec.get("refresh_token"))
+    map.iter().any(|(k, child)| {
+        let Some(key) = k.as_str() else {
+            return false;
+        };
+        let lower = key.to_ascii_lowercase();
+        if lower == "users" {
+            return false;
+        }
+        if lower.contains("token")
+            && !lower.ends_with("_expires_at")
+            && !lower.ends_with("_expires_in")
+        {
+            return non_empty_str(Some(child)) || unknown_token_key(child);
+        }
+        child.as_mapping().is_some() && unknown_token_key(child)
+    })
 }
 
 /// Whether GitHub answered as it does to someone without a login, for whom
 /// a private repository is "not found": that must not pass for there being
 /// nothing. Any other refusal (a 422) says something about the request.
-pub(crate) fn refused(a: &Answer) -> bool {
+fn refused(a: &Answer) -> bool {
     let e = a.stderr.to_lowercase();
     ["http 401", "http 403", "http 404", "could not resolve to a"]
         .iter()
@@ -784,7 +809,7 @@ pub(crate) fn refused(a: &Answer) -> bool {
 }
 
 /// Whether `gh` failed for want of a login.
-pub(crate) fn wants_sign_in(a: &Answer) -> bool {
+fn wants_sign_in(a: &Answer) -> bool {
     let e = a.stderr.to_lowercase();
     e.contains("gh auth login") || e.contains("oauth token") || e.contains("not logged in")
 }
@@ -978,6 +1003,35 @@ mod tests {
         assert_eq!(
             logins_from_yaml("github.com:\n    some_new_token_key: made-up\n    oauth_token: 42\n    user: octo\n    users:\n        octo:\n            oauth_token: made-up\n"),
             Logins::InFile
+        );
+        // A future gh shape: an unknown token key on the host, or only
+        // under the active user, counts as in the file.
+        assert_eq!(
+            logins_from_yaml("github.com:\n    future_token: made-up\n    user: octo\n"),
+            Logins::InFile
+        );
+        assert_eq!(
+            logins_from_yaml("github.com:\n    user: octo\n    users:\n        octo:\n            some_new_token: made-up\n"),
+            Logins::InFile
+        );
+        assert_eq!(
+            logins_from_yaml("github.com:\n    user: octo\n    users:\n        octo:\n            credential:\n                api_token: made-up\n"),
+            Logins::InFile
+        );
+        // Expiry-only keys do not count, and neither does an unknown
+        // token key belonging only to another user.
+        assert_eq!(
+            logins_from_yaml("github.com:\n    user: octo\n    users:\n        octo:\n            refresh_token_expires_at: 2099-01-01T00:00:00Z\n            token_expires_in: 28800\n"),
+            Logins::NotInFile
+        );
+        assert_eq!(
+            logins_from_yaml("github.com:\n    user: octo\n    users:\n        other:\n            future_token: made-up\n        octo:\n"),
+            Logins::NotInFile
+        );
+        // A user entry with no token key at all is still keyring-only.
+        assert_eq!(
+            logins_from_yaml("github.com:\n    user: octo\n    users:\n        octo:\n            git_protocol: https\n"),
+            Logins::NotInFile
         );
         assert_eq!(
             logins_from_yaml("github.com:\n    oauth_token: 42\n"),
