@@ -518,13 +518,12 @@ impl StatusFile {
         // contents a delivery mark may still name by length. A cut a
         // delivery mark already adopted is not counted again, unless
         // the file was cut again below that length.
-        if start < self.offset {
-            if self
+        if start < self.offset
+            && self
                 .pending_cut_len
                 .is_none_or(|len| start + (bytes.len() as u64) < len)
-            {
-                self.epoch += 1;
-            }
+        {
+            self.epoch += 1;
         }
         // The adopted cut is spent by this read, however the file has
         // since grown: a later cut above the old length must count
