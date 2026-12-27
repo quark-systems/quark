@@ -38,11 +38,11 @@ pub struct Policy {
 }
 
 impl Default for Policy {
-    /// Allowed at the edge, to any host; the real value only once an admin allows it.
+    /// Allowed, as environment variables or at the edge, to any host. An admin can allow only the edge.
     fn default() -> Self {
         Self {
             allowed: true,
-            value_mode: false,
+            value_mode: true,
             hosts: None,
             blocked: vec![],
         }
@@ -423,7 +423,12 @@ mod tests {
     fn the_policy_decides_each_host_and_mode() {
         let any = Policy::default();
         assert_eq!(any.refuses("edge", &hosts(&["huggingface.co"])), None);
-        assert!(any.refuses("value", &hosts(&["huggingface.co"])).is_some());
+        assert_eq!(any.refuses("value", &hosts(&[])), None);
+        let edge_only = Policy {
+            value_mode: false,
+            ..Policy::default()
+        };
+        assert!(edge_only.refuses("value", &hosts(&[])).is_some());
         let off = Policy {
             allowed: false,
             ..Policy::default()

@@ -62,6 +62,17 @@ impl Store {
         })
     }
 
+    /// Every secret kept with its real value, as (project, id).
+    pub fn project_secrets_with_values(&self) -> Result<Vec<(String, String)>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT project_id, id FROM project_secrets WHERE mode <> 'edge' ORDER BY project_id, id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
     /// Projects with a secret at the edge.
     pub fn projects_with_edge_secrets(&self) -> Result<Vec<String>> {
         self.read(|c| {

@@ -35,39 +35,37 @@ fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
 }
 
 /// Shapes that are secrets on their own.
+const SHAPES: &[&str] = &[
+    // PEM private keys, whole block.
+    r"(?s:-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z))",
+    // JWTs.
+    r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
+    // Anthropic, OpenAI and others that took the same prefix.
+    r"\bsk-[A-Za-z0-9_\-]{16,}",
+    // GitHub, GitLab.
+    r"\bgh[pousr]_[A-Za-z0-9]{20,}",
+    r"\bgithub_pat_[A-Za-z0-9_]{20,}",
+    r"\bglpat-[A-Za-z0-9_\-]{16,}",
+    // AWS access key ids.
+    r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
+    // Slack, PostHog, Google, Hugging Face, Kiro, Linear, Atlassian.
+    r"\bxox[abposr]-[A-Za-z0-9\-]{10,}",
+    r"\bph[cx]_[A-Za-z0-9]{20,}",
+    r"\bAIza[0-9A-Za-z_\-]{30,}",
+    r"\bya29\.[0-9A-Za-z_\-]{20,}",
+    r"\bhf_[A-Za-z0-9]{20,}",
+    r"\bksk_[A-Za-z0-9_\-]{16,}",
+    r"\blin_(?:api|oauth)_[A-Za-z0-9]{20,}",
+    r"\bATATT[A-Za-z0-9_\-=]{20,}",
+    // Quark Cloud's own (`quark-control` secret::token).
+    r"\b(?:dc|inv|lc|pv|reg|rt|st|x)_[A-Za-z0-9_\-]{43}",
+    // A device's sign-in to a person's own Quark (quarkd's devices).
+    r"\bqkd_[A-Za-z0-9_\-]{43}",
+];
+
 fn shapes() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    re(
-        &R,
-        &[
-            // PEM private keys, whole block.
-            r"(?s:-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z))",
-            // JWTs.
-            r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
-            // Anthropic, OpenAI and others that took the same prefix.
-            r"\bsk-[A-Za-z0-9_\-]{16,}",
-            // GitHub, GitLab.
-            r"\bgh[pousr]_[A-Za-z0-9]{20,}",
-            r"\bgithub_pat_[A-Za-z0-9_]{20,}",
-            r"\bglpat-[A-Za-z0-9_\-]{16,}",
-            // AWS access key ids.
-            r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
-            // Slack, PostHog, Google, Hugging Face, Kiro, Linear, Atlassian.
-            r"\bxox[abposr]-[A-Za-z0-9\-]{10,}",
-            r"\bph[cx]_[A-Za-z0-9]{20,}",
-            r"\bAIza[0-9A-Za-z_\-]{30,}",
-            r"\bya29\.[0-9A-Za-z_\-]{20,}",
-            r"\bhf_[A-Za-z0-9]{20,}",
-            r"\bksk_[A-Za-z0-9_\-]{16,}",
-            r"\blin_(?:api|oauth)_[A-Za-z0-9]{20,}",
-            r"\bATATT[A-Za-z0-9_\-=]{20,}",
-            // Quark Cloud's own (`quark-control` secret::token).
-            r"\b(?:dc|inv|lc|pv|reg|rt|st|x)_[A-Za-z0-9_\-]{43}",
-            // A device's sign-in to a person's own Quark (quarkd's devices).
-            r"\bqkd_[A-Za-z0-9_\-]{43}",
-        ]
-        .join("|"),
-    )
+    re(&R, &SHAPES.join("|"))
 }
 
 /// `Bearer x`, `Basic x`, and the `bearer.x` WebSocket subprotocol: the
@@ -280,6 +278,130 @@ fn clean(text: &str, secret: impl Fn(&str) -> bool) -> Cow<'_, str> {
     })
 }
 
+/// What stands in for each byte of a secret on a terminal screen: one
+/// column for one, so the screen keeps its layout.
+pub const MASK: u8 = b'*';
+
+/// How much of a terminal's last output is kept to find a secret that
+/// output split in two, beyond the longest remembered value.
+const TERMINAL_TAIL: usize = 128;
+
+/// Hides secrets in one terminal's output as it streams: the values
+/// [`remember`] was told about and the shapes [`redact`] knows, each byte
+/// replaced by [`MASK`] so nothing on the screen moves.
+///
+/// A terminal writes in pieces, and a secret can be split between two of
+/// them. The end of each piece is kept to find it: what is in the new piece
+/// is masked, though the part that already went out could not be. Colour
+/// codes inside a secret hide it from the mask.
+#[derive(Debug, Default)]
+pub struct TerminalMask {
+    tail: Vec<u8>,
+}
+
+impl TerminalMask {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mask `data`, the next piece of output, in place.
+    pub fn mask(&mut self, data: &mut [u8]) {
+        let known = known().read().unwrap();
+        let keep = known
+            .iter()
+            .map(String::len)
+            .max()
+            .unwrap_or(0)
+            .max(TERMINAL_TAIL);
+        // The tail is kept as it was written, not as masked, so a secret
+        // whose start went out in the last piece is still recognised.
+        let start = self.tail.len();
+        let mut window = std::mem::take(&mut self.tail);
+        window.extend_from_slice(data);
+        let mut hidden = vec![false; window.len()];
+        let mut hide = |from: usize, to: usize| hidden[from..to].iter_mut().for_each(|h| *h = true);
+        for k in known.iter().map(String::as_bytes) {
+            let mut at = 0;
+            while let Some(i) = find(&window[at..], k) {
+                hide(at + i, at + i + k.len());
+                at += i + 1;
+            }
+        }
+        drop(known);
+        for m in terminal_shapes().find_iter(&window) {
+            hide(m.start(), m.end());
+        }
+        // Only what shows is masked: line breaks, colours and cursor moves
+        // inside a secret (a private key's rows) keep the screen's layout.
+        let control = controls(&window);
+        for i in start..window.len() {
+            if hidden[i] && !control[i] {
+                data[i - start] = MASK;
+            }
+        }
+        let from = window.len().saturating_sub(keep);
+        window.drain(..from);
+        self.tail = window;
+    }
+
+    /// The screen starts over (a snapshot): what came before can no longer
+    /// hold part of a secret.
+    pub fn reset(&mut self) {
+        self.tail.clear();
+    }
+}
+
+/// Which bytes of `text` steer the terminal rather than show: C0 controls,
+/// DEL, and escape sequences (CSI, OSC and two-byte ones) whole.
+fn controls(text: &[u8]) -> Vec<bool> {
+    let mut out = vec![false; text.len()];
+    let mut i = 0;
+    while i < text.len() {
+        let b = text[i];
+        if b != 0x1b {
+            out[i] = b < 0x20 || b == 0x7f;
+            i += 1;
+            continue;
+        }
+        let end = match text.get(i + 1) {
+            // CSI: parameters, then one final byte.
+            Some(b'[') => text[i + 2..]
+                .iter()
+                .position(|c| (0x40..=0x7e).contains(c))
+                .map_or(text.len(), |p| i + 2 + p + 1),
+            // OSC: up to BEL or ESC \.
+            Some(b']') => {
+                let mut j = i + 2;
+                loop {
+                    match text.get(j) {
+                        None => break text.len(),
+                        Some(0x07) => break j + 1,
+                        Some(0x1b) if text.get(j + 1) == Some(&b'\\') => break j + 2,
+                        _ => j += 1,
+                    }
+                }
+            }
+            Some(_) => i + 2,
+            None => i + 1,
+        };
+        out[i..end].iter_mut().for_each(|c| *c = true);
+        i = end;
+    }
+    out
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn terminal_shapes() -> &'static regex::bytes::Regex {
+    static R: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    R.get_or_init(|| regex::bytes::Regex::new(&SHAPES.join("|")).expect("redaction pattern"))
+}
+
 /// A log writer whose lines go through [`redact`] first. `tracing_subscriber`
 /// hands each event over in one write, so a secret is never split.
 #[derive(Debug, Clone, Default)]
@@ -488,5 +610,68 @@ mod tests {
         assert_eq!(v["fields"]["url"], "https://x/y?access_token=[redacted]");
         assert_eq!(v["fields"]["body"], r#"{"client_secret":"[redacted]"}"#);
         assert_eq!(v["fields"]["message"], "refused: password=[redacted]");
+    }
+
+    #[test]
+    fn a_terminal_keeps_its_columns_and_loses_its_secrets() {
+        remember("terminal-value-7Qx2");
+        let mut m = TerminalMask::new();
+        let mut out = b"HF=terminal-value-7Qx2 ok hf_abcdefghijklmnopqrstuvwx\r\n".to_vec();
+        let len = out.len();
+        m.mask(&mut out);
+        assert_eq!(out.len(), len);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("HF={} ok {}\r\n", "*".repeat(19), "*".repeat(27))
+        );
+    }
+
+    #[test]
+    fn a_secret_split_between_pieces_loses_its_second_half() {
+        remember("split-secret-Kp93zz");
+        let mut m = TerminalMask::new();
+        let mut first = b"echo split-sec".to_vec();
+        m.mask(&mut first);
+        let mut second = b"ret-Kp93zz done".to_vec();
+        m.mask(&mut second);
+        assert_eq!(second, b"********** done");
+    }
+
+    #[test]
+    fn a_terminal_without_secrets_is_untouched() {
+        let mut m = TerminalMask::new();
+        let mut out = b"\x1b[1mcargo test\x1b[0m: 12 passed".to_vec();
+        let before = out.clone();
+        m.mask(&mut out);
+        assert_eq!(out, before);
+    }
+
+    #[test]
+    fn a_shaped_key_split_after_its_shape_is_still_masked_whole() {
+        let mut m = TerminalMask::new();
+        let mut first = b"key sk-abcdefghijklmnop".to_vec();
+        m.mask(&mut first);
+        assert_eq!(first, b"key *******************");
+        let mut second = b"qrstuvwxyz end".to_vec();
+        m.mask(&mut second);
+        assert_eq!(second, b"********** end");
+    }
+
+    #[test]
+    fn a_private_key_on_screen_keeps_its_rows_and_colours() {
+        let mut m = TerminalMask::new();
+        let key =
+            "-----BEGIN PRIVATE KEY-----\r\n\x1b[2mMIIabc\x1b[0m\r\n-----END PRIVATE KEY-----";
+        let mut out = key.as_bytes().to_vec();
+        m.mask(&mut out);
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "{}\r\n\x1b[2m******\x1b[0m\r\n{}",
+                "*".repeat(27),
+                "*".repeat(25)
+            )
+        );
     }
 }

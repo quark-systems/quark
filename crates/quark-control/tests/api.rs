@@ -2256,7 +2256,7 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 
-    // Custom secrets: the default policy allows them at the edge, not the real value.
+    // Custom secrets: the default policy allows them as variables and at the edge.
     let policy = format!("/v1/orgs/{org}/secret-policy");
     let (s, v, _) = call(&r, "GET", &policy, Some(at), None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -2266,7 +2266,7 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
             v["value_mode"].as_bool(),
             v["hosts"].is_null()
         ),
-        (Some(true), Some(false), true)
+        (Some(true), Some(true), true)
     );
     let secret = format!("/v1/data-planes/{dp}/projects/prj_1/secrets/sec_hf0001");
     let hf = json!({"mode": "edge", "hosts": ["huggingface.co", "*.huggingface.co"], "header": "Authorization", "prefix": "Bearer ", "value": "hf_abc"});
@@ -2281,6 +2281,16 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
         assert_eq!(sent[1].2, "/projects/prj_1/secrets/sec_hf0001");
         assert_eq!(sent[1].3.as_ref().unwrap()["value"], "hf_abc");
     }
+    // An admin who allows only the edge refuses variables.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &policy,
+        Some(at),
+        Some(json!({"allowed": true, "value_mode": false, "hosts": null, "blocked": []})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
     let real = json!({"mode": "value", "hosts": ["api.groq.com"]});
     let (s, v, _) = call(
         &r,

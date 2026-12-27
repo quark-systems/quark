@@ -298,6 +298,36 @@ pub fn serve(store: Arc<Store>) {
     let _ = STORE.set(store);
 }
 
+/// Reads every Project's real-value secret once, so that its value is
+/// hidden ([`quark_redact::remember`]) from the first transcript line or
+/// screen a running worker shows after quarkd starts, not only from the
+/// next launch. Values are read and dropped; nothing is logged but counts.
+pub async fn remember_values(store: &Store, secrets: &dyn quark_supervisor::Secrets) {
+    let rows = match store.project_secrets_with_values() {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not list the Projects' secrets");
+            return;
+        }
+    };
+    let mut missing = 0;
+    for (project, id) in &rows {
+        if !matches!(
+            secrets.lookup(&service(project, id)).await,
+            quark_supervisor::Lookup::Found(_)
+        ) {
+            missing += 1;
+        }
+    }
+    if missing > 0 {
+        tracing::warn!(
+            secrets = rows.len(),
+            missing,
+            "some Project secrets could not be read"
+        );
+    }
+}
+
 /// The variables `rows` give a worker: a stand-in for a secret at the edge,
 /// a secret reference the supervisor resolves for one with the real value.
 pub fn env_of(rows: &[ProjectSecretRow]) -> Vec<(String, String)> {
