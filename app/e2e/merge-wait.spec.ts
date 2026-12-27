@@ -85,6 +85,7 @@ test("a cooldown wait says when it merges, in the reader's own time", async ({ p
   await expect(wait).toContainText("Waiting: cooldown before merging");
   await expect(wait).toContainText("Merges automatically at");
   await expect(wait).toContainText(new Date(until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+  await expect(wait).toHaveAttribute("title", /Merges automatically at/);
   await row.click();
   const note = page.getByTestId("pr-merge-wait-note");
   await expect(note).toBeVisible();

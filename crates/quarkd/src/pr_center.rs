@@ -1366,6 +1366,8 @@ impl PrCenter {
             .ok()
             .and_then(Result::ok)
             .flatten()
+    }
+
     /// Records that the cooldown's start is not known yet, so the
     /// merge waits instead of going through at once. The next
     /// refresh records the start.
@@ -1400,6 +1402,7 @@ impl PrCenter {
         let Ok(Ok(project)) =
             tokio::task::spawn_blocking(move || store.get_project(&project_id)).await
         else {
+            self.preserve_last_try(&pr.id, Some(head)).await;
             return self.wait_for_epoch(&pr.id, head).await;
         };
         if project.merge_cooldown_minutes == 0 {
@@ -1416,16 +1419,20 @@ impl PrCenter {
             .and_then(Result::ok)
             .flatten();
         let Some(epoch) = epoch else {
+            self.preserve_last_try(&pr.id, Some(head)).await;
             return self.wait_for_epoch(&pr.id, head).await;
         };
         if epoch.head_sha.as_deref() != Some(head) {
+            self.preserve_last_try(&pr.id, Some(head)).await;
             return self.wait_for_epoch(&pr.id, head).await;
         }
         use time::format_description::well_known::Rfc3339;
         let Ok(since) = time::OffsetDateTime::parse(&epoch.since, &Rfc3339) else {
+            self.preserve_last_try(&pr.id, Some(head)).await;
             return self.wait_for_epoch(&pr.id, head).await;
         };
         if self.unanswered_review(owner, pr).await {
+            self.preserve_last_try(&pr.id, Some(head)).await;
             self.set_wait(
                 &pr.id,
                 Some(head),
@@ -1447,6 +1454,7 @@ impl PrCenter {
             ) {
                 self.clear_wait(&pr.id).await;
             }
+            self.restore_preserved(&pr.id, Some(head)).await;
             return true;
         }
         let until_dt = since + time::Duration::minutes(i64::from(project.merge_cooldown_minutes));
@@ -1457,9 +1465,11 @@ impl PrCenter {
             ) {
                 self.clear_wait(&pr.id).await;
             }
+            self.restore_preserved(&pr.id, Some(head)).await;
             return true;
         }
         let until = until_dt.format(&Rfc3339).unwrap_or_default();
+        self.preserve_last_try(&pr.id, Some(head)).await;
         self.set_wait(
             &pr.id,
             Some(head),
@@ -3473,6 +3483,8 @@ mod tests {
             MergeWaitKind::CheckUnknown,
             MergeWaitKind::HostUnasked,
             MergeWaitKind::RateLimited,
+            MergeWaitKind::Cooldown,
+            MergeWaitKind::ReviewUnanswered,
         ] {
             assert!(!is_last_try(kind), "{kind:?}");
         }

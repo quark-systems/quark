@@ -4627,3 +4627,72 @@ async fn a_bot_review_with_threads_sends_nothing_and_does_not_hold_with_the_cool
         "{told:?}"
     );
 }
+
+#[tokio::test]
+async fn a_kept_last_try_reason_comes_back_after_a_cooldown_replaces_it() {
+    let h = approved().await;
+    h.engine.refuse_merges_with_cause(Some((
+        "refused for good",
+        false,
+        quark_verify::RefusalCause::Refused,
+    )));
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "refused");
+    // The cooldown replaces the reason; it must come back whole.
+    set_cooldown(&h, 5, None);
+    h.center.refresh().await;
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "cooldown");
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "refused");
+}
+
+#[tokio::test]
+async fn a_kept_last_try_reason_comes_back_after_an_unanswered_review_replaces_it() {
+    let h = approved().await;
+    h.engine.refuse_merges_with_cause(Some((
+        "refused for good",
+        false,
+        quark_verify::RefusalCause::Refused,
+    )));
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "refused");
+    // An unanswered review replaces the reason; answering it by
+    // pushing nothing is not possible here, so answer the message
+    // and let the kept reason come back.
+    set_cooldown(&h, 5, None);
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.reviews = vec![Review {
+        id: "r1".into(),
+        author: Some("matt".into()),
+        state: ReviewState::Commented,
+        body: "Please fix the empty cart message.".into(),
+        submitted_at: None,
+        commit: Some("abc123".into()),
+    }];
+    h.forge.set(URL, pr);
+    h.center.refresh().await;
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "review_unanswered"
+    );
+    let stored = h
+        .store
+        .get_pull_request(&h.store.ensure_pull_requests().unwrap()[0].id)
+        .unwrap();
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            &quarkd::pr_center::review_message(&stored, &stored.reviews[0]),
+            TaskMessageStatus::Answered,
+        )],
+    );
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "refused");
+}

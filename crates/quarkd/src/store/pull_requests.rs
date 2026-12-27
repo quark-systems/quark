@@ -55,6 +55,8 @@ pub struct MergeWaitRow {
     pub until: Option<String>,
     pub head_sha: Option<String>,
     pub from_sha: Option<String>,
+}
+
 /// When a pull request's merge cooldown began: the first forge read
 /// that saw it out of draft on `head_sha`. A head Quark itself
 /// rebased keeps the epoch, with `from_sha` the head it came from.
