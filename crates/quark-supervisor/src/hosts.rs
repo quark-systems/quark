@@ -162,6 +162,15 @@ pub trait HostPlace: Send + Sync {
         Ok(None)
     }
 
+    /// Ask a settle of `session` running there to stop cleanly and
+    /// wait, bounded, until it has. `Some(true)` when no settle of
+    /// the session runs there any more, `Some(false)` when it did
+    /// not stop in time, `None` when the relay is too old to know
+    /// the request (it never ran a settle, so nothing waits).
+    async fn opencode_settle_cancel(&self, _session: &str) -> Result<Option<bool>> {
+        Ok(None)
+    }
+
     /// Commits in `worktree` that are on no remote, as the relay's
     /// `worktree` command reads them there (the same check as this
     /// machine's [`quark_worktree::checks::unpushed_commits_in`]).

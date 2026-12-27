@@ -546,6 +546,13 @@ struct SettleInner {
 /// Most attempts at settling one session before it is left marked.
 const MAX_SETTLE_ATTEMPTS: u32 = 12;
 
+/// How long to wait before retrying a settle that never reached its
+/// host: it does not count towards `MAX_SETTLE_ATTEMPTS`, so a host
+/// asleep for days is settled when it comes back. Milliseconds;
+/// tests shorten it.
+pub(crate) static OFFLINE_WAIT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(15 * 60 * 1000);
+
 /// The wait before the next attempt after `attempts` failures:
 /// growing, capped.
 fn settle_retry_wait(attempts: u32) -> Duration {
@@ -1008,12 +1015,39 @@ impl Supervisor {
             .await
     }
 
+    /// As [`Self::wait_or_cancel_settle`], for a session on worker
+    /// host `host`: the cancel is also sent to the host, where it
+    /// stops the relay's settle cleanly and waits until its lock is
+    /// gone, so a resume never starts beside a settle still running
+    /// there -- including one a lost link hid from this machine.
+    /// `None` host is the local wait. An older relay never ran a
+    /// settle, so it needs no wait.
+    pub async fn wait_or_cancel_settle_on(
+        &self,
+        host: Option<&HostId>,
+        session: &str,
+        within: Duration,
+    ) -> Result<()> {
+        self.wait_or_cancel_settle_on_within(host, session, within)
+            .await
+    }
+
     /// As [`Self::wait_or_cancel_settle`], with a shorter bound for
     /// tests. On timeout the hold is released before returning Err:
     /// the settle may still be running, but leaving the session held
     /// would keep it from ever being settled again.
     pub async fn wait_or_cancel_settle_within(
         &self,
+        session: &str,
+        within: Duration,
+    ) -> Result<()> {
+        self.wait_or_cancel_settle_on_within(None, session, within)
+            .await
+    }
+
+    async fn wait_or_cancel_settle_on_within(
+        &self,
+        host: Option<&HostId>,
         session: &str,
         within: Duration,
     ) -> Result<()> {
@@ -1026,6 +1060,31 @@ impl Supervisor {
             if let Some((active, cancel)) = &inner.active {
                 if active == session {
                     cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        if let Some(host) = host {
+            // A host settle may outlive the local attempt (a lost
+            // link counts it over while the relay's process runs
+            // on), so ask the host itself first: cancel it and wait,
+            // bounded, until its lock is gone, before any local
+            // active check can say "nothing running".
+            let place = self.hosts.as_ref().and_then(|hosts| hosts.connected(host));
+            match place {
+                Some(place) => match place.opencode_settle_cancel(session).await {
+                    Ok(Some(true)) | Ok(None) => {}
+                    Ok(Some(false)) | Err(_) => {
+                        release_held(&self.settle_state, session);
+                        return Err(CoreError::Backend(format!(
+                            "settling {session} on {host} did not stop in time; refusing to resume beside it"
+                        )));
+                    }
+                },
+                None => {
+                    release_held(&self.settle_state, session);
+                    return Err(CoreError::Backend(format!(
+                        "worker host {host} is not connected; refusing to resume beside a possible settle"
+                    )));
                 }
             }
         }
@@ -1754,7 +1813,18 @@ impl Supervisor {
                     session: session.clone(),
                     armed: true,
                 });
-                self.wait_or_cancel_settle(session).await?;
+                self.wait_or_cancel_settle_on(
+                    a.host.as_ref(),
+                    session,
+                    // A host settle is stopped by the relay, bounded
+                    // there; give it longer than a local one.
+                    if a.host.is_some() {
+                        Duration::from_secs(180)
+                    } else {
+                        Duration::from_secs(60)
+                    },
+                )
+                .await?;
             }
         }
         if resume && manifest.launch.session_id.is_some() && carried.is_none() {
@@ -5761,6 +5831,22 @@ async fn settle_loop(
             tracing::debug!(session = %entry.session, "OpenCode session already unmarked");
             continue;
         }
+        if outcome == crate::opencode_settle::SettleOutcome::Unreached {
+            // Never reached the host: not an attempt. Keep trying at
+            // the longest wait until it connects.
+            tracing::debug!(session = %entry.session, "OpenCode session settle did not reach its host; retrying without counting an attempt");
+            inner.pending.push(SettleEntry {
+                session: entry.session,
+                host: entry.host,
+                claim_deadline: entry.claim_deadline,
+                next_try: Instant::now()
+                    + Duration::from_millis(
+                        OFFLINE_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed),
+                    ),
+                attempts: entry.attempts,
+            });
+            continue;
+        }
         tracing::info!(session = %entry.session, ?outcome, "OpenCode session settle finished");
         if outcome == crate::opencode_settle::SettleOutcome::Settled {
             continue;
@@ -6460,6 +6546,53 @@ mod tests {
         );
         let inner = state.inner.lock().unwrap();
         assert_eq!(inner.pending.len() + inner.active.is_some() as usize, 1);
+    }
+
+    struct OfflineThenSettled(std::sync::Mutex<u32>);
+
+    #[async_trait::async_trait]
+    impl HostOpencodeSettle for OfflineThenSettled {
+        async fn settle(
+            &self,
+            _host: &HostId,
+            _session: &str,
+            _deadline: Option<SystemTime>,
+            _cancel: &std::sync::atomic::AtomicBool,
+        ) -> crate::opencode_settle::SettleOutcome {
+            let mut n = self.0.lock().unwrap();
+            *n += 1;
+            if *n <= 15 {
+                crate::opencode_settle::SettleOutcome::Unreached
+            } else {
+                crate::opencode_settle::SettleOutcome::Settled
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreached_host_settle_is_retried_past_the_attempt_limit() {
+        // 15 misses, more than MAX_SETTLE_ATTEMPTS, then a hit: an
+        // attempt that never reached the host must not count.
+        OFFLINE_WAIT_MS.store(10, std::sync::atomic::Ordering::Relaxed);
+        let state = Arc::new(SettleState::default());
+        let settle = Arc::new(OfflineThenSettled(std::sync::Mutex::new(0)));
+        queue_settle_state(
+            &state,
+            None,
+            Some(settle.clone() as Arc<dyn HostOpencodeSettle>),
+            Some(HostId::from("m1")),
+            "ses_offline",
+            None,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if *settle.0.lock().unwrap() >= 16 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*settle.0.lock().unwrap(), 16);
+        OFFLINE_WAIT_MS.store(15 * 60 * 1000, std::sync::atomic::Ordering::Relaxed);
     }
 
     struct NoopSettle;

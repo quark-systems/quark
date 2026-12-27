@@ -261,3 +261,197 @@ async fn a_session_in_use_is_left_alone() {
     child.kill().unwrap();
     let _ = child.wait();
 }
+
+fn relay_cmd(
+    env: &std::collections::HashMap<String, String>,
+    args: &[&str],
+    stdin: &str,
+) -> std::process::Output {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_quark-relay"));
+    cmd.args(args).envs(env);
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn wait_for_dummy(db: &std::path::Path, id: &str) {
+    for _ in 0..100 {
+        if quark_harness::opencode::session_model(db, id)
+            .is_some_and(|m| m.provider == "quark-settle")
+        {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("settle never switched {id} to the dummy provider");
+}
+
+#[tokio::test]
+#[ignore = "needs opencode 2.6.7 on PATH; uses only a temporary home"]
+async fn a_settle_killed_after_the_switch_is_restored_by_the_next_attempt() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let port = fake_provider(hits).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cfg_dir = home.join(".config/opencode");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("opencode.json"),
+        format!(
+            r#"{{"providers":{{"fake":{{"name":"Fake","package":"@ai-sdk/openai-compatible","settings":{{"baseURL":"http://127.0.0.1:{port}/v1","apiKey":"test"}},"models":{{"test":{{"name":"test","limit":{{"context":100000,"output":1000}}}}}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let env = env_for(&home);
+    for (k, v) in &env {
+        std::env::set_var(k, v);
+    }
+    let (mut child, _password, db) = marked_session(&env, 18_999, "ses_relay_killed").await;
+    child.kill().unwrap();
+    let _ = child.wait();
+
+    // First attempt: killed (SIGKILL) after the switch to the dummy
+    // model, before any switch back.
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_quark-relay"));
+    cmd.args(["opencode-settle"]).envs(&env);
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+    let mut proc = cmd.spawn().unwrap();
+    use std::io::Write;
+    let deadline = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    proc.stdin
+        .take()
+        .unwrap()
+        .write_all(
+            format!(r#"{{"session":"ses_relay_killed","claim_deadline_ms":{deadline}}}"#)
+                .as_bytes(),
+        )
+        .unwrap();
+    wait_for_dummy(&db, "ses_relay_killed");
+    proc.kill().unwrap();
+    let _ = proc.wait();
+
+    // The original was saved before the switch.
+    let saved: quark_settle::SettleState = serde_json::from_slice(
+        &std::fs::read(home.join(".quark").join("settle-state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        saved
+            .originals
+            .get("ses_relay_killed")
+            .map(|m| m.provider.as_str()),
+        Some("fake"),
+        "the original was not durable before the switch"
+    );
+
+    // Second attempt restores the real model and settles.
+    let answer = quark_relay::opencode_settle::run(
+        &quark_relay::opencode_settle::Request {
+            session: "ses_relay_killed".into(),
+            claim_deadline_ms: Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64,
+            ),
+        },
+        Some(&db),
+        Some(&home),
+    )
+    .await;
+    assert_eq!(answer.outcome, SettleOutcome::Settled, "{answer:?}");
+    assert_eq!(
+        quark_harness::opencode::session_model(&db, "ses_relay_killed"),
+        Some(quark_harness::opencode::SessionModel {
+            provider: "fake".into(),
+            id: "test".into(),
+            variant: None,
+        })
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs opencode 2.6.7 on PATH; uses only a temporary home"]
+async fn a_cancel_stops_a_running_settle_cleanly() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let port = fake_provider(hits).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cfg_dir = home.join(".config/opencode");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("opencode.json"),
+        format!(
+            r#"{{"providers":{{"fake":{{"name":"Fake","package":"@ai-sdk/openai-compatible","settings":{{"baseURL":"http://127.0.0.1:{port}/v1","apiKey":"test"}},"models":{{"test":{{"name":"test","limit":{{"context":100000,"output":1000}}}}}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let env = env_for(&home);
+    let (mut child, _password, db) = marked_session(&env, 19_000, "ses_relay_cancel").await;
+    child.kill().unwrap();
+    let _ = child.wait();
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_quark-relay"));
+    cmd.args(["opencode-settle"]).envs(&env);
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+    let mut proc = cmd.spawn().unwrap();
+    use std::io::Write;
+    let deadline = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    proc.stdin
+        .take()
+        .unwrap()
+        .write_all(
+            format!(r#"{{"session":"ses_relay_cancel","claim_deadline_ms":{deadline}}}"#)
+                .as_bytes(),
+        )
+        .unwrap();
+    wait_for_dummy(&db, "ses_relay_cancel");
+
+    let out = relay_cmd(
+        &env,
+        &["opencode-settle-cancel"],
+        r#"{"session":"ses_relay_cancel"}"#,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let answer: quark_relay::opencode_settle::CancelAnswer =
+        serde_json::from_slice(&out.stdout).unwrap();
+    assert!(answer.cancelled && answer.clear, "{answer:?}");
+    let out = proc.wait_with_output().unwrap();
+    let answer: quark_relay::opencode_settle::Answer = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer.outcome, SettleOutcome::Cancelled, "{answer:?}");
+    // Model switched back whole, lock gone.
+    assert_eq!(
+        quark_harness::opencode::session_model(&db, "ses_relay_cancel"),
+        Some(quark_harness::opencode::SessionModel {
+            provider: "fake".into(),
+            id: "test".into(),
+            variant: None,
+        })
+    );
+    assert!(!home
+        .join(".quark/settle-locks/ses_relay_cancel.lock")
+        .exists());
+}

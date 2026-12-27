@@ -55,6 +55,74 @@ pub fn parse_boottime(text: &str) -> Option<i64> {
     sec.parse::<i64>().ok().map(|s| s * 1000)
 }
 
+/// Where `opencode` is: first on `PATH`, then the per-user install
+/// locations a login shell may not put on `PATH` (the installer's
+/// `~/.opencode/bin`, and `~/.local/bin`). The relay's environment
+/// comes from its carrier, which is not a login shell, so `PATH`
+/// alone is not enough on a worker host. `home` is `HOME`, or the
+/// process's own when `None` is not wanted: callers pass the home
+/// they settle from, so tests stay in a temporary one.
+pub fn find_opencode(home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    if let Some(found) = which("opencode") {
+        return Some(found);
+    }
+    let owned_home;
+    let home = match home {
+        Some(h) => h,
+        None => {
+            owned_home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+            &owned_home
+        }
+    };
+    for rel in [".opencode/bin/opencode", ".local/bin/opencode"] {
+        let candidate = home.join(rel);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn which(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|p| is_executable(p))
+}
+
+#[cfg(unix)]
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &std::path::Path) -> bool {
+    path.is_file()
+}
+
+/// Die with the parent: if this process is killed (SIGKILL, so no
+/// `kill_on_drop` runs), the kernel ends the child too, so a private
+/// `opencode serve` is never left running on the host.
+#[cfg(target_os = "linux")]
+fn die_with_parent() -> std::io::Result<()> {
+    unsafe {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // The parent may have died between fork and here.
+        if libc::getppid() == 1 {
+            libc::raise(libc::SIGTERM);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn die_with_parent() -> std::io::Result<()> {
+    Ok(())
+}
+
 /// This machine's last boot, in epoch milliseconds.
 #[cfg(target_os = "linux")]
 pub fn boot_ms() -> Option<i64> {
@@ -150,6 +218,9 @@ pub enum SettleOutcome {
     Live,
     /// The mark was set but the settle did not clear it.
     Failed,
+    /// The settle never reached the host (it was not connected).
+    /// Not an attempt: the caller retries without counting it.
+    Unreached,
     /// Cancelled for a resume: the run was interrupted, the model
     /// switched back and the server ended. Not retried.
     Cancelled,
@@ -339,7 +410,19 @@ pub async fn settle(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> SettleOutcome {
     let mut remembered = state().lock().unwrap().clone();
-    let outcome = settle_with_state(db, session, claim_deadline, cancel, &mut remembered).await;
+    let mut persist = |s: &SettleState| -> Result<(), String> {
+        *state().lock().unwrap() = s.clone();
+        Ok(())
+    };
+    let outcome = settle_with_state(
+        db,
+        session,
+        claim_deadline,
+        cancel,
+        &mut remembered,
+        &mut persist,
+    )
+    .await;
     *state().lock().unwrap() = remembered;
     outcome
 }
@@ -352,6 +435,7 @@ pub async fn settle_with_state(
     claim_deadline: Option<SystemTime>,
     cancel: &std::sync::atomic::AtomicBool,
     state: &mut SettleState,
+    persist: &mut (dyn FnMut(&SettleState) -> Result<(), String> + Send),
 ) -> SettleOutcome {
     // A previous attempt switched the model to the dummy provider
     // but did not switch it back. Its mark may already be clear, so
@@ -414,16 +498,41 @@ pub async fn settle_with_state(
     // The original model, whole (variant included): the settle run
     // switches away from it and back, and a model that cannot be read
     // is not switched at all.
+    let current_model = quark_harness::opencode::session_model(db, session);
     let remembered = state.originals.get(session).cloned();
-    let Some(original) = remembered.or_else(|| quark_harness::opencode::session_model(db, session))
-    else {
+    let Some(original) = remembered.clone().or_else(|| current_model.clone()) else {
         tracing::warn!(session, "not settling: cannot read the session's model");
         return SettleOutcome::Failed;
     };
     // Already on the dummy model: a previous attempt left it there,
     // and the remembered original is the only safe one to restore.
-    let already_dummy = quark_harness::opencode::session_model(db, session)
+    // With nothing remembered the dummy model itself must never be
+    // taken as the original: restoring it would leave the session
+    // on the dummy model for good.
+    let already_dummy = current_model
+        .as_ref()
         .is_some_and(|m| m.provider == DUMMY_PROVIDER);
+    if already_dummy && remembered.is_none() {
+        tracing::warn!(
+            session,
+            "not settling: session is on the settle dummy model with no remembered original; refusing to switch"
+        );
+        return SettleOutcome::Failed;
+    }
+    // Make the original durable BEFORE switching: if this process is
+    // killed (a lost link, a timeout) after the switch, the next
+    // attempt must still know what to switch back to. If it cannot
+    // be saved, do not switch at all.
+    if !already_dummy {
+        state
+            .originals
+            .insert(session.to_string(), original.clone());
+        if let Err(e) = persist(state) {
+            state.originals.remove(session);
+            tracing::warn!(session, error = %e, "not settling: cannot save the session's original model before switching");
+            return SettleOutcome::Failed;
+        }
+    }
     let Some(mut api) = start_private_server(session).await else {
         return SettleOutcome::Failed;
     };
@@ -457,17 +566,22 @@ pub async fn settle_with_state(
     if !restored {
         // Keep the original for a retry: the session may still be on
         // the dummy model, and reading it back as "original" would
-        // restore nothing.
+        // restore nothing. It was saved before the switch; save
+        // again in case a fresh server start overwrote the state.
         state.originals.insert(session.to_string(), original);
+        let _ = persist(state);
         return SettleOutcome::Failed;
     }
     state.originals.remove(session);
+    // Persist the removal; if it fails the next attempt restores
+    // the same original again, which is safe.
+    let _ = persist(state);
     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
         return SettleOutcome::Cancelled;
     }
     // Settled only when the mark is clear afterwards, whether or not
     // a poll caught the run.
-    if quark_harness::opencode::suspended_mark(db, session)
+    let outcome = if quark_harness::opencode::suspended_mark(db, session)
         == quark_harness::opencode::SuspendedMark::Unmarked
     {
         state.claims.remove(session);
@@ -480,28 +594,39 @@ pub async fn settle_with_state(
             }
         }
         SettleOutcome::Failed
-    }
+    };
+    let _ = persist(state);
+    outcome
 }
 
 /// Start a private bare `opencode serve` (never `--service`) with
 /// only the dummy provider configured, and wait for its password.
 async fn start_private_server(session: &str) -> Option<PrivateServer> {
     let port = free_port()?;
-    let mut child = tokio::process::Command::new("opencode")
-        .args([
-            "serve",
-            "--port",
-            &port.to_string(),
-            "--hostname",
-            "127.0.0.1",
-        ])
-        .env("OPENCODE_CONFIG_CONTENT", settle_config())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| tracing::warn!(session, error = %e, "not settling: cannot start a private OpenCode server"))
-        .ok()?;
+    let Some(binary) = find_opencode(None) else {
+        tracing::warn!(session, "not settling: opencode not found on PATH or in $HOME/.opencode/bin or $HOME/.local/bin");
+        return None;
+    };
+    let port = port.to_string();
+    let settle_config = settle_config();
+    // `Command` borrows its program until `spawn`; leak the one
+    // allocation so the command outlives this statement.
+    let mut child = {
+        let args = ["serve", "--port", port.as_str(), "--hostname", "127.0.0.1"];
+        let mut cmd = tokio::process::Command::new(&binary);
+        cmd.args(args);
+        cmd.env("OPENCODE_CONFIG_CONTENT", &settle_config);
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::null());
+        cmd.kill_on_drop(true);
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(die_with_parent);
+        }
+        cmd.spawn()
+    }
+    .map_err(|e| tracing::warn!(session, error = %e, "not settling: cannot start a private OpenCode server"))
+    .ok()?;
     let mut stdout = child.stdout.take()?;
     let password = tokio::time::timeout(Duration::from_secs(15), async {
         use tokio::io::{AsyncBufReadExt, BufReader};
@@ -521,6 +646,7 @@ async fn start_private_server(session: &str) -> Option<PrivateServer> {
         api: CliApi {
             base: format!("http://127.0.0.1:{port}"),
             password,
+            binary: binary.clone(),
         },
     })
 }
@@ -548,6 +674,7 @@ impl PrivateServer {
 struct CliApi {
     base: String,
     password: String,
+    binary: std::path::PathBuf,
 }
 
 impl CliApi {
@@ -557,10 +684,14 @@ impl CliApi {
         params: &[(&str, &str)],
         data: Option<Value>,
     ) -> Result<String, String> {
-        let mut cmd = tokio::process::Command::new("opencode");
+        let mut cmd = tokio::process::Command::new(&self.binary);
         cmd.args(["api", "--server", &self.base, operation])
             .env("OPENCODE_PASSWORD", &self.password)
             .kill_on_drop(true);
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(die_with_parent);
+        }
         for (k, v) in params {
             cmd.args(["--param", &format!("{k}={v}")]);
         }

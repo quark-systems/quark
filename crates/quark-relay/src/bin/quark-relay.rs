@@ -18,6 +18,8 @@
 //! `quark-relay opencode-settle`: settle one of Quark's own ended
 //! workers' OpenCode sessions (JSON on stdin, see
 //! `quark_relay::opencode_settle`).
+//! `quark-relay opencode-settle-cancel`: ask a running settle to stop
+//! cleanly and wait until it has (JSON on stdin, same module).
 //! `quark-relay worktree`: what a task's worktree holds that is not pushed
 //! (JSON on stdin, see `quark_relay::worktree`).
 //! `quark-relay gh-shim <gh arguments>`: a worker's `gh` (see
@@ -32,6 +34,7 @@ const USAGE: &str =
                      quark-relay conversation | quark-relay bob | \
                      quark-relay opencode | quark-relay opencode-session | \
                      quark-relay opencode-settle | \
+                     quark-relay opencode-settle-cancel | \
                      quark-relay worktree | quark-relay version";
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -138,6 +141,19 @@ async fn main() {
             let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
             let answer =
                 quark_relay::opencode_settle::run(&req, db.as_deref(), home.as_deref()).await;
+            println!("{}", serde_json::to_string(&answer).unwrap_or_default());
+        }
+        Some("opencode-settle-cancel") => {
+            let req: quark_relay::opencode_settle::CancelRequest =
+                match serde_json::from_reader(std::io::stdin().lock()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("quark-relay opencode-settle-cancel: {e}");
+                        std::process::exit(2);
+                    }
+                };
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let answer = quark_relay::opencode_settle::cancel(&req, home.as_deref()).await;
             println!("{}", serde_json::to_string(&answer).unwrap_or_default());
         }
         Some("worktree") => {
