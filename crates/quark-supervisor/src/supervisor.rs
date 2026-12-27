@@ -2556,6 +2556,21 @@ impl Supervisor {
     /// Ask the generation's agent to exit, then kill its session, and
     /// record that it ended.
     async fn stop(&self, project: &ProjectId, task: &TaskId, g: &Generation) -> Result<()> {
+        // Interrupt a turn in progress before asking the agent to exit:
+        // a clean end clears OpenCode's suspended mark, a kill mid-turn
+        // leaves it for another server to resume. Settling below is the
+        // backstop when the interrupt did not end the turn.
+        let was_in_turn = g.in_turn;
+        if was_in_turn {
+            if let Some(m) = self.manifests.resolve(&g.harness) {
+                if quark_harness::opencode::is_opencode(m) {
+                    if let Err(e) = self.press_interrupt(&g.session, m).await {
+                        tracing::warn!(session = %g.session.0, error = %e, "interrupting before stop failed");
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
         if let Some(m) = self.manifests.resolve(&g.harness) {
             let mut bytes = m.keys.exit.clone().into_bytes();
             bytes.push(b'\r');
@@ -2595,7 +2610,29 @@ impl Supervisor {
                 screen: None,
             },
         )
-        .await
+        .await?;
+        // A turn cut short by the kill above left its OpenCode session
+        // marked suspended. Settle it on a private server (its own
+        // session only) so a server Quark did not start cannot resume
+        // it. Worker hosts hold their own database: their sessions are
+        // settled by the host's own start, not here.
+        if was_in_turn {
+            if let Some(session) = &g.agent_session {
+                if self
+                    .manifests
+                    .resolve(&g.harness)
+                    .is_some_and(|m| quark_harness::opencode::is_opencode(m))
+                    && self
+                        .worker(project, task)
+                        .map(|w| w.assignment.host.is_none())
+                        .unwrap_or(false)
+                    && !crate::opencode_settle::settle(session).await
+                {
+                    tracing::warn!(%project, %task, session, "could not settle the OpenCode session; it may resume when someone opens OpenCode");
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn session_info(&self, id: &SessionId) -> Option<SessionInfo> {
@@ -2963,6 +3000,34 @@ impl Supervisor {
             match self.sessions.kill(&s.id).await {
                 Ok(()) | Err(CoreError::NotFound(_)) => killed += 1,
                 Err(e) => return Err(e),
+            }
+        }
+        // Sessions of generations that ended before this start (a crash,
+        // a kill, a reboot) may still be marked suspended. Settle Quark's
+        // own recorded ones only, before anyone else opens OpenCode.
+        // A generation still running is left to its supervisor.
+        let mut sessions = BTreeSet::new();
+        for w in self.fleet.all() {
+            if w.assignment.host.is_some() {
+                continue;
+            }
+            if let Some(g) = &w.current {
+                if g.exited.is_some() {
+                    if let Some(session) = &g.agent_session {
+                        if self
+                            .manifests
+                            .resolve(&g.harness)
+                            .is_some_and(|m| quark_harness::opencode::is_opencode(m))
+                        {
+                            sessions.insert(session.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for session in sessions {
+            if !crate::opencode_settle::settle(&session).await {
+                tracing::warn!(%session, "could not settle the OpenCode session at start; it may resume when someone opens OpenCode");
             }
         }
         Ok(killed)

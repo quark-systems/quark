@@ -27,6 +27,7 @@ pub mod events;
 mod fleet;
 pub mod hosts;
 pub mod launch;
+pub mod opencode_settle;
 pub mod prompt;
 pub mod pull_requests;
 mod ready;
