@@ -149,47 +149,13 @@ pub fn session_state(db: &Path, id: &str) -> SessionState {
     if !db.exists() {
         return SessionState::Absent;
     }
-    if !db.is_file() {
-        return SessionState::Unknown;
-    }
-    use rusqlite::{params, Connection, OpenFlags};
-    let run = |immutable: bool| -> Result<bool, rusqlite::Error> {
-        let uri = format!(
-            "file:{}?{}",
-            percent_encode(db),
-            if immutable { "immutable=1" } else { "mode=ro" }
-        );
-        let con = Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-        )?;
-        con.busy_timeout(std::time::Duration::from_secs(2))?;
+    match read_only(db, |con| {
         let mut stmt = con.prepare("SELECT 1 FROM session_v2 WHERE id = ?1 LIMIT 1")?;
-        let found = stmt.exists(params![id])?;
-        drop(stmt);
-        Ok(found)
-    };
-    match run(false) {
+        stmt.exists(rusqlite::params![id])
+    }) {
         Ok(true) => SessionState::Present,
         Ok(false) => SessionState::Absent,
-        Err(_) => {
-            let wal = db.with_file_name(format!(
-                "{}-wal",
-                db.file_name().unwrap_or_default().to_string_lossy()
-            ));
-            // As in `quark_transcript::bob_db::read_only`: without the WAL
-            // file a read-only open would have to create `-shm`, and the
-            // main file already holds every committed page.
-            if !wal.exists() && is_wal(db) {
-                match run(true) {
-                    Ok(true) => SessionState::Present,
-                    Ok(false) => SessionState::Absent,
-                    Err(_) => SessionState::Unknown,
-                }
-            } else {
-                SessionState::Unknown
-            }
-        }
+        Err(_) => SessionState::Unknown,
     }
 }
 
@@ -266,6 +232,40 @@ pub fn session_provider(db: &Path, id: &str) -> Option<String> {
         })
 }
 
+/// The last claim time of `id` (`session_v2.time_busy`, moved when a
+/// server claims the session, including when another server resumes
+/// it), or `None` when it is not there or unreadable.
+pub fn session_claim_ms(db: &Path, id: &str) -> Option<i64> {
+    read_only(db, |con| {
+        let mut stmt = con.prepare("SELECT time_busy FROM session_v2 WHERE id = ?1")?;
+        Ok(stmt
+            .query_row(rusqlite::params![id], |row| row.get::<_, Option<i64>>(0))
+            .ok()
+            .flatten())
+    })
+    .ok()
+    .flatten()
+}
+
+/// The `(providerID, id)` of `id`'s model, or `None` when it is not
+/// there or unreadable.
+pub fn session_model(db: &Path, id: &str) -> Option<(String, String)> {
+    let model = read_only(db, |con| {
+        let mut stmt = con.prepare("SELECT model FROM session_v2 WHERE id = ?1")?;
+        Ok(stmt
+            .query_row(rusqlite::params![id], |row| row.get::<_, Option<String>>(0))
+            .ok()
+            .flatten())
+    })
+    .ok()
+    .flatten()?;
+    let value = serde_json::from_str::<serde_json::Value>(&model).ok()?;
+    Some((
+        value.get("providerID")?.as_str()?.to_string(),
+        value.get("id")?.as_str()?.to_string(),
+    ))
+}
+
 /// What a session's rows look like at one moment, for telling a live
 /// session (its rows change) from a stopped one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,7 +303,7 @@ fn read_only<T>(
     db: &Path,
     f: impl Fn(&rusqlite::Connection) -> Result<T, rusqlite::Error>,
 ) -> Result<T, rusqlite::Error> {
-    if !well_formed_session_id_for_db(db) {
+    if !db_is_readable_file(db) {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let open = |immutable: bool| -> Result<rusqlite::Connection, rusqlite::Error> {
@@ -335,7 +335,7 @@ fn read_only<T>(
     }
 }
 
-fn well_formed_session_id_for_db(db: &Path) -> bool {
+fn db_is_readable_file(db: &Path) -> bool {
     db.exists() && db.is_file()
 }
 

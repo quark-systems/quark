@@ -23,6 +23,7 @@ page lists every merged pull request.
 ## 0.5.0-beta.4
 
 
+
 ### Added
 
 - A pull request whose automatic merge is waiting now says so in the PR list and on its page, with what waits and since when.

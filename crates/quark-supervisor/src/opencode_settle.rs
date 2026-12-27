@@ -16,7 +16,7 @@
 //! not touched.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -36,10 +36,65 @@ pub fn dead_provider_config(providers: &[String]) -> String {
             json!({"settings": {"baseURL": "http://127.0.0.1:1/v1", "apiKey": "quark-settle"}}),
         );
     }
+    // A dummy provider that exists only in this configuration, for
+    // sessions whose own provider cannot be blocked by an override
+    // (built-in providers): the settle run switches to it, then back.
+    map.insert(
+        DUMMY_PROVIDER.into(),
+        json!({"name": "Quark settle", "package": "@ai-sdk/openai-compatible",
+               "settings": {"baseURL": "http://127.0.0.1:1/v1", "apiKey": "quark-settle"},
+               "models": {"dummy": {"name": "dummy", "limit": {"context": 1000, "output": 100}}}}),
+    );
     // No plugins and no MCP servers in the private server: the settle
     // run needs neither, and a plugin or server from the person's
     // configuration must not act in it.
     json!({"providers": map, "plugin": [], "mcp": {"servers": {}}}).to_string()
+}
+
+/// The settle-only dummy provider, switched to and back from.
+pub const DUMMY_PROVIDER: &str = "quark-settle";
+pub const DUMMY_MODEL: &str = "dummy";
+
+/// This machine's last boot, in epoch milliseconds, from `/proc/stat`.
+pub fn boot_ms() -> Option<i64> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    for line in stat.lines() {
+        if let Some(rest) = line.strip_prefix("btime ") {
+            return rest.trim().parse::<i64>().ok().map(|s| s * 1000);
+        }
+    }
+    None
+}
+
+/// Whether the last claim (`time_busy`) is safe to settle: it falls
+/// inside a run of Quark's own that has ended (`claim_deadline`), or
+/// before this machine last booted. A later claim was made by another
+/// server after Quark's run ended, so settling would start a second
+/// run beside it. With no recorded end, only a pre-boot claim is
+/// safe: the safe side.
+pub fn claim_is_safe(
+    claim_ms: Option<i64>,
+    claim_deadline: Option<SystemTime>,
+    boot: Option<i64>,
+) -> bool {
+    let Some(claim) = claim_ms else {
+        return false;
+    };
+    if let Some(boot) = boot {
+        if claim < boot {
+            return true;
+        }
+    }
+    match claim_deadline {
+        Some(deadline) => {
+            let deadline_ms = deadline
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(i64::MAX);
+            claim <= deadline_ms
+        }
+        None => false,
+    }
 }
 
 /// What a settle attempt ended in.
@@ -62,19 +117,6 @@ pub fn should_settle(
     provider_blockable: bool,
 ) -> bool {
     mark == quark_harness::opencode::SuspendedMark::Marked && !live_changed && provider_blockable
-}
-
-/// The provider ids in `opencode models` output (`provider/model` lines).
-pub fn provider_ids(models: &str) -> Vec<String> {
-    let mut out: BTreeSet<String> = BTreeSet::new();
-    for line in models.lines() {
-        if let Some((provider, _)) = line.trim().split_once('/') {
-            if !provider.is_empty() {
-                out.insert(provider.to_string());
-            }
-        }
-    }
-    out.into_iter().collect()
 }
 
 /// The server password from a `serve` process's first lines.
@@ -101,6 +143,8 @@ pub trait SettleApi: Send + Sync {
     async fn running(&self, session: &str) -> Result<bool, String>;
     /// Interrupt the session's running execution.
     async fn interrupt(&self, session: &str) -> Result<(), String>;
+    /// Switch the session's model, for the settle run only.
+    async fn switch_model(&self, session: &str, provider: &str, model: &str) -> Result<(), String>;
 }
 
 /// Settle `session`: cancel its background jobs quietly, start it with a
@@ -122,7 +166,10 @@ pub async fn settle_with_wait(api: &dyn SettleApi, session: &str, wait: Duration
     if api.synthetic(session).await.is_err() {
         return false;
     }
-    let deadline = tokio::time::Instant::now() + wait;
+    // A run that fails at once (dead provider) can end before a poll
+    // sees it; the caller judges by the mark afterwards, so only
+    // wait briefly for the run to appear before giving up.
+    let deadline = tokio::time::Instant::now() + wait.min(Duration::from_secs(2));
     while tokio::time::Instant::now() < deadline {
         match api.running(session).await {
             Ok(true) => {
@@ -213,7 +260,11 @@ fn free_port() -> Option<u16> {
 /// its suspended mark in the database at `db`. Never starts
 /// `--service`, and never names any session but `session`. The whole
 /// settle is bounded, and the server is killed on every exit path.
-pub async fn settle(db: &std::path::Path, session: &str) -> SettleOutcome {
+pub async fn settle(
+    db: &std::path::Path,
+    session: &str,
+    claim_deadline: Option<SystemTime>,
+) -> SettleOutcome {
     let mark = quark_harness::opencode::suspended_mark(db, session);
     if mark == quark_harness::opencode::SuspendedMark::Unmarked {
         return SettleOutcome::Skipped;
@@ -222,7 +273,20 @@ pub async fn settle(db: &std::path::Path, session: &str) -> SettleOutcome {
         tracing::warn!(session, "not settling: cannot read the suspended mark");
         return SettleOutcome::Failed;
     }
-    let dir = quark_harness::opencode::session_directory(db, session);
+    // Who made the last claim? A claim after Quark's own run ended
+    // (or after boot, when no end was recorded) was made by another
+    // server, so settling would start a second run beside it.
+    if !claim_is_safe(
+        quark_harness::opencode::session_claim_ms(db, session),
+        claim_deadline,
+        boot_ms(),
+    ) {
+        tracing::info!(
+            session,
+            "not settling: the last claim was made after Quark's run ended"
+        );
+        return SettleOutcome::Skipped;
+    }
     if session_is_live(db, session).await {
         tracing::info!(
             session,
@@ -230,22 +294,20 @@ pub async fn settle(db: &std::path::Path, session: &str) -> SettleOutcome {
         );
         return SettleOutcome::Skipped;
     }
-    let Some(providers) = discover_providers(dir.as_deref()).await else {
+    let dir = quark_harness::opencode::session_directory(db, session);
+    // The folder is often gone (worktree returned or reused). Then
+    // discover from the person's configuration only; a provider only
+    // a project folder defined cannot be blocked, and the dummy
+    // switch below covers the rest.
+    let discover_dir = dir.as_deref().filter(|d| d.is_dir());
+    let Some(providers) = discover_providers(discover_dir).await else {
         tracing::warn!(session, "not settling: cannot list OpenCode providers");
         return SettleOutcome::Failed;
     };
-    // Only a provider from a loaded configuration can be blocked by
-    // the override. A built-in provider's endpoint is not in
-    // `settings`, so it cannot be blocked for sure.
-    let blockable = quark_harness::opencode::session_provider(db, session)
-        .is_some_and(|provider| providers.contains(&provider));
-    if !should_settle(mark, false, blockable) {
-        tracing::warn!(
-            session,
-            "not settling: its provider cannot be blocked for sure"
-        );
-        return SettleOutcome::Skipped;
-    }
+    let original = quark_harness::opencode::session_model(db, session);
+    let overrideable = original
+        .as_ref()
+        .is_some_and(|(provider, _)| providers.contains(provider));
     let Some(port) = free_port() else {
         return SettleOutcome::Failed;
     };
@@ -258,12 +320,6 @@ pub async fn settle(db: &std::path::Path, session: &str) -> SettleOutcome {
             "127.0.0.1",
         ])
         .env("OPENCODE_CONFIG_CONTENT", dead_provider_config(&providers))
-        // Second barrier: even a provider the override missed cannot
-        // leave the machine through a proxy.
-        .env("HTTP_PROXY", "http://127.0.0.1:1")
-        .env("HTTPS_PROXY", "http://127.0.0.1:1")
-        .env("ALL_PROXY", "http://127.0.0.1:1")
-        .env("NO_PROXY", "127.0.0.1,localhost")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
@@ -301,14 +357,31 @@ pub async fn settle(db: &std::path::Path, session: &str) -> SettleOutcome {
         base: format!("http://127.0.0.1:{port}"),
         password,
     };
-    let ran = tokio::time::timeout(Duration::from_secs(90), settle_with(&api, session))
+    // A provider the override cannot block (built-in) is switched to
+    // the settle-only dummy for the run, then back, whatever happens.
+    let use_dummy = !overrideable;
+    if use_dummy
+        && api
+            .switch_model(session, DUMMY_PROVIDER, DUMMY_MODEL)
+            .await
+            .is_err()
+    {
+        let _ = child.kill().await;
+        return SettleOutcome::Failed;
+    }
+    let _ran = tokio::time::timeout(Duration::from_secs(90), settle_with(&api, session))
         .await
         .unwrap_or(false);
+    if use_dummy {
+        if let Some((provider, model)) = &original {
+            let _ = api.switch_model(session, provider, model).await;
+        }
+    }
     let _ = child.kill().await;
-    // Settled only when the mark is clear afterwards.
-    if ran
-        && quark_harness::opencode::suspended_mark(db, session)
-            == quark_harness::opencode::SuspendedMark::Unmarked
+    // Settled only when the mark is clear afterwards, whether or not
+    // a poll caught the run.
+    if quark_harness::opencode::suspended_mark(db, session)
+        == quark_harness::opencode::SuspendedMark::Unmarked
     {
         SettleOutcome::Settled
     } else {
@@ -408,6 +481,16 @@ impl SettleApi for CliApi {
             .await
             .map(|_| ())
     }
+
+    async fn switch_model(&self, session: &str, provider: &str, model: &str) -> Result<(), String> {
+        self.call(
+            "session.switchModel",
+            &[("sessionID", session)],
+            Some(json!({"model": {"providerID": provider, "id": model}})),
+        )
+        .await
+        .map(|_| ())
+    }
 }
 
 #[cfg(test)]
@@ -468,6 +551,18 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("interrupt:{session}"));
+            Ok(())
+        }
+        async fn switch_model(
+            &self,
+            session: &str,
+            provider: &str,
+            model: &str,
+        ) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("switch:{session}:{provider}/{model}"));
             Ok(())
         }
     }
@@ -533,6 +628,21 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_after_quarks_run_ended_is_another_servers() {
+        let boot = Some(1_000);
+        let ended = SystemTime::UNIX_EPOCH + Duration::from_millis(2_000);
+        // Claimed inside Quark's run: safe.
+        assert!(claim_is_safe(Some(1_500), Some(ended), boot));
+        // Claimed after Quark's run ended: another server.
+        assert!(!claim_is_safe(Some(2_500), Some(ended), boot));
+        // Before boot: Quark's run died with the machine.
+        assert!(claim_is_safe(Some(500), None, boot));
+        // After boot with no recorded end: the safe side is no.
+        assert!(!claim_is_safe(Some(1_500), None, boot));
+        assert!(!claim_is_safe(None, Some(ended), boot));
+    }
+
+    #[test]
     fn only_a_marked_idle_blockable_session_is_settled() {
         use quark_harness::opencode::SuspendedMark::*;
         assert!(should_settle(Marked, false, true));
@@ -568,15 +678,6 @@ mod tests {
             cfg["providers"]["genesis"]["settings"]["baseURL"],
             "http://127.0.0.1:1/v1"
         );
-    }
-
-    #[test]
-    fn providers_come_from_models_output() {
-        assert_eq!(
-            provider_ids("fake/test\ngenesis/glimmer\nopencode/big-pickle\n\nbad-line\n"),
-            ["fake", "genesis", "opencode"]
-        );
-        assert!(provider_ids("").is_empty());
     }
 
     #[test]

@@ -11,7 +11,10 @@ use async_trait::async_trait;
 use common::{eventually, Env};
 use quark_core::{ProjectId, SessionBackend, TaskId};
 use quark_sessions::pty::PtySupervisor;
-use quark_supervisor::{opencode_settle::SettleOutcome, Conversations, OpencodeSettle, Supervisor};
+use quark_supervisor::{
+    opencode_settle::SettleOutcome, Conversations, HostPlace, OpencodeSettle, Supervisor,
+    WorkerHosts, WorkerUrls,
+};
 
 struct AlwaysConversations;
 
@@ -42,7 +45,11 @@ struct RecordingSettle(Arc<Mutex<Vec<String>>>);
 
 #[async_trait]
 impl OpencodeSettle for RecordingSettle {
-    async fn settle(&self, session: &str) -> SettleOutcome {
+    async fn settle(
+        &self,
+        session: &str,
+        _deadline: Option<std::time::SystemTime>,
+    ) -> SettleOutcome {
         self.0.lock().unwrap().push(session.to_string());
         SettleOutcome::Settled
     }
@@ -179,7 +186,151 @@ async fn a_live_session_is_never_queued() {
     let (p, t) = ids("t1");
     sup.spawn(oc_request(&env, "t1")).await.unwrap();
     let session = agent_session(&sup, &p, &t);
-    sup.queue_settle(&session);
+    sup.queue_settle(&session, Some(std::time::SystemTime::now()));
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(calls.lock().unwrap().is_empty(), "live session queued");
+}
+
+#[tokio::test]
+async fn a_resumed_worker_is_not_settled_when_the_supervisor_restarts() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env
+        .supervisor_with(pty.clone(), config)
+        .await
+        .with_conversations(Arc::new(AlwaysConversations))
+        .with_settle(Arc::new(RecordingSettle(calls.clone())));
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    // Wake it in the same conversation, then restart the supervisor
+    // while it is alive: the older Launched events must not queue it.
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    eventually("woken", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_none()
+    })
+    .await;
+    assert_eq!(agent_session(&sup, &p, &t), session);
+    // Parking settled it once, as it should. Restarting while it is
+    // live must not settle it again.
+    let before = calls.lock().unwrap().len();
+    drop(sup);
+    let sup2 = env
+        .supervisor_with(pty, env.config())
+        .await
+        .with_settle(Arc::new(RecordingSettle(calls.clone())));
+    sup2.recover().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        before,
+        "a live resumed worker was settled again: {:?}",
+        calls.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_queued_settle_is_cancelled_by_a_resume() {
+    let env = Env::new();
+    let (sup, calls) = settle_sup(&env).await;
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.queue_settle(&session, Some(std::time::SystemTime::now()));
+    sup.wait_or_cancel_settle(&session).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+/// A host whose files live on this machine, for the host test.
+struct LocalHost {
+    root: std::path::PathBuf,
+}
+
+#[async_trait]
+impl HostPlace for LocalHost {
+    fn state_dir(&self) -> std::path::PathBuf {
+        self.root.clone()
+    }
+    fn worker_urls(&self) -> WorkerUrls {
+        WorkerUrls {
+            base: "http://127.0.0.1:1".into(),
+        }
+    }
+    async fn write_private(&self, path: &std::path::Path, bytes: &[u8]) -> quark_core::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, bytes).unwrap();
+        Ok(())
+    }
+    async fn read_from(
+        &self,
+        path: &std::path::Path,
+        offset: u64,
+    ) -> quark_core::Result<(u64, Vec<u8>)> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok((offset, bytes[offset as usize..].to_vec())),
+            Err(_) => Ok((offset, vec![])),
+        }
+    }
+    async fn remove(&self, path: &std::path::Path) -> quark_core::Result<()> {
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+    async fn prepare(
+        &self,
+        _manifest: &quark_core::harness::HarnessManifest,
+        _folder: &std::path::Path,
+        _env: &std::collections::BTreeMap<String, String>,
+    ) -> quark_core::Result<Option<bool>> {
+        Ok(None)
+    }
+}
+
+struct OneHost {
+    place: Arc<LocalHost>,
+}
+
+#[async_trait]
+impl WorkerHosts for OneHost {
+    async fn ready(&self, _host: &quark_core::HostId) -> quark_core::Result<Arc<dyn HostPlace>> {
+        Ok(self.place.clone())
+    }
+    fn connected(&self, _host: &quark_core::HostId) -> Option<Arc<dyn HostPlace>> {
+        Some(self.place.clone())
+    }
+    fn wake(&self, _host: &quark_core::HostId) {}
+}
+
+#[tokio::test]
+async fn a_worker_host_session_is_not_queued() {
+    let env = Env::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_hosts(Arc::new(OneHost {
+            place: Arc::new(LocalHost {
+                root: env.dir.path().join("host"),
+            }),
+        }))
+        .with_settle(Arc::new(RecordingSettle(calls.clone())));
+    let (p, t) = ids("t1");
+    let mut req = oc_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    sup.spawn(req).await.unwrap();
+    sup.cancel(&p, &t).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(calls.lock().unwrap().is_empty(), "host session queued");
 }
