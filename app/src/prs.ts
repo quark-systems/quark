@@ -108,19 +108,30 @@ export function mergeWaitText(pr: PullRequest): string | null {
   return w.text;
 }
 
-/** When the wait began, in the reader's own time: a duration for a recent wait, a clock time otherwise (with the date when it was not today). A refusal is never a duration: it has been true since a clock time. */
+/** When the wait began, relative: "Waiting for 12 min", "Waiting for 3 hr", "Waiting for 2 days". A refusal is not a wait, so it reads as an age: "5 min ago". The exact time goes on hover (see mergeWaitExactSince). */
 export function mergeWaitSinceLabel(pr: PullRequest): string | null {
   const since = pr.merge_wait?.since;
   if (!since) return null;
   const t = Date.parse(since);
   if (!Number.isFinite(t)) return null;
   const mins = Math.max(0, Math.round((Date.now() - t) / 60000));
-  if (mins < 60 && pr.merge_wait?.kind !== "refused") return `Waiting for ${mins} min`;
+  const age = mins < 60
+    ? `${mins} min`
+    : Math.floor(mins / 60) < 24
+      ? `${Math.floor(mins / 60)} hr`
+      : `${Math.floor(mins / 1440)} day${Math.floor(mins / 1440) === 1 ? "" : "s"}`;
+  return pr.merge_wait?.kind === "refused" ? `${age} ago` : `Waiting for ${age}`;
+}
+
+/** The exact start time of the wait, for hover: always a clock time with the date. */
+export function mergeWaitExactSince(pr: PullRequest): string | null {
+  const since = pr.merge_wait?.since;
+  if (!since) return null;
+  const t = Date.parse(since);
+  if (!Number.isFinite(t)) return null;
   const d = new Date(t);
   const clock = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-  const now = new Date();
-  const today = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
-  return today ? `Since ${clock}` : `Since ${clock}, ${d.getDate()} ${d.toLocaleString("en-GB", { month: "short" })}`;
+  return `Since ${clock}, ${d.getDate()} ${d.toLocaleString("en-GB", { month: "short" })} ${d.getFullYear()}`;
 }
 
 function roundReason(r: ReviewRound, pr: PullRequest): string {

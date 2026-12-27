@@ -199,6 +199,12 @@ pub struct StatusMark {
     pub identity: String,
     /// Byte just past the line (or, at delivery, the file's length).
     pub len: u64,
+    /// How many times the file was cut in place (its length fell below the
+    /// reader's cursor) before this line or mark. A line from a later epoch
+    /// was written after the cut, so it is not at or below an older mark
+    /// merely because it is short.
+    #[serde(default)]
+    pub epoch: u64,
 }
 
 /// Payload of a worker event.

@@ -1750,6 +1750,7 @@ impl Supervisor {
             extra_env: &env,
             inherited: &inherited,
             config_unknown,
+            on_host: place.is_some(),
             agent_session: agent_session.as_deref(),
             urls: urls.as_ref().or(self.config.worker_urls.as_ref()),
             token: Some(&token),
@@ -3648,18 +3649,49 @@ impl Supervisor {
         host: Option<HostId>,
     ) -> Option<quark_core::worker::StatusMark> {
         match host {
-            None => self
-                .watches
-                .lock()
-                .unwrap()
-                .get(key)
-                .filter(|w| w.generation == g.id)
-                .map(|w| w.status.mark())
-                .unwrap_or(None),
-            Some(h) => match self.hosts.as_ref().and_then(|w| w.connected(&h)) {
-                Some(place) => place.file_mark(&g.status_file()).await.ok().flatten(),
-                None => None,
-            },
+            None => {
+                let mut watches = self.watches.lock().unwrap();
+                watches
+                    .get_mut(key)
+                    .filter(|w| w.generation == g.id)
+                    .and_then(|w| w.status.mark())
+            }
+            Some(h) => {
+                let place = self.hosts.as_ref().and_then(|w| w.connected(&h))?;
+                let mut mark = place.file_mark(&g.status_file()).await.ok().flatten()?;
+                // The host's mark carries no epoch of its own: base it
+                // on the reader's, or lines from a file cut and polled
+                // earlier look newer than the mark. A file shorter
+                // than the cursor was cut before this mark: adopt it.
+                // A file shorter than the cursor was cut before this
+                // mark: adopt it through the reader, which counts a
+                // cut only once. Otherwise the mark takes the
+                // reader's epoch as it stands.
+                let cut = self
+                    .watches
+                    .lock()
+                    .unwrap()
+                    .get(key)
+                    .filter(|w| w.generation == g.id)
+                    .map(|w| mark.len < w.status.offset())
+                    .unwrap_or(false);
+                if cut {
+                    let mut watches = self.watches.lock().unwrap();
+                    if let Some(w) = watches.get_mut(key).filter(|w| w.generation == g.id) {
+                        mark.epoch = w.status.adopt_cut(mark.len);
+                    }
+                } else {
+                    mark.epoch = self
+                        .watches
+                        .lock()
+                        .unwrap()
+                        .get(key)
+                        .filter(|w| w.generation == g.id)
+                        .map(|w| w.status.epoch())
+                        .unwrap_or(0);
+                }
+                Some(mark)
+            }
         }
     }
 

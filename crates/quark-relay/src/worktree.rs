@@ -6,8 +6,10 @@
 //! The request names only the task's worktree and, for the merge hold, a
 //! head to compare by content: never a git argument, never a second path.
 //! The answer is read-only and time-bounded (each git call, and the whole
-//! command in the caller), and only a linked worktree root is checked, so
-//! a caller cannot point it at an arbitrary directory. An older relay
+//! command in the caller), and only a checkout root a task may hold work
+//! in is checked: a linked worktree, or a standalone clone as a worker
+//! host's task directory is. So a caller cannot point it at an arbitrary
+//! directory. An older relay
 //! does not know the command and prints usage, which the caller reads as
 //! "not asked", not as "nothing there".
 
@@ -43,8 +45,9 @@ pub struct Answer {
     /// What the worktree holds past the request's head, when one was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_work: Option<LocalWork>,
-    /// Why the check could not be made at all (not a linked worktree, a
-    /// malformed head). The caller must not read this as "nothing there".
+    /// Why the check could not be made at all (not a checkout root a task
+    /// may hold work in, a malformed head). The caller must not read this
+    /// as "nothing there".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -60,7 +63,7 @@ pub async fn run(req: &Request) -> Answer {
             };
         }
     }
-    if let Err(e) = checks::assert_linked_worktree(&req.worktree).await {
+    if let Err(e) = checks::assert_task_checkout(&req.worktree).await {
         return Answer {
             error: Some(e.to_string()),
             ..Default::default()
@@ -144,6 +147,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answers_for_a_standalone_clone_as_on_a_worker_host() {
+        let (dir, _wt) = feat_repo();
+        let clone = dir.path().join("clone");
+        sh(
+            dir.path(),
+            &format!("git clone -q {} {}", dir.path().display(), clone.display()),
+        );
+        // The clone's HEAD is the base; a commit there is unpushed.
+        sh(
+            &clone,
+            "printf c > c.txt && git add . && git -c user.email=t@example.com -c user.name=T commit -qm 'clone work'",
+        );
+        let got = run(&Request {
+            worktree: clone,
+            head_sha: None,
+            query: LocalWorkQuery::default(),
+        })
+        .await;
+        assert!(got.error.is_none(), "{got:?}");
+        assert_eq!(got.unpushed_commits, Some(1), "{got:?}");
+    }
+
+    #[tokio::test]
     async fn answers_with_a_query_for_a_rebased_old_head() {
         let (dir, wt) = feat_repo();
         let old = String::from_utf8_lossy(
@@ -185,10 +211,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_primary_checkout_or_a_bad_head_is_an_error_not_zero() {
+    async fn a_subdirectory_or_a_bad_head_is_an_error_not_zero() {
         let (dir, _wt) = feat_repo();
+        // A subdirectory of a checkout is not a checkout root, even
+        // though its primary checkout is (a standalone clone answers).
         let got = run(&Request {
-            worktree: dir.path().to_path_buf(),
+            worktree: dir.path().join("base.txt"),
             head_sha: None,
             query: LocalWorkQuery::default(),
         })

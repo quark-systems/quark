@@ -407,6 +407,7 @@ mod tests {
             extra_env: &none,
             inherited: &Default::default(),
             config_unknown: false,
+            on_host: false,
             agent_session: None,
             urls: Some(&urls),
             token: Some("test-token"),

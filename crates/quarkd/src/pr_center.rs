@@ -93,6 +93,9 @@ pub struct PrCenter {
     forge: Arc<dyn Forge>,
     /// Standing approval's tries, by `(pull request id, head sha)`.
     attempted: Mutex<HashMap<(String, String), Attempt>>,
+    /// A last-try wait a temporary hold overwrote, by `(pull request id,
+    /// head sha)`, restored when the hold clears so the reason survives.
+    preserved_waits: Mutex<HashMap<(String, String), crate::store::MergeWaitRow>>,
     /// [`RETRY_AFTER`], unless set otherwise.
     retry_after: Duration,
     /// `(pull request id, head sha, problem)` its worker was told of.
@@ -186,6 +189,7 @@ impl PrCenter {
             engine,
             forge,
             attempted: Mutex::default(),
+            preserved_waits: Mutex::default(),
             retry_after: RETRY_AFTER,
             flagged: Mutex::default(),
             mentioned_uncommitted: Mutex::default(),
@@ -898,8 +902,21 @@ impl PrCenter {
     }
 
     async fn standing_approval(&self) {
+        // While GitHub is limiting, the syncs above fail and mark these
+        // pull requests with a sync error: use the display-only list that
+        // includes them, so the rate-limit wait is shown (and existing
+        // waits are not swept) instead of the ready list that excludes
+        // them. Nothing merges on this pass either way.
+        let limiting = (self.limiting)().is_some();
         let store = self.store.clone();
-        let ready = match tokio::task::spawn_blocking(move || store.standing_approval_ready()).await
+        let ready = match tokio::task::spawn_blocking(move || {
+            if limiting {
+                store.standing_approval_waiting()
+            } else {
+                store.standing_approval_ready()
+            }
+        })
+        .await
         {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
@@ -942,14 +959,11 @@ impl PrCenter {
                 // request would not be tried now anyway, and the
                 // reason shows again, with its old start, once the
                 // limit lifts.
-                if matches!(
-                    self.current_wait_kind(&pr.id).await,
-                    Some(MergeWaitKind::Refused)
-                        | Some(MergeWaitKind::MainFailing)
-                        | Some(MergeWaitKind::GithubUnavailable)
-                        | Some(MergeWaitKind::BroughtUpToDate)
-                        | Some(MergeWaitKind::MergeError)
-                ) {
+                if self
+                    .current_wait_kind(&pr.id)
+                    .await
+                    .is_some_and(is_last_try)
+                {
                     continue;
                 }
                 self.set_wait(
@@ -1009,6 +1023,8 @@ impl PrCenter {
                 );
                 (tries, main_failing)
             };
+            // A new try supersedes any last-try reason a hold preserved.
+            self.preserved_waits.lock().unwrap().remove(&key);
             // A repeat of a head refused only because its base branch
             // was failing asks only how the base stands, and runs the
             // merge only when the base is no longer failing or a person
@@ -1261,6 +1277,53 @@ impl PrCenter {
         }
     }
 
+    /// Keep a last-try wait a hold is about to overwrite, whole, so it
+    /// can be restored as it was when the hold clears. A wait already
+    /// showing is left alone, so a kept reason is not replaced by the
+    /// hold's.
+    async fn preserve_last_try(&self, id: &str, head: Option<&str>) {
+        let Some(head) = head else { return };
+        let Some(row) = self.merge_wait_row(id).await else {
+            return;
+        };
+        if is_last_try(row.kind) {
+            self.preserved_waits
+                .lock()
+                .unwrap()
+                .insert((id.to_string(), head.to_string()), row);
+        }
+    }
+
+    async fn restore_preserved(&self, id: &str, head: Option<&str>) {
+        let Some(head) = head else { return };
+        let Some(row) = self
+            .preserved_waits
+            .lock()
+            .unwrap()
+            .remove(&(id.to_string(), head.to_string()))
+        else {
+            return;
+        };
+        let store = self.store.clone();
+        let id = id.to_string();
+        let id_for_log = id.clone();
+        if let Err(e) =
+            tokio::task::spawn_blocking(move || store.restore_merge_wait(&id, &row)).await
+        {
+            tracing::warn!(pr = %id_for_log, error = %e, "last-try wait not restored");
+        }
+    }
+
+    async fn merge_wait_row(&self, id: &str) -> Option<crate::store::MergeWaitRow> {
+        let store = self.store.clone();
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || store.merge_wait_row(&id))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+    }
+
     /// Whether `owner`'s automatic merge may go ahead: nothing holds it.
     /// A hold that has lasted [`Self::hold_report_after`] is reported to
     /// the coordinator once; the merge still waits. A check that cannot
@@ -1277,7 +1340,10 @@ impl PrCenter {
         if found.blocking.is_empty() && !found.host_unasked {
             // Only a hold wait goes: a last-try wait stays until a
             // merge, a new head, or a later try that ends differently.
+            // One a hold overwrote is restored here; its head has not
+            // been tried again (the attempt record still says so).
             self.clear_hold_wait(&pr.id).await;
+            self.restore_preserved(&pr.id, pr.head_sha.as_deref()).await;
             // Messages the worker can no longer answer do not hold, but
             // the coordinator hears of them once per head.
             if !found.unanswerable.is_empty() {
@@ -1303,6 +1369,7 @@ impl PrCenter {
                 return true;
             }
             let text = "The worker host could not be asked whether the worker has unpushed commits. Quark will ask again, or you can merge by hand.";
+            self.preserve_last_try(&pr.id, pr.head_sha.as_deref()).await;
             let Some((wait, reported)) = self
                 .set_wait(
                     &pr.id,
@@ -1350,6 +1417,7 @@ impl PrCenter {
             return true;
         }
         let (kind, text) = hold_wait(&found);
+        self.preserve_last_try(&pr.id, pr.head_sha.as_deref()).await;
         let Some((wait, reported)) = self
             .set_wait(&pr.id, pr.head_sha.as_deref(), None, kind, &text, None)
             .await
@@ -1960,6 +2028,22 @@ fn automatic_message(text: &str, url: &str) -> bool {
         || text.contains("of Quark's review loop failed on your pull request")
         || text.contains(&format!("requested changes on your pull request {url}"))
         || text.contains(&format!("commented on your pull request {url}"))
+}
+
+/// Whether `kind` is a last-try reason: what the last attempt ended
+/// with, worth keeping through a temporary hold or a rate limit.
+/// Hold kinds, rate limits and cooldowns are not last-try reasons:
+/// a rate limit's time may already have passed by the time a hold
+/// clears, and a cooldown's too.
+fn is_last_try(kind: MergeWaitKind) -> bool {
+    matches!(
+        kind,
+        MergeWaitKind::Refused
+            | MergeWaitKind::MainFailing
+            | MergeWaitKind::GithubUnavailable
+            | MergeWaitKind::BroughtUpToDate
+            | MergeWaitKind::MergeError
+    )
 }
 
 /// The wait to show for a hold found by `merge_holds`, in plain
@@ -2989,6 +3073,28 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(hold_wait(&found).0, MergeWaitKind::CheckUnknown);
+    }
+
+    #[test]
+    fn only_last_try_kinds_are_kept_through_a_hold() {
+        for kind in [
+            MergeWaitKind::Refused,
+            MergeWaitKind::MainFailing,
+            MergeWaitKind::GithubUnavailable,
+            MergeWaitKind::BroughtUpToDate,
+            MergeWaitKind::MergeError,
+        ] {
+            assert!(is_last_try(kind), "{kind:?}");
+        }
+        for kind in [
+            MergeWaitKind::UnansweredMessage,
+            MergeWaitKind::UnpushedCommits,
+            MergeWaitKind::CheckUnknown,
+            MergeWaitKind::HostUnasked,
+            MergeWaitKind::RateLimited,
+        ] {
+            assert!(!is_last_try(kind), "{kind:?}");
+        }
     }
 
     #[test]

@@ -3955,6 +3955,71 @@ async fn a_refusal_other_than_a_failing_base_is_not_tried_again() {
 }
 
 #[tokio::test]
+async fn a_refusal_survives_a_temporary_hold_and_shows_again() {
+    let h = approved().await;
+    h.engine.refuse_merges_with_cause(Some((
+        "refused for good",
+        false,
+        quark_verify::RefusalCause::Refused,
+    )));
+    h.center.refresh().await;
+    let since = merge_wait_of(&h).await.unwrap()["since"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // A temporary hold overwrites the refusal while it lasts.
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Please look again.",
+            TaskMessageStatus::Delivered,
+        )],
+    );
+    h.center.refresh().await;
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "unanswered_message"
+    );
+    // The hold clears: the refusal comes back instead of vanishing,
+    // and the head is not tried again.
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Please look again.",
+            TaskMessageStatus::Answered,
+        )],
+    );
+    h.center.refresh().await;
+    let wait = merge_wait_of(&h).await.unwrap();
+    assert_eq!(wait["kind"], "refused");
+    // Restored as it was: the age counts from the original refusal.
+    assert_eq!(wait["since"], since);
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn a_rate_limit_is_shown_for_a_pull_request_whose_sync_failed() {
+    let h = approved().await;
+    let limited = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO)
+        .limiting_until(Some(std::time::Instant::now() + Duration::from_secs(60)));
+    // First pass syncs the pull request in without merging (limited).
+    limited.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 0);
+    h.forge.set_rate_limited(URL, true);
+    limited.refresh().await;
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "rate_limited",
+        "a failed sync must not hide the rate-limit wait"
+    );
+    assert_eq!(h.engine.merge_attempts(), 0);
+}
+
+#[tokio::test]
 async fn two_pull_requests_waiting_on_a_failing_base_merge_one_after_another() {
     const SECOND: &str = "https://github.com/quark-systems/quark/pull/17";
     let h = harness().await;

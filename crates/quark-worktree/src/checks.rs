@@ -298,6 +298,33 @@ fn timed_text(out: Option<std::process::Output>) -> Option<String> {
     out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
+/// `path` is a checkout root a task may hold work in: a linked worktree
+/// root, or a standalone clone (a primary checkout of its own repository,
+/// as a worker host's task directory is). Not a subdirectory, and not a
+/// tangled linked worktree. The relay's worktree question is answered
+/// only for these, so a caller cannot point it at an arbitrary directory.
+pub async fn assert_task_checkout(path: &Path) -> Result<()> {
+    let dir = canonical(path).await?;
+    let c = checkout(&dir).await?;
+    if c.top != dir {
+        return Err(CoreError::Refused(format!(
+            "{} is a subdirectory of {}, not a checkout root",
+            path.display(),
+            c.top.display()
+        )));
+    }
+    if c.is_primary() {
+        return Ok(());
+    }
+    if c.git_dir.parent() != Some(c.common_dir.join("worktrees").as_path()) {
+        return Err(CoreError::Refused(format!(
+            "{} is not a linked worktree root",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// `path` is a linked worktree root, not a primary checkout, a subdirectory
 /// or another checkout's git dir: the only kind of checkout a task's work
 /// may be checked in. The relay's worktree question is answered only for
@@ -1357,6 +1384,17 @@ mod tests {
         assert_eq!(unpushed_commits_in(&wt, Some(&repo)).await, Some(1));
         assert!(assert_linked_worktree(&wt).await.is_ok());
         assert!(assert_linked_worktree(&repo).await.is_err());
+        // A standalone clone is a task checkout too, though not a linked
+        // worktree; a subdirectory of one is not.
+        assert!(assert_task_checkout(&wt).await.is_ok());
+        assert!(assert_task_checkout(&repo).await.is_ok());
+        let clone = dir.path().join("clone");
+        sh(
+            dir.path(),
+            &format!("git clone -q {} {}", repo.display(), clone.display()),
+        );
+        assert!(assert_task_checkout(&clone).await.is_ok());
+        assert!(assert_task_checkout(&clone.join("base.txt")).await.is_err());
     }
 
     #[tokio::test]

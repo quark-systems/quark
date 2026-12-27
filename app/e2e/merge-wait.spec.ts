@@ -57,8 +57,9 @@ test("a refusal is not called a wait, in the row or on the page", async ({ page 
   await expect(wait).toBeVisible();
   await expect(wait).toContainText("Quark can't merge this by itself");
   await expect(wait).toContainText("The check CI / rust failed");
-  await expect(wait).toContainText("Since");
+  await expect(wait).toContainText("min ago");
   await expect(wait).not.toContainText("Waiting for");
+  await expect(wait).toHaveAttribute("title", /Since \d\d:\d\d/);
   await row.click();
   await expect(page).toHaveURL(/#\/pr\/pr-1$/);
   const note = page.getByTestId("pr-merge-wait-note");
