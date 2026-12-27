@@ -157,7 +157,7 @@ mod tests {
         // The clone's HEAD is the base; a commit there is unpushed.
         sh(
             &clone,
-            "printf c > c.txt && git add . && git commit -qm 'clone work'",
+            "printf c > c.txt && git add . && git -c user.email=t@example.com -c user.name=T commit -qm 'clone work'",
         );
         let got = run(&Request {
             worktree: clone,
