@@ -2092,7 +2092,7 @@ checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quark-apns"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "quark-auth"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2123,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "quark-backends"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2137,7 +2137,7 @@ dependencies = [
 
 [[package]]
 name = "quark-build"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -2145,7 +2145,7 @@ dependencies = [
 
 [[package]]
 name = "quark-client"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "base64 0.22.1",
  "core-foundation 0.10.1",
@@ -2164,7 +2164,7 @@ dependencies = [
 
 [[package]]
 name = "quark-control"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2200,7 +2200,7 @@ dependencies = [
 
 [[package]]
 name = "quark-coordinator"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "async-trait",
  "quark-core",
@@ -2219,7 +2219,7 @@ dependencies = [
 
 [[package]]
 name = "quark-core"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "async-trait",
  "quark-systems",
@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "quark-dispatch"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2257,7 +2257,7 @@ dependencies = [
 
 [[package]]
 name = "quark-eventlog"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "async-trait",
  "quark-core",
@@ -2273,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "quark-gh"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "rustix",
  "serde",
@@ -2287,7 +2287,7 @@ dependencies = [
 
 [[package]]
 name = "quark-harness"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2304,7 +2304,7 @@ dependencies = [
 
 [[package]]
 name = "quark-hosts"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "async-trait",
  "quark-core",
@@ -2319,7 +2319,7 @@ dependencies = [
 
 [[package]]
 name = "quark-isolation"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "async-trait",
  "quark-core",
@@ -2329,7 +2329,7 @@ dependencies = [
 
 [[package]]
 name = "quark-persona"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "async-trait",
  "quark-core",
@@ -2341,7 +2341,7 @@ dependencies = [
 
 [[package]]
 name = "quark-redact"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "regex",
  "serde_json",
@@ -2351,7 +2351,7 @@ dependencies = [
 
 [[package]]
 name = "quark-relay"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2375,7 +2375,7 @@ dependencies = [
 
 [[package]]
 name = "quark-runtime"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "async-trait",
  "quark-core",
@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "quark-sessions"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2406,7 +2406,7 @@ dependencies = [
 
 [[package]]
 name = "quark-supervisor"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "async-trait",
  "quark-core",
@@ -2428,7 +2428,7 @@ dependencies = [
 
 [[package]]
 name = "quark-systems"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -2437,7 +2437,7 @@ dependencies = [
 
 [[package]]
 name = "quark-telemetry"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "axum",
  "quark-redact",
@@ -2455,7 +2455,7 @@ dependencies = [
 
 [[package]]
 name = "quark-transcript"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "quark-systems",
  "rusqlite",
@@ -2467,7 +2467,7 @@ dependencies = [
 
 [[package]]
 name = "quark-triggers"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "async-trait",
  "quark-core",
@@ -2483,7 +2483,7 @@ dependencies = [
 
 [[package]]
 name = "quark-verify"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "async-trait",
  "libc",
@@ -2502,7 +2502,7 @@ dependencies = [
 
 [[package]]
 name = "quark-worker"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -2519,7 +2519,7 @@ dependencies = [
 
 [[package]]
 name = "quark-worktree"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "async-trait",
  "getrandom 0.3.4",
@@ -2539,7 +2539,7 @@ dependencies = [
 
 [[package]]
 name = "quarkd"
-version = "0.5.0-beta.3"
+version = "0.5.0-beta.4"
 dependencies = [
  "anyhow",
  "async-trait",
