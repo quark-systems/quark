@@ -558,6 +558,75 @@ async fn a_held_session_is_not_queued_until_its_run_ends() {
     .await;
 }
 
+/// A settle that notices the cancel but takes 2 seconds to stop,
+/// so a short wait times out while it is still active.
+struct SlowToStopSettle(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl OpencodeSettle for SlowToStopSettle {
+    async fn settle(
+        &self,
+        session: &str,
+        _deadline: Option<std::time::SystemTime>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> SettleOutcome {
+        self.0.lock().unwrap().push(format!("started:{session}"));
+        while !cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        self.0.lock().unwrap().push(format!("stopped:{session}"));
+        SettleOutcome::Cancelled
+    }
+}
+
+#[tokio::test]
+async fn a_settle_wait_timeout_releases_the_hold() {
+    let env = Env::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_settle(Arc::new(SlowToStopSettle(calls.clone())));
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.cancel(&p, &t).await.unwrap();
+    eventually("settle running", async || {
+        calls
+            .lock()
+            .unwrap()
+            .contains(&format!("started:{session}"))
+    })
+    .await;
+    // The settle does not stop within 300ms: the wait errors, and
+    // the hold it put on the session must not leak.
+    assert!(sup
+        .wait_or_cancel_settle_within(&session, std::time::Duration::from_millis(300))
+        .await
+        .is_err());
+    eventually("settle stopped", async || {
+        calls
+            .lock()
+            .unwrap()
+            .contains(&format!("stopped:{session}"))
+    })
+    .await;
+    // Queued again after the run: it starts, which only happens if
+    // the timed-out wait released the hold.
+    sup.queue_settle(&session, Some(std::time::SystemTime::now()));
+    eventually("settle queued again", async || {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| **c == format!("started:{session}"))
+            .count()
+            == 2
+    })
+    .await;
+}
+
 type DeadlineCalls = Arc<Mutex<Vec<(String, Option<std::time::SystemTime>)>>>;
 
 struct DeadlineFake {

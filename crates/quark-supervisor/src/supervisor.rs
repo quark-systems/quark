@@ -946,6 +946,19 @@ impl Supervisor {
     /// Err when the settle did not stop in time: the caller must not
     /// resume the session beside it.
     pub async fn wait_or_cancel_settle(&self, session: &str) -> Result<()> {
+        self.wait_or_cancel_settle_within(session, Duration::from_secs(60))
+            .await
+    }
+
+    /// As [`Self::wait_or_cancel_settle`], with a shorter bound for
+    /// tests. On timeout the hold is released before returning Err:
+    /// the settle may still be running, but leaving the session held
+    /// would keep it from ever being settled again.
+    pub async fn wait_or_cancel_settle_within(
+        &self,
+        session: &str,
+        within: Duration,
+    ) -> Result<()> {
         {
             let mut inner = self.settle_state.inner.lock().unwrap();
             inner.pending.retain(|e| e.session != session);
@@ -958,7 +971,7 @@ impl Supervisor {
                 }
             }
         }
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + within;
         while Instant::now() < deadline {
             if self
                 .settle_state
@@ -973,6 +986,9 @@ impl Supervisor {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        // The resume is refused, so no guard will release the hold:
+        // release it here, or the session is never settled again.
+        release_held(&self.settle_state, session);
         Err(CoreError::Backend(format!(
             "settling {session} did not stop in time; refusing to resume beside it"
         )))
@@ -1672,12 +1688,15 @@ impl Supervisor {
         let mut held_guard = None;
         if resume {
             if let Some(session) = &carried {
-                self.wait_or_cancel_settle(session).await?;
+                // The guard comes first: if the wait times out and
+                // the `?` returns, dropping it releases the hold
+                // `wait_or_cancel_settle` put on the session.
                 held_guard = Some(HeldGuard {
                     state: self.settle_state.clone(),
                     session: session.clone(),
                     armed: true,
                 });
+                self.wait_or_cancel_settle(session).await?;
             }
         }
         if resume && manifest.launch.session_id.is_some() && carried.is_none() {

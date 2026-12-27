@@ -284,6 +284,44 @@ fn free_port() -> Option<u16> {
         .map(|a| a.port())
 }
 
+/// What a remembered original model (from a switch back that did
+/// not complete) means for the session's current model.
+enum RememberedAction {
+    /// Still on the dummy model: only switch the remembered model
+    /// back, on a fresh server.
+    RestoreOnly,
+    /// On another model: the session was resumed, so drop the
+    /// remembered one and settle normally.
+    DropAndContinue,
+    /// Current model unreadable: keep the remembered one and retry.
+    Retry,
+}
+
+fn remembered_action(current: Option<&quark_harness::opencode::SessionModel>) -> RememberedAction {
+    match current {
+        Some(model) if model.provider == DUMMY_PROVIDER => RememberedAction::RestoreOnly,
+        Some(_) => RememberedAction::DropAndContinue,
+        None => RememberedAction::Retry,
+    }
+}
+
+/// Switch `session` back to `original` on a fresh private bare
+/// server, and verify the database shows the original afterwards.
+/// A fresh server resumes nothing, so the switch is safe however
+/// the previous server's run ended.
+async fn restore_model(
+    db: &std::path::Path,
+    session: &str,
+    original: &quark_harness::opencode::SessionModel,
+) -> bool {
+    let Some(mut fresh) = start_private_server(session).await else {
+        return false;
+    };
+    let switched = fresh.switch_model(session, original).await.is_ok();
+    fresh.kill().await;
+    switched && quark_harness::opencode::session_model(db, session).as_ref() == Some(original)
+}
+
 /// Settle one OpenCode session on a private bare server, decided by
 /// its suspended mark in the database at `db`. Never starts
 /// `--service`, and never names any session but `session`. The whole
@@ -297,6 +335,36 @@ pub async fn settle(
     claim_deadline: Option<SystemTime>,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> SettleOutcome {
+    // A previous attempt switched the model to the dummy provider
+    // but did not switch it back. Its mark may already be clear, so
+    // the mark check below must not run first: the session would be
+    // skipped and left on the dummy model for good.
+    let remembered = originals().lock().unwrap().get(session).cloned();
+    if let Some(original) = remembered {
+        let current = quark_harness::opencode::session_model(db, session);
+        match remembered_action(current.as_ref()) {
+            RememberedAction::RestoreOnly => {
+                if restore_model(db, session, &original).await {
+                    originals().lock().unwrap().remove(session);
+                    return SettleOutcome::Settled;
+                }
+                // Still on the dummy model and the switch back
+                // failed again: keep the remembered original and
+                // retry, rather than reading the dummy model back.
+                return SettleOutcome::Failed;
+            }
+            RememberedAction::DropAndContinue => {
+                // Resumed on its own model: the remembered one is
+                // stale, and an old model must never be put back.
+                originals().lock().unwrap().remove(session);
+            }
+            RememberedAction::Retry => {
+                // The current model cannot be read: keep the
+                // remembered original and retry rather than guess.
+                return SettleOutcome::Failed;
+            }
+        }
+    }
     let mark = quark_harness::opencode::suspended_mark(db, session);
     if mark == quark_harness::opencode::SuspendedMark::Unmarked {
         return SettleOutcome::Skipped;
@@ -367,15 +435,7 @@ pub async fn settle(
     // switch back there is safe however the run ended.
     let _ = api.interrupt(session).await;
     api.kill().await;
-    let restored = match start_private_server(session).await {
-        Some(mut fresh) => {
-            let switched = fresh.switch_model(session, &original).await.is_ok();
-            fresh.kill().await;
-            switched
-                && quark_harness::opencode::session_model(db, session).as_ref() == Some(&original)
-        }
-        None => false,
-    };
+    let restored = restore_model(db, session, &original).await;
     if !restored {
         // Keep the original for a retry: the session may still be on
         // the dummy model, and reading it back as "original" would
@@ -748,6 +808,36 @@ mod tests {
         // even though it is later than the deadline.
         assert!(claim_accepted(Some(2_500), Some(ended), boot, Some(2_500)));
         assert!(!claim_accepted(Some(2_500), Some(ended), boot, Some(1_500)));
+    }
+
+    #[test]
+    fn a_remembered_original_on_the_dummy_model_is_restored_only() {
+        let dummy = quark_harness::opencode::SessionModel {
+            provider: DUMMY_PROVIDER.into(),
+            id: DUMMY_MODEL.into(),
+            variant: None,
+        };
+        assert!(matches!(
+            remembered_action(Some(&dummy)),
+            RememberedAction::RestoreOnly
+        ));
+    }
+
+    #[test]
+    fn a_remembered_original_on_another_model_is_dropped() {
+        // Resumed on its own model: an old remembered model must
+        // never be put back later.
+        let resumed = quark_harness::opencode::SessionModel {
+            provider: "fake".into(),
+            id: "test".into(),
+            variant: None,
+        };
+        assert!(matches!(
+            remembered_action(Some(&resumed)),
+            RememberedAction::DropAndContinue
+        ));
+        // Unreadable: keep the remembered one and retry.
+        assert!(matches!(remembered_action(None), RememberedAction::Retry));
     }
 
     #[test]
