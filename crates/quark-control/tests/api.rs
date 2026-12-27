@@ -40,6 +40,7 @@ impl IdentityProvider for FakeIdp {
         format!("https://idp.test/authorize?state={state}&redirect_uri={callback}")
     }
     async fn identify(&self, code: &str, _callback: &str) -> anyhow::Result<Identity> {
+        anyhow::ensure!(code != "refused", "GitHub answered 403 Forbidden");
         let (subject, login) = code.split_once(':').expect("subject:login");
         Ok(Identity {
             subject: subject.into(),
@@ -1291,6 +1292,37 @@ async fn browse(
         location,
         String::from_utf8_lossy(&bytes).into_owned(),
     )
+}
+
+#[tokio::test]
+async fn a_refused_sign_in_gives_a_browser_a_page_and_an_app_an_error() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let (_, _, loc, _) = browse(&r, "/auth/web/start", &[]).await;
+    let state = query(&loc.unwrap(), "state").unwrap();
+    let callback = format!("/v1/auth/github/callback?code=refused&state={state}");
+    let (_, _, back, _) = browse(&r, &callback, &[]).await;
+    assert_eq!(back.unwrap(), format!("{URL}/auth/web/done?error=idp"));
+    let (s, _, _, body) = browse(&r, "/auth/web/done?error=idp", &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        body.contains("GitHub didn't confirm your account")
+            && body.contains("Continue with GitHub"),
+        "{body}"
+    );
+
+    let start = format!(
+        "/v1/auth/github/start?redirect_port=4999&code_challenge={}",
+        "a".repeat(43)
+    );
+    let (_, _, loc, _) = browse(&r, &start, &[]).await;
+    let state = query(&loc.unwrap(), "state").unwrap();
+    let callback = format!("/v1/auth/github/callback?code=refused&state={state}");
+    let (s, _, _, body) = browse(&r, &callback, &[]).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    assert!(body.contains("the identity provider refused the sign-in"));
 }
 
 #[tokio::test]

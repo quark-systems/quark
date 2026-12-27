@@ -574,18 +574,23 @@ async fn auth_callback(
         back.query_pairs_mut().append_pair("error", "access_denied");
         return Ok(Redirect::to(back.as_str()));
     };
-    let who = app
-        .idp
-        .identify(&code, &callback_url(&app))
-        .await
-        .map_err(|e| {
+    let who = match app.idp.identify(&code, &callback_url(&app)).await {
+        Ok(who) => who,
+        Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "identity provider refused sign-in");
-            ApiError::new(
+            // A browser gets a page to try again from. The apps only wait for a
+            // code, so their browser tab says what happened.
+            if login.redirect_uri == crate::web::done_url(&app) {
+                back.query_pairs_mut().append_pair("error", "idp");
+                return Ok(Redirect::to(back.as_str()));
+            }
+            return Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "idp",
                 "the identity provider refused the sign-in",
-            )
-        })?;
+            ));
+        }
+    };
     // An allowlisted Quark Cloud keeps out everyone it doesn't know, before
     // they get an account.
     if !crate::sign_in::may_sign_in(&app, app.idp.name(), &who.subject, who.login.as_deref())
