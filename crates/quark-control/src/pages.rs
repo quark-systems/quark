@@ -254,6 +254,20 @@ pub fn sign_in_unfinished() -> Html<String> {
     )
 }
 
+/// GitHub sent the person back, but then wouldn't say who they are.
+pub fn sign_in_refused() -> Html<String> {
+    page(
+        "Sign-in didn't finish",
+        &format!(
+            r#"{MARK}<span class="pill failed">Sign-in didn't finish</span>
+<h2>GitHub didn't confirm your account</h2>
+<p class="muted">Nothing was changed. Try again. If it keeps happening, ask someone who runs this Quark Cloud to look at its log, which has GitHub's reason.</p>
+{}"#,
+            continue_with_github()
+        ),
+    )
+}
+
 /// GitHub signed the person in, but this Quark Cloud doesn't know them.
 pub fn invite_only() -> Html<String> {
     page(
