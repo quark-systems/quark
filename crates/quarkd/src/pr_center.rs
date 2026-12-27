@@ -472,9 +472,9 @@ impl PrCenter {
         }
     }
 
-    /// Whether the coordinator was told this pull request's leftovers
-    /// could not be told about. In the store, so a restart does not
-    /// look at them again.
+    /// Whether this pull request's leftovers are settled: made, given up
+    /// as unknowable, or its task was cancelled. In the store, so a
+    /// restart does not look at them again.
     async fn leftovers_unknown_told(&self, pr_id: &str) -> bool {
         let store = self.store.clone();
         let id = pr_id.to_string();
@@ -484,8 +484,8 @@ impl PrCenter {
         }
     }
 
-    /// Records that the coordinator was told this pull request's
-    /// leftovers could not be told about.
+    /// Records that this pull request's leftovers are settled, never to
+    /// be looked at again.
     async fn mark_leftovers_unknown_told(&self, pr_id: &str) {
         let store = self.store.clone();
         let id = pr_id.to_string();
@@ -1934,8 +1934,8 @@ impl PrCenter {
                                 let reason = format!(
                                     "{} landed but whether anything was left could not be told \
                                      because its worker host could not be asked after waiting; \
-                                     letting the task finish. Check the worktree by hand if it \
-                                     matters.",
+                                     letting the task finish. If the host comes back with \
+                                     commits that were never pushed, Quark keeps that worktree.",
                                     owner.pull_request.url
                                 );
                                 match self
@@ -1957,6 +1957,10 @@ impl PrCenter {
                                     .insert(id.clone());
                             }
                         }
+                        // The host may stay away for good: asking it
+                        // again after the clearing would find the same
+                        // leftovers, and tell them again, every pass.
+                        give_up = true;
                     }
                     LeftoversState::Unknown => {
                         // Nothing can be told, ever again, once the
@@ -1995,13 +1999,18 @@ impl PrCenter {
                                 .lock()
                                 .unwrap()
                                 .insert(id.clone());
-                            // Durably: a restart must not report again
-                            // or look at the leftovers again.
-                            self.mark_leftovers_unknown_told(&id).await;
                             give_up = true;
                         }
                     }
                 }
+            }
+            // Durably, and before the clearing: the leftovers are not
+            // looked at again, in this pass or after a restart. Looking
+            // again would record and tell the same ones each pass while
+            // the check cannot be made. Made ones are looked at once
+            // more when a pull request still open lands.
+            if give_up || cancelled || !self.has_open_sibling(&owner).await {
+                self.mark_leftovers_unknown_told(&id).await;
             }
             let store = self.store.clone();
             let pid = id.clone();

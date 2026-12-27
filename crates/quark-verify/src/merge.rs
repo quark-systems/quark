@@ -1045,6 +1045,38 @@ impl GuardedMerge {
         Ok(())
     }
 
+    /// As [`Self::record_merge_held`], for a pull request that merged with
+    /// work left. One record per reason, however often it is reported, so
+    /// a repeat with nothing new in it does not wake the coordinator.
+    pub async fn record_merge_left(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        pull_request: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let mut event = NewEvent::typed(
+            self.host.clone(),
+            project.clone(),
+            Some(task.clone()),
+            kinds::MERGE_HELD,
+            &MergeHeld {
+                pull_request: pull_request.to_string(),
+                reason: reason.to_string(),
+            },
+        )?;
+        event.id = EventId(uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_URL,
+            format!(
+                "quark-verify/merge-left\0{}\0{}\0{pull_request}\0{reason}",
+                project.0, task.0
+            )
+            .as_bytes(),
+        ));
+        self.log.append(event).await?;
+        Ok(())
+    }
+
     /// Record that `closed.pull_request`'s base was abandoned, which wakes
     /// the coordinator. Quark does not retarget it: the branch still holds
     /// the closed pull request's commits.
@@ -1805,6 +1837,27 @@ mod tests {
         assert!(r.merge.all_closed(&[stray]).await.unwrap());
         let unread = "https://github.com/acme/app/pull/3".to_string();
         assert!(r.merge.all_closed(&[unread]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_same_work_left_by_a_merge_is_recorded_once() {
+        let r = Repo::new();
+        let (project, task) = (ProjectId::new("p"), TaskId::new("t"));
+        for reason in ["1 left: a", "1 left: a", "1 left: b", "1 left: a"] {
+            r.merge
+                .record_merge_left(&project, &task, URL, reason)
+                .await
+                .unwrap();
+        }
+        let held = r
+            .log
+            .read(Seq::ZERO, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind.0 == kinds::MERGE_HELD)
+            .count();
+        assert_eq!(held, 2);
     }
 
     #[tokio::test]
