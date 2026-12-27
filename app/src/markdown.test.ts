@@ -18,8 +18,8 @@ test("text between comments, and unterminated comments, show escaped", () => {
   expect(renderMarkdown("<!-- a --> trailing")).toContain("trailing");
 });
 
-test("a long run of comment markers finishes quickly", () => {
-  const input = "<!--" + "--><!--".repeat(28) + "x";
+test("many comments in one block", () => {
+  const input = "<!--" + "--><!--".repeat(32) + "x";
   const start = performance.now();
   const html = renderMarkdown(input);
   expect(performance.now() - start).toBeLessThan(1000);
