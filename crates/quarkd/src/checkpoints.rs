@@ -47,22 +47,26 @@ pub fn wip_ref(task: &TaskId) -> String {
 }
 
 /// `$1` the worktree, `$2` the task, `$3` [`KEPT_REFS`], `$4` [`WENT_BACK`].
-/// Prints `pushed <sha>`, `same`, `none`, `missing` or `behind`, after
+/// Prints `pushed <sha>`, `same`, `none`, `missing`, or for a worktree that
+/// went back `behind` (as last checkpointed) or `alone` (not so), after
 /// `kept <sha>` when origin had a checkpoint this worktree doesn't know.
 const SCRIPT: &str = r#"set -e
 [ -d "$1" ] || { echo missing; exit 0; }
 cd "$1"
 git rev-parse -q --verify HEAD >/dev/null || { echo none; exit 0; }
 git remote get-url origin >/dev/null 2>&1 || { echo none; exit 0; }
-[ ! -f "$(git rev-parse --git-dir)/$4" ] || { echo behind; exit 0; }
+back=
+[ ! -f "$(git rev-parse --git-dir)/$4" ] || back=1
 ref="refs/quark/wip/$2"
 mine="refs/quark/wip-pushed/$2"
 tree=$(quark_tree)
 head=$(git rev-parse HEAD)
 if [ "$(git rev-parse -q --verify "$mine^{tree}" 2>/dev/null)" = "$tree" ] &&
    [ "$(git rev-parse -q --verify "$mine^1" 2>/dev/null)" = "$head" ]; then
+  [ -z "$back" ] || { echo behind; exit 0; }
   echo same; exit 0
 fi
+[ -z "$back" ] || { echo alone; exit 0; }
 c=$(quark_commit "$tree" "$2")
 last=$(git rev-parse -q --verify "$mine" 2>/dev/null || true)
 if ! said=$(git push -q --no-verify --force-with-lease="$ref:$last" origin "$c:$ref" 2>&1); then
@@ -96,8 +100,9 @@ pub enum Outcome {
     /// checkpoint on origin stays as it is, for recovery to restore.
     Missing,
     /// The worktree went back to an earlier snapshot with its host and has
-    /// not been brought up to its checkpoint yet.
-    Behind,
+    /// not been brought up to its checkpoint yet. `saved`: it holds nothing
+    /// but what it last checkpointed.
+    Behind { saved: bool },
 }
 
 /// Checkpoint one worktree.
@@ -131,7 +136,8 @@ pub async fn checkpoint(
     Ok(match text.lines().last().unwrap_or("").trim() {
         "same" => Outcome::Same,
         "missing" => Outcome::Missing,
-        "behind" => Outcome::Behind,
+        "behind" => Outcome::Behind { saved: true },
+        "alone" => Outcome::Behind { saved: false },
         _ => match said("pushed") {
             Some(commit) => Outcome::Pushed {
                 commit,
@@ -410,9 +416,10 @@ async fn save_one(
             }
             Ok(true)
         }
-        Ok(o @ (Outcome::Missing | Outcome::Behind)) => {
+        Ok(o @ (Outcome::Missing | Outcome::Behind { .. })) => {
             tracing::info!(host = %host, task = %task, path = %path.display(), outcome = ?o, "the worker's worktree is not up to its checkpoint; it is restored when next taken");
-            Ok(true)
+            // Work in it since its last checkpoint is on the host alone until it is taken again.
+            Ok(o != Outcome::Behind { saved: false })
         }
         Ok(o) => {
             tracing::debug!(host = %host, task = %task, outcome = ?o, "nothing new to checkpoint");
@@ -541,10 +548,18 @@ mod tests {
             "newer"
         );
 
-        // One known to be behind waits to be restored.
+        // One known to be behind waits to be restored. Work of its own in it is on the host alone meanwhile,
+        // so the host is kept for it.
         std::fs::write(wt.join(".git").join(WENT_BACK), "").unwrap();
+        let pushed = git(&origin, &["rev-parse", "refs/quark/wip/t-1"]);
+        let behind = |saved| Outcome::Behind { saved };
+        let host = HostId::from("m1");
+        assert_eq!(checkpoint(&rt, &wt, &task).await.unwrap(), behind(true));
+        assert_eq!(save_one(&rt, &host, &task, wt.clone()).await, Ok(true));
         std::fs::write(wt.join("new.txt"), "x\n").unwrap();
-        assert_eq!(checkpoint(&rt, &wt, &task).await.unwrap(), Outcome::Behind);
+        assert_eq!(checkpoint(&rt, &wt, &task).await.unwrap(), behind(false));
+        assert_eq!(save_one(&rt, &host, &task, wt.clone()).await, Ok(false));
+        assert_eq!(git(&origin, &["rev-parse", "refs/quark/wip/t-1"]), pushed);
         std::fs::remove_file(wt.join(".git").join(WENT_BACK)).unwrap();
 
         // Origin out of reach is an error, and shows as unsaved work until it is back.
