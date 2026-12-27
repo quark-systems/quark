@@ -452,6 +452,11 @@ const REPOS_TTL: Duration = Duration::from_secs(120);
 /// How many repositories are listed at most.
 pub const MAX_REPOSITORIES: usize = 1000;
 
+/// Review-thread pages read for one pull request at most (100 threads
+/// a page): past this the read gives up and keeps what is stored,
+/// rather than holding a merge on a partial answer.
+const MAX_THREAD_PAGES: usize = 10;
+
 /// Parses `gh api --paginate user/repos`: one JSON array per page,
 /// concatenated.
 pub fn parse_gh_repos(out: &[u8]) -> Result<Vec<ForgeRepository>, ForgeError> {
@@ -511,10 +516,16 @@ pub struct GhForge {
     /// When thread resolution was last re-read out of band, by URL.
     last_thread_fetch: std::sync::Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// When a cached pull request was last re-read because a watched
-    /// part (reactions or thread resolution) was missing from it:
-    /// a failed read keeps the part missing, so this throttles the
+    /// part (reactions or thread resolution) was missing from it: a
+    /// failed read keeps the part missing, so this throttles the
     /// retry to at most once every five minutes.
     missing_tried: std::sync::Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// When a reactions re-read after a thumbs-up count moved last
+    /// failed, by URL. Kept apart from `missing_tried`: a failed
+    /// thread-resolution read must not suppress a reactions
+    /// re-read, and a failed reactions read must not suppress a
+    /// thread-resolution retry.
+    reaction_tried: std::sync::Arc<Mutex<HashMap<String, std::time::Instant>>>,
 }
 
 impl Default for GhForge {
@@ -567,6 +578,7 @@ impl GhForge {
             reviewer_watched: Default::default(),
             last_thread_fetch: Default::default(),
             missing_tried: Default::default(),
+            reaction_tried: Default::default(),
         }
     }
 
@@ -694,7 +706,16 @@ impl GhForge {
             // A failed reactions read keeps the comments: a thumbs up only
             // ends a cooldown early, never holds anything up.
             match page(format!("{base}/issues/{}/reactions?per_page=100", r.number)).await {
-                Ok(out) => Some(parse_gh_reactions(&out).unwrap_or_default()),
+                // A parse error is "not read", like a failed request:
+                // an empty list here would replace the stored
+                // reactions with none.
+                Ok(out) => match parse_gh_reactions(&out) {
+                    Ok(reactions) => Some(reactions),
+                    Err(e) => {
+                        tracing::debug!(pr = url, error = %e, "pull request reactions not read");
+                        None
+                    }
+                },
                 Err(e) => {
                     tracing::debug!(pr = url, error = %e, "pull request reactions not read");
                     None
@@ -718,32 +739,53 @@ impl GhForge {
 
     /// Which inline review threads of `r` are resolved, through the
     /// GraphQL API: the REST comment lists carry no resolved state.
-    /// `None` on any failure, which keeps the ones recorded.
+    /// `None` on any failure, which keeps the ones recorded; a page
+    /// that fails after earlier ones is `None` too, not the partial
+    /// answer gathered so far.
     async fn thread_resolution(&self, r: &PrRef, priority: bool) -> Option<Vec<ThreadResolved>> {
         let (owner, repo) = r.repo.split_once('/')?;
-        let query = "query($owner:String!,$repo:String!,$number:Int!){ repository(owner:$owner,name:$repo){ pullRequest(number:$number){ reviewThreads(first:100){ nodes { isResolved comments(first:1){ nodes { id } } } } } } }";
-        let args = [
-            "api",
-            "graphql",
-            "-f",
-            &format!("query={query}"),
-            "-f",
-            &format!("owner={owner}"),
-            "-f",
-            &format!("repo={repo}"),
-            "-F",
-            &format!("number={}", r.number),
-        ];
-        let (out, cut) = if priority {
-            self.run_now(&args).await
-        } else {
-            self.run(&args, 16 * 1024 * 1024).await
+        let query = "query($owner:String!,$repo:String!,$number:Int!,$after:String){ repository(owner:$owner,name:$repo){ pullRequest(number:$number){ reviewThreads(first:100,after:$after){ pageInfo{ hasNextPage endCursor } nodes { isResolved comments(first:1){ nodes { id } } } } } } }";
+        let mut all = Vec::new();
+        let mut after: Option<String> = None;
+        for _ in 0..MAX_THREAD_PAGES {
+            let mut args: Vec<String> = vec![
+                "api".into(),
+                "--hostname".into(),
+                r.host.clone(),
+                "graphql".into(),
+                "-f".into(),
+                format!("query={query}"),
+                "-f".into(),
+                format!("owner={owner}"),
+                "-f".into(),
+                format!("repo={repo}"),
+                "-F".into(),
+                format!("number={}", r.number),
+            ];
+            if let Some(cursor) = &after {
+                args.push("-f".into());
+                args.push(format!("after={cursor}"));
+            }
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (out, cut) = if priority {
+                self.run_now(&arg_refs).await
+            } else {
+                self.run(&arg_refs, 16 * 1024 * 1024).await
+            }
+            .ok()?;
+            if cut {
+                return None;
+            }
+            let (threads, next) = parse_thread_resolution(&out).ok()?;
+            all.extend(threads);
+            match next {
+                Some(cursor) => after = Some(cursor),
+                None => return Some(all),
+            }
         }
-        .ok()?;
-        if cut {
-            return None;
-        }
-        parse_thread_resolution(&out).ok()
+        // More pages than the cap: a partial answer would hold (or
+        // release) a merge on threads never seen.
+        None
     }
 }
 
@@ -912,8 +954,7 @@ pub fn parse_gh_reactions(out: &[u8]) -> Result<Vec<PrReaction>, ForgeError> {
         content: String,
         created_at: Option<String>,
     }
-    let rows: Vec<RestReaction> =
-        serde_json::from_slice(out).map_err(|e| ForgeError::Parse(e.to_string()))?;
+    let rows: Vec<RestReaction> = rest_pages(out)?;
     Ok(rows
         .into_iter()
         .filter_map(|r| {
@@ -943,9 +984,12 @@ fn thumbs_up_count(out: &[u8]) -> Option<u32> {
         .or(Some(0))
 }
 
-/// Parses a `gh api graphql` reviewThreads answer into which threads
-/// are resolved, keyed by the first comment's database id.
-pub fn parse_thread_resolution(out: &[u8]) -> Result<Vec<ThreadResolved>, ForgeError> {
+/// Parses one `gh api graphql` reviewThreads page into which threads
+/// are resolved, keyed by the first comment's node id, and the cursor
+/// for the next page when one follows.
+pub fn parse_thread_resolution(
+    out: &[u8],
+) -> Result<(Vec<ThreadResolved>, Option<String>), ForgeError> {
     #[derive(Deserialize)]
     struct GqlResponse {
         data: GqlData,
@@ -966,8 +1010,17 @@ pub fn parse_thread_resolution(out: &[u8]) -> Result<Vec<ThreadResolved>, ForgeE
         review_threads: GqlThreads,
     }
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct GqlThreads {
         nodes: Vec<GqlThread>,
+        #[serde(default)]
+        page_info: Option<GqlPageInfo>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct GqlPageInfo {
+        has_next_page: bool,
+        end_cursor: Option<String>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -988,25 +1041,37 @@ pub fn parse_thread_resolution(out: &[u8]) -> Result<Vec<ThreadResolved>, ForgeE
     }
     let response: GqlResponse =
         serde_json::from_slice(out).map_err(|e| ForgeError::Parse(e.to_string()))?;
-    let threads = response
+    let (threads, next) = response
         .data
         .repository
         .and_then(|r| r.pull_request)
-        .map(|pr| pr.review_threads.nodes)
-        .unwrap_or_default();
-    Ok(threads
-        .into_iter()
-        .filter_map(|th| {
-            th.comments
-                .nodes
-                .into_iter()
-                .next()
-                .map(|c| ThreadResolved {
-                    thread_id: c.id,
-                    resolved: th.is_resolved,
-                })
+        .map(|pr| {
+            let page_info = pr.review_threads.page_info;
+            let nodes = pr.review_threads.nodes;
+            (
+                nodes,
+                page_info
+                    .filter(|p| p.has_next_page)
+                    .and_then(|p| p.end_cursor),
+            )
         })
-        .collect())
+        .unwrap_or_default();
+    Ok((
+        threads
+            .into_iter()
+            .filter_map(|th| {
+                th.comments
+                    .nodes
+                    .into_iter()
+                    .next()
+                    .map(|c| ThreadResolved {
+                        thread_id: c.id,
+                        resolved: th.is_resolved,
+                    })
+            })
+            .collect(),
+        next,
+    ))
 }
 
 #[test]
@@ -1017,17 +1082,72 @@ fn parses_thread_resolution_in_camel_case() {
     ]}}}}}"#;
     assert_eq!(
         parse_thread_resolution(out).unwrap(),
+        (
+            vec![
+                ThreadResolved {
+                    thread_id: "RC_101".into(),
+                    resolved: true
+                },
+                ThreadResolved {
+                    thread_id: "RC_102".into(),
+                    resolved: false
+                },
+            ],
+            None,
+        )
+    );
+}
+
+#[test]
+fn parses_thread_resolution_next_page_cursor() {
+    // Shape of a real `gh api graphql` page: pageInfo carries the
+    // cursor for the next page of reviewThreads.
+    let out = br#"{"data":{"repository":{"pullRequest":{"reviewThreads":{
+        "pageInfo":{"hasNextPage":true,"endCursor":"CURSOR1"},
+        "nodes":[{"isResolved":true,"comments":{"nodes":[{"id":"PRRC_1"}]}}]
+    }}}}}"#;
+    let (threads, next) = parse_thread_resolution(out).unwrap();
+    assert_eq!(
+        threads,
+        vec![ThreadResolved {
+            thread_id: "PRRC_1".into(),
+            resolved: true
+        }]
+    );
+    assert_eq!(next.as_deref(), Some("CURSOR1"));
+    // The last page has no cursor, even with an endCursor present.
+    let out = br#"{"data":{"repository":{"pullRequest":{"reviewThreads":{
+        "pageInfo":{"hasNextPage":false,"endCursor":"CURSOR1"},
+        "nodes":[]}}}}}
+    "#;
+    assert_eq!(parse_thread_resolution(out).unwrap(), (vec![], None));
+}
+
+#[test]
+fn parses_gh_reactions_across_paginate_pages() {
+    // `gh api --paginate` prints one JSON array per page, concatenated;
+    // the first row is shaped like the real answer for PR 828.
+    let out = br#"[{"id":789669902,"node_id":"REA_lAHOU3yOTs8AAAABs0CqwM4vEWgO",
+        "user":{"login":"chatgpt-codex-connector[bot]","id":199175422},
+        "content":"+1","created_at":"2026-12-27T02:48:01Z"}]
+        [{"id":1,"user":{"login":"matt"},"content":"hooray",
+        "created_at":"2026-12-27T03:00:00Z"}]"#;
+    assert_eq!(
+        parse_gh_reactions(out).unwrap(),
         vec![
-            ThreadResolved {
-                thread_id: "RC_101".into(),
-                resolved: true
+            PrReaction {
+                user: "chatgpt-codex-connector[bot]".into(),
+                content: "+1".into(),
+                created_at: Some("2026-12-27T02:48:01Z".into()),
             },
-            ThreadResolved {
-                thread_id: "RC_102".into(),
-                resolved: false
+            PrReaction {
+                user: "matt".into(),
+                content: "hooray".into(),
+                created_at: Some("2026-12-27T03:00:00Z".into()),
             },
         ]
     );
+    assert!(parse_gh_reactions(b"{").is_err());
 }
 
 impl GhForge {
@@ -1097,7 +1217,24 @@ impl GhForge {
             } else {
                 false
             };
-            if !thumbs_moved && (!missing_watched || !missing_try_due) {
+            // A moved thumbs-up count whose re-read failed (the count
+            // is stored only after a reactions read succeeds) stays
+            // moved: retry that too at most every five minutes, or
+            // every refresh re-reads all the comment lists.
+            // Only a failed read records a try (below, with the
+            // missing parts): recording here would throttle the
+            // next count change too, even after a successful read.
+            let thumbs_try_due = if thumbs_moved {
+                !self
+                    .reaction_tried
+                    .lock()
+                    .unwrap()
+                    .get(url)
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(300))
+            } else {
+                false
+            };
+            if !(thumbs_moved && thumbs_try_due) && (!missing_watched || !missing_try_due) {
                 pr.comments = Some(c);
                 pr.reactions = r;
                 pr.thread_resolved = tr;
@@ -1130,6 +1267,14 @@ impl GhForge {
                     || (self.cooldown_watched.lock().unwrap().contains(url) && tr.is_none())
                 {
                     self.missing_tried
+                        .lock()
+                        .unwrap()
+                        .insert(url.to_string(), Instant::now());
+                }
+                // A failed reactions read throttles only the next
+                // thumbs-up re-read; see `reaction_tried`.
+                if self.reviewer_watched.lock().unwrap().contains(url) && r.is_none() {
+                    self.reaction_tried
                         .lock()
                         .unwrap()
                         .insert(url.to_string(), Instant::now());
@@ -2277,7 +2422,7 @@ mod tests {
             format!(
                 "#!/bin/sh\necho \"$*\" >> {log}\nfor a in \"$@\"; do case \"$a\" in *graphql*|*reactions*) exit 1;; esac; done\ncase \"$1\" in\n\
                  pr) echo '{{\"number\":1,\"title\":\"t\",\"state\":\"OPEN\",\"isDraft\":false,\"author\":{{\"login\":\"a\"}},\"headRefName\":\"f\",\"baseRefName\":\"main\",\"headRefOid\":\"abc\",\"mergeable\":\"MERGEABLE\",\"reviewDecision\":\"\",\"additions\":0,\"deletions\":0,\"changedFiles\":0,\"createdAt\":\"2026-10-02T00:00:00Z\",\"updatedAt\":\"2026-10-02T01:00:00Z\",\"mergedAt\":null,\"closedAt\":null,\"statusCheckRollup\":[],\"reviews\":[],\"reactionGroups\":[]}}';;\n\
-                 api) case \"$5\" in *pulls/1/comments*) echo '[{{\"id\":10,\"node_id\":\"RC_10\",\"user\":{{\"login\":\"rev\"}},\"body\":\"Why?\",\"pull_request_review_id\":100,\"path\":\"src/a.rs\",\"line\":7,\"original_line\":5,\"side\":\"RIGHT\",\"commit_id\":\"abc\",\"created_at\":\"2026-10-02T10:30:00Z\"}}]';; *pulls/1/reviews*) echo '[{{\"id\":100,\"node_id\":\"PRR_100\"}}]';; *) echo '[]';; esac;;\nesac\n",
+                 api) case \"$*\" in *pulls/1/comments*) echo '[{{\"id\":10,\"node_id\":\"RC_10\",\"user\":{{\"login\":\"rev\"}},\"body\":\"Why?\",\"pull_request_review_id\":100,\"path\":\"src/a.rs\",\"line\":7,\"original_line\":5,\"side\":\"RIGHT\",\"commit_id\":\"abc\",\"created_at\":\"2026-10-02T10:30:00Z\"}}]';; *pulls/1/reviews*) echo '[{{\"id\":100,\"node_id\":\"PRR_100\"}}]';; *) echo '[]';; esac;;\nesac\n",
                 log = log.display(),
             ),
         )
@@ -2297,6 +2442,342 @@ mod tests {
         // One comment read only: the failed parts are not retried
         // within the five minutes.
         assert_eq!(lines.iter().filter(|l| l.starts_with("api ")).count(), 5);
+    }
+
+    const PR_JSON: &str = r#"{"number":1,"title":"t","state":"OPEN","isDraft":false,"author":{"login":"a"},"headRefName":"f","baseRefName":"main","headRefOid":"abc","mergeable":"MERGEABLE","reviewDecision":"","additions":0,"deletions":0,"changedFiles":0,"createdAt":"2026-10-02T00:00:00Z","updatedAt":"2026-10-02T01:00:00Z","mergedAt":null,"closedAt":null,"statusCheckRollup":[],"reviews":[],"reactionGroups":[]}"#;
+    const INLINE_JSON: &str = r#"[{"id":10,"node_id":"RC_10","user":{"login":"rev"},"body":"Why?","pull_request_review_id":100,"path":"src/a.rs","line":7,"original_line":5,"side":"RIGHT","commit_id":"abc","created_at":"2026-10-02T10:30:00Z"}]"#;
+    const REVIEWS_JSON: &str = r#"[{"id":100,"node_id":"PRR_100"}]"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn thread_resolution_reads_past_the_first_page() {
+        let _guard = HOLD_TEST.lock().unwrap();
+        quark_gh::reset_holds_for_tests();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = dir.path().join("gh");
+        // Page 1 has a next page; the resolved thread is on page 2,
+        // reached only with its endCursor.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1\" in\n\
+                  pr) echo '{pr}';;\n\
+                  api) for a in \"$@\"; do case \"$a\" in *after=CURSOR1*) echo '{{\"data\":{{\"repository\":{{\"pullRequest\":{{\"reviewThreads\":{{\"pageInfo\":{{\"hasNextPage\":false,\"endCursor\":null}},\"nodes\":[{{\"isResolved\":true,\"comments\":{{\"nodes\":[{{\"id\":\"RC_2\"}}]}}}}]}}}}}}}}}}' ; exit 0;; esac; done\n\
+                  case \"$*\" in\n\
+                    *pulls/1/comments*) echo '{inline}';;\n\
+                    *pulls/1/reviews*) echo '{reviews}';;\n\
+                    *graphql*) echo '{{\"data\":{{\"repository\":{{\"pullRequest\":{{\"reviewThreads\":{{\"pageInfo\":{{\"hasNextPage\":true,\"endCursor\":\"CURSOR1\"}},\"nodes\":[{{\"isResolved\":false,\"comments\":{{\"nodes\":[{{\"id\":\"RC_1\"}}]}}}}]}}}}}}}}}}';;\n\
+                    *) echo '[]';;\n\
+                  esac;;\nesac\n",
+                log = log.display(),
+                pr = PR_JSON,
+                inline = INLINE_JSON,
+                reviews = REVIEWS_JSON,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = GhForge::new(script.display().to_string());
+        let url = "https://github.com/a/b/pull/1";
+        let forge: &dyn Forge = &gh;
+        forge.watch_cooldown(url, true, false);
+        let pr = forge.pull_request(url).await.unwrap();
+        assert_eq!(
+            pr.thread_resolved,
+            Some(vec![
+                ThreadResolved {
+                    thread_id: "RC_1".into(),
+                    resolved: false
+                },
+                ThreadResolved {
+                    thread_id: "RC_2".into(),
+                    resolved: true
+                },
+            ])
+        );
+        assert_eq!(
+            sent(dir.path())
+                .iter()
+                .filter(|l| l.contains("graphql"))
+                .count(),
+            2
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn thread_resolution_failed_later_page_keeps_stored() {
+        let _guard = HOLD_TEST.lock().unwrap();
+        quark_gh::reset_holds_for_tests();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = dir.path().join("gh");
+        // First page succeeds with a next page; the second fails.
+        // A partial answer must not replace what is stored: None.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1\" in\n\
+                  pr) echo '{pr}';;\n\
+                  api) for a in \"$@\"; do case \"$a\" in *after=CURSOR1*) exit 1;; esac; done\n\
+                  case \"$*\" in\n\
+                    *pulls/1/comments*) echo '{inline}';;\n\
+                    *pulls/1/reviews*) echo '{reviews}';;\n\
+                    *graphql*) echo '{{\"data\":{{\"repository\":{{\"pullRequest\":{{\"reviewThreads\":{{\"pageInfo\":{{\"hasNextPage\":true,\"endCursor\":\"CURSOR1\"}},\"nodes\":[{{\"isResolved\":false,\"comments\":{{\"nodes\":[{{\"id\":\"RC_1\"}}]}}}}]}}}}}}}}}}';;\n\
+                    *) echo '[]';;\n\
+                  esac;;\nesac\n",
+                log = log.display(),
+                pr = PR_JSON,
+                inline = INLINE_JSON,
+                reviews = REVIEWS_JSON,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = GhForge::new(script.display().to_string());
+        let url = "https://github.com/a/b/pull/1";
+        let forge: &dyn Forge = &gh;
+        forge.watch_cooldown(url, true, false);
+        assert_eq!(forge.pull_request(url).await.unwrap().thread_resolved, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn thread_resolution_uses_the_pull_requests_host() {
+        let _guard = HOLD_TEST.lock().unwrap();
+        quark_gh::reset_holds_for_tests();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = dir.path().join("gh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1\" in\n\
+                  pr) echo '{pr}';;\n\
+                  api) case \"$*\" in\n\
+                    *pulls/1/comments*) echo '{inline}';;\n\
+                    *pulls/1/reviews*) echo '{reviews}';;\n\
+                    *graphql*) echo '{{\"data\":{{\"repository\":{{\"pullRequest\":{{\"reviewThreads\":{{\"pageInfo\":{{\"hasNextPage\":false,\"endCursor\":null}},\"nodes\":[]}}}}}}}}}}';;\n\
+                    *) echo '[]';;\n\
+                  esac;;\nesac\n",
+                log = log.display(),
+                pr = PR_JSON,
+                inline = INLINE_JSON,
+                reviews = REVIEWS_JSON,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = GhForge::new(script.display().to_string());
+        let url = "https://ghe.example.com/a/b/pull/1";
+        let forge: &dyn Forge = &gh;
+        forge.watch_cooldown(url, true, false);
+        let pr = forge.pull_request(url).await.unwrap();
+        assert_eq!(pr.thread_resolved, Some(vec![]));
+        let lines = sent(dir.path());
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("--hostname ghe.example.com") && l.contains("graphql")),
+            "graphql read must use the pull request's host: {lines:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn reactions_parse_error_is_not_read_not_empty() {
+        let _guard = HOLD_TEST.lock().unwrap();
+        quark_gh::reset_holds_for_tests();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = dir.path().join("gh");
+        // Reactions answer with unparseable output but exit 0.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1\" in\n\
+                  pr) echo '{pr}';;\n\
+                  api) case \"$*\" in *reactions*) echo 'not json';; *) echo '[]';; esac;;\nesac\n",
+                log = log.display(),
+                pr = PR_JSON,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = GhForge::new(script.display().to_string());
+        let url = "https://github.com/a/b/pull/1";
+        let forge: &dyn Forge = &gh;
+        forge.watch_cooldown(url, false, true);
+        assert_eq!(forge.pull_request(url).await.unwrap().reactions, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn failed_reactions_after_thumbs_up_move_are_retried_at_most_every_five_minutes() {
+        let _guard = HOLD_TEST.lock().unwrap();
+        quark_gh::reset_holds_for_tests();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let count = dir.path().join("count");
+        std::fs::write(&count, "0").unwrap();
+        let script = dir.path().join("gh");
+        // `updatedAt` never moves; the thumbs-up count goes 0, 1, 1.
+        // The first reactions read succeeds (storing 0); later ones
+        // fail, so the new count is never stored and the move stays
+        // true: the re-read happens once (second refresh), not on
+        // every refresh.
+        let groups_json = r#"[{"content":"THUMBS_UP","users":{"totalCount":1}}]"#;
+        let json = r#"{"number":1,"title":"t","state":"OPEN","isDraft":false,"author":{"login":"a"},"headRefName":"f","baseRefName":"main","headRefOid":"abc","mergeable":"MERGEABLE","reviewDecision":"","additions":0,"deletions":0,"changedFiles":0,"createdAt":"2026-10-02T00:00:00Z","updatedAt":"2026-10-02T01:00:00Z","mergedAt":null,"closedAt":null,"statusCheckRollup":[],"reviews":[],"reactionGroups":GROUPS}"#;
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1\" in\n\
+                  pr) n=$(cat {count}); n=$((n + 1)); echo $n > {count}; if [ $n -ge 2 ]; then groups='{groups_json}'; else groups='[]'; fi; printf '%s' '{json}' | sed \"s|GROUPS|$groups|\";;\n\
+                  api) for a in \"$@\"; do case \"$a\" in *reactions*) if [ $(cat {count}) -gt 1 ]; then exit 1; fi;; esac; done; echo '[]';;\nesac\n",
+                log = log.display(),
+                count = count.display(),
+                json = json,
+                groups_json = groups_json,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = GhForge::new(script.display().to_string());
+        let url = "https://github.com/a/b/pull/1";
+        let forge: &dyn Forge = &gh;
+        forge.watch_cooldown(url, false, true);
+        assert_eq!(
+            forge.pull_request(url).await.unwrap().reactions,
+            Some(vec![])
+        );
+        for _ in 0..3 {
+            assert_eq!(forge.pull_request(url).await.unwrap().reactions, None);
+        }
+        let lines = sent(dir.path());
+        assert_eq!(lines.iter().filter(|l| l.starts_with("pr ")).count(), 4);
+        // Two comment reads only (first, then the moved count):
+        // 2 x 4 api calls (three lists + the failed reactions read).
+        assert_eq!(lines.iter().filter(|l| l.starts_with("api ")).count(), 8);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn two_thumbs_up_moves_within_five_minutes_both_reread() {
+        let _guard = HOLD_TEST.lock().unwrap();
+        quark_gh::reset_holds_for_tests();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let count = dir.path().join("count");
+        std::fs::write(&count, "0").unwrap();
+        let script = dir.path().join("gh");
+        // `updatedAt` never moves; the thumbs-up count goes 0, 1, 2
+        // and every reactions read succeeds. Each move must re-read,
+        // not only the first: the retry delay follows a failed read.
+        let groups1 = r#"[{"content":"THUMBS_UP","users":{"totalCount":1}}]"#;
+        let groups2 = r#"[{"content":"THUMBS_UP","users":{"totalCount":2}}]"#;
+        let json = r#"{"number":1,"title":"t","state":"OPEN","isDraft":false,"author":{"login":"a"},"headRefName":"f","baseRefName":"main","headRefOid":"abc","mergeable":"MERGEABLE","reviewDecision":"","additions":0,"deletions":0,"changedFiles":0,"createdAt":"2026-10-02T00:00:00Z","updatedAt":"2026-10-02T01:00:00Z","mergedAt":null,"closedAt":null,"statusCheckRollup":[],"reviews":[],"reactionGroups":GROUPS}"#;
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1\" in\n\
+                  pr) n=$(cat {count}); n=$((n + 1)); echo $n > {count}; if [ $n -ge 3 ]; then groups='{groups2}'; elif [ $n -ge 2 ]; then groups='{groups1}'; else groups='[]'; fi; printf '%s' '{json}' | sed \"s|GROUPS|$groups|\";;\n\
+                  api) echo '[]';;\nesac\n",
+                log = log.display(),
+                count = count.display(),
+                json = json,
+                groups1 = groups1,
+                groups2 = groups2,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = GhForge::new(script.display().to_string());
+        let url = "https://github.com/a/b/pull/1";
+        let forge: &dyn Forge = &gh;
+        forge.watch_cooldown(url, false, true);
+        for _ in 0..3 {
+            assert_eq!(
+                forge.pull_request(url).await.unwrap().reactions,
+                Some(vec![])
+            );
+        }
+        // Three comment reads: first, then each moved count.
+        assert_eq!(
+            sent(dir.path())
+                .iter()
+                .filter(|l| l.starts_with("api "))
+                .count(),
+            12
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_failed_thread_read_does_not_throttle_a_thumbs_up_reread() {
+        let _guard = HOLD_TEST.lock().unwrap();
+        quark_gh::reset_holds_for_tests();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let count = dir.path().join("count");
+        std::fs::write(&count, "0").unwrap();
+        let script = dir.path().join("gh");
+        // Both watches on. The GraphQL thread read always fails,
+        // but reactions succeed; the thumbs-up count then moves
+        // 0 to 1 with `updatedAt` unchanged. The thread failure
+        // must not suppress the reactions re-read.
+        let groups1 = r#"[{"content":"THUMBS_UP","users":{"totalCount":1}}]"#;
+        let json = r#"{"number":1,"title":"t","state":"OPEN","isDraft":false,"author":{"login":"a"},"headRefName":"f","baseRefName":"main","headRefOid":"abc","mergeable":"MERGEABLE","reviewDecision":"","additions":0,"deletions":0,"changedFiles":0,"createdAt":"2026-10-02T00:00:00Z","updatedAt":"2026-10-02T01:00:00Z","mergedAt":null,"closedAt":null,"statusCheckRollup":[],"reviews":[],"reactionGroups":GROUPS}"#;
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1\" in\n\
+                  pr) n=$(cat {count}); n=$((n + 1)); echo $n > {count}; if [ $n -ge 2 ]; then groups='{groups1}'; else groups='[]'; fi; printf '%s' '{json}' | sed \"s|GROUPS|$groups|\";;\n\
+                  api) for a in \"$@\"; do case \"$a\" in *graphql*) exit 1;; esac; done; case \"$*\" in *pulls/1/comments*) echo '{inline}';; *pulls/1/reviews*) echo '{reviews}';; *) echo '[]';; esac;;\nesac\n",
+                log = log.display(),
+                count = count.display(),
+                json = json,
+                groups1 = groups1,
+                inline = INLINE_JSON,
+                reviews = REVIEWS_JSON,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gh = GhForge::new(script.display().to_string());
+        let url = "https://github.com/a/b/pull/1";
+        let forge: &dyn Forge = &gh;
+        forge.watch_cooldown(url, true, true);
+        let first = forge.pull_request(url).await.unwrap();
+        assert_eq!(first.reactions, Some(vec![]));
+        assert_eq!(first.thread_resolved, None);
+        let second = forge.pull_request(url).await.unwrap();
+        assert_eq!(second.reactions, Some(vec![]));
+        assert_eq!(second.thread_resolved, None);
+        // Two full reads (3 lists + reactions + the failed GraphQL
+        // read each): the moved count re-read despite the thread
+        // failure on the first read.
+        assert_eq!(
+            sent(dir.path())
+                .iter()
+                .filter(|l| l.starts_with("api "))
+                .count(),
+            10
+        );
     }
 
     #[cfg(unix)]

@@ -16,6 +16,7 @@ page lists every merged pull request.
 
 ### Fixed
 
+- A merge cooldown no longer holds on a resolved review thread past the first page of threads, reads thread resolution from the pull request's own host, keeps the stored reactions when a reactions read cannot be parsed, and does not re-read every comment list on each refresh after a failed reactions read.
 - quarkd no longer logs "reading status file … No such file" every few seconds for each worker on a connected worker host that never wrote a status file.
 - Workers start again on a worker host that is still on an older release than the rest of the runtime, as when its upgrade failed. Every start there failed with "unknown field `fatal_patterns`". OpenCode workers still need the host upgraded.
 - A worker on a worker host now shows whether its work is pushed, as one on this computer does, instead of always looking unasked.
