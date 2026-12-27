@@ -18,6 +18,7 @@ page lists every merged pull request.
 ### Fixed
 
 - When the terminal's code fails to load once, Quark now tries again by itself in browsers built on WebKit too, instead of waiting for you to press Retry. This was checked in WebKit on Linux, not in Safari itself.
+- Simplify how HTML comments in Markdown are recognised, so a long run of comment markers no longer slows rendering down.
 - A merge cooldown no longer holds on a resolved review thread past the first page of threads, reads thread resolution from the pull request's own host, keeps the stored reactions when a reactions read cannot be parsed, and does not re-read every comment list on each refresh after a failed reactions read.
 - quarkd no longer logs "reading status file … No such file" every few seconds for each worker on a connected worker host that never wrote a status file.
 - Workers start again on a worker host that is still on an older release than the rest of the runtime, as when its upgrade failed. Every start there failed with "unknown field `fatal_patterns`". OpenCode workers still need the host upgraded.

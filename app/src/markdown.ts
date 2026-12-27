@@ -49,7 +49,20 @@ export function langForPath(path: string): string | null {
 }
 
 /** Nothing but comments, which pages that read Markdown hide too. */
-const COMMENTS = /^\s*(<!--[\s\S]*?-->\s*)+$/;
+function onlyHtmlComments(text: string): boolean {
+  let i = 0;
+  let found = false;
+  while (i < text.length) {
+    while (i < text.length && /\s/.test(text[i]!)) i++;
+    if (i >= text.length) break;
+    if (!text.startsWith("<!--", i)) return false;
+    const end = text.indexOf("-->", i + 4);
+    if (end === -1) return false;
+    i = end + 3;
+    found = true;
+  }
+  return found;
+}
 
 const md = new Marked({
   gfm: true,
@@ -60,7 +73,7 @@ const md = new Marked({
       return `<pre><code class="hljs">${highlight(text, l)}</code></pre>`;
     },
     // Daemon text is untrusted: render raw HTML as text, and keep only web and mail links.
-    html({ text }) { return COMMENTS.test(text) ? "" : escapeHtml(text); },
+    html({ text }) { return onlyHtmlComments(text) ? "" : escapeHtml(text); },
     link({ href, title, tokens }) {
       const inner = this.parser.parseInline(tokens);
       if (!/^(https?:|mailto:)/i.test(href)) return inner;
