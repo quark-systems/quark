@@ -26,10 +26,12 @@
 use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use crate::{Gate, Gh, Keyring, BUS, NO_BUS};
+use tokio::io::AsyncReadExt as _;
+
+use crate::{refused, wants_sign_in, Answer, Gate, Gh, Keyring, BUS, NO_BUS};
 
 /// The first argument the script gives quarkd or `quark-relay`.
 pub const COMMAND: &str = "gh-shim";
@@ -456,15 +458,71 @@ pub async fn run(args: Vec<OsString>) -> i32 {
         eprintln!("gh: command not found");
         return 127;
     };
-    let mut cmd = Command::new(program);
-    cmd.args(args);
-    if let Some(t) = gh.gate.trouble().await {
-        cmd.env(BUS, NO_BUS);
-        if let Some(help) = gh.help(&t) {
+    let mut cmd = Command::new(&program);
+    cmd.args(&args);
+    let Some(t) = gh.gate.trouble().await else {
+        return become_it(cmd);
+    };
+    cmd.env(BUS, NO_BUS);
+    let Some(help) = gh.help(&t) else {
+        return become_it(cmd);
+    };
+    // The login may be in the file (a refreshable one, say) or the command
+    // may succeed some other way: print the advice only after gh itself
+    // has failed for want of a login, so nothing of Quark's stands in
+    // front of a working command. Still off the keyring, so gh never
+    // waits on a prompt; stderr is streamed through as it arrives.
+    run_and_maybe_help(cmd, args, help).await
+}
+
+/// Run `cmd` with stdio inherited except stderr, which is forwarded and
+/// kept to judge whether the failure was for want of a login.
+async fn run_and_maybe_help(cmd: Command, args: Vec<OsString>, help: String) -> i32 {
+    use tokio::process::Command as TokioCommand;
+    let mut tc = TokioCommand::from(cmd);
+    tc.stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped());
+    let mut child = match tc.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("gh: {e}");
+            return 126;
+        }
+    };
+    let mut err = child.stderr.take().expect("piped");
+    let mut captured = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match err.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                captured.extend_from_slice(&buf[..n]);
+                use std::io::Write as _;
+                let _ = std::io::stderr().write_all(&buf[..n]);
+            }
+            Err(_) => break,
+        }
+    }
+    let status = match child.wait().await {
+        Ok(s) => s,
+        Err(_) => return 1,
+    };
+    if !status.success() {
+        let answer = Answer {
+            ok: false,
+            stderr: String::from_utf8_lossy(&captured).into_owned(),
+            ..Answer::default()
+        };
+        let lacks_login = match args.first().and_then(|a| a.to_str()) {
+            Some("auth") => wants_sign_in(&answer),
+            _ => wants_sign_in(&answer) || refused(&answer),
+        };
+        if lacks_login {
             eprintln!("{help}");
         }
     }
-    become_it(cmd)
+    status.code().unwrap_or(1)
 }
 
 /// Become the real `git` with `args`, giving it the credential helpers of

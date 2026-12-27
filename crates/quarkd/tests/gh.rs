@@ -131,6 +131,41 @@ async fn a_workers_gh_never_waits_for_a_prompt() {
     assert!(keyring.prompts_shown() > 0);
 }
 
+/// A refreshable login in the file needs no advice from the shim, and a
+/// command that succeeds gets none even when the login is keyring-only.
+#[tokio::test]
+async fn the_shim_advises_only_after_a_login_failure() {
+    let bus = Bus::start();
+    let keyring = FakeKeyring::start(&bus).await;
+    keyring.change(|k| k.locked = true);
+    let m = Machine::new(&bus.address);
+    fake::gh_login_refreshable(m.dir.path());
+    let out = said(m.command("gh", true).args(["auth", "token"]), LIMIT).await;
+    assert_eq!(out, Some(("file".into(), String::new())));
+
+    // Keyring-only login, but this `gh` succeeds: no advice in front of it.
+    fake::gh_login(m.dir.path(), false);
+    std::fs::write(m.at("bin/gh"), "#!/bin/sh\necho ok\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(m.at("bin/gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = said(m.command("gh", true).args(["auth", "token"]), LIMIT).await;
+    assert_eq!(out, Some(("ok".into(), String::new())));
+
+    // The same login, now failing for want of a login: advice follows it.
+    std::fs::write(
+        m.at("bin/gh"),
+        "#!/bin/sh\necho 'To get started with GitHub CLI, please run:  gh auth login' >&2\nexit 4\n",
+    )
+    .unwrap();
+    let (_, why) = said(m.command("gh", true).args(["auth", "token"]), LIMIT)
+        .await
+        .unwrap();
+    assert!(why.contains(quark_gh::SIGN_IN), "{why}");
+    assert_eq!(keyring.prompts_shown(), 0, "nobody was asked");
+}
+
 /// The other ways a worker gets to `gh`: a login shell that sets `PATH`
 /// anew, and git, whose config names `gh` by its path. Through the
 /// environment a real quarkd gives what it starts.

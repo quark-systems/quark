@@ -368,7 +368,7 @@ if said=$(ask /org/freedesktop/secrets org.freedesktop.Secret.Service.Unlock arr
   if ask $login org.freedesktop.Secret.Collection.SearchItems dict:string:string:service,gh:github.com |
     grep -q login/; then echo keyring; exit; fi
 fi
-if grep -q oauth_token "$GH_CONFIG_DIR/hosts.yml" 2>/dev/null; then echo file; exit; fi
+if grep -q -E 'oauth_token|refreshable_oauth_token' "$GH_CONFIG_DIR/hosts.yml" 2>/dev/null; then echo file; exit; fi
 if [ "$2" = invalid ]; then echo 'gh: Validation Failed (HTTP 422)' >&2; exit 1; fi
 if [ "$1" = api ]; then echo 'gh: Not Found (HTTP 404)' >&2; exit 1; fi
 echo 'To get started with GitHub CLI, please run:  gh auth login' >&2
@@ -402,6 +402,17 @@ pub fn gh_login(dir: &Path, token_in_file: bool) {
     std::fs::write(
         dir.join("config/hosts.yml"),
         format!("github.com:\n    user: octo\n    users:\n        octo:\n{token}"),
+    )
+    .unwrap();
+}
+
+/// What gh 2.108 keeps of a refreshable login: no `oauth_token` anywhere,
+/// only a `refreshable_oauth_token` under the active user.
+pub fn gh_login_refreshable(dir: &Path) {
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::write(
+        dir.join("config/hosts.yml"),
+        "github.com:\n    users:\n        octo:\n            refreshable_oauth_token:\n                access_token: made-up\n                refresh_token: made-up\n                expires_in: 28800\n                expires_at: 2099-12-27T01:33:21Z\n                refresh_token_expires_in: 15897600\n                refresh_token_expires_at: 2100-06-26T17:33:21Z\n    git_protocol: https\n    user: octo\n",
     )
     .unwrap();
 }

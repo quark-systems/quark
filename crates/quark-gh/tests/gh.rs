@@ -86,6 +86,20 @@ async fn a_locked_keyring_is_never_waited_for() {
     assert_eq!(keyring.prompts_shown(), 0, "nobody was asked");
 }
 
+/// A refreshable login in the file (gh 2.108, no `oauth_token` anywhere)
+/// is in the file, so a locked keyring gives no advice.
+#[tokio::test]
+async fn a_refreshable_login_in_the_file_needs_no_keyring() {
+    let (dir, bus) = (tempfile::tempdir().unwrap(), Bus::start());
+    let keyring = FakeKeyring::start(&bus).await;
+    keyring.change(|k| k.locked = true);
+    fake::gh_login_refreshable(dir.path());
+    let gh = gh(dir.path(), &bus.address);
+    assert_eq!(found_login(&gh).await, "file");
+    assert_eq!(gh.locked_out().await, None);
+    assert_eq!(keyring.prompts_shown(), 0);
+}
+
 /// `gh` uses the collection named `login`, whatever the default one is.
 #[tokio::test]
 async fn it_looks_at_the_collection_gh_uses() {

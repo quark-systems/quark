@@ -28,6 +28,7 @@ page lists every merged pull request.
 
 ### Fixed
 
+- A `gh` sign-in kept only as a refreshable token in `hosts.yml` (gh 2.108, with no `oauth_token`) is now recognised as in the file, so Quark no longer warns about a possible system-keyring sign-in before every `gh` command or in place of a real 401/403/404 reason, and Copilot usage can use its unexpired access token.
 - A message to a worker no longer shows as answered by a status-file report the worker wrote before the message was typed, even when Quark only read that report afterwards.
 - Side chats answered by Kiro CLI work on machines whose Kiro settings name no engine, such as Quark Cloud runtimes. They failed with "Mode 'quark-side-chat' not found": Kiro's non-interactive default is its V2 engine, which cannot load the side chat's agent, so Quark now asks for V3.
 - A cancelled check is no longer read as a failure. A pull request whose newest run of a check was cancelled before it finished now shows its own "cancelled" state, does not merge, and is told to the worker in plain words: the cancellation says nothing about the change, and the check can be run again (no push is asked for). A run cancelled because a newer push or a newer run of the same check overtook it no longer counts at all: the newest run decides. A cancelled check on main no longer opens or closes a failing-main episode. A skipped check still lets a pull request merge while main is clear, but never counts as fixing a check that fails on main, and the refusal says when the failing check was skipped on the pull request.
