@@ -525,8 +525,11 @@ impl StatusFile {
             {
                 self.epoch += 1;
             }
-            self.pending_cut_len = None;
         }
+        // The adopted cut is spent by this read, however the file has
+        // since grown: a later cut above the old length must count
+        // again, so the old length does not stay behind.
+        self.pending_cut_len = None;
         self.offset = start;
         let mut polled = Polled::default();
         let mut at = start;
@@ -945,6 +948,31 @@ mod tests {
         let mut again = StatusFile::new(&path, WorkerIdentity::new("t1", "g2"));
         assert_eq!(again.poll(&rec).await.unwrap().recorded, 2);
         assert_eq!(log.events().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_cut_after_the_file_grew_past_the_cursor_counts_again() {
+        let (rec, _, _) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t1.status");
+        let mut sf = StatusFile::new(&path, WorkerIdentity::new("t1", "g2"));
+        std::fs::write(&path, "working: a long line that the first poll consumes\n").unwrap();
+        sf.poll(&rec).await.unwrap();
+        // Cut, adopted by a mark.
+        std::fs::write(&path, "working: a\n").unwrap();
+        assert_eq!(sf.mark().unwrap().epoch, 1);
+        // Grow past the cursor, then read: the adopted cut is spent.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(f, "working: enough more to pass the old cursor").unwrap();
+        writeln!(f, "working: and then some more").unwrap();
+        drop(f);
+        sf.poll(&rec).await.unwrap();
+        // A later cut above the adopted length counts as a new cut.
+        std::fs::write(&path, "working: cut again, still short of the cursor\n").unwrap();
+        assert_eq!(sf.mark().unwrap().epoch, 2);
     }
 
     #[tokio::test]
