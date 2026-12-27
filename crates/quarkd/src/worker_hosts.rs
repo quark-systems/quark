@@ -121,9 +121,10 @@ enum Repair {
 }
 
 impl Repair {
-    /// Whether the step throws away what only the host has.
-    fn loses_work(self) -> bool {
-        matches!(self, Self::Revert | Self::Replace)
+    /// Whether the step throws away what only the host has. Files `on_disk`
+    /// don't go back with it; a new machine has a new disk.
+    fn loses_work(self, on_disk: bool) -> bool {
+        self == Self::Replace || (self == Self::Revert && !on_disk)
     }
 }
 
@@ -1764,7 +1765,13 @@ impl Connection {
                             doctor.due(now, self.machine_runs().await)
                         }
                     };
-                    if step.is_some_and(Repair::loses_work) {
+                    let on_disk = match step {
+                        Some(Repair::Revert) => {
+                            self.machine_is(crate::cluster_machines::DISK).await
+                        }
+                        _ => false,
+                    };
+                    if step.is_some_and(|s| s.loses_work(on_disk)) {
                         held = self.held();
                         if held.is_some() {
                             doctor.hold();
@@ -1927,8 +1934,26 @@ impl Connection {
         matches!(b.get(machine).await, Ok(Some(m)) if m.state == MachineState::Running)
     }
 
-    /// Put the idle host's machine to sleep. It counts as asleep even when
-    /// the backend refuses, so the next placement still wakes it.
+    /// Whether the host's backend labels its machine `label`.
+    async fn machine_is(&self, label: &str) -> bool {
+        let (Reach::Machine { machine, .. }, Some(b)) = (&self.reach, &self.backend) else {
+            return false;
+        };
+        matches!(b.get(machine).await, Ok(Some(m)) if m.labels.contains_key(label))
+    }
+
+    /// Whether the idle host's machine is to be made anew, on a disk
+    /// ([`crate::cluster_machines::REPLACE`]), and nothing on it is only there:
+    /// its workers' worktrees and conversations come back from their copies.
+    async fn retires(&self) -> bool {
+        let on = (self.wiring.worktrees_on)(&self.host.id);
+        self.machine_is(crate::cluster_machines::REPLACE).await
+            && nothing_only_there(&self.quark_home, &self.host.id, &on)
+    }
+
+    /// Put the idle host's machine to sleep, or delete one that is to be made
+    /// anew ([`Self::retires`]). It counts as asleep even when the backend
+    /// refuses, so the next placement still wakes it, or makes it.
     async fn sleep(&self) {
         if let (Reach::Machine { machine, .. }, Some(w)) = (&self.reach, &self.dial_ins) {
             // The node redials as soon as its link closes; that link must
@@ -1936,6 +1961,18 @@ impl Connection {
             w.clear(machine);
         }
         if let (Reach::Machine { machine, .. }, Some(b)) = (&self.reach, &self.backend) {
+            if self.retires().await {
+                match b.destroy(machine).await {
+                    Ok(()) => {
+                        tracing::info!(host = %self.host.id, machine = %machine, "idle worker machine deleted; the next one keeps its files on a disk");
+                        self.health(Health::Asleep).await;
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(host = %self.host.id, machine = %machine, error = %format!("{e:#}"), "could not delete the worker machine that is to be made anew; putting it to sleep")
+                    }
+                }
+            }
             match b.hibernate(machine).await {
                 Ok(()) => {
                     tracing::info!(host = %self.host.id, machine = %machine, "worker machine asleep")
@@ -2313,6 +2350,22 @@ async fn crossed(rt: &dyn Exec, quark_home: &Path, id: &HostId) -> anyhow::Resul
     Ok(said == "back")
 }
 
+/// Whether everything of the workers `on` host `id` is elsewhere too: their
+/// work on origin, their conversations here. IBM Bob's and Antigravity's
+/// conversations aren't copied, so their hosts stay until those tasks are
+/// cleared.
+fn nothing_only_there(
+    quark_home: &Path,
+    id: &HostId,
+    on: &[quark_supervisor::HostWorktree],
+) -> bool {
+    let conversations = crate::conversations::Conversations::new(quark_home, id);
+    SavedAt::open(quark_home, id).missing(on).is_empty()
+        && on
+            .iter()
+            .all(|w| conversations.complete(&w.path, w.rested_at))
+}
+
 /// The relay this quarkd was built with.
 pub const RELAY_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Where release builds of the relay are published.
@@ -2620,8 +2673,10 @@ pub(crate) mod tests {
 
     #[test]
     fn only_the_steps_that_lose_work_are_held_for_it() {
-        assert!(Repair::Revert.loses_work() && Repair::Replace.loses_work());
-        assert!(!Repair::Nap.loses_work() && !Repair::GiveUp.loses_work());
+        assert!(Repair::Revert.loses_work(false) && Repair::Replace.loses_work(false));
+        assert!(!Repair::Nap.loses_work(false) && !Repair::GiveUp.loses_work(false));
+        assert!(!Repair::Revert.loses_work(true), "a disk doesn't go back");
+        assert!(Repair::Replace.loses_work(true), "but goes with its host");
 
         // A held revert is not skipped to: once released, a fresh host is next.
         let t0 = Instant::now();
@@ -2661,6 +2716,36 @@ pub(crate) mod tests {
         assert_eq!(d.stuck_asleep(t0), Some(Repair::Replace));
         assert_eq!(d.stuck_asleep(t0 + Duration::from_secs(60)), None);
         assert_eq!(d.stuck_asleep(t0 + REPAIR_AFTER * 3), Some(Repair::GiveUp));
+    }
+
+    #[test]
+    fn a_host_is_made_anew_only_when_nothing_is_only_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = HostId::from("m1");
+        let safe = |on: &[quark_supervisor::HostWorktree]| nothing_only_there(tmp.path(), &id, on);
+        assert!(safe(&[]), "no worker has files there");
+        let on = [quark_supervisor::HostWorktree {
+            task: "t1".into(),
+            path: "/home/dev/.quark/work/p/t".into(),
+            rested_at: Some(std::time::UNIX_EPOCH + Duration::from_millis(500)),
+            harness: "claude".into(),
+            taken_at: None,
+        }];
+        assert!(!safe(&on), "neither saved nor copied");
+        let dir = tmp.path().join("worker-hosts");
+        std::fs::create_dir_all(dir.join("conversations/m1")).unwrap();
+        std::fs::write(dir.join("m1.saved.json"), r#"{"t1":1000}"#).unwrap();
+        assert!(!safe(&on), "its conversation is only there");
+        let copy = |ext| dir.join(format!("conversations/m1/+home+dev+.quark+work+p+t.{ext}"));
+        std::fs::write(copy("tar.gz"), "").unwrap();
+        let about = |at: u64| {
+            let json = serde_json::json!({"log": "/l", "state": "1", "format": "claude", "saved_at_ms": at});
+            std::fs::write(copy("json"), json.to_string()).unwrap();
+        };
+        about(400);
+        assert!(!safe(&on), "its last turn isn't in the copy");
+        about(600);
+        assert!(safe(&on));
     }
 
     #[tokio::test]

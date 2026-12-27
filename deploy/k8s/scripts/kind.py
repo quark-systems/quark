@@ -364,6 +364,7 @@ def install_substrate(env: dict) -> None:
         json.dumps(CREDENTIAL_PROVIDER, separators=(",", ":")),
         "deploy",
     ]
+    env = env | {"ATE_PREVIEW": _pilot.PREVIEW}
     if _pilot.substrate_release.upgrading(CONTEXT, RELEASE):
         if not os.environ.get("QUARK_K8S_EVICT_WORKER_HOSTS"):
             _pilot.refuse_awake_hosts(SRC, env, CONTEXT, None, "QUARK_K8S_EVICT_WORKER_HOSTS=1")

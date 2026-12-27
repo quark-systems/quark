@@ -1,0 +1,8 @@
+# Applied by scripts/eks.py when Terraform's worker_host_disk_gib is set; it fills in the EKS_* values.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: agent-system
+resources:
+  - controller.yaml
+  - node.yaml
+  - networkpolicy.yaml

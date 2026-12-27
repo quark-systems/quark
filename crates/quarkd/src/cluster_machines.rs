@@ -36,6 +36,13 @@ pub struct MachineInfo {
     pub id: String,
     /// Substrate's actor state, lowercased: `running`, `suspended`, ...
     pub state: String,
+    /// It has no disk, and one made now would: files on a disk outlive a
+    /// crash. Absent from an older gateway.
+    #[serde(default)]
+    pub replace: bool,
+    /// Its files are on a disk, which a revert leaves as it is.
+    #[serde(default)]
+    pub disk: bool,
 }
 
 /// The calls a core makes about its worker hosts ([`crate::remote_core::Core`]).
@@ -117,8 +124,22 @@ fn state(s: &str) -> MachineState {
 /// broader one (`suspending` reads as asleep).
 pub const SUBSTRATE_STATE: &str = "substrate-state";
 
+/// Label (`true`) of a worker host to make anew once nothing on it is only
+/// there ([`MachineInfo::replace`]).
+pub const REPLACE: &str = "replace";
+
+/// Label (`true`) of a worker host whose files outlive it going back
+/// ([`MachineInfo::disk`]).
+pub const DISK: &str = "disk";
+
 fn machine(m: MachineInfo) -> Machine {
-    let labels = [(SUBSTRATE_STATE.to_string(), m.state.clone())].into();
+    let mut labels: std::collections::BTreeMap<_, _> =
+        [(SUBSTRATE_STATE.to_string(), m.state.clone())].into();
+    for (label, is) in [(REPLACE, m.replace), (DISK, m.disk)] {
+        if is {
+            labels.insert(label.to_string(), "true".to_string());
+        }
+    }
     Machine {
         id: if m.id.is_empty() {
             m.name.clone()
@@ -288,6 +309,8 @@ mod tests {
                 name: "w1".into(),
                 id: "uid-1".into(),
                 state: "suspended".into(),
+                replace: true,
+                disk: false,
             }))
         }
         async fn put_machine(
@@ -304,6 +327,8 @@ mod tests {
                 name: name.into(),
                 id: "uid-1".into(),
                 state: "running".into(),
+                replace: false,
+                disk: true,
             })
         }
         async fn suspend_machine(&self, name: &str) -> anyhow::Result<()> {
@@ -335,6 +360,7 @@ mod tests {
 
         let m = b.get("w1").await.unwrap().unwrap();
         assert_eq!(m.state, MachineState::Sleeping);
+        assert!(m.labels.contains_key(REPLACE));
         assert!(b.get("w2").await.unwrap().is_none());
         b.wake("w1").await.unwrap();
         b.hibernate("w1").await.unwrap();

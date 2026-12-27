@@ -149,6 +149,14 @@ browser ─▶ Envoy Gateway `edge` ─▶ oauth2-proxy (SSO) ─▶ workspace-g
   Quark starts again. This is asked before a core gets its settings, and on each look. A core that refuses its copy three
   times goes on from its snapshot; the refused generation is marked (`refused`) and kept. Deleting the Cluster deletes its copy. Worker hosts are not copied: their work is in
   checkpoints (`docs/engine/remote-core.md`).
+* **Worker hosts' disks** (`worker_disks.go`, on with `WORKER_HOST_DISK_GIB`). A new worker host's `/home/dev` is a disk
+  of that size (a Substrate external volume), so its files outlive a crash of its sandbox, its node or a save. Its
+  memory isn't saved: it always starts fresh from the disk. The disk goes with the host. A host from before keeps no
+  disk; the machine list says `replace`, and its core deletes it once it is idle and nothing on it is only there.
+  `workspace-gateway disks` (`disks.go`, `k8s/platform/actor-disks`) is the CSI driver Substrate calls: it stands in
+  front of the AWS EBS CSI driver, which needs instance ids and a zone where Substrate has node names and none. A
+  deleted disk is only tagged (`quark.dev/deleted-at`) and goes for good after `DISKS_KEEP_DELETED` (7 days); until
+  then an admin can attach it to an instance and read it.
 * **Idle suspend** (`idle.go`, on unless `IDLE_TIMEOUT=0`). Substrate never suspends an actor by itself, so one replica
   at a time (lease `META#idle-leader` in the users table, renewed each tick) checks every `ready` workspace each
   `IDLE_CHECK_EVERY` (1m) and suspends a RUNNING actor (`DURABILITY_MODE_SYNCHRONOUS`) once its agents have been quiet

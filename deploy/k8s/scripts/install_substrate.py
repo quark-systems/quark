@@ -64,6 +64,8 @@ CREDENTIAL_PROVIDER = {
 }
 # ate-setup refuses a deploy that leaves this unset. Without GitHub there is no provider to dial.
 CREDENTIAL_PROVIDER_OFF = {"enabled": False}
+# Substrate features still behind a gate: worker hosts' disks (k8s/platform/actor-disks) are external volumes.
+PREVIEW = "ExternalVolumes"
 
 
 def run(
@@ -225,6 +227,7 @@ def main() -> int:
         "KO_DOCKER_REPO",
     ):
         env.pop(k, None)
+    env["ATE_PREVIEW"] = PREVIEW
 
     def ate_setup(*deploy: str, rollout_timeout: str = a.rollout_timeout) -> None:
         run(

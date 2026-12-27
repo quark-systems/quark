@@ -360,8 +360,15 @@ func send(c *http.Client, req *http.Request) (int, []byte, error) {
 	return resp.StatusCode, body, err
 }
 
+type httpError struct {
+	code int
+	body string
+}
+
+func (e httpError) Error() string { return fmt.Sprintf("HTTP %d: %.200s", e.code, e.body) }
+
 func answered(code int, body []byte) error {
-	return fmt.Errorf("HTTP %d: %.200s", code, strings.TrimSpace(string(body)))
+	return httpError{code, strings.TrimSpace(string(body))}
 }
 
 func (c *capacityClient) Capacity(ctx context.Context) (*capacityJSON, error) {

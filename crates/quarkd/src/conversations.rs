@@ -202,6 +202,14 @@ impl Conversations {
         archive.is_file().then_some(copy)
     }
 
+    /// Whether the copy for the worktree `cwd` has all its worker said: its
+    /// last turn ended at `rested_at`. Unknown counts as not.
+    pub fn complete(&self, cwd: &Path, rested_at: Option<SystemTime>) -> bool {
+        self.copy_of(cwd)
+            .zip(rested_at)
+            .is_some_and(|(copy, at)| copy.saved_at_ms >= quark_relay::conversation::epoch_ms(at))
+    }
+
     /// Copy the conversation whose session log on the host is `log`, for the
     /// worker in `cwd`.
     pub async fn save(
@@ -214,8 +222,10 @@ impl Conversations {
         let Some(kind) = kind(format) else {
             return Ok(Saved::Nothing);
         };
+        // What it says from here on may not be in the copy.
+        let saved_at_ms = quark_relay::conversation::epoch_ms(SystemTime::now());
         let had = self.copy_of(cwd);
-        let (had_log, had_state) = had.map(|c| (c.log, c.state)).unwrap_or_default();
+        let (had_log, had_state) = had.clone().map(|c| (c.log, c.state)).unwrap_or_default();
         let log = log.to_string_lossy().into_owned();
         let out = rt
             .run(
@@ -239,7 +249,19 @@ impl Conversations {
         let mut words = out.split_whitespace();
         let (size, packed, state) = match words.next() {
             Some("behind") => return Ok(Saved::Behind),
-            Some("same") => return Ok(Saved::Same),
+            Some("same") => {
+                if let Some(copy) = had {
+                    self.write_about(
+                        cwd,
+                        &Kept {
+                            saved_at_ms,
+                            ..copy
+                        },
+                    )
+                    .context("keeping when the conversation was copied")?;
+                }
+                return Ok(Saved::Same);
+            }
             Some("outside") => return Ok(Saved::Nothing),
             Some("big") => return Ok(Saved::TooBig),
             Some("packed") => (
@@ -258,7 +280,7 @@ impl Conversations {
             log,
             state: state.to_string(),
             format,
-            saved_at_ms: quark_relay::conversation::epoch_ms(SystemTime::now()),
+            saved_at_ms,
         };
         self.write(cwd, &bytes?, &copy)
             .context("keeping the conversation's copy")?;
@@ -267,13 +289,19 @@ impl Conversations {
 
     fn write(&self, cwd: &Path, bytes: &[u8], copy: &Kept) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
-        let (archive, about) = self.files(cwd);
-        for (path, bytes) in [(archive, bytes), (about, &serde_json::to_vec(copy)?[..])] {
-            // Conversations can hold anything the agent read: this user's only.
-            let mut new = tempfile::NamedTempFile::new_in(&self.dir)?;
-            std::io::Write::write_all(&mut new, bytes)?;
-            new.persist(path)?;
-        }
+        self.replace(&self.files(cwd).0, bytes)?;
+        self.write_about(cwd, copy)
+    }
+
+    fn write_about(&self, cwd: &Path, copy: &Kept) -> anyhow::Result<()> {
+        self.replace(&self.files(cwd).1, &serde_json::to_vec(copy)?)
+    }
+
+    fn replace(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+        // Conversations can hold anything the agent read: this user's only.
+        let mut new = tempfile::NamedTempFile::new_in(&self.dir)?;
+        std::io::Write::write_all(&mut new, bytes)?;
+        new.persist(path)?;
         Ok(())
     }
 
@@ -426,7 +454,15 @@ if [ -n "$p" ]; then echo "{\"found\":true,\"path\":\"$p\"}"; else echo '{"found
         std::fs::write(&log, "1\n").unwrap();
         assert!(!restore(None).await.unwrap(), "no copy yet");
         assert_eq!(save().await.unwrap(), Saved::Copied);
+        let rested = SystemTime::now();
+        assert!(
+            !copies.complete(&cwd, Some(rested)),
+            "copied before the turn ended"
+        );
+        assert!(!copies.complete(&cwd, None), "in a turn");
+        std::thread::sleep(Duration::from_millis(5));
         assert_eq!(save().await.unwrap(), Saved::Same);
+        assert!(copies.complete(&cwd, Some(rested)));
         // Copied while its last line was being written.
         std::fs::write(&log, "1\n2\n3").unwrap();
         assert_eq!(save().await.unwrap(), Saved::Copied);

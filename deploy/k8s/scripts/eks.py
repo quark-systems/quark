@@ -286,6 +286,8 @@ def karpenter(inst: Instance) -> None:
             "EKS_WORKER_DIRTY_BYTES": str(o["worker_dirty_bytes"]),
             "EKS_WORKER_INSTANCE_TYPES": json.dumps(types),
             "EKS_WORKER_CPU_LIMIT": str(int(o["worker_max_nodes"]) * 16),
+            "EKS_WORKER_ZONE_RULE": "In" if o.get("worker_zone") else "Exists",
+            "EKS_WORKER_ZONES": json.dumps([o["worker_zone"]] if o.get("worker_zone") else []),
             "EKS_TAGS_JSON": json.dumps(o["tags"] | {"Name": f"{inst.cluster}-gvisor"}),
         },
     )
@@ -799,6 +801,7 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
         # Older Terraform state has no such output until the next apply: keep the gateway's default of 1.
         "EKS_CLUSTER_WORKER_HOSTS": str(int(o.get("cluster_worker_hosts", 1))),
         "EKS_CLUSTER_SNAPSHOT_EVERY": str(o.get("cluster_snapshot_every", "4h")),
+        "EKS_WORKER_HOST_DISK_GIB": str(int(o.get("worker_host_disk_gib") or 0)),
         "EKS_STATE_BUCKET": o.get("state_bucket") or "",  # from the next apply on: no copies until then
         "EKS_ECR_REGISTRY": o["ecr_registry"],
         "EKS_WORKER_MIN": str(warm),
@@ -814,6 +817,12 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
     # 1. The platform Quark Clusters run on (agent-system, ate-workspaces).
     text = run(["kubectl", "kustomize", "--load-restrictor", "LoadRestrictionsNone", str(MANIFESTS / "platform")],
                capture=True)  # fmt: skip
+    if int(o.get("worker_host_disk_gib") or 0):
+        text += "\n---\n" + run(
+            ["kubectl", "kustomize", str(ROOT / "k8s/platform/actor-disks")], capture=True
+        )
+        values |= {"EKS_WORKER_ZONE": o["worker_zone"], "EKS_CLUSTER": inst.cluster,
+                   "EKS_TAGS_CSV": tags_csv(o["tags"])}  # fmt: skip
     for k in ("WORKSPACE_GATEWAY_IMAGE", "GITHUB_PROVIDER_IMAGE"):
         text = text.replace(k, values.pop(k))
     docs = verified_namespaces([d for d in yaml.safe_load_all(fill(text, values)) if d])

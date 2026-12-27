@@ -63,6 +63,7 @@ type ateProvisioner struct {
 	pairPort         int
 	pair             *http.Client // DialContext through atenet-router
 	pollEvery        time.Duration
+	disks            workerDisks                                  // a new worker host's disk (worker_disks.go)
 	control          func() (ateapi.ControlClient, func(), error) // tests; nil: dial ate-api
 	noRoom           func(ref actorRef)                           // told of each resume refused for want of room (capacity.go); may be nil
 
@@ -124,7 +125,7 @@ func (p *ateProvisioner) dial(ca []byte) (*grpc.ClientConn, error) {
 	}
 	return grpc.NewClient(p.addr,
 		grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{ServerName: p.serverName, RootCAs: pool, MinVersion: tls.VersionTLS13})),
-		grpc.WithPerRPCCredentials(bearerFile(p.tokenFile)))
+		grpc.WithPerRPCCredentials(bearerFile(p.tokenFile)), grpc.WithUnaryInterceptor(allowPreview))
 }
 
 // loadProto parses a protojson YAML file the way kubectl-ate -f does.
@@ -333,6 +334,22 @@ func (p *ateProvisioner) Provision(ctx context.Context, ref actorRef, persona st
 		Metadata: &ateapi.ResourceMetadata{Name: ref.atespace}}}); ignoreExists(err) != nil {
 		return fmt.Errorf("create atespace: %w", err)
 	}
+	if persona == workerTemplate {
+		host, err := c.GetActor(ctx, &ateapi.GetActorRequest{Actor: obj})
+		if status.Code(err) == codes.NotFound {
+			host = nil
+		} else if err != nil {
+			return fmt.Errorf("get actor: %w", err)
+		}
+		if host == nil && p.disks.gib > 0 {
+			if err := p.registerDisks(ctx, c); err != nil {
+				return err
+			}
+		}
+		if err := p.workerTemplateFor(tmpl, host); err != nil {
+			return err
+		}
+	}
 	if _, err := c.CreateActorTemplate(ctx, &ateapi.CreateActorTemplateRequest{ActorTemplate: tmpl}); ignoreExists(err) != nil {
 		return fmt.Errorf("create actor template: %w", err)
 	}
@@ -432,7 +449,6 @@ func (p *ateProvisioner) UpgradeSized(ctx context.Context, ref actorRef, persona
 		tmpl.Containers[0].Image = p.image
 	}
 	sized(tmpl, gib)
-	target := tmpl.GetMetadata().GetName()
 	c, done, err := p.client()
 	if err != nil {
 		return err
@@ -443,6 +459,12 @@ func (p *ateProvisioner) UpgradeSized(ctx context.Context, ref actorRef, persona
 	if err != nil {
 		return fmt.Errorf("get actor: %w", err)
 	}
+	if persona == workerTemplate {
+		if err := p.workerTemplateFor(tmpl, a); err != nil {
+			return err
+		}
+	}
+	target := tmpl.GetMetadata().GetName()
 	if a.GetActorTemplate().GetName() == target {
 		return nil
 	}
@@ -675,9 +697,10 @@ func savePending(a *ateapi.Actor) bool {
 	return newest != nil && newest.GetDurableSnapshot().GetState() == ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_PENDING
 }
 
-// awaitsSave: a's newest save is still being uploaded and worth waiting for: a crashed actor's only for crashedSaveWait.
+// awaitsSave: a's newest save is still being uploaded and worth waiting for: a crashed actor's only for crashedSaveWait,
+// and never that of a worker host with a disk, whose saves hold nothing.
 func awaitsSave(a *ateapi.Actor) bool {
-	return savePending(a) && (a.GetStatus().GetState() != ateapi.ActorState_ACTOR_STATE_CRASHED ||
+	return savePending(a) && !hasDisk(a) && (a.GetStatus().GetState() != ateapi.ActorState_ACTOR_STATE_CRASHED ||
 		time.Since(crashTime(a)) < crashedSaveWait)
 }
 

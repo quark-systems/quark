@@ -1,0 +1,107 @@
+# The node half of actor-disks (controller.yaml), on the gVisor worker nodes: atelet dials
+# /var/lib/kubelet/plugins/disk.csi.quark.dev/csi.sock (services/workspace-gateway/disks_node.go), and the EBS CSI driver
+# behind it formats a disk and mounts it below /var/lib/ate, where atelet hands it to the actor. No kubelet registration:
+# no Kubernetes volume uses this driver.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: actor-disks-node
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: actor-disks-node
+  labels:
+    app: actor-disks-node
+spec:
+  selector:
+    matchLabels:
+      app: actor-disks-node
+  updateStrategy:
+    type: RollingUpdate # mounts are the host's and outlive the pod
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app: actor-disks-node
+    spec:
+      serviceAccountName: actor-disks-node
+      automountServiceAccountToken: true
+      priorityClassName: system-node-critical
+      nodeSelector:
+        ate.dev/sandboxClass: gvisor
+      tolerations:
+        - operator: Exists
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: disks
+          image: WORKSPACE_GATEWAY_IMAGE
+          args: [disks]
+          env:
+            - name: DISKS_MODE
+              value: node
+          ports:
+            - { name: health, containerPort: 9091 }
+          readinessProbe:
+            httpGet: { path: /readyz, port: health }
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: health }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+              add: [CHOWN, DAC_READ_SEARCH] # a new disk goes to its actor's user
+          volumeMounts:
+            - { name: driver, mountPath: /driver }
+            - { name: plugin, mountPath: /plugin }
+            - { name: ate, mountPath: /var/lib/ate, mountPropagation: HostToContainer }
+        - name: ebs-csi-driver
+          # v1.70.0, as in controller.yaml
+          image: public.ecr.aws/ebs-csi-driver/aws-ebs-csi-driver@sha256:fb946821ebe26fdcd7fb9a6adc4e38b2c636957c42bdd2cb06723e77f834fce9
+          args:
+            - node
+            - --endpoint=unix:/driver/csi.sock
+            - --metadata-sources=kubernetes # pods can't reach the instance metadata service (hop limit 1)
+          env:
+            - name: CSI_NODE_NAME
+              valueFrom:
+                fieldRef: { fieldPath: spec.nodeName }
+            - name: DISABLE_TAINT_WATCHER # the addon's node plugin does that
+              value: "true"
+          resources:
+            requests: { cpu: 10m, memory: 40Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            privileged: true # mkfs and mount on the host
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - { name: driver, mountPath: /driver }
+            - { name: ate, mountPath: /var/lib/ate, mountPropagation: Bidirectional }
+            - { name: dev, mountPath: /dev }
+      volumes:
+        - name: driver
+          emptyDir: {}
+        - name: plugin
+          hostPath:
+            path: /var/lib/kubelet/plugins/disk.csi.quark.dev
+            type: DirectoryOrCreate
+        - name: ate
+          hostPath:
+            path: /var/lib/ate
+            type: DirectoryOrCreate
+        - name: dev
+          hostPath:
+            path: /dev
+            type: Directory
