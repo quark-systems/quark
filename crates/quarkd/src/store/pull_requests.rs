@@ -59,6 +59,8 @@ pub struct MergeTellState {
     /// shows open or in draft. A pull request never read from the forge
     /// does not count; it may not exist at all.
     pub has_open_sibling: bool,
+    /// Leftovers are currently recorded for the pull request.
+    pub has_leftovers: bool,
 }
 
 /// A merged pull request the Project's coordinator opened itself and has
@@ -1106,14 +1108,15 @@ impl Store {
         landed: bool,
     ) -> Result<MergeTellState> {
         self.read(|c| {
-            let (told, other, pre_feature) = c
+            let (told, other, pre_feature, has_leftovers) = c
                 .query_row(
                     "SELECT EXISTS (SELECT 1 FROM merge_tells
                         WHERE pull_request_id = ?1 AND task_id = ?2 AND landed = ?3),
                             (SELECT landed FROM merge_tells
                               WHERE pull_request_id = ?1 AND task_id = ?2 AND landed <> ?3
                               LIMIT 1),
-                            pr.pre_feature_merged
+                            pr.pre_feature_merged,
+                            pr.leftovers IS NOT NULL AND pr.leftovers <> ''
                      FROM pull_requests pr WHERE pr.id = ?1",
                     params![pr_id, task_id, landed as i64],
                     |r| {
@@ -1121,11 +1124,12 @@ impl Store {
                             r.get::<_, bool>(0)?,
                             r.get::<_, Option<i64>>(1)?,
                             r.get::<_, bool>(2)?,
+                            r.get::<_, bool>(3)?,
                         ))
                     },
                 )
                 .optional()?
-                .unwrap_or((false, None, false));
+                .unwrap_or((false, None, false, false));
             let has_open_sibling = c.query_row(
                 "SELECT EXISTS (SELECT 1 FROM task_pull_requests tp
                     JOIN pull_requests pr ON pr.url = tp.url
@@ -1139,6 +1143,7 @@ impl Store {
                 other: other.map(|v| v != 0),
                 pre_feature,
                 has_open_sibling,
+                has_leftovers,
             })
         })
     }

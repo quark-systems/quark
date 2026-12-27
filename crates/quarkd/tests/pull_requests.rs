@@ -2192,6 +2192,89 @@ async fn unknown_leftovers_finish_after_the_report_limit() {
 }
 
 #[tokio::test]
+async fn unknown_leftovers_are_reported_once_ever() {
+    let h = harness().await;
+    h.engine.set_local_work(
+        "ship-pr-center",
+        LocalWork {
+            unknown: true,
+            ..Default::default()
+        },
+    );
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    assert_eq!(held_reasons(&h).len(), 1);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    // More passes on the same center: no second report, no leftovers back.
+    h.center.refresh().await;
+    h.center.refresh().await;
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    // A fresh PR center over the same store: still one report, ever.
+    let center = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    center.refresh().await;
+    center.refresh().await;
+    center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+}
+
+#[tokio::test]
+async fn an_old_unknown_leftovers_entry_ends_with_one_last_report() {
+    let h = harness().await;
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    // What today's version leaves in the database: leftovers recorded
+    // as unknowable, told once with them, and nothing durable saying
+    // the report went out.
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let pr_id = list[0]["id"].as_str().unwrap().to_string();
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    h.store
+        .mark_merge_left(
+            &pr_id,
+            "whether the worker has unanswered messages or unpushed commits could not be told: waiting to check again",
+        )
+        .unwrap();
+    h.store
+        .mark_merge_told_for_task(&pr_id, &task_id, false)
+        .unwrap();
+    assert_eq!(h.store.leftovers_ids().unwrap(), vec![pr_id]);
+    h.engine.set_local_work(
+        "ship-pr-center",
+        LocalWork {
+            unknown: true,
+            ..Default::default()
+        },
+    );
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    // And it stays ended across a restart.
+    let center = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    center.refresh().await;
+    center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+}
+
+#[tokio::test]
 async fn a_hold_survives_a_restart_of_the_pr_center() {
     let h = approved().await;
     h.engine.set_messages(

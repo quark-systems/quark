@@ -313,7 +313,15 @@ impl PrCenter {
             // about that work, and the engine does not finish the task
             // while the other pull request is open. A merge from before
             // the hold rules is told the same way.
-            let left = if state.has_open_sibling || state.pre_feature {
+            // Told with leftovers before, and those leftovers were
+            // since cleared as unknowable (the `Unknown` give-up in
+            // `clear_leftovers`, which keeps this telling): tell
+            // again cleanly, without looking at the leftovers again,
+            // or the same unknowable check records them all over.
+            let left = if (state.other == Some(true) && !state.has_leftovers)
+                || state.has_open_sibling
+                || state.pre_feature
+            {
                 Vec::new()
             } else {
                 self.merge_left(&owner).await
@@ -1409,6 +1417,12 @@ impl PrCenter {
                     .is_some_and(|task| task.state == quark_systems::TaskState::Cancelled),
                 None => false,
             };
+            // The `Unknown` give-up below keeps the merge telling:
+            // forgetting it would make the next pass look at the
+            // leftovers again, still not tell, and record them all
+            // over. With the telling kept, that pass tells cleanly
+            // (see `merged_outside`) and the entry ends for good.
+            let mut keep_tells = false;
             if !cancelled {
                 match self.leftovers_made(&owner).await {
                     LeftoversState::Made => {
@@ -1531,6 +1545,7 @@ impl PrCenter {
                                 .lock()
                                 .unwrap()
                                 .insert(id.clone());
+                            keep_tells = true;
                         }
                     }
                 }
@@ -1539,6 +1554,10 @@ impl PrCenter {
             let pid = id.clone();
             match tokio::task::spawn_blocking(move || store.clear_merge_left(&pid)).await {
                 Ok(Ok(())) => {
+                    if keep_tells {
+                        tracing::info!(pr = %id, "leftovers cleared");
+                        continue;
+                    }
                     // The merge was told with leftovers; tell it again
                     // cleanly now that they are made, so the engine
                     // completes the task instead of staying unfinished.
