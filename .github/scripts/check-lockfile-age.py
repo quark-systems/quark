@@ -193,6 +193,18 @@ def npm_fail(path, name, version, reason):
 
 
 def npm_items(base_text, head_text, path):
+    if head_text.strip():
+        head_data = json.loads(head_text)
+        if "packages" not in head_data:
+            # lockfileVersion 1 keeps dependencies under `dependencies`
+            # only. Treating a missing `packages` map as empty would
+            # let every version change through unchecked.
+            return [{"path": path, "ecosystem": "npm", "name": "(lockfile)",
+                     "version": str(head_data.get("lockfileVersion", "?")),
+                     "kind": "fail",
+                     "reason": "package-lock.json has no packages map "
+                               f"(lockfileVersion {head_data.get('lockfileVersion', '?')}); "
+                               "unsupported format, not an empty dependency tree"}]
     base, head = parse_npm(base_text), parse_npm(head_text)
     base_identities = {npm_identity(entry) for entry in base.values()}
     items = []

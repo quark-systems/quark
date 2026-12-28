@@ -419,6 +419,17 @@ class LockfileAgeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("integrity changed", result.stderr)
 
+    def test_lockfile_version_1_without_packages_map_fails(self):
+        result = self.run_check(
+            {"app/package-lock.json": npm_lock(("react", "19.0.0"))},
+            {"app/package-lock.json": json.dumps(
+                {"lockfileVersion": 1,
+                 "dependencies": {"react": {"version": "19.2.0"}}})},
+            {})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("no packages map", result.stderr)
+        self.assertIn("lockfileVersion 1", result.stderr)
+
     def test_npm_deleting_one_installation_passes(self):
         # Removing a duplicate installation path is not stripping an
         # integrity field from the one that remains.
