@@ -46,6 +46,7 @@ mod owners;
 mod preferences;
 mod project_links;
 pub use project_links::LinkKey;
+mod audit;
 mod project_moves;
 mod project_secrets;
 pub(crate) mod project_splits;
@@ -55,7 +56,6 @@ mod request_answers;
 mod review_escalations;
 mod review_rounds;
 mod screen_prompts;
-mod secret_audit;
 mod side_chats;
 mod switches;
 mod task_issues;
@@ -67,6 +67,9 @@ pub use task_issues::TaskIssueLink;
 
 pub use accounts::{default_account_id, AccountRow, AccountState, KEYCHAIN_PREFIX, TOKEN_ACCOUNT};
 pub use artifacts::{ArtifactFilter, PendingArtifact, ARTIFACT_REFUSED_KIND, ARTIFACT_VERB};
+pub use audit::{
+    Accountable, AccountableSource, AuditEntry, AuditLogRow, AuditPerson, AuditResult,
+};
 pub use coordinator::{
     child_decision_key, child_of_decision_key, coordinator_decision_id, coordinator_decision_key,
 };
@@ -83,7 +86,6 @@ pub use pull_requests::{
 pub use request_answers::RequestAnswer;
 pub use review_escalations::{escalated_pull_request, Dispute, DISPUTED};
 pub use screen_prompts::{coordinator_prompt_key, CoordinatorPrompt};
-pub use secret_audit::{SecretAuditRow, SecretChangeRecord};
 pub use side_chats::{
     one_line as side_chat_one_line, BriefBody, MessageExtra, SideChatSession, COMMENT_ANCHOR,
     ISSUE_DRAFT_ANCHOR,

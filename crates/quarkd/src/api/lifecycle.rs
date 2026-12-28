@@ -110,7 +110,7 @@ pub async fn delete_project(
     UrlPath(id): UrlPath<String>,
     Json(input): Json<DeleteProject>,
 ) -> Result<StatusCode, ApiError> {
-    let audit = super::secret_audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::new(person, access);
     let pid = id.clone();
     let project = db(&state, move |s| s.get_project(&pid)).await?;
     if input.confirm_name.trim() != project.name {

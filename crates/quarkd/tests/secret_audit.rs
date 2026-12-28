@@ -173,12 +173,12 @@ async fn cloud_person_is_recorded_for_project_secrets() {
     )
     .await;
     assert_eq!(status, 200);
-    let rows = store.secret_audit_rows_for_tests().unwrap();
+    let rows = store.audit_log_rows_for_tests().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].kind, "project_secret");
-    assert_eq!(rows[0].action, "created");
+    assert_eq!(rows[0].action, "secret.create");
     assert_eq!(rows[0].project_id.as_deref(), Some(project.id.as_str()));
-    assert!(rows[0].person_known);
+    assert!(rows[0].actor_known);
     assert_eq!(rows[0].issuer.as_deref(), Some("https://cp.example"));
     assert_eq!(rows[0].subject.as_deref(), Some("usr_ada"));
     assert_eq!(rows[0].name.as_deref(), Some("Ada Lovelace"));
@@ -228,20 +228,20 @@ async fn oidc_person_is_recorded_for_credentials_and_classifier_key() {
         .await,
         200
     );
-    let rows = store.secret_audit_rows_for_tests().unwrap();
+    let rows = store.audit_log_rows_for_tests().unwrap();
     assert_eq!(rows.len(), 3);
     assert_eq!(
         rows.iter()
             .map(|r| (r.kind.as_str(), r.action.as_str()))
             .collect::<Vec<_>>(),
         vec![
-            ("project_credential", "created"),
-            ("project_credential", "deleted"),
-            ("classifier_key", "created"),
+            ("project_credential", "credential.create"),
+            ("project_credential", "credential.delete"),
+            ("classifier_key", "classifier_key.create"),
         ]
     );
     for row in &rows {
-        assert!(row.person_known);
+        assert!(row.actor_known);
         assert_eq!(row.proof.as_deref(), Some("oidc"));
         assert_eq!(row.subject.as_deref(), Some("sub_oidc_1"));
         assert_eq!(row.email.as_deref(), Some("grace@example.com"));
@@ -270,9 +270,9 @@ async fn without_a_person_the_record_says_not_known_and_events_stay_clean() {
         .await,
         200
     );
-    let rows = store.secret_audit_rows_for_tests().unwrap();
+    let rows = store.audit_log_rows_for_tests().unwrap();
     assert_eq!(rows.len(), 1);
-    assert!(!rows[0].person_known);
+    assert!(!rows[0].actor_known);
     assert_eq!(rows[0].issuer, None);
     assert_eq!(rows[0].subject, None);
     assert_eq!(rows[0].name, None);
@@ -315,16 +315,16 @@ async fn audit_rows_survive_project_deletion() {
         200
     );
     store.delete_project(&project.id).unwrap();
-    assert_eq!(store.secret_audit_rows_for_tests().unwrap().len(), 1);
+    assert_eq!(store.audit_log_rows_for_tests().unwrap().len(), 1);
     assert_eq!(Proof::QuarkCloud.as_str(), "quark_cloud");
 }
 
 fn actions(store: &Store) -> Vec<(String, String, String)> {
     store
-        .secret_audit_rows_for_tests()
+        .audit_log_rows_for_tests()
         .unwrap()
         .into_iter()
-        .map(|r| (r.kind, r.action, r.secret_name))
+        .map(|r| (r.kind, r.action, r.target_id))
         .collect()
 }
 
@@ -378,14 +378,22 @@ async fn project_secret_edits_without_a_value_are_changed_or_hosts_changed() {
     assert_eq!(
         actions(&store),
         vec![
-            ("project_secret".into(), "created".into(), secret_id.clone()),
-            ("project_secret".into(), "changed".into(), secret_id.clone()),
             (
                 "project_secret".into(),
-                "hosts_changed".into(),
+                "secret.create".into(),
                 secret_id.clone()
             ),
-            ("project_secret".into(), "replaced".into(), secret_id),
+            (
+                "project_secret".into(),
+                "secret.change".into(),
+                secret_id.clone()
+            ),
+            (
+                "project_secret".into(),
+                "secret.change_hosts".into(),
+                secret_id.clone()
+            ),
+            ("project_secret".into(), "secret.replace".into(), secret_id),
         ]
     );
 }
@@ -425,7 +433,7 @@ async fn clearing_something_not_kept_writes_no_row() {
         .await,
         200
     );
-    assert!(store.secret_audit_rows_for_tests().unwrap().is_empty());
+    assert!(store.audit_log_rows_for_tests().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -470,37 +478,37 @@ async fn account_key_and_host_token_created_replaced_deleted() {
         vec![
             (
                 "account_key".into(),
-                "created".into(),
+                "account_key.create".into(),
                 "default-kiro".into()
             ),
             (
                 "account_key".into(),
-                "replaced".into(),
+                "account_key.replace".into(),
                 "default-kiro".into()
             ),
             (
                 "account_key".into(),
-                "deleted".into(),
+                "account_key.delete".into(),
                 "default-kiro".into()
             ),
             (
                 "account_host_token".into(),
-                "created".into(),
+                "account_host_token.create".into(),
                 "default-claude-code".into()
             ),
             (
                 "account_host_token".into(),
-                "replaced".into(),
+                "account_host_token.replace".into(),
                 "default-claude-code".into()
             ),
             (
                 "account_host_token".into(),
-                "deleted".into(),
+                "account_host_token.delete".into(),
                 "default-claude-code".into()
             ),
         ]
     );
-    assert!(!format!("{:?}", store.secret_audit_rows_for_tests().unwrap()).contains("FAKE-KEY"));
+    assert!(!format!("{:?}", store.audit_log_rows_for_tests().unwrap()).contains("FAKE-KEY"));
 }
 
 #[tokio::test]
@@ -524,8 +532,12 @@ async fn creating_and_deleting_a_key_account_records_the_key() {
     assert_eq!(
         actions(&store),
         vec![
-            ("account_key".into(), "created".into(), id.clone()),
-            ("account_key".into(), "deleted".into(), id),
+            (
+                "account_key".into(),
+                "account_key.create".into(),
+                id.clone()
+            ),
+            ("account_key".into(), "account_key.delete".into(), id),
         ]
     );
 }
@@ -559,11 +571,11 @@ async fn hook_secret_is_recorded() {
         .await,
         200
     );
-    let rows = store.secret_audit_rows_for_tests().unwrap();
+    let rows = store.audit_log_rows_for_tests().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].kind, "project_credential");
-    assert_eq!(rows[0].action, "created");
-    assert_eq!(rows[0].secret_name, "issue-hook-secret");
+    assert_eq!(rows[0].action, "credential.create");
+    assert_eq!(rows[0].target_id, "issue-hook-secret");
     assert_eq!(rows[0].project_id.as_deref(), Some(project.id.as_str()));
 }
 
@@ -608,17 +620,17 @@ async fn deleting_a_project_through_the_route_records_one_row_per_secret() {
         .await,
         204
     );
-    let rows = store.secret_audit_rows_for_tests().unwrap();
+    let rows = store.audit_log_rows_for_tests().unwrap();
     assert_eq!(rows.len(), 4);
     assert_eq!(
         rows.iter()
             .map(|r| (r.kind.as_str(), r.action.as_str()))
             .collect::<Vec<_>>(),
         vec![
-            ("project_secret", "created"),
-            ("project_credential", "created"),
-            ("project_secret", "deleted"),
-            ("project_credential", "deleted"),
+            ("project_secret", "secret.create"),
+            ("project_credential", "credential.create"),
+            ("project_secret", "secret.delete"),
+            ("project_credential", "credential.delete"),
         ]
     );
 }
@@ -846,18 +858,20 @@ async fn a_put_off_removal_records_delete_requested_with_the_person() {
     .await;
     assert_eq!(status, 200, "unexpected status removing account");
     assert_eq!(outcome["removed"], false);
-    let rows = store.secret_audit_rows_for_tests().unwrap();
+    let rows = store.audit_log_rows_for_tests().unwrap();
     assert_eq!(
         rows.iter()
             .map(|r| (r.kind.as_str(), r.action.as_str()))
             .collect::<Vec<_>>(),
         vec![
-            ("account_key", "created"),
-            ("account_key", "delete_requested")
+            ("account_key", "account_key.create"),
+            ("account_key", "account_key.delete")
         ]
     );
-    assert!(rows[1].person_known);
+    assert!(rows[1].actor_known);
     assert_eq!(rows[1].subject.as_deref(), Some("sub_oidc_1"));
+    assert_eq!(rows[1].result, "requested");
+    assert_eq!(rows[1].accountable_source, "asked");
 }
 
 #[tokio::test]
@@ -1032,12 +1046,12 @@ async fn a_refused_key_deletion_records_delete_failed_and_keeps_the_value() {
         vec![
             (
                 "account_key".into(),
-                "created".into(),
+                "account_key.create".into(),
                 "default-kiro".into()
             ),
             (
                 "account_key".into(),
-                "delete_failed".into(),
+                "account_key.delete".into(),
                 "default-kiro".into()
             ),
         ]
@@ -1065,8 +1079,12 @@ async fn a_refused_account_deletion_records_delete_failed() {
     assert_eq!(
         actions(&store),
         vec![
-            ("account_key".into(), "created".into(), id.clone()),
-            ("account_key".into(), "delete_failed".into(), id),
+            (
+                "account_key".into(),
+                "account_key.create".into(),
+                id.clone()
+            ),
+            ("account_key".into(), "account_key.delete".into(), id),
         ]
     );
 }
@@ -1116,26 +1134,26 @@ async fn a_refused_project_deletion_records_delete_failed() {
         vec![
             (
                 "project_secret".into(),
-                "created".into(),
-                store.secret_audit_rows_for_tests().unwrap()[0]
-                    .secret_name
+                "secret.create".into(),
+                store.audit_log_rows_for_tests().unwrap()[0]
+                    .target_id
                     .clone()
             ),
             (
                 "project_credential".into(),
-                "created".into(),
+                "credential.create".into(),
                 "github-token".into()
             ),
             (
                 "project_secret".into(),
-                "delete_failed".into(),
-                store.secret_audit_rows_for_tests().unwrap()[0]
-                    .secret_name
+                "secret.delete".into(),
+                store.audit_log_rows_for_tests().unwrap()[0]
+                    .target_id
                     .clone(),
             ),
             (
                 "project_credential".into(),
-                "delete_failed".into(),
+                "credential.delete".into(),
                 "github-token".into()
             ),
         ]
@@ -1227,15 +1245,15 @@ async fn finish_removals_records_delete_failed_when_the_store_refuses() {
     }
     assert_eq!(accounts.finish_removals().await.unwrap(), vec![id.clone()]);
     assert!(!memory.services().is_empty());
-    let rows = store.secret_audit_rows_for_tests().unwrap();
+    let rows = store.audit_log_rows_for_tests().unwrap();
     assert_eq!(
         rows.iter()
-            .map(|r| (r.kind.as_str(), r.action.as_str(), r.person_known))
+            .map(|r| (r.kind.as_str(), r.action.as_str(), r.actor_known))
             .collect::<Vec<_>>(),
         vec![
-            ("account_key", "created", false),
-            ("account_key", "delete_requested", false),
-            ("account_key", "delete_failed", false),
+            ("account_key", "account_key.create", false),
+            ("account_key", "account_key.delete", false),
+            ("account_key", "account_key.delete", false),
         ]
     );
 }
@@ -1275,12 +1293,12 @@ async fn refusing_deletions_record_delete_failed_and_return_the_error() {
             vec![
                 (
                     "project_credential".into(),
-                    "created".into(),
+                    "credential.create".into(),
                     "github-token".into()
                 ),
                 (
                     "project_credential".into(),
-                    "delete_failed".into(),
+                    "credential.delete".into(),
                     "github-token".into()
                 ),
             ]
@@ -1307,12 +1325,12 @@ async fn refusing_deletions_record_delete_failed_and_return_the_error() {
             vec![
                 (
                     "classifier_key".into(),
-                    "created".into(),
+                    "classifier_key.create".into(),
                     "quark/classifier".into()
                 ),
                 (
                     "classifier_key".into(),
-                    "delete_failed".into(),
+                    "classifier_key.delete".into(),
                     "quark/classifier".into()
                 ),
             ]
@@ -1356,8 +1374,12 @@ async fn refusing_deletions_record_delete_failed_and_return_the_error() {
         assert_eq!(
             actions(&store),
             vec![
-                ("project_secret".into(), "created".into(), secret_id.clone()),
-                ("project_secret".into(), "delete_failed".into(), secret_id),
+                (
+                    "project_secret".into(),
+                    "secret.create".into(),
+                    secret_id.clone()
+                ),
+                ("project_secret".into(), "secret.delete".into(), secret_id),
             ]
         );
     }
@@ -1377,12 +1399,12 @@ async fn refusing_deletions_record_delete_failed_and_return_the_error() {
             vec![
                 (
                     "account_host_token".into(),
-                    "created".into(),
+                    "account_host_token.create".into(),
                     "default-claude-code".into()
                 ),
                 (
                     "account_host_token".into(),
-                    "delete_failed".into(),
+                    "account_host_token.delete".into(),
                     "default-claude-code".into()
                 ),
             ]
@@ -1412,7 +1434,7 @@ async fn clearing_a_default_key_returns_the_account_as_get_sees_it() {
         actions(&store)[1],
         (
             "account_key".into(),
-            "delete_failed".into(),
+            "account_key.delete".into(),
             "default-kiro".into()
         )
     );
@@ -1491,7 +1513,7 @@ async fn clearing_a_default_key_on_a_core_records_exactly_one_deleted_row() {
         actions(&store),
         vec![(
             "account_key".into(),
-            "deleted".into(),
+            "account_key.delete".into(),
             "default-kiro".into()
         )]
     );
@@ -1566,7 +1588,7 @@ async fn a_failed_audit_insert_does_not_roll_back_a_project_secret() {
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.pragma_update(None, "busy_timeout", 5000).unwrap();
-        conn.execute_batch("DROP TABLE secret_audit").unwrap();
+        conn.execute_batch("DROP TABLE audit_log").unwrap();
     }
     // Replace the secret with a new name and hint. The request must
     // succeed and the new metadata must be kept.
@@ -1622,19 +1644,57 @@ async fn a_put_after_a_failed_clear_replaces_the_retained_key() {
         vec![
             (
                 "account_key".into(),
-                "created".into(),
+                "account_key.create".into(),
                 "default-kiro".into()
             ),
             (
                 "account_key".into(),
-                "delete_failed".into(),
+                "account_key.delete".into(),
                 "default-kiro".into()
             ),
             (
                 "account_key".into(),
-                "replaced".into(),
+                "account_key.replace".into(),
                 "default-kiro".into()
             ),
         ]
     );
+}
+
+#[test]
+fn rows_taken_over_from_secret_audit_keep_their_person_and_become_not_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("quark.db");
+    {
+        let _store = Store::open(&db_path).unwrap();
+        drop(_store);
+        // A row as 0092 wrote it, before 0093 took it over: insert it
+        // into the old table directly, then roll the schema back to 92
+        // and drop audit_log so reopening re-runs the takeover.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO secret_audit (ts, project_id, kind, action, secret_name, person_known, \
+             issuer, subject, name, email, proof, provenance_kind, provenance_id) \
+             VALUES ('2026-12-01T00:00:00Z', 'p1', 'project_secret', 'delete_failed', 'sec_1', 1, \
+             'https://id.example', 'sub_1', 'Ada', 'ada@example.com', 'oidc', 'device', 'dev_1')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("DROP TABLE audit_log; PRAGMA user_version = 92;")
+            .unwrap();
+    }
+    // Reopening runs migrations; the row must survive, as a plain
+    // verb with a failed result and a not_recorded accountable source.
+    let store = Store::open(&db_path).unwrap();
+    let rows = store.audit_log_rows_for_tests().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, "project_secret");
+    assert_eq!(rows[0].action, "secret.delete");
+    assert_eq!(rows[0].result, "failed");
+    assert_eq!(rows[0].target_id, "sec_1");
+    assert_eq!(rows[0].actor_kind, "person");
+    assert_eq!(rows[0].subject.as_deref(), Some("sub_1"));
+    assert_eq!(rows[0].actor_device_id.as_deref(), Some("dev_1"));
+    assert_eq!(rows[0].accountable_source, "not_recorded");
+    assert_eq!(rows[0].accountable_subject, None);
 }
