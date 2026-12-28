@@ -245,23 +245,24 @@ pub async fn delete_key(
     let audit = super::secret_audit::AuditCall::new(person, access);
     let service = checked_service(q.get("service").map_or("quark/classifier", String::as_str))?;
     let saved = status(&state, &service).await.map(|s| s.saved);
-    state
+    // The action follows from the deletion's own result, not from the
+    // earlier check.
+    let deleted = state
         .accounts
         .credentials()
         .secrets()
         .delete(&service)
-        .await
-        .map_err(store_failed)?;
+        .await;
     if matches!(saved, Err(_) | Ok(true)) {
         audit
             .record_after(
                 &state,
                 audit.record(
                     "classifier_key",
-                    if matches!(saved, Err(_)) {
-                        "delete_failed"
-                    } else {
+                    if deleted.is_ok() {
                         "deleted"
+                    } else {
+                        "delete_failed"
                     },
                     service.clone(),
                     None,
@@ -269,6 +270,7 @@ pub async fn delete_key(
             )
             .await;
     }
+    deleted.map_err(store_failed)?;
     tracing::info!(%service, "removed a classifier key");
     Ok(StatusCode::NO_CONTENT)
 }

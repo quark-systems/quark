@@ -114,20 +114,19 @@ async fn clear_token(
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     credentials(state, id).await?;
     let prior = prior_of(state.accounts.credentials().kept(PROJECT, id, kind));
-    state
-        .accounts
-        .credentials()
-        .clear(PROJECT, id, kind)
-        .await?;
+    // The action follows from the deletion's own result, not from the
+    // earlier check: a failed check still allows a successful delete.
+    let cleared = state.accounts.credentials().clear(PROJECT, id, kind).await;
     if !matches!(prior, Prior::Absent) {
         audit
             .record_after(
                 state,
                 audit.record(
                     "project_credential",
-                    match prior {
-                        Prior::Unknown => "delete_failed",
-                        _ => "deleted",
+                    if cleared.is_ok() {
+                        "deleted"
+                    } else {
+                        "delete_failed"
                     },
                     kind.to_string(),
                     Some(id.to_string()),
@@ -135,6 +134,7 @@ async fn clear_token(
             )
             .await;
     }
+    cleared?;
     Ok(Json(credentials(state, id).await?))
 }
 

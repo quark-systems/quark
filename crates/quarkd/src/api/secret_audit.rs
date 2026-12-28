@@ -41,6 +41,22 @@ impl AuditCall {
         }
     }
 
+    /// Records a removal that was asked for and did not happen, then
+    /// the caller returns the error as before.
+    pub async fn record_failed(
+        &self,
+        state: &AppState,
+        kind: &'static str,
+        secret_name: String,
+        project_id: Option<String>,
+    ) {
+        self.record_after(
+            state,
+            self.record(kind, "delete_failed", secret_name, project_id),
+        )
+        .await;
+    }
+
     /// Writes the record right after the change succeeded. A failure
     /// here never undoes the change.
     pub async fn record_after(&self, state: &AppState, record: SecretChangeRecord) {

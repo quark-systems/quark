@@ -512,20 +512,29 @@ pub async fn remove_secret(
     })
     .await?
     .ok_or_else(ApiError::not_found)?;
+    // A refusal leaves the secret in place: record delete_failed,
+    // then return the error as before.
     if let Some(cloud) = ps::cloud() {
-        cloud
-            .remove(&id, &secret)
-            .await
-            .map_err(cloud_unavailable)?;
+        if let Err(e) = cloud.remove(&id, &secret).await {
+            audit
+                .record_failed(&state, "project_secret", secret.clone(), Some(id.clone()))
+                .await;
+            return Err(cloud_unavailable(e));
+        }
     }
     if old.mode == "value" {
-        state
+        if let Err(e) = state
             .accounts
             .credentials()
             .secrets()
             .delete(&ps::service(&id, &secret))
             .await
-            .map_err(store_failed)?;
+        {
+            audit
+                .record_failed(&state, "project_secret", secret.clone(), Some(id.clone()))
+                .await;
+            return Err(store_failed(e));
+        }
     }
     let record = audit.record(
         "project_secret",
@@ -534,10 +543,16 @@ pub async fn remove_secret(
         Some(id.clone()),
     );
     let (pid, sid) = (id.clone(), secret.clone());
-    db(&state, move |s| {
+    let deleted = db(&state, move |s| {
         s.delete_project_secret_with_audit(&pid, &sid, &record)
     })
-    .await?;
+    .await;
+    if let Err(e) = deleted {
+        audit
+            .record_failed(&state, "project_secret", secret.clone(), Some(id.clone()))
+            .await;
+        return Err(e);
+    }
     tracing::info!(project = %id, %secret, "removed a project secret");
     Ok(StatusCode::NO_CONTENT)
 }

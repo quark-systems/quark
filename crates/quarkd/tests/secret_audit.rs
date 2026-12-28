@@ -1218,3 +1218,153 @@ async fn finish_removals_records_delete_failed_when_the_store_refuses() {
         ]
     );
 }
+
+#[tokio::test]
+async fn refusing_deletions_record_delete_failed_and_return_the_error() {
+    // Project token.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _memory, app, _accounts) = setup_refusing(dir.path());
+        let project = store
+            .create_project(quark_systems::CreateProject {
+                name: "Audit".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                &format!("/v1/projects/{}/github-token", project.id),
+                Some(json!({"token": "FAKE-TOKEN-7d2"}))
+            )
+            .await,
+            200
+        );
+        let status = call(
+            &app,
+            "DELETE",
+            &format!("/v1/projects/{}/github-token", project.id),
+            None,
+        )
+        .await;
+        assert_ne!(status, 200);
+        assert_eq!(
+            actions(&store),
+            vec![
+                (
+                    "project_credential".into(),
+                    "created".into(),
+                    "github-token".into()
+                ),
+                (
+                    "project_credential".into(),
+                    "delete_failed".into(),
+                    "github-token".into()
+                ),
+            ]
+        );
+    }
+    // Classifier key.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _memory, app, _accounts) = setup_refusing(dir.path());
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                "/v1/classifier-key",
+                Some(json!({"service": "quark/classifier", "provider": "system1", "value": "sk-audit-test"}))
+            )
+            .await,
+            200
+        );
+        let status = call(&app, "DELETE", "/v1/classifier-key", None).await;
+        assert_ne!(status, 204);
+        assert_eq!(
+            actions(&store),
+            vec![
+                (
+                    "classifier_key".into(),
+                    "created".into(),
+                    "quark/classifier".into()
+                ),
+                (
+                    "classifier_key".into(),
+                    "delete_failed".into(),
+                    "quark/classifier".into()
+                ),
+            ]
+        );
+    }
+    // One project secret.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _memory, app, _accounts) = setup_refusing(dir.path());
+        let project = store
+            .create_project(quark_systems::CreateProject {
+                name: "Audit".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/v1/projects/{}/secrets", project.id),
+                Some(project_secret_body("FAKE-VALUE-9f3"))
+            )
+            .await,
+            200
+        );
+        let secret_id = store
+            .project_secrets(&project.id)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .id;
+        let status = call(
+            &app,
+            "DELETE",
+            &format!("/v1/projects/{}/secrets/{secret_id}", project.id),
+            None,
+        )
+        .await;
+        assert_ne!(status, 204);
+        assert_eq!(
+            actions(&store),
+            vec![
+                ("project_secret".into(), "created".into(), secret_id.clone()),
+                ("project_secret".into(), "delete_failed".into(), secret_id),
+            ]
+        );
+    }
+    // Account host token.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _memory, app, _accounts) = setup_refusing(dir.path());
+        let uri = "/v1/accounts/default-claude-code/host-token";
+        assert_eq!(
+            call(&app, "PUT", uri, Some(json!({"token": "FAKE-TOKEN-7d2"}))).await,
+            200
+        );
+        let status = call(&app, "DELETE", uri, None).await;
+        assert_ne!(status, 200);
+        assert_eq!(
+            actions(&store),
+            vec![
+                (
+                    "account_host_token".into(),
+                    "created".into(),
+                    "default-claude-code".into()
+                ),
+                (
+                    "account_host_token".into(),
+                    "delete_failed".into(),
+                    "default-claude-code".into()
+                ),
+            ]
+        );
+    }
+}
