@@ -4360,7 +4360,7 @@ impl Supervisor {
         let Some(m) = self.manifests.resolve(&g.harness) else {
             return BackgroundState::Unknown;
         };
-        if !quark_harness::opencode::is_opencode(&m) {
+        if !quark_harness::opencode::is_opencode(m) {
             return BackgroundState::Unknown;
         }
         let Some(session) = g.agent_session.as_deref() else {
@@ -4425,7 +4425,7 @@ impl Supervisor {
         .await
         .ok()?
         .ok()?;
-        out.status.success().then(|| !out.stdout.is_empty())
+        out.status.success().then_some(!out.stdout.is_empty())
     }
 
     /// The worker's visible screen as plain text.
