@@ -197,6 +197,17 @@ pub(super) fn kind_of(task: &TaskId) -> TaskKind {
 
 fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>) -> EngineTask {
     let current = worker.current.as_ref();
+    // The ledger keeps `InReview` until the worker reports again (merging
+    // and the review loop key on it), but a worker that has started a
+    // turn on a newer steer is working, not waiting for review. Show
+    // that; the stored state is untouched, so a quarkd restart replays
+    // the same `busy` signal and shows the same thing.
+    let working = worker.working_steer();
+    let state = if record.state == quark_systems::TaskState::InReview && working.is_some() {
+        quark_systems::TaskState::Running
+    } else {
+        record.state
+    };
     EngineTask {
         id: worker.task.to_string(),
         title: record
@@ -204,13 +215,16 @@ fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>)
             .clone()
             .unwrap_or_else(|| worker.assignment.title.clone()),
         kind: Some(kind_of(&worker.task)),
-        state: record.state,
+        state,
         // An unhealthy worker's reason says more than its last message,
         // which it wrote before it stopped; so does a parked one's.
+        // A worker working on a steer is said so, not left with the
+        // note of the report that put it in review.
         state_note: worker
             .health()
             .map(|u| u.reason.clone())
             .or_else(|| worker.parked_since().map(|_| PARKED_NOTE.to_string()))
+            .or_else(|| working.map(|_| "Working on the last steer.".to_string()))
             .or_else(|| last.map(|e| e.note.clone()).filter(|n| !n.is_empty())),
         state_source: Some(SOURCE.to_string()),
         harness: Some(
@@ -255,7 +269,14 @@ fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>)
                 })
                 .collect()
         },
-        unanswered_since: worker.unanswered().and_then(|s| s.delivered_at),
+        // A steer the worker has started a turn on is working, not
+        // unanswered; only one with no reaction yet counts here, so a
+        // worker that never reacts is still flagged.
+        unanswered_since: worker
+            .unanswered()
+            .filter(|s| s.read_at.is_none())
+            .and_then(|s| s.delivered_at),
+        steer_working_since: working.and_then(|s| s.read_at),
         parked_at: worker.parked_since(),
     }
 }

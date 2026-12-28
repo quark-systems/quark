@@ -83,6 +83,7 @@ async fn activity_lists_a_project_run_newest_first() {
                     host: None,
                     unhealthy: None,
                     unanswered_since: None,
+                    steer_working_since: None,
                     parked_at: None,
                     warnings: Vec::new(),
                     session_ended: false,

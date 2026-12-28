@@ -320,6 +320,21 @@ impl Worker {
     }
 
     /// The last steering message delivered to the current generation that
+    /// the worker has started a turn on (`busy` after delivery) and not
+    /// answered yet, while the generation is still in that turn. A
+    /// delivered message with no `busy` yet is not this: the worker has
+    /// not reacted to it.
+    pub fn working_steer(&self) -> Option<&Steer> {
+        let current = self
+            .current
+            .as_ref()
+            .filter(|g| g.exited.is_none() && g.in_turn)?;
+        self.unanswered().filter(|s| {
+            s.delivered_to.as_deref() == Some(current.id.as_str()) && s.read_at.is_some()
+        })
+    }
+
+    /// The last steering message delivered to the current generation that
     /// it has not answered, if the newest delivered one is unanswered.
     pub fn unanswered(&self) -> Option<&Steer> {
         let current = self.current.as_ref().filter(|g| g.exited.is_none())?;
@@ -1260,6 +1275,108 @@ mod tests {
             .await
             .unwrap();
         assert!(!fleet.any_in_turn());
+    }
+
+    #[tokio::test]
+    async fn a_steer_the_worker_started_a_turn_on_is_working_not_unanswered() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        let events = {
+            let mut evs = assign_and_launch("t1", "g1", 1, sys_ts(100)).to_vec();
+            evs.push(worker_event(
+                3,
+                "t1",
+                "g1",
+                sys_ts(110),
+                WorkerMessage::Done {
+                    summary: "finished".into(),
+                    pull_request: Some("https://github.com/o/r/pull/7".into()),
+                    more_pull_requests: Vec::new(),
+                },
+            ));
+            evs.push(supervisor_event(
+                4,
+                "t1",
+                sys_ts(120),
+                SupervisorEvent::Steer {
+                    id: "s1".into(),
+                    text: "one more thing".into(),
+                },
+            ));
+            evs.push(supervisor_event(
+                5,
+                "t1",
+                sys_ts(120),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ));
+            // Delivered but no busy yet: not working on it.
+            evs
+        };
+        for ev in &events {
+            fleet.apply(ev).await.unwrap();
+        }
+        let worker = |fleet: &Fleet| {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+        };
+        assert!(worker(&fleet).unanswered().is_some());
+        assert_eq!(worker(&fleet).working_steer(), None);
+
+        let busy = worker_event(
+            6,
+            "t1",
+            "g1",
+            sys_ts(121),
+            WorkerMessage::Signal {
+                signal: "busy".into(),
+            },
+        );
+        fleet.apply(&busy).await.unwrap();
+        // Started a turn: working on the steer, still unanswered (no
+        // report yet), so a merge hold on it must stand.
+        let w = worker(&fleet);
+        let steer = w.working_steer().unwrap();
+        assert_eq!(steer.id, "s1");
+        assert_eq!(steer.read_at, Some(sys_ts(121)));
+        assert_eq!(steer.answered_at, None);
+        assert_eq!(
+            worker(&fleet).unanswered().map(|s| s.id.as_str()),
+            Some("s1")
+        );
+
+        // A restart replays the same events and reaches the same state.
+        let replayed = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in events.iter().chain(std::iter::once(&busy)) {
+            replayed.apply(ev).await.unwrap();
+        }
+        let w = replayed
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        let steer = w.working_steer().unwrap();
+        assert_eq!(
+            (steer.id.as_str(), steer.read_at),
+            ("s1", Some(sys_ts(121)))
+        );
+
+        // The next report answers it and ends the turn.
+        fleet
+            .apply(&worker_event(
+                7,
+                "t1",
+                "g1",
+                sys_ts(130),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(worker(&fleet).working_steer(), None);
+        assert_eq!(worker(&fleet).unanswered(), None);
     }
 
     #[tokio::test]

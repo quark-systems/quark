@@ -6,6 +6,12 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
+## Unreleased
+
+### Fixed
+
+- A task in review whose worker has started work on a new steer now stays in review, with its note saying the worker is working on a new message, instead of looking stuck with the steer unanswered; the coordinator is told the same, with how long it has been. A worker that hangs on the message is found by the fleet check, a steer the worker never reacts to is still flagged, and merging still waits for the steer to be answered.
+
 ## 0.5.0-beta.5
 
 ### Added

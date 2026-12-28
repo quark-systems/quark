@@ -517,7 +517,9 @@ fn task_line(t: &EngineTask) -> String {
     if t.unhealthy.is_some() {
         line.push_str(" [unhealthy]");
     }
-    if let Some(since) = t.unanswered_since {
+    if t.steer_working_since.is_some() {
+        line.push_str(" [worker is working on the last steer]");
+    } else if let Some(since) = t.unanswered_since {
         let quiet = since.elapsed().unwrap_or_default();
         line.push_str(&format!(
             " [last steer unanswered for {}]",
@@ -2160,10 +2162,24 @@ mod tests {
             host: None,
             unhealthy: None,
             unanswered_since: None,
+            steer_working_since: None,
             parked_at: None,
             warnings: Vec::new(),
             session_ended: false,
         }
+    }
+
+    #[test]
+    fn task_line_says_a_worker_is_working_on_its_last_steer() {
+        let mut working = task("t1", TaskState::Running);
+        working.steer_working_since = Some(std::time::SystemTime::now());
+        working.unanswered_since = Some(std::time::SystemTime::now());
+        assert_eq!(
+            task_line(&working),
+            "t1 [running] t1 title: note [worker is working on the last steer]"
+        );
+        let waiting = task("t1", TaskState::InReview);
+        assert_eq!(task_line(&waiting), "t1 [in_review] t1 title: note");
     }
 
     #[tokio::test]

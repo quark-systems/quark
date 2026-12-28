@@ -48,6 +48,7 @@ fn task(id: &str, terminal: Option<&str>, worktree: Option<PathBuf>) -> EngineTa
         host: None,
         unhealthy: None,
         unanswered_since: None,
+        steer_working_since: None,
         parked_at: None,
         warnings: Vec::new(),
         session_ended: false,

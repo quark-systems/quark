@@ -1865,6 +1865,77 @@ async fn reports_unhealthy_workers_and_unanswered_steers() {
 /// task's own work is recorded, one it only refers to is not, and a `done`
 /// that opens with one is taken at its word if it exists.
 #[tokio::test]
+async fn an_in_review_worker_working_on_a_steer_shows_as_running() {
+    use quark_core::worker::{Transport, WorkerEnvelope};
+    use quark_core::WorkerProtocol;
+    use quark_systems::TaskMessageStatus;
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let engine = NativeEngine::new(env.log(), sup.clone());
+    let ws = ws(&env);
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+
+    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    eventually("review", async || {
+        state(&engine, &ws, "t1").await == TaskState::InReview
+    })
+    .await;
+
+    engine
+        .send_message(&ws, "t1", "fix the review comment")
+        .await
+        .unwrap();
+    eventually("the steer", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "fix the review comment")
+    })
+    .await;
+    // Delivered, but the worker has not reacted: still in review and
+    // flagged unanswered, as before.
+    let t = engine.snapshot(&ws).await.unwrap().tasks.remove(0);
+    assert_eq!(t.state, TaskState::InReview);
+    assert!(t.unanswered_since.is_some());
+    assert_eq!(t.steer_working_since, None);
+
+    let signal = |name: &'static str| {
+        let sup = sup.clone();
+        let g = g.clone();
+        async move {
+            sup.recorder()
+                .receive(WorkerEnvelope {
+                    task: TaskId::from("t1"),
+                    generation: g.id.clone(),
+                    via: Transport::Hook,
+                    message: quark_core::WorkerMessage::Signal {
+                        signal: name.into(),
+                    },
+                    file: None,
+                })
+                .await
+                .unwrap();
+            sup.tick().await.unwrap();
+        }
+    };
+    signal("busy").await;
+    let t = engine.snapshot(&ws).await.unwrap().tasks.remove(0);
+    assert_eq!(t.state, TaskState::Running);
+    assert_eq!(t.state_note.as_deref(), Some("Working on the last steer."));
+    assert!(t.steer_working_since.is_some());
+    assert_eq!(t.unanswered_since, None);
+    let messages = engine.messages(&ws, "t1").await.unwrap();
+    assert_eq!(messages.last().unwrap().status, TaskMessageStatus::Read);
+
+    signal("turn_end").await;
+    let t = engine.snapshot(&ws).await.unwrap().tasks.remove(0);
+    assert_eq!(t.state, TaskState::InReview);
+    assert_eq!(t.steer_working_since, None);
+    assert_eq!(t.unanswered_since, None);
+    let messages = engine.messages(&ws, "t1").await.unwrap();
+    assert_eq!(messages.last().unwrap().status, TaskMessageStatus::Answered);
+}
+
+#[tokio::test]
 async fn a_pull_request_given_by_number_is_looked_up() {
     use quarkd::forge::{ForgePr, StubForge};
     use quarkd::pr_discovery::PrLookup;

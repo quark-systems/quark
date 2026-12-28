@@ -632,6 +632,7 @@ fn engine_task(id: &str, harness: &str, state: TaskState) -> EngineTask {
         host: None,
         unhealthy: None,
         unanswered_since: None,
+        steer_working_since: None,
         parked_at: None,
         warnings: Vec::new(),
         session_ended: false,
