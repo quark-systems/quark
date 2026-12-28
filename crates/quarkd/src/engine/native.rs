@@ -418,6 +418,20 @@ impl EngineAdapter for NativeEngine {
         Ok(can_answer(state, w.is_released()))
     }
 
+    async fn worker_working_after_done(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+    ) -> Result<bool, EngineError> {
+        self.catch_up().await?;
+        let Some(w) = self.supervisor.fleet().get(&project(ws), &task_id(task)?) else {
+            return Ok(false);
+        };
+        Ok(w
+            .last_report()
+            .is_some_and(|r| r.state == "working" && r.done_before))
+    }
+
     async fn messages(
         &self,
         ws: &WorkspaceRef,

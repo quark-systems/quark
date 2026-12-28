@@ -41,7 +41,7 @@ mod supervisor;
 
 pub use events::{Assignment, Cause, SupervisorEvent};
 pub use fleet::{
-    Fleet, Generation, Parked, Steer, SteerStatus, Unhealthy, WarningKind, Worker,
+    Fleet, Generation, LastReport, Parked, Steer, SteerStatus, Unhealthy, WarningKind, Worker,
     FLEET_CHECK_NUDGE_PREFIX,
 };
 pub use hosts::{HostPlace, SettleCancel, Unpushed, WorkerHosts};
@@ -51,7 +51,8 @@ pub use ready::dialog_key;
 pub use secrets::{Lookup, Secrets};
 pub use stall::WAKE_GAP;
 pub use supervisor::{
-    assert_isolated, BeforeDeliveredHook, Config, Conversations, DummyRestore, HostOpencodeSettle,
-    HostWorktree, Launched, Nudge, OpencodeSettle, ProductionSettle, Quiet, Relaunch, SpawnRequest,
-    Supervisor, Tick, WorkerLimit, PARK_AFTER, RESUME_RETRY_BASE_MS,
+    assert_isolated, BackgroundState, BeforeDeliveredHook, Config, Conversations, DummyRestore,
+    HostOpencodeSettle, HostWorktree, Launched, Nudge, OpencodeSettle, ProductionSettle, Quiet,
+    Relaunch, SpawnRequest, Supervisor, Tick, WorkerLimit, BACKGROUND_LIMIT, PARK_AFTER,
+    RESUME_RETRY_BASE_MS,
 };

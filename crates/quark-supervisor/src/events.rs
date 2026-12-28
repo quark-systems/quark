@@ -144,7 +144,19 @@ pub enum SupervisorEvent {
     /// nothing to do for `idle_secs`, so it was stopped to free what it
     /// held. Its worktree is kept, and the next message wakes it with its
     /// conversation resumed. Cleared by the next generation.
-    Parked { generation: String, idle_secs: u64 },
+    Parked {
+        generation: String,
+        idle_secs: u64,
+        /// Parked after stopping before reporting done (its newest
+        /// report was `working` after a `done`), not while waiting.
+        #[serde(default, skip_serializing_if = "is_false")]
+        stopped_mid: bool,
+    },
+    /// The fleet check nudged a worker that stopped in the middle of a
+    /// new round and it still did not report, and woke the coordinator
+    /// about it: parking may now go ahead. Cleared by the next
+    /// generation.
+    MidRoundWoken { generation: String },
     /// The session check for `generation` could not tell whether its
     /// conversation still exists, so waking or recovery waits and asks
     /// again on a later tick instead of starting fresh. Recorded again
@@ -188,6 +200,10 @@ pub enum SupervisorEvent {
     Released { outcome: ReturnOutcome },
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 impl SupervisorEvent {
     /// The event kind, `supervisor.<type>`.
     pub fn kind(&self) -> EventKind {
@@ -204,6 +220,7 @@ impl SupervisorEvent {
             SupervisorEvent::Stale { .. } => "stale",
             SupervisorEvent::Stalled { .. } => "stalled",
             SupervisorEvent::Parked { .. } => "parked",
+            SupervisorEvent::MidRoundWoken { .. } => "mid_round_woken",
             SupervisorEvent::ResumeCheck { .. } => "resume_check",
             SupervisorEvent::ResumeCheckDropped { .. } => "resume_check_dropped",
             SupervisorEvent::ResumeUnknown { .. } => "resume_unknown",

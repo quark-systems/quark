@@ -2241,6 +2241,36 @@ impl PrCenter {
                 found.unknown = true;
             }
         }
+        // A `working` report after the worker's `done` started a new
+        // round (a review comment) and marked the message that started
+        // it as answered, but the round is not finished: merging now
+        // could land the old commit without its changes. Hold while
+        // that report is newest, as an unanswered message does: only
+        // while a worker can answer, so a worker gone for good does
+        // not hold a merge for ever.
+        match self.engine.worker_working_after_done(&ws, &task).await {
+            Ok(true) => match self.engine.worker_can_answer(&ws, &task).await {
+                Ok(true) => found.blocking.push(
+                    "the worker reported working after its last done, and its new round \
+                     has not reported done yet"
+                        .to_string(),
+                ),
+                Ok(false) => found.unanswerable.push(
+                    "the worker reported working after its last done, and its new round \
+                     has not reported done yet"
+                        .to_string(),
+                ),
+                Err(e) => {
+                    tracing::debug!(pr = %pr.url, error = %e, "worker liveness not read");
+                    found.unknown = true;
+                }
+            },
+            Ok(false) => {}
+            Err(e) => {
+                tracing::debug!(pr = %pr.url, error = %e, "working-after-done not read");
+                found.unknown = true;
+            }
+        }
         if let Some(head) = pr.head_sha.as_deref() {
             let query = self.local_work_query(owner, head).await;
             match self.engine.local_work(&ws, &task, head, &query).await {
@@ -2385,7 +2415,13 @@ fn is_last_try(kind: MergeWaitKind) -> bool {
 /// own sentence, which `merge_holds` puts in `blocking`.
 fn hold_wait(found: &MergeHolds) -> (MergeWaitKind, String) {
     let first = found.blocking.first().map(String::as_str).unwrap_or("");
-    if first.starts_with("a message the worker has not answered") {
+    if first.starts_with("the worker reported working after its last done") {
+        (
+            MergeWaitKind::UnansweredMessage,
+            "The worker started a new round after its last done and has not reported done yet. It merges once the worker reports done, or you can merge by hand."
+                .to_string(),
+        )
+    } else if first.starts_with("a message the worker has not answered") {
         (
             MergeWaitKind::UnansweredMessage,
             "A message to the worker is still unanswered. It merges once the worker answers, or you can merge by hand."

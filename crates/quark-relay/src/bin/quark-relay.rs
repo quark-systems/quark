@@ -15,6 +15,9 @@
 //! see `quark_relay::opencode`).
 //! `quark-relay opencode-session`: whether OpenCode's database holds one
 //! exact session id (JSON on stdin, see `quark_relay::opencode_session`).
+//! `quark-relay opencode-jobs`: whether OpenCode's database has a
+//! background job still running for a session (JSON on stdin, see
+//! `quark_relay::opencode_jobs`).
 //! `quark-relay opencode-settle`: settle one of Quark's own ended
 //! workers' OpenCode sessions (JSON on stdin, see
 //! `quark_relay::opencode_settle`).
@@ -33,6 +36,7 @@ const USAGE: &str =
                      [--listen-port N] | quark-relay prepare | \
                      quark-relay conversation | quark-relay bob | \
                      quark-relay opencode | quark-relay opencode-session | \
+                     quark-relay opencode-jobs | \
                      quark-relay opencode-settle | \
                      quark-relay opencode-settle-cancel | \
                      quark-relay worktree | quark-relay version";
@@ -126,6 +130,19 @@ async fn main() {
                 };
             let db = quark_transcript::opencode::db_from_env();
             let answer = quark_relay::opencode_session::run(&req, db.as_deref());
+            println!("{}", serde_json::to_string(&answer).unwrap_or_default());
+        }
+        Some("opencode-jobs") => {
+            let req: quark_relay::opencode_jobs::Request =
+                match serde_json::from_reader(std::io::stdin().lock()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("quark-relay opencode-jobs: {e}");
+                        std::process::exit(2);
+                    }
+                };
+            let db = quark_transcript::opencode::db_from_env();
+            let answer = quark_relay::opencode_jobs::run(&req, db.as_deref());
             println!("{}", serde_json::to_string(&answer).unwrap_or_default());
         }
         Some("opencode-settle") => {

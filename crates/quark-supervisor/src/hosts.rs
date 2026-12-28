@@ -137,6 +137,19 @@ pub trait HostPlace: Send + Sync {
         Ok(None)
     }
 
+    /// Whether the host's OpenCode database has a background job still
+    /// running for `session` created at or after `since_ms` (the start
+    /// of the current generation). `None` when the relay is too old to
+    /// know the question: not proof that nothing runs, so the caller
+    /// treats it as cannot-tell. An `Err` means the check did not run.
+    async fn opencode_running_jobs(
+        &self,
+        _session: &str,
+        _since_ms: i64,
+    ) -> Result<Option<quark_harness::opencode::BackgroundJobs>> {
+        Ok(None)
+    }
+
     /// Whether each OpenCode configuration variable is set in the
     /// environment a worker's session there starts with, as a session
     /// made exactly as a worker's reports it — never a value, which can

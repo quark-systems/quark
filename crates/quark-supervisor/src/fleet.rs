@@ -171,11 +171,29 @@ pub struct Unhealthy {
     pub since: SystemTime,
 }
 
+/// The newest report a worker made in its current generation: what it
+/// said, when, and whether a `done` came before it in this generation.
+/// Rebuilt from the event log, so a restart sees the same round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastReport {
+    pub generation: String,
+    /// Lower-case report state: `working`, `done`, `blocked`, … (`done`
+    /// and `review` for the `Done` and `Review` messages).
+    pub state: String,
+    pub note: String,
+    pub at: SystemTime,
+    /// A `done` was reported in this generation before this report.
+    pub done_before: bool,
+}
+
 /// A worker stopped while it waited, to be woken when it is needed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Parked {
     pub generation: String,
     pub since: SystemTime,
+    /// Parked after stopping before reporting done, not while waiting.
+    #[serde(default)]
+    pub stopped_mid: bool,
 }
 
 /// A session check that could not tell whether the conversation still
@@ -290,6 +308,18 @@ pub struct Worker {
     pub prepare_retries: u32,
     /// How the worktree went back, once it has.
     pub released: Option<ReturnOutcome>,
+    /// The newest report in the current generation, if any.
+    #[serde(default)]
+    pub last_report: Option<LastReport>,
+    /// Whether a `done` was reported in the current generation (reset on
+    /// launch): a later `working` is then a new round, not the first.
+    #[serde(default)]
+    pub done_seen: bool,
+    /// The current generation was woken about stopping before reporting
+    /// done, after the fleet check nudged it and it still did not report:
+    /// parking may then go ahead. Recorded so a restart keeps the gate.
+    #[serde(default)]
+    pub mid_round_woken: Option<String>,
 }
 
 /// What a launch warning is about: the worker started but may pause,
@@ -396,6 +426,32 @@ impl Worker {
             .filter(|p| p.generation == current.id)
     }
 
+    /// Whether the current generation stopped in the middle of a new
+    /// round: its turn has ended, its newest report is `working`, and a
+    /// `done` came before that report in this generation. One test for
+    /// the supervisor's parking, the fleet check and the merge hold.
+    /// A worker at rest after `done` (newest report `done`) and one
+    /// waiting on a decision after asking are not this.
+    pub fn stopped_mid(&self) -> bool {
+        let Some(g) = self.current.as_ref() else {
+            return false;
+        };
+        g.exited.is_none()
+            && !g.in_turn
+            && self
+                .last_report
+                .as_ref()
+                .is_some_and(|r| r.generation == g.id && r.state == "working" && r.done_before)
+    }
+
+    /// The newest report of the current generation, if any.
+    pub fn last_report(&self) -> Option<&LastReport> {
+        let g = self.current.as_ref()?;
+        self.last_report
+            .as_ref()
+            .filter(|r| r.generation == g.id && g.exited.is_none())
+    }
+
     /// Why the current generation cannot work, while it cannot.
     pub fn health(&self) -> Option<&Unhealthy> {
         let current = self.current.as_ref()?;
@@ -413,6 +469,38 @@ impl Worker {
             .iter()
             .filter(|w| w.generation == current.id)
             .collect()
+    }
+
+    /// Remember a report from the current generation. Signals and
+    /// permission traffic are not reports; a `done` (or a review
+    /// result) marks the generation as having finished once, so a
+    /// `working` after it is a new round.
+    fn record_report(
+        &mut self,
+        generation: &str,
+        at: SystemTime,
+        message: &WorkerMessage,
+    ) {
+        let (state, note) = match message {
+            WorkerMessage::Report { state, note, .. } => {
+                (state.to_ascii_lowercase(), note.clone())
+            }
+            WorkerMessage::Done { summary, .. } => ("done".to_string(), summary.clone()),
+            WorkerMessage::Review { summary, .. } => ("done".to_string(), summary.clone()),
+            WorkerMessage::Ask { question, .. } => ("ask".to_string(), question.clone()),
+            _ => return,
+        };
+        let done_before = self.done_seen;
+        self.last_report = Some(LastReport {
+            generation: generation.to_string(),
+            state,
+            note,
+            at,
+            done_before,
+        });
+        if matches!(message, WorkerMessage::Done { .. } | WorkerMessage::Review { .. }) {
+            self.done_seen = true;
+        }
     }
 
     fn apply(&mut self, event: SupervisorEvent, at: SystemTime, seq: Seq) {
@@ -437,6 +525,9 @@ impl Worker {
                 self.unhealthy = None;
                 self.parked = None;
                 self.resume_pending = None;
+                self.last_report = None;
+                self.done_seen = false;
+                self.mid_round_woken = None;
                 // A new launch starts clean: no warnings, no retry count.
                 self.warnings.clear();
                 self.prepare_retries = 0;
@@ -565,7 +656,11 @@ impl Worker {
                     }
                 }
             }
-            SupervisorEvent::Parked { generation, .. } => {
+            SupervisorEvent::Parked {
+                generation,
+                stopped_mid,
+                ..
+            } => {
                 if let Some(g) = self.current.as_mut().filter(|g| g.id == generation) {
                     g.in_turn = false;
                 }
@@ -573,7 +668,13 @@ impl Worker {
                     self.parked = Some(Parked {
                         generation,
                         since: at,
+                        stopped_mid,
                     });
+                }
+            }
+            SupervisorEvent::MidRoundWoken { generation } => {
+                if self.current.as_ref().is_some_and(|g| g.id == generation) {
+                    self.mid_round_woken = Some(generation);
                 }
             }
             SupervisorEvent::ResumeCheck { generation, opened } => {
@@ -786,6 +887,13 @@ impl ReadModel for Fleet {
                             env.file.as_ref(),
                         );
                     }
+                    if w
+                        .current
+                        .as_ref()
+                        .is_some_and(|g| g.id == env.generation && g.exited.is_none())
+                    {
+                        w.record_report(&env.generation, at, &env.message);
+                    }
                     if let Some(g) = w
                         .current
                         .as_mut()
@@ -865,6 +973,9 @@ impl ReadModel for Fleet {
                         warnings: Vec::new(),
                         prepare_retries: 0,
                         released: None,
+                        last_report: None,
+                        done_seen: false,
+                        mid_round_woken: None,
                     },
                 );
             }
@@ -1338,6 +1449,7 @@ mod tests {
                 SupervisorEvent::Parked {
                     generation: "g1".into(),
                     idle_secs: 600,
+                    stopped_mid: false,
                 },
             ))
             .await
