@@ -192,6 +192,29 @@ impl Proof {
     }
 }
 
+/// The audit's own question: is this the same record of a person?
+/// True when [`records_match`] says so, or when issuer and subject
+/// are literally equal, the issuer is not empty, and the proofs are
+/// the same or both not proven (declared, or a proof this version
+/// does not know). A change from declared to proven, or back, with
+/// the same issuer and subject is a different standing, so it is not
+/// the same record. This is only for deciding whether an
+/// `owner.change` entry is owed; it must never be used for a
+/// permission, where [`records_match`] is the comparison.
+pub fn same_record(a: &StoredPerson, b: &StoredPerson, own_issuer: Option<&str>) -> bool {
+    if records_match(a, b, own_issuer) {
+        return true;
+    }
+    if a.issuer.is_empty() || a.issuer != b.issuer || a.subject != b.subject {
+        return false;
+    }
+    a.proof == b.proof || (!is_proven_proof(&a.proof) && !is_proven_proof(&b.proof))
+}
+
+fn is_proven_proof(raw: &str) -> bool {
+    Proof::parse(raw).is_some_and(|p| p.is_proven())
+}
+
 /// Whether the verified candidate is the stored person (see
 /// [`records_match`]). A candidate that is not a proven person, or a
 /// stored record with an unknown or declared proof, never matches.
@@ -366,6 +389,62 @@ mod tests {
                 "empty issuer with {proof} proof is not own Quark Cloud, either side"
             );
         }
+    }
+
+    #[test]
+    fn same_record_covers_declared_and_unknown_proofs_without_matching_people() {
+        let rec = |issuer: &str, subject: &str, proof: &str| StoredPerson {
+            issuer: issuer.into(),
+            subject: subject.into(),
+            proof: proof.into(),
+        };
+        let own = Some("https://cp.example");
+        // Declared to itself, and an unknown proof to itself.
+        assert!(same_record(
+            &rec("urn:x", "s1", "declared"),
+            &rec("urn:x", "s1", "declared"),
+            own
+        ));
+        assert!(same_record(
+            &rec("urn:x", "s1", "future-proof"),
+            &rec("urn:x", "s1", "future-proof"),
+            own
+        ));
+        // Both not proven, different proofs: still the same record.
+        assert!(same_record(
+            &rec("urn:x", "s1", "declared"),
+            &rec("urn:x", "s1", "future-proof"),
+            own
+        ));
+        // Declared to proven, or back, is a change of standing.
+        assert!(!same_record(
+            &rec("https://id.example", "s1", "declared"),
+            &rec("https://id.example", "s1", "oidc"),
+            own
+        ));
+        assert!(!same_record(
+            &rec("https://id.example", "s1", "oidc"),
+            &rec("https://id.example", "s1", "declared"),
+            own
+        ));
+        // Same subject, different issuers: different people.
+        assert!(!same_record(
+            &rec("https://cp.example", "s1", "quark_cloud"),
+            &rec("https://id.example", "s1", "oidc"),
+            own
+        ));
+        // An empty issuer never counts as literally equal.
+        assert!(!same_record(
+            &rec("", "s1", "declared"),
+            &rec("", "s1", "declared"),
+            own
+        ));
+        // The permission comparison still refuses declared.
+        assert!(!records_match(
+            &rec("urn:x", "s1", "declared"),
+            &rec("urn:x", "s1", "declared"),
+            own
+        ));
     }
 
     #[test]

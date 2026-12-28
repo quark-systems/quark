@@ -157,9 +157,9 @@ impl WorkOwner {
 
 /// An `owner.change` entry for moving from `before` to `after`
 /// (`None` when there is no owner on that side), or `None` when
-/// nothing changed: the same person by `records_match`, so filling
-/// in a legacy owner's issuer, or changing only the name, email,
-/// proof or `runs_work`, is no change. The accountable person is
+/// nothing changed: the same record by `person::same_record`, so
+/// filling in a legacy owner's issuer, or changing only the name,
+/// email or `runs_work`, is no change. The accountable person is
 /// always explicit: the proven person who made the change
 /// (`asked`), else the owner before the change (`owner`), else
 /// `not_known` — never the writer's fallback, which after the
@@ -174,7 +174,7 @@ fn owner_change_entry(
 ) -> Option<super::AuditEntry> {
     let changed = match (before, after) {
         (None, Some(_)) | (Some(_), None) => true,
-        (Some(b), Some(a)) => !crate::person::records_match(&b.record(), &a.record(), own_issuer),
+        (Some(b), Some(a)) => !crate::person::same_record(&b.record(), &a.record(), own_issuer),
         (None, None) => false,
     };
     if !changed {
@@ -856,6 +856,56 @@ mod tests {
         assert_eq!(removal.after_issuer, None);
         assert_eq!(removal.after_proof, None);
         assert_eq!(removal.accountable_source, "asked");
+    }
+
+    #[test]
+    fn setting_the_same_declared_owner_again_writes_no_entry() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let declared = |name: &str, subject: &str| {
+            ProjectOwner::from_person(&crate::person::Person {
+                issuer: "urn:quark:instance:x".into(),
+                subject: subject.into(),
+                name: Some(name.into()),
+                email: None,
+                proof: crate::person::Proof::Declared,
+            })
+        };
+        s.set_project_owner(&p.id, &declared("Dana", "rand_1"))
+            .unwrap();
+        // Same declared owner, new name: no entry.
+        s.set_project_owner(&p.id, &declared("Dana New", "rand_1"))
+            .unwrap();
+        let rows = s.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 1, "only the first owner was recorded");
+        // A different declared person: an entry.
+        s.set_project_owner(&p.id, &declared("Eli", "rand_2"))
+            .unwrap();
+        assert_eq!(s.audit_log_rows_for_tests().unwrap().len(), 2);
+        // Declared to proven, same issuer and subject: an entry.
+        let oidc = crate::person::Person::from_oidc(
+            "urn:quark:instance:x".into(),
+            "rand_2".into(),
+            Some("Eli".into()),
+            None,
+        )
+        .unwrap();
+        s.set_project_owner(&p.id, &ProjectOwner::from_person(&oidc))
+            .unwrap();
+        let rows = s.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].before_proof.as_deref(), Some("declared"));
+        assert_eq!(rows[2].after_proof.as_deref(), Some("oidc"));
+        // An OIDC owner with the same id as a Quark Cloud owner: an entry.
+        let cloud =
+            ProjectOwner::from_github("https://cp.example", "rand_2", Some("Eli"), "1", "eli");
+        s.set_project_owner(&p.id, &cloud).unwrap();
+        assert_eq!(s.audit_log_rows_for_tests().unwrap().len(), 4);
     }
 
     #[test]
