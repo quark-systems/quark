@@ -2193,10 +2193,13 @@ impl PrCenter {
     /// local commits past the pull request's head. Quark's own automatic
     /// messages about checks, conflicts or review comments do not count
     /// once the head is green and mergeable, as a ready pull request is.
-    /// An unanswered message holds only while its worker exists: once
-    /// the worker finished, crashed or was replaced the engine has no
-    /// messages for the task, and the merge may go ahead. A check that
-    /// fails for any other reason sets `unknown`, which holds too.
+    /// A message a replaced worker left unanswered is handed over to the
+    /// new generation, which shows it as delivered again: it holds the
+    /// merge until the new worker answers it, and only then clears. An
+    /// unanswered message holds only while its worker can still answer:
+    /// once the task finished or its worktree was given back,
+    /// `worker_can_answer` is false and the merge may go ahead. A check
+    /// that fails for any other reason sets `unknown`, which holds too.
     async fn merge_holds(&self, owner: &PrOwner) -> MergeHolds {
         let pr = &owner.pull_request;
         let Ok((ws, task)) = owner_target(owner) else {

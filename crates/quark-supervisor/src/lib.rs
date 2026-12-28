@@ -40,7 +40,10 @@ mod stall;
 mod supervisor;
 
 pub use events::{Assignment, Cause, SupervisorEvent};
-pub use fleet::{Fleet, Generation, Parked, Steer, SteerStatus, Unhealthy, WarningKind, Worker};
+pub use fleet::{
+    Fleet, Generation, Parked, Steer, SteerStatus, Unhealthy, WarningKind, Worker,
+    FLEET_CHECK_NUDGE_PREFIX,
+};
 pub use hosts::{HostPlace, SettleCancel, Unpushed, WorkerHosts};
 pub use launch::WorkerUrls;
 pub use pull_requests::{Claimed, PullRequestLookup, TaskWork};

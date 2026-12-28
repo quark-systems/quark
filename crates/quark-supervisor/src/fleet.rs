@@ -60,6 +60,12 @@ pub struct Steer {
     pub answered_at: Option<SystemTime>,
 }
 
+/// The opening of a fleet-check nudge: a message about the old worker's
+/// silence, which means nothing to a replacement worker and is never
+/// handed over. Shared by the fleet check that writes it and
+/// [`Worker::handed_over`], which leaves it out.
+pub const FLEET_CHECK_NUDGE_PREFIX: &str = "Quark's fleet check:";
+
 /// Where a steering message is, as the coordinator and the app show it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -314,6 +320,26 @@ impl Worker {
         self.steers.iter().filter(|s| s.delivered_to.is_none())
     }
 
+    /// Messages a previous generation received but did not answer, to hand
+    /// over to a new generation, oldest first. A new session has none of
+    /// the previous worker's history, so every such message goes again.
+    /// A resumed session may already hold a message it read (`read_at`
+    /// set), so only one it never read is sent again: it may have been
+    /// typed into a dead screen and never have arrived, and sending it
+    /// again is safe because the worker is told to check the state first.
+    pub fn handed_over(&self, resume: bool) -> Vec<Steer> {
+        self.steers
+            .iter()
+            .filter(|s| {
+                s.delivered_to.is_some()
+                    && s.answered_at.is_none()
+                    && !s.text.starts_with(FLEET_CHECK_NUDGE_PREFIX)
+                    && !(resume && s.read_at.is_some())
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Whether the worktree has been given back to the pool.
     pub fn is_released(&self) -> bool {
         matches!(self.released, Some(ReturnOutcome::Returned))
@@ -473,7 +499,13 @@ impl Worker {
                 mark,
             } => {
                 if let Some(s) = self.steers.iter_mut().find(|s| s.id == id) {
-                    if s.delivered_to.is_none() {
+                    // A delivery to a different generation than the last
+                    // one is a hand-over: the new worker has not read or
+                    // answered it, however the old one did, and only a
+                    // message from the new generation after this delivery
+                    // answers it. A repeat for the same generation is a
+                    // duplicate record and changes nothing.
+                    if s.delivered_to.as_deref() != Some(generation.as_str()) {
                         // A message typed into the running agent starts a turn.
                         if let Some(g) = self
                             .current
@@ -487,6 +519,8 @@ impl Worker {
                         s.delivered_at = Some(at);
                         s.delivered_seq = Some(seq);
                         s.delivered_mark = mark.clone();
+                        s.read_at = None;
+                        s.answered_at = None;
                     }
                 }
             }
@@ -714,6 +748,35 @@ impl ReadModel for Fleet {
                 let at = SystemTime::from(event.ts);
                 let key = (event.project.clone(), env.task.clone());
                 if let Some(w) = inner.workers.get_mut(&key) {
+                    // A message delivered to an earlier generation that
+                    // this log never handed over (a log from before
+                    // hand-overs): a report, a done or a question from
+                    // the current generation answers it. Its brief and
+                    // note were written with that message known, so the
+                    // worker had its chance before reporting; without
+                    // this, a worker that reported `done` would keep
+                    // every old message unanswered for good. A turn
+                    // signal alone does not answer it.
+                    if matches!(
+                        &env.message,
+                        WorkerMessage::Report { .. }
+                            | WorkerMessage::Done { .. }
+                            | WorkerMessage::Ask { .. }
+                    ) && w
+                        .current
+                        .as_ref()
+                        .is_some_and(|g| g.id == env.generation && g.exited.is_none())
+                    {
+                        for s in &mut w.steers {
+                            if s.delivered_to.as_deref() != Some(env.generation.as_str())
+                                && s.delivered_to.is_some()
+                                && s.answered_at.is_none()
+                            {
+                                s.read_at.get_or_insert(at);
+                                s.answered_at = Some(at);
+                            }
+                        }
+                    }
                     for s in &mut w.steers {
                         s.acknowledge(
                             &env.generation,
@@ -1569,5 +1632,531 @@ mod tests {
             .await
             .unwrap();
         assert!(!fleet.any_in_turn());
+    }
+
+    fn launched(seq: u64, generation: &str, cause: Cause, at: SystemTime) -> Event {
+        supervisor_event(
+            seq,
+            "t1",
+            at,
+            SupervisorEvent::Launched {
+                generation: generation.into(),
+                session: SessionId(format!("s-t1-{generation}")),
+                backend: "tmux".into(),
+                cause,
+                dir: PathBuf::from("/tmp/w"),
+                harness: "codex".into(),
+                model: None,
+                effort: None,
+                agent_session: None,
+                token_hash: None,
+            },
+        )
+    }
+
+    fn steer_delivered(seq: u64, id: &str, at: SystemTime) -> Event {
+        supervisor_event(
+            seq,
+            "t1",
+            at,
+            SupervisorEvent::Steer {
+                id: id.into(),
+                text: format!("do {id}"),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn a_message_hand_over_delivers_it_to_the_new_generation_once() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        for ev in [
+            steer_delivered(3, "s1", sys_ts(110)),
+            supervisor_event(
+                4,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+            // g1 started a turn on s1, so a resumed session already has it.
+            worker_event(
+                5,
+                "t1",
+                "g1",
+                sys_ts(111),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ),
+            // s2 arrives after that turn started, so it was never read.
+            steer_delivered(6, "s2", sys_ts(112)),
+            supervisor_event(
+                7,
+                "t1",
+                sys_ts(112),
+                SupervisorEvent::Delivered {
+                    id: "s2".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let worker = || {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+        };
+        // A new session gets both, in order; a resume gets only s2.
+        assert_eq!(
+            worker()
+                .handed_over(false)
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1", "s2"]
+        );
+        assert_eq!(
+            worker()
+                .handed_over(true)
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s2"]
+        );
+        // The new generation is launched and the hand-over recorded.
+        fleet
+            .apply(&launched(8, "g2", Cause::Relaunch, sys_ts(120)))
+            .await
+            .unwrap();
+        for (seq, id) in [(9, "s1"), (10, "s2")] {
+            fleet
+                .apply(&supervisor_event(
+                    seq,
+                    "t1",
+                    sys_ts(121),
+                    SupervisorEvent::Delivered {
+                        id: id.into(),
+                        generation: "g2".into(),
+                        mark: None,
+                    },
+                ))
+                .await
+                .unwrap();
+        }
+        // A repeat delivery to the same generation changes nothing, and
+        // the read mark from g1 is gone: g2 has not read it yet.
+        fleet
+            .apply(&supervisor_event(
+                11,
+                "t1",
+                sys_ts(121),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g2".into(),
+                    mark: None,
+                },
+            ))
+            .await
+            .unwrap();
+        let w = worker();
+        let s1 = w.steers.iter().find(|s| s.id == "s1").unwrap();
+        assert_eq!(s1.delivered_to.as_deref(), Some("g2"));
+        assert_eq!(s1.read_at, None);
+        assert_eq!(s1.answered_at, None);
+        assert_eq!(w.unanswered().map(|s| s.id.as_str()), Some("s2"));
+        // The new generation answers it.
+        fleet
+            .apply(&worker_event(
+                12,
+                "t1",
+                "g2",
+                sys_ts(130),
+                WorkerMessage::Report {
+                    pull_requests: Vec::new(),
+                    state: "working".into(),
+                    note: "on it".into(),
+                    key: None,
+                },
+            ))
+            .await
+            .unwrap();
+        let w = worker();
+        assert!(w.steers.iter().all(|s| s.answered_at.is_some()));
+        assert_eq!(w.unanswered(), None);
+    }
+
+    #[tokio::test]
+    async fn a_turn_end_without_a_busy_still_answers_a_delivered_steer() {
+        // Harnesses whose `busy` comes from the pane (Codex, Grok,
+        // Kimi) send `turn_end` through a hook but never `busy`; the
+        // turn ending is still their answer to a delivered message.
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        for ev in [
+            steer_delivered(3, "s1", sys_ts(110)),
+            supervisor_event(
+                4,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet.apply(&ev).await.unwrap();
+        }
+        fleet
+            .apply(&worker_event(
+                5,
+                "t1",
+                "g1",
+                sys_ts(120),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert_eq!(w.steers[0].status(), SteerStatus::Answered);
+    }
+
+    #[tokio::test]
+    async fn a_fleet_check_nudge_is_not_handed_over_but_a_report_answers_it() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        for ev in [
+            supervisor_event(
+                3,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Steer {
+                    id: "n1".into(),
+                    text: format!(
+                        "{FLEET_CHECK_NUDGE_PREFIX} nothing has happened in your session for 6 minutes."
+                    ),
+                },
+            ),
+            supervisor_event(
+                4,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Delivered {
+                    id: "n1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let worker = || {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+        };
+        assert!(worker().handed_over(false).is_empty());
+        assert!(worker().handed_over(true).is_empty());
+        // No hand-over is recorded, so the old-log rule answers it with
+        // the new generation's first report: it holds no merge after that.
+        fleet
+            .apply(&launched(5, "g2", Cause::Recover, sys_ts(120)))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g2",
+                sys_ts(130),
+                WorkerMessage::Report {
+                    pull_requests: Vec::new(),
+                    state: "working".into(),
+                    note: "carrying on".into(),
+                    key: None,
+                },
+            ))
+            .await
+            .unwrap();
+        let w = worker();
+        assert_eq!(w.steers[0].status(), SteerStatus::Answered);
+    }
+
+    #[tokio::test]
+    async fn an_old_status_file_line_does_not_answer_a_hand_over() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let old_mark = quark_core::worker::StatusMark {
+            identity: "file-1".into(),
+            len: 10,
+            epoch: 0,
+        };
+        let new_mark = quark_core::worker::StatusMark {
+            identity: "file-2".into(),
+            len: 10,
+            epoch: 0,
+        };
+        for ev in [
+            steer_delivered(3, "s1", sys_ts(110)),
+            supervisor_event(
+                4,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: Some(old_mark.clone()),
+                },
+            ),
+        ] {
+            fleet.apply(&ev).await.unwrap();
+        }
+        fleet
+            .apply(&launched(5, "g2", Cause::Relaunch, sys_ts(120)))
+            .await
+            .unwrap();
+        fleet
+            .apply(&supervisor_event(
+                6,
+                "t1",
+                sys_ts(121),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g2".into(),
+                    mark: Some(new_mark.clone()),
+                },
+            ))
+            .await
+            .unwrap();
+        // A line at or below the new delivery's mark never answers it,
+        // however late it is polled.
+        let stale_env = WorkerEnvelope {
+            task: TaskId::from("t1"),
+            generation: "g2".into(),
+            via: Transport::File,
+            message: WorkerMessage::Report {
+                pull_requests: Vec::new(),
+                state: "working".into(),
+                note: "old line".into(),
+                key: None,
+            },
+            file: Some(new_mark.clone()),
+        };
+        let mut stale = NewEvent::typed(
+            HostId::from("h"),
+            ProjectId::from("p"),
+            Some(TaskId::from("t1")),
+            kinds::WORKER,
+            &stale_env,
+        )
+        .unwrap()
+        .with_seq(Seq(7));
+        stale.ts = sys_ts(122).into();
+        fleet.apply(&stale).await.unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert_eq!(w.steers[0].answered_at, None);
+        // A line past the new mark answers it.
+        let fresh_env = WorkerEnvelope {
+            task: TaskId::from("t1"),
+            generation: "g2".into(),
+            via: Transport::File,
+            message: WorkerMessage::Report {
+                pull_requests: Vec::new(),
+                state: "working".into(),
+                note: "new line".into(),
+                key: None,
+            },
+            file: Some(quark_core::worker::StatusMark {
+                identity: "file-2".into(),
+                len: 11,
+                epoch: 0,
+            }),
+        };
+        let mut fresh = NewEvent::typed(
+            HostId::from("h"),
+            ProjectId::from("p"),
+            Some(TaskId::from("t1")),
+            kinds::WORKER,
+            &fresh_env,
+        )
+        .unwrap()
+        .with_seq(Seq(8));
+        fresh.ts = sys_ts(123).into();
+        fleet.apply(&fresh).await.unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert!(w.steers[0].answered_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_stuck_message_from_an_old_log_is_answered_by_the_current_workers_report() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        for ev in [
+            steer_delivered(3, "s1", sys_ts(110)),
+            supervisor_event(
+                4,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet.apply(&ev).await.unwrap();
+        }
+        // A log from before hand-overs: g2 launches with no delivery.
+        fleet
+            .apply(&launched(5, "g2", Cause::Recover, sys_ts(120)))
+            .await
+            .unwrap();
+        // A turn signal alone does not answer it.
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g2",
+                sys_ts(121),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert_eq!(w.steers[0].answered_at, None);
+        // The current generation reports: the stuck message is answered.
+        fleet
+            .apply(&worker_event(
+                7,
+                "t1",
+                "g2",
+                sys_ts(130),
+                WorkerMessage::Done {
+                    summary: "finished".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert!(w.steers[0].answered_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn two_relaunches_hand_each_message_over_once_to_each_new_worker() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        for ev in [
+            steer_delivered(3, "s1", sys_ts(110)),
+            supervisor_event(
+                4,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet.apply(&ev).await.unwrap();
+        }
+        fleet
+            .apply(&launched(5, "g2", Cause::Relaunch, sys_ts(120)))
+            .await
+            .unwrap();
+        fleet
+            .apply(&supervisor_event(
+                6,
+                "t1",
+                sys_ts(121),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g2".into(),
+                    mark: None,
+                },
+            ))
+            .await
+            .unwrap();
+        // g2 never answers; a second relaunch hands it over again, once.
+        fleet
+            .apply(&launched(7, "g3", Cause::Relaunch, sys_ts(130)))
+            .await
+            .unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert_eq!(
+            w.handed_over(false)
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1"]
+        );
+        fleet
+            .apply(&supervisor_event(
+                8,
+                "t1",
+                sys_ts(131),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g3".into(),
+                    mark: None,
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                9,
+                "t1",
+                "g3",
+                sys_ts(140),
+                WorkerMessage::Done {
+                    summary: "finished".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert!(w.steers[0].answered_at.is_some());
+        assert_eq!(w.steers.len(), 1);
     }
 }

@@ -1113,6 +1113,66 @@ async fn standing_approval_is_held_for_an_unanswered_message_until_answered() {
 }
 
 #[tokio::test]
+async fn a_message_handed_to_a_replacement_worker_holds_until_it_answers() {
+    // The supervisor re-delivers an unanswered message to a replacement
+    // worker, so it shows as Delivered (or Read) to the new generation,
+    // not Answered: the merge waits for the new worker, then goes ahead.
+    let h = approved().await;
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Fix the essential thing the first worker missed.",
+            TaskMessageStatus::Delivered,
+        )],
+    );
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .all(|w| !matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+    assert_eq!(held_reasons(&h).len(), 1, "{:?}", held_reasons(&h));
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Fix the essential thing the first worker missed.",
+            TaskMessageStatus::Read,
+        )],
+    );
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .all(|w| !matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Fix the essential thing the first worker missed.",
+            TaskMessageStatus::Answered,
+        )],
+    );
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .any(|w| matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+}
+
+#[tokio::test]
 async fn standing_approval_is_held_for_local_commits_past_the_head() {
     let h = approved().await;
     h.engine

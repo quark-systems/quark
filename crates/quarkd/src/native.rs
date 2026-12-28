@@ -413,6 +413,7 @@ mod tests {
             effort: None,
             note: None,
             steers: &[],
+            handed_over: &[],
             extra_env: &none,
             inherited: &Default::default(),
             config_unknown: false,

@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use quark_coordinator::Coordinator;
 use quark_core::{ProjectId, TaskId};
-use quark_supervisor::{Nudge, Quiet, Supervisor};
+use quark_supervisor::{Nudge, Quiet, Supervisor, FLEET_CHECK_NUDGE_PREFIX};
 
 /// How often the fleet is checked.
 pub const INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -141,7 +141,7 @@ impl Plan {
 /// What a worker is told when it is nudged.
 pub fn nudge_message(idle: Duration) -> String {
     format!(
-        "Quark's fleet check: nothing has happened in your session for {} minutes. If you \
+        "{FLEET_CHECK_NUDGE_PREFIX} nothing has happened in your session for {} minutes. If you \
          are waiting on something, report it (blocked, or ask your question). If your work \
          is finished, report done. Otherwise carry on.",
         idle.as_secs() / 60
