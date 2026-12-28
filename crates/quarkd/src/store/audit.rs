@@ -590,5 +590,4 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert_eq!(store.audit_log_rows_for_tests().unwrap().len(), 1);
     }
-
 }
