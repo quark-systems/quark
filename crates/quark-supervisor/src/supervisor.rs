@@ -182,11 +182,32 @@ fn local_work_key(
 /// ready to start there, so callers that would otherwise retry on the
 /// next tick fail the task instead, while other errors (a host still
 /// waking, a write that may land) keep their existing treatment.
+/// How a launch's short try at stopping a settle of the session it
+/// is about to resume went.
+enum SettleTry {
+    /// Clear to resume; `true` when the session is on the dummy
+    /// model with nothing remembered, so start fresh instead.
+    Clear(bool),
+    /// Not clear yet: nothing was launched. The next pass asks
+    /// again, re-checking the task and its assignment first.
+    Pending,
+}
+
+/// How long a launch tries, once, to stop a settle of the session
+/// it is about to resume. Short on purpose: a slow host (or a slow
+/// local restore) must not hold up the supervision pass, so the
+/// launch defers and the next pass tries again.
+const SETTLE_TRY: Duration = Duration::from_millis(500);
+
 enum LaunchError {
     Failed(CoreError),
     /// The worker's harness could not be set up on its worker host, with
     /// the cause, scrubbed of the launch's environment values.
     PrepareFailed(String),
+    /// A resume's settle of the same session was not clear within the
+    /// launch's short try. Nothing was launched; the next supervision
+    /// pass asks again, so one slow host does not hold up the tick.
+    SettlePending,
 }
 
 impl From<CoreError> for LaunchError {
@@ -200,14 +221,22 @@ impl LaunchError {
         match self {
             LaunchError::Failed(e) => e,
             LaunchError::PrepareFailed(reason) => CoreError::Backend(reason),
+            LaunchError::SettlePending => CoreError::Backend(
+                "a settle of the same session was not clear yet; the resume retries on the next pass"
+                    .into(),
+            ),
         }
     }
 
     fn prepare_failed(&self) -> Option<&str> {
         match self {
             LaunchError::PrepareFailed(reason) => Some(reason),
-            LaunchError::Failed(_) => None,
+            LaunchError::Failed(_) | LaunchError::SettlePending => None,
         }
+    }
+
+    fn is_settle_pending(&self) -> bool {
+        matches!(self, LaunchError::SettlePending)
     }
 }
 
@@ -1233,6 +1262,69 @@ impl Supervisor {
         )))
     }
 
+    /// One short try at [`Self::wait_or_cancel_settle_on`], for the
+    /// launch path only. Claims the session (dropping any queued
+    /// settle and asking a running one to stop) synchronously, then
+    /// asks the host and waits for a local settle only within
+    /// [`SETTLE_TRY`]. On `Pending` the hold is released as on
+    /// a timeout: the queued settle was already dropped by the claim,
+    /// so nothing restarts until a later end re-queues it, and a
+    /// cancel or relaunch in between is free to act on the task.
+    async fn try_wait_or_cancel_settle_on(
+        &self,
+        host: Option<&HostId>,
+        session: &str,
+    ) -> SettleTry {
+        {
+            let mut inner = self.settle_state.inner.lock().unwrap();
+            inner.pending.retain(|e| e.session != session);
+            inner.held.insert(session.to_string());
+            if let Some((active, cancel)) = &inner.active {
+                if active == session {
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        let deadline = Instant::now() + SETTLE_TRY;
+        let mut start_fresh = false;
+        if let Some(host) = host {
+            let Some(place) = self.hosts.as_ref().and_then(|hosts| hosts.connected(host)) else {
+                release_held(&self.settle_state, session);
+                return SettleTry::Pending;
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let asked =
+                tokio::time::timeout(remaining, place.opencode_settle_cancel(session, remaining))
+                    .await;
+            match asked {
+                Ok(Ok(Some(crate::hosts::SettleCancel::Clear))) | Ok(Ok(None)) => {}
+                Ok(Ok(Some(crate::hosts::SettleCancel::ClearStartFresh))) => {
+                    start_fresh = true;
+                }
+                _ => {
+                    release_held(&self.settle_state, session);
+                    return SettleTry::Pending;
+                }
+            }
+        }
+        while Instant::now() < deadline {
+            if self
+                .settle_state
+                .inner
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .is_none_or(|(active, _)| active != session)
+            {
+                return SettleTry::Clear(start_fresh);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        release_held(&self.settle_state, session);
+        SettleTry::Pending
+    }
+
     /// Say once, per generation, that a worker host's unpushed check was
     /// not made: the task still finishes (a sleeping host or an older
     /// relay must never block it for good), but the check is not read
@@ -1935,16 +2027,30 @@ impl Supervisor {
                     session: session.clone(),
                     armed: true,
                 });
-                let start_fresh = self
-                    .wait_or_cancel_settle_on(a.host.as_ref(), session, Duration::from_secs(60))
-                    .await?;
+                // A short try, not the 60 s wait: a settle still
+                // stopping defers this launch and the next pass asks
+                // again, so one slow host does not hold up the tick.
+                // Nothing is launched on `Pending`, and the hold the
+                // try released is re-taken on the next try.
+                let start_fresh = match self
+                    .try_wait_or_cancel_settle_on(a.host.as_ref(), session)
+                    .await
+                {
+                    SettleTry::Clear(start_fresh) => start_fresh,
+                    SettleTry::Pending => return Err(LaunchError::SettlePending),
+                };
                 let dummy_start_fresh = if a.host.is_none() {
                     match &self.settle {
                         Some(settle) => {
-                            matches!(
-                                settle.restore_if_dummy(session).await,
-                                DummyRestore::StartFresh
-                            )
+                            match tokio::time::timeout(SETTLE_TRY, settle.restore_if_dummy(session))
+                                .await
+                            {
+                                Ok(DummyRestore::StartFresh) => true,
+                                Ok(_) => false,
+                                // A slow restore defers like a slow
+                                // cancel; the next try re-checks it.
+                                Err(_) => return Err(LaunchError::SettlePending),
+                            }
                         }
                         None => false,
                     }
@@ -4981,6 +5087,11 @@ impl Supervisor {
             // task fails with the cause. A later relaunch, once the host
             // is healthy, starts it again; the worktree is kept.
             Err(e) => {
+                if e.is_settle_pending() {
+                    // The settle is still stopping: retry next pass,
+                    // without counting a recovery or failing the task.
+                    return Ok(());
+                }
                 let Some(reason) = e.prepare_failed().map(str::to_string) else {
                     return Err(e.into_core());
                 };
@@ -5226,6 +5337,11 @@ impl Supervisor {
             // leaving it parked to be retried. A later relaunch works
             // once the host is healthy.
             Err(e) => {
+                if e.is_settle_pending() {
+                    // The settle is still stopping: stay parked and
+                    // try again on the next pass.
+                    return Ok(false);
+                }
                 let Some(reason) = e.prepare_failed().map(str::to_string) else {
                     return Err(e.into_core());
                 };

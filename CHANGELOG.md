@@ -46,6 +46,7 @@ page lists every merged pull request.
 - A pull request waiting on automatic merge now says GitHub is limiting requests even when that limit stopped its last read.
 - An OpenCode worker on a worker host whose configuration variables clash now says to fix them on that host.
 - A worker's report after its status file is cut short counts again instead of being ignored.
+- Resuming an OpenCode worker no longer waits up to a minute for a session settle to stop before other tasks are looked at: if the settle is still stopping, that worker's start is put off to the next pass and the other tasks carry on.
 - A finished, cancelled or relaunched OpenCode worker no longer starts working again when someone opens OpenCode on the host: Quark now settles the worker's session, so OpenCode does not resume it on its own. This covers built-in providers too, by switching the settle run to a dummy provider and back.
 - The same settling now happens for OpenCode workers on a separate worker host: its relay settles the session in that host's own OpenCode database, so opening OpenCode there no longer resumes finished workers. Quark tries again when a host is offline. A host with an older relay is left as it was until its relay is updated.
 - On EKS, `eks.py deploy` refuses a commit that would replace Substrate's workers under running worker hosts, and points to `eks.py up`, which upgrades Substrate in order.
