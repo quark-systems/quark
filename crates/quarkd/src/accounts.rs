@@ -1067,20 +1067,21 @@ impl Accounts {
                 outcomes.push(("account_key".into(), removed));
             }
             for (kind, removed) in outcomes {
-                let record = crate::store::SecretChangeRecord {
-                    project_id: None,
-                    kind: if kind == credentials::HOST_TOKEN {
-                        "account_host_token"
-                    } else {
-                        "account_key"
-                    },
-                    action: if removed { "deleted" } else { "delete_failed" },
-                    secret_name: id.clone(),
-                    person: None,
-                    provenance: crate::person::Provenance::Unknown,
+                let kind = if kind == credentials::HOST_TOKEN {
+                    "account_host_token"
+                } else {
+                    "account_key"
                 };
-                if let Err(e) = self.store.record_secret_change(&record) {
-                    tracing::error!(kind = record.kind, project = "", error = %e, "could not record who changed a secret");
+                let mut entry =
+                    crate::store::AuditEntry::new(format!("{kind}.delete"), kind, id.clone())
+                        .with_result(if removed {
+                            crate::store::AuditResult::Done
+                        } else {
+                            crate::store::AuditResult::Failed
+                        });
+                entry.actor_kind = crate::store::AuditActorKind::Unknown;
+                if let Err(e) = self.store.record_audit(&entry) {
+                    tracing::error!(kind, project = "", error = %e, "could not record who changed a secret");
                 }
             }
         }

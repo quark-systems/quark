@@ -110,7 +110,7 @@ pub async fn delete_project(
     UrlPath(id): UrlPath<String>,
     Json(input): Json<DeleteProject>,
 ) -> Result<StatusCode, ApiError> {
-    let audit = super::secret_audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::new(person, access);
     let pid = id.clone();
     let project = db(&state, move |s| s.get_project(&pid)).await?;
     if input.confirm_name.trim() != project.name {
@@ -134,6 +134,11 @@ pub async fn delete_project(
     // What secrets this Project holds, before they go. One audit row
     // per secret, written after the deletions below: `deleted` only
     // for what really went, `delete_failed` for what was left behind.
+    // The owner row cascades away with the Project, so capture it
+    // before the deletion below: the audit entries for the secrets
+    // use it as their accountable person when no person asked.
+    let owner_pid = id.clone();
+    let owner = db(&state, move |s| s.project_owner(&owner_pid)).await?;
     let secrets = db(&state, move |s| {
         let secrets = s.project_secrets(&id)?;
         s.delete_project(&id)?;
@@ -168,11 +173,12 @@ pub async fn delete_project(
         audit
             .record_after(
                 &state,
-                audit.record(
+                audit.record_with_owner(
                     "project_secret",
                     "deleted",
                     secret_id,
                     Some(project.id.clone()),
+                    owner.clone(),
                 ),
             )
             .await;
@@ -181,11 +187,12 @@ pub async fn delete_project(
         audit
             .record_after(
                 &state,
-                audit.record(
+                audit.record_with_owner(
                     "project_secret",
                     "delete_failed",
                     secret_id,
                     Some(project.id.clone()),
+                    owner.clone(),
                 ),
             )
             .await;
@@ -194,11 +201,12 @@ pub async fn delete_project(
         audit
             .record_after(
                 &state,
-                audit.record(
+                audit.record_with_owner(
                     "project_credential",
                     if removed { "deleted" } else { "delete_failed" },
                     kind,
                     Some(project.id.clone()),
+                    owner.clone(),
                 ),
             )
             .await;

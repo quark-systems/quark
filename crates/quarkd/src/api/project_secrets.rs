@@ -301,7 +301,7 @@ async fn save(
     id: &str,
     input: SetProjectSecret,
     old: Option<ProjectSecretRow>,
-    audit: Option<super::secret_audit::AuditCall>,
+    audit: Option<super::audit::AuditCall>,
 ) -> Result<ProjectSecret, ApiError> {
     let credentials = state.accounts.credentials();
     let service = ps::service(project, id);
@@ -425,7 +425,7 @@ pub async fn add_secret(
     Json(input): Json<SetProjectSecret>,
 ) -> Result<Json<ProjectSecret>, ApiError> {
     ensure_secrets(&rt)?;
-    let audit = super::secret_audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::new(person, access);
     let pid = id.clone();
     let others = db(&state, move |s| {
         s.get_project(&pid)?;
@@ -464,7 +464,7 @@ pub async fn change_secret(
     Json(input): Json<SetProjectSecret>,
 ) -> Result<Json<ProjectSecret>, ApiError> {
     ensure_secrets(&rt)?;
-    let audit = super::secret_audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::new(person, access);
     if !ps::id_ok(&secret) {
         return Err(ApiError::not_found());
     }
@@ -498,7 +498,7 @@ pub async fn remove_secret(
     Path((id, secret)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     ensure_secrets(&rt)?;
-    let audit = super::secret_audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::new(person, access);
     if !ps::id_ok(&secret) {
         return Err(ApiError::not_found());
     }

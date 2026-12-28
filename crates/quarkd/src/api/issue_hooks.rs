@@ -144,7 +144,7 @@ pub async fn make_hook(
     Path(id): Path<String>,
 ) -> Result<Json<IssueHook>, ApiError> {
     ensure_secrets(&rt)?;
-    let audit = super::secret_audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::new(person, access);
     let pid = id.clone();
     super::db(&state, move |s| s.get_project(&pid)).await?;
     let tracking = issues(&state).tracking(&id);

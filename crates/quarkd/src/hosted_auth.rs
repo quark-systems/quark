@@ -845,16 +845,14 @@ mod tests {
                 let Some(axum::Extension(person)) = person else {
                     return StatusCode::UNAUTHORIZED;
                 };
-                store
-                    .record_secret_change(&crate::store::SecretChangeRecord {
-                        project_id: Some("p1".into()),
-                        kind: "project_credential",
-                        action: "created",
-                        secret_name: "github-token".into(),
-                        person: Some(person),
-                        provenance: crate::person::Provenance::Unknown,
-                    })
-                    .unwrap();
+                let mut entry = crate::store::AuditEntry::new(
+                    "credential.create",
+                    "project_credential",
+                    "github-token",
+                )
+                .by_person(person, None);
+                entry.project_id = Some("p1".into());
+                store.record_audit(&entry).unwrap();
                 StatusCode::OK
             };
         let app = axum::Router::new()
@@ -882,7 +880,7 @@ mod tests {
             .unwrap();
         let res = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let rows = store.secret_audit_rows_for_tests().unwrap();
+        let rows = store.audit_log_rows_for_tests().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].issuer.as_deref(), Some(ISSUER));
         assert_eq!(rows[0].subject.as_deref(), Some("user_42"));
@@ -897,7 +895,7 @@ mod tests {
             .unwrap();
         let res = tower::ServiceExt::oneshot(app, req).await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(store.secret_audit_rows_for_tests().unwrap().len(), 1);
+        assert_eq!(store.audit_log_rows_for_tests().unwrap().len(), 1);
     }
 
     #[test]
