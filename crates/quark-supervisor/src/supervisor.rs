@@ -186,6 +186,11 @@ fn local_work_key(
 /// next tick fail the task instead, while other errors (a host still
 /// waking, a write that may land) keep their existing treatment.
 enum LaunchError {
+    /// The task ended or went into review while this launch was
+    /// running, so no worker is needed for it any more. The
+    /// session just created, if any, was ended by its own id and
+    /// nothing was recorded.
+    NotNeeded,
     Failed(CoreError),
     /// The worker's harness could not be set up on its worker host, with
     /// the cause, scrubbed of the launch's environment values.
@@ -266,6 +271,7 @@ impl From<CoreError> for LaunchError {
 impl LaunchError {
     fn into_core(self) -> CoreError {
         match self {
+            LaunchError::NotNeeded => CoreError::Backend("the task ended while its worker was being brought back".into()),
             LaunchError::Failed(e) => e,
             LaunchError::PrepareFailed(reason) => CoreError::Backend(reason),
             LaunchError::SettlePending => CoreError::Backend(
@@ -278,7 +284,7 @@ impl LaunchError {
     fn prepare_failed(&self) -> Option<&str> {
         match self {
             LaunchError::PrepareFailed(reason) => Some(reason),
-            LaunchError::Failed(_) | LaunchError::SettlePending => None,
+            LaunchError::NotNeeded | LaunchError::Failed(_) | LaunchError::SettlePending => None,
         }
     }
 
@@ -356,6 +362,7 @@ pub struct HostWorktree {
 /// was already gone and no screen could be read), and the previous
 /// generation's exit screen (`None` when there is none to compare
 /// against).
+#[derive(Clone)]
 struct ExitInfo {
     code: Option<i32>,
     screen: Option<String>,
@@ -476,6 +483,9 @@ pub struct Config {
     pub session_check_window: Duration,
     /// How long between two asks while a session check cannot tell.
     pub session_check_interval: Duration,
+    /// First wait before a failed background restart job (recovery, wake
+    /// or a resumed spawn) is tried again; doubling per attempt.
+    pub restart_retry_base: Duration,
     /// Most workers running at once in one Project. A message or relaunch
     /// that would start a finished task's worker again is refused while
     /// this many already run. `None` leaves the count to dispatch.
@@ -515,6 +525,7 @@ impl Config {
             background_cache: BACKGROUND_CACHE,
             session_check_window: Duration::from_secs(60),
             session_check_interval: Duration::from_secs(10),
+            restart_retry_base: Duration::from_secs(30),
             max_workers: None,
             opencode_db: None,
         }
@@ -1058,6 +1069,8 @@ pub type RecoveredHook = Arc<dyn Fn(&[TaskId]) + Send + Sync>;
 /// Production supervisors set none.
 pub type BeforeDeliveredHook = Arc<dyn Fn(&Path) + Send + Sync>;
 
+#[derive(Clone)]
+#[allow(clippy::type_complexity)]
 pub struct Supervisor {
     log: Arc<dyn EventLog>,
     ledger: TaskLedger,
@@ -1074,54 +1087,66 @@ pub struct Supervisor {
     memory: Option<Arc<dyn quark_worker::ProjectMemory>>,
     artifacts: Option<Arc<dyn quark_worker::ArtifactSink>>,
     hosts: Option<Arc<dyn crate::hosts::WorkerHosts>>,
-    worker_limit: Mutex<Option<Arc<dyn WorkerLimit>>>,
+    worker_limit: Arc<Mutex<Option<Arc<dyn WorkerLimit>>>>,
     lookup: Option<Arc<dyn PullRequestLookup>>,
-    locks: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
+    locks: Arc<Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Short per-task locks held only while recording a launch or
+    /// applying a worker message's transitions, never over a host,
+    /// forge or git call: they keep a late report and a recovery
+    /// launch from recording past each other.
+    transition_locks: Arc<Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>>,
     /// Harness permission requests asked as decisions, by task and
     /// request id: what the plugin reported, so an answer can be sent
     /// back for that request.
-    permissions: Mutex<HashMap<(ProjectId, TaskId, String), PermissionState>>,
+    permissions: Arc<Mutex<HashMap<(ProjectId, TaskId, String), PermissionState>>>,
     /// Permission requests already answered, whose `Ask` has not been
     /// recorded yet: a reply in the same pass as the request must not
     /// leave the question open behind it.
-    answered_permissions: Mutex<HashSet<(ProjectId, TaskId, String)>>,
-    watches: Mutex<HashMap<Key, Watch>>,
-    clock: Mutex<Clock>,
+    answered_permissions: Arc<Mutex<HashSet<(ProjectId, TaskId, String)>>>,
+    watches: Arc<Mutex<HashMap<Key, Watch>>>,
+    clock: Arc<Mutex<Clock>>,
     /// When a done task's worktree was last offered back to the pool, so
     /// one kept for its work is retried every [`RETRY_KEPT`], not every tick.
-    give_backs: Mutex<HashMap<Key, std::time::Instant>>,
+    give_backs: Arc<Mutex<HashMap<Key, std::time::Instant>>>,
     /// Generations already asked once to push and open a pull request
     /// before reporting done with unpushed commits.
-    unpushed_nudged: Mutex<HashSet<(ProjectId, TaskId, String)>>,
+    unpushed_nudged: Arc<Mutex<HashSet<(ProjectId, TaskId, String)>>>,
     /// Generations whose unpushed check was not made on a worker host,
     /// already said once.
-    unpushed_check_missed: Mutex<HashSet<(ProjectId, TaskId, String)>>,
+    unpushed_check_missed: Arc<Mutex<HashSet<(ProjectId, TaskId, String)>>>,
     /// The last local-work answer a worker host gave, by
     /// `(project, task, head sha)`: a host that goes to sleep holds no
     /// new commits while it is away, so a merge check that finds it
     /// asleep uses the kept answer for the same head instead of
     /// holding for good. In memory only: after a restart there is no
     /// kept answer and the bounded host-unasked hold applies.
-    host_local_work: Mutex<HashMap<(ProjectId, TaskId, String), KeptLocalWork>>,
+    host_local_work: Arc<Mutex<HashMap<(ProjectId, TaskId, String), KeptLocalWork>>>,
     /// When a warm-up ask gave no answer for a host, until when not
     /// to ask ahead for it again. The merge check itself still asks.
-    warm_backoff: Mutex<HashMap<HostId, std::time::Instant>>,
+    warm_backoff: Arc<Mutex<HashMap<HostId, std::time::Instant>>>,
     /// [`WARM_BACKOFF`], unless set otherwise.
     warm_backoff_after: Duration,
-    handling: tokio::sync::Mutex<Seq>,
+    handling: Arc<tokio::sync::Mutex<Seq>>,
     /// Settles an OpenCode session, in the background, one at a time.
     settle: Option<Arc<dyn OpencodeSettle>>,
     /// Settles an OpenCode session on a worker host, through its relay.
     host_settle: Option<Arc<dyn HostOpencodeSettle>>,
     /// Shared queue state, so clones of the supervisor see one queue.
     settle_state: Arc<SettleState>,
+    /// Background restart jobs (recovery, wake, resumed spawn) in
+    /// flight or waiting out a growing retry wait, by task.
+    restart_jobs: Arc<Mutex<HashMap<Key, RestartJobEntry>>>,
+    /// Recoveries and wakes finished by background jobs since the last
+    /// pass, for the next [`Tick`] to report: a job runs outside a
+    /// pass, so its count cannot go into the pass that started it.
+    pending_counts: Arc<Mutex<(Vec<TaskId>, usize)>>,
     /// Notified with the tasks a pass recovered, so the daemon can
     /// name them (e.g. in a kill notice).
     recovered_hook: Option<RecoveredHook>,
     before_delivered: Option<BeforeDeliveredHook>,
     /// Last background-job answer per task, reused for
     /// [`BACKGROUND_CACHE`]: a host is asked at most that often.
-    background_cache: Mutex<HashMap<Key, (BackgroundState, Instant)>>,
+    background_cache: Arc<Mutex<HashMap<Key, (BackgroundState, Instant)>>>,
 }
 
 /// How often a done task whose worktree was kept (it held work that had not
@@ -1135,6 +1160,48 @@ pub const RETRY_KEPT: Duration = Duration::from_secs(30 * 60);
 /// it must never fail the launch.
 pub trait Launched: Send + Sync {
     fn launched(&self, project: &ProjectId, env: &std::collections::BTreeMap<String, String>);
+}
+
+/// What a background restart job does, once it holds the task's lock.
+#[derive(Clone)]
+enum RestartJobKind {
+    /// Replace a worker whose session ended (see [`Supervisor::recover_worker`]).
+    Recover {
+        exit: ExitInfo,
+        /// The generation `exit` was read from; the job does nothing
+        /// when a newer generation is current by the time it runs.
+        generation: String,
+    },
+    /// Start a parked worker again (see [`Supervisor::wake_parked`]).
+    Wake { opened: bool },
+    /// Finish a spawn a crash interrupted (see [`Supervisor::start`]).
+    Start,
+}
+
+struct RestartJobEntry {
+    running: bool,
+    attempts: u32,
+    next_try: Instant,
+    /// The task's host was not connected at the last failure, or
+    /// has been seen away since: the wait is then cleared on the
+    /// next pass that finds the host connected again, and only
+    /// then. A connected host that keeps failing keeps its wait,
+    /// so its attempts add up.
+    host_away_since_failure: bool,
+}
+
+/// The wait before the next attempt of a restart job that has failed
+/// `attempts` times: the configured base, doubling per attempt, capped
+/// at about two minutes. Main tried again on every pass, so a long
+/// wait would hide a host that is back; a person or coordinator
+/// request clears the entry at once instead (see
+/// [`Supervisor::clear_restart_job`]).
+fn restart_retry_wait(base: Duration, attempts: u32) -> Duration {
+    Duration::from_millis(
+        base.as_millis()
+            .saturating_mul(2u128.pow(attempts.saturating_sub(1).min(5)))
+            .min(2 * 60 * 1000) as u64,
+    )
 }
 
 impl Supervisor {
@@ -1173,26 +1240,29 @@ impl Supervisor {
             memory: None,
             artifacts: None,
             hosts: None,
-            worker_limit: Mutex::default(),
+            worker_limit: Arc::default(),
             lookup: None,
-            locks: Mutex::default(),
-            permissions: Mutex::default(),
-            answered_permissions: Mutex::default(),
-            watches: Mutex::default(),
-            clock: Mutex::default(),
-            give_backs: Mutex::default(),
-            unpushed_nudged: Mutex::default(),
-            unpushed_check_missed: Mutex::default(),
-            host_local_work: Mutex::default(),
-            warm_backoff: Mutex::default(),
+            locks: Arc::default(),
+            transition_locks: Arc::default(),
+            permissions: Arc::default(),
+            answered_permissions: Arc::default(),
+            watches: Arc::default(),
+            clock: Arc::default(),
+            give_backs: Arc::default(),
+            unpushed_nudged: Arc::default(),
+            unpushed_check_missed: Arc::default(),
+            host_local_work: Arc::default(),
+            warm_backoff: Arc::default(),
             warm_backoff_after: WARM_BACKOFF,
-            handling: tokio::sync::Mutex::new(handled),
+            handling: Arc::new(tokio::sync::Mutex::new(handled)),
             settle: None,
             host_settle: None,
             settle_state: Arc::default(),
+            restart_jobs: Arc::default(),
+            pending_counts: Arc::default(),
             recovered_hook: None,
             before_delivered: None,
-            background_cache: Mutex::default(),
+            background_cache: Arc::default(),
         })
     }
 
@@ -2121,10 +2191,128 @@ impl Supervisor {
             .clone()
     }
 
+    fn transition_lock(&self, key: &Key) -> Arc<tokio::sync::Mutex<()>> {
+        self.transition_locks
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_default()
+            .clone()
+    }
+
     fn worker(&self, project: &ProjectId, task: &TaskId) -> Result<Worker> {
         self.fleet
             .get(project, task)
             .ok_or_else(|| CoreError::NotFound(format!("task {task} in {project}")))
+    }
+
+    /// Start a background job to bring `key`'s worker back, if none is
+    /// running or waiting out a retry wait for it. The job holds the
+    /// task's lock for its whole run, so a cancel, relaunch or message
+    /// waits for it and then acts on what it made; a pass never waits
+    /// on it. Returns whether a job was started.
+    ///
+    /// No worker-limit check: as before these jobs were inline, a
+    /// recovery, wake or resumed spawn replaces a worker that already
+    /// had a place, so refusing it for room would leave a crashed
+    /// worker dead when a limit was lowered or several came back at
+    /// once. Room is only asked for a worker with no place yet, in
+    /// [`Supervisor::check_restartable`].
+    async fn start_restart_job(&self, key: &Key, kind: RestartJobKind) -> bool {
+        {
+            let jobs = self.restart_jobs.lock().unwrap();
+            if let Some(entry) = jobs.get(key) {
+                if entry.running || Instant::now() < entry.next_try {
+                    return false;
+                }
+            }
+        }
+        {
+            let mut jobs = self.restart_jobs.lock().unwrap();
+            let entry = jobs.entry(key.clone()).or_insert(RestartJobEntry {
+                running: false,
+                attempts: 0,
+                next_try: Instant::now(),
+                host_away_since_failure: false,
+            });
+            if entry.running || Instant::now() < entry.next_try {
+                return false;
+            }
+            entry.running = true;
+            entry.host_away_since_failure = false;
+        }
+        tokio::spawn(run_restart_job(self.clone(), key.clone(), kind));
+        true
+    }
+
+    /// How many distinct tasks other than `exclude` already hold a
+    /// worker slot: a live generation, or a restart job still
+    /// running. A task whose job has launched but not finished is
+    /// counted once, not once as a worker and once as a job, and
+    /// only tasks of `project` count when one is given; with
+    /// `machine_only`, only tasks on this machine (no worker host).
+    /// The one place worker counts are made.
+    fn occupied_slots(
+        &self,
+        project: Option<&ProjectId>,
+        machine_only: bool,
+        exclude: &Key,
+    ) -> usize {
+        let mut keys = HashSet::new();
+        for o in self.fleet.all() {
+            if (o.project.clone(), o.task.clone()) == *exclude
+                || project.is_some_and(|p| p != &o.project)
+                || machine_only && o.assignment.host.is_some()
+                || o.current.as_ref().is_none_or(|g| g.exited.is_some())
+            {
+                continue;
+            }
+            keys.insert((o.project.clone(), o.task.clone()));
+        }
+        for (key, entry) in self.restart_jobs.lock().unwrap().iter() {
+            if !entry.running
+                || key == exclude
+                || project.is_some_and(|p| p != &key.0)
+                || machine_only
+                    && self
+                        .fleet
+                        .get(&key.0, &key.1)
+                        .is_none_or(|w| w.assignment.host.is_some())
+            {
+                continue;
+            }
+            keys.insert(key.clone());
+        }
+        keys.len()
+    }
+
+    /// Forget a retry wait for `key`, so the next pass tries at once.
+    /// Only a waiting entry is cleared: a running job keeps its
+    /// entry and clears itself when it finishes. Called on a
+    /// person's or coordinator's request (message, open, relaunch,
+    /// spawn), when the task's host is connected again, and when the
+    /// task is finished, so old attempts do not count later and
+    /// entries do not stay forever.
+    fn clear_restart_job(&self, key: &Key) {
+        let mut jobs = self.restart_jobs.lock().unwrap();
+        if jobs.get(key).is_some_and(|entry| !entry.running) {
+            jobs.remove(key);
+        }
+    }
+
+    /// Wait for a restart job already running for `key` to finish.
+    /// Used by a person's request, which waits for the job as it
+    /// waits for a settle.
+    async fn await_restart_job(&self, key: &Key) {
+        while self
+            .restart_jobs
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|entry| entry.running)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     // ---- spawn ---------------------------------------------------------
@@ -2151,6 +2339,7 @@ impl Supervisor {
             )));
         }
         let key = (project.clone(), task.clone());
+        self.await_restart_job(&key).await;
         let _guard = self.lock(&key).await;
         self.refresh().await?;
         if self.state(&project, &task) != TaskState::Unknown {
@@ -2167,6 +2356,8 @@ impl Supervisor {
         self.record(&project, &task, SupervisorEvent::Assigned { assignment })
             .await?;
         self.start(&project, &task).await?;
+        // A successful spawn supersedes any retry wait left behind.
+        self.clear_restart_job(&key);
         self.worker(&project, &task)
     }
 
@@ -2221,6 +2412,102 @@ impl Supervisor {
         result.map(drop)
     }
 
+    /// Whether a recovery or wake launch is still needed: the
+    /// generation it replaces is still the current one, and the
+    /// task has not ended or gone into review meanwhile. A late
+    /// report from the ended generation can move the task while
+    /// the launch waits on its host; `handle_message` takes the
+    /// same transition lock, so the check and the recording below
+    /// exclude each other.
+    fn launch_still_needed(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        cause: Cause,
+        previous: Option<&str>,
+    ) -> bool {
+        let Some(previous) = previous else {
+            return true;
+        };
+        let Some(w) = self.fleet.get(project, task) else {
+            return false;
+        };
+        if w.current.as_ref().map(|g| g.id.as_str()) != Some(previous) {
+            return false;
+        }
+        match cause {
+            Cause::Recover => matches!(
+                self.state(project, task),
+                TaskState::Running
+                    | TaskState::NeedsDecision
+                    | TaskState::Blocked
+                    | TaskState::Paused
+            ),
+            Cause::Wake => !self.state(project, task).is_finished(),
+            _ => true,
+        }
+    }
+
+    /// Record `Failed` only if this task still needs a worker from
+    /// `previous`: the same generation is still current and the
+    /// state is still one that needs this worker, asked under the
+    /// transition lock shared with `handle_message` and `launch`,
+    /// so a late report cannot be overwritten by a failure found
+    /// after a slow host step. For a wake, `since` carries the
+    /// state and the log position when the wake
+    /// started: failing is kept when both are unchanged (a task
+    /// already in review when the wake started fails as before),
+    /// and skipped when a report of this task came in during the
+    /// wake, handled or only logged. `last_report` cannot serve
+    /// here: it only moves while the generation is live, and a
+    /// parked generation is stopped. Returns whether the failure
+    /// was recorded.
+    async fn fail_if_still_needed(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        cause: Cause,
+        previous: Option<&str>,
+        since: Option<(TaskState, Seq)>,
+        reason: String,
+    ) -> Result<bool> {
+        let key = (project.clone(), task.clone());
+        let lock = self.transition_lock(&key);
+        let _guard = lock.lock().await;
+        let still = match since {
+            Some((state_at_start, after)) => {
+                let Some(previous) = previous else {
+                    return Ok(false);
+                };
+                let mut after = after;
+                let mut reported = false;
+                loop {
+                    let events = self.log.read(after, BATCH).await?;
+                    let Some(last) = events.last().map(|e| e.seq) else {
+                        break;
+                    };
+                    after = last;
+                    reported |= events
+                        .iter()
+                        .any(|e| is_worker_message(e) && e.task.as_ref() == Some(task));
+                }
+                let still =
+                    self.fleet.get(project, task).is_some_and(|w| {
+                        w.current.as_ref().map(|g| g.id.as_str()) == Some(previous)
+                    }) && self.state(project, task) == state_at_start
+                        && !reported;
+                still
+            }
+            None => self.launch_still_needed(project, task, cause, previous),
+        };
+        if !still {
+            return Ok(false);
+        }
+        self.transition(project, task, TaskEvent::Failed { reason })
+            .await?;
+        Ok(true)
+    }
+
     /// Launch a new worker generation on the task's worktree. The caller
     /// holds the task's lock.
     #[allow(clippy::too_many_arguments)]
@@ -2236,6 +2523,7 @@ impl Supervisor {
     ) -> std::result::Result<Generation, LaunchError> {
         self.forget_host_local_work(project, task);
         let w = self.worker(project, task)?;
+        let previous_generation = w.current.as_ref().map(|g| g.id.clone());
         let a = &w.assignment;
         let (harness, model, effort) = next_agent(&w, over);
         let env = over
@@ -2607,6 +2895,14 @@ impl Supervisor {
                     .await?
             }
         };
+        // The task may have ended or gone into review while this
+        // launch waited on its host: do not create a session for
+        // a worker nobody needs.
+        if matches!(cause, Cause::Recover | Cause::Wake)
+            && !self.launch_still_needed(project, task, cause, previous_generation.as_deref())
+        {
+            return Err(LaunchError::NotNeeded);
+        }
         // The agent's `ready` hook can fire as soon as it starts.
         let before_launch = self.log.head().await?;
         let info = self
@@ -2639,6 +2935,28 @@ impl Supervisor {
         if let Some(launched) = &self.launched {
             launched.launched(project, &launch_env);
         }
+        // The session exists now; the record must exclude a late
+        // report from the previous generation applying its
+        // transitions in between, so the check, the `Launched`
+        // record and the `Started` transition share the
+        // transition lock with `handle_message`. If the task
+        // ended in the gap, end this session by its own id and
+        // record no generation.
+        let record_key = (project.clone(), task.clone());
+        let record_lock = self.transition_lock(&record_key);
+        let _record_guard = record_lock.lock().await;
+        if matches!(cause, Cause::Recover | Cause::Wake)
+            && !self.launch_still_needed(project, task, cause, previous_generation.as_deref())
+        {
+            // Decide under the lock, then end the session after
+            // dropping it: a slow host must not block
+            // `handle_messages` on the transition lock.
+            drop(_record_guard);
+            if let Err(e) = self.sessions.kill(&info.id).await {
+                tracing::warn!(session = %info.id.0, error = %e, "ending a session created for a task that ended meanwhile failed");
+            }
+            return Err(LaunchError::NotNeeded);
+        }
         self.record(
             project,
             task,
@@ -2670,7 +2988,9 @@ impl Supervisor {
         // them before the worker has seen the brief. If typing then
         // fails, nothing is lost: queued messages stay queued and a
         // message delivered but not answered is handed over to the
-        // next generation.
+        // next generation. Inside the transition lock, so a report
+        // handled just after the lock is released already sees the
+        // delivery it answers.
         let deliveries: Vec<String> = steers
             .into_iter()
             .chain(handed_over)
@@ -2679,19 +2999,6 @@ impl Supervisor {
         if !(plan.type_brief && manifest.launch.warm_up.is_some()) {
             self.record_deliveries(project, task, &generation, &deliveries)
                 .await?;
-        }
-        for (reason, kind) in warnings {
-            self.record(
-                project,
-                task,
-                SupervisorEvent::Warning {
-                    generation: generation.clone(),
-                    reason,
-                    attempt: None,
-                    kind,
-                },
-            )
-            .await?;
         }
         // A relaunch from an open decision keeps the task waiting on it:
         // the reference machine has no `Started` out of `NeedsDecision`, and
@@ -2704,6 +3011,20 @@ impl Supervisor {
                 task,
                 TaskEvent::Started {
                     generation: generation.clone(),
+                },
+            )
+            .await?;
+        }
+        drop(_record_guard);
+        for (reason, kind) in warnings {
+            self.record(
+                project,
+                task,
+                SupervisorEvent::Warning {
+                    generation: generation.clone(),
+                    reason,
+                    attempt: None,
+                    kind,
                 },
             )
             .await?;
@@ -2979,8 +3300,12 @@ impl Supervisor {
             return Err(CoreError::Invalid("message is empty".into()));
         }
         let key = (project.clone(), task.clone());
+        self.await_restart_job(&key).await;
         let _guard = self.lock(&key).await;
         self.refresh().await?;
+        // A person's message is a reason to try now, not after a
+        // retry wait left by earlier failures.
+        self.clear_restart_job(&key);
         self.forget_host_local_work(project, task);
         let w = self.worker(project, task)?;
         if self.state(project, task).is_finished()
@@ -3100,13 +3425,8 @@ impl Supervisor {
             None => self.config.max_workers,
         };
         if let Some(max) = max {
-            let running = self
-                .fleet
-                .all()
-                .iter()
-                .filter(|o| &o.project == project && &o.task != task)
-                .filter(|o| o.current.as_ref().is_some_and(|g| g.exited.is_none()))
-                .count();
+            let running =
+                self.occupied_slots(Some(project), false, &(project.clone(), task.clone()));
             if running >= max {
                 return Err(CoreError::Refused(format!(
                     "no room for another worker in this Project ({running} of {max} running); stop a worker or raise the limit, then try again"
@@ -3117,14 +3437,7 @@ impl Supervisor {
             if let Some(max) = limit.machine_max_workers().await {
                 // This machine only: workers on worker hosts do not
                 // count against the machine's cap.
-                let running = self
-                    .fleet
-                    .all()
-                    .iter()
-                    .filter(|o| &o.task != task)
-                    .filter(|o| o.assignment.host.is_none())
-                    .filter(|o| o.current.as_ref().is_some_and(|g| g.exited.is_none()))
-                    .count();
+                let running = self.occupied_slots(None, true, &(project.clone(), task.clone()));
                 if running >= max {
                     return Err(CoreError::Refused(format!(
                         "no room for another worker on this machine ({running} of {max} running); stop a worker or raise the limit, then try again"
@@ -3699,8 +4012,12 @@ impl Supervisor {
         relaunch: Relaunch,
     ) -> Result<Generation> {
         let key = (project.clone(), task.clone());
+        self.await_restart_job(&key).await;
         let _guard = self.lock(&key).await;
         self.refresh().await?;
+        // A relaunch is a reason to try now, and a successful one
+        // supersedes any retry wait left by earlier failures.
+        self.clear_restart_job(&key);
         let w = self.worker(project, task)?;
         if w.is_released() {
             return Err(CoreError::Refused(format!(
@@ -4218,6 +4535,13 @@ impl Supervisor {
                 tracing::warn!(project = %key.0, task = %key.1, error = %e, "supervising task");
             }
         }
+        // Background jobs finished since the last pass report here,
+        // so a pass's counts mean what they meant before jobs ran:
+        // a worker actually launched, not a job merely started.
+        let (recovered, woken) = std::mem::take(&mut *self.pending_counts.lock().unwrap());
+        t.recovered += recovered.len();
+        t.recovered_tasks.extend(recovered);
+        t.woken += woken;
         Ok(t)
     }
 
@@ -5221,19 +5545,27 @@ impl Supervisor {
                             let first = !self.unpushed_nudged.lock().unwrap().contains(&nudged_key);
                             if first {
                                 self.unpushed_nudged.lock().unwrap().insert(nudged_key);
+                                // Queue the nudge without waiting: `steer`
+                                // would wait for a running restart job
+                                // and take the task's lock, stopping the
+                                // whole pass. The job or the next pass
+                                // delivers it.
                                 let _ = self
-                                    .steer(
+                                    .record(
                                         project,
                                         &env.task,
-                                        &format!(
-                                            "You reported done, but {n} commit{} on this branch \
-                                             are on no remote and no pull request is open. Push \
-                                             the branch and open a pull request, then report done \
-                                             again. If no pull request is meant, say so plainly \
-                                             (for example, that this was a report or an \
-                                             investigation with nothing to push) and report done again.",
-                                            if n == 1 { "" } else { "s" }
-                                        ),
+                                        SupervisorEvent::Steer {
+                                            id: uuid::Uuid::new_v4().simple().to_string(),
+                                            text: format!(
+                                                "You reported done, but {n} commit{} on this branch \
+                                                 are on no remote and no pull request is open. Push \
+                                                 the branch and open a pull request, then report done \
+                                                 again. If no pull request is meant, say so plainly \
+                                                 (for example, that this was a report or an \
+                                                 investigation with nothing to push) and report done again.",
+                                                if n == 1 { "" } else { "s" }
+                                            ),
+                                        },
                                     )
                                     .await;
                                 return 0;
@@ -5260,6 +5592,28 @@ impl Supervisor {
                 }
             }
         }
+        // Apply the transitions under the transition lock, against
+        // a fresh read: a recovery launch records `Launched` and
+        // `Started` under the same lock, so this report and that
+        // launch cannot record past each other. A generation that
+        // is no longer current (its replacement was recorded) is
+        // dropped here, and the report counts as it does on main
+        // when it is still current.
+        let transition_key = (project.clone(), env.task.clone());
+        let transition_lock = self.transition_lock(&transition_key);
+        let _guard = transition_lock.lock().await;
+        let Some(current) = self
+            .fleet
+            .get(project, &env.task)
+            .and_then(|w| w.current)
+            .filter(|g| g.id == env.generation)
+        else {
+            return 0;
+        };
+        let _ = current;
+        let Some(record) = self.ledger.states().get(project, &env.task) else {
+            return 0;
+        };
         let events = if review {
             crate::rules::review_transitions(record.state, &message)
         } else {
@@ -5300,7 +5654,29 @@ impl Supervisor {
         let w = self.worker(project, task)?;
         let state = self.state(project, task);
         if state.is_finished() {
+            // A finished task needs no retry wait left behind.
+            self.clear_restart_job(key);
             self.drop_resume_check(project, task, &w).await?;
+        }
+        // A host that was away and is back is a reason to try now,
+        // not after the rest of a retry wait. A host that stayed
+        // connected keeps its wait: clearing on every pass would
+        // try a host that fails at every attempt every 2 s, and
+        // its attempts would never add up.
+        if let (Some(h), Some(hosts)) = (&w.assignment.host, &self.hosts) {
+            if hosts.connected(h).is_some() {
+                if self
+                    .restart_jobs
+                    .lock()
+                    .unwrap()
+                    .get(key)
+                    .is_some_and(|e| e.host_away_since_failure)
+                {
+                    self.clear_restart_job(key);
+                }
+            } else if let Some(entry) = self.restart_jobs.lock().unwrap().get_mut(key) {
+                entry.host_away_since_failure = true;
+            }
         }
         let active = matches!(
             state,
@@ -5328,8 +5704,10 @@ impl Supervisor {
 
         let Some(g) = w.current.clone() else {
             // Assigned but never launched: a crash interrupted the spawn.
-            if state == TaskState::Queued && !w.is_released() {
-                self.start(project, task).await?;
+            if state == TaskState::Queued
+                && !w.is_released()
+                && self.start_restart_job(key, RestartJobKind::Start).await
+            {
                 t.resumed_spawns += 1;
             }
             return Ok(());
@@ -5347,9 +5725,26 @@ impl Supervisor {
         }
 
         if g.exited.is_none() {
-            let info = (g.backend == self.sessions.name())
-                .then(|| sessions.get(&g.session))
+            let mut info = (g.backend == self.sessions.name())
+                .then(|| sessions.get(&g.session).cloned())
                 .flatten();
+            if info.is_none() && g.backend == self.sessions.name() {
+                // The snapshot was taken before a background restart
+                // job created this generation's session: re-list, or
+                // a live worker would be recorded as ended. A failing
+                // re-list says nothing about the session, so leave the
+                // task alone until the next pass rather than recording
+                // an exit on a guess.
+                match self.sessions.list().await {
+                    Ok(all) => {
+                        info = all.into_iter().find(|i| i.id == g.session);
+                    }
+                    Err(e) => {
+                        tracing::warn!(session = %g.session.0, error = %e, "re-listing sessions failed; leaving the task alone this pass");
+                        return Ok(());
+                    }
+                }
+            }
             // Its host is out of reach: the session may well be running, and
             // `info`, if any, is only what was last seen of it. A message for
             // it wakes the host (it may be asleep) and is delivered once it
@@ -5362,8 +5757,8 @@ impl Supervisor {
                 }
                 return Ok(());
             }
-            if !info.is_some_and(|i| i.alive) {
-                let code = info.and_then(|i| i.exit_code);
+            if !info.as_ref().is_some_and(|i| i.alive) {
+                let code = info.as_ref().and_then(|i| i.exit_code);
                 // The previous generation's screen, taken before recording
                 // this exit below overwrites it in the fleet. Passed to
                 // `recover_worker` explicitly so it does not have to rely
@@ -5428,18 +5823,18 @@ impl Supervisor {
                 // closes, it does not wait for a new generation.
                 let _ = self.close_permissions(project, task).await;
                 if active {
-                    self.recover_worker(
-                        project,
-                        task,
-                        &w,
-                        ExitInfo {
-                            code,
-                            screen,
-                            previous_screen,
+                    self.start_restart_job(
+                        key,
+                        RestartJobKind::Recover {
+                            exit: ExitInfo {
+                                code,
+                                screen,
+                                previous_screen,
+                            },
+                            generation: g.id.clone(),
                         },
-                        t,
                     )
-                    .await?;
+                    .await;
                 } else if !state.is_finished() && lost(&w, code) {
                     self.park_lost(project, task, &g).await?;
                 }
@@ -5491,9 +5886,20 @@ impl Supervisor {
             }
         } else if w.parked_since().is_some() {
             // Stopped on purpose: started again only when it is needed, and
-            // never counted as a crash.
-            if self.wake(project, task).await? {
-                t.woken += 1;
+            // never counted as a crash. Check the need here, as
+            // `wake_parked` does, so a parked worker nobody needs
+            // starts no job (and holds no worker slot) on every pass;
+            // dropping a pending check that is no longer needed stays
+            // in the pass.
+            if state.is_finished() || !Self::wake_needed(&w, state) {
+                self.drop_resume_check(project, task, &w).await?;
+            } else {
+                // A wake runs as a background job; the pass only
+                // starts it. The job counts the wake when it
+                // actually launches, drained into the next pass's
+                // `Tick`.
+                self.start_restart_job(key, RestartJobKind::Wake { opened: false })
+                    .await;
             }
         } else if active && !w.is_released() {
             // Ended earlier and not yet replaced (a crash between noticing
@@ -5501,18 +5907,18 @@ impl Supervisor {
             // screen left to compare; the fast-exit check still applies.
             // `w.last_exit_screen` is this generation's own screen here,
             // not the previous generation's, so pass no previous screen.
-            self.recover_worker(
-                project,
-                task,
-                &w,
-                ExitInfo {
-                    code: g.exited.flatten(),
-                    screen: None,
-                    previous_screen: None,
+            self.start_restart_job(
+                key,
+                RestartJobKind::Recover {
+                    exit: ExitInfo {
+                        code: g.exited.flatten(),
+                        screen: None,
+                        previous_screen: None,
+                    },
+                    generation: g.id.clone(),
                 },
-                t,
             )
-            .await?;
+            .await;
         } else if !w.is_released() && !state.is_finished() && lost(&w, g.exited.flatten()) {
             self.park_lost(project, task, &g).await?;
         }
@@ -5553,9 +5959,16 @@ impl Supervisor {
             exit.previous_screen.as_deref(),
         ) {
             tracing::warn!(%project, %task, %reason, "a worker kept exiting before it got going; failing the task instead of recovering it");
-            return self
-                .transition(project, task, TaskEvent::Failed { reason })
-                .await;
+            self.fail_if_still_needed(
+                project,
+                task,
+                Cause::Recover,
+                w.current.as_ref().map(|g| g.id.as_str()),
+                None,
+                reason,
+            )
+            .await?;
+            return Ok(());
         }
         let host_lost = w.assignment.host.is_some() && lost(w, exit.code);
         // Read again: recording this exit starts the count over after a long
@@ -5577,9 +5990,16 @@ impl Supervisor {
             }),
         };
         if let Some(reason) = spent {
-            return self
-                .transition(project, task, TaskEvent::Failed { reason })
-                .await;
+            self.fail_if_still_needed(
+                project,
+                task,
+                Cause::Recover,
+                w.current.as_ref().map(|g| g.id.as_str()),
+                None,
+                reason,
+            )
+            .await?;
+            return Ok(());
         }
         if let (true, Some(h), Some(hosts)) = (host_lost, &w.assignment.host, &self.hosts) {
             if !hosts.may_restart(h) {
@@ -5657,6 +6077,11 @@ impl Supervisor {
             // task fails with the cause. A later relaunch, once the host
             // is healthy, starts it again; the worktree is kept.
             Err(e) => {
+                if matches!(e, LaunchError::NotNeeded) {
+                    // The task ended or went into review meanwhile:
+                    // the report already counts, no worker is needed.
+                    return Ok(());
+                }
                 if e.is_settle_pending() {
                     // The settle is still stopping: retry next pass,
                     // without counting a recovery or failing the task.
@@ -5665,8 +6090,16 @@ impl Supervisor {
                 let Some(reason) = e.prepare_failed().map(str::to_string) else {
                     return Err(e.into_core());
                 };
-                self.transition(project, task, TaskEvent::Failed { reason })
-                    .await
+                self.fail_if_still_needed(
+                    project,
+                    task,
+                    Cause::Recover,
+                    w.current.as_ref().map(|g| g.id.as_str()),
+                    None,
+                    reason,
+                )
+                .await?;
+                Ok(())
             }
         }
     }
@@ -5869,16 +6302,71 @@ impl Supervisor {
     /// finished, is left as it is.
     pub async fn wake_now(&self, project: &ProjectId, task: &TaskId) -> Result<bool> {
         let key = (project.clone(), task.clone());
+        self.refresh().await?;
+        let was_parked = self
+            .worker(project, task)
+            .is_ok_and(|w| w.parked_since().is_some());
+        // A background wake may be on its way: wait for it, then go
+        // on and wake inline. The job may have found nothing to do
+        // (a `Wake { opened: false }` started by a pass), in which
+        // case this opening is what makes it needed; under the
+        // lock, `wake_parked` looks at `parked_since` again, so a
+        // worker the job did wake is not started twice.
+        if self
+            .restart_jobs
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|entry| entry.running)
+        {
+            self.await_restart_job(&key).await;
+        }
+        self.clear_restart_job(&key);
         let _guard = self.lock(&key).await;
         self.refresh().await?;
-        self.wake_parked(project, task, true).await
+        if self.wake_parked(project, task, true).await? {
+            return Ok(true);
+        }
+        // The job that was waited on may have woken it.
+        Ok(was_parked
+            && self
+                .worker(project, task)
+                .is_ok_and(|w| w.parked_since().is_none()))
     }
 
     /// Start a parked worker again if it is needed: a message is waiting
     /// for it, or its task is running again (its decision was answered).
-    /// The caller holds the task's lock. Returns whether it woke.
+    /// The caller holds the task's lock; the wake itself runs as a
+    /// background restart job, so a slow host holds up only this task.
+    /// Returns whether a job was started (or one is already running).
     async fn wake(&self, project: &ProjectId, task: &TaskId) -> Result<bool> {
-        self.wake_parked(project, task, false).await
+        let key = (project.clone(), task.clone());
+        Ok(self
+            .start_restart_job(&key, RestartJobKind::Wake { opened: false })
+            .await
+            || self
+                .restart_jobs
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_some_and(|entry| entry.running))
+    }
+
+    /// Whether a parked worker is needed now, without an opening:
+    /// a message is waiting for it, a pending check was opened, or
+    /// its task is running again. The pass checks this before
+    /// starting a wake job, so a parked worker that nobody needs
+    /// does not spawn a job on every pass.
+    fn wake_needed(w: &Worker, state: TaskState) -> bool {
+        w.undelivered().next().is_some()
+            // A pending check a person opened keeps its worker
+            // needed on ticks, with no message waiting and the
+            // task in review.
+            || w.resume_pending().is_some_and(|p| p.opened)
+            || matches!(
+                state,
+                TaskState::Running | TaskState::Blocked | TaskState::Paused
+            )
     }
 
     /// [`Supervisor::wake`], or with `opened` whether needed or not. It
@@ -5891,17 +6379,10 @@ impl Supervisor {
             return Ok(false);
         }
         let state = self.state(project, task);
+        let since = (state, self.log.head().await?);
+        let previous = w.current.as_ref().map(|g| g.id.clone());
         let waiting = w.undelivered().next().is_some();
-        // A pending check a person opened keeps its worker needed on
-        // ticks, with no message waiting and the task in review.
-        let opened_pending = w.resume_pending().is_some_and(|p| p.opened);
-        let needed = opened
-            || opened_pending
-            || waiting
-            || matches!(
-                state,
-                TaskState::Running | TaskState::Blocked | TaskState::Paused
-            );
+        let needed = opened || Self::wake_needed(&w, state);
         if state.is_finished() || !needed {
             // No longer needed (message withdrawn, task finished): drop
             // the pending check so the next one starts a fresh window.
@@ -6000,6 +6481,10 @@ impl Supervisor {
             // leaving it parked to be retried. A later relaunch works
             // once the host is healthy.
             Err(e) => {
+                if matches!(e, LaunchError::NotNeeded) {
+                    // The task ended meanwhile: stay as it is.
+                    return Ok(false);
+                }
                 if e.is_settle_pending() {
                     // The settle is still stopping: stay parked and
                     // try again on the next pass. A person opening
@@ -6025,8 +6510,15 @@ impl Supervisor {
                 let Some(reason) = e.prepare_failed().map(str::to_string) else {
                     return Err(e.into_core());
                 };
-                self.transition(project, task, TaskEvent::Failed { reason })
-                    .await?;
+                self.fail_if_still_needed(
+                    project,
+                    task,
+                    Cause::Wake,
+                    previous.as_deref(),
+                    Some(since),
+                    reason,
+                )
+                .await?;
                 Ok(false)
             }
         }
@@ -6715,6 +7207,131 @@ pub(crate) fn queue_settle_state(
     tokio::spawn(settle_loop(state, settle, host_settle));
 }
 
+/// Clears a restart job's `running` flag as a failed attempt when
+/// the job is dropped without finishing: a panic or an aborted task
+/// must not leave `running: true` for good, which would stop the
+/// task ever being brought back and hang `await_restart_job`.
+/// Disarm on a clean finish (success removes the entry itself).
+struct RestartJobGuard {
+    jobs: Arc<Mutex<HashMap<Key, RestartJobEntry>>>,
+    key: Key,
+    retry_base: Duration,
+    armed: bool,
+    /// The task's worker host, if any, so a failure records whether
+    /// the host was away at the time.
+    host: Option<HostId>,
+    hosts: Option<Arc<dyn crate::hosts::WorkerHosts>>,
+}
+
+impl Drop for RestartJobGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut jobs) = self.jobs.lock() {
+            if let Some(entry) = jobs.get_mut(&self.key).filter(|e| e.running) {
+                entry.running = false;
+                entry.attempts += 1;
+                entry.next_try =
+                    Instant::now() + restart_retry_wait(self.retry_base, entry.attempts);
+                if let (Some(host), Some(hosts)) = (&self.host, &self.hosts) {
+                    if hosts.connected(host).is_none() {
+                        entry.host_away_since_failure = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bring one task's worker back in the background: the whole way from
+/// taking its worktree again to the created session, so a slow or
+/// silent worker host holds up only its own workers. The task's lock
+/// is held for the whole run, so a cancel, relaunch, message, landing
+/// or finish waits for the job and then acts on what it made; the job
+/// re-reads the task first, and does nothing when the need has gone.
+/// A failure is retried with a growing wait, from the next pass.
+async fn run_restart_job(sup: Supervisor, key: Key, kind: RestartJobKind) {
+    let (project, task) = (&key.0, &key.1);
+    let mut guard = RestartJobGuard {
+        jobs: sup.restart_jobs.clone(),
+        key: key.clone(),
+        retry_base: sup.config.restart_retry_base,
+        armed: true,
+        host: sup
+            .fleet
+            .get(project, task)
+            .and_then(|w| w.assignment.host.clone()),
+        hosts: sup.hosts.clone(),
+    };
+    let outcome: Result<(), CoreError> = async {
+        let _guard = sup.lock(&key).await;
+        sup.refresh().await?;
+        let w = sup.worker(project, task)?;
+        let still_needed = match &kind {
+            RestartJobKind::Recover { generation, .. } => {
+                w.current
+                    .as_ref()
+                    .is_some_and(|g| &g.id == generation && g.exited.is_some())
+                    && matches!(
+                        sup.state(project, task),
+                        TaskState::Running
+                            | TaskState::NeedsDecision
+                            | TaskState::Blocked
+                            | TaskState::Paused
+                    )
+            }
+            RestartJobKind::Wake { .. } => {
+                w.parked_since().is_some()
+                    && !w.is_released()
+                    && !sup.state(project, task).is_finished()
+            }
+            RestartJobKind::Start => {
+                sup.state(project, task) == TaskState::Queued
+                    && w.current.is_none()
+                    && !w.is_released()
+            }
+        };
+        if !still_needed {
+            return Ok(());
+        }
+        match kind {
+            RestartJobKind::Recover { exit, .. } => {
+                let mut t = Tick::default();
+                sup.recover_worker(project, task, &w, exit, &mut t).await?;
+                if !t.recovered_tasks.is_empty() {
+                    sup.pending_counts
+                        .lock()
+                        .unwrap()
+                        .0
+                        .extend(t.recovered_tasks);
+                }
+            }
+            RestartJobKind::Wake { opened } => {
+                if sup.wake_parked(project, task, opened).await? {
+                    sup.pending_counts.lock().unwrap().1 += 1;
+                }
+            }
+            RestartJobKind::Start => {
+                sup.start(project, task).await?;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    match outcome {
+        Ok(()) => {
+            sup.restart_jobs.lock().unwrap().remove(&key);
+            guard.armed = false;
+        }
+        Err(e) => {
+            // The guard's drop records the failed attempt and the
+            // growing retry wait.
+            tracing::warn!(project = %key.0, task = %key.1, error = %e, "background restart job failed; retrying with a growing wait");
+        }
+    }
+}
+
 /// Stop a settle of `key.session` (and restore a dummy model) for a
 /// resume, once, without any pass waiting on it. Bounded by
 /// [`RESUME_JOB_WAIT`] for the cancel and a local settle, then by the
@@ -7354,6 +7971,22 @@ async fn answer_dialogs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_retry_wait_doubles_and_caps_at_two_minutes() {
+        assert_eq!(
+            restart_retry_wait(Duration::from_secs(30), 1),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            restart_retry_wait(Duration::from_secs(30), 2),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            restart_retry_wait(Duration::from_secs(30), 10),
+            Duration::from_secs(120)
+        );
+    }
 
     #[test]
     fn scrub_secrets_redacts_only_secret_references() {
