@@ -155,6 +155,15 @@ impl Steer {
             WorkerMessage::Signal { signal } if signal == "busy" => {
                 self.read_at.get_or_insert(at);
             }
+            // A turn ending answers a message only once the worker has
+            // started a turn on it. A turn that ended before any `busy`
+            // (a warm-up turn, over before the brief was typed) says
+            // nothing about a message delivered to this generation.
+            WorkerMessage::Signal { signal } if signal == "turn_end" => {
+                if self.read_at.is_some() {
+                    self.answered_at = Some(at);
+                }
+            }
             _ => {
                 self.read_at.get_or_insert(at);
                 self.answered_at = Some(at);

@@ -2606,26 +2606,21 @@ impl Supervisor {
             guard.armed = false;
         }
         // Missed and handed-over steering go into the brief, so record
-        // them delivered before the brief is typed: a worker that
-        // reports or finishes as soon as it starts must answer them,
-        // not have its answer undone by a delivery recorded after it.
-        // If typing then fails, nothing is lost: a message delivered
-        // but not answered is handed over to the next generation.
-        for s in steers.into_iter().chain(handed_over) {
-            self.record(
-                project,
-                task,
-                SupervisorEvent::Delivered {
-                    id: s.id,
-                    generation: generation.clone(),
-                    // In the brief of a new generation: its status file
-                    // starts empty with it, so there is no earlier file
-                    // state to guard against.
-                    mark: None,
-                },
-            )
+        // them delivered now, before the brief is typed or the agent
+        // can answer it: a worker that reports or finishes as soon as
+        // it starts must answer them, not have its answer undone by a
+        // delivery recorded after it. A warm-up turn's `turn_end` does
+        // not answer them: it ends before any `busy` starts a turn on
+        // the brief. If typing then fails, nothing is lost: a message
+        // delivered but not answered is handed over to the next
+        // generation.
+        let deliveries: Vec<String> = steers
+            .into_iter()
+            .chain(handed_over)
+            .map(|s| s.id)
+            .collect();
+        self.record_deliveries(project, task, &generation, &deliveries)
             .await?;
-        }
         for (reason, kind) in warnings {
             self.record(
                 project,
@@ -2711,6 +2706,31 @@ impl Supervisor {
     /// reach quarkd (`hooks_since`, the log head before the agent started):
     /// without them no signal ever comes, and
     /// the second paste lands in an agent already working on the first.
+    /// Record `deliveries` as delivered to `generation`: in the brief
+    /// of a new generation, its status file starts empty with it, so
+    /// there is no earlier file state to guard against.
+    async fn record_deliveries(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        generation: &str,
+        deliveries: &[String],
+    ) -> Result<()> {
+        for id in deliveries {
+            self.record(
+                project,
+                task,
+                SupervisorEvent::Delivered {
+                    id: id.clone(),
+                    generation: generation.to_string(),
+                    mark: None,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn type_brief(
         &self,
         task: &TaskId,

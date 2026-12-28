@@ -1542,6 +1542,71 @@ async fn a_warm_up_turn_ends_before_the_brief_is_typed() {
     spawned.await.unwrap().unwrap();
 }
 
+/// A handed-over message is delivered with the brief, not before it:
+/// a warm-up turn's `turn_end` must not answer it before the worker
+/// has seen it.
+#[tokio::test]
+async fn a_warm_up_turn_end_does_not_answer_a_handed_over_message() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = Arc::new(env.supervisor(pty.clone()).await);
+    let (p, t) = ids("t1");
+    let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "fix it").await.unwrap();
+    eventually("the message to reach the first worker", async || {
+        received(&env, "t1", &first.id).contains(&"fix it".to_string())
+    })
+    .await;
+
+    // Relaunch on a warm-up harness: its first turn is only "say ready".
+    let mut env = env;
+    paste_agent(&mut env, WARM_UP_AGENT, "none");
+    let mut m = (**env.manifests.get("fake").unwrap()).clone();
+    m.launch.argv.push("{prompt}".into());
+    m.launch.prompt_via = "argv".into();
+    m.launch.warm_up = Some("say ready".into());
+    env.manifests = Arc::new(quark_harness::ManifestRegistry::with([m]));
+    let mut config = env.config();
+    config.worker_urls = Some(quark_supervisor::WorkerUrls {
+        base: "http://127.0.0.1:9/worker".into(),
+    });
+    config.ready_timeout = std::time::Duration::from_secs(20);
+    let sup = Arc::new(env.supervisor_with(pty.clone(), config).await);
+    let relaunched = tokio::spawn({
+        let (sup, p, t) = (sup.clone(), p.clone(), t.clone());
+        async move { sup.relaunch(&p, &t, Relaunch::default()).await }
+    });
+    let generation = || Some(sup.task(&p, &t)?.1.current?.id);
+    eventually("the warm-up message", async || {
+        generation().is_some_and(|g| received(&env, "t1", &g) == ["say ready"])
+    })
+    .await;
+    let g = generation().unwrap();
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.clone(),
+            via: quark_core::worker::Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "turn_end".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g).iter().any(|l| l == "- fix it")
+    })
+    .await;
+    relaunched.await.unwrap().unwrap();
+    // Apply the warm-up's `turn_end` to the fleet before looking.
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    let steer = w.steers.iter().find(|s| s.text == "fix it").unwrap();
+    assert_eq!(steer.delivered_to.as_deref(), Some(g.as_str()));
+    assert_eq!(steer.status(), SteerStatus::Delivered);
+}
+
 #[tokio::test]
 async fn a_model_the_catalog_does_not_list_is_refused() {
     let mut env = Env::new();
