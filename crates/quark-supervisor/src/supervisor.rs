@@ -187,7 +187,72 @@ enum LaunchError {
     /// The worker's harness could not be set up on its worker host, with
     /// the cause, scrubbed of the launch's environment values.
     PrepareFailed(String),
+    /// A resume's settle-cancel job for the same session was not
+    /// finished when a supervision pass looked. Nothing was launched;
+    /// the job keeps running and the next pass uses its result, so one
+    /// slow host does not hold up the tick.
+    SettlePending,
 }
+
+/// How long a launch waits for a resume's settle-cancel job: briefly
+/// from a supervision pass (it defers and the job keeps running), or
+/// up to the job's own bounds from a person's request, as before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettleWait {
+    Short,
+    Full,
+}
+
+/// How long a resume's settle-cancel job waits for the host cancel
+/// and a local settle to stop, as before. The local restore runs
+/// after it, on its own limits.
+const RESUME_JOB_WAIT: Duration = Duration::from_secs(60);
+/// A pass looks at a resume job for this long before deferring.
+const GATE_SHORT: Duration = Duration::from_millis(100);
+/// A person's request waits for the job this long in all.
+const GATE_FULL: Duration = Duration::from_secs(90);
+
+/// One background job per (host, session) that stops a settle and
+/// restores a dummy model, so a launch never waits inside a pass for
+/// a slow host or a slow restore, and a job is never started over
+/// because a pass looked at it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ResumeJobKey {
+    host: Option<HostId>,
+    session: String,
+}
+
+enum ResumeJobStatus {
+    Running,
+    Done(ResumeJobResult),
+}
+
+enum ResumeJobResult {
+    /// Clear to resume; `true` when the session is on the dummy
+    /// model with nothing remembered, so start fresh instead.
+    Clear(bool),
+    Failed(String),
+}
+
+struct ResumeJob {
+    status: ResumeJobStatus,
+    /// The task was cancelled or stopped while the job ran: no
+    /// launch will use its result, so it is dropped when finished
+    /// and the session is settled again instead.
+    orphaned: bool,
+    attempts: u32,
+    next_try: Instant,
+    /// When the job finished, if it has: a person's request
+    /// retries a failure recorded before it started, and an
+    /// unused clear result is swept after a while.
+    finished_at: Option<Instant>,
+}
+
+/// How long a clear resume-job result nobody uses is kept before
+/// the sweep drops it, releases the hold and queues the settle
+/// again. A launch consuming it takes it at once; a gate polling
+/// finishes well inside this.
+const UNUSED_JOB_TTL: Duration = Duration::from_secs(2 * 60);
 
 impl From<CoreError> for LaunchError {
     fn from(e: CoreError) -> Self {
@@ -200,14 +265,22 @@ impl LaunchError {
         match self {
             LaunchError::Failed(e) => e,
             LaunchError::PrepareFailed(reason) => CoreError::Backend(reason),
+            LaunchError::SettlePending => CoreError::Backend(
+                "a settle of the same session was not clear yet; the resume retries on the next pass"
+                    .into(),
+            ),
         }
     }
 
     fn prepare_failed(&self) -> Option<&str> {
         match self {
             LaunchError::PrepareFailed(reason) => Some(reason),
-            LaunchError::Failed(_) => None,
+            LaunchError::Failed(_) | LaunchError::SettlePending => None,
         }
+    }
+
+    fn is_settle_pending(&self) -> bool {
+        matches!(self, LaunchError::SettlePending)
     }
 }
 
@@ -517,16 +590,32 @@ struct SettleEntry {
 
 /// Releases a session's hold when a launch fails before the run is
 /// recorded. A recorded launch keeps the hold until the run ends.
+/// A hold that ends without a launch having used the session
+/// queues the settle again, so a session the job cancelled is not
+/// left for OpenCode to resume.
 struct HeldGuard {
     state: Arc<SettleState>,
     session: String,
     armed: bool,
+    settle: Option<Arc<dyn OpencodeSettle>>,
+    host_settle: Option<Arc<dyn HostOpencodeSettle>>,
+    host: Option<HostId>,
 }
 
 impl Drop for HeldGuard {
     fn drop(&mut self) {
         if self.armed {
             release_held(&self.state, &self.session);
+            if self.settle.is_some() || self.host_settle.is_some() {
+                queue_settle_state(
+                    &self.state,
+                    self.settle.clone(),
+                    self.host_settle.clone(),
+                    self.host.clone(),
+                    &self.session,
+                    Some(SystemTime::now()),
+                );
+            }
         }
     }
 }
@@ -551,6 +640,8 @@ struct SettleInner {
     /// A later claim deadline for a session whose settle is active,
     /// kept for its retry.
     deadline_updates: std::collections::HashMap<String, SystemTime>,
+    /// Resume settle-cancel jobs, by (host, session).
+    jobs: std::collections::HashMap<ResumeJobKey, ResumeJob>,
 }
 
 /// Most attempts at settling one session before it is left marked.
@@ -568,6 +659,20 @@ pub(crate) static OFFLINE_WAIT_MS: std::sync::atomic::AtomicU64 =
 fn settle_retry_wait(attempts: u32) -> Duration {
     Duration::from_secs(30u64.saturating_mul(2u64.pow(attempts.min(5))))
         .min(Duration::from_secs(30 * 60))
+}
+
+/// The first wait before retrying a failed resume job, in
+/// milliseconds. Tests shorten it, as with [`OFFLINE_WAIT_MS`].
+pub static RESUME_RETRY_BASE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(30 * 1000);
+
+/// The wait before the next attempt of a resume job that has
+/// already run `attempts` times: the base, doubling per attempt,
+/// capped. One lost link holds a worker back for 30 s, not 2 minutes.
+fn resume_retry_wait(attempts: u32) -> Duration {
+    let base = RESUME_RETRY_BASE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    let factor = 2u64.pow(attempts.saturating_sub(1).min(5));
+    Duration::from_millis(base.saturating_mul(factor)).min(Duration::from_secs(30 * 60))
 }
 
 /// The production [`OpencodeSettle`], over OpenCode's database.
@@ -1219,7 +1324,7 @@ impl Supervisor {
                 .unwrap()
                 .active
                 .as_ref()
-                .is_none_or(|(active, _)| active != session)
+                .is_none_or(|(active, _)| *active != session)
             {
                 return Ok(start_fresh);
             }
@@ -1231,6 +1336,236 @@ impl Supervisor {
         Err(CoreError::Backend(format!(
             "settling {session} did not stop in time; refusing to resume beside it"
         )))
+    }
+
+    /// Whether a resume settle-cancel job for `session` on `host`
+    /// is running, or failed and still inside its growing wait: a
+    /// pass that finds one defers before doing any other host work
+    /// for the task.
+    fn resume_job_blocking(&self, host: Option<&HostId>, session: &str) -> bool {
+        self.settle_state
+            .inner
+            .lock()
+            .unwrap()
+            .jobs
+            .get(&ResumeJobKey {
+                host: host.cloned(),
+                session: session.to_string(),
+            })
+            .is_some_and(|job| {
+                matches!(job.status, ResumeJobStatus::Running)
+                    || (matches!(
+                        job.status,
+                        ResumeJobStatus::Done(ResumeJobResult::Failed(_))
+                    ) && Instant::now() < job.next_try)
+            })
+    }
+
+    /// Start the settle-cancel job for `session` on `host`, if there
+    /// is none usable. Claims the session synchronously (dropping
+    /// any queued settle and asking a running one to stop) and holds
+    /// it until the job is used or dropped, so no settle starts in
+    /// between. A finished failure is restarted only when its growing
+    /// wait has passed.
+    fn start_resume_job_attempts(&self, host: Option<&HostId>, session: &str, attempts: u32) {
+        let key = ResumeJobKey {
+            host: host.cloned(),
+            session: session.to_string(),
+        };
+        {
+            let mut inner = self.settle_state.inner.lock().unwrap();
+            inner.pending.retain(|e| e.session != session);
+            inner.held.insert(session.to_string());
+            if let Some((active, cancel)) = &inner.active {
+                if active == session {
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            inner.jobs.insert(
+                key.clone(),
+                ResumeJob {
+                    status: ResumeJobStatus::Running,
+                    orphaned: false,
+                    attempts,
+                    next_try: Instant::now(),
+                    finished_at: None,
+                },
+            );
+        }
+        let state = self.settle_state.clone();
+        let hosts = self.hosts.clone();
+        let settle = self.settle.clone();
+        let host_settle = self.host_settle.clone();
+        tokio::spawn(run_resume_job(state, hosts, settle, host_settle, key));
+    }
+
+    /// Wait for the settle-cancel job for `session` on `host`, per
+    /// `wait`: a pass looks briefly and defers while the job runs; a
+    /// person's request waits for the job. On success the job is
+    /// consumed (removed), and the hold stays for the launch that
+    /// follows. A finished failure is logged by the job and, from a
+    /// person, reported; from a pass, deferred to a later attempt.
+    async fn resume_gate(
+        &self,
+        host: Option<&HostId>,
+        session: &str,
+        wait: SettleWait,
+    ) -> Result<bool, LaunchError> {
+        let key = ResumeJobKey {
+            host: host.cloned(),
+            session: session.to_string(),
+        };
+        let started = Instant::now();
+        let deadline = started
+            + match wait {
+                SettleWait::Short => GATE_SHORT,
+                SettleWait::Full => GATE_FULL,
+            };
+        loop {
+            enum Gate {
+                Running,
+                /// Start a new attempt, keeping the count.
+                Restart(u32),
+            }
+            let gate = {
+                let mut inner = self.settle_state.inner.lock().unwrap();
+                match inner.jobs.get(&key) {
+                    Some(job) if matches!(job.status, ResumeJobStatus::Running) => Gate::Running,
+                    Some(job) => match &job.status {
+                        ResumeJobStatus::Done(ResumeJobResult::Clear(start_fresh)) => {
+                            let start_fresh = *start_fresh;
+                            inner.jobs.remove(&key);
+                            return Ok(start_fresh);
+                        }
+                        ResumeJobStatus::Done(ResumeJobResult::Failed(why)) => {
+                            // A failure recorded before this
+                            // request started is not this
+                            // request's failure: start a new
+                            // try, whatever the growing wait
+                            // says, and only report a try that
+                            // this gate itself waited on.
+                            let stale = matches!(wait, SettleWait::Full)
+                                && job
+                                    .finished_at
+                                    .is_none_or(|finished_at| finished_at <= started);
+                            if stale || Instant::now() >= job.next_try {
+                                let attempts = job.attempts + 1;
+                                inner.jobs.remove(&key);
+                                Gate::Restart(attempts)
+                            } else if matches!(wait, SettleWait::Full) {
+                                // A failure from a try this gate
+                                // waited on: report it.
+                                return Err(LaunchError::Failed(CoreError::Backend(why.clone())));
+                            } else {
+                                // Growing wait after a failure:
+                                // do not start another attempt yet.
+                                Gate::Running
+                            }
+                        }
+                        ResumeJobStatus::Running => unreachable!(),
+                    },
+                    None => Gate::Restart(1),
+                }
+            };
+            match gate {
+                Gate::Running => {}
+                Gate::Restart(attempts) => {
+                    self.start_resume_job_attempts(host, session, attempts);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(LaunchError::SettlePending);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Drop clear resume-job results no launch used: after
+    /// [`UNUSED_JOB_TTL`], or at once when no current generation
+    /// references the session any more or its task was cancelled.
+    /// The hold is released and the settle is queued again, so a
+    /// session the job cancelled is settled instead of left for
+    /// OpenCode to resume. A result a launch is about to consume is
+    /// never swept: its session is live, or the job is younger
+    /// than the TTL. The one place this happens is the start of
+    /// a supervision pass.
+    fn sweep_unused_resume_jobs(&self) {
+        let expired: Vec<ResumeJobKey> = {
+            let inner = self.settle_state.inner.lock().unwrap();
+            inner
+                .jobs
+                .iter()
+                .filter(|(_, job)| {
+                    matches!(job.status, ResumeJobStatus::Done(ResumeJobResult::Clear(_)))
+                })
+                .filter_map(|(key, job)| {
+                    let live = self.fleet.all().iter().any(|w| {
+                        w.current.as_ref().is_some_and(|g| {
+                            g.agent_session.as_deref() == Some(key.session.as_str())
+                                && g.exited.is_none()
+                        })
+                    });
+                    if live {
+                        return None;
+                    }
+                    let stale = job
+                        .finished_at
+                        .is_none_or(|finished_at| finished_at.elapsed() >= UNUSED_JOB_TTL);
+                    let gone = !self.fleet.all().iter().any(|w| {
+                        w.current.as_ref().is_some_and(|g| {
+                            g.agent_session.as_deref() == Some(key.session.as_str())
+                        })
+                    });
+                    let cancelled = self.fleet.all().iter().any(|w| {
+                        w.current.as_ref().is_some_and(|g| {
+                            g.agent_session.as_deref() == Some(key.session.as_str())
+                        }) && self.state(&w.project, &w.task) == TaskState::Cancelled
+                    });
+                    (stale || gone || cancelled).then(|| key.clone())
+                })
+                .collect()
+        };
+        for key in expired {
+            let mut inner = self.settle_state.inner.lock().unwrap();
+            if !matches!(
+                inner.jobs.get(&key).map(|job| &job.status),
+                Some(ResumeJobStatus::Done(ResumeJobResult::Clear(_)))
+            ) {
+                continue;
+            }
+            inner.jobs.remove(&key);
+            inner.held.remove(&key.session);
+            drop(inner);
+            queue_settle_state(
+                &self.settle_state,
+                self.settle.clone(),
+                self.host_settle.clone(),
+                key.host.clone(),
+                &key.session,
+                Some(SystemTime::now()),
+            );
+        }
+    }
+
+    /// No launch will use the job for `session` on `host` any more
+    /// (the task was stopped or cancelled): mark a running one to be
+    /// dropped when it finishes, and drop a finished one at once.
+    fn orphan_resume_job(&self, host: Option<&HostId>, session: &str) {
+        let mut inner = self.settle_state.inner.lock().unwrap();
+        let key = ResumeJobKey {
+            host: host.cloned(),
+            session: session.to_string(),
+        };
+        match inner.jobs.get_mut(&key) {
+            Some(job) if matches!(job.status, ResumeJobStatus::Running) => {
+                job.orphaned = true;
+            }
+            Some(_) => {
+                inner.jobs.remove(&key);
+                inner.held.remove(session);
+            }
+            None => {}
+        }
     }
 
     /// Say once, per generation, that a worker host's unpushed check was
@@ -1805,9 +2140,17 @@ impl Supervisor {
                 self.record(project, task, SupervisorEvent::Worktree { worktree: wt })
                     .await?;
             }
-            self.launch(project, task, Cause::Spawn, None, None, false)
-                .await
-                .map_err(LaunchError::into_core)
+            self.launch(
+                project,
+                task,
+                Cause::Spawn,
+                None,
+                None,
+                false,
+                SettleWait::Short,
+            )
+            .await
+            .map_err(LaunchError::into_core)
         }
         .await;
         if let Err(e) = &result {
@@ -1825,6 +2168,7 @@ impl Supervisor {
 
     /// Launch a new worker generation on the task's worktree. The caller
     /// holds the task's lock.
+    #[allow(clippy::too_many_arguments)]
     async fn launch(
         &self,
         project: &ProjectId,
@@ -1833,6 +2177,7 @@ impl Supervisor {
         note: Option<&str>,
         over: Option<&Relaunch>,
         resume: bool,
+        settle_wait: SettleWait,
     ) -> std::result::Result<Generation, LaunchError> {
         self.forget_host_local_work(project, task);
         let w = self.worker(project, task)?;
@@ -1927,29 +2272,35 @@ impl Supervisor {
         let mut held_guard = None;
         if resume {
             if let Some(session) = &carried {
-                // The guard comes first: if the wait times out and
-                // the `?` returns, dropping it releases the hold
-                // `wait_or_cancel_settle` put on the session.
+                // The guard comes first: if this launch fails after
+                // the gate, dropping it releases the hold the job
+                // put on the session. On deferral the hold belongs
+                // to the still-running job, so the guard is disarmed
+                // before returning.
                 held_guard = Some(HeldGuard {
                     state: self.settle_state.clone(),
                     session: session.clone(),
                     armed: true,
+                    settle: self.settle.clone(),
+                    host_settle: self.host_settle.clone(),
+                    host: a.host.clone(),
                 });
-                let start_fresh = self
-                    .wait_or_cancel_settle_on(a.host.as_ref(), session, Duration::from_secs(60))
-                    .await?;
-                let dummy_start_fresh = if a.host.is_none() {
-                    match &self.settle {
-                        Some(settle) => {
-                            matches!(
-                                settle.restore_if_dummy(session).await,
-                                DummyRestore::StartFresh
-                            )
+                // The settle-cancel job runs in the background and
+                // is never cut off by this pass; the gate looks at
+                // it briefly (a pass) or waits for it (a person).
+                // Nothing is launched beside a settle.
+                let dummy_start_fresh = match self
+                    .resume_gate(a.host.as_ref(), session, settle_wait)
+                    .await
+                {
+                    Ok(start_fresh) => start_fresh,
+                    Err(e @ LaunchError::SettlePending) => {
+                        if let Some(guard) = &mut held_guard {
+                            guard.armed = false;
                         }
-                        None => false,
+                        return Err(e);
                     }
-                } else {
-                    start_fresh
+                    Err(e) => return Err(e),
                 };
                 if dummy_start_fresh {
                     // Recorded in the task's log, as for a session
@@ -2575,6 +2926,7 @@ impl Supervisor {
         }
         let w = self.worker(project, task)?;
         self.check_restartable(project, task, &w).await?;
+        let previous = w.current.as_ref().map(|g| g.id.clone());
         let id = uuid::Uuid::new_v4().simple().to_string();
         self.record(
             project,
@@ -2585,7 +2937,24 @@ impl Supervisor {
             },
         )
         .await?;
-        self.restart_finished(project, task, &w, None).await?;
+        if let Err(e) = self.restart_finished(project, task, &w, None).await {
+            // The restart failed before a new generation took the
+            // message: take it back, as a withdrawal does, so the
+            // caller is not told a failed message was sent and a
+            // retry does not deliver it twice.
+            self.refresh().await.ok();
+            let still_old = self
+                .worker(project, task)
+                .ok()
+                .and_then(|w| w.current.map(|g| g.id))
+                == previous;
+            if still_old {
+                let _ = self
+                    .record(project, task, SupervisorEvent::Withdrawn { id: id.clone() })
+                    .await;
+            }
+            return Err(e);
+        }
         Ok(id)
     }
 
@@ -2716,9 +3085,17 @@ impl Supervisor {
                 note = Some(&r.note);
             }
         }
-        self.launch(project, task, Cause::Relaunch, note, over, resume)
-            .await
-            .map_err(LaunchError::into_core)
+        self.launch(
+            project,
+            task,
+            Cause::Relaunch,
+            note,
+            over,
+            resume,
+            SettleWait::Full,
+        )
+        .await
+        .map_err(LaunchError::into_core)
     }
 
     /// Take back the message `id` while no worker has received it. One the
@@ -3007,7 +3384,38 @@ impl Supervisor {
         if !self.state(project, task).is_finished() {
             self.transition(project, task, TaskEvent::Cancelled).await?;
         }
-        self.stop_or_later(project, task, &w).await
+        self.stop_or_later(project, task, &w).await?;
+        // A parked worker's generation has already exited, so no
+        // stop ran to queue its settle: a deferred wake may have
+        // cancelled a running settle, and the session must be
+        // settled again, not left for OpenCode to resume.
+        if let Some(g) = w.current.as_ref().filter(|g| g.exited.is_some()) {
+            if let Some(session) = &g.agent_session {
+                if self
+                    .manifests
+                    .resolve(&g.harness)
+                    .is_some_and(|m| quark_harness::opencode::is_opencode(m))
+                {
+                    let host = w.assignment.host.clone();
+                    self.orphan_resume_job(host.as_ref(), session);
+                    {
+                        let inner = self.settle_state.inner.lock().unwrap();
+                        if let Some((active, cancel)) = &inner.active {
+                            if active == session {
+                                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    match host {
+                        Some(host) => {
+                            self.queue_host_settle(&host, session, Some(SystemTime::now()))
+                        }
+                        None => self.queue_settle(session, Some(SystemTime::now())),
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Mark the task failed for `reason` and stop its worker, as when its
@@ -3123,12 +3531,18 @@ impl Supervisor {
                 .resolve(&g.harness)
                 .is_some_and(|m| quark_harness::opencode::is_opencode(m))
             {
-                release_held(&self.settle_state, session);
-                match self
+                // A deferred wake may have cancelled a running
+                // settle: the session must be settled again, not
+                // left for OpenCode to resume. Orphan any resume
+                // job so its result is dropped, then queue below;
+                // the queue defers while a job still runs.
+                let host = self
                     .worker(project, task)
                     .ok()
-                    .and_then(|w| w.assignment.host.clone())
-                {
+                    .and_then(|w| w.assignment.host.clone());
+                self.orphan_resume_job(host.as_ref(), session);
+                release_held(&self.settle_state, session);
+                match host {
                     Some(host) => self.queue_host_settle(&host, session, Some(SystemTime::now())),
                     None => self.queue_settle(session, Some(SystemTime::now())),
                 }
@@ -3231,9 +3645,17 @@ impl Supervisor {
         // task failed on: it comes back from its last checkpoint.
         self.retake_host_worktree(project, task, &w).await?;
         let note = Some(relaunch.note.as_str()).filter(|n| !n.trim().is_empty());
-        self.launch(project, task, Cause::Relaunch, note, Some(&relaunch), false)
-            .await
-            .map_err(LaunchError::into_core)
+        self.launch(
+            project,
+            task,
+            Cause::Relaunch,
+            note,
+            Some(&relaunch),
+            false,
+            SettleWait::Short,
+        )
+        .await
+        .map_err(LaunchError::into_core)
     }
 
     /// Mark the task's work landed (its pull request merged, its branch
@@ -3670,6 +4092,7 @@ impl Supervisor {
         let mut t = Tick::default();
         self.note_clock();
         self.refresh().await?;
+        self.sweep_unused_resume_jobs();
         let sessions: HashMap<SessionId, SessionInfo> = self
             .sessions
             .list()
@@ -4764,6 +5187,7 @@ impl Supervisor {
                         .resolve(&g.harness)
                         .is_some_and(|m| quark_harness::opencode::is_opencode(m))
                     {
+                        self.orphan_resume_job(w.assignment.host.as_ref(), session);
                         release_held(&self.settle_state, session);
                         match &w.assignment.host {
                             Some(host) => {
@@ -4927,6 +5351,14 @@ impl Supervisor {
                 return Ok(());
             }
         }
+        // A settle-cancel job still running for the previous
+        // generation's session: defer before asking the host again
+        // for its worktree or conversation.
+        if let Some(session) = w.current.as_ref().and_then(|g| g.agent_session.clone()) {
+            if self.resume_job_blocking(w.assignment.host.as_ref(), &session) {
+                return Ok(());
+            }
+        }
         // First, so the conversation is looked for on a host that is there.
         // While a "cannot tell" is being asked again, the worktree is
         // already taken again; only the check itself repeats.
@@ -4968,7 +5400,15 @@ impl Supervisor {
             );
         }
         match self
-            .launch(project, task, Cause::Recover, Some(&note), None, resume)
+            .launch(
+                project,
+                task,
+                Cause::Recover,
+                Some(&note),
+                None,
+                resume,
+                SettleWait::Short,
+            )
             .await
         {
             Ok(_) => {
@@ -4981,6 +5421,11 @@ impl Supervisor {
             // task fails with the cause. A later relaunch, once the host
             // is healthy, starts it again; the worktree is kept.
             Err(e) => {
+                if e.is_settle_pending() {
+                    // The settle is still stopping: retry next pass,
+                    // without counting a recovery or failing the task.
+                    return Ok(());
+                }
                 let Some(reason) = e.prepare_failed().map(str::to_string) else {
                     return Err(e.into_core());
                 };
@@ -5172,6 +5617,14 @@ impl Supervisor {
             )
             .await?;
         }
+        // A settle-cancel job still running for the parked
+        // generation's session: defer before asking the host again
+        // for its worktree or conversation.
+        if let Some(session) = w.current.as_ref().and_then(|g| g.agent_session.clone()) {
+            if self.resume_job_blocking(w.assignment.host.as_ref(), &session) {
+                return Ok(false);
+            }
+        }
         // A host asleep is woken first, so its conversation can be found,
         // and the task's worktree taken again: a replaced host has lost it.
         // While a "cannot tell" is being asked again, the worktree is
@@ -5217,15 +5670,53 @@ impl Supervisor {
         });
         tracing::info!(%project, %task, resume, opened = decision.opened, "waking a parked worker");
         match self
-            .launch(project, task, Cause::Wake, Some(&note), None, resume)
+            .launch(
+                project,
+                task,
+                Cause::Wake,
+                Some(&note),
+                None,
+                resume,
+                // Even an opening defers: the opening is remembered
+                // below and the next pass wakes the worker, so
+                // opening a terminal never waits on a settle.
+                SettleWait::Short,
+            )
             .await
         {
-            Ok(_) => Ok(true),
+            Ok(_) => {
+                // The wake happened: forget an opening remembered
+                // while it was deferred.
+                self.drop_resume_check(project, task, &w).await?;
+                Ok(true)
+            }
             // As in recovery: a prepare that fails now will fail on the
             // next tick too, so fail the task with the cause instead of
             // leaving it parked to be retried. A later relaunch works
             // once the host is healthy.
             Err(e) => {
+                if e.is_settle_pending() {
+                    // The settle is still stopping: stay parked and
+                    // try again on the next pass. A person opening
+                    // the terminal is remembered in the event log,
+                    // since the next pass wakes with `opened`
+                    // false and would otherwise find nothing waiting
+                    // and leave the worker parked.
+                    if opened && !w.resume_pending().is_some_and(|pending| pending.opened) {
+                        if let Some(generation) = w.current.as_ref().map(|g| g.id.clone()) {
+                            self.record(
+                                project,
+                                task,
+                                SupervisorEvent::ResumeCheck {
+                                    generation,
+                                    opened: true,
+                                },
+                            )
+                            .await?;
+                        }
+                    }
+                    return Ok(false);
+                }
                 let Some(reason) = e.prepare_failed().map(str::to_string) else {
                     return Err(e.into_core());
                 };
@@ -5919,6 +6410,126 @@ pub(crate) fn queue_settle_state(
     tokio::spawn(settle_loop(state, settle, host_settle));
 }
 
+/// Stop a settle of `key.session` (and restore a dummy model) for a
+/// resume, once, without any pass waiting on it. Bounded by
+/// [`RESUME_JOB_WAIT`] for the cancel and a local settle, then by the
+/// restore's own limits. The result is kept in the settle state for
+/// the next launch to consume; a failure is logged and kept with a
+/// growing wait, so a later pass starts it again instead of every
+/// pass. An orphaned job (its task was stopped) is dropped instead,
+/// and the session is settled again by the queue that stop queued.
+async fn run_resume_job(
+    state: Arc<SettleState>,
+    hosts: Option<Arc<dyn crate::hosts::WorkerHosts>>,
+    settle: Option<Arc<dyn OpencodeSettle>>,
+    host_settle: Option<Arc<dyn HostOpencodeSettle>>,
+    key: ResumeJobKey,
+) {
+    let session = key.session.clone();
+    let deadline = Instant::now() + RESUME_JOB_WAIT;
+    let result: Result<bool, String> = async {
+        let mut start_fresh = false;
+        if let Some(host) = &key.host {
+            let Some(place) = hosts.as_ref().and_then(|hosts| hosts.connected(host)) else {
+                return Err(format!("worker host {host} is not connected"));
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match place.opencode_settle_cancel(&session, remaining).await {
+                Ok(Some(crate::hosts::SettleCancel::Clear)) | Ok(None) => {}
+                Ok(Some(crate::hosts::SettleCancel::ClearStartFresh)) => {
+                    start_fresh = true;
+                }
+                Ok(Some(crate::hosts::SettleCancel::NotClear)) => {
+                    return Err(format!("settling {session} on {host} did not stop in time"));
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        while Instant::now() < deadline {
+            if state
+                .inner
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .is_none_or(|(active, _)| *active != session)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if state
+            .inner
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .is_some_and(|(active, _)| *active == session)
+        {
+            return Err(format!("settling {session} did not stop in time"));
+        }
+        if key.host.is_none() {
+            if let Some(settle) = &settle {
+                if matches!(
+                    settle.restore_if_dummy(&session).await,
+                    DummyRestore::StartFresh
+                ) {
+                    start_fresh = true;
+                }
+            }
+        }
+        Ok(start_fresh)
+    }
+    .await;
+    let mut inner = state.inner.lock().unwrap();
+    let Some(job) = inner.jobs.get_mut(&key) else {
+        return;
+    };
+    if job.orphaned {
+        // No launch will use this: drop the job and the hold, and
+        // queue the settle again. The queue call that stopped or
+        // cancelled the task was thrown away by the held check
+        // while the job ran.
+        inner.jobs.remove(&key);
+        inner.held.remove(&session);
+        drop(inner);
+        queue_settle_state(
+            &state,
+            settle,
+            host_settle,
+            key.host.clone(),
+            &session,
+            Some(SystemTime::now()),
+        );
+        return;
+    }
+    match result {
+        Ok(start_fresh) => {
+            job.status = ResumeJobStatus::Done(ResumeJobResult::Clear(start_fresh));
+            job.finished_at = Some(Instant::now());
+        }
+        Err(why) => {
+            tracing::warn!(session = %session, %why, "resume settle-cancel job failed; retrying later");
+            job.status = ResumeJobStatus::Done(ResumeJobResult::Failed(why));
+            job.next_try = Instant::now() + resume_retry_wait(job.attempts);
+            job.finished_at = Some(Instant::now());
+            inner.held.remove(&session);
+            drop(inner);
+            // The hold ended without a launch using the session:
+            // queue the settle again. A wake retrying soon may
+            // cancel a settle started here again, which is fine.
+            queue_settle_state(
+                &state,
+                settle,
+                host_settle,
+                key.host.clone(),
+                &session,
+                Some(SystemTime::now()),
+            );
+        }
+    }
+}
+
 /// Drain the settle queue, one session at a time. Free, not a method,
 /// so the spawned task owns the shared state instead of borrowing a
 /// supervisor. A skipped or failed session is retried with a growing
@@ -5945,7 +6556,17 @@ async fn settle_loop(
             match pos {
                 Some(i) => {
                     let entry = inner.pending.remove(i);
-                    if inner.held.contains(&entry.session) {
+                    if inner.jobs.iter().any(|(key, job)| {
+                        key.session == entry.session
+                            && matches!(job.status, ResumeJobStatus::Running)
+                    }) {
+                        // A resume job for this session is still
+                        // running: keep the entry queued and look
+                        // again, so the settle runs once the job
+                        // is dropped and the session is re-settled.
+                        inner.pending.push(entry);
+                        (None, Some(Duration::from_millis(100)))
+                    } else if inner.held.contains(&entry.session) {
                         (None, Some(Duration::ZERO))
                     } else {
                         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -6006,6 +6627,10 @@ async fn settle_loop(
         inner.active = None;
         inner.active_host = None;
         // A later deadline recorded while this ran applies to the retry.
+        // It also means the session ended again while this run was
+        // active (a cancel after a deferred wake): that end must be
+        // settled too, even when this run was cancelled.
+        let requeued_while_active = inner.deadline_updates.contains_key(&entry.session);
         if let Some(newer) = inner.deadline_updates.remove(&entry.session) {
             if newer > entry.claim_deadline.unwrap_or(SystemTime::UNIX_EPOCH) {
                 entry.claim_deadline = Some(newer);
@@ -6013,6 +6638,15 @@ async fn settle_loop(
         }
         let outcome = outcome.unwrap_or(crate::opencode_settle::SettleOutcome::Failed);
         if outcome == crate::opencode_settle::SettleOutcome::Cancelled {
+            if requeued_while_active {
+                inner.pending.push(SettleEntry {
+                    session: entry.session,
+                    host: entry.host,
+                    claim_deadline: entry.claim_deadline,
+                    next_try: Instant::now(),
+                    attempts: entry.attempts,
+                });
+            }
             continue;
         }
         if outcome == crate::opencode_settle::SettleOutcome::Skipped {

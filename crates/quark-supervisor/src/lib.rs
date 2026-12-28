@@ -50,5 +50,5 @@ pub use stall::WAKE_GAP;
 pub use supervisor::{
     assert_isolated, BeforeDeliveredHook, Config, Conversations, DummyRestore, HostOpencodeSettle,
     HostWorktree, Launched, Nudge, OpencodeSettle, ProductionSettle, Quiet, Relaunch, SpawnRequest,
-    Supervisor, Tick, WorkerLimit, PARK_AFTER,
+    Supervisor, Tick, WorkerLimit, PARK_AFTER, RESUME_RETRY_BASE_MS,
 };
