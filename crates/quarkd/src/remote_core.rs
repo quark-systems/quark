@@ -323,10 +323,19 @@ pub struct Auth {
     jwks: RwLock<Jwks>,
     fetched: Mutex<Option<Instant>>,
     http: reqwest::Client,
+    audit: Arc<crate::audit_signin::AuditTracker>,
 }
 
 impl Auth {
     pub fn new(cfg: &RemoteConfig, http: reqwest::Client) -> Self {
+        Self::with_store(cfg, http, None)
+    }
+
+    pub fn with_store(
+        cfg: &RemoteConfig,
+        http: reqwest::Client,
+        store: Option<Arc<crate::store::Store>>,
+    ) -> Self {
         Self {
             control_plane: cfg.control_plane.trim_end_matches('/').into(),
             reach: cfg.reach().into(),
@@ -334,6 +343,10 @@ impl Auth {
             jwks: RwLock::new(Jwks::default()),
             fetched: Mutex::new(None),
             http,
+            audit: crate::audit_signin::AuditTracker::with_clock(
+                store,
+                Arc::new(crate::audit_signin::SystemClock),
+            ),
         }
     }
 
@@ -346,6 +359,7 @@ impl Auth {
             jwks: RwLock::new(jwks),
             fetched: Mutex::new(Some(Instant::now() + Duration::from_secs(1 << 30))),
             http: reqwest::Client::new(),
+            audit: crate::audit_signin::AuditTracker::without_store(),
         }
     }
 
@@ -470,6 +484,8 @@ pub async fn require(State(auth): State<Arc<Auth>>, mut req: Request, next: Next
         return next.run(req).await;
     }
     let Some(token) = token_of(&req) else {
+        auth.audit
+            .refuse(crate::audit_signin::REFUSAL_CLOUD_MISSING);
         return refuse(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -478,7 +494,11 @@ pub async fn require(State(auth): State<Arc<Auth>>, mut req: Request, next: Next
     };
     let claims = match auth.verify(&token).await {
         Ok(c) => c,
-        Err(e) => return refuse(StatusCode::UNAUTHORIZED, "unauthorized", &e.to_string()),
+        Err(e) => {
+            auth.audit
+                .refuse(crate::audit_signin::REFUSAL_CLOUD_INVALID);
+            return refuse(StatusCode::UNAUTHORIZED, "unauthorized", &e.to_string());
+        }
     };
     let action = action_for(req.method(), &path);
     let Some(role) = claims.role else {
@@ -494,6 +514,7 @@ pub async fn require(State(auth): State<Arc<Auth>>, mut req: Request, next: Next
     }
     let by_protocol = socket_protocols(&req).any(|p| p == SOCKET_PROTOCOL);
     if let Some(person) = crate::person::Person::from_claims(&claims) {
+        auth.audit.observe_person(&person);
         req.extensions_mut().insert(person);
     }
     req.extensions_mut().insert(claims);

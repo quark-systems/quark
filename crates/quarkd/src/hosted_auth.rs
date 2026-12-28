@@ -149,7 +149,12 @@ impl HostedAuth {
 
     /// Wraps the hosted router with the check, logging what it is. `pairing`
     /// is what [`Self::Paired`] checks with; without it nobody gets in.
-    pub fn apply(&self, router: Router, pairing: Option<Arc<Pairing>>) -> Router {
+    pub fn apply(
+        &self,
+        router: Router,
+        pairing: Option<Arc<Pairing>>,
+        store: Option<Arc<crate::store::Store>>,
+    ) -> Router {
         match self {
             Self::Paired => {
                 tracing::info!(
@@ -180,7 +185,13 @@ impl HostedAuth {
             }
             Self::Oidc(config) => {
                 tracing::info!(issuer = %config.issuer, header = %config.header, "hosted listener checks OIDC ID tokens");
-                let verifier = Arc::new(OidcVerifier::new(config.clone()));
+                let verifier = Arc::new(OidcVerifier::with_store(
+                    config.clone(),
+                    crate::audit_signin::AuditTracker::with_clock(
+                        store,
+                        Arc::new(crate::audit_signin::SystemClock),
+                    ),
+                ));
                 router.layer(middleware::from_fn(move |req: Request, next: Next| {
                     let verifier = verifier.clone();
                     async move { check(req, next, &verifier).await }
@@ -214,10 +225,23 @@ async fn check(mut req: Request, next: Next, verifier: &OidcVerifier) -> Respons
         raw
     };
     if token.is_empty() {
+        // A first page load (a GET for a non-/v1 path) is sent on to
+        // the sign-in page; it gets its own refusal kind.
+        let kind = if req.method() == axum::http::Method::GET
+            && !(req.uri().path() == "/v1" || req.uri().path().starts_with("/v1/"))
+        {
+            crate::audit_signin::REFUSAL_OIDC_PAGE
+        } else {
+            crate::audit_signin::REFUSAL_OIDC_MISSING
+        };
+        verifier.audit.refuse(kind);
         return unauthorized("token_missing", "a signed-in ID token is required");
     }
     match verifier.verify(token).await {
         Ok(person) => {
+            if let Some(person) = person.clone() {
+                verifier.audit.observe_person(&person);
+            }
             req.headers_mut().remove(&name);
             if let Some(person) = person {
                 req.extensions_mut().insert(person);
@@ -225,6 +249,9 @@ async fn check(mut req: Request, next: Next, verifier: &OidcVerifier) -> Respons
             next.run(req).await
         }
         Err(e) => {
+            verifier
+                .audit
+                .refuse(crate::audit_signin::REFUSAL_OIDC_INVALID);
             tracing::warn!(error = %format!("{e:#}"), path = %req.uri().path(), "rejected hosted request");
             unauthorized("token_invalid", "the ID token was not accepted")
         }
@@ -272,10 +299,15 @@ pub struct OidcVerifier {
     config: OidcConfig,
     http: reqwest::Client,
     keys: RwLock<Keys>,
+    audit: Arc<crate::audit_signin::AuditTracker>,
 }
 
 impl OidcVerifier {
     pub fn new(config: OidcConfig) -> Self {
+        Self::with_store(config, crate::audit_signin::AuditTracker::without_store())
+    }
+
+    pub fn with_store(config: OidcConfig, audit: Arc<crate::audit_signin::AuditTracker>) -> Self {
         Self {
             config,
             http: reqwest::Client::builder()
@@ -286,6 +318,7 @@ impl OidcVerifier {
                 set: JwkSet { keys: Vec::new() },
                 fetched: None,
             }),
+            audit,
         }
     }
 

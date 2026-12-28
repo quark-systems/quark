@@ -2,9 +2,13 @@
 
 `crates/quarkd/src/store/audit.rs` (writer) and
 `crates/quarkd/src/api/audit.rs` (`AuditCall`, for the API). One table,
-`audit_log` in `quark.db`, migration `0093_audit_log`. Nothing reads it
-yet: no route, no event, no export, no log line, no telemetry. The
-writer writes only; reading comes once who may read it is decided.
+`audit_log` in `quark.db`, migration `0093_audit_log`; sign-ins and
+refused attempts add `count` and the `audit_last_seen` table in
+migration `0094_audit_signin` (the number is re-checked on current
+main just before this one is marked ready, in case another pull
+request takes `0094` first). Nothing reads it yet: no route, no event, no export, no
+log line, no telemetry. The writer writes only; reading comes once who
+may read it is decided.
 
 > An audit log kept only inside Quark helps trace work, but it is
 > **not tamper-proof**: agents run as the same user on the machine and
@@ -73,6 +77,9 @@ This team now: `secret.create`, `secret.replace`, `secret.change`,
 verbs under `credential.`, `account_key.`, `account_host_token.`,
 `classifier_key.`
 
+Sign-ins and refused attempts: `auth.sign_in` and `auth.refuse`
+(see [Sign-ins and refused attempts](#sign-ins-and-refused-attempts)).
+
 Reserved for the Engine, names only: `agent.start`, `agent.stop`,
 `decision.answer`, `approval.give`, `pr.merge`. Engine writes through
 the same writer, with the accountable person passed explicitly (the
@@ -127,6 +134,55 @@ so existing rows survive; because it then holds names and emails
 twice, deletion by age must delete from `secret_audit` in the same
 transaction as from `audit_log` — otherwise the next open copies the
 row back — and dropping it is a filed follow-up.
+
+## Sign-ins and refused attempts
+
+`crates/quarkd/src/audit_signin.rs`. quarkd sees no sign-in itself —
+only requests carrying a proof — so a sign-in is the first request of
+a way in after 12 hours without a request from it, not without an
+entry: a person active all day gets one entry. A way in is a proven
+person's (issuer, subject, proof) exactly as proven, never an email,
+or a paired device by its id. A declared person was not proven, so
+gets no entry; a paired device proves only itself, and no person is
+tied to a paired device, so its entry carries the device id and no
+person.
+
+- `auth.sign_in`, result `done`: `target_kind` is the way in (`oidc`,
+  `quark_cloud` or `device`), `target_id` the subject or the device id.
+  The actor is the person (accountable: the person who asked), or the
+  device (accountable: not known).
+- `auth.refuse`, result `refused`: `target_kind` is `auth_attempt`,
+  `target_id` is a fixed kind from code — `oidc_missing`,
+  `oidc_invalid`, `oidc_page`, `cloud_missing`, `cloud_invalid`,
+  `device_missing`, `device_unknown` or `pair_code` — and the new
+  `count` column holds how many attempts the entry stands for. The
+  actor is `unknown` and the accountable person not known: nothing a
+  refused request claims (name, email, subject, address, header) goes
+  into the entry or a log. A valid token refused only for its role is
+  not a proof refusal and is not counted here.
+
+A first page load is told apart from an attack by method and path: a
+`GET` for a non-`/v1` path without a token is sent on to the sign-in
+page, so it gets the `oidc_page` kind, still counted hourly like the
+others. Hooks sit in one accept and one refuse place in each gate:
+`hosted_auth::check` (OIDC), `remote_core::require` (Quark Cloud) and
+`pairing::gate` / `Pairing::pair` and `Pairing::check` (devices and
+codes). A gateway in front that checks for quarkd, and an open
+hosted listener, check nothing in quarkd, so record nothing.
+
+Last-seen times are kept in memory (bounded; the oldest way in is
+evicted past 10,000) and flushed to `audit_last_seen` — only issuer,
+subject, proof and time, rows older than 30 days removed — at most
+every five minutes per way in; the entry's own write also persists its
+last-seen time. Deciding under one lock means two simultaneous first
+requests give one entry. A crash can lose up to five minutes of
+last-seen updates (so a way in may be recorded again after a restart),
+refusal counts pending until the hourly flush or the next attempt, and
+writes still in flight. Refusals write nothing per attempt: the first
+of a kind is written at once with count 1, later ones are counted in
+memory and written when the hour is over — by a one-minute timer even
+when no further attempt comes. A failed audit write never refuses or
+slows a request; it is logged with action and target only.
 
 ## Retention
 

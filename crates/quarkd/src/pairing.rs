@@ -68,6 +68,7 @@ pub struct Pairing {
     wrong: Mutex<VecDeque<Instant>>,
     /// Counts sign-ins that ended, so open WebSockets look again.
     ended: watch::Sender<u64>,
+    audit: Arc<crate::audit_signin::AuditTracker>,
 }
 
 /// Why a code did not sign a device in.
@@ -83,13 +84,17 @@ pub enum PairError {
 impl Pairing {
     pub fn new(store: Arc<Store>, listen: SocketAddr, address: Option<String>) -> Self {
         Self {
-            store,
+            store: store.clone(),
             listen,
             address: address
                 .map(|a| a.trim().trim_end_matches('/').to_string())
                 .filter(|a| !a.is_empty()),
             wrong: Mutex::default(),
             ended: watch::Sender::new(0),
+            audit: crate::audit_signin::AuditTracker::with_clock(
+                Some(store.clone()),
+                Arc::new(crate::audit_signin::SystemClock),
+            ),
         }
     }
 
@@ -113,6 +118,7 @@ impl Pairing {
         kind: &str,
     ) -> Result<(DeviceRow, String), PairError> {
         if self.too_many_wrong() {
+            self.audit.refuse(crate::audit_signin::REFUSAL_PAIR_CODE);
             return Err(PairError::TooMany);
         }
         let Some(hash) = code_hash(code) else {
@@ -137,8 +143,10 @@ impl Pairing {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push_back(Instant::now());
+            self.audit.refuse(crate::audit_signin::REFUSAL_PAIR_CODE);
             return Err(PairError::WrongCode);
         }
+        self.audit.observe_device(&device.id);
         tracing::info!(device = %device.id, kind = %device.kind, "a device signed in");
         Ok((device, token))
     }
@@ -188,6 +196,7 @@ impl Pairing {
             self.blocking(move |s| s.paired_device_seen(&id, &rfc3339(now)))
                 .await?;
         }
+        self.audit.observe_device(&device.id);
         Ok(Some(Access {
             device: device.id,
             pairing: self.clone(),
@@ -275,6 +284,9 @@ pub async fn gate(pairing: Arc<Pairing>, mut req: Request, next: Next) -> Respon
         .map(str::to_string);
     let cookies = from_app.is_none().then_some(pairing.listen.port());
     let Some(token) = token_of(&req, cookies) else {
+        pairing
+            .audit
+            .refuse(crate::audit_signin::REFUSAL_DEVICE_MISSING);
         return refuse(
             from_app,
             "pairing_required",
@@ -284,11 +296,14 @@ pub async fn gate(pairing: Arc<Pairing>, mut req: Request, next: Next) -> Respon
     let access = match pairing.check(&token).await {
         Ok(Some(a)) => a,
         Ok(None) => {
+            pairing
+                .audit
+                .refuse(crate::audit_signin::REFUSAL_DEVICE_UNKNOWN);
             return refuse(
                 from_app,
                 "device_signed_out",
                 "this device's sign-in has ended; pair it again with a code from `quarkd pair`",
-            )
+            );
         }
         Err(e) => {
             tracing::error!(error = ?e, "checking a device's sign-in");
@@ -569,6 +584,31 @@ mod tests {
             PairError::WrongCode
         );
         assert_eq!(p.devices().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn wrong_codes_are_counted_as_one_refusal_entry() {
+        let p = pairing();
+        for _ in 0..3 {
+            assert_eq!(
+                p.pair("BCDF-GHJK", "x", "cli").await.unwrap_err(),
+                PairError::WrongCode
+            );
+        }
+        p.audit.wait_idle().await;
+        let rows = p.store.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "auth.refuse");
+        assert_eq!(rows[0].target_id, "pair_code");
+        assert_eq!(rows[0].count, Some(1));
+        // A correct code records a device sign-in, not a refusal.
+        let (code, _) = p.new_code().await.unwrap();
+        p.pair(&code, "Phone", "phone").await.unwrap();
+        p.audit.wait_idle().await;
+        let rows = p.store.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].action, "auth.sign_in");
+        assert_eq!(rows[1].actor_kind, "device");
     }
 
     #[tokio::test]
