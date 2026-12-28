@@ -179,7 +179,7 @@ pub fn stopped_mid_wake_note(
             " (its last report, {} minutes ago, said: {})",
             SystemTime::now()
                 .duration_since(r.at)
-                .map(|d| mins(d))
+                .map(mins)
                 .unwrap_or_default(),
             first_line(&r.note)
         ));
