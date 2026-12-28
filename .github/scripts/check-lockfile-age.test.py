@@ -47,17 +47,23 @@ def npm_lock(*packages):
             }
             if "integrity" in package:
                 entry["integrity"] = package["integrity"]
+            elif not package.get("no_integrity"):
+                entry["integrity"] = "sha512-test"
             if package.get("link"):
                 entry["link"] = True
             if package.get("inBundle"):
                 entry["inBundle"] = True
             if "name_field" in package:
                 entry["name"] = package["name_field"]
-            key = f"node_modules/{package.get('key', package['name'])}"
+            key = package.get('key', package['name'])
+            if "node_modules/" not in key:
+                key = f"node_modules/{key}"
         else:
-            name, version = package
+            name, version = package[0], package[1]
             entry = {"version": version,
                      "resolved": f"https://registry.npmjs.org/{name}/-/{name}.tgz"}
+            if len(package) > 2:
+                entry["integrity"] = package[2]
             key = f"node_modules/{name}"
         entries[key] = entry
     return json.dumps({"lockfileVersion": 3, "packages": entries})
@@ -151,7 +157,7 @@ class LockfileAgeTest(unittest.TestCase):
     def test_young_npm_package_fails(self):
         result = self.run_check(
             {"app/package-lock.json": npm_lock(("react", "19.0.0"))},
-            {"app/package-lock.json": npm_lock(("react", "19.2.0"))},
+            {"app/package-lock.json": npm_lock(("react", "19.2.0", "sha512-test"))},
             {"npm:react": {"19.2.0": "2026-12-25T00:00:00.000Z"}})
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("react 19.2.0", result.stderr)
@@ -230,7 +236,7 @@ class LockfileAgeTest(unittest.TestCase):
             {})
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("react 19.0.0", result.stderr)
-        self.assertIn("not registry.npmjs.org", result.stderr)
+        self.assertIn("not https://registry.npmjs.org", result.stderr)
 
     def test_npm_integrity_change_at_same_version_fails(self):
         result = self.run_check(
@@ -258,6 +264,95 @@ class LockfileAgeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("integrity changed", result.stderr)
 
+    def test_checksum_removed_at_same_version_fails(self):
+        result = self.run_check(
+            {"Cargo.lock": cargo_lock(("uuid", "1.30.0", REGISTRY, "aaa"))},
+            {"Cargo.lock": cargo_lock(("uuid", "1.30.0", REGISTRY, ""))},
+            {})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("checksum removed", result.stderr)
+
+    def test_new_crates_io_package_without_checksum_fails(self):
+        result = self.run_check(
+            {"Cargo.lock": cargo_lock(("serde", "1.0.228"))},
+            {"Cargo.lock": cargo_lock(("serde", "1.0.228"),
+                                      ("uuid", "1.30.0", REGISTRY, ""))},
+            {})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("uuid 1.30.0", result.stderr)
+        self.assertIn("no checksum", result.stderr)
+
+    def test_integrity_removed_at_same_version_fails(self):
+        result = self.run_check(
+            {"app/package-lock.json": npm_lock(
+                {"name": "react", "version": "19.0.0", "integrity": "sha512-aaa"})},
+            {"app/package-lock.json": npm_lock(("react", "19.0.0"))},
+            {})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("integrity removed", result.stderr)
+
+    def test_new_npm_package_without_integrity_fails(self):
+        result = self.run_check(
+            {"app/package-lock.json": npm_lock(("react", "19.0.0"))},
+            {"app/package-lock.json": npm_lock(
+                ("react", "19.0.0"),
+                {"name": "vue", "version": "3.5.0", "no_integrity": True})},
+            {})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("vue 3.5.0", result.stderr)
+        self.assertIn("no integrity", result.stderr)
+
+    def test_in_bundle_with_resolved_on_another_host_fails(self):
+        result = self.run_check(
+            {"app/package-lock.json": npm_lock(("react", "19.0.0"))},
+            {"app/package-lock.json": npm_lock(
+                ("react", "19.0.0"),
+                {"name": "sneaky", "version": "1.0.0", "inBundle": True,
+                 "resolved": "https://mirror.example.invalid/sneaky-1.0.0.tgz"})},
+            {})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("sneaky 1.0.0", result.stderr)
+        self.assertIn("not https://registry.npmjs.org", result.stderr)
+
+    def test_one_bundled_occurrence_does_not_excuse_another(self):
+        # The same identity at two paths: one bundled with no resolved,
+        # one a real registry package whose integrity changed. Judging
+        # each occurrence by itself must still fail.
+        base = npm_lock(
+            {"name": "react", "version": "19.0.0", "integrity": "sha512-aaa"},
+            {"name": "react", "key": "other/node_modules/react",
+             "version": "19.0.0", "inBundle": True})
+        head = npm_lock(
+            {"name": "react", "version": "19.0.0", "integrity": "sha512-bbb"},
+            {"name": "react", "key": "other/node_modules/react",
+             "version": "19.0.0", "inBundle": True})
+        result = self.run_check(
+            {"app/package-lock.json": base}, {"app/package-lock.json": head}, {})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("integrity changed", result.stderr)
+
+    def test_npm_key_nested_under_another_directory_is_checked(self):
+        result = self.run_check(
+            {"app/package-lock.json": npm_lock(("react", "19.0.0"))},
+            {"app/package-lock.json": npm_lock(
+                ("react", "19.0.0"),
+                {"name": "g", "key": "web/node_modules/g", "version": "1.0.0"})},
+            {"npm:g": {"1.0.0": "2026-12-10T00:00:00.000Z"}})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("g 1.0.0", result.stdout)
+
+    def test_npm_http_resolved_fails(self):
+        result = self.run_check(
+            {"app/package-lock.json": npm_lock(("react", "19.0.0"))},
+            {"app/package-lock.json": npm_lock(
+                {"name": "vue", "version": "3.5.0",
+                 "resolved": "http://registry.npmjs.org/vue/-/vue-3.5.0.tgz",
+                 "integrity": "sha512-aaa"})},
+            {})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("vue 3.5.0", result.stderr)
+        self.assertIn("not https://registry.npmjs.org", result.stderr)
+
     def test_npm_integrity_added_where_there_was_none_passes(self):
         result = self.run_check(
             {"app/package-lock.json": npm_lock(("react", "19.0.0"))},
@@ -273,7 +368,8 @@ class LockfileAgeTest(unittest.TestCase):
                 ("react", "19.0.0"),
                 {"name": "local-pkg", "version": "1.0.0", "link": True,
                  "resolved": "file:../local-pkg"},
-                {"name": "bundled", "version": "1.0.0", "inBundle": True})},
+                {"name": "bundled", "version": "1.0.0", "inBundle": True,
+                 "resolved": ""})},
             {})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -296,7 +392,7 @@ class LockfileAgeTest(unittest.TestCase):
             {"Cargo.lock": cargo_lock(("uuid", "1.29.3")),
              "app/package-lock.json": npm_lock(("uuid", "10.0.0"))},
             {"Cargo.lock": cargo_lock(("uuid", "1.30.0")),
-             "app/package-lock.json": npm_lock(("uuid", "11.0.0"))},
+             "app/package-lock.json": npm_lock(("uuid", "11.0.0", "sha512-test"))},
             {"cargo:uuid": {"1.30.0": {"pubtime": "2026-12-10T00:00:00Z", "yanked": False}},
              "npm:uuid": {"11.0.0": "2026-12-10T00:00:00.000Z"}})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

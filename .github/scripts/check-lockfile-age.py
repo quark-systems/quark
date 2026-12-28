@@ -117,12 +117,17 @@ def parse_npm(text):
     Several installation paths can share an identity, so keep them
     all: overwriting would hide a change to one occurrence."""
     entries = {}
+    if not text.strip():
+        return entries
     for key, entry in json.loads(text).get("packages", {}).items():
-        if not key.startswith("node_modules/"):
+        if "node_modules/" not in key:
             continue
         if not entry.get("version"):
             continue
-        name = entry.get("name") or key[len("node_modules/"):].split("node_modules/")[-1]
+        # Keys can be nested (web/node_modules/g, or
+        # node_modules/a/node_modules/b): the name is what follows the
+        # last node_modules/.
+        name = entry.get("name") or key.rsplit("node_modules/", 1)[1]
         entries.setdefault((name, entry["version"], entry.get("resolved", "")), []).append(dict(entry))
     return entries
 
@@ -148,9 +153,19 @@ def cargo_items(base_text, head_text, path):
                               "version": version, "kind": "fail",
                               "reason": f"new package {name} {version} comes from "
                                         f"{source}, not crates.io"})
+            elif not entry.get("checksum"):
+                items.append({"path": path, "ecosystem": "cargo", "name": name,
+                              "version": version, "kind": "fail",
+                              "reason": f"new package {name} {version} from "
+                                        f"crates.io has no checksum"})
             else:
                 items.append({"path": path, "ecosystem": "cargo", "name": name,
                               "version": version, "kind": "age"})
+        elif not entry.get("checksum") and base[identity].get("checksum"):
+            items.append({"path": path, "ecosystem": "cargo", "name": name,
+                          "version": version, "kind": "fail",
+                          "reason": f"checksum removed for {name} {version} "
+                                    f"at the same version"})
         elif entry.get("checksum") and base[identity].get("checksum") \
                 and entry["checksum"] != base[identity]["checksum"]:
             items.append({"path": path, "ecosystem": "cargo", "name": name,
@@ -160,30 +175,47 @@ def cargo_items(base_text, head_text, path):
     return items
 
 
+def judgeable(entry):
+    """Whether one npm occurrence is a registry package to check. A
+    link is local by definition. A bundled package is only excused
+    when it has no resolved address of its own; with one, it is
+    judged like any other occurrence."""
+    return not entry.get("link") and not (entry.get("inBundle")
+                                          and not entry.get("resolved"))
+
+
 def npm_items(base_text, head_text, path):
     base, head = parse_npm(base_text), parse_npm(head_text)
     items = []
     for identity in sorted(head):
-        occurrences = head[identity]
+        occurrences = [entry for entry in head[identity] if judgeable(entry)]
+        if not occurrences:
+            continue  # only local links and bundled packages: nothing to judge
         name, version, resolved = identity
-        if any(entry.get("link") or entry.get("inBundle") for entry in occurrences):
-            continue  # local links and bundled packages: nothing to judge
         if identity not in base:
-            host = urllib.parse.urlparse(resolved).hostname if resolved else None
-            if host != NPM_REGISTRY_HOST:
+            parsed = urllib.parse.urlparse(resolved) if resolved else None
+            if parsed is None or parsed.scheme != "https" \
+                    or parsed.hostname != NPM_REGISTRY_HOST:
                 items.append({"path": path, "ecosystem": "npm", "name": name,
                               "version": version, "kind": "fail",
                               "reason": f"new package {name} {version} resolves to "
                                         f"{resolved or '(no resolved URL)'}, "
-                                        f"not {NPM_REGISTRY_HOST}"})
+                                        f"not https://{NPM_REGISTRY_HOST}"})
+            elif not any(entry.get("integrity") for entry in occurrences):
+                items.append({"path": path, "ecosystem": "npm", "name": name,
+                              "version": version, "kind": "fail",
+                              "reason": f"new package {name} {version} from "
+                                        f"{NPM_REGISTRY_HOST} has no integrity"})
             else:
                 items.append({"path": path, "ecosystem": "npm", "name": name,
                               "version": version, "kind": "age"})
         else:
-            # Compare every occurrence: an integrity added where there
-            # was none is fine; a changed one for the same version is
-            # not, even when another occurrence is unchanged.
-            base_integrities = {entry["integrity"] for entry in base[identity]
+            # Compare every judgeable occurrence: an integrity added
+            # where there was none is fine; a changed or removed one
+            # for the same version is not, even when another
+            # occurrence is unchanged.
+            base_occurrences = [entry for entry in base[identity] if judgeable(entry)]
+            base_integrities = {entry["integrity"] for entry in base_occurrences
                                 if entry.get("integrity")}
             if base_integrities and any(entry.get("integrity")
                                         and entry["integrity"] not in base_integrities
@@ -191,6 +223,14 @@ def npm_items(base_text, head_text, path):
                 items.append({"path": path, "ecosystem": "npm", "name": name,
                               "version": version, "kind": "fail",
                               "reason": f"integrity changed for {name} {version} "
+                                        f"at the same version"})
+            elif base_integrities and len([entry for entry in occurrences
+                                           if entry.get("integrity")]) \
+                    < len([entry for entry in base_occurrences
+                           if entry.get("integrity")]):
+                items.append({"path": path, "ecosystem": "npm", "name": name,
+                              "version": version, "kind": "fail",
+                              "reason": f"integrity removed for {name} {version} "
                                         f"at the same version"})
     return items
 
