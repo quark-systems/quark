@@ -1580,7 +1580,10 @@ async fn a_failed_audit_insert_does_not_roll_back_a_project_secret() {
     .await;
     assert_eq!(status, 200, "{got}");
     assert_eq!(got["name"], "Renamed");
-    let kept = store.project_secret(&project.id, &secret_id).unwrap().unwrap();
+    let kept = store
+        .project_secret(&project.id, &secret_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(kept.name, "Renamed");
     // Deleting must likewise succeed and remove the metadata.
     assert_eq!(
