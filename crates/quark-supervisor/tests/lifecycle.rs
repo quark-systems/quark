@@ -2742,6 +2742,74 @@ async fn an_in_review_worker_whose_screen_keeps_changing_is_not_quiet() {
     assert!(quiet[0].idle >= std::time::Duration::from_millis(800));
 }
 
+/// With parking off, a stopped-mid worker's changing screen still
+/// refreshes `active_at`: the fleet check does not nudge it while
+/// its background command prints, and nudges as before once the
+/// screen stands still.
+#[tokio::test]
+async fn a_stopped_mid_worker_whose_screen_keeps_changing_is_not_quiet_with_parking_off() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.stale_after = std::time::Duration::from_millis(800);
+    config.park_after = None;
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor_with(pty.clone(), config).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "resume the review").await.unwrap();
+    eventually("both steers read", async || {
+        let got = received(&env, "t1", &g.id);
+        got.contains(&"ship it".to_string()) && got.contains(&"resume the review".to_string())
+    })
+    .await;
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: quark_core::worker::Transport::Hook,
+            message: quark_core::worker::WorkerMessage::Signal {
+                signal: "turn_end".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    assert!(sup.task(&p, &t).unwrap().1.stopped_mid());
+    // The screen keeps changing for longer than stale_after: the
+    // worker is not quiet, however long the turn has ended.
+    for i in 0..3 {
+        pty.input(&g.session, format!("activity {i}\r").as_bytes())
+            .await
+            .unwrap();
+        eventually("the screen", async || {
+            sup.screen(&p, &t)
+                .await
+                .unwrap()
+                .contains(&format!("activity {i}"))
+        })
+        .await;
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let quiet = sup.quiet_workers();
+        assert_eq!(quiet.len(), 1, "{quiet:?}");
+        assert!(quiet[0].stopped_mid, "{quiet:?}");
+        assert!(
+            quiet[0].idle < std::time::Duration::from_millis(800),
+            "after activity {i}: idle {:?}",
+            quiet[0].idle
+        );
+    }
+    // The screen stands still for longer than stale_after: quiet,
+    // as before, so the fleet check nudges it.
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    let quiet = sup.quiet_workers();
+    assert_eq!(quiet.len(), 1, "{quiet:?}");
+    assert!(quiet[0].idle >= std::time::Duration::from_millis(800));
+}
+
 #[tokio::test]
 async fn a_steer_the_worker_ignores_stays_delivered() {
     let env = Env::new();

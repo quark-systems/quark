@@ -133,6 +133,21 @@ enum LeftoversState {
     HostUnasked,
 }
 
+/// How a worker's new round stands, for [`PrCenter::unfinished_round`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoundState {
+    /// No new round: the newest report is not `working` after a `done`.
+    NoRound,
+    /// A new round is unfinished and its worker can still answer.
+    Still,
+    /// A new round is unfinished, but its worker can no longer answer.
+    Gone,
+    /// The engine no longer knows the task.
+    TaskGone,
+    /// The round could not be told.
+    Unknown,
+}
+
 /// What stands between an automatic merge and the merge.
 #[derive(Debug, Default)]
 struct MergeHolds {
@@ -2072,17 +2087,55 @@ impl PrCenter {
         }
     }
 
+    /// Whether a new round is still unfinished for `task`: its worker's
+    /// newest report is `working` after its `done`, and the worker can
+    /// still answer. One check for both [`Self::merge_holds`] and
+    /// [`Self::leftovers_made`], so a merge held for an unfinished round
+    /// is not cleared as made once a person merges anyway. `Gone` is a
+    /// round whose worker can no longer answer; `TaskGone` is a task the
+    /// engine no longer knows, which neither holds nor keeps a task
+    /// open; `Unknown` is a check that could not be made.
+    async fn unfinished_round(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+    ) -> RoundState {
+        match self.engine.worker_working_after_done(ws, task).await {
+            Ok(true) => match self.engine.worker_can_answer(ws, task).await {
+                Ok(true) => RoundState::Still,
+                Ok(false) => RoundState::Gone,
+                Err(crate::engine::EngineError::TaskNotFound(_)) => RoundState::TaskGone,
+                Err(e) => {
+                    tracing::debug!(error = %e, "worker liveness not read");
+                    RoundState::Unknown
+                }
+            },
+            Ok(false) => RoundState::NoRound,
+            Err(crate::engine::EngineError::TaskNotFound(_)) => RoundState::TaskGone,
+            Err(e) => {
+                tracing::debug!(error = %e, "working-after-done not read");
+                RoundState::Unknown
+            }
+        }
+    }
+
     /// How the leftovers of a merged pull request stand: every message
-    /// answered (or its worker gone), and the commits landed or pushed
+    /// answered (or its worker gone), the commits landed or pushed
     /// to a follow-up pull request of the same task (its head counts,
-    /// not only the merged pull request's immutable head). Uncommitted
-    /// changes never count: a stray file must not keep a task open.
+    /// not only the merged pull request's immutable head), and no new
+    /// round still unfinished. Uncommitted changes never count: a
+    /// stray file must not keep a task open.
     /// `Unknown` when a check could not be made at all.
     async fn leftovers_made(&self, owner: &PrOwner) -> LeftoversState {
         let pr = &owner.pull_request;
         let Ok((ws, task)) = owner_target(owner) else {
             return LeftoversState::Unknown;
         };
+        match self.unfinished_round(&ws, &task).await {
+            RoundState::Still => return LeftoversState::Still,
+            RoundState::Unknown => return LeftoversState::Unknown,
+            _ => {}
+        }
         let messages = match self.engine.messages(&ws, &task).await {
             Ok(messages) => messages,
             Err(crate::engine::EngineError::TaskNotFound(_)) => Vec::new(),
@@ -2248,28 +2301,19 @@ impl PrCenter {
         // that report is newest, as an unanswered message does: only
         // while a worker can answer, so a worker gone for good does
         // not hold a merge for ever.
-        match self.engine.worker_working_after_done(&ws, &task).await {
-            Ok(true) => match self.engine.worker_can_answer(&ws, &task).await {
-                Ok(true) => found.blocking.push(
-                    "the worker reported working after its last done, and its new round \
-                     has not reported done yet"
-                        .to_string(),
-                ),
-                Ok(false) => found.unanswerable.push(
-                    "the worker reported working after its last done, and its new round \
-                     has not reported done yet"
-                        .to_string(),
-                ),
-                Err(e) => {
-                    tracing::debug!(pr = %pr.url, error = %e, "worker liveness not read");
-                    found.unknown = true;
-                }
-            },
-            Ok(false) => {}
-            Err(e) => {
-                tracing::debug!(pr = %pr.url, error = %e, "working-after-done not read");
-                found.unknown = true;
-            }
+        match self.unfinished_round(&ws, &task).await {
+            RoundState::Still => found.blocking.push(
+                "the worker reported working after its last done, and its new round \
+                 has not reported done yet"
+                    .to_string(),
+            ),
+            RoundState::Gone => found.unanswerable.push(
+                "the worker reported working after its last done, and its new round \
+                 has not reported done yet"
+                    .to_string(),
+            ),
+            RoundState::Unknown => found.unknown = true,
+            RoundState::NoRound | RoundState::TaskGone => {}
         }
         if let Some(head) = pr.head_sha.as_deref() {
             let query = self.local_work_query(owner, head).await;

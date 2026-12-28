@@ -5467,9 +5467,19 @@ impl Supervisor {
             // Screen changes refresh the watch for a running worker via
             // the stale check, but an in-review worker is only reached
             // by the parking check, which is off when parking is. Keep
-            // its activity current while it works on a steer, so the
-            // fleet check counts quiet time from the last activity.
-            if state == TaskState::InReview && w.working_steer().is_some() {
+            // its activity current while it works on a steer, or while
+            // it stopped in the middle of a new round (its turn has
+            // ended, so there is no steer to work on), so the fleet
+            // check counts quiet time from the last activity. This
+            // runs after `check_park`, which compares the same screen
+            // hash and returns early on a change: with parking on it
+            // has already refreshed the watch and this is a no-op,
+            // and with parking off the first look at a change still
+            // refreshes `active_at` here instead of counting as idle.
+            if (state == TaskState::InReview && w.working_steer().is_some())
+                || (matches!(state, TaskState::InReview | TaskState::NeedsDecision)
+                    && w.stopped_mid())
+            {
                 if let Some(snap) = &snap {
                     self.note_working_screen(key, &g, snap);
                 }

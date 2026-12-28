@@ -2411,6 +2411,51 @@ async fn a_working_after_done_hold_ends_when_the_worker_cannot_answer() {
     );
 }
 
+/// A person merging while the worker's new round is still
+/// unfinished leaves the round behind: the task stays open until
+/// the worker reports `done` again, and a worker that is gone no
+/// longer keeps it open.
+#[tokio::test]
+async fn leftovers_stay_while_the_worker_round_is_unfinished_after_a_merge() {
+    let h = harness().await;
+    h.engine
+        .set_worker_working_after_done("ship-pr-center", true);
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    // The steer is answered and no commit is left, but the round is
+    // not done: the task stays open.
+    assert_ne!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    assert!(!h.store.leftovers_ids().unwrap().is_empty());
+
+    // The worker reports `done` again: the leftovers clear and the
+    // task finishes.
+    h.engine
+        .set_worker_working_after_done("ship-pr-center", false);
+    h.center.refresh().await;
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn leftovers_clear_after_a_merge_when_the_round_worker_is_gone() {
+    let h = harness().await;
+    h.engine
+        .set_worker_working_after_done("ship-pr-center", true);
+    h.engine.set_worker_can_answer("ship-pr-center", false);
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn uncommitted_changes_never_keep_a_task_open_after_a_merge() {
     let h = harness().await;
