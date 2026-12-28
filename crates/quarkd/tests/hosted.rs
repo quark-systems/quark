@@ -720,6 +720,7 @@ async fn hosted_listener_requires_a_valid_id_token_when_an_issuer_is_set() {
             }),
         ),
         None,
+        None,
     );
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let call = |token: Option<String>| {
@@ -969,6 +970,7 @@ async fn a_trusted_gateway_or_the_unsafe_override_lets_requests_through() {
     for auth in [HostedAuth::TrustGateway, HostedAuth::Open] {
         let app = auth.apply(
             axum::Router::new().route("/v1/health", axum::routing::get(|| async { "ok" })),
+            None,
             None,
         );
         let res = app
