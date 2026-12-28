@@ -46,7 +46,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::checkpoints::SavedAt;
@@ -1296,6 +1296,12 @@ async fn ask_opencode_settle_cancel(
         session: session.to_string(),
     };
     let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
+    // The +15 s stays: the relay does not take `within` at all, it
+    // waits its own CANCEL_WAIT for the settle's lock, then restores
+    // a remembered original before answering. The bound must give
+    // that restore and the answer round trip room after the asked
+    // wait, or the exec kills the relay mid-restore and a clear
+    // answer becomes a retry.
     let out = exec
         .run(
             &Cmd::new([relay, "opencode-settle-cancel"])
@@ -1337,9 +1343,75 @@ async fn probe_opencode_config(
     home: &Path,
     socket: &str,
 ) -> quark_core::Result<Option<quark_harness::opencode::ConfigPresence>> {
+    probe_opencode_config_with_limit(exec, home, socket, Duration::from_secs(45)).await
+}
+
+async fn probe_opencode_config_with_limit(
+    exec: Arc<dyn Exec>,
+    home: &Path,
+    socket: &str,
+    limit: Duration,
+) -> quark_core::Result<Option<quark_harness::opencode::ConfigPresence>> {
+    // The session's name is made before the limit starts, so a
+    // timeout can still find the session by its exact name.
+    let name = format!("quark-probe-{}", uuid::Uuid::new_v4().simple());
+    let known_id: Arc<Mutex<Option<quark_core::session::SessionId>>> = Arc::new(Mutex::new(None));
+    // Bounded: the probe is a hint for one launch, never a reason to
+    // hold it. Each relay call under it already has its own bound,
+    // but the poll loop could stack them.
+    match tokio::time::timeout(
+        limit,
+        probe_opencode_config_inner(exec.clone(), home, socket, name.clone(), known_id.clone()),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            // The limit ended the probe before its own kill ran:
+            // end the session now, under its own short limit.
+            let known = known_id.lock().unwrap().clone();
+            kill_probe_session(exec, socket, &name, known).await;
+            Err(quark_core::CoreError::Backend(
+                "opencode config probe timed out".into(),
+            ))
+        }
+    }
+}
+
+/// End the probe's session after a timeout: by the id recorded
+/// when it was created, or by its exact unique name when the
+/// timeout hit during `create`, before the id was returned.
+/// Only that one session is ended, never others by a name prefix.
+async fn kill_probe_session(
+    exec: Arc<dyn Exec>,
+    socket: &str,
+    name: &str,
+    known_id: Option<quark_core::session::SessionId>,
+) {
+    use quark_core::session::SessionBackend;
+    let sessions = TmuxSessions::with_socket(exec, socket);
+    let target = match known_id {
+        Some(id) => Some(id),
+        None => tokio::time::timeout(Duration::from_secs(10), sessions.list())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .and_then(|all| all.into_iter().find(|i| i.name == name).map(|i| i.id)),
+    };
+    if let Some(id) = target {
+        let _ = tokio::time::timeout(Duration::from_secs(10), sessions.kill(&id)).await;
+    }
+}
+
+async fn probe_opencode_config_inner(
+    exec: Arc<dyn Exec>,
+    home: &Path,
+    socket: &str,
+    name: String,
+    known_id: Arc<Mutex<Option<quark_core::session::SessionId>>>,
+) -> quark_core::Result<Option<quark_harness::opencode::ConfigPresence>> {
     use quark_core::session::{SessionBackend, SessionSpec, TermSize};
     let sessions = TmuxSessions::with_socket(exec, socket);
-    let name = format!("quark-probe-{}", uuid::Uuid::new_v4().simple());
     let spec = SessionSpec {
         task: None,
         name: name.clone(),
@@ -1354,6 +1426,7 @@ async fn probe_opencode_config(
         host: None,
     };
     let info = sessions.create(&spec).await?;
+    *known_id.lock().unwrap() = Some(info.id.clone());
     let presence = read_probe(&sessions, &info.id).await;
     let _ = sessions.kill(&info.id).await;
     Ok(presence)
@@ -3562,6 +3635,103 @@ exit = "/exit"
         assert!(probe_opencode_config(lost, Path::new("/"), "quark")
             .await
             .is_err());
+    }
+
+    /// Hangs after a named command has run, so the probe's limit
+    /// ends before its own kill: `capture-pane` for a hang after
+    /// `create`, `new-session` for a hang during it.
+    struct HangingProbe {
+        inner: Arc<dyn Exec>,
+        hang_on: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl quark_core::Runtime for HangingProbe {
+        fn host(&self) -> &HostId {
+            unreachable!()
+        }
+        fn kind(&self) -> RuntimeKind {
+            RuntimeKind::Ssh
+        }
+        async fn health(&self) -> quark_core::Result<Health> {
+            Ok(Health::Healthy)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Exec for HangingProbe {
+        async fn run(&self, cmd: &Cmd) -> quark_core::Result<quark_runtime::Output> {
+            let out = self.inner.run(cmd).await?;
+            if cmd.argv.iter().any(|a| a == self.hang_on) {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+            Ok(out)
+        }
+    }
+
+    fn probe_sessions(socket: &str, dir: &Path) -> String {
+        std::process::Command::new("tmux")
+            .args([
+                "-L",
+                socket,
+                "-f",
+                "/dev/null",
+                "list-sessions",
+                "-F",
+                "#{session_name}",
+            ])
+            .env("TMUX_TMPDIR", dir)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_probe_timing_out_after_create_leaves_no_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = format!("quark-probe-test-{}", uuid::Uuid::new_v4().simple());
+        let inner: Arc<dyn Exec> = Arc::new(HostEnv(dir.path().to_path_buf(), vec![]));
+        let exec: Arc<dyn Exec> = Arc::new(HangingProbe {
+            inner,
+            hang_on: "capture-pane",
+        });
+        assert!(probe_opencode_config_with_limit(
+            exec,
+            dir.path(),
+            &socket,
+            std::time::Duration::from_millis(300)
+        )
+        .await
+        .is_err());
+        assert!(!probe_sessions(&socket, dir.path()).contains("quark-probe-"));
+        let _ = std::process::Command::new("tmux")
+            .args(["-L", &socket, "kill-server"])
+            .env("TMUX_TMPDIR", dir.path())
+            .output();
+    }
+
+    #[tokio::test]
+    async fn a_probe_timing_out_during_create_leaves_no_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = format!("quark-probe-test-{}", uuid::Uuid::new_v4().simple());
+        let inner: Arc<dyn Exec> = Arc::new(HostEnv(dir.path().to_path_buf(), vec![]));
+        let exec: Arc<dyn Exec> = Arc::new(HangingProbe {
+            inner,
+            hang_on: "new-session",
+        });
+        assert!(probe_opencode_config_with_limit(
+            exec,
+            dir.path(),
+            &socket,
+            std::time::Duration::from_millis(300)
+        )
+        .await
+        .is_err());
+        assert!(!probe_sessions(&socket, dir.path()).contains("quark-probe-"));
+        let _ = std::process::Command::new("tmux")
+            .args(["-L", &socket, "kill-server"])
+            .env("TMUX_TMPDIR", dir.path())
+            .output();
     }
 
     #[tokio::test]

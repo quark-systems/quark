@@ -228,7 +228,18 @@ pub struct TaskLedger<M = ReferenceMachine> {
     log: Arc<dyn EventLog>,
     states: Arc<TaskStates<M>>,
     host: HostId,
-    write: tokio::sync::Mutex<()>,
+    write: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl<M> Clone for TaskLedger<M> {
+    fn clone(&self) -> Self {
+        Self {
+            log: self.log.clone(),
+            states: self.states.clone(),
+            host: self.host.clone(),
+            write: self.write.clone(),
+        }
+    }
 }
 
 impl TaskLedger<ReferenceMachine> {
@@ -247,7 +258,7 @@ impl<M: TaskMachine + 'static> TaskLedger<M> {
             log,
             states,
             host,
-            write: tokio::sync::Mutex::new(()),
+            write: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 

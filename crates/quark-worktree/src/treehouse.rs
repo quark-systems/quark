@@ -279,6 +279,9 @@ impl TreehouseCli {
         S: AsRef<std::ffi::OsStr>,
     {
         let mut cmd = Command::new(&self.bin);
+        // As for git: a timed-out treehouse must not go on in the
+        // background holding a lease or a lock.
+        cmd.kill_on_drop(true);
         cmd.current_dir(dir);
         // Before the subcommand: after a flag-only argv such as `--version`,
         // treehouse reads the root's value as a command name.
@@ -301,9 +304,25 @@ impl TreehouseCli {
     }
 
     async fn run(&self, dir: &Path, args: Vec<String>) -> Result<std::process::Output> {
-        self.command(dir, &args)
-            .output()
+        self.run_with_timeout(dir, args, std::time::Duration::from_secs(120))
             .await
+    }
+
+    async fn run_with_timeout(
+        &self,
+        dir: &Path,
+        args: Vec<String>,
+        limit: std::time::Duration,
+    ) -> Result<std::process::Output> {
+        // Bounded, as for git: a hung pool must fail, not hang.
+        tokio::time::timeout(limit, self.command(dir, &args).output())
+            .await
+            .map_err(|_| {
+                CoreError::Backend(format!(
+                    "running treehouse: timed out after {}s",
+                    limit.as_secs()
+                ))
+            })?
             .map_err(|e| self.spawn_error(e))
     }
 }
@@ -383,7 +402,17 @@ impl Pool for TreehouseCli {
         branch: Option<&str>,
         base: Option<&str>,
     ) -> Result<LeaseInfo> {
-        let out = self.run(repo, acquire_args(holder, branch, base)).await?;
+        // Acquiring fetches and adds a worktree inside treehouse, so
+        // on a large repository or a slow disk it legitimately takes
+        // far longer than a status or return; the other calls keep
+        // the 120 s limit.
+        let out = self
+            .run_with_timeout(
+                repo,
+                acquire_args(holder, branch, base),
+                std::time::Duration::from_secs(30 * 60),
+            )
+            .await?;
         if !out.status.success() {
             return Err(failure("get", &out));
         }

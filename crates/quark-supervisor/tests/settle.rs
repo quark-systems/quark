@@ -1375,7 +1375,7 @@ async fn a_slow_host_cancel_does_not_hold_up_another_tasks_recovery() {
     // One pass: the host task's wake defers on the slow cancel,
     // and the second task recovers in the same pass.
     let started = std::time::Instant::now();
-    let tick = sup.tick().await.unwrap();
+    let _ = sup.tick().await.unwrap();
     assert!(
         started.elapsed() < std::time::Duration::from_secs(2),
         "pass waited on the slow host"
@@ -1394,7 +1394,17 @@ async fn a_slow_host_cancel_does_not_hold_up_another_tasks_recovery() {
         !place.cancel_done.load(std::sync::atomic::Ordering::SeqCst),
         "the slow cancel finished early"
     );
-    assert_eq!(tick.recovered, 1, "second task not recovered: {tick:?}");
+    // Recovery now runs as a background job: the pass only started
+    // it, and the second task recovers without waiting for the host.
+    eventually("second task recovered", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p2, &t2)
+            .unwrap()
+            .1
+            .current
+            .is_some_and(|g| g.session != t2_session)
+    })
+    .await;
     assert!(
         !place.cancel_done.load(std::sync::atomic::Ordering::SeqCst),
         "recovery waited for the slow host cancel"
@@ -1456,7 +1466,7 @@ async fn a_slow_local_settle_does_not_hold_up_another_tasks_recovery() {
     // One pass: the parked wake defers on the slow settle, and the
     // second task recovers in the same pass.
     let started = std::time::Instant::now();
-    let tick = sup.tick().await.unwrap();
+    let _ = sup.tick().await.unwrap();
     assert!(
         started.elapsed() < std::time::Duration::from_secs(2),
         "pass waited on the slow local settle"
@@ -1469,7 +1479,17 @@ async fn a_slow_local_settle_does_not_hold_up_another_tasks_recovery() {
         !calls.lock().unwrap().contains(&format!("stopped:{old}")),
         "the local settle stopped early"
     );
-    assert_eq!(tick.recovered, 1, "second task not recovered: {tick:?}");
+    // Recovery now runs as a background job: the pass only started
+    // it, and the second task recovers without waiting for the settle.
+    eventually("second task recovered", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p2, &t2)
+            .unwrap()
+            .1
+            .current
+            .is_some_and(|g| g.session != t2_session)
+    })
+    .await;
     assert!(
         !calls.lock().unwrap().contains(&format!("stopped:{old}")),
         "recovery waited for the slow local settle"

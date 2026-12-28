@@ -5,6 +5,8 @@ use std::path::Path;
 use std::process::Stdio;
 
 use quark_core::{CoreError, Result};
+use std::time::Duration;
+
 use tokio::process::Command;
 
 /// Output of one git command.
@@ -68,6 +70,9 @@ where
     S: AsRef<OsStr>,
 {
     let mut cmd = Command::new("git");
+    // A timed-out git must die with the timeout: left running it
+    // holds `index.lock` and the retry fails on it.
+    cmd.kill_on_drop(true);
     cmd.arg("-C")
         .arg(dir)
         .args(args)
@@ -78,9 +83,11 @@ where
     for (k, v) in env {
         cmd.env(k, v.clone());
     }
-    let out = cmd
-        .output()
+    // Bounded: a hung git must fail the step, not hold its caller.
+    // Worktree steps here are status, branch and add, normally seconds.
+    let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
         .await
+        .map_err(|_| CoreError::Backend("running git: timed out after 120s".into()))?
         .map_err(|e| CoreError::Backend(format!("running git: {e}")))?;
     Ok(RawOut {
         code: out.status.code(),

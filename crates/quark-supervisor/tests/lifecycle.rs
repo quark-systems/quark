@@ -21,6 +21,30 @@ fn ids(task: &str) -> (ProjectId, TaskId) {
     (ProjectId::from("p"), TaskId::from(task))
 }
 
+/// Tick until the task's current generation is no longer `before`:
+/// recovery and wakes now run as background jobs, so a pass only
+/// starts them. Polling ticks never starts a second job for the task.
+async fn new_generation(sup: &Supervisor, p: &ProjectId, t: &TaskId, before: &str) {
+    eventually("a new generation", async || {
+        sup.tick().await.unwrap();
+        sup.task(p, t)
+            .unwrap()
+            .1
+            .current
+            .is_some_and(|g| g.id != before)
+    })
+    .await;
+}
+
+/// Tick until the task is no longer parked.
+async fn unparked(sup: &Supervisor, p: &ProjectId, t: &TaskId) {
+    eventually("unparked", async || {
+        sup.tick().await.unwrap();
+        sup.task(p, t).unwrap().1.parked_since().is_none()
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn spawn_steer_decide_and_ship() {
     let env = Env::new();
@@ -159,17 +183,42 @@ async fn lost_sessions_are_relaunched_with_waiting_messages() {
     // A message sent before the supervisor notices: recorded, not lost.
     sup.steer(&p, &t, "remember the schema").await.unwrap();
     sup.recover().await.unwrap();
-    let tick = sup.tick().await.unwrap();
-    assert_eq!((tick.exited, tick.recovered), (1, 1));
+    // Recovery runs as a background job: wait for a pass to notice
+    // the exit (and start the job) rather than asserting on one tick.
+    let mut exited = 0;
+    for _ in 0..50 {
+        exited = sup.tick().await.unwrap().exited;
+        if exited == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(exited, 1);
+    new_generation(&sup, &p, &t, &old.id).await;
 
     let (record, worker) = sup.task(&p, &t).unwrap();
     let new = worker.current.clone().unwrap();
     assert_ne!(new.id, old.id);
     assert_eq!(new.cause, Cause::Recover);
     assert_eq!(record.state, TaskState::Running);
-    assert_eq!(record.generation.as_deref(), Some(new.id.as_str()));
+    // `Started` follows `Launched` in the same launch, but a pass
+    // can see the new current generation before it is recorded.
+    eventually("record generation follows", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .0
+            .generation
+            .as_deref()
+            .is_some_and(|g| g == new.id)
+    })
+    .await;
     assert_eq!(worker.recoveries, 1);
-    assert!(worker.undelivered().next().is_none());
+    eventually("message delivered in the new brief", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.undelivered().next().is_none()
+    })
+    .await;
     eventually("the relaunched brief", async || {
         let got = received(&env, "t1", &new.id);
         got.iter()
@@ -226,7 +275,7 @@ async fn lost_sessions_resume_their_conversation() {
         .with_conversations(Arc::new(Logged));
     sup.steer(&p, &t, "remember the schema").await.unwrap();
     sup.recover().await.unwrap();
-    assert_eq!(sup.tick().await.unwrap().recovered, 1);
+    new_generation(&sup, &p, &t, &first.id).await;
 
     let new = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_eq!(new.cause, Cause::Recover);
@@ -296,7 +345,16 @@ async fn recovery_resuming_hands_over_only_the_unread_message() {
         .await
         .with_conversations(Arc::new(Logged));
     sup.recover().await.unwrap();
-    assert_eq!(sup.tick().await.unwrap().recovered, 1);
+    // Recovery runs as a background job: wait for its pass to report it.
+    let mut recovered = 0;
+    for _ in 0..50 {
+        recovered = sup.tick().await.unwrap().recovered;
+        if recovered == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(recovered, 1);
     let new = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_eq!(new.cause, Cause::Recover);
     eventually("the resumed worker", async || {
@@ -318,7 +376,16 @@ async fn recovery_fresh_hands_over_read_and_unread_in_order() {
     let (p, t) = died_with_read_and_unread(&env).await;
     let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
     sup.recover().await.unwrap();
-    assert_eq!(sup.tick().await.unwrap().recovered, 1);
+    // Recovery runs as a background job: wait for its pass to report it.
+    let mut recovered = 0;
+    for _ in 0..50 {
+        recovered = sup.tick().await.unwrap().recovered;
+        if recovered == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(recovered, 1);
     let new = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_eq!(new.cause, Cause::Recover);
     eventually("the fresh worker", async || {
@@ -486,7 +553,7 @@ async fn resume_by_session_id_carries_the_id_twice() {
             .await
             .with_conversations(Arc::new(known.shared()));
         sup.recover().await.unwrap();
-        assert_eq!(sup.tick().await.unwrap().recovered, 1);
+        new_generation(&sup, &p, &t, &first.id).await;
         let new = sup.task(&p, &t).unwrap().1.current.unwrap();
         assert_eq!(new.cause, Cause::Recover);
         assert_eq!(new.agent_session.as_deref(), Some(id.as_str()));
@@ -536,7 +603,7 @@ async fn a_gone_session_starts_fresh_instead_of_creating_it() {
         .await
         .with_conversations(Arc::new(known));
     sup.recover().await.unwrap();
-    assert_eq!(sup.tick().await.unwrap().recovered, 1);
+    new_generation(&sup, &p, &t, &first.id).await;
     let new = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_ne!(new.agent_session.as_deref(), Some(id.as_str()));
     assert!(new.agent_session.is_some());
@@ -600,15 +667,18 @@ async fn a_cannot_tell_session_check_that_clears_resumes_the_same_id() {
         .with_conversations(Arc::new(known.shared()));
     sup.recover().await.unwrap();
     pty.kill(&first.session).await.unwrap();
-    assert_eq!(sup.tick().await.unwrap().recovered, 0);
+    eventually("pending check recorded", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.resume_pending().is_some()
+    })
+    .await;
     assert_eq!(sup.task(&p, &t).unwrap().1.current.unwrap().id, first.id);
-    assert!(sup.task(&p, &t).unwrap().1.resume_pending().is_some());
     // Other tasks go on while this one is retried: a new spawn works.
     let other = env.supervisor(pty.clone()).await;
     other.spawn(env.request("t2")).await.unwrap();
     known.cannot_tell(false);
     known.keep(&id);
-    assert_eq!(sup.tick().await.unwrap().recovered, 1);
+    new_generation(&sup, &p, &t, &first.id).await;
     let new = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_eq!(new.cause, Cause::Recover);
     assert_eq!(new.agent_session.as_deref(), Some(id.as_str()));
@@ -699,7 +769,7 @@ async fn a_restart_in_the_middle_of_session_check_retries_keeps_the_check() {
     assert_eq!(sup2.task(&p, &t).unwrap().1.current.unwrap().id, first.id);
     known.cannot_tell(false);
     known.keep(&id);
-    assert_eq!(sup2.tick().await.unwrap().recovered, 1);
+    new_generation(&sup2, &p, &t, &first.id).await;
     let new = sup2.task(&p, &t).unwrap().1.current.unwrap();
     assert_eq!(new.agent_session.as_deref(), Some(id.as_str()));
     assert_eq!(sup2.tick().await.unwrap().recovered, 0);
@@ -778,7 +848,7 @@ async fn a_reused_slot_never_resumes_the_previous_tasks_conversation() {
     let w = sup.task(&p, &t).unwrap().1;
     assert!(w.worktree_at.is_some_and(|at| at > before));
     sup.recover().await.unwrap();
-    assert_eq!(sup.tick().await.unwrap().recovered, 1);
+    new_generation(&sup, &p, &t, &first.id).await;
 
     // A new session with the brief, not `--continue` into the other task's
     // conversation without it.
@@ -1347,7 +1417,11 @@ async fn interrupted_spawn_is_finished_and_orphans_are_killed() {
             .all(|s| s.id != orphan.id || !s.alive)
     })
     .await;
-    assert_eq!(sup.tick().await.unwrap().resumed_spawns, 1);
+    eventually("resumed spawn running", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Running
+    })
+    .await;
     let (record, worker) = sup.task(&p, &t).unwrap();
     assert_eq!(record.state, TaskState::Running);
     assert!(worker.worktree.is_some());
@@ -3780,6 +3854,7 @@ async fn a_failed_prepare_on_recovery_fails_the_task_once() {
     let mut config = env.config();
     // About the prepare, not the fast-exit guard.
     config.fast_exit_after = std::time::Duration::from_millis(1);
+    config.restart_retry_base = std::time::Duration::from_millis(10);
     let pty = Arc::new(PtySupervisor::new());
     let there = env.dir.path().join("there");
     let sup = env
@@ -3795,7 +3870,11 @@ async fn a_failed_prepare_on_recovery_fails_the_task_once() {
     let g = sup.spawn(req).await.unwrap().current.unwrap();
     pty.kill(&g.session).await.unwrap();
     std::fs::write(there.join("prepare-error"), "the host's harness is broken").unwrap();
-    sup.tick().await.unwrap();
+    eventually("failed by the recovery job", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Failed
+    })
+    .await;
     let (record, worker) = sup.task(&p, &t).unwrap();
     assert_eq!(record.state, TaskState::Failed);
     assert_eq!(worker.current.unwrap().id, g.id, "no new generation");
@@ -3887,6 +3966,7 @@ async fn a_local_prepare_recovery_with_a_busy_path_is_retried_not_failed() {
     let mut config = env.config();
     // About the prepare, not the fast-exit guard.
     config.fast_exit_after = std::time::Duration::from_millis(1);
+    config.restart_retry_base = std::time::Duration::from_millis(10);
     let pty = Arc::new(PtySupervisor::new());
     let sup = env.supervisor_with(pty.clone(), config).await;
     let (p, t) = ids("t1");
@@ -3925,6 +4005,7 @@ async fn a_prepare_that_never_passes_fails_the_task_after_its_tries() {
     let mut config = env.config();
     // About the prepare, not the fast-exit guard.
     config.fast_exit_after = std::time::Duration::from_millis(1);
+    config.restart_retry_base = std::time::Duration::from_millis(10);
     let pty = Arc::new(PtySupervisor::new());
     let sup = env.supervisor_with(pty.clone(), config).await;
     let (p, t) = ids("t1");
@@ -3937,11 +4018,12 @@ async fn a_prepare_that_never_passes_fails_the_task_after_its_tries() {
     let home = env.dir.path().join("agent-home");
     std::fs::remove_file(home.join(".claude.json")).unwrap();
     std::fs::create_dir(home.join(".claude.json")).unwrap();
-    for _ in 0..5 {
+    eventually("failed after its tries", async || {
         sup.tick().await.unwrap();
-        assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
-        assert_eq!(sup.task(&p, &t).unwrap().1.current.unwrap().id, g.id);
-    }
+        sup.task(&p, &t).unwrap().0.state == TaskState::Failed
+    })
+    .await;
+    assert_eq!(sup.task(&p, &t).unwrap().1.current.unwrap().id, g.id);
     let events = env.log().read(Seq::ZERO, 1000).await.unwrap();
     let retrying = events
         .iter()
@@ -3962,7 +4044,6 @@ async fn a_prepare_that_never_passes_fails_the_task_after_its_tries() {
         retrying
     );
     assert_eq!(retrying.1, Some(1));
-    sup.tick().await.unwrap();
     let (record, worker) = sup.task(&p, &t).unwrap();
     assert_eq!(record.state, TaskState::Failed);
     assert_eq!(worker.current.unwrap().id, g.id, "no new generation");
@@ -4071,6 +4152,11 @@ async fn a_failed_prepare_on_wake_fails_the_task_once() {
     std::fs::write(there.join("prepare-error"), "the host's harness is broken").unwrap();
     // The steer wakes it, and the wake fails the task with the cause.
     sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    eventually("failed by the wake job", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Failed
+    })
+    .await;
     let (record, worker) = sup.task(&p, &t).unwrap();
     assert_eq!(record.state, TaskState::Failed);
     assert_eq!(worker.current.unwrap().id, first.id, "no new generation");
@@ -4155,8 +4241,14 @@ async fn an_unreachable_prepare_on_wake_is_retried_not_failed() {
     })
     .await;
     std::fs::write(there.join("prepare-unreachable"), "").unwrap();
-    let err = sup.steer(&p, &t, "fix it").await.unwrap_err();
-    assert!(matches!(err, CoreError::Unreachable(_)), "{err}");
+    // The message is recorded and the wake runs as a background job:
+    // its unreachable prepare leaves the task parked for a later try.
+    sup.steer(&p, &t, "fix it").await.unwrap();
+    eventually("still parked after the unreachable prepare", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
     let (record, worker) = sup.task(&p, &t).unwrap();
     assert_eq!(record.state, TaskState::InReview);
     assert!(worker.parked_since().is_some(), "still parked");
@@ -4164,6 +4256,7 @@ async fn an_unreachable_prepare_on_wake_is_retried_not_failed() {
     // Once the host answers, the next steer wakes it.
     std::fs::remove_file(there.join("prepare-unreachable")).unwrap();
     sup.steer(&p, &t, "fix it again").await.unwrap();
+    unparked(&sup, &p, &t).await;
     let (record, worker) = sup.task(&p, &t).unwrap();
     assert_eq!(record.state, TaskState::InReview);
     let woken = worker.current.unwrap();
@@ -4236,6 +4329,7 @@ async fn an_artifact_line_keeps_its_file_before_done_gives_the_worktree_back() {
 async fn parking(env: &Env, conversations: bool) -> quark_supervisor::Supervisor {
     let mut config = env.config();
     config.park_after = Some(std::time::Duration::ZERO);
+    config.restart_retry_base = std::time::Duration::from_millis(50);
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
         .await;
@@ -4274,6 +4368,7 @@ async fn a_worker_waiting_in_review_is_parked_then_woken_by_a_message() {
 
     // A message wakes it at once, in its conversation, still in review.
     sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    unparked(&sup, &p, &t).await;
     let (record, w) = sup.task(&p, &t).unwrap();
     assert_eq!(record.state, TaskState::InReview);
     assert!(w.parked_since().is_none());
@@ -4331,6 +4426,7 @@ async fn a_session_id_worker_is_parked_then_woken_on_the_same_id() {
         .is_some());
 
     sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    unparked(&sup, &p, &t).await;
     let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_eq!(woken.cause, Cause::Wake);
     assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
@@ -4642,7 +4738,7 @@ async fn a_parked_worker_waits_for_a_cannot_tell_check_then_wakes_on_the_same_id
     assert_eq!(sup.tick().await.unwrap().woken, 0);
     assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
     known.cannot_tell(false);
-    assert_eq!(sup.tick().await.unwrap().woken, 1);
+    unparked(&sup, &p, &t).await;
     let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_eq!(woken.cause, Cause::Wake);
     assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
@@ -4749,7 +4845,7 @@ async fn opening_a_paused_worker_while_locked_resumes_when_readable() {
         .is_some_and(|p| p.opened));
     // No message waiting and the task in review: the tick still carries it.
     known.cannot_tell(false);
-    assert_eq!(sup.tick().await.unwrap().woken, 1);
+    unparked(&sup, &p, &t).await;
     let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_eq!(woken.cause, Cause::Wake);
     assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
@@ -4843,29 +4939,32 @@ async fn a_stale_pending_check_starts_its_window_again() {
     .await;
     known.cannot_tell(true);
     sup.steer(&p, &t, "fix the failing check").await.unwrap();
-    assert_eq!(sup.tick().await.unwrap().woken, 0);
-    // Steer itself asks once, then the tick again.
-    assert_eq!(
-        sup.task(&p, &t).unwrap().1.resume_pending().unwrap().checks,
-        2
-    );
+    // The wake job asks once, then a tick again: two checks.
+    eventually("two checks", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .resume_pending()
+            .is_some_and(|p| p.checks >= 2)
+    })
+    .await;
     // Longer than the window since the last ask: the next tick restarts
     // the window instead of starting fresh.
     past_short_window().await;
-    assert_eq!(sup.tick().await.unwrap().woken, 0);
-    assert_eq!(
-        sup.task(&p, &t).unwrap().1.resume_pending().unwrap().checks,
-        1
-    );
+    eventually("window restarted", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .resume_pending()
+            .is_some_and(|p| p.checks == 1)
+    })
+    .await;
     assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
     // Several asks over a fresh window, then fresh.
     past_short_window().await;
-    for _ in 0..40 {
-        if sup.tick().await.unwrap().woken == 1 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-    }
+    unparked(&sup, &p, &t).await;
     let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_ne!(woken.agent_session.as_deref(), Some(id.as_str()));
     assert_eq!(resume_unknown_count(&env).await, 1);
@@ -4901,21 +5000,32 @@ async fn a_withdrawn_message_drops_the_pending_check() {
     .await;
     known.cannot_tell(true);
     let steer_id = sup.steer(&p, &t, "fix the failing check").await.unwrap();
-    assert_eq!(sup.tick().await.unwrap().woken, 0);
-    assert!(sup.task(&p, &t).unwrap().1.resume_pending().is_some());
+    eventually("pending check recorded", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.resume_pending().is_some()
+    })
+    .await;
     sup.withdraw(&p, &t, &steer_id).await.unwrap();
-    assert_eq!(sup.tick().await.unwrap().woken, 0);
-    assert!(sup.task(&p, &t).unwrap().1.resume_pending().is_none());
+    eventually("pending check dropped", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.resume_pending().is_none()
+    })
+    .await;
     // A new message much later gets a full window again, not the stale one.
     past_short_window().await;
     sup.steer(&p, &t, "try again").await.unwrap();
     assert_eq!(sup.tick().await.unwrap().woken, 0);
     // Steer itself asks once, then the tick again: a fresh window, still
-    // parked, not fresh.
-    assert!(sup.task(&p, &t).unwrap().1.resume_pending().is_some());
+    // parked, not fresh. The wake runs as a background job, so the
+    // pending check lands when the job asks.
+    eventually("pending check recorded again", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.resume_pending().is_some()
+    })
+    .await;
     assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
     known.cannot_tell(false);
-    assert_eq!(sup.tick().await.unwrap().woken, 1);
+    unparked(&sup, &p, &t).await;
     let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
     assert_eq!(resume_unknown_count(&env).await, 0);
@@ -4936,6 +5046,7 @@ async fn a_parked_worker_wakes_when_its_decision_is_answered() {
     .await;
 
     sup.answer(&p, &t, "k1", "left", "user").await.unwrap();
+    unparked(&sup, &p, &t).await;
     let (record, w) = sup.task(&p, &t).unwrap();
     assert_eq!(record.state, TaskState::Running);
     let woken = w.current.unwrap();
@@ -4990,6 +5101,7 @@ async fn a_worker_on_a_worker_host_is_parked_and_resumed_there() {
     })
     .await;
     sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    unparked(&sup, &p, &t).await;
     let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_eq!(woken.cause, Cause::Wake);
     assert!(woken.dir.starts_with(&there));
@@ -5114,7 +5226,7 @@ async fn a_session_id_worker_on_a_worker_host_waits_for_a_cannot_tell_check() {
     assert_eq!(sup.task(&p, &t).unwrap().1.current.unwrap().id, first.id);
     std::fs::remove_file(there.join("session-unknown")).unwrap();
     std::fs::write(there.join("opencode-sessions"), format!("{id}\n")).unwrap();
-    assert_eq!(sup.tick().await.unwrap().recovered, 1);
+    new_generation(&sup, &p, &t, &first.id).await;
     let new = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_eq!(new.cause, Cause::Recover);
     assert_eq!(new.agent_session.as_deref(), Some(id.as_str()));
@@ -5195,6 +5307,7 @@ async fn a_session_id_worker_on_a_worker_host_is_parked_when_proven() {
     })
     .await;
     sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    unparked(&sup, &p, &t).await;
     let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_eq!(woken.cause, Cause::Wake);
     assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
@@ -5279,7 +5392,7 @@ async fn a_parked_worker_on_a_worker_host_waits_for_a_cannot_tell_check() {
     assert_eq!(sup.tick().await.unwrap().woken, 0);
     assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
     std::fs::remove_file(there.join("session-unknown")).unwrap();
-    assert_eq!(sup.tick().await.unwrap().woken, 1);
+    unparked(&sup, &p, &t).await;
     let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_eq!(woken.cause, Cause::Wake);
     assert_eq!(woken.agent_session.as_deref(), Some(id.as_str()));
@@ -5308,6 +5421,7 @@ async fn a_parked_worker_whose_host_lost_its_worktree_wakes_in_it_restored() {
     std::fs::remove_dir_all(&wt).unwrap();
     std::fs::write(there.join("conversations-lost"), "").unwrap();
     sup.steer(&p, &t, "fix the conflict").await.unwrap();
+    unparked(&sup, &p, &t).await;
     assert!(
         wt.is_dir(),
         "the worktree is taken again before the worker starts"
@@ -5353,7 +5467,14 @@ async fn losing_its_host_again_and_again_does_not_fail_a_worker() {
         std::fs::write(lost.with_file_name("asleep"), "").unwrap();
         eventually("relaunched", async || {
             sup.tick().await.unwrap();
-            sup.task(&p, &t).unwrap().1.current.unwrap().id != g.id
+            let cur = sup.task(&p, &t).unwrap().1.current.unwrap();
+            // Wait for the brief to be typed, not just the launch to
+            // be recorded: the background job types it after Launched.
+            cur.id != g.id
+                && std::fs::read_to_string(cur.dir.join("received"))
+                    .unwrap_or_default()
+                    .lines()
+                    .any(|l| l.starts_with("Your previous session ended"))
         })
         .await;
         let (record, w) = sup.task(&p, &t).unwrap();
@@ -5400,6 +5521,7 @@ async fn a_worker_in_review_lost_with_its_host_is_woken_by_a_message() {
     })
     .await;
     sup.steer(&p, &t, "fix the conflict").await.unwrap();
+    unparked(&sup, &p, &t).await;
     let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_ne!(woken.id, first.id);
     assert_eq!(woken.cause, Cause::Wake);
@@ -5673,8 +5795,13 @@ async fn a_message_wakes_the_sleeping_host_of_its_worker() {
     let (p, t) = ids("t1");
     let _ = sup.steer(&p, &t, "carry on").await;
     host.set(false, true);
-    sup.tick().await.unwrap();
-    assert!(host.is_up(), "the message woke it");
+    // The wake runs as a background job: the host comes up when
+    // the job (or the pass) reaches it, not on one tick.
+    eventually("the message woke it", async || {
+        sup.tick().await.unwrap();
+        host.is_up()
+    })
+    .await;
     eventually("the message delivered", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.undelivered().next().is_none()
