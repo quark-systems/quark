@@ -145,8 +145,14 @@ async fn fake_provider() -> u16 {
     port
 }
 
+/// The environment for every `opencode` child: a clean slate plus
+/// only `PATH`, the temporary `HOME` and the XDG folders, so the
+/// worker's real OpenCode setup (config, credentials, `QUARK_*` /
+/// `OPENCODE_*`) can never leak in. The one exception is
+/// `OPENCODE_PASSWORD` in [`api`], the test server's own password.
 fn env_for(home: &std::path::Path) -> std::collections::HashMap<String, String> {
     [
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
         ("HOME", home.to_str().unwrap().to_string()),
         (
             "XDG_DATA_HOME",
@@ -175,13 +181,27 @@ fn api(env: &std::collections::HashMap<String, String>, port: u16, password: &st
     let mut full = vec!["api", "--server", server.as_str()];
     full.extend_from_slice(args);
     let mut cmd = std::process::Command::new("opencode");
-    cmd.args(full).envs(env).env("OPENCODE_PASSWORD", password);
+    cmd.args(full)
+        .env_clear()
+        .envs(env)
+        .env("OPENCODE_PASSWORD", password);
     let out = cmd.output().unwrap();
     assert!(
         out.status.success(),
         "api {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// Kills the `opencode serve` child on drop, so an assertion
+/// failure partway through still stops the server it started.
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 fn jobs(db: &std::path::Path) -> Vec<(String, Option<String>, String, String, i64)> {
@@ -233,23 +253,31 @@ async fn opencode_job_rows_for_background_foreground_and_subagent_commands() {
     )
     .unwrap();
     let env = env_for(&home);
-    let serve_port = 18_999;
-    let mut child = std::process::Command::new("opencode")
-        .args([
-            "serve",
-            "--port",
-            &serve_port.to_string(),
-            "--hostname",
-            "127.0.0.1",
-        ])
-        .envs(&env)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    // A free port, not a fixed one another process may hold.
+    let serve_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = ChildGuard(
+        std::process::Command::new("opencode")
+            .args([
+                "serve",
+                "--port",
+                &serve_port.to_string(),
+                "--hostname",
+                "127.0.0.1",
+            ])
+            .env_clear()
+            .envs(&env)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let password = {
         use std::io::BufRead;
-        let mut stdout = child.stdout.take().unwrap();
+        let mut stdout = child.0.stdout.take().unwrap();
         let mut lines = std::io::BufReader::new(&mut stdout).lines();
         loop {
             if let Some(pw) = lines
@@ -358,7 +386,6 @@ async fn opencode_job_rows_for_background_foreground_and_subagent_commands() {
         running_jobs(&db, "ses_jobs_sub", since),
         BackgroundJobs::None
     );
-
-    child.kill().unwrap();
-    let _ = child.wait();
+    // `child` is dropped here (and on any earlier panic), killing
+    // the server.
 }

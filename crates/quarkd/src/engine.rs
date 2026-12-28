@@ -480,11 +480,11 @@ pub trait EngineAdapter: Send + Sync {
     }
 
     /// Whether the task's worker's newest report is `working` after a
-    /// `done` in its current generation: a new round it started but
-    /// has not reported done on again. A merge must wait for that
-    /// round, even though `working` marked the steering message that
-    /// started it as answered. `Ok(false)` for engines that do not
-    /// track reports.
+    /// `done` since its last spawn: a new round it started but has
+    /// not reported done on again (kept across wakes and relaunches).
+    /// A merge must wait for that round, even though `working` marked
+    /// the steering message that started it as answered. `Ok(false)`
+    /// for engines that do not track reports.
     async fn worker_working_after_done(
         &self,
         _ws: &WorkspaceRef,

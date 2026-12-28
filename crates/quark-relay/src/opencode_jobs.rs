@@ -33,8 +33,9 @@ pub struct Answer {
 }
 
 /// Answer `req` from the OpenCode database `db`, `None` when the host has
-/// no place for one. A missing database holds no job; an unreadable one
-/// is [`BackgroundJobs::Unknown`], never "nothing runs".
+/// no place for one. A missing or unreadable database is
+/// [`BackgroundJobs::Unknown`], never "nothing runs": a worker that has
+/// run has a database, so a missing one means the place was not found.
 pub fn run(req: &Request, db: Option<&Path>) -> Answer {
     let Some(db) = db else {
         return Answer {

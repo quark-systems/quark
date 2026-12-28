@@ -508,7 +508,7 @@ impl Config {
             harness_defaults: None,
             consents: None,
             park_after: Some(PARK_AFTER),
-            background_limit: Duration::from_secs(2 * 60 * 60),
+            background_limit: BACKGROUND_LIMIT,
             background_cache: BACKGROUND_CACHE,
             session_check_window: Duration::from_secs(60),
             session_check_interval: Duration::from_secs(10),

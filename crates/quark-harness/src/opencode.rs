@@ -138,8 +138,9 @@ pub enum BackgroundJobs {
 /// the session that started them (`session_id`) or the child session a
 /// subagent runs in (`child_session_id`). A row alone proves nothing: a
 /// command killed with its worker leaves one behind still saying
-/// `running`, so only rows from the current generation (`since_ms` at or
-/// before its launch) count. Read-only, like [`session_state`].
+/// `running`, so only rows created at or after the current generation's
+/// launch (`since_ms`) count, and a leftover from an earlier generation
+/// does not. Read-only, like [`session_state`].
 pub fn running_jobs(db: &Path, id: &str, since_ms: i64) -> BackgroundJobs {
     if !well_formed_session_id(id) {
         return BackgroundJobs::Unknown;
