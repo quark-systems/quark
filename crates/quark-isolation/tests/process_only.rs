@@ -491,7 +491,7 @@ async fn runs_through_a_real_tmux_server() {
         .unwrap();
     let new = Command::new(&tmux)
         .args([
-            "-L",
+            "-S",
             socket.to_str().unwrap(),
             "new-session",
             "-d",
@@ -517,7 +517,7 @@ async fn runs_through_a_real_tmux_server() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = Command::new(&tmux)
-        .args(["-L", &socket.to_string_lossy(), "kill-server"])
+        .args(["-S", &socket.to_string_lossy(), "kill-server"])
         .status();
     assert!(ran, "wrapped command did not run inside tmux");
 }

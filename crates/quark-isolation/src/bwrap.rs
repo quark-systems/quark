@@ -79,15 +79,27 @@ n=$1; shift
 i=3
 while [ "$n" -gt 0 ]; do
   f=$1; shift; n=$((n - 1))
-  if [ "$i" -le 9 ] && [ -r "$f" ] && eval "exec $i<\"$f\"" 2>/dev/null; then
+  if [ "$i" -le 9 ] && [ -r "$f" ] && eval "exec $i<\"\$f\"" 2>/dev/null; then
     eval "p$i=\$f"
     i=$((i + 1))
   fi
 done
-for fd in 9 8 7 6 5 4 3; do
-  eval "path=\${p$fd-}"
-  if [ -n "$path" ]; then
-    set -- --perms 0444 --ro-bind-data "$fd" "$path" "$@"
+# Replace the --quark-ssh-binds marker with the binds, in fd order.
+remaining=$#
+done_marker=
+while [ "$remaining" -gt 0 ]; do
+  remaining=$((remaining - 1))
+  a=$1; shift
+  if [ "$a" = "--quark-ssh-binds" ] && [ -z "$done_marker" ]; then
+    done_marker=1
+    for fd in 3 4 5 6 7 8 9; do
+      eval "path=\${p$fd-}"
+      if [ -n "$path" ]; then
+        set -- "$@" --perms 0444 --ro-bind-data "$fd" "$path"
+      fi
+    done
+  else
+    set -- "$@" "$a"
   fi
 done
 set -- "$exe" "$@"
@@ -149,10 +161,10 @@ pub fn process_only_argv(exe: &Path, cwd: &Path, opts: ProcessOnlyOptions) -> Ve
             "/dev",
             "--proc",
             "/proc",
-            "--chdir",
         ]
         .map(String::from),
     );
+    a.push("--chdir".into());
     a.push(cwd.display().to_string());
     a.push("--".into());
     a
@@ -587,13 +599,16 @@ mod tests {
             .arg(&present)
             .arg(dir.path().join("gone.conf"))
             .arg("--unshare-pid")
+            .arg("--quark-ssh-binds")
+            .arg("--chdir")
+            .arg("/w")
             .output()
             .unwrap();
         assert!(out.status.success());
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
             format!(
-                "--perms|0444|--ro-bind-data|3|{}|--unshare-pid|",
+                "--unshare-pid|--perms|0444|--ro-bind-data|3|{}|--chdir|/w|",
                 present.display()
             )
         );

@@ -130,8 +130,22 @@ async fn run_step(
             }
         })?;
     use tokio::io::AsyncReadExt;
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
+    // Drain both pipes concurrently with the wait, so a child
+    // that prints more than a pipe holds cannot block forever.
+    let mut stdout_task = child.stdout.take().map(|mut so| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = so.read_to_end(&mut buf).await;
+            buf
+        })
+    });
+    let mut stderr_task = child.stderr.take().map(|mut se| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = se.read_to_end(&mut buf).await;
+            buf
+        })
+    });
     let status = tokio::select! {
         s = child.wait() => s.map_err(|e| ProcessOnlyCheck::SpawnFailed(e.to_string()))?,
         _ = tokio::time::sleep(Duration::from_secs(10)) => {
@@ -141,14 +155,14 @@ async fn run_step(
             return Err(ProcessOnlyCheck::TimedOut(name.into()));
         }
     };
-    let mut out = Vec::new();
-    if let Some(mut so) = stdout.take() {
-        let _ = so.read_to_end(&mut out).await;
-    }
-    let mut err = Vec::new();
-    if let Some(mut se) = stderr.take() {
-        let _ = se.read_to_end(&mut err).await;
-    }
+    let out = match stdout_task.as_mut() {
+        Some(task) => task.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let err = match stderr_task.as_mut() {
+        Some(task) => task.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
     Ok(std::process::Output {
         status,
         stdout: out,
@@ -219,6 +233,7 @@ async fn check_ssh_inside(exe: &Path) -> Result<(), ProcessOnlyCheck> {
     let mut inner = bwrap::process_only_argv(exe, Path::new("/"), ProcessOnlyOptions::default());
     debug_assert_eq!(inner.last().map(String::as_str), Some("--"));
     inner.pop();
+    insert_bind_marker(&mut inner);
     let exe_arg = inner.remove(0);
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg(bwrap::OUTER_SCRIPT).arg("sh");
@@ -241,6 +256,14 @@ async fn check_ssh_inside(exe: &Path) -> Result<(), ProcessOnlyCheck> {
         .unwrap_or("ssh -G failed inside")
         .to_string();
     Err(ProcessOnlyCheck::SshConfig(reason))
+}
+
+/// Insert the marker the outer shell replaces with the ssh binds,
+/// just before `--chdir` (after the base mounts).
+fn insert_bind_marker(inner: &mut Vec<String>) {
+    if let Some(pos) = inner.iter().position(|a| a == "--chdir") {
+        inner.insert(pos, "--quark-ssh-binds".into());
+    }
 }
 
 /// Env var set on every sandboxed process, so a worker can tell it is
@@ -364,6 +387,7 @@ impl HostIsolation {
         let paths = bwrap::ssh_config_paths();
         let paths: Vec<PathBuf> = paths.into_iter().take(bwrap::MAX_SSH_BINDS).collect();
         let mut inner = process_only_argv(exe, &spec.cwd, opts);
+        insert_bind_marker(&mut inner);
         debug_assert_eq!(inner.last().map(String::as_str), Some("--"));
         inner.pop(); // the `--` before the agent, re-added below
         let mut argv = vec![
