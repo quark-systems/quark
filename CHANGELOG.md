@@ -8,17 +8,21 @@ page lists every merged pull request.
 
 ## Unreleased
 
+### Added
+
+- A pull request that adds or changes a lockfile version published less than seven days ago, or a yanked one, now fails a check, including indirect packages Dependabot's cooldown does not cover. An urgent security fix can pass by naming the exact package and version in `.github/lockfile-age-exceptions.txt`, where a reviewer sees it; a security update is proposed at once but fails this check until that line is added.
+- Quark now keeps a private record of who changed a secret — a Project secret, a Project credential, an account key or host token, or the classifier key — when it knows the person from a verified sign-in. No sign-in token is stored, and there is no way to view the record yet.
+
 ### Fixed
 
+- The locked `pin-project-lite` and `async-executor` versions are no longer ones their authors withdrew over memory-safety bugs.
 - A task in review whose worker has started work on a new steer now stays in review, with its note saying the worker is working on a new message, instead of looking stuck with the steer unanswered; the coordinator is told the same, with how long it has been. A worker that hangs on the message is found by the fleet check, a steer the worker never reacts to is still flagged, and merging still waits for the steer to be answered.
 
 ## 0.5.0-beta.5
 
 ### Added
 
-- Dependabot checks the Rust dependencies (both `Cargo.lock` files) and the app's npm dependencies weekly, grouping minor and patch updates into one pull request per manifest, leaving major updates out and waiting seven days after a release before proposing it. Security updates are not held back by this, so they are proposed at once, but they still fail the lockfile-age check until someone adds an exception line naming the exact package and version.
-- A pull request that adds or changes a lockfile version published less than seven days ago, or a yanked one, now fails a check, including indirect packages Dependabot's cooldown does not cover. An urgent security fix can pass by naming the exact package and version in `.github/lockfile-age-exceptions.txt`, where a reviewer sees it; a security update is proposed at once but fails this check until that line is added.
-- Quark now keeps a private record of who changed a secret — a Project secret, a Project credential, an account key or host token, or the classifier key — when it knows the person from a verified sign-in. No sign-in token is stored, and there is no way to view the record yet.
+- Dependabot checks the Rust dependencies (both `Cargo.lock` files) and the app's npm dependencies weekly, grouping minor and patch updates into one pull request per manifest, leaving major updates out and waiting seven days after a release before proposing it. Security updates are not held back by this.
 - A Project can wait out a cooldown in minutes after a pull request leaves draft, with its head unchanged, before Quark merges it by itself, so a review that starts when the pull request turns green can come back before the merge. 0 (the default) turns it off. A named reviewer’s answer on the current head ends the wait early, and a review comment still unanswered holds it. Your own merge is never held by it.
 - On a Quark Cluster, worker hosts can keep their files on disks of their own (`worker_host_disk_gib`), so clones, builds and
   conversations outlive a crash. A host from before is replaced once it is idle with nothing on it that is only there.
@@ -30,7 +34,6 @@ page lists every merged pull request.
 
 ### Fixed
 
-- The locked `pin-project-lite` and `async-executor` versions are no longer ones their authors withdrew over memory-safety bugs.
 - A Codex coordinator's conversation no longer follows one-off Codex runs that Quark starts itself, such as the memory curator's. Their instructions, tool output and JSON showed up in the transcript, and the coordinator's own replies stopped appearing. An affected conversation repairs itself the first time this version reads it; the replies it had missed are added at the end, so one can sit below a later message.
 - When the terminal's code fails to load once, Quark now tries again by itself in browsers built on WebKit too, instead of waiting for you to press Retry. This was checked in WebKit on Linux, not in Safari itself.
 - HTML comments in Markdown are recognised more simply; text between two comments now shows.
