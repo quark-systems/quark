@@ -1238,7 +1238,11 @@ async fn ask_opencode_jobs(
     };
     let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
     let out = exec
-        .run(&Cmd::new([relay, "opencode-jobs"]).stdin(body))
+        .run(
+            &Cmd::new([relay, "opencode-jobs"])
+                .stdin(body)
+                .timeout(Duration::from_secs(10)),
+        )
         .await?;
     if !out.success() && out.stderr_str().starts_with("usage: quark-relay") {
         return Ok(None);

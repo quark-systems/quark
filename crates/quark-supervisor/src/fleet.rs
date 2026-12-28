@@ -426,11 +426,13 @@ impl Worker {
             .filter(|p| p.generation == current.id)
     }
 
-    /// Whether the current generation stopped in the middle of a new
-    /// round: its turn has ended, its newest report is `working`, and a
-    /// `done` came before that report in this generation. One test for
-    /// the supervisor's parking, the fleet check and the merge hold.
-    /// A worker at rest after `done` (newest report `done`) and one
+    /// Whether the worker stopped in the middle of a new round: its
+    /// turn has ended, its newest report is `working`, and a `done`
+    /// came before that report. The round belongs to the task, so
+    /// the `done` and the `working` may be in different generations
+    /// (a wake or a recovery in between). One test for the
+    /// supervisor's parking, the fleet check and the merge hold. A
+    /// worker at rest after `done` (newest report `done`) and one
     /// waiting on a decision after asking are not this.
     pub fn stopped_mid(&self) -> bool {
         let Some(g) = self.current.as_ref() else {
@@ -441,15 +443,16 @@ impl Worker {
             && self
                 .last_report
                 .as_ref()
-                .is_some_and(|r| r.generation == g.id && r.state == "working" && r.done_before)
+                .is_some_and(|r| r.state == "working" && r.done_before)
     }
 
-    /// The newest report of the current generation, if any.
+    /// The newest report, if any. Kept across a wake or recovery, so
+    /// a parked worker's last report still says what it was doing;
+    /// a finished or cancelled task is separated from a live round
+    /// by `worker_can_answer`, not by dropping the report here.
     pub fn last_report(&self) -> Option<&LastReport> {
-        let g = self.current.as_ref()?;
-        self.last_report
-            .as_ref()
-            .filter(|r| r.generation == g.id && g.exited.is_none())
+        self.current.as_ref()?;
+        self.last_report.as_ref()
     }
 
     /// Why the current generation cannot work, while it cannot.
@@ -475,13 +478,20 @@ impl Worker {
     /// permission traffic are not reports; a `done` (or a review
     /// result) marks the generation as having finished once, so a
     /// `working` after it is a new round.
-    fn record_report(&mut self, generation: &str, at: SystemTime, message: &WorkerMessage) {
+    /// Whether `message` was a report (not a signal or permission
+    /// traffic).
+    fn record_report(
+        &mut self,
+        generation: &str,
+        at: SystemTime,
+        message: &WorkerMessage,
+    ) -> bool {
         let (state, note) = match message {
             WorkerMessage::Report { state, note, .. } => (state.to_ascii_lowercase(), note.clone()),
             WorkerMessage::Done { summary, .. } => ("done".to_string(), summary.clone()),
             WorkerMessage::Review { summary, .. } => ("done".to_string(), summary.clone()),
             WorkerMessage::Ask { question, .. } => ("ask".to_string(), question.clone()),
-            _ => return,
+            _ => return false,
         };
         let done_before = self.done_seen;
         self.last_report = Some(LastReport {
@@ -497,6 +507,7 @@ impl Worker {
         ) {
             self.done_seen = true;
         }
+        true
     }
 
     fn apply(&mut self, event: SupervisorEvent, at: SystemTime, seq: Seq) {
@@ -521,9 +532,18 @@ impl Worker {
                 self.unhealthy = None;
                 self.parked = None;
                 self.resume_pending = None;
-                self.last_report = None;
-                self.done_seen = false;
                 self.mid_round_woken = None;
+                // An unfinished round belongs to the task, not the
+                // generation: a wake or a crash recovery continues
+                // the same round, so its last report and the `done`
+                // before it are kept (a `working` in the new
+                // generation is still a round after that `done`).
+                // A spawn or a relaunch from scratch starts a new
+                // task's work: the round starts over.
+                if matches!(cause, Cause::Spawn | Cause::Relaunch) {
+                    self.last_report = None;
+                    self.done_seen = false;
+                }
                 // A new launch starts clean: no warnings, no retry count.
                 self.warnings.clear();
                 self.prepare_retries = 0;
@@ -585,6 +605,12 @@ impl Worker {
                 generation,
                 mark,
             } => {
+                // A message reaching the worker closes the wake gate,
+                // as a report does: what it does next is a new stop
+                // to wake about, not the one already told.
+                if self.current.as_ref().is_some_and(|g| g.id == generation) {
+                    self.mid_round_woken = None;
+                }
                 if let Some(s) = self.steers.iter_mut().find(|s| s.id == id) {
                     // A delivery to a different generation than the last
                     // one is a hand-over: the new worker has not read or
@@ -887,7 +913,13 @@ impl ReadModel for Fleet {
                         .as_ref()
                         .is_some_and(|g| g.id == env.generation && g.exited.is_none())
                     {
-                        w.record_report(&env.generation, at, &env.message);
+                        // A report after the coordinator was woken
+                        // closes the wake gate: a second stop in this
+                        // round is woken about again, not parked
+                        // silently on the first wake.
+                        if w.record_report(&env.generation, at, &env.message) {
+                            w.mid_round_woken = None;
+                        }
                     }
                     if let Some(g) = w
                         .current
@@ -1654,6 +1686,173 @@ mod tests {
             .get(&ProjectId::from("p"), &TaskId::from("t1"))
             .unwrap()
             .stopped_mid());
+    }
+
+    #[tokio::test]
+    async fn a_round_survives_a_wake_and_stopped_mid_again_without_a_done_there() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let w1 = worker_event(
+            3,
+            "t1",
+            "g1",
+            sys_ts(110),
+            WorkerMessage::Done {
+                summary: "done".into(),
+                pull_request: None,
+                more_pull_requests: Vec::new(),
+            },
+        );
+        fleet.apply(&w1).await.unwrap();
+        // Parked, then woken by a review message: new generation, no
+        // done in it. A working report there is still a round after
+        // the earlier done.
+        fleet
+            .apply(&supervisor_event(
+                4,
+                "t1",
+                sys_ts(120),
+                SupervisorEvent::Launched {
+                    generation: "g2".into(),
+                    session: SessionId("s-t1-g2".into()),
+                    backend: "tmux".into(),
+                    cause: Cause::Wake,
+                    dir: PathBuf::from("/tmp/w"),
+                    harness: "codex".into(),
+                    model: None,
+                    effort: None,
+                    agent_session: None,
+                    token_hash: None,
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                5,
+                "t1",
+                "g2",
+                sys_ts(130),
+                WorkerMessage::Report {
+                    pull_requests: Vec::new(),
+                    state: "working".into(),
+                    note: "fixing".into(),
+                    key: None,
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g2",
+                sys_ts(140),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let w = fleet.get(&ProjectId::from("p"), &TaskId::from("t1")).unwrap();
+        assert!(w.stopped_mid(), "round kept over the wake: {w:?}");
+        assert!(w.last_report().is_some_and(|r| r.generation == "g2"));
+        // A relaunch from scratch starts over.
+        fleet
+            .apply(&supervisor_event(
+                7,
+                "t1",
+                sys_ts(150),
+                SupervisorEvent::Launched {
+                    generation: "g3".into(),
+                    session: SessionId("s-t1-g3".into()),
+                    backend: "tmux".into(),
+                    cause: Cause::Relaunch,
+                    dir: PathBuf::from("/tmp/w"),
+                    harness: "codex".into(),
+                    model: None,
+                    effort: None,
+                    agent_session: None,
+                    token_hash: None,
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!fleet.get(&ProjectId::from("p"), &TaskId::from("t1")).unwrap().stopped_mid());
+    }
+
+    #[tokio::test]
+    async fn a_report_or_a_delivery_closes_the_mid_round_wake_gate() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        fleet
+            .apply(&supervisor_event(
+                3,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::MidRoundWoken {
+                    generation: "g1".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            fleet.get(&ProjectId::from("p"), &TaskId::from("t1")).unwrap().mid_round_woken.as_deref(),
+            Some("g1")
+        );
+        fleet
+            .apply(&worker_event(
+                4,
+                "t1",
+                "g1",
+                sys_ts(120),
+                WorkerMessage::Report {
+                    pull_requests: Vec::new(),
+                    state: "working".into(),
+                    note: "again".into(),
+                    key: None,
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            fleet.get(&ProjectId::from("p"), &TaskId::from("t1")).unwrap().mid_round_woken,
+            None,
+            "a report closes the gate"
+        );
+        fleet
+            .apply(&supervisor_event(
+                5,
+                "t1",
+                sys_ts(130),
+                SupervisorEvent::MidRoundWoken {
+                    generation: "g1".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&supervisor_event(
+                6,
+                "t1",
+                sys_ts(140),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            fleet.get(&ProjectId::from("p"), &TaskId::from("t1")).unwrap().mid_round_woken,
+            None,
+            "a delivery closes the gate"
+        );
     }
 
     #[tokio::test]

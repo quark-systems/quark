@@ -464,6 +464,9 @@ pub struct Config {
     /// told) before the fleet check wakes the coordinator about it.
     /// A hanging command must not keep a worker running for ever.
     pub background_limit: Duration,
+    /// How long a background-job answer is reused, so a tick does not
+    /// ask a worker host on every pass. Tests set it to zero.
+    pub background_cache: Duration,
     /// How long waking or recovering a worker waits, asking again on
     /// later ticks, when the session check cannot tell whether its
     /// conversation still exists, before starting a new conversation.
@@ -506,6 +509,7 @@ impl Config {
             consents: None,
             park_after: Some(PARK_AFTER),
             background_limit: Duration::from_secs(2 * 60 * 60),
+            background_cache: BACKGROUND_CACHE,
             session_check_window: Duration::from_secs(60),
             session_check_interval: Duration::from_secs(10),
             max_workers: None,
@@ -520,8 +524,12 @@ pub const PARK_AFTER: Duration = Duration::from_secs(10 * 60);
 /// before the coordinator is told, by default.
 pub const BACKGROUND_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 /// How long a background-job answer is reused, so a tick does not ask
-/// a worker host on every pass.
+/// a worker host on every pass. [`Config::background_cache`] may
+/// shorten it; tests set it to zero.
 const BACKGROUND_CACHE: Duration = Duration::from_secs(5);
+/// Longest `check_park` waits for a background-job answer; no answer
+/// in time is "cannot tell", not a held-up pass for other tasks.
+const BACKGROUND_ASK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Most session checks a "cannot tell" must be asked, spread over the
 /// window with no long break, before a new conversation is started.
@@ -4333,7 +4341,7 @@ impl Supervisor {
         {
             let cache = self.background_cache.lock().unwrap();
             if let Some((state, at)) = cache.get(&key) {
-                if at.elapsed() < BACKGROUND_CACHE {
+                if at.elapsed() < self.config.background_cache {
                     return *state;
                 }
             }
@@ -5754,32 +5762,58 @@ impl Supervisor {
         // (OpenCode resumes from the screen, and the command would
         // never come back), and nobody would be told. Wait instead:
         // the fleet check nudges it once and then wakes the
-        // coordinator, and only then may it be parked. A background
-        // command still running (or whether one runs cannot be told)
-        // holds parking for as long as it lasts; the fleet check
-        // wakes the coordinator at `background_limit`. Once woken, an
-        // unanswered steer is the nudge itself, not a reason to wait
-        // for ever: the background check still applies.
+        // coordinator, and only then may it be parked. Cheap checks
+        // come first, and the wake gate before any host question, so
+        // a worker host is asked only when parking is otherwise
+        // decided; the question itself is time-bounded.
         let stopped_mid = w.stopped_mid();
         if stopped_mid {
-            match self.background_state(project, task).await {
-                BackgroundState::Running | BackgroundState::Unknown => return Ok(0),
-                BackgroundState::None => {
-                    if w.mid_round_woken.as_deref() != Some(g.id.as_str()) {
-                        return Ok(0);
-                    }
-                }
-            }
             if idle < after
                 || w.undelivered().next().is_some()
                 || w.health().is_some()
                 || self.has_open_permission(project, task)
                 || prompt::detect(&ready::viewport(snap)).is_some()
-                || !self.resumable(w).await.unwrap_or(false)
             {
                 return Ok(0);
             }
-            // Fall through to parking below, past the unanswered guard.
+            if w.mid_round_woken.as_deref() != Some(g.id.as_str()) {
+                return Ok(0);
+            }
+            // An unanswered message from a coordinator or a person
+            // still keeps it from being parked, as for every worker;
+            // only the fleet check's own nudge (which is what was
+            // sent to get the wake) does not.
+            if w.steers.iter().any(|s| {
+                s.delivered_to.as_deref() == Some(g.id.as_str())
+                    && s.answered_at.is_none()
+                    && !s.text.starts_with("Quark's fleet check:")
+            }) {
+                return Ok(0);
+            }
+            let bg = tokio::time::timeout(
+                BACKGROUND_ASK_TIMEOUT,
+                self.background_state(project, task),
+            )
+            .await
+            .unwrap_or(BackgroundState::Unknown);
+            let may_park = match bg {
+                BackgroundState::None => true,
+                // Cannot tell (every agent but OpenCode, an older
+                // relay, a host out of reach): the fleet check
+                // nudged and woke at the usual times, but parking
+                // waits until the background limit, so a command
+                // that may be running gets its chance.
+                BackgroundState::Unknown => idle >= self.config.background_limit,
+                // A command is running: the coordinator was told at
+                // the limit; park only after another `park_after`
+                // of quiet past it, so it cannot run for ever.
+                BackgroundState::Running => {
+                    idle >= self.config.background_limit + after
+                }
+            };
+            if !may_park || !self.resumable(w).await.unwrap_or(false) {
+                return Ok(0);
+            }
             return self.park_now(project, task, g, idle, true).await;
         }
         if idle < after

@@ -144,8 +144,10 @@ pub fn running_jobs(db: &Path, id: &str, since_ms: i64) -> BackgroundJobs {
     if !well_formed_session_id(id) {
         return BackgroundJobs::Unknown;
     }
+    // A worker that has run has a database; a missing one means we
+    // are looking in the wrong place, not that nothing runs.
     if !db.exists() {
-        return BackgroundJobs::None;
+        return BackgroundJobs::Unknown;
     }
     match read_only(db, |con| {
         let mut stmt = con.prepare(
@@ -800,10 +802,11 @@ mod tests {
         assert_eq!(running_jobs(&db, "ses_live", 1000), BackgroundJobs::Running);
         // A generation started after them sees nothing.
         assert_eq!(running_jobs(&db, "ses_live", 3001), BackgroundJobs::None);
-        // A missing database holds nothing; an unreadable one cannot tell.
+        // A missing database cannot tell (a worker that ran has
+        // one); an unreadable one cannot tell either.
         assert_eq!(
             running_jobs(&dir.path().join("absent.db"), "ses_live", 0),
-            BackgroundJobs::None
+            BackgroundJobs::Unknown
         );
         let plain = dir.path().join("plain.db");
         std::fs::write(&plain, b"not a database").unwrap();

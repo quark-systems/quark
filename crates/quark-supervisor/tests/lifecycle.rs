@@ -3456,6 +3456,25 @@ impl quark_supervisor::HostPlace for HereAsThere {
         }))
     }
 
+    /// The host's background jobs, as marker files: `jobs-old` is a
+    /// relay too old to know the question, `jobs-running` has a
+    /// command still running; otherwise nothing runs.
+    async fn opencode_running_jobs(
+        &self,
+        _session: &str,
+        _since_ms: i64,
+    ) -> quark_core::Result<Option<quark_harness::opencode::BackgroundJobs>> {
+        use quark_harness::opencode::BackgroundJobs;
+        if self.root.join("jobs-old").exists() {
+            return Ok(None);
+        }
+        Ok(Some(if self.root.join("jobs-running").exists() {
+            BackgroundJobs::Running
+        } else {
+            BackgroundJobs::None
+        }))
+    }
+
     /// The host's OpenCode configuration variables, as marker files:
     /// `opencode-config-content` / `opencode-config-file` are set,
     /// `opencode-config-unknown` cannot tell, `opencode-config-lost`
@@ -4269,6 +4288,7 @@ async fn a_stopped_mid_worker_is_not_parked_while_a_background_command_runs() {
     let env = Env::new();
     let mut config = env.config();
     config.park_after = Some(std::time::Duration::ZERO);
+    config.background_cache = std::time::Duration::ZERO;
     let db = env.dir.path().join("opencode.db");
     config.opencode_db = Some(db.clone());
     let known = ById::new();
@@ -4339,7 +4359,6 @@ async fn a_stopped_mid_worker_is_not_parked_while_a_background_command_runs() {
     assert!(sup.task(&p, &t).unwrap().1.parked_since().is_none());
     // The command ends: still not parked until the fleet check woke.
     write_jobs(&[]);
-    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
     for _ in 0..3 {
         assert_eq!(sup.tick().await.unwrap().parked, 0);
     }
@@ -4353,6 +4372,83 @@ async fn a_stopped_mid_worker_is_not_parked_while_a_background_command_runs() {
     .await;
     let parked = sup.task(&p, &t).unwrap().1.parked.clone().unwrap();
     assert!(parked.stopped_mid, "parked for stopping, not waiting");
+}
+
+/// On a worker host, a background command the relay reports keeps a
+/// stopped-mid worker from parking; an older relay cannot tell, and
+/// with no command the fleet wake opens the gate.
+#[tokio::test]
+async fn a_stopped_mid_worker_on_a_host_waits_for_its_background_command() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::from_secs(2));
+    config.background_cache = std::time::Duration::ZERO;
+    config.background_limit = std::time::Duration::from_millis(200);
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "oc".into();
+    req.assignment.effort = None;
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    let session = g.agent_session.clone().unwrap();
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("opencode-sessions"), format!("{session}\n")).unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "resume the review").await.unwrap();
+    eventually("both steers read", async || {
+        let got = received(&env, "t1", &g.id);
+        got.contains(&"ship it".to_string()) && got.contains(&"resume the review".to_string())
+    })
+    .await;
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: quark_core::worker::Transport::Hook,
+            message: quark_core::worker::WorkerMessage::Signal {
+                signal: "turn_end".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    assert!(sup.task(&p, &t).unwrap().1.stopped_mid());
+    // Older relay: cannot tell, never "nothing runs".
+    std::fs::write(there.join("jobs-old"), "").unwrap();
+    assert_eq!(
+        sup.background_state(&p, &t).await,
+        quark_supervisor::BackgroundState::Unknown
+    );
+    assert_eq!(sup.tick().await.unwrap().parked, 0);
+    std::fs::remove_file(there.join("jobs-old")).unwrap();
+    // A command is running: not parked, even after the wake gate.
+    std::fs::write(there.join("jobs-running"), "").unwrap();
+    assert_eq!(
+        sup.background_state(&p, &t).await,
+        quark_supervisor::BackgroundState::Running
+    );
+    sup.record_mid_round_woken(&p, &t, &g.id).await.unwrap();
+    // Past the limit but not past limit + park_after: still held.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(sup.tick().await.unwrap().parked, 0);
+    // No command: once the idle time is over, the gate opens parking.
+    std::fs::remove_file(there.join("jobs-running")).unwrap();
+    assert_eq!(
+        sup.background_state(&p, &t).await,
+        quark_supervisor::BackgroundState::None
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(sup.tick().await.unwrap().parked, 1);
+    assert!(sup.task(&p, &t).unwrap().1.parked.clone().unwrap().stopped_mid);
 }
 
 /// Waking a parked worker whose session check cannot tell waits and

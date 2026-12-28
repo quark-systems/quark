@@ -285,13 +285,16 @@ impl FleetCheck {
                 continue;
             }
             match self.supervisor.background_state(&q.project, &q.task).await {
-                quark_supervisor::BackgroundState::None => eligible.push(q),
-                quark_supervisor::BackgroundState::Running
-                | quark_supervisor::BackgroundState::Unknown => {
-                    // A background command may still be running (or
-                    // whether one runs cannot be told): no nudge, and
-                    // parking waits. Past the limit, tell the
-                    // coordinator instead of waiting for ever.
+                // No command, or cannot tell (every agent but
+                // OpenCode, an older relay, a host out of reach): a
+                // nudge does no harm to a worker waiting on a
+                // command, so nudge and wake at the usual times;
+                // parking alone waits until the limit.
+                quark_supervisor::BackgroundState::None
+                | quark_supervisor::BackgroundState::Unknown => eligible.push(q),
+                // A command is provably running: stay quiet until
+                // the limit, then tell the coordinator.
+                quark_supervisor::BackgroundState::Running => {
                     if q.idle >= limit {
                         over_limit.push(q);
                     }
