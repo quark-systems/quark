@@ -657,13 +657,13 @@ impl Accounts {
         Ok(out)
     }
 
-    /// Who owns the Project that work in `project`, or `task`'s Project, is
-    /// for ([`usable`]).
     /// This Quark's own Quark Cloud issuer, when set at start.
     pub fn own_issuer(&self) -> Option<String> {
         self.store.own_issuer()
     }
 
+    /// Who owns the Project that work in `project`, or `task`'s Project, is
+    /// for ([`usable`]).
     async fn work_owner(
         &self,
         project: Option<&str>,
@@ -1838,10 +1838,8 @@ fn standing(
     (s.enabled, availability, s.removing)
 }
 
-/// The account with the fewest running tasks, then the most quota left, then
-/// the first listed.
-/// Whether work in a Project owned by `owner` may run under `a`: an account
-/// with no owner is for every Project, a person's own only for theirs.
+/// The stored record of an account's owner: they were recorded from a
+/// Quark Cloud sign-in.
 fn account_owner_record(w: &quark_systems::AccountOwner) -> crate::person::StoredPerson {
     crate::person::StoredPerson {
         issuer: w.issuer.clone(),
@@ -1858,6 +1856,8 @@ fn owns(a: &Account, owner: Option<&crate::store::WorkOwner>, own_issuer: Option
     })
 }
 
+/// Whether work in a Project owned by `owner` may run under `a`: an account
+/// with no owner is for every Project, a person's own only for theirs.
 fn usable(a: &Account, owner: Option<&crate::store::WorkOwner>, own_issuer: Option<&str>) -> bool {
     a.owner.as_ref().is_none_or(|w| {
         owner.is_some_and(|o| {
@@ -1866,6 +1866,8 @@ fn usable(a: &Account, owner: Option<&crate::store::WorkOwner>, own_issuer: Opti
     })
 }
 
+/// The account with the fewest running tasks, then the most quota left, then
+/// the first listed.
 fn least_busy<'a>(accounts: impl Iterator<Item = &'a Account>) -> Option<&'a Account> {
     accounts
         .enumerate()

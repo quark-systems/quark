@@ -1894,7 +1894,7 @@ async fn a_persons_own_account_runs_only_their_projects_work() {
             .unwrap());
         assert!(
             !pool.contains(&ada_id) && pool.contains(&shared_id),
-            "{pool:?}"
+            "pool ids: {pool:?}"
         );
     }
 }
@@ -2191,7 +2191,8 @@ async fn an_oidc_sign_in_with_a_cloud_id_is_not_the_cloud_owner() {
         .unwrap();
     assert!(
         !pool.iter().any(|a| a.id == ada),
-        "OIDC sign-in with the same subject must not run the owner's work: {pool:?}"
+        "OIDC sign-in with the same subject must not run the owner's work (pool ids: {:?})",
+        pool.iter().map(|a| a.id.clone()).collect::<Vec<_>>(),
     );
     let lease = s
         .accounts
@@ -2257,7 +2258,11 @@ async fn a_projects_owner_signs_its_agents_in_as_themselves() {
         .pool_accounts("claude-code", Some(&adas))
         .await
         .unwrap();
-    assert!(pool.iter().any(|a| a.id == ada && a.own), "{pool:?}");
+    assert!(
+        pool.iter().any(|a| a.id == ada && a.own),
+        "pool ids: {:?}",
+        pool.iter().map(|a| a.id.clone()).collect::<Vec<_>>()
+    );
 }
 
 /// A project runtime keeps one placeholder account per sign-in its owner

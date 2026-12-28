@@ -6,7 +6,7 @@
 -- (`quark_cloud`, `oidc`, `gateway`, `declared`); an empty proof marks a
 -- row an older quarkd wrote after a rollback, which compares `user_id`
 -- alone only while one Quark has one sign-in service, and is treated as
--- legacy Quark Cloud by the comparison in `person::keys_match`.
+-- legacy Quark Cloud by the comparison in `person::records_match`.
 -- `contact_email` is the owner's contact address, kept apart from
 -- `email`, which stays the GitHub commit address (empty when the owner
 -- is not from GitHub). `runs_work` says the owner also runs the work:

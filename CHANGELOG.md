@@ -18,10 +18,6 @@ page lists every merged pull request.
 
 - People are now matched by who vouched for them as well as their id, so a sign-in from one service can no longer be mistaken for a Quark Cloud account with the same id. A Project's owner also records whether they run its work: an accountable-only owner no longer changes which sign-ins run it or who its commits are authored as, and every change of owner is kept in a private record.
 
-### Changed
-
-- People are now matched by who vouched for them as well as their id, so a sign-in from one service can no longer be mistaken for a Quark Cloud account with the same id. A Project's owner also records whether they run its work: an accountable-only owner no longer changes which sign-ins run it or who its commits are authored as, and every change of owner is kept in a private record.
-
 ### Fixed
 
 - A message left unanswered when a worker is replaced no longer blocks its pull request's automatic merge for good: the new worker gets the message again, and the merge waits only until the new worker answers it.
