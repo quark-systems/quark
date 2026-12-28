@@ -114,9 +114,15 @@ pub struct EngineTask {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<quark_systems::TaskWarning>,
     /// When the newest steering message the current worker got was
-    /// delivered, while the worker has not answered it.
+    /// delivered, while the worker has not answered it and has not
+    /// reacted to it (no turn started after delivery).
     #[serde(skip)]
     pub unanswered_since: Option<std::time::SystemTime>,
+    /// When the current worker started a turn on the newest steering
+    /// message it got, while it has not answered it yet: it is working
+    /// on the message, not ignoring it.
+    #[serde(skip)]
+    pub steer_working_since: Option<std::time::SystemTime>,
     /// When the task's worker was parked, while it is.
     #[serde(skip)]
     pub parked_at: Option<std::time::SystemTime>,

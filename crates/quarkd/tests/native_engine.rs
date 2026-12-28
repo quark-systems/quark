@@ -1861,6 +1861,223 @@ async fn reports_unhealthy_workers_and_unanswered_steers() {
     ));
 }
 
+#[tokio::test]
+async fn a_hung_in_review_worker_is_nudged_then_the_coordinator_is_woken() {
+    use quark_core::worker::Transport;
+    use quark_core::{WorkerMessage, WorkerProtocol};
+    use quarkd::fleet_check::{Act, FleetCheck};
+    let env = Env::new();
+    let mut config = env.config();
+    config.stale_after = std::time::Duration::from_millis(800);
+    config.park_after = None;
+    let sup = Arc::new(
+        env.supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await,
+    );
+    let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    let busy = || {
+        let sup = sup.clone();
+        let t = t.clone();
+        let g = g.clone();
+        async move {
+            sup.recorder()
+                .receive(quark_core::worker::WorkerEnvelope {
+                    task: t,
+                    generation: g.id,
+                    via: Transport::Hook,
+                    message: WorkerMessage::Signal {
+                        signal: "busy".into(),
+                    },
+                    file: None,
+                })
+                .await
+                .unwrap();
+            sup.tick().await.unwrap();
+        }
+    };
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.steer(&p, &t, "fix the review comment").await.unwrap();
+    eventually("the steer", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "fix the review comment")
+    })
+    .await;
+    busy().await;
+
+    let check = FleetCheck::new(sup.clone(), None);
+    // Hung: quiet past stale_after, nudged once.
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    let acts = check.check().await;
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Act::Nudge(_)), "{acts:?}");
+    eventually("the nudge", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l.contains("fleet check"))
+    })
+    .await;
+    // The nudge is a new delivered steer with no busy, but the earlier
+    // one is still read and unanswered: the worker still counts.
+    assert_eq!(sup.quiet_workers().len(), 1);
+    // Still hung: quiet again past stale_after, the coordinator wakes.
+    // The nudge changed the screen, so let a tick record that activity,
+    // then wait a fresh stale_after without another tick.
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    let acts = check.check().await;
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Act::Wake { .. }), "{acts:?}");
+}
+
+#[tokio::test]
+async fn a_nudged_in_review_worker_that_carries_on_is_not_reported() {
+    use quark_core::worker::Transport;
+    use quark_core::{WorkerMessage, WorkerProtocol};
+    use quarkd::fleet_check::FleetCheck;
+    let env = Env::new();
+    let mut config = env.config();
+    config.stale_after = std::time::Duration::from_millis(800);
+    config.park_after = None;
+    let sup = Arc::new(
+        env.supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await,
+    );
+    let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.steer(&p, &t, "fix the review comment").await.unwrap();
+    eventually("the steer", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "fix the review comment")
+    })
+    .await;
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "busy".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    let check = FleetCheck::new(sup.clone(), None);
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    assert_eq!(check.check().await.len(), 1, "nudged once");
+    // Carries on: a report answers the steer and ends the turn.
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Report {
+                pull_requests: Vec::new(),
+                state: "working".into(),
+                note: "back at it".into(),
+                key: None,
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    assert!(sup.quiet_workers().is_empty());
+    assert!(check.check().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_in_review_worker_on_a_steer_says_it_is_working_on_a_new_message() {
+    use quark_core::worker::{Transport, WorkerEnvelope};
+    use quark_core::WorkerProtocol;
+    use quark_systems::TaskMessageStatus;
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let engine = NativeEngine::new(env.log(), sup.clone());
+    let ws = ws(&env);
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+
+    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    eventually("review", async || {
+        state(&engine, &ws, "t1").await == TaskState::InReview
+    })
+    .await;
+
+    engine
+        .send_message(&ws, "t1", "fix the review comment")
+        .await
+        .unwrap();
+    eventually("the steer", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "fix the review comment")
+    })
+    .await;
+    // Delivered, but the worker has not reacted: still in review and
+    // flagged unanswered, as before.
+    let t = engine.snapshot(&ws).await.unwrap().tasks.remove(0);
+    assert_eq!(t.state, TaskState::InReview);
+    assert!(t.unanswered_since.is_some());
+    assert_eq!(t.steer_working_since, None);
+
+    let signal = |name: &'static str| {
+        let sup = sup.clone();
+        let g = g.clone();
+        async move {
+            sup.recorder()
+                .receive(WorkerEnvelope {
+                    task: TaskId::from("t1"),
+                    generation: g.id.clone(),
+                    via: Transport::Hook,
+                    message: quark_core::WorkerMessage::Signal {
+                        signal: name.into(),
+                    },
+                    file: None,
+                })
+                .await
+                .unwrap();
+            sup.tick().await.unwrap();
+        }
+    };
+    signal("busy").await;
+    let t = engine.snapshot(&ws).await.unwrap().tasks.remove(0);
+    // The state stays InReview; the note says the worker is working.
+    assert_eq!(t.state, TaskState::InReview);
+    assert_eq!(t.state_note.as_deref(), Some("Working on a new message."));
+    assert!(t.steer_working_since.is_some());
+    assert_eq!(t.unanswered_since, None);
+    let messages = engine.messages(&ws, "t1").await.unwrap();
+    assert_eq!(messages.last().unwrap().status, TaskMessageStatus::Read);
+
+    signal("turn_end").await;
+    let t = engine.snapshot(&ws).await.unwrap().tasks.remove(0);
+    assert_eq!(t.state, TaskState::InReview);
+    assert_eq!(t.steer_working_since, None);
+    assert_eq!(t.unanswered_since, None);
+    let messages = engine.messages(&ws, "t1").await.unwrap();
+    assert_eq!(messages.last().unwrap().status, TaskMessageStatus::Answered);
+}
+
 /// A number in a message is looked up on the forge (quark#687): one from the
 /// task's own work is recorded, one it only refers to is not, and a `done`
 /// that opens with one is taken at its word if it exists.

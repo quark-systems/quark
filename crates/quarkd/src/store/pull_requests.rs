@@ -2563,6 +2563,7 @@ mod tests {
                 host: None,
                 unhealthy: None,
                 unanswered_since: None,
+                steer_working_since: None,
                 parked_at: None,
                 warnings: Vec::new(),
                 session_ended: false,
@@ -3097,6 +3098,7 @@ mod tests {
             host: None,
             unhealthy: None,
             unanswered_since: None,
+            steer_working_since: None,
             parked_at: None,
             warnings: Vec::new(),
             session_ended: false,
@@ -3140,6 +3142,35 @@ mod tests {
             .unwrap();
         assert_eq!(pr_task(&store, &project_id).state, TaskState::Done);
         assert!(state_events(&store, after).is_empty());
+    }
+
+    #[test]
+    fn a_merge_while_the_worker_works_on_a_steer_waits_for_finish_landed() {
+        let (store, project_id) = store_with_pr();
+        let id = store.ensure_pull_requests().unwrap()[0].id.clone();
+        // The stored row is still Running: the done, the new steer and
+        // the busy signal all fell between two refreshes, so the first
+        // snapshot that sees the in-review task is already working on
+        // a steer. It must land as InReview, not stay Running.
+        let mut running = in_review_snapshot();
+        running.tasks[0].state = TaskState::Running;
+        store.apply_snapshot(&project_id, &running).unwrap();
+        assert_eq!(pr_task(&store, &project_id).state, TaskState::Running);
+        let mut working = in_review_snapshot();
+        working.tasks[0].steer_working_since = Some(std::time::SystemTime::now());
+        working.tasks[0].state_note = Some("Working on a new message.".into());
+        store.apply_snapshot(&project_id, &working).unwrap();
+        assert_eq!(pr_task(&store, &project_id).state, TaskState::InReview);
+        assert_eq!(
+            pr_task(&store, &project_id).state_note.as_deref(),
+            Some("Working on a new message.")
+        );
+        store.apply_forge_pr(&id, &merged_pr()).unwrap();
+        // Not finished here: leftovers are marked between the sync and
+        // finish_landed, as for any in-review task.
+        assert_eq!(pr_task(&store, &project_id).state, TaskState::InReview);
+        store.finish_landed().unwrap();
+        assert_eq!(pr_task(&store, &project_id).state, TaskState::Done);
     }
 
     #[test]

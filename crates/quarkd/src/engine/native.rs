@@ -197,6 +197,11 @@ pub(super) fn kind_of(task: &TaskId) -> TaskKind {
 
 fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>) -> EngineTask {
     let current = worker.current.as_ref();
+    // The state is always the ledger's: an in-review task stays
+    // in review until the worker reports again, in the store and the
+    // API alike. What says the worker is working on a new message is
+    // the note and `steer_working_since`, not a flipped state.
+    let working = worker.working_steer();
     EngineTask {
         id: worker.task.to_string(),
         title: record
@@ -207,10 +212,13 @@ fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>)
         state: record.state,
         // An unhealthy worker's reason says more than its last message,
         // which it wrote before it stopped; so does a parked one's.
+        // A worker working on a steer is said so, not left with the
+        // note of the report that put it in review.
         state_note: worker
             .health()
             .map(|u| u.reason.clone())
             .or_else(|| worker.parked_since().map(|_| PARKED_NOTE.to_string()))
+            .or_else(|| working.map(|_| "Working on a new message.".to_string()))
             .or_else(|| last.map(|e| e.note.clone()).filter(|n| !n.is_empty())),
         state_source: Some(SOURCE.to_string()),
         harness: Some(
@@ -255,7 +263,16 @@ fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>)
                 })
                 .collect()
         },
-        unanswered_since: worker.unanswered().and_then(|s| s.delivered_at),
+        // One or the other: a steer counts as unanswered here whenever
+        // the worker is not working on it, so a steer that was read
+        // (busy) but then had its turn ended by a stale status-file
+        // line is flagged, not lost between the two groups.
+        unanswered_since: if working.is_some() {
+            None
+        } else {
+            worker.unanswered().and_then(|s| s.delivered_at)
+        },
+        steer_working_since: working.and_then(|s| s.read_at),
         parked_at: worker.parked_since(),
     }
 }
@@ -1323,6 +1340,57 @@ mod tests {
         // A released worktree cannot answer, whatever the state.
         assert!(!can_answer(Running, true));
         assert!(!can_answer(Paused, true));
+    }
+
+    #[test]
+    fn a_read_steer_whose_turn_ended_is_unanswered_not_working() {
+        // A steer read (busy) whose turn was ended by a stale status-file
+        // line is neither working nor answered: engine_task flags it.
+        let worker: Worker = serde_json::from_value(serde_json::json!({
+            "project": "p", "task": "t1",
+            "assignment": {
+                "title": "t1", "brief": "do it", "repo": "/tmp/repo",
+                "branch": "quark/t1", "base": null, "harness": "fake",
+                "model": null, "effort": null, "isolation": "native",
+                "policy": {"writable": [], "readable": [], "allowed_hosts": [], "network": false},
+                "env": {}, "host": null
+            },
+            "worktree": null, "worktree_at": null,
+            "current": {
+                "id": "g1", "session": "s-t1", "backend": "tmux",
+                "cause": "spawn", "dir": "/tmp/w", "harness": "fake",
+                "model": null, "effort": null, "agent_session": null,
+                "token_hash": null, "exited": null, "started_at": null,
+                "in_turn": false, "last_turn_at": null
+            },
+            "recoveries": 0, "host_losses": 0, "last_exit_screen": null,
+            "steers": [{
+                "id": "s1", "text": "one more thing", "delivered_to": "g1",
+                "sent_at": null, "delivered_at": {"secs_since_epoch": 1766880723, "nanos_since_epoch": 0},
+                "delivered_seq": 5, "delivered_mark": null,
+                "read_at": {"secs_since_epoch": 1766880723, "nanos_since_epoch": 0}, "answered_at": null
+            }],
+            "unhealthy": null, "parked": null, "resume_pending": null,
+            "warnings": [], "prepare_retries": 0, "released": null
+        }))
+        .unwrap();
+        let record = TaskRecord {
+            project: ProjectId::from("p"),
+            task: TaskId::from("t1"),
+            state: TaskState::InReview,
+            title: None,
+            generation: Some("g1".into()),
+            pull_request: None,
+            pull_requests: Vec::new(),
+            removed_pull_requests: Default::default(),
+            open_decisions: Default::default(),
+            seq: Seq(0),
+            rejected: 0,
+        };
+        let task = engine_task(&record, &worker, None);
+        assert_eq!(task.state, TaskState::InReview);
+        assert!(task.unanswered_since.is_some());
+        assert_eq!(task.steer_working_since, None);
     }
 
     #[test]

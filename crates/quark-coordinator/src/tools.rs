@@ -1504,7 +1504,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "fleet",
-            description: "Every task with its state. [unhealthy] marks a worker that cannot work until a person acts (its agent's sign-in was refused); [last steer unanswered for ...] marks one that has not reacted to your last steer.",
+            description: "Every task with its state. [unhealthy] marks a worker that cannot work until a person acts (its agent's sign-in was refused); [last steer unanswered for ...] marks one that has not reacted to your last steer; [working on the last steer for ...] marks one that has started a turn on it and has not reported back yet.",
             input_schema: object(json!({}), &[]),
         },
         ToolSpec {

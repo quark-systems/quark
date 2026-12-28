@@ -802,6 +802,7 @@ fn queued_task(p: &Pending) -> EngineTask {
         unhealthy: None,
         warnings: Vec::new(),
         unanswered_since: None,
+        steer_working_since: None,
         parked_at: None,
         session_ended: false,
     }

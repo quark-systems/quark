@@ -2386,6 +2386,121 @@ async fn a_quiet_worker_is_nudged_unless_a_menu_is_up() {
 }
 
 #[tokio::test]
+async fn quiet_workers_covers_an_in_review_worker_on_a_steer_but_not_one_at_rest() {
+    let env = Env::new();
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    // In review with nothing to do: not quiet, never nudged.
+    assert!(sup.quiet_workers().is_empty());
+
+    sup.steer(&p, &t, "fix the review comment").await.unwrap();
+    eventually("the steer", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "fix the review comment")
+    })
+    .await;
+    // Delivered but no turn yet: still not quiet.
+    sup.tick().await.unwrap();
+    assert!(sup.quiet_workers().is_empty());
+
+    // The worker starts a turn on the steer.
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "busy".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    let quiet = sup.quiet_workers();
+    assert_eq!(quiet.len(), 1, "{quiet:?}");
+    assert_eq!((&quiet[0].task, &quiet[0].generation), (&t, &g.id));
+}
+
+#[tokio::test]
+async fn an_in_review_worker_whose_screen_keeps_changing_is_not_quiet() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.stale_after = std::time::Duration::from_millis(800);
+    config.park_after = None;
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor_with(pty.clone(), config).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.steer(&p, &t, "fix the review comment").await.unwrap();
+    eventually("the steer", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "fix the review comment")
+    })
+    .await;
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "busy".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    // The screen keeps changing for longer than stale_after: the
+    // worker is working, not quiet, however long the turn runs.
+    for i in 0..5 {
+        pty.input(&g.session, format!("activity {i}\r").as_bytes())
+            .await
+            .unwrap();
+        eventually("the screen", async || {
+            sup.screen(&p, &t)
+                .await
+                .unwrap()
+                .contains(&format!("activity {i}"))
+        })
+        .await;
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // quiet_workers lists candidates; the fleet check applies
+        // stale_after to their idle time.
+        let quiet = sup.quiet_workers();
+        assert_eq!(quiet.len(), 1, "{quiet:?}");
+        assert!(
+            quiet[0].idle < std::time::Duration::from_millis(800),
+            "after activity {i}: idle {:?}",
+            quiet[0].idle
+        );
+    }
+    // The screen stands still for longer than stale_after: quiet.
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    let quiet = sup.quiet_workers();
+    assert_eq!(quiet.len(), 1, "{quiet:?}");
+    assert!(quiet[0].idle >= std::time::Duration::from_millis(800));
+}
+
+#[tokio::test]
 async fn a_steer_the_worker_ignores_stays_delivered() {
     let env = Env::new();
     let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
