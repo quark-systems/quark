@@ -14,7 +14,8 @@
 //! again after a restart), pending refusal counts until the hourly
 //! flush or the next attempt, and writes still in flight. Nothing here
 //! changes who is let in, and a failed audit write never refuses or
-//! slows a request: it is logged with the action and target only.
+//! slows a request: it is logged with the action and target kind only,
+//! never the target, which for a sign-in is the person's id.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -220,7 +221,8 @@ impl AuditTracker {
 
     /// Runs a database write off the async runtime when one is running,
     /// synchronously otherwise (tests). Failures are logged with the
-    /// action and target only — never a value, token or claimed text.
+    /// action and target kind only — never a target, value, token or
+    /// claimed text.
     fn write_blocking<F>(&self, f: F)
     where
         F: FnOnce(&Store) + Send + 'static,
@@ -370,14 +372,13 @@ impl AuditTracker {
         }
         let action = entry.action.clone();
         let target_kind = entry.target_kind.clone();
-        let target = entry.target_id.clone();
         self.write_blocking(move |store| {
             if let Err(e) = store.record_audit(&entry) {
-                tracing::error!(action, target_kind, target, error = ?e, "could not record a sign-in");
+                tracing::error!(action, target_kind, error = ?e, "could not record a sign-in");
             }
             if let Some((issuer, subject, proof, at)) = seen {
                 if let Err(e) = store.upsert_audit_last_seen(&issuer, &subject, &proof, &at) {
-                    tracing::error!(action, target_kind, target, error = ?e, "could not record a last-seen time");
+                    tracing::error!(action, target_kind, error = ?e, "could not record a last-seen time");
                 }
             }
         });
@@ -836,6 +837,84 @@ mod tests {
         tr.observe_person(&person(Proof::Oidc, "sub_1", "ada@example.com"));
         tr.refuse(REFUSAL_OIDC_INVALID);
         // No panic, no error propagated: the request path is unaffected.
+    }
+
+    // A capture for the global default subscriber: `set_default` is
+    // thread-local, and `write_blocking` runs the write on a
+    // `spawn_blocking` thread, so only a global subscriber sees it.
+    struct LogCapture(Arc<std::sync::Mutex<String>>);
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_str(&String::from_utf8_lossy(buf));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    struct LogCaptureWriter(Arc<std::sync::Mutex<String>>);
+    impl tracing_subscriber::fmt::MakeWriter<'_> for LogCaptureWriter {
+        type Writer = LogCapture;
+        fn make_writer(&self) -> LogCapture {
+            LogCapture(self.0.clone())
+        }
+    }
+    static LOG_CAPTURE: std::sync::OnceLock<Arc<std::sync::Mutex<String>>> =
+        std::sync::OnceLock::new();
+    static LOG_CAPTURE_INIT: std::sync::Once = std::sync::Once::new();
+
+    #[tokio::test]
+    async fn a_failed_sign_in_write_logs_no_person_id_email_or_name() {
+        let capture = LOG_CAPTURE.get_or_init(|| Arc::new(std::sync::Mutex::new(String::new())));
+        LOG_CAPTURE_INIT.call_once(|| {
+            let _ = tracing_subscriber::fmt()
+                .with_writer(LogCaptureWriter(capture.clone()))
+                .with_ansi(false)
+                .try_init();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quark.db");
+        let store = Arc::new(Store::open(&path).unwrap());
+        let tr = AuditTracker::with_clock(Some(store.clone()), Arc::new(ManualClock::at(t0())));
+        // Break both tables behind the tracker's back.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute("DROP TABLE audit_log", []).unwrap();
+            conn.execute("DROP TABLE audit_last_seen", []).unwrap();
+        }
+        let leaked = Person {
+            issuer: "https://id.example".into(),
+            // Some providers use the email address as the id.
+            subject: "subject-is-email@example.invalid".into(),
+            name: Some("Leaked Person Name".into()),
+            email: Some("person@example.invalid".into()),
+            proof: Proof::Oidc,
+        };
+        *capture.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+        tr.observe_person(&leaked);
+        tr.wait_idle().await;
+        let logs = capture.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            logs.contains("could not record a sign-in"),
+            "expected the sign-in error line, got: {logs}"
+        );
+        assert!(
+            logs.contains("could not record a last-seen time"),
+            "expected the last-seen error line, got: {logs}"
+        );
+        for secret in [
+            "subject-is-email@example.invalid",
+            "person@example.invalid",
+            "Leaked Person Name",
+        ] {
+            assert!(
+                !logs.contains(secret),
+                "{secret} in failed-write logs: {logs}"
+            );
+        }
     }
 
     #[test]
