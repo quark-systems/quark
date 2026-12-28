@@ -23,7 +23,10 @@ use quark_worker::{Recorder, StatusFile, WorkerIdentity};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::events::{Assignment, Cause, SupervisorEvent};
-use crate::fleet::{is_worker_message, Fleet, Generation, SteerStatus, WarningKind, Worker};
+use crate::fleet::{
+    is_worker_message, Fleet, Generation, SteerStatus, WarningKind, Worker,
+    FLEET_CHECK_NUDGE_PREFIX,
+};
 use crate::launch::{self, WorkerUrls};
 use crate::prompt::{self, Prompt};
 use crate::pull_requests::{self, Claimed, PullRequestLookup, TaskWork};
@@ -5788,7 +5791,7 @@ impl Supervisor {
             if w.steers.iter().any(|s| {
                 s.delivered_to.as_deref() == Some(g.id.as_str())
                     && s.answered_at.is_none()
-                    && !s.text.starts_with("Quark's fleet check:")
+                    && !s.text.starts_with(FLEET_CHECK_NUDGE_PREFIX)
             }) {
                 return Ok(0);
             }

@@ -887,7 +887,9 @@ impl ReadModel for Fleet {
                     // worker had its chance before reporting; without
                     // this, a worker that reported `done` would keep
                     // every old message unanswered for good. A turn
-                    // signal alone does not answer it.
+                    // signal alone does not answer it, and neither
+                    // does naming a pull request: that only reads a
+                    // steer the new generation was delivered to.
                     if matches!(
                         &env.message,
                         WorkerMessage::Report { .. }
@@ -2688,6 +2690,74 @@ mod tests {
                     summary: "finished".into(),
                     pull_request: None,
                     more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert!(w.steers[0].answered_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_from_a_new_generation_does_not_answer_a_stale_steer() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        for ev in [
+            steer_delivered(3, "s1", sys_ts(110)),
+            supervisor_event(
+                4,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet.apply(&ev).await.unwrap();
+        }
+        // A log from before hand-overs: g2 launches with no delivery.
+        fleet
+            .apply(&launched(5, "g2", Cause::Recover, sys_ts(120)))
+            .await
+            .unwrap();
+        // Naming a pull request is not a report, a done or a
+        // question: it does not answer the stale steer either.
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g2",
+                sys_ts(121),
+                WorkerMessage::PullRequest {
+                    pull_requests: vec!["https://github.com/o/r/pull/7".into()],
+                    note: "https://github.com/o/r/pull/7".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert_eq!(w.steers[0].answered_at, None);
+        assert_eq!(w.steers[0].read_at, None);
+        // A progress report from the current generation does.
+        fleet
+            .apply(&worker_event(
+                7,
+                "t1",
+                "g2",
+                sys_ts(130),
+                WorkerMessage::Report {
+                    pull_requests: Vec::new(),
+                    state: "working".into(),
+                    note: "carrying on".into(),
+                    key: None,
                 },
             ))
             .await

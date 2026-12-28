@@ -166,7 +166,7 @@ pub fn nudge_message(idle: Duration) -> String {
 /// `working` after a `done`, then its turn ended without a report.
 pub fn stopped_mid_nudge_message(idle: Duration) -> String {
     format!(
-        "Quark's fleet check: you reported working after your last done, but your turn \
+        "{FLEET_CHECK_NUDGE_PREFIX} you reported working after your last done, but your turn \
          ended and nothing has happened for {} minutes. Carry on, or report what you wait \
          on (blocked, or ask your question). If your work is finished, report done.",
         idle.as_secs() / 60

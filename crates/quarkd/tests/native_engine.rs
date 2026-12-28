@@ -2359,6 +2359,103 @@ async fn a_relaunch_keeps_the_merge_held_until_the_new_worker_reports_done() {
     assert!(!engine.worker_working_after_done(&ws, "t1").await.unwrap());
 }
 
+/// A relaunch hands an unanswered steer to the new worker (fresh
+/// delivery, read/answered reset) while the round survives: a
+/// `working` from the new worker still holds the merge until its
+/// `done`.
+#[tokio::test]
+async fn a_relaunch_hands_over_the_steer_and_keeps_the_round_until_done() {
+    use quark_core::worker::Transport;
+    use quark_core::{WorkerMessage, WorkerProtocol};
+    use quark_systems::TaskMessageStatus;
+    use quarkd::engine::EngineAdapter;
+    let env = Env::new();
+    let sup = Arc::new(
+        env.supervisor_with(Arc::new(PtySupervisor::new()), env.config())
+            .await
+            .with_conversations(Arc::new(Logged)),
+    );
+    let engine = NativeEngine::new(env.log(), sup.clone());
+    let ws = ws(&env);
+    let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.steer(&p, &t, "look at the cart again").await.unwrap();
+    eventually("the steer", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id).contains(&"look at the cart again".to_string())
+    })
+    .await;
+    sup.relaunch(&p, &t, quark_supervisor::Relaunch::default())
+        .await
+        .unwrap();
+    eventually("relaunched", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|c| c.id != g.id)
+    })
+    .await;
+    // Handed over: delivered to the new generation, unanswered.
+    let messages = engine.messages(&ws, "t1").await.unwrap();
+    let resume = messages
+        .iter()
+        .find(|m| m.text == "look at the cart again")
+        .unwrap();
+    assert_eq!(resume.status, TaskMessageStatus::Delivered);
+    let new_gen = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: new_gen.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Report {
+                pull_requests: Vec::new(),
+                state: "working".into(),
+                note: "fixing".into(),
+                key: None,
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    // The report answers the handed-over steer, but the round
+    // (working after the done) still holds the merge.
+    let messages = engine.messages(&ws, "t1").await.unwrap();
+    let resume = messages
+        .iter()
+        .find(|m| m.text == "look at the cart again")
+        .unwrap();
+    assert_eq!(resume.status, TaskMessageStatus::Answered);
+    assert!(engine.worker_working_after_done(&ws, "t1").await.unwrap());
+    // The new worker's done ends the round and frees the merge.
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: new_gen.id,
+            via: Transport::Hook,
+            message: WorkerMessage::Done {
+                summary: "done again".into(),
+                pull_request: None,
+                more_pull_requests: Vec::new(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    assert!(!engine.worker_working_after_done(&ws, "t1").await.unwrap());
+}
+
 /// Once the task is cancelled, a stopped-mid worker cannot answer,
 /// so the round no longer holds a merge by itself (the merge hold
 /// puts it in `unanswerable`, as for unanswered messages).
