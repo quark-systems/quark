@@ -252,7 +252,10 @@ async fn start_servers(agent: &str) -> Servers {
                         return;
                     }
                     let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
-                    hook_calls.lock().unwrap().push(path.trim_start_matches('/').to_string());
+                    hook_calls
+                        .lock()
+                        .unwrap()
+                        .push(path.trim_start_matches('/').to_string());
                     respond(&mut stream, "application/json", "{}");
                 });
             }

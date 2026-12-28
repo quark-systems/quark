@@ -69,7 +69,10 @@ fn api(env: &std::collections::HashMap<String, String>, port: u16, password: &st
     let mut full = vec!["api", "--server", server.as_str()];
     full.extend_from_slice(args);
     let mut cmd = std::process::Command::new("opencode");
-    cmd.args(full).env_clear().envs(env).env("OPENCODE_PASSWORD", password);
+    cmd.args(full)
+        .env_clear()
+        .envs(env)
+        .env("OPENCODE_PASSWORD", password);
     let out = cmd.output().unwrap();
     assert!(
         out.status.success(),
@@ -95,7 +98,8 @@ async fn marked_session(
             "--hostname",
             "127.0.0.1",
         ])
-        .env_clear().envs(env)
+        .env_clear()
+        .envs(env)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
