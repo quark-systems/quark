@@ -2095,11 +2095,7 @@ impl PrCenter {
     /// round whose worker can no longer answer; `TaskGone` is a task the
     /// engine no longer knows, which neither holds nor keeps a task
     /// open; `Unknown` is a check that could not be made.
-    async fn unfinished_round(
-        &self,
-        ws: &WorkspaceRef,
-        task: &str,
-    ) -> RoundState {
+    async fn unfinished_round(&self, ws: &WorkspaceRef, task: &str) -> RoundState {
         match self.engine.worker_working_after_done(ws, task).await {
             Ok(true) => match self.engine.worker_can_answer(ws, task).await {
                 Ok(true) => RoundState::Still,
