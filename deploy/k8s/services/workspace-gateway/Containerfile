@@ -1,6 +1,6 @@
 # Build: just gateway-build. Base images are Red Hat Hardened Images (Project Hummingbird), pinned by tag + digest.
 # Builder runs natively and cross-compiles (Go under amd64 emulation on arm64 hosts segfaults).
-FROM --platform=$BUILDPLATFORM registry.access.redhat.com/hi/go:1.27.5-builder-1798400913@sha256:c0ebdfc353b20fb1848eca2bc7e57152d749dd05ad18a8046303f022f3299cff AS build
+FROM --platform=$BUILDPLATFORM registry.access.redhat.com/hi/go:1.27.5-builder-1798427075@sha256:1d7db82d45b73dcaa000879d431f130e751a7e8f613f5796bcf2f447dd0ea82c AS build
 ARG TARGETOS=linux TARGETARCH=amd64
 WORKDIR /src
 COPY go.mod go.sum ./
