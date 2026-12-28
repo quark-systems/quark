@@ -1495,3 +1495,106 @@ async fn clearing_a_default_key_on_a_core_records_exactly_one_deleted_row() {
         )]
     );
 }
+
+#[tokio::test]
+async fn a_failed_audit_insert_does_not_roll_back_a_project_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let harnesses = Arc::new(quarkd::harness::HarnessRegistry::new(
+        quarkd::harness::builtin(),
+        quarkd::harness::HostEnv {
+            path: Some(bin.into_os_string()),
+            home: Some(dir.path().join("home")),
+            vars: HashMap::new(),
+            ..Default::default()
+        },
+    ));
+    let db_path = dir.path().join("quark.db");
+    let store = Arc::new(Store::open(&db_path).unwrap());
+    let accounts = Arc::new(
+        quarkd::accounts::Accounts::new(
+            store.clone(),
+            harnesses.clone(),
+            Arc::new(quarkd::accounts::StubQuota::new()),
+            &["CLAUDE_CONFIG_DIR"],
+        )
+        .with_secrets(Arc::new(quarkd::secrets::MemorySecrets::new())),
+    );
+    let app = api::router(AppState {
+        store: store.clone(),
+        engine: Arc::new(quarkd::engine::StubEngine::new()),
+        harnesses,
+        accounts,
+        sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
+        layout: quarkd::provision::Layout::new(dir.path().join("quark-home")),
+        chat: Arc::new(quarkd::chat::RecordingInput::new()),
+        forge: Arc::new(quarkd::forge::StubForge::new()),
+        events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+        triggers: None,
+        compaction: Default::default(),
+        beads: Default::default(),
+        coordinator: None,
+        side_chats: None,
+        pushes: false,
+    });
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Audit".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/v1/projects/{}/secrets", project.id),
+            Some(project_secret_body("FAKE-VALUE-9f3"))
+        )
+        .await,
+        200
+    );
+    let secret_id = store
+        .project_secrets(&project.id)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .id;
+    // The audit table is gone: every audit insert now fails.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "busy_timeout", 5000).unwrap();
+        conn.execute_batch("DROP TABLE secret_audit").unwrap();
+    }
+    // Replace the secret with a new name and hint. The request must
+    // succeed and the new metadata must be kept.
+    let mut body = project_secret_body("FAKE-VALUE-9f3");
+    body.as_object_mut().unwrap()["name"] = json!("Renamed");
+    let (status, got) = call_body(
+        &app,
+        "PUT",
+        &format!("/v1/projects/{}/secrets/{secret_id}", project.id),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["name"], "Renamed");
+    let kept = store.project_secret(&project.id, &secret_id).unwrap().unwrap();
+    assert_eq!(kept.name, "Renamed");
+    // Deleting must likewise succeed and remove the metadata.
+    assert_eq!(
+        call(
+            &app,
+            "DELETE",
+            &format!("/v1/projects/{}/secrets/{secret_id}", project.id),
+            None
+        )
+        .await,
+        204
+    );
+    assert!(store
+        .project_secret(&project.id, &secret_id)
+        .unwrap()
+        .is_none());
+}
