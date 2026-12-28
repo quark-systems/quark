@@ -1,0 +1,44 @@
+name: Lockfile age
+
+# Fails a pull request whose lockfile adds or changes a version published
+# less than seven days ago (or a yanked one). Dependabot's `cooldown`
+# does not do this for cargo: it filters only the version its checker
+# selects, and `cargo update -p` then re-resolves indirect packages to
+# the newest compatible versions with no age gate. See
+# .github/scripts/check-lockfile-age.py.
+on:
+  pull_request:
+    paths:
+      - Cargo.lock
+      - app/src-tauri/Cargo.lock
+      - app/package-lock.json
+      - .github/lockfile-age-exceptions.txt
+      - .github/scripts/check-lockfile-age.py
+      - .github/scripts/check-lockfile-age.test.py
+      - .github/workflows/lockfile-age.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lockfile-age-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  lockfile-age:
+    runs-on: ubuntu-latest
+    # The script fetches the sparse index up to four at a time (the
+    # index is static files, apart from the crates.io API's
+    # one-request-per-second limit), so a lockfile change touching
+    # well over a hundred crates still finishes comfortably. Ten
+    # minutes is the ceiling: anything slower is a failure, not a wait.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge base below needs the history both sides share.
+          fetch-depth: 0
+      - name: Lockfile versions are at least seven days old
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+        run: python3 .github/scripts/check-lockfile-age.py --base-ref "$BASE_REF" --head-ref HEAD
