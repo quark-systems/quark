@@ -1601,3 +1601,39 @@ async fn a_failed_audit_insert_does_not_roll_back_a_project_secret() {
         .unwrap()
         .is_none());
 }
+
+#[tokio::test]
+async fn a_put_after_a_failed_clear_replaces_the_retained_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _memory, app, _accounts) = setup_refusing(dir.path());
+    let uri = "/v1/accounts/default-kiro/key";
+    assert_eq!(
+        call(&app, "PUT", uri, Some(json!({"api_key": "FAKE-KEY-1"}))).await,
+        200
+    );
+    assert_eq!(call(&app, "DELETE", uri, None).await, 200);
+    assert_eq!(
+        call(&app, "PUT", uri, Some(json!({"api_key": "FAKE-KEY-2"}))).await,
+        200
+    );
+    assert_eq!(
+        actions(&store),
+        vec![
+            (
+                "account_key".into(),
+                "created".into(),
+                "default-kiro".into()
+            ),
+            (
+                "account_key".into(),
+                "delete_failed".into(),
+                "default-kiro".into()
+            ),
+            (
+                "account_key".into(),
+                "replaced".into(),
+                "default-kiro".into()
+            ),
+        ]
+    );
+}

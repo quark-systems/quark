@@ -361,10 +361,19 @@ pub async fn set_key(
     let harness = state.accounts.get(&id).await?.harness;
     ensure_allowed(&harness, crate::agent_policies::Way::ApiKey)?;
     ensure_kept_here(&harness)?;
-    let action = match db(&state, |s| s.default_account_keys()).await {
-        Ok(keys) if keys.contains(&id) => "replaced",
-        Ok(_) => "created",
-        Err(_) => "set",
+    // Presence from the secret store itself, not the marker: a
+    // failed clear removes the marker while the key stays stored,
+    // so this PUT replaces it, not creates it.
+    let action = match state
+        .accounts
+        .credentials()
+        .secrets()
+        .lookup(&crate::accounts::key_service(&id))
+        .await
+    {
+        quark_supervisor::Lookup::Found(_) => "replaced",
+        quark_supervisor::Lookup::Absent => "created",
+        quark_supervisor::Lookup::Failed(_) => "set",
     };
     let account = state.accounts.set_default_key(&id, &input.api_key).await?;
     audit
