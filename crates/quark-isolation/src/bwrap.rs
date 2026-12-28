@@ -74,35 +74,43 @@ pub(crate) fn argv(exe: &Path, r: &Resolved) -> Vec<String> {
 /// script. dash knows only one-digit descriptors, so at most
 /// [`MAX_SSH_BINDS`] files.
 pub const OUTER_SCRIPT: &str = r#"trap "" HUP TERM INT QUIT
-exe=$1; shift
-n=$1; shift
-i=3
-while [ "$n" -gt 0 ]; do
-  f=$1; shift; n=$((n - 1))
-  if [ "$i" -le 9 ] && [ -r "$f" ] && eval "exec $i<\"\$f\"" 2>/dev/null; then
-    eval "p$i=\$f"
-    i=$((i + 1))
+__quark_iso_unset_all() {
+  unset __quark_iso_exe __quark_iso_n __quark_iso_i __quark_iso_f __quark_iso_a \
+    __quark_iso_remaining __quark_iso_done __quark_iso_fd __quark_iso_path \
+    __quark_iso_p3 __quark_iso_p4 __quark_iso_p5 __quark_iso_p6 \
+    __quark_iso_p7 __quark_iso_p8 __quark_iso_p9
+}
+__quark_iso_unset_all
+__quark_iso_exe=$1; shift
+__quark_iso_n=$1; shift
+__quark_iso_i=3
+while [ "$__quark_iso_n" -gt 0 ]; do
+  __quark_iso_f=$1; shift; __quark_iso_n=$((__quark_iso_n - 1))
+  if [ "$__quark_iso_i" -le 9 ] && [ -r "$__quark_iso_f" ] && command eval "exec $__quark_iso_i<\"\$__quark_iso_f\"" 2>/dev/null; then
+    eval "__quark_iso_p$__quark_iso_i=\$__quark_iso_f"
+    __quark_iso_i=$((__quark_iso_i + 1))
   fi
 done
 # Replace the --quark-ssh-binds marker with the binds, in fd order.
-remaining=$#
-done_marker=
-while [ "$remaining" -gt 0 ]; do
-  remaining=$((remaining - 1))
-  a=$1; shift
-  if [ "$a" = "--quark-ssh-binds" ] && [ -z "$done_marker" ]; then
-    done_marker=1
-    for fd in 3 4 5 6 7 8 9; do
-      eval "path=\${p$fd-}"
-      if [ -n "$path" ]; then
-        set -- "$@" --perms 0444 --ro-bind-data "$fd" "$path"
+__quark_iso_remaining=$#
+__quark_iso_done=
+while [ "$__quark_iso_remaining" -gt 0 ]; do
+  __quark_iso_remaining=$((__quark_iso_remaining - 1))
+  __quark_iso_a=$1; shift
+  if [ "$__quark_iso_a" = "--quark-ssh-binds" ] && [ -z "$__quark_iso_done" ]; then
+    __quark_iso_done=1
+    for __quark_iso_fd in 3 4 5 6 7 8 9; do
+      eval "__quark_iso_path=\${__quark_iso_p$__quark_iso_fd-}"
+      if [ -n "$__quark_iso_path" ]; then
+        set -- "$@" --perms 0444 --ro-bind-data "$__quark_iso_fd" "$__quark_iso_path"
       fi
     done
   else
-    set -- "$@" "$a"
+    set -- "$@" "$__quark_iso_a"
   fi
 done
-set -- "$exe" "$@"
+set -- "$__quark_iso_exe" "$@"
+__quark_iso_unset_all
 exec "$@"
 "#;
 
@@ -265,11 +273,15 @@ fn collect_ssh_includes(
                 if seen.contains(&canon) {
                     continue;
                 }
-                seen.push(canon);
-                if ssh_acceptable(&candidate) {
-                    out.push(candidate.clone());
+                seen.push(canon.clone());
+                // Hand in the resolved path: an absolute symlink
+                // as the destination makes bwrap fail ("Can't
+                // create file at ..."), and ssh reaches the file
+                // through the link either way.
+                if ssh_acceptable(&canon) {
+                    out.push(canon.clone());
                 }
-                collect_ssh_includes(&candidate, depth + 1, seen, out);
+                collect_ssh_includes(&canon, depth + 1, seen, out);
             }
         }
     }
@@ -284,7 +296,10 @@ fn include_rest(line: &str) -> Option<&str> {
     if line.is_empty() || line.starts_with('#') {
         return None;
     }
-    if line.len() < 7 || !line[..7].eq_ignore_ascii_case("include") {
+    if !line
+        .get(..7)
+        .is_some_and(|k| k.eq_ignore_ascii_case("include"))
+    {
         return None;
     }
     let rest = &line[7..];
@@ -524,6 +539,40 @@ mod tests {
     }
 
     #[test]
+    fn include_rest_tolerates_multibyte_lines() {
+        assert_eq!(include_rest("Host aé"), None);
+        assert_eq!(include_rest("Include /a.conf"), Some("/a.conf"));
+    }
+
+    #[test]
+    fn ssh_includes_resolve_symlinks_to_their_target() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.conf");
+        std::fs::write(&real, "Host *\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let abs_link = dir.path().join("abs.conf");
+        std::os::unix::fs::symlink(&real, &abs_link).unwrap();
+        let rel_link = dir.path().join("rel.conf");
+        std::os::unix::fs::symlink("real.conf", &rel_link).unwrap();
+        let root = dir.path().join("ssh_config");
+        std::fs::write(
+            &root,
+            format!(
+                "Include {}\nInclude {}\n",
+                abs_link.display(),
+                rel_link.display()
+            ),
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        collect_ssh_includes(&root, 0, &mut seen, &mut out);
+        let target = std::fs::canonicalize(&real).unwrap();
+        assert_eq!(out, vec![target], "both links resolve to the target once");
+    }
+
+    #[test]
     fn include_rest_accepts_case_equals_and_whitespace() {
         assert_eq!(include_rest("Include /a.conf"), Some("/a.conf"));
         assert_eq!(include_rest("INCLUDE=/a.conf"), Some("/a.conf"));
@@ -612,6 +661,75 @@ mod tests {
                 present.display()
             )
         );
+    }
+
+    #[test]
+    fn outer_script_preserves_the_workers_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bwrap = dir.path().join("bwrap");
+        std::fs::write(
+            &fake_bwrap,
+            "#!/bin/sh\nprintf 'n=%s i=%s path=%s exe=%s f=%s fd=%s remaining=%s p5=%s qiso_i=%s\\n' \"$n\" \"$i\" \"$path\" \"$exe\" \"$f\" \"$fd\" \"$remaining\" \"$p5\" \"${__quark_iso_i-unset}\"\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(OUTER_SCRIPT)
+            .arg("sh")
+            .arg(&fake_bwrap)
+            .arg("0")
+            .env("n", "N")
+            .env("i", "I")
+            .env("path", "P")
+            .env("exe", "E")
+            .env("f", "F")
+            .env("fd", "D")
+            .env("remaining", "R")
+            .env("p5", "X")
+            .env("__quark_iso_i", "ZZZ")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "n=N i=I path=P exe=E f=F fd=D remaining=R p5=X qiso_i=unset\n"
+        );
+    }
+
+    #[test]
+    fn outer_script_ignores_a_preset_p5_and_a_directory_path() {
+        // A preset p5 in the environment must mount nothing and
+        // create no file; a directory passes -r but fails the
+        // open, which must not end the shell (command eval).
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bwrap = dir.path().join("bwrap");
+        std::fs::write(&fake_bwrap, "#!/bin/sh\nprintf '%s|' \"$@\"\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let not_a_file = dir.path().join("p5-target");
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(OUTER_SCRIPT)
+            .arg("sh")
+            .arg(&fake_bwrap)
+            .arg("1")
+            .arg(dir.path())
+            .env("p5", not_a_file.to_str().unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "|");
+        assert!(!not_a_file.exists());
     }
 
     #[test]

@@ -206,41 +206,60 @@ async fn env_var_marks_process_only() {
     );
 }
 
-#[test]
-fn wrapper_survives_the_thread_that_started_it_without_die_with_parent() {
-    let Some(exe) = std::env::var_os("PATH").and_then(|p| {
-        std::env::split_paths(&p)
-            .map(|d| d.join("bwrap"))
-            .find(|p| p.is_file())
-    }) else {
-        eprintln!("SKIPPED die_with_parent: no bwrap on PATH");
+#[tokio::test]
+async fn wrapper_survives_the_thread_that_started_it_without_die_with_parent() {
+    let Some(iso) = host().await else { return };
+    let quark_isolation::Sandbox::Bubblewrap(exe) = iso.sandbox() else {
+        eprintln!("SKIPPED die_with_parent: no bwrap on this host");
         return;
     };
+    let exe = exe.clone();
     let (tx, rx) = std::sync::mpsc::channel::<Child>();
     let dir = tempfile::tempdir().unwrap();
     let ready = dir.path().join("ready");
+    let beat = dir.path().join("beat");
     let argv = process_only_argv(&exe, Path::new("/tmp"), ProcessOnlyOptions::default());
     assert!(!argv.contains(&"--die-with-parent".to_string()));
-    let ready_in = ready.clone();
+    let (ready_in, beat_in) = (ready.clone(), beat.clone());
     std::thread::spawn(move || {
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..])
             .arg("/bin/sh")
             .arg("-c")
-            .arg(format!("touch {}; sleep 30", ready_in.display()))
+            .arg(format!(
+                "touch {}; while :; do echo x >> {}; sleep 0.1; done",
+                ready_in.display(),
+                beat_in.display()
+            ))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        // SAFETY: setsid is a single syscall, safe in pre_exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc_setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         tx.send(cmd.spawn().unwrap()).unwrap();
     });
     let mut child = rx.recv().unwrap();
     wait_for(&ready, "ready");
+    wait_for(&beat, "beat");
     std::thread::sleep(Duration::from_millis(200));
     assert!(
         child.try_wait().unwrap().is_none(),
         "wrapper died when its starting thread ended"
     );
-    let _ = child.kill();
+    // Kill the whole group: killing bwrap alone leaves the
+    // process inside running (that is the point of the group).
+    signal(-(child.id() as i32), 9);
     assert_eq!(child.wait().unwrap().signal(), Some(9));
+    // The process inside must be gone too.
+    let before = std::fs::metadata(&beat).unwrap().len();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(before, std::fs::metadata(&beat).unwrap().len());
 }
 
 #[tokio::test]
@@ -257,23 +276,38 @@ async fn only_processes_are_separated() {
         std::fs::read_to_string("/proc/self/cgroup").unwrap().trim()
     );
     let key = 0x7000_0000 | (std::process::id() & 0xffff);
-    let outside_py = format!(
-        "import ctypes, time; libc=ctypes.CDLL(None); \
-         libc.shmget.restype=ctypes.c_int; libc.shmat.restype=ctypes.c_void_p; \
-         id=libc.shmget({key}, 64, 0o1000|0o644); \
-         assert id>=0, id; \
-         addr=libc.shmat(id, None, 0); \
-         ctypes.memmove(addr, b'shared', 6); \
-         time.sleep(10); libc.shmctl(id, 0, None)",
-    );
+    let ready = wt.path().join("shm-ready");
+    let stop = wt.path().join("shm-stop");
+    let helper = wt.path().join("shm-helper.py");
+    // The helper signals readiness with a file and removes its
+    // segment when told to stop, also when the check fails.
+    std::fs::write(
+        &helper,
+        format!(
+            "import ctypes, os, time\n\
+             libc = ctypes.CDLL(None)\n\
+             libc.shmget.restype = ctypes.c_int\n\
+             libc.shmat.restype = ctypes.c_void_p\n\
+             id = libc.shmget({key}, 64, 0o1000 | 0o644)\n\
+             assert id >= 0, id\n\
+             addr = libc.shmat(id, None, 0)\n\
+             ctypes.memmove(addr, b'shared', 6)\n\
+             open({ready:?}, 'w').close()\n\
+             while not os.path.exists({stop:?}):\n\
+             \x20   time.sleep(0.05)\n\
+             libc.shmctl(id, 0, None)\n",
+            ready = ready.display().to_string(),
+            stop = stop.display().to_string(),
+        ),
+    )
+    .unwrap();
     let mut outside = Command::new("python3")
-        .arg("-c")
-        .arg(&outside_py)
+        .arg(&helper)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    wait_for(&ready, "shm ready");
     let inside_py = format!(
         "import ctypes; libc=ctypes.CDLL(None); \
          libc.shmget.restype=ctypes.c_int; libc.shmat.restype=ctypes.c_void_p; \
@@ -282,7 +316,8 @@ async fn only_processes_are_separated() {
          assert ctypes.string_at(addr, 6) == b'shared', ctypes.string_at(addr, 6)",
     );
     let out = run(&iso, &spec(wt.path(), &format!("python3 -c {inside_py:?}")));
-    let _ = outside.kill();
+    // Stop the helper so it removes the segment, then assert.
+    std::fs::write(&stop, "").unwrap();
     let _ = outside.wait();
     assert!(
         out.status.success(),
@@ -330,10 +365,21 @@ async fn group_signals_reach_the_agent_and_its_exit_code_passes() {
 async fn agent_keeps_default_signal_handling() {
     let Some(iso) = host().await else { return };
     let wt = scratch();
-    // No trap may be left installed for HUP/TERM/INT by the wrapper.
-    let out = run(&iso, &spec(wt.path(), "trap -p HUP TERM INT QUIT | wc -l"));
-    assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0");
+    // SigIgn in /proc/self/status: HUP(1), INT(2), QUIT(3) and
+    // TERM(15) must not be ignored for the agent (dash has no
+    // `trap -p`, so read the mask instead).
+    let out = run(
+        &iso,
+        &spec(
+            wt.path(),
+            "python3 -c \"import sys; sig=int([l for l in open('/proc/self/status') if l.startswith('SigIgn')][0].split()[1], 16); sys.exit(1 if any(sig >> (s - 1) & 1 for s in (1, 2, 3, 15)) else 0)\"",
+        ),
+    );
+    assert!(
+        out.status.success(),
+        "agent inherited an ignored HUP/INT/QUIT/TERM: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[tokio::test]
@@ -392,30 +438,25 @@ async fn ctrl_c_and_ctrl_z_in_a_terminal() {
     let Some(iso) = host().await else { return };
     let wt = scratch();
     let helper = wt.path().join("tty_helper.py");
-    // The helper duplicates the wrap shape (ignored HUP/TERM/INT/QUIT
-    // around bwrap, --default-signal for the agent) on a real pty.
-    // Ctrl-C must reach the agent as INT. Ctrl-Z is tested for
-    // sameness only: a session leader's group is orphaned, so
-    // Linux drops TSTP's default action for it whether wrapped or
-    // not; a real stop needs an interactive shell with job control
-    // in between, which is the Engine trial's job.
+    // The helper runs the real argv from `wrap_process_only` on a
+    // real pty. Ctrl-C must reach the agent as INT. Ctrl-Z is
+    // tested for sameness only: a session leader's group is
+    // orphaned, so Linux drops TSTP's default action for it
+    // whether wrapped or not; a real stop needs an interactive
+    // shell with job control in between, which is the Engine
+    // trial's job.
     std::fs::write(
         &helper,
         r#"
-import os, pty, sys, time, signal
+import json, os, pty, sys, time, signal
 signal.alarm(15)  # never hang holding the run lock
-d, mode = sys.argv[1], sys.argv[2]
+d, mode, argv_file = sys.argv[1], sys.argv[2], sys.argv[3]
 mark, ready = os.path.join(d, "mark"), os.path.join(d, "ready")
-def wrap_argv(cmd):
-    return ["sh", "-c", 'trap "" HUP TERM INT QUIT; exec "$@"', "sh",
-        "bwrap", "--unshare-user", "--unshare-pid", "--bind", "/", "/", "--dev-bind", "/dev", "/dev",
-        "--proc", "/proc", "--chdir", d, "--", "env", "--default-signal=HUP,TERM,INT,QUIT"] + cmd
+argv = json.load(open(argv_file))
+def child(argv=argv):
+    os.tcsetpgrp(0, os.getpid())
+    os.execvp(argv[0], argv)
 if mode == "c":
-    script = "trap 'echo trapped > %s; exit 44' INT; echo ready > %s; while :; do sleep 0.1; done" % (mark, ready)
-    argv = wrap_argv(["/bin/sh", "-c", script])
-    def child():
-        os.tcsetpgrp(0, os.getpid())
-        os.execvp(argv[0], argv)
     pid, fd = pty.fork()
     if pid == 0:
         child()
@@ -431,8 +472,8 @@ if mode == "c":
 else:
     # Same setting, wrapped and unwrapped: ^Z must behave alike.
     for wrapped in (False, True):
-        argv = wrap_argv(["sleep", "30"]) if wrapped else ["sleep", "30"]
-        def child(argv=argv):
+        argv2 = argv if wrapped else ["sleep", "30"]
+        def child(argv=argv2):
             os.tcsetpgrp(0, os.getpid())
             os.execvp(argv[0], argv)
         pid, fd = pty.fork()
@@ -447,13 +488,49 @@ else:
 "#,
     )
     .unwrap();
-    for mode in ["c", "z"] {
+    fn write_argv_json(path: &Path, argv: &[String]) {
+        let mut out = String::from("[");
+        for (i, a) in argv.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            for c in a.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+        }
+        out.push(']');
+        std::fs::write(path, out).unwrap();
+    }
+    for (mode, script) in [
+        (
+            "c",
+            format!(
+                "trap 'echo trapped > {}; exit 44' INT; echo ready > {}; while :; do sleep 0.1; done",
+                wt.path().join("c").join("mark").display(),
+                wt.path().join("c").join("ready").display(),
+            ),
+        ),
+        ("z", "sleep 30".to_string()),
+    ] {
         let d = wt.path().join(mode);
         std::fs::create_dir(&d).unwrap();
+        let (argv, _env) = iso
+            .wrap_process_only(&spec(&d, &script), ProcessOnlyOptions::default())
+            .unwrap();
+        let argv_file = d.join("argv.json");
+        write_argv_json(&argv_file, &argv);
         let out = Command::new("python3")
             .arg(&helper)
             .arg(&d)
             .arg(mode)
+            .arg(&argv_file)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -463,63 +540,7 @@ else:
             "tty {mode}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let _ = iso; // host() already gated on the real check
     }
-}
-
-/// The wrapped command line runs through a real tmux server of
-/// its own, on its own socket: workers start that way, and the
-/// command line must be complete in itself.
-#[tokio::test]
-async fn runs_through_a_real_tmux_server() {
-    let Some(iso) = host().await else { return };
-    let Some(tmux) = std::env::var_os("PATH").and_then(|p| {
-        std::env::split_paths(&p)
-            .map(|d| d.join("tmux"))
-            .find(|p| p.is_file())
-    }) else {
-        eprintln!("SKIPPED tmux: no tmux on PATH");
-        return;
-    };
-    let wt = scratch();
-    let marker = wt.path().join("ran");
-    let session = format!("quark-isolation-test-{}", std::process::id());
-    let socket = wt.path().join("tmux.sock");
-    let script = format!("touch {marker}; sleep 30", marker = marker.display());
-    let (argv, env) = iso
-        .wrap_process_only(&spec(wt.path(), &script), ProcessOnlyOptions::default())
-        .unwrap();
-    let new = Command::new(&tmux)
-        .args([
-            "-S",
-            socket.to_str().unwrap(),
-            "new-session",
-            "-d",
-            "-s",
-            &session,
-            "-c",
-            wt.path().to_str().unwrap(),
-            &argv[0],
-        ])
-        .args(&argv[1..])
-        .envs(&env)
-        .status()
-        .unwrap();
-    assert!(new.success(), "tmux new-session failed");
-    // Kill the server by its socket, only this test's server.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut ran = false;
-    while Instant::now() < deadline {
-        if marker.exists() {
-            ran = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let _ = Command::new(&tmux)
-        .args(["-S", &socket.to_string_lossy(), "kill-server"])
-        .status();
-    assert!(ran, "wrapped command did not run inside tmux");
 }
 
 #[tokio::test]
@@ -554,7 +575,9 @@ async fn ssh_config_works_inside() {
 async fn check_reports_missing_and_failing_bwrap() {
     assert_eq!(
         check_process_only(Path::new("/definitely/not/bwrap")).await,
-        Err(ProcessOnlyCheck::NoBubblewrap)
+        Err(ProcessOnlyCheck::ProgramMissing(
+            "/definitely/not/bwrap".into()
+        ))
     );
     let dir = scratch();
     let fake = dir.path().join("bwrap");

@@ -19,12 +19,17 @@ namespace equivalent.
 
 ## What the wrapper does
 
-The command is started as
+The command line is complete in itself, so tmux and quark-ptyd can
+start it. An outer `sh` ignores HUP/TERM/INT/QUIT, opens each
+ssh file handed to it as an argument (fds 3–9, replacing a
+`--quark-ssh-binds` marker in the `bwrap` arguments with
+`--perms 0444 --ro-bind-data FD DEST`), unsets its own variables,
+and execs:
 
 ```
-sh -c 'trap "" HUP TERM INT QUIT; exec "$@"' sh \
+sh -c '<outer script>' sh \
   bwrap --unshare-user --unshare-pid --bind / / --dev-bind /dev /dev \
-    --proc /proc [--perms 0444 --ro-bind-data FD DEST ...] \
+    --proc /proc --quark-ssh-binds \
     --chdir <worktree> -- env --default-signal=HUP,TERM,INT,QUIT <command>
 ```
 
@@ -51,7 +56,9 @@ are ignored before `bwrap` starts and reset to default for the
 agent with `env --default-signal` (GNU coreutils 8.31 or newer;
 the check reports the mode unavailable without it). A signal sent
 only to the outer pid does **not** reach the agent — the caller
-must signal the whole process group, as Quark's stop does. Ctrl-C
+must signal the whole process group, as Quark's stop does. Killing
+`bwrap` alone leaves the program inside running, so a stop always
+goes to the group. Ctrl-C
 is the same group INT; Ctrl-Z stops the group and the agent
 stays stopped. There is a short moment at every start, before the
 outer `sh` has installed its traps, in which an INT ends the outer

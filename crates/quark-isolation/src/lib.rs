@@ -50,6 +50,8 @@ pub use policy::{git_worktree_policy, Resolved};
 pub enum ProcessOnlyCheck {
     /// `bwrap` is not on `PATH` (or the named path does not run).
     NoBubblewrap,
+    /// A program the check needs is not on `PATH`.
+    ProgramMissing(String),
     /// The system is not Linux; the mode needs a PID namespace.
     NotLinux,
     /// `bwrap` could not be started at all.
@@ -76,6 +78,7 @@ impl std::fmt::Display for ProcessOnlyCheck {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoBubblewrap => write!(f, "no bubblewrap (bwrap) on PATH"),
+            Self::ProgramMissing(p) => write!(f, "no {p} on PATH"),
             Self::NotLinux => write!(f, "process-only isolation is Linux only"),
             Self::SpawnFailed(e) => write!(f, "could not start bwrap: {e}"),
             Self::BwrapFailed(e) => write!(f, "bwrap failed: {e}"),
@@ -112,11 +115,26 @@ pub async fn check_process_only(exe: &Path) -> Result<(), ProcessOnlyCheck> {
     check_process_only_for(exe).await
 }
 
-/// One check step, at most 10 seconds, killing what it started.
+/// One check step, at most `limit`, covering the whole step:
+/// spawn, wait, and draining both pipes. The child starts in a
+/// process group of its own, so on timeout the whole group is
+/// killed — killing `bwrap` alone would leave the program inside
+/// running, holding the pipes open.
+#[cfg(target_os = "linux")]
 async fn run_step(
     name: &str,
-    mut cmd: tokio::process::Command,
+    mut cmd: std::process::Command,
+    limit: Duration,
 ) -> Result<std::process::Output, ProcessOnlyCheck> {
+    // SAFETY: setsid is a single syscall, safe in pre_exec.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            rustix::process::setsid()
+                .map(|_| ())
+                .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
+        });
+    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -124,50 +142,60 @@ async fn run_step(
         .spawn()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                ProcessOnlyCheck::NoBubblewrap
+                ProcessOnlyCheck::ProgramMissing(cmd.get_program().to_string_lossy().into_owned())
             } else {
                 ProcessOnlyCheck::SpawnFailed(e.to_string())
             }
         })?;
-    use tokio::io::AsyncReadExt;
-    // Drain both pipes concurrently with the wait, so a child
-    // that prints more than a pipe holds cannot block forever.
-    let mut stdout_task = child.stdout.take().map(|mut so| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = so.read_to_end(&mut buf).await;
-            buf
+    let pid = child.id();
+    let run = tokio::task::spawn_blocking(move || -> std::io::Result<std::process::Output> {
+        use std::io::Read;
+        let stdout_thread = child.stdout.take().map(|mut so| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = so.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let stderr_thread = child.stderr.take().map(|mut se| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = se.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let status = child.wait()?;
+        let stdout = stdout_thread
+            .and_then(|t| t.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_thread
+            .and_then(|t| t.join().ok())
+            .unwrap_or_default();
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
         })
     });
-    let mut stderr_task = child.stderr.take().map(|mut se| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = se.read_to_end(&mut buf).await;
-            buf
-        })
-    });
-    let status = tokio::select! {
-        s = child.wait() => s.map_err(|e| ProcessOnlyCheck::SpawnFailed(e.to_string()))?,
-        _ = tokio::time::sleep(Duration::from_secs(10)) => {
-            // Kill what was started; a hung step must not linger.
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(ProcessOnlyCheck::TimedOut(name.into()));
+    match tokio::time::timeout(limit, run).await {
+        Ok(Ok(out)) => out.map_err(|e| ProcessOnlyCheck::SpawnFailed(e.to_string())),
+        Ok(Err(e)) => Err(ProcessOnlyCheck::SpawnFailed(e.to_string())),
+        Err(_) => {
+            if let Some(pgid) = rustix::process::Pid::from_raw(pid as i32) {
+                let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+            }
+            Err(ProcessOnlyCheck::TimedOut(name.into()))
         }
-    };
-    let out = match stdout_task.as_mut() {
-        Some(task) => task.await.unwrap_or_default(),
-        None => Vec::new(),
-    };
-    let err = match stderr_task.as_mut() {
-        Some(task) => task.await.unwrap_or_default(),
-        None => Vec::new(),
-    };
-    Ok(std::process::Output {
-        status,
-        stdout: out,
-        stderr: err,
-    })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn run_step(
+    _name: &str,
+    _cmd: std::process::Command,
+    _limit: Duration,
+) -> Result<std::process::Output, ProcessOnlyCheck> {
+    Err(ProcessOnlyCheck::NotLinux)
 }
 
 async fn check_process_only_for(exe: &Path) -> Result<(), ProcessOnlyCheck> {
@@ -179,9 +207,9 @@ async fn check_process_only_for(exe: &Path) -> Result<(), ProcessOnlyCheck> {
         .unwrap_or_default();
     // The signal-ignoring start needs GNU coreutils 8.31+; BusyBox
     // `env` and older coreutils have no --default-signal.
-    let mut env_cmd = Command::new("env");
+    let mut env_cmd = std::process::Command::new("env");
     env_cmd.args(["--default-signal=HUP,TERM,INT,QUIT", "/bin/true"]);
-    if !run_step("env --default-signal", env_cmd)
+    if !run_step("env --default-signal", env_cmd, Duration::from_secs(10))
         .await?
         .status
         .success()
@@ -189,9 +217,9 @@ async fn check_process_only_for(exe: &Path) -> Result<(), ProcessOnlyCheck> {
         return Err(ProcessOnlyCheck::EnvDefaultSignalMissing);
     }
     let args = bwrap::process_only_probe_args(exe, &host_ns);
-    let mut probe = Command::new(&args[0]);
+    let mut probe = std::process::Command::new(&args[0]);
     probe.args(&args[1..]);
-    let out = run_step("pid namespace probe", probe).await?;
+    let out = run_step("pid namespace probe", probe, Duration::from_secs(10)).await?;
     match out.status.code() {
         Some(0) => {}
         Some(3) => return Err(ProcessOnlyCheck::SamePidNamespace),
@@ -221,9 +249,13 @@ async fn check_ssh_inside(exe: &Path) -> Result<(), ProcessOnlyCheck> {
     let Some(ssh) = find_on_path("ssh") else {
         return Ok(());
     };
-    let mut outside = Command::new(&ssh);
+    let mut outside = std::process::Command::new(&ssh);
     outside.args(["-G", "example.com"]);
-    if !run_step("ssh -G outside", outside).await?.status.success() {
+    if !run_step("ssh -G outside", outside, Duration::from_secs(10))
+        .await?
+        .status
+        .success()
+    {
         return Ok(());
     }
     let paths = bwrap::ssh_config_paths();
@@ -235,7 +267,7 @@ async fn check_ssh_inside(exe: &Path) -> Result<(), ProcessOnlyCheck> {
     inner.pop();
     insert_bind_marker(&mut inner);
     let exe_arg = inner.remove(0);
-    let mut cmd = Command::new("sh");
+    let mut cmd = std::process::Command::new("sh");
     cmd.arg("-c").arg(bwrap::OUTER_SCRIPT).arg("sh");
     cmd.arg(exe_arg).arg(paths.len().to_string());
     for path in &paths {
@@ -246,7 +278,7 @@ async fn check_ssh_inside(exe: &Path) -> Result<(), ProcessOnlyCheck> {
         .arg("env")
         .arg("--default-signal=HUP,TERM,INT,QUIT");
     cmd.arg("ssh").arg("-G").arg("example.com");
-    let out = run_step("ssh -G inside", cmd).await?;
+    let out = run_step("ssh -G inside", cmd, Duration::from_secs(10)).await?;
     if out.status.success() {
         return Ok(());
     }
@@ -478,7 +510,9 @@ mod tests {
     async fn check_reports_a_missing_bwrap_by_name() {
         assert_eq!(
             check_process_only(Path::new("/definitely/not/bwrap")).await,
-            Err(ProcessOnlyCheck::NoBubblewrap)
+            Err(ProcessOnlyCheck::ProgramMissing(
+                "/definitely/not/bwrap".into()
+            ))
         );
     }
 
@@ -520,6 +554,50 @@ mod tests {
         assert_eq!(
             check_process_only_for(&fake).await,
             Err(ProcessOnlyCheck::SamePidNamespace)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn run_step_timeout_kills_the_whole_group() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // Ends at once but leaves a sleep holding the pipes open:
+        // the step must still time out and kill the group, not
+        // wait for the pipe to close.
+        let fake = dir.path().join("bwrap");
+        std::fs::write(&fake, "#!/bin/sh\nsleep 30 &\necho $! > \"$1\"\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pid_file = dir.path().join("sleep-pid");
+        let mut cmd = std::process::Command::new(&fake);
+        cmd.arg(&pid_file);
+        assert_eq!(
+            run_step("fake", cmd, Duration::from_secs(2)).await,
+            Err(ProcessOnlyCheck::TimedOut("fake".into()))
+        );
+        let sleep_pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Give the group kill a moment, then confirm it is gone.
+        for _ in 0..20 {
+            if !Path::new(&format!("/proc/{sleep_pid}")).exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("sleep {sleep_pid} survived the group kill");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn run_step_timeout_kills_a_hanging_child() {
+        let mut cmd = std::process::Command::new("/bin/sleep");
+        cmd.arg("30");
+        assert_eq!(
+            run_step("sleep", cmd, Duration::from_secs(2)).await,
+            Err(ProcessOnlyCheck::TimedOut("sleep".into()))
         );
     }
 
