@@ -64,6 +64,36 @@ pub(crate) fn argv(exe: &Path, r: &Resolved) -> Vec<String> {
     a
 }
 
+/// The outer shell's script. Arguments: the `bwrap` executable,
+/// the number of ssh paths, the paths, then the `bwrap` flags and
+/// the command. It ignores HUP/TERM/INT/QUIT, opens each ssh path
+/// (fds 3, 4, …; a file that has gone since is skipped, not
+/// fatal), inserts a `--perms 0444 --ro-bind-data` argument for
+/// each opened file just after the `bwrap` argument, then execs
+/// the rest. Paths come as arguments, never pasted into the
+/// script. dash knows only one-digit descriptors, so at most
+/// [`MAX_SSH_BINDS`] files.
+pub const OUTER_SCRIPT: &str = r#"trap "" HUP TERM INT QUIT
+exe=$1; shift
+n=$1; shift
+i=3
+while [ "$n" -gt 0 ]; do
+  f=$1; shift; n=$((n - 1))
+  if [ "$i" -le 9 ] && [ -r "$f" ] && eval "exec $i<\"$f\"" 2>/dev/null; then
+    eval "p$i=\$f"
+    i=$((i + 1))
+  fi
+done
+for fd in 9 8 7 6 5 4 3; do
+  eval "path=\${p$fd-}"
+  if [ -n "$path" ]; then
+    set -- --perms 0444 --ro-bind-data "$fd" "$path" "$@"
+  fi
+done
+set -- "$exe" "$@"
+exec "$@"
+"#;
+
 /// Caller choices for the process-only mode. Off unless asked for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProcessOnlyOptions {
@@ -93,21 +123,16 @@ pub struct ProcessOnlyOptions {
 /// create a PID namespace at all when `bwrap` is not installed setuid
 /// root, and the behaviour should not depend on how it was installed.
 ///
-/// `ssh_dests` are the destinations of `--ro-bind-data` binds whose
-/// file descriptors the caller opens and passes as extra fds
-/// (3, 4, … in order). See [`ssh_config_binds`].
+/// ssh files are not bound here: the outer `sh` (see
+/// [`HostIsolation::wrap_process_only`](crate::HostIsolation::wrap_process_only))
+/// opens them itself and inserts the `--perms 0444 --ro-bind-data`
+/// arguments, because workers start through tmux or quark-ptyd, which
+/// take a command line, not descriptors.
 ///
-/// The exit code needs no translation: man bwrap's EXIT STATUS says
-/// `bwrap` returns the exit status of the initial application process
-/// (pid 2 in the sandbox), and the caller wraps the whole thing so
-/// HUP/TERM/INT are ignored by `bwrap` and reset for the agent
-/// (see [`HostIsolation::wrap_process_only`](crate::HostIsolation::wrap_process_only)).
-pub fn process_only_argv(
-    exe: &Path,
-    cwd: &Path,
-    opts: ProcessOnlyOptions,
-    ssh_dests: &[PathBuf],
-) -> Vec<String> {
+/// Exit status: `bwrap` returns the initial application process's
+/// exit status (man bwrap, EXIT STATUS); an agent ended by a signal
+/// shows as 128 + the signal number, as with a shell.
+pub fn process_only_argv(exe: &Path, cwd: &Path, opts: ProcessOnlyOptions) -> Vec<String> {
     let mut a = vec![exe.display().to_string()];
     if opts.die_with_parent {
         a.push("--die-with-parent".into());
@@ -124,102 +149,104 @@ pub fn process_only_argv(
             "/dev",
             "--proc",
             "/proc",
+            "--chdir",
         ]
         .map(String::from),
     );
-    for (i, dest) in ssh_dests.iter().enumerate() {
-        a.extend([
-            "--perms".into(),
-            "0444".into(),
-            "--ro-bind-data".into(),
-            (3 + i).to_string(),
-            dest.display().to_string(),
-        ]);
-    }
-    a.push("--chdir".into());
     a.push(cwd.display().to_string());
     a.push("--".into());
     a
 }
 
-/// The process-only flags, running a check that fails unless the host
-/// process `host_pid` is invisible inside. Exit 3 means the host pid
-/// was visible; exit 4 means `/proc` was not fresh (no pid 1). Any
-/// other non-zero exit means `bwrap` itself failed.
-pub(crate) fn process_only_probe_args(exe: &Path, host_pid: u32) -> Vec<String> {
-    let mut a = process_only_argv(exe, Path::new("/"), ProcessOnlyOptions::default(), &[]);
+/// The process-only flags, running a check that the PID namespace
+/// is new: inside, `readlink /proc/self/ns/pid` must differ from
+/// the host's (passed as `$1`), and `/proc/1/ns/pid` inside must be
+/// the same namespace as `/proc/self/ns/pid` inside (a fresh
+/// `/proc` for this namespace). Exit 3 means the host namespace
+/// was seen; exit 4 means `/proc` was not fresh. Any other
+/// non-zero exit means `bwrap` itself failed.
+pub(crate) fn process_only_probe_args(exe: &Path, host_ns: &str) -> Vec<String> {
+    let mut a = process_only_argv(exe, Path::new("/"), ProcessOnlyOptions::default());
     a.extend([
         "/bin/sh".into(),
         "-c".into(),
-        format!("test -d /proc/1 || exit 4; test ! -e /proc/{host_pid} || exit 3"),
+        "[ \"$(readlink /proc/self/ns/pid)\" != \"$1\" ] || exit 3; \
+         [ \"$(readlink /proc/1/ns/pid)\" = \"$(readlink /proc/self/ns/pid)\" ] || exit 4"
+            .into(),
         "--".into(),
+        host_ns.into(),
     ]);
     a
 }
 
-/// One ssh client configuration file to present inside the wrapper
-/// as user-owned and read-only: `file` is open (checked on the
-/// opened file, never by path alone) and is handed to `bwrap` as an
-/// extra fd; `dest` is the path it is bound over.
-pub struct SshConfigBind {
-    pub file: std::fs::File,
-    pub dest: PathBuf,
-}
+/// The most ssh files the outer `sh` can hand to `bwrap`: dash
+/// knows only one-digit descriptors, so fds 3 to 9.
+pub const MAX_SSH_BINDS: usize = 7;
 
-const SSH_INCLUDE_DEPTH: usize = 3;
-const SSH_MAX_FILE: u64 = 1_048_576;
-
-/// ssh client configuration files the wrapper must re-present.
-///
-/// In the user namespace root-owned files appear owned by `nobody`,
-/// and ssh refuses a configuration file it does not find owned by
-/// the user or root. Only the files ssh *includes* need the fix:
+/// ssh client configuration files to re-present inside the wrapper
+/// (as paths, checked just before the launch). In the user
+/// namespace root-owned files appear owned by `nobody`, and ssh
+/// refuses a configuration file it does not find owned by the user
+/// or root. Only the files ssh *includes* need the fix:
 /// `/etc/ssh/ssh_config` itself is accepted as-is (tried: binding
-/// only the included file makes `ssh -G` work). So this follows
-/// every `Include` line in `/etc/ssh/ssh_config` — including lines
-/// after `Host` and `Match` lines (ssh opens Includes after `Host`
-/// even when it does not match, and inside a `Match` block only
-/// when it applies; following all of them is harmless, stopping at
-/// the first `Match` would leave a file out) — through absolute and
-/// relative paths, globs and symlinks, to [`SSH_INCLUDE_DEPTH`].
+/// only the included file makes `ssh -G` work).
 ///
-/// A file is handed in only if ssh would accept it outside: a
-/// regular file owned by root or by the user, not writable by group
-/// or others, checked on the opened file. A file that fails stays
-/// as it is, so ssh still refuses it — never weaken ssh's checks.
+/// Every `Include` line in `/etc/ssh/ssh_config` is followed —
+/// including lines after `Host` and `Match` lines (ssh opens
+/// Includes after `Host` even when it does not match, and inside a
+/// `Match` block only when it applies; following all of them is
+/// harmless, stopping at the first `Match` would leave a file out)
+/// — through absolute and relative paths (relative paths are
+/// relative to `/etc/ssh`, per ssh_config(5), also inside an
+/// included file), globs and symlinks, to [`SSH_INCLUDE_DEPTH`].
+/// The keyword is case-insensitive and may be followed by `=`;
+/// arguments may be quoted.
+///
+/// A path is handed in only if ssh would accept it outside: a
+/// regular file owned by root or by the user, not writable by
+/// group or others. The file's type is looked at before opening
+/// it (opening a pipe would hang). A path that fails stays as it
+/// is, so ssh still refuses it — never weaken ssh's checks.
 /// Never a key, never `sshd_config*`, never `~/.ssh`.
-pub fn ssh_config_binds() -> Vec<SshConfigBind> {
+#[cfg(target_os = "linux")]
+pub fn ssh_config_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen: Vec<PathBuf> = Vec::new();
     collect_ssh_includes(Path::new("/etc/ssh/ssh_config"), 0, &mut seen, &mut out);
     out
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn ssh_config_paths() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+const SSH_INCLUDE_DEPTH: usize = 3;
+#[cfg(target_os = "linux")]
+const SSH_MAX_FILE: u64 = 1_048_576;
+
+#[cfg(target_os = "linux")]
 fn collect_ssh_includes(
     path: &Path,
     depth: usize,
     seen: &mut Vec<PathBuf>,
-    out: &mut Vec<SshConfigBind>,
+    out: &mut Vec<PathBuf>,
 ) {
     if depth >= SSH_INCLUDE_DEPTH {
         return;
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
+    // Only regular files are opened; type first, so a pipe or a
+    // device is never opened and blocks the check.
+    let Some(text) = read_regular_file(path) else {
         return;
     };
     for line in text.lines() {
-        let line = line.trim_start();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some(rest) = line
-            .strip_prefix("Include")
-            .or_else(|| line.strip_prefix("include"))
-        else {
+        let Some(rest) = include_rest(line) else {
             continue;
         };
-        for pattern in rest.split_whitespace() {
-            for candidate in expand_include(path, pattern) {
+        for pattern in split_arguments(rest) {
+            for candidate in expand_include(&pattern) {
                 let Ok(canon) = std::fs::canonicalize(&candidate) else {
                     continue;
                 };
@@ -227,8 +254,8 @@ fn collect_ssh_includes(
                     continue;
                 }
                 seen.push(canon);
-                if let Some(bind) = open_ssh_config(&candidate) {
-                    out.push(bind);
+                if ssh_acceptable(&candidate) {
+                    out.push(candidate.clone());
                 }
                 collect_ssh_includes(&candidate, depth + 1, seen, out);
             }
@@ -236,12 +263,66 @@ fn collect_ssh_includes(
     }
 }
 
-fn expand_include(from: &Path, pattern: &str) -> Vec<PathBuf> {
+/// The arguments after an `Include` keyword, or `None`. The
+/// keyword is case-insensitive and may be followed by whitespace,
+/// `=`, or both.
+#[cfg(target_os = "linux")]
+fn include_rest(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    if line.len() < 7 || !line[..7].eq_ignore_ascii_case("include") {
+        return None;
+    }
+    let rest = &line[7..];
+    match rest.chars().next()? {
+        ' ' | '\t' | '=' => Some(rest.trim_start_matches([' ', '\t', '='])),
+        _ => None,
+    }
+}
+
+/// Whitespace-separated arguments, double-quoted arguments kept
+/// whole (`\"` and `\\` inside quotes unescape).
+#[cfg(target_os = "linux")]
+fn split_arguments(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                while let Some(c) = chars.next() {
+                    if c == '\\' && matches!(chars.peek(), Some('\\' | '"')) {
+                        cur.push(chars.next().unwrap());
+                    } else if c == '"' {
+                        break;
+                    } else {
+                        cur.push(c);
+                    }
+                }
+            }
+            ' ' | '\t' => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn expand_include(pattern: &str) -> Vec<PathBuf> {
     let p = Path::new(pattern);
     let p = if p.is_absolute() {
         p.to_path_buf()
     } else {
-        from.parent().unwrap_or(Path::new("/")).join(p)
+        Path::new("/etc/ssh").join(p)
     };
     if !pattern.contains(['*', '?']) {
         return vec![p];
@@ -268,6 +349,7 @@ fn expand_include(from: &Path, pattern: &str) -> Vec<PathBuf> {
     hits
 }
 
+#[cfg(target_os = "linux")]
 fn glob_match(pattern: &str, name: &str) -> bool {
     let (p, n) = (pattern.as_bytes(), name.as_bytes());
     let (mut pi, mut ni) = (0usize, 0usize);
@@ -294,29 +376,46 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     pi == p.len()
 }
 
-fn open_ssh_config(path: &Path) -> Option<SshConfigBind> {
-    let file = std::fs::File::open(path).ok()?;
-    use std::os::unix::fs::MetadataExt;
-    let md = file.metadata().ok()?;
-    let uid = libc_getuid();
-    if !md.is_file()
-        || (md.uid() != 0 && md.uid() != uid)
-        || md.mode() & 0o022 != 0
-        || md.size() > SSH_MAX_FILE
-    {
+/// Read a regular file, following symlinks, without ever opening
+/// anything else.
+#[cfg(target_os = "linux")]
+fn read_regular_file(path: &Path) -> Option<String> {
+    if !is_regular_file(path) {
         return None;
     }
-    Some(SshConfigBind {
-        file,
-        dest: path.to_path_buf(),
-    })
+    std::fs::read_to_string(path).ok()
 }
 
-fn libc_getuid() -> u32 {
-    extern "C" {
-        fn getuid() -> u32;
+/// Whether `path` is a regular file, following symlinks.
+#[cfg(target_os = "linux")]
+fn is_regular_file(path: &Path) -> bool {
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if md.file_type().is_symlink() {
+        return std::fs::metadata(path)
+            .map(|m| m.is_file())
+            .unwrap_or(false);
     }
-    unsafe { getuid() }
+    md.is_file()
+}
+
+/// Whether ssh would accept this file as a configuration file:
+/// regular, owned by root or by the user, not writable by group
+/// or others, and not huge. Checked just before the launch, by
+/// path; only root or the user can change such a file, so the
+/// check cannot be raced by another worker.
+#[cfg(target_os = "linux")]
+fn ssh_acceptable(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(md) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !md.is_file() || md.size() > SSH_MAX_FILE || md.mode() & 0o022 != 0 {
+        return false;
+    }
+    let uid = rustix::process::getuid().as_raw();
+    md.uid() == 0 || md.uid() == uid
 }
 
 fn bind(a: &mut Vec<String>, flag: &str, p: &Path) {
@@ -351,7 +450,6 @@ mod tests {
             Path::new("/usr/bin/bwrap"),
             Path::new("/w"),
             ProcessOnlyOptions::default(),
-            &[],
         );
         assert_eq!(
             a,
@@ -397,36 +495,52 @@ mod tests {
             ProcessOnlyOptions {
                 die_with_parent: true,
             },
-            &[],
         );
         assert_eq!(a[1], "--die-with-parent");
         assert_eq!(a[2], "--unshare-user");
     }
 
     #[test]
-    fn process_only_ssh_binds_use_extra_fds_in_order() {
-        let a = process_only_argv(
-            Path::new("bwrap"),
-            Path::new("/w"),
-            ProcessOnlyOptions::default(),
-            &[
-                PathBuf::from("/etc/ssh/ssh_config.d/a.conf"),
-                PathBuf::from("/etc/crypto-policies/b.conf"),
-            ],
-        );
+    fn process_only_probe_compares_pid_namespaces() {
+        let a = process_only_probe_args(Path::new("/usr/bin/bwrap"), "pid:[4026531836]");
         let joined = a.join(" ");
-        assert!(joined.contains("--perms 0444 --ro-bind-data 3 /etc/ssh/ssh_config.d/a.conf"));
-        assert!(joined.contains("--perms 0444 --ro-bind-data 4 /etc/crypto-policies/b.conf"));
-        assert!(joined.find("--ro-bind-data 4").unwrap() < joined.find("--chdir").unwrap());
+        assert!(joined.contains("--unshare-pid --bind / /"));
+        assert!(joined.contains("/proc/self/ns/pid"));
+        assert!(joined.contains("/proc/1/ns/pid"));
+        assert!(joined.ends_with("pid:[4026531836]"));
+        assert!(!joined.contains("--die-with-parent"));
     }
 
     #[test]
-    fn process_only_probe_checks_the_host_pid_is_invisible() {
-        let a = process_only_probe_args(Path::new("/usr/bin/bwrap"), 4242);
-        let joined = a.join(" ");
-        assert!(joined.contains("--unshare-pid --bind / /"));
-        assert!(joined.contains("/proc/4242"));
-        assert!(!joined.contains("--die-with-parent"));
+    fn include_rest_accepts_case_equals_and_whitespace() {
+        assert_eq!(include_rest("Include /a.conf"), Some("/a.conf"));
+        assert_eq!(include_rest("INCLUDE=/a.conf"), Some("/a.conf"));
+        assert_eq!(include_rest("  include  =  /a.conf"), Some("/a.conf"));
+        assert_eq!(include_rest("Include"), None);
+        assert_eq!(include_rest("IncludeX /a.conf"), None);
+        assert_eq!(include_rest("# Include /a.conf"), None);
+        assert_eq!(include_rest("Host *"), None);
+    }
+
+    #[test]
+    fn split_arguments_keeps_quoted_paths_whole() {
+        assert_eq!(
+            split_arguments(r#"/a.conf "/b c.conf" d.conf"#),
+            ["/a.conf", "/b c.conf", "d.conf"]
+        );
+        assert_eq!(split_arguments(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn relative_includes_resolve_under_etc_ssh() {
+        assert_eq!(
+            expand_include("rel.conf"),
+            vec![PathBuf::from("/etc/ssh/rel.conf")]
+        );
+        assert_eq!(
+            expand_include("sub/*.conf"),
+            expand_include("/etc/ssh/sub/*.conf")
+        );
     }
 
     #[test]
@@ -452,8 +566,37 @@ mod tests {
         let mut seen = Vec::new();
         let mut out = Vec::new();
         collect_ssh_includes(&root, 0, &mut seen, &mut out);
-        assert_eq!(out.len(), 1, "only the acceptable file is handed in");
-        assert_eq!(out[0].dest, good);
+        assert_eq!(out, vec![good], "only the acceptable file is handed in");
+    }
+
+    #[test]
+    fn outer_script_inserts_binds_after_the_exe_and_skips_gone_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bwrap = dir.path().join("bwrap");
+        std::fs::write(&fake_bwrap, "#!/bin/sh\nprintf '%s|' \"$@\"\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let present = dir.path().join("present.conf");
+        std::fs::write(&present, "Host *\n").unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(OUTER_SCRIPT)
+            .arg("sh")
+            .arg(&fake_bwrap)
+            .arg("2")
+            .arg(&present)
+            .arg(dir.path().join("gone.conf"))
+            .arg("--unshare-pid")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!(
+                "--perms|0444|--ro-bind-data|3|{}|--unshare-pid|",
+                present.display()
+            )
+        );
     }
 
     #[test]

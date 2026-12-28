@@ -17,7 +17,7 @@ use quark_core::isolation::{Policy, ProcessSpec};
 use quark_core::IsolationMode;
 use quark_isolation::{
     check_process_only, process_only_argv, HostIsolation, ProcessOnlyCheck, ProcessOnlyOptions,
-    ProcessOnlyWrap, ISOLATION_ENV,
+    ISOLATION_ENV,
 };
 
 async fn host() -> Option<HostIsolation> {
@@ -46,16 +46,15 @@ fn spec(cwd: &Path, script: &str) -> ProcessSpec {
 }
 
 fn spawn_wrap(iso: &HostIsolation, s: &ProcessSpec, setsid: bool) -> Child {
-    let wrap: ProcessOnlyWrap = iso
+    let (argv, env) = iso
         .wrap_process_only(s, ProcessOnlyOptions::default())
         .unwrap();
-    let mut cmd = Command::new(&wrap.argv[0]);
-    cmd.args(&wrap.argv[1..])
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
         .current_dir(&s.cwd)
-        .envs(&wrap.env)
+        .envs(&env)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    add_extra_fds(&mut cmd, &wrap.ssh_files);
     if setsid {
         // SAFETY: setsid is a single syscall, safe in pre_exec.
         unsafe {
@@ -71,44 +70,15 @@ fn spawn_wrap(iso: &HostIsolation, s: &ProcessSpec, setsid: bool) -> Child {
 }
 
 fn run(iso: &HostIsolation, s: &ProcessSpec) -> std::process::Output {
-    let wrap: ProcessOnlyWrap = iso
+    let (argv, env) = iso
         .wrap_process_only(s, ProcessOnlyOptions::default())
         .unwrap();
-    let mut cmd = Command::new(&wrap.argv[0]);
-    cmd.args(&wrap.argv[1..])
+    Command::new(&argv[0])
+        .args(&argv[1..])
         .current_dir(&s.cwd)
-        .envs(&wrap.env);
-    add_extra_fds(&mut cmd, &wrap.ssh_files);
-    cmd.output().unwrap()
-}
-
-/// Duplicate `files` to fds 3, 4, … in pre_exec (std has no
-/// extra_fds here), staging via high fds first.
-fn add_extra_fds(cmd: &mut Command, files: &[std::fs::File]) {
-    use std::os::fd::AsRawFd;
-    let raws: Vec<i32> = files.iter().map(|f| f.as_raw_fd()).collect();
-    // SAFETY: dup2 only, before exec.
-    unsafe {
-        cmd.pre_exec(move || {
-            extern "C" {
-                fn dup2(oldfd: i32, newfd: i32) -> i32;
-            }
-            let mut staged = Vec::with_capacity(raws.len());
-            for (i, fd) in raws.iter().enumerate() {
-                let high = 100 + i as i32;
-                if dup2(*fd, high) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                staged.push(high);
-            }
-            for (i, high) in staged.iter().enumerate() {
-                if dup2(*high, 3 + i as i32) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
+        .envs(&env)
+        .output()
+        .unwrap()
 }
 
 fn wait_for(path: &Path, what: &str) {
@@ -249,7 +219,7 @@ fn wrapper_survives_the_thread_that_started_it_without_die_with_parent() {
     let (tx, rx) = std::sync::mpsc::channel::<Child>();
     let dir = tempfile::tempdir().unwrap();
     let ready = dir.path().join("ready");
-    let argv = process_only_argv(&exe, Path::new("/tmp"), ProcessOnlyOptions::default(), &[]);
+    let argv = process_only_argv(&exe, Path::new("/tmp"), ProcessOnlyOptions::default());
     assert!(!argv.contains(&"--die-with-parent".to_string()));
     let ready_in = ready.clone();
     std::thread::spawn(move || {
@@ -495,6 +465,61 @@ else:
         );
         let _ = iso; // host() already gated on the real check
     }
+}
+
+/// The wrapped command line runs through a real tmux server of
+/// its own, on its own socket: workers start that way, and the
+/// command line must be complete in itself.
+#[tokio::test]
+async fn runs_through_a_real_tmux_server() {
+    let Some(iso) = host().await else { return };
+    let Some(tmux) = std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p)
+            .map(|d| d.join("tmux"))
+            .find(|p| p.is_file())
+    }) else {
+        eprintln!("SKIPPED tmux: no tmux on PATH");
+        return;
+    };
+    let wt = scratch();
+    let marker = wt.path().join("ran");
+    let session = format!("quark-isolation-test-{}", std::process::id());
+    let socket = wt.path().join("tmux.sock");
+    let script = format!("touch {marker}; sleep 30", marker = marker.display());
+    let (argv, env) = iso
+        .wrap_process_only(&spec(wt.path(), &script), ProcessOnlyOptions::default())
+        .unwrap();
+    let new = Command::new(&tmux)
+        .args([
+            "-L",
+            socket.to_str().unwrap(),
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "-c",
+            wt.path().to_str().unwrap(),
+            &argv[0],
+        ])
+        .args(&argv[1..])
+        .envs(&env)
+        .status()
+        .unwrap();
+    assert!(new.success(), "tmux new-session failed");
+    // Kill the server by its socket, only this test's server.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ran = false;
+    while Instant::now() < deadline {
+        if marker.exists() {
+            ran = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = Command::new(&tmux)
+        .args(["-L", &socket.to_string_lossy(), "kill-server"])
+        .status();
+    assert!(ran, "wrapped command did not run inside tmux");
 }
 
 #[tokio::test]

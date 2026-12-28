@@ -30,9 +30,9 @@ pub mod policy;
 mod seatbelt;
 
 use std::collections::BTreeMap;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use quark_core::isolation::ProcessSpec;
@@ -56,8 +56,8 @@ pub enum ProcessOnlyCheck {
     SpawnFailed(String),
     /// `bwrap` started and exited non-zero without a verdict.
     BwrapFailed(String),
-    /// It ran, but a host process was still visible in `/proc` inside.
-    HostProcessVisible,
+    /// It ran, but inside was in the host's PID namespace.
+    SamePidNamespace,
     /// It ran, but `/proc` inside was not fresh (no pid 1).
     NoFreshProc,
     /// `env --default-signal` is missing (GNU coreutils 8.31 or
@@ -65,6 +65,11 @@ pub enum ProcessOnlyCheck {
     EnvDefaultSignalMissing,
     /// `ssh -G` works outside but fails inside the wrapper.
     SshConfig(String),
+    /// More ssh files than the outer shell can hand to `bwrap`
+    /// (fds 3 to 9); some would be left as they are.
+    TooManySshFiles(usize),
+    /// A step of the check did not finish in about 10 seconds.
+    TimedOut(String),
 }
 
 impl std::fmt::Display for ProcessOnlyCheck {
@@ -74,9 +79,14 @@ impl std::fmt::Display for ProcessOnlyCheck {
             Self::NotLinux => write!(f, "process-only isolation is Linux only"),
             Self::SpawnFailed(e) => write!(f, "could not start bwrap: {e}"),
             Self::BwrapFailed(e) => write!(f, "bwrap failed: {e}"),
-            Self::HostProcessVisible => {
-                write!(f, "a host process was visible inside the PID namespace")
+            Self::SamePidNamespace => write!(f, "inside was in the host's PID namespace"),
+            Self::TooManySshFiles(n) => {
+                write!(
+                    f,
+                    "{n} ssh files to re-present, more than the 7 descriptors available"
+                )
             }
+            Self::TimedOut(step) => write!(f, "check step timed out after 10 seconds: {step}"),
             Self::NoFreshProc => write!(f, "/proc inside was not fresh (no pid 1)"),
             Self::EnvDefaultSignalMissing => write!(
                 f,
@@ -90,43 +100,28 @@ impl std::fmt::Display for ProcessOnlyCheck {
 impl std::error::Error for ProcessOnlyCheck {}
 
 /// Whether `exe` (usually `bwrap` on `PATH`) really gives a command
-/// its own process list: runs the process-only wrapper around a check
-/// that fails if this process's pid is visible inside, or if `/proc`
-/// is not fresh. A bare "`true` exits 0" is not enough, and neither
-/// is a successful spawn. Also checks `env --default-signal` exists
-/// and, where `ssh` is installed and `ssh -G` works outside, that it
-/// still works inside (with the ssh config binds applied). The
-/// caller decides what a failure means; this only reports it.
+/// its own process list: runs the process-only wrapper around a
+/// check that fails unless the PID namespace inside is new and
+/// `/proc` is fresh for it. A bare "`true` exits 0" is not enough,
+/// and neither is a successful spawn. Also checks `env
+/// --default-signal` exists and, where `ssh` is installed and
+/// `ssh -G` works outside, that it still works inside (with the
+/// ssh binds applied). Each step is limited to about 10 seconds.
+/// The caller decides what a failure means; this only reports it.
 pub async fn check_process_only(exe: &Path) -> Result<(), ProcessOnlyCheck> {
-    check_process_only_for(exe, std::process::id()).await
+    check_process_only_for(exe).await
 }
 
-async fn check_process_only_for(exe: &Path, host_pid: u32) -> Result<(), ProcessOnlyCheck> {
-    if !cfg!(target_os = "linux") {
-        return Err(ProcessOnlyCheck::NotLinux);
-    }
-    // The signal-ignoring start needs GNU coreutils 8.31+; BusyBox
-    // `env` and older coreutils have no --default-signal.
-    let env_ok = Command::new("env")
-        .args(["--default-signal=HUP,TERM,INT,QUIT", "/bin/true"])
+/// One check step, at most 10 seconds, killing what it started.
+async fn run_step(
+    name: &str,
+    mut cmd: tokio::process::Command,
+) -> Result<std::process::Output, ProcessOnlyCheck> {
+    let mut child = cmd
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !env_ok {
-        return Err(ProcessOnlyCheck::EnvDefaultSignalMissing);
-    }
-    let args = bwrap::process_only_probe_args(exe, host_pid);
-    let out = Command::new(&args[0])
-        .args(&args[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .await
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 ProcessOnlyCheck::NoBubblewrap
@@ -134,11 +129,72 @@ async fn check_process_only_for(exe: &Path, host_pid: u32) -> Result<(), Process
                 ProcessOnlyCheck::SpawnFailed(e.to_string())
             }
         })?;
+    use tokio::io::AsyncReadExt;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let status = tokio::select! {
+        s = child.wait() => s.map_err(|e| ProcessOnlyCheck::SpawnFailed(e.to_string()))?,
+        _ = tokio::time::sleep(Duration::from_secs(10)) => {
+            // Kill what was started; a hung step must not linger.
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(ProcessOnlyCheck::TimedOut(name.into()));
+        }
+    };
+    let mut out = Vec::new();
+    if let Some(mut so) = stdout.take() {
+        let _ = so.read_to_end(&mut out).await;
+    }
+    let mut err = Vec::new();
+    if let Some(mut se) = stderr.take() {
+        let _ = se.read_to_end(&mut err).await;
+    }
+    Ok(std::process::Output {
+        status,
+        stdout: out,
+        stderr: err,
+    })
+}
+
+async fn check_process_only_for(exe: &Path) -> Result<(), ProcessOnlyCheck> {
+    if !cfg!(target_os = "linux") {
+        return Err(ProcessOnlyCheck::NotLinux);
+    }
+    let host_ns = std::fs::read_link("/proc/self/ns/pid")
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    // The signal-ignoring start needs GNU coreutils 8.31+; BusyBox
+    // `env` and older coreutils have no --default-signal.
+    let mut env_cmd = Command::new("env");
+    env_cmd.args(["--default-signal=HUP,TERM,INT,QUIT", "/bin/true"]);
+    if !run_step("env --default-signal", env_cmd)
+        .await?
+        .status
+        .success()
+    {
+        return Err(ProcessOnlyCheck::EnvDefaultSignalMissing);
+    }
+    let args = bwrap::process_only_probe_args(exe, &host_ns);
+    let mut probe = Command::new(&args[0]);
+    probe.args(&args[1..]);
+    let out = run_step("pid namespace probe", probe).await?;
     match out.status.code() {
         Some(0) => {}
-        Some(3) => return Err(ProcessOnlyCheck::HostProcessVisible),
+        Some(3) => return Err(ProcessOnlyCheck::SamePidNamespace),
         Some(4) => return Err(ProcessOnlyCheck::NoFreshProc),
-        Some(code) => return Err(ProcessOnlyCheck::BwrapFailed(format!("exit {code}"))),
+        Some(code) => {
+            let first = String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            return Err(ProcessOnlyCheck::BwrapFailed(if first.is_empty() {
+                format!("exit {code}")
+            } else {
+                format!("exit {code}: {first}")
+            }));
+        }
         None => return Err(ProcessOnlyCheck::BwrapFailed("killed by a signal".into())),
     }
     check_ssh_inside(exe).await
@@ -151,72 +207,40 @@ async fn check_ssh_inside(exe: &Path) -> Result<(), ProcessOnlyCheck> {
     let Some(ssh) = find_on_path("ssh") else {
         return Ok(());
     };
-    let outside = Command::new(&ssh)
-        .args(["-G", "example.com"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
-    if !matches!(outside, Ok(s) if s.success()) {
+    let mut outside = Command::new(&ssh);
+    outside.args(["-G", "example.com"]);
+    if !run_step("ssh -G outside", outside).await?.status.success() {
         return Ok(());
     }
-    // The binds hold open files; run the inside half synchronously
-    // with extra fds, keeping the files alive for the call.
-    let exe = exe.to_path_buf();
-    tokio::task::spawn_blocking(move || -> Result<(), ProcessOnlyCheck> {
-        let binds = bwrap::ssh_config_binds();
-        let dests: Vec<PathBuf> = binds.iter().map(|b| b.dest.clone()).collect();
-        let mut argv =
-            bwrap::process_only_argv(&exe, Path::new("/"), ProcessOnlyOptions::default(), &dests);
-        argv.extend(["ssh".into(), "-G".into(), "example.com".into()]);
-        let mut cmd = std::process::Command::new(&argv[0]);
-        cmd.args(&argv[1..])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::process::Stdio::piped());
-        // No extra_fds in this std: duplicate the ssh files to
-        // fds 3, 4, … in pre_exec, staging via high fds first so
-        // two files cannot clobber each other.
-        let raws: Vec<i32> = binds.iter().map(|b| b.file.as_raw_fd()).collect();
-        // SAFETY: dup2 only, before exec.
-        unsafe {
-            use std::os::unix::process::CommandExt;
-            cmd.pre_exec(move || {
-                extern "C" {
-                    fn dup2(oldfd: i32, newfd: i32) -> i32;
-                }
-                let mut staged = Vec::with_capacity(raws.len());
-                for (i, fd) in raws.iter().enumerate() {
-                    let high = 100 + i as i32;
-                    if dup2(*fd, high) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    staged.push(high);
-                }
-                for (i, high) in staged.iter().enumerate() {
-                    if dup2(*high, 3 + i as i32) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-        let out = cmd
-            .output()
-            .map_err(|e| ProcessOnlyCheck::SpawnFailed(e.to_string()))?;
-        if out.status.success() {
-            return Ok(());
-        }
-        let reason = String::from_utf8_lossy(&out.stderr)
-            .lines()
-            .next()
-            .unwrap_or("ssh -G failed inside")
-            .to_string();
-        Err(ProcessOnlyCheck::SshConfig(reason))
-    })
-    .await
-    .unwrap_or_else(|e| Err(ProcessOnlyCheck::BwrapFailed(e.to_string())))
+    let paths = bwrap::ssh_config_paths();
+    if paths.len() > bwrap::MAX_SSH_BINDS {
+        return Err(ProcessOnlyCheck::TooManySshFiles(paths.len()));
+    }
+    let mut inner = bwrap::process_only_argv(exe, Path::new("/"), ProcessOnlyOptions::default());
+    debug_assert_eq!(inner.last().map(String::as_str), Some("--"));
+    inner.pop();
+    let exe_arg = inner.remove(0);
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(bwrap::OUTER_SCRIPT).arg("sh");
+    cmd.arg(exe_arg).arg(paths.len().to_string());
+    for path in &paths {
+        cmd.arg(path);
+    }
+    cmd.args(&inner);
+    cmd.arg("--")
+        .arg("env")
+        .arg("--default-signal=HUP,TERM,INT,QUIT");
+    cmd.arg("ssh").arg("-G").arg("example.com");
+    let out = run_step("ssh -G inside", cmd).await?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let reason = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .next()
+        .unwrap_or("ssh -G failed inside")
+        .to_string();
+    Err(ProcessOnlyCheck::SshConfig(reason))
 }
 
 /// Env var set on every sandboxed process, so a worker can tell it is
@@ -306,9 +330,9 @@ impl HostIsolation {
     /// host has no bubblewrap.
     ///
     /// Signals: `bwrap` has the default handling of HUP/TERM and
-    /// dies on them, taking the agent with it. So the command is
-    /// started as `sh -c 'trap "" HUP TERM INT QUIT; exec "$@"'` around
-    /// `bwrap`, and `env --default-signal=HUP,TERM,INT,QUIT` resets those
+    /// dies on them, taking the agent with it. So the outer `sh`
+    /// installs `trap "" HUP TERM INT QUIT` around `bwrap`, and
+    /// `env --default-signal=HUP,TERM,INT,QUIT` resets those
     /// dispositions for the agent itself. A signal sent only to the
     /// outer pid therefore does *not* reach the agent: the caller
     /// must signal the whole process group (as Quark's stop does),
@@ -317,7 +341,7 @@ impl HostIsolation {
         &self,
         spec: &ProcessSpec,
         opts: ProcessOnlyOptions,
-    ) -> Result<ProcessOnlyWrap> {
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
         if spec.argv.is_empty() {
             return Err(CoreError::Invalid("empty argv".into()));
         }
@@ -331,17 +355,26 @@ impl HostIsolation {
                 "this host has no bubblewrap for process-only isolation".into(),
             ));
         };
-        let binds = bwrap::ssh_config_binds();
-        let dests: Vec<PathBuf> = binds.iter().map(|b| b.dest.clone()).collect();
-        let mut inner = process_only_argv(exe, &spec.cwd, opts, &dests);
+        // The command line is complete in itself: the outer `sh`
+        // opens the ssh files and adds the bwrap arguments, because
+        // workers start through tmux or quark-ptyd, which take a
+        // command line, not descriptors. Owner and mode are
+        // checked here, just before; only root or the user can
+        // change such a file, so another worker cannot race it.
+        let paths = bwrap::ssh_config_paths();
+        let paths: Vec<PathBuf> = paths.into_iter().take(bwrap::MAX_SSH_BINDS).collect();
+        let mut inner = process_only_argv(exe, &spec.cwd, opts);
         debug_assert_eq!(inner.last().map(String::as_str), Some("--"));
         inner.pop(); // the `--` before the agent, re-added below
         let mut argv = vec![
             "sh".to_string(),
             "-c".to_string(),
-            "trap \"\" HUP TERM INT QUIT; exec \"$@\"".to_string(),
+            bwrap::OUTER_SCRIPT.to_string(),
             "sh".to_string(),
+            inner.remove(0),
+            paths.len().to_string(),
         ];
+        argv.extend(paths.iter().map(|p| p.display().to_string()));
         argv.extend(inner);
         argv.extend([
             "--".to_string(),
@@ -351,23 +384,8 @@ impl HostIsolation {
         argv.extend(spec.argv.iter().cloned());
         let mut env = spec.env.clone();
         env.insert(ISOLATION_ENV.into(), "bubblewrap-process-only".into());
-        Ok(ProcessOnlyWrap {
-            argv,
-            env,
-            ssh_files: binds.into_iter().map(|b| b.file).collect(),
-        })
+        Ok((argv, env))
     }
-}
-
-/// A wrapped command from [`HostIsolation::wrap_process_only`].
-/// Run it as `argv` with `env`, passing `ssh_files` as extra fds in
-/// order (fd 3, 4, …) — the `--ro-bind-data` binds in `argv` refer
-/// to them, and the files must stay alive until the child is
-/// spawned.
-pub struct ProcessOnlyWrap {
-    pub argv: Vec<String>,
-    pub env: BTreeMap<String, String>,
-    pub ssh_files: Vec<std::fs::File>,
 }
 
 #[async_trait]
@@ -431,6 +449,7 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn check_reports_a_missing_bwrap_by_name() {
         assert_eq!(
@@ -439,6 +458,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn check_reports_a_bwrap_that_fails() {
         let dir = tempfile::tempdir().unwrap();
@@ -455,11 +475,12 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn check_reports_a_wrapper_that_shows_host_pids() {
         // A fake "bwrap" that runs the command it is given without a
-        // namespace: the host pid stays visible, so the check must
-        // say so instead of trusting a zero exit from `true`.
+        // namespace: the PID namespace inside is the host's, so the
+        // check must say so instead of trusting a zero exit.
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("bwrap");
         std::fs::write(
@@ -473,8 +494,8 @@ mod tests {
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         assert_eq!(
-            check_process_only_for(&fake, std::process::id()).await,
-            Err(ProcessOnlyCheck::HostProcessVisible)
+            check_process_only_for(&fake).await,
+            Err(ProcessOnlyCheck::SamePidNamespace)
         );
     }
 

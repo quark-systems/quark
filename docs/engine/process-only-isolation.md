@@ -39,8 +39,9 @@ sh -c 'trap "" HUP TERM INT QUIT; exec "$@"' sh \
   processes are separated.
 - No `--new-session`: the agent must stay in the wrapper's process
   group, so a group signal reaches it directly (below).
-- Exit code: `bwrap` returns the initial application process's exit
-  status (man `bwrap`, EXIT STATUS), so no translation is needed.
+- Exit status: `bwrap` returns the initial application process's
+  exit status (man `bwrap`, EXIT STATUS); an agent ended by a signal
+  shows as 128 + the signal number, as with a shell.
 
 ### Signals
 
@@ -78,27 +79,34 @@ user or root. Only the files ssh *includes* need the fix:
 `/etc/ssh/ssh_config` (including lines after `Host` and `Match`
 lines — ssh opens Includes after `Host` even when it does not
 match, and following all of them is harmless), through absolute and
-relative paths, globs and symlinks, to a fixed depth of 3. A file
-is handed in only if ssh would accept it outside — a regular file
-owned by root or by the user, not writable by group or others,
-checked on the opened file. The open file is passed to `bwrap` as
-a descriptor and bound over its path with `--perms 0444
---ro-bind-data`: inside it belongs to the user and is read-only,
-with nothing stored on disk. A file that fails the check stays as
-it is, so ssh still refuses it. Never a key, never
-`sshd_config*`, never `~/.ssh`.
+relative paths (relative to `/etc/ssh`, per ssh_config(5)),
+globs and symlinks, to a fixed depth of 3. A file is handed in
+only if ssh would accept it outside — a regular file owned by
+root or by the user, not writable by group or others, checked by
+path just before the launch (only root or the user can change
+such a file). The command line is complete in itself: the outer
+`sh` opens each handed-in file and inserts a `--perms 0444
+--ro-bind-data` argument for it, so inside it belongs to the user
+and is read-only, with nothing stored on disk. A file that fails
+the check, or has gone since, stays as it is (or is skipped), so
+ssh still refuses it — never weaken ssh's checks. Never a key,
+never `sshd_config*`, never `~/.ssh`. At most 7 files fit
+(dash knows only one-digit descriptors); the check says so
+when there are more.
 
-Other owner checks looked for, on this machine (bwrap 0.6.1):
-`git config --global` works inside; `sudo` fails inside for the
-separate reason above (`no_new_privs`), not file ownership;
-coreutils and Python do not check file owners. ssh's client
-configuration was the only one found.
+On this machine (bwrap 0.6.1) I tried: `git config --global`
+works inside; `sudo` fails inside for the separate reason above
+(`no_new_privs`), not file ownership; coreutils and Python do not
+check file owners. ssh's client configuration was the only one
+found. For the trial: every program that expects root as the owner
+of a file sees `nobody` instead.
 
 ## The check
 
 `check_process_only` does not accept "`true` exits 0". It runs the
-wrapper around a check that fails if this process's pid is visible
-in `/proc` inside, or if `/proc` is not fresh (no pid 1). It also
+wrapper around a check that fails unless the PID namespace inside
+is new (its `ns/pid` link differs from the host's, and `/proc/1`
+is in that same namespace). It also
 verifies `env --default-signal` exists, and, where `ssh` is
 installed and `ssh -G` works outside, that it still works inside
 with the ssh binds applied. A missing `bwrap`, a refused namespace
