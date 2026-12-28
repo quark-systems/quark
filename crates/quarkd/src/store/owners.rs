@@ -245,6 +245,7 @@ impl Store {
     /// Owner-change audit rows, for tests only. No route or other code
     /// reads them.
     #[cfg(test)]
+    #[allow(clippy::type_complexity)]
     pub fn owner_audit(
         &self,
         project_id: &str,
