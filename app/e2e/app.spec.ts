@@ -908,12 +908,14 @@ test("PR diff marks the files that conflict with the base branch", async ({ page
 
 test("PR diff: a preview opened before the other version has loaded keeps its image", async ({ page }) => {
   // An image already in memory can load as soon as it is in the page, before React's effects run.
+  // The first img arrives inside the dialog subtree, so no listener is added and its real load measures it.
+  // React then replaces the img directly, and the capture listener swallows that load — so the size shown
+  // must be the one kept with the image. An effect that clears the size on a switch would leave it blank.
   await page.addInitScript(() => {
     const sel = "[data-testid=image-preview-viewport] img";
     new MutationObserver((changes) => {
       for (const n of changes.flatMap((c) => [...c.addedNodes])) {
         if (!(n instanceof HTMLImageElement) || !n.matches(sel)) continue;
-        n.dispatchEvent(new Event("load"));
         n.addEventListener("load", (e) => e.stopImmediatePropagation(), { capture: true });
       }
     }).observe(document, { childList: true, subtree: true });
