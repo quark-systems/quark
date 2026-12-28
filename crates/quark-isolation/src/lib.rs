@@ -581,8 +581,13 @@ mod tests {
             .parse()
             .unwrap();
         // Give the group kill a moment, then confirm it is gone.
+        // A zombie counts as terminated: a PID 1 that does not
+        // reap orphans leaves the entry behind.
         for _ in 0..20 {
-            if !Path::new(&format!("/proc/{sleep_pid}")).exists() {
+            let gone = std::fs::read_to_string(format!("/proc/{sleep_pid}/status"))
+                .map(|s| s.lines().any(|l| l.starts_with("State:\tZ")))
+                .unwrap_or(true);
+            if gone {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;

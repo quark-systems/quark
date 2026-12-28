@@ -351,16 +351,39 @@ fn expand_include(pattern: &str) -> Vec<PathBuf> {
     } else {
         Path::new("/etc/ssh").join(p)
     };
-    if !pattern.contains(['*', '?']) {
-        return vec![p];
+    expand_components(&p)
+}
+
+/// Expand wildcards in every path component, not just the last
+/// (`/etc/ssh/vendors/*/client.conf` is a real shape).
+fn expand_components(path: &Path) -> Vec<PathBuf> {
+    let mut comps: Vec<_> = path.components().collect();
+    let prefix = match comps.first() {
+        Some(std::path::Component::RootDir) => {
+            comps.remove(0);
+            PathBuf::from("/")
+        }
+        _ => PathBuf::new(),
+    };
+    expand_rest(prefix, comps)
+}
+
+fn expand_rest(mut prefix: PathBuf, comps: Vec<std::path::Component<'_>>) -> Vec<PathBuf> {
+    let Some((first, rest)) = comps.split_first() else {
+        return vec![prefix];
+    };
+    let Some(name) = first.as_os_str().to_str() else {
+        return Vec::new();
+    };
+    if !name.contains(['*', '?']) {
+        prefix.push(name);
+        return expand_rest(prefix, rest.to_vec());
     }
-    let Some(dir) = p.parent() else {
-        return Vec::new();
-    };
-    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = std::fs::read_dir(if prefix.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        &prefix
+    }) else {
         return Vec::new();
     };
     let mut hits: Vec<PathBuf> = entries
@@ -373,7 +396,9 @@ fn expand_include(pattern: &str) -> Vec<PathBuf> {
         })
         .collect();
     hits.sort();
-    hits
+    hits.into_iter()
+        .flat_map(|hit| expand_rest(hit, rest.to_vec()))
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -590,6 +615,24 @@ mod tests {
             ["/a.conf", "/b c.conf", "d.conf"]
         );
         assert_eq!(split_arguments(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn wildcards_expand_in_directory_components() {
+        let dir = tempfile::tempdir().unwrap();
+        for vendor in ["a", "b"] {
+            let d = dir.path().join("vendors").join(vendor);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("client.conf"), "Host *\n").unwrap();
+        }
+        let pattern = format!("{}/vendors/*/client.conf", dir.path().display());
+        assert_eq!(
+            expand_include(&pattern),
+            vec![
+                dir.path().join("vendors/a/client.conf"),
+                dir.path().join("vendors/b/client.conf"),
+            ]
+        );
     }
 
     #[test]
