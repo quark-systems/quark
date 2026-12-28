@@ -284,13 +284,9 @@ fn refused(e: Refused) -> ApiError {
     }
 }
 
-fn cloud_unavailable(e: anyhow::Error) -> ApiError {
+pub(super) fn cloud_unavailable(e: anyhow::Error, message: &str) -> ApiError {
     tracing::warn!(error = %format!("{e:#}"), "Quark Cloud didn't remove the secret");
-    ApiError::new(
-        StatusCode::BAD_GATEWAY,
-        "unavailable",
-        "Quark Cloud didn't remove the secret; try again",
-    )
+    ApiError::new(StatusCode::BAD_GATEWAY, "unavailable", message)
 }
 
 /// Keep `input` as the Project's secret `id` (a new one when `old` is
@@ -308,7 +304,9 @@ async fn save(
     if let Some(cloud) = ps::cloud() {
         // Moving to the worker: off the edge first, so its value stops going out.
         if old.as_ref().is_some_and(|o| o.mode == "edge") && input.mode == "value" {
-            cloud.remove(project, id).await.map_err(cloud_unavailable)?;
+            cloud.remove(project, id).await.map_err(|e| {
+                cloud_unavailable(e, "Quark Cloud didn't remove the secret; try again")
+            })?;
         }
         let mut body = serde_json::json!({
             "mode": input.mode, "hosts": input.hosts, "header": input.header, "prefix": input.prefix,
@@ -516,7 +514,10 @@ pub async fn remove_secret(
             audit
                 .record_failed(&state, "project_secret", secret.clone(), Some(id.clone()))
                 .await;
-            return Err(cloud_unavailable(e));
+            return Err(cloud_unavailable(
+                e,
+                "Quark Cloud didn't remove the secret; try again",
+            ));
         }
     }
     if old.mode == "value" {
