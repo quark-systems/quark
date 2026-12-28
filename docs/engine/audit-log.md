@@ -4,7 +4,7 @@
 `crates/quarkd/src/api/audit.rs` (`AuditCall`, for the API). One table,
 `audit_log` in `quark.db`, migration `0093_audit_log`; sign-ins and
 refused attempts add `count` and the `audit_last_seen` table in
-migration `0094_audit_signin`. Nothing reads it yet: no route, no event, no export, no
+migration `0095_audit_signin`. Nothing reads it yet: no route, no event, no export, no
 log line, no telemetry. The writer writes only; reading comes once who
 may read it is decided.
 
