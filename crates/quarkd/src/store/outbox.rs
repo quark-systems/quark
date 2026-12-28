@@ -349,16 +349,23 @@ pub(crate) fn claim_logged_message(
     }) else {
         return Ok(Logged::Unknown);
     };
-    // Delivered: nothing types it in again, so what it held can go.
-    tx.execute(
-        "UPDATE coordinator_outbox SET seen = 1, text = ?2 WHERE id = ?1",
-        params![m.id, quark_redact::redact_prose(&m.text)],
-    )?;
+    mark_seen(tx, &m.id)?;
     Ok(if m.entry_id.is_some() {
         Logged::Duplicate
     } else {
         Logged::Record(m)
     })
+}
+
+/// Marks a message as read back from the harness's log. Delivered: nothing
+/// types it in again, so what it held can go.
+pub(crate) fn mark_seen(tx: &Transaction, id: &str) -> Result<()> {
+    let m = get(tx, id)?;
+    tx.execute(
+        "UPDATE coordinator_outbox SET seen = 1, text = ?2 WHERE id = ?1",
+        params![id, quark_redact::redact_prose(&m.text)],
+    )?;
+    Ok(())
 }
 
 /// Records a harness entry as the daemon's message `m`.

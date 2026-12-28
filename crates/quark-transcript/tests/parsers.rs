@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use quark_transcript::{
-    locate, read_from, SessionFormat, SessionRoots, ToolKind, TranscriptEntry, TranscriptRole,
+    codex_one_offs, is_codex_one_off, locate, read_from, SessionFormat, SessionRoots, ToolKind,
+    TranscriptEntry, TranscriptRole,
 };
 
 use TranscriptRole::{Assistant, Thinking, ToolCall, ToolResult, User};
@@ -281,6 +282,61 @@ fn locates_each_harness_log_by_working_directory() {
     let newest = kiro("aa", "sess_new", "/work/fix-42");
     kiro("cli", "sess_legacy", "/work/fix-42");
     assert_eq!(locate(SessionFormat::Kiro, cwd, &roots), Some(newest));
+}
+
+#[test]
+fn a_codex_session_is_followed_past_one_off_runs_in_its_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = Path::new("/work/coordinator");
+    let roots = SessionRoots {
+        codex: vec![home.path().join(".codex")],
+        ..SessionRoots::default()
+    };
+    let rollout = |day: &str, id: &str, source: &str| {
+        let dir = home.path().join(".codex/sessions").join(day);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join(format!(
+            "rollout-{}T10-00-00-{id}.jsonl",
+            day.replace('/', "-")
+        ));
+        std::fs::write(
+            &log,
+            format!(
+                r#"{{"timestamp":"t","type":"session_meta","payload":{{"id":"{id}","cwd":"/work/coordinator","source":{source}}}}}
+"#
+            ),
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        log
+    };
+
+    let session = rollout("2026/11/15", "a", r#""cli""#);
+    // Far more days of one-off runs than the session's own day is behind.
+    let runs: Vec<_> = (1..=28)
+        .map(|d| rollout(&format!("2026/12/{d:02}"), "b", r#""exec""#))
+        .collect();
+    let agent = rollout(
+        "2026/12/29",
+        "c",
+        r#"{"subagent":{"thread_spawn":{"depth":1}}}"#,
+    );
+    assert_eq!(
+        locate(SessionFormat::Codex, cwd, &roots),
+        Some(session.clone())
+    );
+    assert!(is_codex_one_off(&runs[0]) && is_codex_one_off(&agent));
+    assert!(!is_codex_one_off(&session));
+    assert_eq!(codex_one_offs(cwd, &roots).len(), 29);
+    assert!(codex_one_offs(Path::new("/elsewhere"), &roots).is_empty());
+
+    // Of two sessions held there, the one written last is followed.
+    let newer = rollout("2026/12/30", "d", r#""cli""#);
+    assert_eq!(locate(SessionFormat::Codex, cwd, &roots), Some(newer));
+    let mut line = std::fs::read(&session).unwrap();
+    line.extend_from_slice(b"{}\n");
+    std::fs::write(&session, line).unwrap();
+    assert_eq!(locate(SessionFormat::Codex, cwd, &roots), Some(session));
 }
 
 #[test]

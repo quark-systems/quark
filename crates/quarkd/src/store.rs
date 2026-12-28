@@ -1925,6 +1925,80 @@ impl Store {
         })
     }
 
+    /// Those of `entries`, a session log read from its start, that `source`
+    /// has not recorded, after taking out what it recorded from `strays`:
+    /// entries of logs that were never its conversation. An entry is known
+    /// by its role and the time the harness gave it, and the log was read up
+    /// to the last known one: what is missing before that was pruned, or left
+    /// out by the version that read it. A message the daemon typed in was
+    /// recorded at its own time, so it is known by its text near then.
+    /// Also whether anything of this log was recorded before.
+    pub fn unrecorded_transcript(
+        &self,
+        source: &TranscriptSource,
+        entries: &[TranscriptEntry],
+        strays: &[TranscriptEntry],
+    ) -> Result<(Vec<TranscriptEntry>, bool)> {
+        /// Longest between typing a message in and the harness logging it.
+        const TYPED_WITHIN: time::Duration = time::Duration::minutes(10);
+        type Key = (u8, time::OffsetDateTime);
+        fn key(e: &TranscriptEntry) -> Option<Key> {
+            use time::format_description::well_known::Rfc3339;
+            let ts = time::OffsetDateTime::parse(e.ts.as_deref()?, &Rfc3339).ok()?;
+            Some((e.role as u8, ts))
+        }
+        let stray: HashSet<Key> = strays.iter().filter_map(key).collect();
+        let mut known: HashSet<Key> = HashSet::new();
+        let mut typed: Vec<(time::OffsetDateTime, String, String)> = Vec::new();
+        let mut gone: Vec<i64> = Vec::new();
+        for item in self.transcript(source, Some(0), u32::MAX)? {
+            let Some(k) = key(&item.entry) else { continue };
+            if let Some(id) = item.message_id {
+                typed.push((k.1, item.entry.text.trim().to_string(), id));
+            } else if stray.contains(&k) {
+                gone.push(item.id);
+            } else {
+                known.insert(k);
+            }
+        }
+        let read = entries
+            .iter()
+            .rposition(|e| key(e).is_some_and(|k| known.contains(&k)))
+            .map_or(0, |last| last + 1);
+        let mut seen: Vec<String> = Vec::new();
+        let fresh = entries[read..]
+            .iter()
+            .filter(|e| {
+                let Some(k) = key(e) else { return true };
+                if e.role != quark_systems::TranscriptRole::User {
+                    return true;
+                }
+                let text = quark_redact::redact_prose(e.text.trim());
+                let at = typed.iter().position(|(ts, said, _)| {
+                    (*ts - k.1).abs() <= TYPED_WITHIN && quark_redact::redact_prose(said) == text
+                });
+                match at {
+                    Some(i) => {
+                        seen.push(typed.swap_remove(i).2);
+                        false
+                    }
+                    None => true,
+                }
+            })
+            .cloned()
+            .collect();
+        self.write(|tx, _| {
+            for seq in &gone {
+                tx.execute("DELETE FROM events WHERE seq = ?1", [seq])?;
+            }
+            for id in &seen {
+                outbox::mark_seen(tx, id)?;
+            }
+            Ok(())
+        })?;
+        Ok((fresh, read > 0))
+    }
+
     /// Appends one event per entry read from `path` and moves the source's
     /// cursor to `next_offset`, atomically, so a restart neither repeats nor
     /// skips an entry.

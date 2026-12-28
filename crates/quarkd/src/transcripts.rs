@@ -27,7 +27,10 @@ use std::time::{Duration, Instant, SystemTime};
 use quark_dispatch::local::bob::{BobCursor, TaskMessage};
 use quark_systems::{TranscriptEntry, TranscriptRole};
 use quark_transcript::opencode;
-use quark_transcript::{locate_since, read_from, ApiError, RateLimit, SessionFormat, SessionRoots};
+use quark_transcript::{
+    codex_one_offs, is_codex_one_off, locate_since, read_from, ApiError, RateLimit, SessionFormat,
+    SessionRoots,
+};
 
 use crate::store::{Store, TranscriptSource};
 
@@ -405,7 +408,15 @@ impl TranscriptTap {
             Some((p, offset)) if *p == path_str => *offset,
             _ => 0,
         };
-        let batch = match read_from(&path, offset, format) {
+        let from = cursor
+            .as_ref()
+            .map(|(p, _)| p.as_str())
+            .filter(|p| !p.is_empty() && *p != path_str);
+        let read = match from {
+            Some(_) => read_whole(&path, format),
+            None => read_from(&path, offset, format),
+        };
+        let batch = match read {
             Ok(b) => b,
             Err(e) => {
                 // The log moved or vanished: look again next tick.
@@ -413,7 +424,58 @@ impl TranscriptTap {
                 return Err(anyhow::anyhow!("reading {}: {e}", path.display()));
             }
         };
-        self.apply(project_id, &source, &path, cursor.as_ref(), batch)
+        match from {
+            Some(from) => self.switch(project_id, &source, cwd, Path::new(from), &path, batch),
+            None => self.apply(project_id, &source, &path, cursor.as_ref(), batch),
+        }
+    }
+
+    /// Goes on in the log `path`, read whole as `batch`, after reading
+    /// `from`. It may be one read before (Quark once took its own `codex
+    /// exec` runs for the coordinator's conversation), so only what is not
+    /// recorded yet is appended, and what such runs left is taken out.
+    fn switch(
+        &self,
+        project_id: &str,
+        source: &TranscriptSource,
+        cwd: &Path,
+        from: &Path,
+        path: &Path,
+        mut batch: quark_transcript::ReadBatch,
+    ) -> anyhow::Result<Polled> {
+        let mut strays = Vec::new();
+        if is_codex_one_off(from) {
+            let roots = roots_with_accounts(&self.store, &self.roots);
+            for log in codex_one_offs(cwd, &roots) {
+                match read_whole(&log, SessionFormat::Codex) {
+                    Ok(b) => strays.extend(b.entries.into_iter().map(|(_, e)| e)),
+                    Err(e) => {
+                        tracing::warn!(path = %log.display(), error = %e, "could not read a one-off Codex run")
+                    }
+                }
+            }
+        }
+        let entries: Vec<_> = batch.entries.iter().map(|(_, e)| e.clone()).collect();
+        let (fresh, read_before) = self
+            .store
+            .unrecorded_transcript(source, &entries, &strays)?;
+        // A limit or error this log ended on when it was read before was
+        // acted on then. In a log never read, or gone on since, it is news.
+        if read_before && fresh.is_empty() {
+            if let Some(read_at) = self.store.transcript_read_at(source)? {
+                let new = |ts: &Option<String>| {
+                    ts.as_deref()
+                        .and_then(parse_rfc3339)
+                        .is_none_or(|ts| ts > read_at)
+                };
+                batch.rate_limit = batch.rate_limit.take().filter(|l| new(&l.ts));
+                batch.api_error = batch.api_error.take().filter(|e| new(&e.ts));
+                batch.auth_error = batch.auth_error.take().filter(|e| new(&e.ts));
+            }
+        }
+        batch.entries = fresh.into_iter().map(|e| (0, e)).collect();
+        batch.agent_wrote &= !batch.entries.is_empty();
+        self.apply(project_id, source, path, None, batch)
     }
 
     /// [`TranscriptTap::poll`] for a worker on a worker host: its log is
@@ -589,6 +651,28 @@ impl TranscriptTap {
             .insert(source.clone(), (Instant::now(), found.clone()));
         found
     }
+}
+
+/// Every complete line of the log at `path`, in one batch.
+fn read_whole(path: &Path, format: SessionFormat) -> std::io::Result<quark_transcript::ReadBatch> {
+    let mut all = read_from(path, 0, format)?;
+    loop {
+        let next = read_from(path, all.next_offset, format)?;
+        if next.next_offset == all.next_offset {
+            return Ok(all);
+        }
+        all.entries.extend(next.entries);
+        all.next_offset = next.next_offset;
+        all.malformed += next.malformed;
+        all.agent_wrote |= next.agent_wrote;
+        all.rate_limit = next.rate_limit;
+        all.api_error = next.api_error;
+        all.auth_error = next.auth_error;
+    }
+}
+
+fn parse_rfc3339(ts: &str) -> Option<time::OffsetDateTime> {
+    time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339).ok()
 }
 
 /// Epoch milliseconds as an RFC 3339 UTC time.

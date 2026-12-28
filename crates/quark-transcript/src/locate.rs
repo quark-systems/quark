@@ -16,8 +16,8 @@ use std::time::SystemTime;
 
 use crate::SessionFormat;
 
-/// How many dated Codex day directories to scan, newest first.
-const CODEX_DAYS_SCANNED: usize = 14;
+/// How many Codex rollouts are opened to find one, last written first.
+const CODEX_ROLLOUTS_READ: usize = 1000;
 
 /// Where each harness keeps its state. Several roots per harness allow one
 /// config directory per account.
@@ -171,48 +171,79 @@ fn newest_jsonl(dir: &Path) -> Option<PathBuf> {
         .max_by_key(|p| modified(p))
 }
 
-/// Codex shards rollouts by date, so the newest day directories are scanned
-/// first and each rollout's `session_meta` line names its working directory.
+/// The newest rollout of a session a person or Quark holds in `cwd`. Codex
+/// shards rollouts by the day the session started, and a resumed session goes
+/// on in its old file, so every day is looked at and the last written comes
+/// first; each rollout's `session_meta` line names its working directory.
+/// One-off runs ([`one_off`]) are passed over: Quark's own (the memory
+/// curator, side chats) start in the coordinator's directory.
 fn codex_rollout(sessions: &Path, cwd: &Path) -> Option<PathBuf> {
-    let mut days = Vec::new();
+    let want = cwd.to_string_lossy();
+    codex_rollouts(sessions)
+        .into_iter()
+        .take(CODEX_ROLLOUTS_READ)
+        .find(|path| {
+            codex_meta(path).is_some_and(|m| codex_cwd(&m) == Some(want.as_ref()) && !one_off(&m))
+        })
+}
+
+/// Every rollout under `sessions`, last written first.
+fn codex_rollouts(sessions: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
     for year in sorted_dirs_desc(sessions) {
         for month in sorted_dirs_desc(&year) {
             for day in sorted_dirs_desc(&month) {
-                days.push(day);
-                if days.len() == CODEX_DAYS_SCANNED {
-                    break;
-                }
+                let Ok(entries) = fs::read_dir(&day) else {
+                    continue;
+                };
+                found.extend(
+                    entries
+                        .filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| {
+                            p.extension().is_some_and(|x| x == "jsonl")
+                                && p.file_name()
+                                    .is_some_and(|n| n.to_string_lossy().starts_with("rollout-"))
+                        })
+                        .map(|p| (modified(&p), p)),
+                );
             }
-            if days.len() == CODEX_DAYS_SCANNED {
-                break;
-            }
-        }
-        if days.len() == CODEX_DAYS_SCANNED {
-            break;
         }
     }
-    let want = cwd.to_string_lossy();
-    for day in days {
-        let Ok(entries) = fs::read_dir(&day) else {
-            continue;
-        };
-        let mut files: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.extension().is_some_and(|x| x == "jsonl")
-                    && p.file_name()
-                        .is_some_and(|n| n.to_string_lossy().starts_with("rollout-"))
+    // Names start with the session's start time, which settles a tie.
+    found.sort_by(|a, b| b.cmp(a));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+/// The rollouts of one-off Codex runs in `cwd` ([`is_codex_one_off`]), last
+/// written first.
+pub fn codex_one_offs(cwd: &Path, roots: &SessionRoots) -> Vec<PathBuf> {
+    let real = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let wanted = [cwd.to_string_lossy(), real.to_string_lossy()];
+    roots
+        .codex
+        .iter()
+        .flat_map(|root| codex_rollouts(&root.join("sessions")))
+        .take(CODEX_ROLLOUTS_READ)
+        .filter(|path| {
+            codex_meta(path).is_some_and(|m| {
+                one_off(&m) && codex_cwd(&m).is_some_and(|c| wanted.iter().any(|w| w == c))
             })
-            .collect();
-        // Names start with the session's start time, so newest sorts last.
-        files.sort();
-        for path in files.into_iter().rev() {
-            if codex_cwd(&path).as_deref() == Some(want.as_ref()) {
-                return Some(path);
-            }
-        }
-    }
-    None
+        })
+        .collect()
+}
+
+/// Whether `path` is the rollout of a one-off Codex run: `codex exec`, or an
+/// agent another session started. Neither is a conversation Quark follows.
+pub fn is_codex_one_off(path: &Path) -> bool {
+    codex_meta(path).is_some_and(|m| one_off(&m))
+}
+
+/// `source` is `"cli"` for the terminal app, `"exec"` for `codex exec`, and
+/// an object (`{"subagent": …}`) for an agent a session started. Rollouts
+/// from before it was recorded have none.
+fn one_off(meta: &serde_json::Value) -> bool {
+    meta.get("source")
+        .is_some_and(|s| s.is_object() || s == "exec")
 }
 
 /// Kiro keeps one directory per session, `<workspace hash>/sess_<id>/`,
@@ -260,16 +291,21 @@ fn kiro_workspaces(sess: &Path) -> Vec<String> {
         .collect()
 }
 
-fn codex_cwd(path: &Path) -> Option<String> {
+/// The payload of a rollout's first line, its `session_meta`.
+fn codex_meta(path: &Path) -> Option<serde_json::Value> {
     let mut line = String::new();
     BufReader::new(File::open(path).ok()?)
         .read_line(&mut line)
         .ok()?;
-    let v: serde_json::Value = serde_json::from_str(&line).ok()?;
+    let mut v: serde_json::Value = serde_json::from_str(&line).ok()?;
     if v.get("type")?.as_str()? != "session_meta" {
         return None;
     }
-    Some(v.get("payload")?.get("cwd")?.as_str()?.to_string())
+    Some(v.get_mut("payload")?.take())
+}
+
+fn codex_cwd(meta: &serde_json::Value) -> Option<&str> {
+    meta.get("cwd")?.as_str()
 }
 
 fn sorted_dirs_desc(dir: &Path) -> Vec<PathBuf> {
