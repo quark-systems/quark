@@ -100,19 +100,6 @@ impl Store {
         self.write(|tx, _| put_project_secret_tx(tx, row))
     }
 
-    /// Adds or replaces a secret's record and its audit record in one
-    /// transaction.
-    pub fn put_project_secret_with_audit(
-        &self,
-        row: &ProjectSecretRow,
-        audit: &super::SecretChangeRecord,
-    ) -> Result<()> {
-        self.write(|tx, _| {
-            put_project_secret_tx(tx, row)?;
-            audit.insert(tx)
-        })
-    }
-
     /// Adds or replaces a secret's record, keeping the `last_used` the
     /// database holds now. For an edit without a new value: a worker may
     /// have received the secret while the edit was in flight, and the
@@ -120,19 +107,6 @@ impl Store {
     /// write, so nothing can slip between the read and the write.
     pub fn put_project_secret_keep_last_used(&self, row: &ProjectSecretRow) -> Result<()> {
         self.write(|tx, _| put_project_secret_keep_last_used_tx(tx, row))
-    }
-
-    /// As [`Self::put_project_secret_keep_last_used`], with the audit
-    /// record in the same transaction.
-    pub fn put_project_secret_keep_last_used_with_audit(
-        &self,
-        row: &ProjectSecretRow,
-        audit: &super::SecretChangeRecord,
-    ) -> Result<()> {
-        self.write(|tx, _| {
-            put_project_secret_keep_last_used_tx(tx, row)?;
-            audit.insert(tx)
-        })
     }
 
     /// Stamps `when` (RFC 3339) as the last time each of `ids` was given
@@ -161,20 +135,6 @@ impl Store {
 
     pub fn delete_project_secret(&self, project_id: &str, id: &str) -> Result<()> {
         self.write(|tx, _| delete_project_secret_tx(tx, project_id, id))
-    }
-
-    /// Deletes a secret's record and writes its audit record in one
-    /// transaction.
-    pub fn delete_project_secret_with_audit(
-        &self,
-        project_id: &str,
-        id: &str,
-        audit: &super::SecretChangeRecord,
-    ) -> Result<()> {
-        self.write(|tx, _| {
-            delete_project_secret_tx(tx, project_id, id)?;
-            audit.insert(tx)
-        })
     }
 }
 

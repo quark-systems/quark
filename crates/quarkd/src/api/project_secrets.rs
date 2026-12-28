@@ -301,7 +301,7 @@ async fn save(
     id: &str,
     input: SetProjectSecret,
     old: Option<ProjectSecretRow>,
-    audit: Option<crate::store::SecretChangeRecord>,
+    audit: Option<super::secret_audit::AuditCall>,
 ) -> Result<ProjectSecret, ApiError> {
     let credentials = state.accounts.credentials();
     let service = ps::service(project, id);
@@ -348,6 +348,7 @@ async fn save(
         (None, Some(o)) => (o.set_at.clone(), o.last_used.clone()),
         (None, None) => (crate::now_rfc3339(), None),
     };
+    let hosts_changed = old.as_ref().is_some_and(|o| input.hosts != o.hosts);
     let row = ProjectSecretRow {
         id: id.to_string(),
         project_id: project.to_string(),
@@ -365,19 +366,33 @@ async fn save(
     let replacing = input.value.is_some();
     if replacing {
         // A new value: its stamp starts empty (see above).
-        db(state, move |s| match &audit {
-            Some(a) => s.put_project_secret_with_audit(&kept, a),
-            None => s.put_project_secret(&kept),
-        })
-        .await?;
+        db(state, move |s| s.put_project_secret(&kept)).await?;
     } else {
         // No new value: keep whatever stamp the database holds now, in
         // case a worker received the secret while this edit ran.
-        db(state, move |s| match &audit {
-            Some(a) => s.put_project_secret_keep_last_used_with_audit(&kept, a),
-            None => s.put_project_secret_keep_last_used(&kept),
-        })
-        .await?;
+        db(state, move |s| s.put_project_secret_keep_last_used(&kept)).await?;
+    }
+    // Record after the metadata is committed: the value has already
+    // been written to the external store or the cloud, so an audit
+    // failure must not roll the metadata back or report failure.
+    if let Some(audit) = audit {
+        let action = match (&old, &input.value) {
+            (None, _) => "created",
+            (Some(_), Some(_)) => "replaced",
+            (Some(_), None) if hosts_changed => "hosts_changed",
+            (Some(_), None) => "changed",
+        };
+        audit
+            .record_after(
+                state,
+                audit.record(
+                    "project_secret",
+                    action,
+                    id.to_string(),
+                    Some(project.to_string()),
+                ),
+            )
+            .await;
     }
     if row.mode == "edge" {
         ps::ensure_host(project);
@@ -420,14 +435,8 @@ pub async fn add_secret(
     let (rules, edge) = rules().await?;
     let input = checked(input, &rules, edge, None, &others)?;
     let secret_id = ps::new_id();
-    let record = audit.record(
-        "project_secret",
-        "created",
-        secret_id.clone(),
-        Some(id.clone()),
-    );
     Ok(Json(
-        save(&state, &id, &secret_id, input, None, Some(record)).await?,
+        save(&state, &id, &secret_id, input, None, Some(audit)).await?,
     ))
 }
 
@@ -468,20 +477,8 @@ pub async fn change_secret(
     let old = old.ok_or_else(ApiError::not_found)?;
     let (rules, edge) = rules().await?;
     let input = checked(input, &rules, edge, Some(&old), &others)?;
-    // A new value replaces the secret. Without one, only its settings
-    // change: `hosts_changed` when where it may be sent changes, else
-    // `changed` (which hosts it may go to decides where the secret can
-    // go, so it is worth its own action).
-    let action = if input.value.is_some() {
-        "replaced"
-    } else if input.hosts != old.hosts {
-        "hosts_changed"
-    } else {
-        "changed"
-    };
-    let record = audit.record("project_secret", action, secret.clone(), Some(id.clone()));
     Ok(Json(
-        save(&state, &id, &secret, input, Some(old), Some(record)).await?,
+        save(&state, &id, &secret, input, Some(old), Some(audit)).await?,
     ))
 }
 
@@ -536,23 +533,21 @@ pub async fn remove_secret(
             return Err(store_failed(e));
         }
     }
-    let record = audit.record(
-        "project_secret",
-        "deleted",
-        secret.clone(),
-        Some(id.clone()),
-    );
     let (pid, sid) = (id.clone(), secret.clone());
-    let deleted = db(&state, move |s| {
-        s.delete_project_secret_with_audit(&pid, &sid, &record)
-    })
-    .await;
-    if let Err(e) = deleted {
-        audit
-            .record_failed(&state, "project_secret", secret.clone(), Some(id.clone()))
-            .await;
-        return Err(e);
-    }
+    db(&state, move |s| s.delete_project_secret(&pid, &sid)).await?;
+    // The value is already gone; record after the metadata commit,
+    // so an audit failure cannot roll the removal back.
+    audit
+        .record_after(
+            &state,
+            audit.record(
+                "project_secret",
+                "deleted",
+                secret.clone(),
+                Some(id.clone()),
+            ),
+        )
+        .await;
     tracing::info!(project = %id, %secret, "removed a project secret");
     Ok(StatusCode::NO_CONTENT)
 }

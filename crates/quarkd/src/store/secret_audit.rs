@@ -30,7 +30,7 @@ pub struct SecretChangeRecord {
 }
 
 impl SecretChangeRecord {
-    pub(crate) fn insert(&self, tx: &Transaction) -> Result<()> {
+    fn insert(&self, tx: &Transaction) -> Result<()> {
         tx.execute(
             "INSERT INTO secret_audit \
              (ts, project_id, kind, action, secret_name, person_known, \
