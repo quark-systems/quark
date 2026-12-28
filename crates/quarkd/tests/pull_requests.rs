@@ -2072,6 +2072,24 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
              DROP TABLE pr_rebases;
              DROP TABLE secret_audit;
              DROP TABLE audit_log;
+             DROP TABLE project_owner_audit;
+             -- 0094 adds columns to these pre-83 tables: recreate them
+             -- in their old shape so the upgrade runs again.
+             DROP TABLE project_owners;
+             CREATE TABLE project_owners (
+                 project_id  TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+                 user_id     TEXT NOT NULL,
+                 name        TEXT NOT NULL,
+                 email       TEXT NOT NULL,
+                 github      TEXT NOT NULL,
+                 updated_at  TEXT NOT NULL
+             );
+             DROP TABLE account_owners;
+             CREATE TABLE account_owners (
+                 account_id  TEXT PRIMARY KEY,
+                 user_id     TEXT NOT NULL,
+                 name        TEXT NOT NULL
+             );
              PRAGMA user_version = 83;",
         )
         .unwrap();
