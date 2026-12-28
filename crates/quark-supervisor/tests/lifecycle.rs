@@ -243,6 +243,160 @@ async fn lost_sessions_resume_their_conversation() {
     assert!(!received(&env, "t1", &new.id).contains(&"Fix the parser.".to_string()));
 }
 
+/// A worker that dies with one message read and one never read: a
+/// resumed recovery gets only the unread one, a fresh recovery gets
+/// both, in order. The first supervisor is dropped, as in
+/// `lost_sessions_resume_their_conversation`, so recovery relaunches
+/// the worker without a steer that would kill the new one too.
+async fn died_with_read_and_unread(env: &Env) -> (ProjectId, TaskId) {
+    let (p, t) = ids("t1");
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "read me").await.unwrap();
+    eventually("the first message", async || {
+        received(env, "t1", &first.id).contains(&"read me".to_string())
+    })
+    .await;
+    // The worker starts a turn on it: read, but not answered.
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: first.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "busy".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    let read = w.steers.iter().find(|s| s.text == "read me").unwrap();
+    assert_eq!(read.status(), SteerStatus::Read);
+    // Delivered, but no turn starts on it.
+    sup.steer(&p, &t, "never read me").await.unwrap();
+    eventually("the second message", async || {
+        received(env, "t1", &first.id).contains(&"never read me".to_string())
+    })
+    .await;
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    let unread = w.steers.iter().find(|s| s.text == "never read me").unwrap();
+    assert_eq!(unread.status(), SteerStatus::Delivered);
+    (p, t)
+}
+
+#[tokio::test]
+async fn recovery_resuming_hands_over_only_the_unread_message() {
+    let env = Env::new();
+    let (p, t) = died_with_read_and_unread(&env).await;
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_conversations(Arc::new(Logged));
+    sup.recover().await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().recovered, 1);
+    let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(new.cause, Cause::Recover);
+    eventually("the resumed worker", async || {
+        let got = received(&env, "t1", &new.id);
+        got.contains(&"args: --continue".to_string())
+            && got.contains(&"- never read me".to_string())
+    })
+    .await;
+    let got = received(&env, "t1", &new.id);
+    assert!(
+        !got.contains(&"- read me".to_string()),
+        "a resumed session already has it: {got:?}"
+    );
+}
+
+#[tokio::test]
+async fn recovery_fresh_hands_over_read_and_unread_in_order() {
+    let env = Env::new();
+    let (p, t) = died_with_read_and_unread(&env).await;
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    sup.recover().await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().recovered, 1);
+    let new = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(new.cause, Cause::Recover);
+    eventually("the fresh worker", async || {
+        let got = received(&env, "t1", &new.id);
+        got.contains(&"- read me".to_string()) && got.contains(&"- never read me".to_string())
+    })
+    .await;
+    let got = received(&env, "t1", &new.id);
+    assert!(
+        got.iter().position(|l| l == "- read me").unwrap()
+            < got.iter().position(|l| l == "- never read me").unwrap(),
+        "oldest first: {got:?}"
+    );
+    assert!(got.contains(&"Fix the parser.".to_string()));
+}
+
+/// A replacement worker that reports `done` as soon as it starts must
+/// answer a handed-over message and stay answered: the delivery is
+/// recorded before the brief is typed, so the early report cannot be
+/// undone by a delivery recorded after it. A concurrent tick polls the
+/// status file while `type_brief` waits for the agent to be ready.
+#[tokio::test]
+async fn a_replacement_that_reports_done_at_once_stays_answered() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = Arc::new(env.supervisor(pty.clone()).await);
+    let (p, t) = ids("t1");
+    let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "fix it").await.unwrap();
+    eventually("the message to reach the first worker", async || {
+        received(&env, "t1", &first.id).contains(&"fix it".to_string())
+    })
+    .await;
+
+    // The replacement prints its idle pattern and reports done at
+    // once, before its brief is typed.
+    let mut env = env;
+    paste_agent(
+        &mut env,
+        r#"#!/bin/sh
+dir=$(dirname "$QUARK_STATUS_FILE")
+echo "ready for work"
+echo "done: finished" >> "$QUARK_STATUS_FILE"
+while IFS= read -r line; do
+  clean=$(printf '%s' "$line" | tr -d '\033\r' | sed 's/\[20[01]~//g')
+  printf '%s\n' "$clean" >> "$dir/received"
+done
+"#,
+        "none",
+    );
+    let mut config = env.config();
+    config.ready_settle = std::time::Duration::from_secs(2);
+    let sup = Arc::new(env.supervisor_with(pty.clone(), config).await);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let poller = {
+        let sup = sup.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = sup.tick().await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+    };
+    let result = sup.relaunch(&p, &t, Relaunch::default()).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = poller.await;
+    result.unwrap();
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    let steer = w.steers.iter().find(|s| s.text == "fix it").unwrap();
+    assert_eq!(
+        steer.delivered_to.as_deref(),
+        Some(w.current.as_ref().unwrap().id.as_str())
+    );
+    assert_eq!(steer.status(), SteerStatus::Answered);
+}
+
 /// The ids a harness's database still holds, shared so a test can drop one
 /// (a deleted session) between recoveries. `unknown` makes the check
 /// "cannot tell" (a locked database) until cleared.

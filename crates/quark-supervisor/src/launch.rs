@@ -300,14 +300,9 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
         out.push('\n');
         out.push_str(&crate::skills::note(skill, i.dir));
     }
-    if !i.steers.is_empty() {
-        out.push_str("\nMessages sent while you were not running, oldest first:\n");
-        for s in i.steers {
-            out.push_str("\n- ");
-            out.push_str(s.text.trim());
-        }
-        out.push('\n');
-    }
+    // Handed-over messages are older than ones sent while the worker was
+    // not running, and a later message often corrects an earlier one: the
+    // older block comes first.
     if !i.handed_over.is_empty() {
         out.push_str(
             "\nMessages from before this restart, oldest first. Check the state first: \
@@ -315,6 +310,14 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
              do not do the work twice.\n",
         );
         for s in i.handed_over {
+            out.push_str("\n- ");
+            out.push_str(s.text.trim());
+        }
+        out.push('\n');
+    }
+    if !i.steers.is_empty() {
+        out.push_str("\nMessages sent while you were not running, oldest first:\n");
+        for s in i.steers {
             out.push_str("\n- ");
             out.push_str(s.text.trim());
         }
@@ -806,6 +809,22 @@ mod tests {
         assert!(p.brief.contains("Check the state first"), "{}", p.brief);
         assert!(p.brief.contains("do not do the work twice"), "{}", p.brief);
         assert!(p.brief.contains("- fix the empty cart"), "{}", p.brief);
+    }
+
+    #[test]
+    fn handed_over_messages_come_before_messages_sent_while_not_running() {
+        let reg = ManifestRegistry::builtin();
+        let ids = (ProjectId::from("p"), TaskId::from("t1"));
+        let m = reg.get("codex").unwrap();
+        let env = BTreeMap::new();
+        let fresh = [Steer::new("s2", "newer correction")];
+        let handed = [Steer::new("s1", "older instruction")];
+        let mut i = inputs(&ids, m, &fresh, &env, None);
+        i.handed_over = &handed;
+        let p = plan(&i).unwrap();
+        let older = p.brief.find("older instruction").unwrap();
+        let newer = p.brief.find("newer correction").unwrap();
+        assert!(older < newer, "{}", p.brief);
     }
 
     #[test]

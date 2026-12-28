@@ -60,6 +60,12 @@ pub struct Steer {
     pub answered_at: Option<SystemTime>,
 }
 
+/// The opening of a fleet-check nudge: a message about the old worker's
+/// silence, which means nothing to a replacement worker and is never
+/// handed over. Shared by the fleet check that writes it and
+/// [`Worker::handed_over`], which leaves it out.
+pub const FLEET_CHECK_NUDGE_PREFIX: &str = "Quark's fleet check:";
+
 /// Where a steering message is, as the coordinator and the app show it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -327,6 +333,7 @@ impl Worker {
             .filter(|s| {
                 s.delivered_to.is_some()
                     && s.answered_at.is_none()
+                    && !s.text.starts_with(FLEET_CHECK_NUDGE_PREFIX)
                     && !(resume && s.read_at.is_some())
             })
             .cloned()
@@ -1784,6 +1791,69 @@ mod tests {
         let w = worker();
         assert!(w.steers.iter().all(|s| s.answered_at.is_some()));
         assert_eq!(w.unanswered(), None);
+    }
+
+    #[tokio::test]
+    async fn a_fleet_check_nudge_is_not_handed_over_but_a_report_answers_it() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        for ev in [
+            supervisor_event(
+                3,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Steer {
+                    id: "n1".into(),
+                    text: format!(
+                        "{FLEET_CHECK_NUDGE_PREFIX} nothing has happened in your session for 6 minutes."
+                    ),
+                },
+            ),
+            supervisor_event(
+                4,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Delivered {
+                    id: "n1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let worker = || {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+        };
+        assert!(worker().handed_over(false).is_empty());
+        assert!(worker().handed_over(true).is_empty());
+        // No hand-over is recorded, so the old-log rule answers it with
+        // the new generation's first report: it holds no merge after that.
+        fleet
+            .apply(&launched(5, "g2", Cause::Recover, sys_ts(120)))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g2",
+                sys_ts(130),
+                WorkerMessage::Report {
+                    pull_requests: Vec::new(),
+                    state: "working".into(),
+                    note: "carrying on".into(),
+                    key: None,
+                },
+            ))
+            .await
+            .unwrap();
+        let w = worker();
+        assert_eq!(w.steers[0].status(), SteerStatus::Answered);
     }
 
     #[tokio::test]

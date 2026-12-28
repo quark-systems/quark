@@ -2605,6 +2605,27 @@ impl Supervisor {
         if let Some(guard) = &mut held_guard {
             guard.armed = false;
         }
+        // Missed and handed-over steering go into the brief, so record
+        // them delivered before the brief is typed: a worker that
+        // reports or finishes as soon as it starts must answer them,
+        // not have its answer undone by a delivery recorded after it.
+        // If typing then fails, nothing is lost: a message delivered
+        // but not answered is handed over to the next generation.
+        for s in steers.into_iter().chain(handed_over) {
+            self.record(
+                project,
+                task,
+                SupervisorEvent::Delivered {
+                    id: s.id,
+                    generation: generation.clone(),
+                    // In the brief of a new generation: its status file
+                    // starts empty with it, so there is no earlier file
+                    // state to guard against.
+                    mark: None,
+                },
+            )
+            .await?;
+        }
         for (reason, kind) in warnings {
             self.record(
                 project,
@@ -2670,23 +2691,6 @@ impl Supervisor {
             tokio::spawn(async move {
                 answer_dialogs(sessions.as_ref(), &session, &manifest, wait).await;
             });
-        }
-        // Missed and handed-over steering went into the brief, so it has
-        // been delivered to this generation.
-        for s in steers.into_iter().chain(handed_over) {
-            self.record(
-                project,
-                task,
-                SupervisorEvent::Delivered {
-                    id: s.id,
-                    generation: generation.clone(),
-                    // In the brief of a new generation: its status file
-                    // starts empty with it, so there is no earlier file
-                    // state to guard against.
-                    mark: None,
-                },
-            )
-            .await?;
         }
         self.watches
             .lock()
