@@ -80,7 +80,7 @@ func pkValue(pk string) map[string]types.AttributeValue {
 func (a *awsOrgAgents) SetClusterOrg(ctx context.Context, dp, org string) error {
 	// Only a Cluster this gateway made (its secrets key makes the item): an item made here first would block SaveKey.
 	_, err := a.ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &a.table, Key: pkValue("CLUSTER#" + dp),
-		ConditionExpression:       aws.String("attribute_exists(pk)"),
+		ConditionExpression:       aws.String("attribute_exists(pk) AND attribute_not_exists(deleting_at)"),
 		UpdateExpression:          aws.String("SET #o = :o"),
 		ExpressionAttributeNames:  map[string]string{"#o": "org"},
 		ExpressionAttributeValues: map[string]types.AttributeValue{":o": &types.AttributeValueMemberS{Value: org}}})

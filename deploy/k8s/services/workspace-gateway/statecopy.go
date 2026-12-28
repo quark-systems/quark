@@ -134,6 +134,8 @@ type stateLeases interface {
 	Lease(ctx context.Context, holder string, until time.Time) (bool, error)
 	Release(ctx context.Context, holder string) error
 	Workspaces(ctx context.Context) ([]idleWorkspace, error)
+	// Entry reads a Cluster's own entry: exists, and marked (deleting_at set).
+	Entry(ctx context.Context, dp string) (bool, bool, error)
 }
 
 // stateCopy is what this replica knows of one Cluster's copy.
@@ -253,8 +255,8 @@ func (s *stateCopies) tick(ctx context.Context, held bool) bool {
 		return true
 	}
 	for _, w := range all {
-		if !w.Cluster || s.busy(w.User) {
-			continue
+		if !w.Cluster || s.busy(w.User) || !w.Deleting.IsZero() {
+			continue // a marked Cluster is being deleted: no new copy of it
 		}
 		c := s.cluster(w.User)
 		if !c.busy.TryLock() {
@@ -322,6 +324,11 @@ func (s *stateCopies) copy(ctx context.Context, dp string, ref actorRef, c *stat
 			if err != nil && !errors.Is(err, errStateExists) {
 				return false, fmt.Errorf("marking the copy the core refused: %w", err)
 			}
+			if removed, err := s.afterPut(ctx, dp, c); err != nil {
+				return false, err
+			} else if removed {
+				return false, nil
+			}
 		}
 	case c.last != nil && (c.later > max(c.first, stateMinGrowth) || c.last.part+1 >= stateMaxParts):
 		what = stateWhole
@@ -347,6 +354,11 @@ func (s *stateCopies) copy(ctx context.Context, dp string, ref actorRef, c *stat
 	if err != nil {
 		c.known = false // another replica's part, or one whose answer was lost
 		return false, fmt.Errorf("storing part %s: %w", at, err)
+	}
+	if removed, err := s.afterPut(ctx, dp, c); err != nil {
+		return false, err
+	} else if removed {
+		return false, nil
 	}
 	c.last = &at
 	if next {
@@ -435,6 +447,11 @@ func (s *stateCopies) prune(ctx context.Context, dp string, generation uint64) e
 
 // restore sends the core the last generation. c is locked.
 func (s *stateCopies) restore(ctx context.Context, dp string, ref actorRef, c *stateCopy) error {
+	if gone, err := s.gone(ctx, dp); err != nil {
+		return err
+	} else if gone {
+		return errClusterDeleting
+	}
 	parts, err := s.latest(ctx, dp)
 	if err != nil {
 		return err
@@ -476,6 +493,11 @@ func (s *stateCopies) restore(ctx context.Context, dp string, ref actorRef, c *s
 // BringBack makes sure that a core about to get its settings, with which Quark starts there, has the state it should:
 // nil when it does. errStateRestoring: it is getting it, and its settings after that.
 func (s *stateCopies) BringBack(ctx context.Context, dp string, ref actorRef) error {
+	if gone, err := s.gone(ctx, dp); err != nil {
+		return err
+	} else if gone {
+		return errClusterDeleting
+	}
 	c := s.cluster(dp)
 	if !c.busy.TryLock() {
 		// Whoever pushes the settings tries again. A core that needs them runs no Quark: a copy of it is of no use, and
@@ -533,6 +555,11 @@ func (s *stateCopies) Forget(ctx context.Context, dp string) error {
 	c := s.cluster(dp)
 	c.busy.Lock()
 	defer c.busy.Unlock()
+	return s.forgetCopy(ctx, dp, c)
+}
+
+// forgetCopy deletes the copy, without taking c's lock: callers hold it.
+func (s *stateCopies) forgetCopy(ctx context.Context, dp string, c *stateCopy) error {
 	c.known = false
 	all, err := s.store.List(ctx, statePrefix(dp))
 	if err != nil || len(all) == 0 {
@@ -543,6 +570,33 @@ func (s *stateCopies) Forget(ctx context.Context, dp string) error {
 		keys[i] = o.key
 	}
 	return s.store.Delete(ctx, keys)
+}
+
+// afterPut re-reads the Cluster's entry after a Put landed: marked or gone
+// means a deletion on another replica has passed its list, so this copy
+// removes itself again. A failed read removes nothing and is logged.
+func (s *stateCopies) afterPut(ctx context.Context, dp string, c *stateCopy) (bool, error) {
+	exists, marked, err := s.leases.Entry(ctx, dp)
+	if err != nil {
+		slog.Warn("state copy: reading its entry after storing a part", "dp", dp, "err", err)
+		return false, nil
+	}
+	if marked || !exists {
+		if err := s.forgetCopy(ctx, dp, c); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// gone stops giving a copy back: marked, or gone after a step.
+func (s *stateCopies) gone(ctx context.Context, dp string) (bool, error) {
+	exists, marked, err := s.leases.Entry(ctx, dp)
+	if err != nil {
+		return false, err
+	}
+	return marked || !exists, nil
 }
 
 // read is the parts one after the other, some of them opened ahead: a generation can have many small ones.

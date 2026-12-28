@@ -351,6 +351,7 @@ func main() {
 		ddb, kmsc := dynamodb.NewFromConfig(cfg), kms.NewFromConfig(cfg)
 		keys := &awsClusterKeys{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl := newClusters(g, g.proxy.Transport, tok, cloud, internal, keys, prov)
+		g.deleting = cl.gone
 		cl.agents = &awsOrgAgents{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl.people = &awsPersonAgents{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl.secrets = &awsProjectSecrets{ddb: ddb, kms: kmsc, table: users, keyID: k}

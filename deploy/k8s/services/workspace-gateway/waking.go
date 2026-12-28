@@ -41,6 +41,7 @@ type wake struct {
 	started, ended time.Time
 	err            error
 	failingSince   time.Time // when the run of failed wakes this one belongs to began; zero while none failed
+	deleting       bool      // the Cluster is being deleted: never resume it
 }
 
 // errCrashed is what an open tab is told about a Cluster whose restart is waiting (keeper.go restartDelays).
@@ -89,6 +90,20 @@ func (g *gateway) check(ctx context.Context, ref actorRef, mayWake bool) (ok, as
 		return true, false, wake{}
 	case ateapi.ActorState_ACTOR_STATE_CRASHED:
 		if mayWake {
+			if dp, ok := dataPlaneOf(ref); ok && g.deleting != nil {
+				// The dialer would revert and resume it: not for a Cluster
+				// being deleted. A failed read waits, as a failed wake.
+				if gone, err := g.deleting(ctx, dp); err != nil {
+					w := g.wakes[ref]
+					w.started, w.ended, w.err = now, now, err
+					g.wakes[ref] = w
+					return false, false, w
+				} else if gone {
+					w := wake{started: now, ended: now, deleting: true}
+					g.wakes[ref] = w
+					return false, false, w
+				}
+			}
 			return true, false, wake{} // the dialer reverts it to its last snapshot, then the router resumes it
 		}
 		// A Cluster's open tab waits for the keeper (keeper.go): its polls would restart a crashing core without end.
@@ -104,6 +119,9 @@ func (g *gateway) check(ctx context.Context, ref actorRef, mayWake bool) (ok, as
 		g.wakes[ref] = w
 		return false, false, w
 	case ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_SUSPENDING:
+		if w, done := g.wakes[ref]; done && w.deleting {
+			return false, false, w // being deleted: resume() recorded it, start none
+		}
 		if _, waking := g.wakes[ref]; !mayWake && !waking {
 			return false, true, wake{}
 		}
@@ -127,6 +145,26 @@ func (g *gateway) resume(ref actorRef) {
 	ctx, cancel := context.WithTimeout(context.Background(), wakeTimeout)
 	defer cancel()
 	start := time.Now()
+	// One read per wake, not per request: a Cluster's core that is being
+	// deleted is never resumed, and keepWaking never starts for it.
+	if dp, ok := dataPlaneOf(ref); ok && g.deleting != nil {
+		if gone, err := g.deleting(ctx, dp); err != nil {
+			// A failed read is a failed wake: tried again after wakeBackoff.
+			g.mu.Lock()
+			since := g.wakes[ref].failingSince
+			if since.IsZero() {
+				since = start
+			}
+			g.wakes[ref] = wake{started: start, ended: time.Now(), err: err, failingSince: since}
+			g.mu.Unlock()
+			return
+		} else if gone {
+			g.mu.Lock()
+			g.wakes[ref] = wake{started: start, ended: time.Now(), deleting: true}
+			g.mu.Unlock()
+			return
+		}
+	}
 	err := g.waker.Resume(ctx, ref)
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -227,6 +265,17 @@ func unreachable(w http.ResponseWriter, r *http.Request, err error) {
 	statusPage(w, "Workspace not reachable", "Your workspace is not answering", fmt.Sprintf(
 		`<p class="row"><span class="pill failed">%d</span> <span class="muted">%s</span></p><p class="muted" role="status">It may still be starting or moving to another worker. This page tries again by itself. If it keeps failing, check the workspace on <a href="%s">settings</a>.</p>`,
 		code, html.EscapeString(shortErr(err)), settingsPath))
+}
+
+// deletingPage is the final answer for a Cluster being deleted: a plain
+// page, with no reload, so it is not "Waking up" for ever.
+func deletingPage(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusConflict)
+	fmt.Fprintf(w, `%s<title>Being deleted · quark8s</title>%s
+<div style="max-width:640px;margin:0 auto"><h1>Being deleted</h1><div class="box"><p>This Cluster is being deleted.</p></div></div>%s`,
+		pageHead, pageBar, pageEnd)
 }
 
 // statusPage is a 503 in the settings theme that reloads itself every wakeRetry seconds, like updatingPage.

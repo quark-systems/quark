@@ -287,13 +287,25 @@ type fakeProv struct {
 	identityNotFound bool // the pairing endpoint 404s, as on an image that predates it
 	deleted          []actorRef
 	deleteErr        error
+	// deleteErrFor, when set, makes the next Delete of that one ref fail once.
+	deleteErrFor actorRef
+	// hold, when set, blocks Provision until it is closed; entered is closed
+	// once, when the hold is reached.
+	hold      chan struct{}
+	entered   chan struct{}
+	enterOnce sync.Once
 }
 
 func (f *fakeProv) Delete(_ context.Context, ref actorRef) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.deleteErrFor == ref && f.deleteErr != nil {
+		err := f.deleteErr
+		f.deleteErr = nil
+		return err
+	}
 	f.deleted = append(f.deleted, ref)
-	return f.deleteErr
+	return nil
 }
 
 func (f *fakeProv) EgressPolicy(_ context.Context, ref actorRef, persona string, opts egressOptions) error {
@@ -314,6 +326,12 @@ func (f *fakeProv) EgressPolicy(_ context.Context, ref actorRef, persona string,
 }
 
 func (f *fakeProv) Provision(ctx context.Context, ref actorRef, persona string, opts egressOptions) error {
+	if f.hold != nil {
+		if f.entered != nil {
+			f.enterOnce.Do(func() { close(f.entered) }) // the test waits for the hold
+		}
+		<-f.hold // held inside CreateActor until the test releases it
+	}
 	f.mu.Lock()
 	f.provCtx = append(f.provCtx, ctx.Err())
 	f.provision = append(f.provision, ref)

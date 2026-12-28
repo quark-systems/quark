@@ -305,3 +305,91 @@ func TestACoreWithoutRoomKeepsWaking(t *testing.T) {
 		})
 	}
 }
+
+func TestMarkedClusterIsNotWoken(t *testing.T) {
+	core := clusterRef("dp_abc")
+	for _, state := range []ateapi.ActorState{
+		ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_CRASHED,
+	} {
+		f := newFakeWaker(state)
+		g := wakingGateway(f)
+		g.deleting = func(context.Context, string) (bool, error) { return true, nil }
+		ok, _, w := g.check(context.Background(), core, true)
+		if ok {
+			t.Fatalf("%v: proxied, want held", state)
+		}
+		if state == ateapi.ActorState_ACTOR_STATE_SUSPENDED {
+			// The gate runs in resume, apart from this check: wait for it.
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				g.mu.Lock()
+				w = g.wakes[core]
+				g.mu.Unlock()
+				if w.deleting || time.Now().After(deadline) {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+		if !w.deleting {
+			t.Fatalf("%v: %+v, want a deleting wake", state, w)
+		}
+		if _, resumes := f.counts(); resumes != 0 {
+			t.Fatalf("%v: %d resumes, want none", state, resumes)
+		}
+		// A second look starts no resume either.
+		if ok, _, w = g.check(context.Background(), core, true); ok || !w.deleting {
+			t.Fatalf("%v second: ok=%v %+v", state, ok, w)
+		}
+		if _, resumes := f.counts(); resumes != 0 {
+			t.Fatalf("%v second: %d resumes, want none", state, resumes)
+		}
+	}
+	// A personal workspace is not touched by the gate.
+	f := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	g := wakingGateway(f)
+	g.deleting = func(context.Context, string) (bool, error) { return true, nil }
+	if ok, _ := g.awake(context.Background(), testRef); ok {
+		t.Fatal("a suspended personal workspace should wake")
+	}
+	<-f.done
+	if _, resumes := f.counts(); resumes != 1 {
+		t.Fatalf("personal workspace: %d resumes, want 1", resumes)
+	}
+}
+
+func TestUnmarkedClusterWakesAsBefore(t *testing.T) {
+	f := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	g := wakingGateway(f)
+	g.deleting = func(context.Context, string) (bool, error) { return false, nil }
+	if ok, _ := g.awake(context.Background(), clusterRef("dp_abc")); ok {
+		t.Fatal("a suspended Cluster should wake")
+	}
+	<-f.done
+	if _, resumes := f.counts(); resumes != 1 {
+		t.Fatalf("%d resumes, want 1", resumes)
+	}
+}
+
+func TestResumeReadFailureIsAFailedWake(t *testing.T) {
+	f := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	g := wakingGateway(f)
+	reads := 0
+	g.deleting = func(context.Context, string) (bool, error) {
+		reads++
+		return false, errors.New("entry read failed")
+	}
+	g.resume(clusterRef("dp_abc"))
+	if _, resumes := f.counts(); resumes != 0 {
+		t.Fatalf("%d resumes, want none", resumes)
+	}
+	g.mu.Lock()
+	w := g.wakes[clusterRef("dp_abc")]
+	g.mu.Unlock()
+	if w.ended.IsZero() || w.err == nil {
+		t.Fatalf("no failed wake recorded: %+v", w)
+	}
+	if reads != 1 {
+		t.Fatalf("entry read %d times, want one per wake", reads)
+	}
+}

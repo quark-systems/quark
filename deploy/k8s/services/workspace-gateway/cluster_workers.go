@@ -203,6 +203,13 @@ func (c *clusters) serveMachines(w http.ResponseWriter, r *http.Request, dp, res
 				}
 			}
 		}
+		if gone, err := c.gone(r.Context(), dp); err != nil {
+			clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
+			return
+		} else if gone {
+			clusterError(w, http.StatusConflict, "deleting", errClusterDeleting.Error())
+			return
+		}
 		opts, err := c.coreEgress(r.Context(), dp)
 		if err == nil {
 			opts, err = c.workerEgress(r.Context(), dp, name, opts)
@@ -222,6 +229,19 @@ func (c *clusters) serveMachines(w http.ResponseWriter, r *http.Request, dp, res
 				return
 			}
 			clusterError(w, http.StatusBadGateway, "provision_failed", err.Error())
+			return
+		}
+		// A deletion on the other replica may have marked the entry while the
+		// host was being made: take exactly this host back, and refuse.
+		if gone, err := c.gone(ctx, dp); err != nil {
+			slog.Warn("worker provision: reading its entry after making it", "dp", dp, "err", err)
+			clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
+			return
+		} else if gone {
+			if err := c.g.prov.Delete(ctx, ref); err != nil {
+				slog.Error("worker provision: taking back the host of a deleted Cluster", "dp", dp, "machine", name, "err", err)
+			}
+			clusterError(w, http.StatusConflict, "deleting", errClusterDeleting.Error())
 			return
 		}
 		a, err := c.workers.actors.Actor(r.Context(), ref)

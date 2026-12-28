@@ -170,6 +170,9 @@ type idleWorkspace struct {
 	// SnapshotAt and SnapshotTemplate: its last snapshot while running (keeper.go); Suspended: its last idle suspend.
 	SnapshotAt       time.Time
 	SnapshotTemplate string
+	// Deleting: when the Cluster was marked deleting_at; zero when not marked.
+	// A finished tombstone (deleted_at) is not in Workspaces() at all.
+	Deleting time.Time
 	// SnapshotTried: when the keeper last began one, whether or not it was saved.
 	SnapshotTried time.Time
 	// KeepResuming: WakeAt is no scheduled task but the keeper's: its core should be running, so waking it is never
@@ -297,6 +300,10 @@ func (c *idleController) check(ctx context.Context, w idleWorkspace, b bedrockAc
 		slog.Warn("idle actor state", "user", w.User, "err", err)
 		return
 	}
+	if !w.Deleting.IsZero() {
+		c.checkDeleting(ctx, w, st, now)
+		return
+	}
 	switch st {
 	case ateapi.ActorState_ACTOR_STATE_RUNNING:
 		if c.evicting(ctx, w, b, now, ssoStale) {
@@ -339,6 +346,36 @@ func (c *idleController) check(ctx context.Context, w idleWorkspace, b bedrockAc
 			c.wake(ctx, w, now)
 		}
 	}
+}
+
+// deletingGrace: a mark this fresh may belong to a DELETE at work, so a
+// running core is left alone for a little while.
+const deletingGrace = 10 * time.Minute
+
+// checkDeleting puts a marked Cluster to sleep, never wakes it. A finished
+// tombstone never reaches here (Workspaces leaves it out). RUNNING suspends
+// busy or not, with no writes to its entry: MarkAwake and MarkSuspended are
+// refused for marked Clusters, so the normal path never suspends them.
+func (c *idleController) checkDeleting(ctx context.Context, w idleWorkspace, st ateapi.ActorState, now time.Time) {
+	if now.Sub(w.Deleting) < deletingGrace {
+		return
+	}
+	switch st {
+	case ateapi.ActorState_ACTOR_STATE_RUNNING:
+		sctx, cancel := context.WithTimeout(ctx, suspendTimeout)
+		defer cancel()
+		if err := c.actors.Suspend(sctx, w.Ref); err != nil {
+			slog.Error("deleting suspend", "user", w.User, "err", err)
+		}
+	case ateapi.ActorState_ACTOR_STATE_SUSPENDING:
+		fctx, cancel := context.WithTimeout(ctx, finishTimeout)
+		defer cancel()
+		if err := c.actors.FinishSuspend(fctx, w.Ref); err != nil && status.Code(err) != codes.Aborted {
+			slog.Warn("deleting finish suspend", "user", w.User, "err", err)
+		}
+	}
+	// SUSPENDED (or anything else): nothing, never a wake, whatever
+	// idle_wake_at or keep_resuming say.
 }
 
 func later(a, b time.Time) time.Time {
@@ -542,6 +579,7 @@ func (c *idleController) wake(ctx context.Context, w idleWorkspace, now time.Tim
 // --- DynamoDB ---
 
 type idleDDB interface {
+	GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error)
 	Scan(context.Context, *dynamodb.ScanInput, ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error)
 	BatchGetItem(context.Context, *dynamodb.BatchGetItemInput, ...func(*dynamodb.Options)) (*dynamodb.BatchGetItemOutput, error)
 	PutItem(context.Context, *dynamodb.PutItemInput, ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error)
@@ -577,6 +615,44 @@ func (d *ddbIdleStore) Lease(ctx context.Context, holder string, until time.Time
 	return err == nil, err
 }
 
+// Entry reads a Cluster's own entry: exists, and marked (deleting_at set).
+func (d *ddbIdleStore) Entry(ctx context.Context, dp string) (bool, bool, error) {
+	out, err := d.ddb.GetItem(ctx, &dynamodb.GetItemInput{TableName: &d.users, Key: key("CLUSTER#" + dp),
+		ProjectionExpression: aws.String("pk, deleting_at"), ConsistentRead: aws.Bool(true)})
+	if err != nil {
+		return false, false, err
+	}
+	_, exists := out.Item["pk"]
+	_, marked := out.Item["deleting_at"]
+	return exists, marked, nil
+}
+
+// markedClusters lists the Clusters marked deleting_at: the sweep that
+// repeats a deletion's steps reads them. Nobody uses it yet.
+func (d *ddbIdleStore) markedClusters(ctx context.Context) ([]string, error) {
+	in := &dynamodb.ScanInput{TableName: &d.users, ProjectionExpression: aws.String("pk, deleting_at"),
+		FilterExpression: aws.String("begins_with(pk, :p) AND attribute_exists(deleting_at)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":p": &types.AttributeValueMemberS{Value: "CLUSTER#"},
+		}}
+	var out []string
+	for {
+		page, err := d.ddb.Scan(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		for _, it := range page.Items {
+			if dp, ok := strings.CutPrefix(str(it, "pk"), "CLUSTER#"); ok && dataPlaneID.MatchString(dp) {
+				out = append(out, dp)
+			}
+		}
+		if len(page.LastEvaluatedKey) == 0 {
+			return out, nil
+		}
+		in.ExclusiveStartKey = page.LastEvaluatedKey
+	}
+}
+
 func (d *ddbIdleStore) Release(ctx context.Context, holder string) error {
 	// Expire rather than delete: the gateway's IAM has UpdateItem on users, not DeleteItem (github.tf).
 	_, err := d.ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &d.users, Key: key(d.lease()),
@@ -594,7 +670,7 @@ func (d *ddbIdleStore) Release(ctx context.Context, holder string) error {
 func (d *ddbIdleStore) Workspaces(ctx context.Context) ([]idleWorkspace, error) {
 	pe, names := proj("pk", "email", "user", "ws_atespace", "ws_actor", "ws_status", "idle_timeout_min", "idle_awake_since",
 		"idle_wake_at", "evict_suspended", "sso_seen", "idle_seen", "keep_restarts", "keep_restarted_at",
-		"keep_snapshot_at", "keep_snapshot_template", "keep_snapshot_tried", "keep_resuming", "idle_suspended")
+		"keep_snapshot_at", "keep_snapshot_template", "keep_snapshot_tried", "keep_resuming", "idle_suspended", "deleting_at", "deleted_at")
 	in := &dynamodb.ScanInput{TableName: &d.users, ProjectionExpression: pe, ExpressionAttributeNames: names}
 	var out, extras []idleWorkspace
 	owners := map[string]idleWorkspace{} // USER#<id> by id, for its extra workspaces' timeout and SSO freshness
@@ -606,10 +682,14 @@ func (d *ddbIdleStore) Workspaces(ctx context.Context) ([]idleWorkspace, error) 
 		for _, it := range page.Items {
 			pk := str(it, "pk")
 			if dp, ok := strings.CutPrefix(pk, "CLUSTER#"); ok {
+				if _, done := it["deleted_at"]; done {
+					continue // a finished tombstone: not looked at
+				}
 				if dataPlaneID.MatchString(dp) {
 					out = append(out, idleWorkspace{Key: pk, User: dp, Ref: clusterRef(dp), Status: statusReady,
 						Timeout: d.clusterTimeout, AwakeSince: unix(it, "idle_awake_since"), WakeAt: unix(it, "idle_wake_at"),
 						Evicted: unix(it, "evict_suspended"), Cluster: true, Seen: unix(it, "idle_seen"),
+						Deleting: unix(it, "deleting_at"),
 						Restarts: num(it, "keep_restarts"), RestartedAt: unix(it, "keep_restarted_at"),
 						SnapshotAt: unix(it, "keep_snapshot_at"), SnapshotTemplate: str(it, "keep_snapshot_template"),
 						SnapshotTried: unix(it, "keep_snapshot_tried"), KeepResuming: !unix(it, "keep_resuming").IsZero(),
@@ -690,7 +770,7 @@ func (d *ddbIdleStore) Bedrock(ctx context.Context, refs []actorRef) (map[actorR
 func (d *ddbIdleStore) update(ctx context.Context, pk, expr string, vals map[string]types.AttributeValue) error {
 	cond := "attribute_exists(email)"
 	if strings.HasPrefix(pk, "CLUSTER#") { // no email: the Cluster's sealed key is what it always has
-		cond = "attribute_exists(pk)"
+		cond = "attribute_exists(pk) AND attribute_not_exists(deleting_at)"
 	}
 	in := &dynamodb.UpdateItemInput{TableName: &d.users, Key: key(pk), UpdateExpression: &expr,
 		ConditionExpression: aws.String(cond)}

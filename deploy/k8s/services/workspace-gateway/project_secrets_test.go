@@ -1,12 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/aws-sdk-go-v2/service/kms"
 	ateapi "go.ate.dev/substrate/api/ateapi/v1"
 )
 
@@ -16,6 +23,8 @@ type memProjectSecrets struct {
 	values map[string]string                       // dp#project#id -> value
 	pins   map[string]string                       // dp#machine -> project
 	policy map[string]secretPolicy                 // dp -> policy
+	// forgetErrOnce is returned by the next ForgetCluster, then cleared.
+	forgetErrOnce error
 }
 
 func newMemProjectSecrets() *memProjectSecrets {
@@ -69,6 +78,25 @@ func (m *memProjectSecrets) SetPolicy(_ context.Context, dp string, p secretPoli
 		m.policy = map[string]secretPolicy{}
 	}
 	m.policy[dp] = p
+	return nil
+}
+func (m *memProjectSecrets) ForgetCluster(_ context.Context, dp string) error {
+	if m.forgetErrOnce != nil {
+		err := m.forgetErrOnce
+		m.forgetErrOnce = nil
+		return err
+	}
+	prefix := dp + "#"
+	for k := range m.meta {
+		if strings.HasPrefix(k, prefix) {
+			delete(m.meta, k)
+		}
+	}
+	for k := range m.values {
+		if strings.HasPrefix(k, prefix) {
+			delete(m.values, k)
+		}
+	}
 	return nil
 }
 func (m *memProjectSecrets) MachineProject(_ context.Context, dp, machine string) (string, error) {
@@ -323,5 +351,470 @@ func TestSecretPolicyApply(t *testing.T) {
 		if bad.problem() == "" {
 			t.Errorf("%+v passed", bad)
 		}
+	}
+}
+
+// fakeSecretKMS seals by prefixing, and unseals only what it sealed.
+type fakeSecretKMS struct{}
+
+func (fakeSecretKMS) Encrypt(_ context.Context, in *kms.EncryptInput, _ ...func(*kms.Options)) (*kms.EncryptOutput, error) {
+	return &kms.EncryptOutput{CiphertextBlob: append([]byte("ct:"), in.Plaintext...)}, nil
+}
+
+func (fakeSecretKMS) Decrypt(_ context.Context, in *kms.DecryptInput, _ ...func(*kms.Options)) (*kms.DecryptOutput, error) {
+	return &kms.DecryptOutput{Plaintext: bytes.TrimPrefix(in.CiphertextBlob, []byte("ct:"))}, nil
+}
+
+// fakeSecretDDB is a DynamoDB in memory that pages and filters like the real one: Scan evaluates
+// pageSize keys at a time, returns only those matching begins_with(pk, :p), reads only pk, and
+// sets LastEvaluatedKey while unevaluated keys remain (so a page can be empty).
+type fakeSecretDDB struct {
+	mu           sync.Mutex
+	items        map[string]map[string]types.AttributeValue
+	pageSize     int
+	scanCalls    int
+	failScanOn   int // scan call number (1-based) to fail once; 0: never
+	failDelete   map[string]error
+	scanInputs   []*dynamodb.ScanInput
+	conflictOnce bool   // cancel the next transaction with a conflict, once
+	cancelOnce   string // cancel the next transaction with this code, once
+}
+
+func (f *fakeSecretDDB) Scan(_ context.Context, in *dynamodb.ScanInput, _ ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.scanCalls++
+	f.scanInputs = append(f.scanInputs, in)
+	if f.failScanOn == f.scanCalls {
+		f.failScanOn = 0
+		return nil, errors.New("scan failed")
+	}
+	prefix, _ := in.ExpressionAttributeValues[":p"].(*types.AttributeValueMemberS)
+	var keys []string
+	for k := range f.items {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	start := 0
+	if in.ExclusiveStartKey != nil {
+		if last, ok := in.ExclusiveStartKey["pk"].(*types.AttributeValueMemberS); ok {
+			start = slices.Index(keys, last.Value) + 1
+		}
+	}
+	end := min(len(keys), start+f.pageSize)
+	out := &dynamodb.ScanOutput{}
+	for _, k := range keys[start:end] {
+		if prefix != nil && strings.HasPrefix(k, prefix.Value) {
+			out.Items = append(out.Items, map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: k}})
+		}
+	}
+	if end < len(keys) {
+		out.LastEvaluatedKey = map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: keys[end-1]}}
+	}
+	return out, nil
+}
+
+func (f *fakeSecretDDB) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k, _ := in.Key["pk"].(*types.AttributeValueMemberS)
+	it := map[string]types.AttributeValue{}
+	if v, ok := f.items[k.Value]; ok {
+		if in.ProjectionExpression != nil && *in.ProjectionExpression == "pk" {
+			it["pk"] = v["pk"]
+		} else {
+			it = v
+		}
+	}
+	return &dynamodb.GetItemOutput{Item: it}, nil
+}
+
+func (f *fakeSecretDDB) PutItem(_ context.Context, in *dynamodb.PutItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k, _ := in.Item["pk"].(*types.AttributeValueMemberS)
+	f.items[k.Value] = in.Item
+	return &dynamodb.PutItemOutput{}, nil
+}
+
+func (f *fakeSecretDDB) UpdateItem(_ context.Context, in *dynamodb.UpdateItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k, _ := in.Key["pk"].(*types.AttributeValueMemberS)
+	it, ok := f.items[k.Value]
+	if !ok {
+		it = map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: k.Value}}
+		f.items[k.Value] = it
+	}
+	expr := aws.ToString(in.UpdateExpression)
+	if in.ConditionExpression != nil && strings.Contains(*in.ConditionExpression, "attribute_exists(#c)") {
+		if _, ok := it[in.ExpressionAttributeNames["#c"]]; !ok {
+			return nil, &types.ConditionalCheckFailedException{}
+		}
+	}
+	if strings.Contains(expr, "#m") {
+		it[in.ExpressionAttributeNames["#m"]] = in.ExpressionAttributeValues[":m"]
+	}
+	if strings.Contains(expr, "#c") {
+		it[in.ExpressionAttributeNames["#c"]] = in.ExpressionAttributeValues[":c"]
+	}
+	return &dynamodb.UpdateItemOutput{}, nil
+}
+
+// condOK evaluates the two condition shapes this package writes: attribute_exists(<name>)
+// and attribute_not_exists(<name>), joined by AND, with #names resolved.
+func condOK(item map[string]types.AttributeValue, cond string, names map[string]string) bool {
+	for _, part := range strings.Split(cond, " AND ") {
+		part = strings.TrimSpace(part)
+		attr := strings.TrimSuffix(strings.TrimPrefix(part, "attribute_exists("), ")")
+		attr = strings.TrimSuffix(strings.TrimPrefix(attr, "attribute_not_exists("), ")")
+		if name, ok := names[attr]; ok {
+			attr = name
+		}
+		_, has := item[attr]
+		if strings.HasPrefix(part, "attribute_exists") && !has {
+			return false
+		}
+		if strings.HasPrefix(part, "attribute_not_exists") && has {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *fakeSecretDDB) TransactWriteItems(_ context.Context, in *dynamodb.TransactWriteItemsInput, _ ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, tw := range in.TransactItems {
+		var cc *types.ConditionCheck
+		if tw.ConditionCheck != nil {
+			cc = tw.ConditionCheck
+		}
+		var up *types.Update
+		if tw.Update != nil {
+			up = tw.Update
+		}
+		for _, m := range []map[string]string{ccNames(cc), upNames(up)} {
+			if m != nil && len(m) == 0 {
+				return nil, errors.New("ExpressionAttributeNames must not be empty")
+			}
+		}
+		for _, m := range []map[string]types.AttributeValue{ccVals(cc), upVals(up)} {
+			if m != nil && len(m) == 0 {
+				return nil, errors.New("ExpressionAttributeValues must not be empty")
+			}
+		}
+	}
+	if f.conflictOnce {
+		f.conflictOnce = false
+		reasons := make([]types.CancellationReason, len(in.TransactItems))
+		for i := range reasons {
+			reasons[i] = types.CancellationReason{Code: aws.String("TransactionConflict")}
+		}
+		return nil, &types.TransactionCanceledException{CancellationReasons: reasons}
+	}
+	if f.cancelOnce != "" {
+		code := f.cancelOnce
+		f.cancelOnce = ""
+		reasons := make([]types.CancellationReason, len(in.TransactItems))
+		for i := range reasons {
+			reasons[i] = types.CancellationReason{Code: aws.String(code)}
+		}
+		return nil, &types.TransactionCanceledException{CancellationReasons: reasons}
+	}
+	reasons := make([]types.CancellationReason, 0, len(in.TransactItems))
+	failed := false
+	for _, tw := range in.TransactItems {
+		var ok bool
+		switch {
+		case tw.ConditionCheck != nil:
+			k, _ := tw.ConditionCheck.Key["pk"].(*types.AttributeValueMemberS)
+			ok = condOK(f.items[k.Value], aws.ToString(tw.ConditionCheck.ConditionExpression), tw.ConditionCheck.ExpressionAttributeNames)
+		case tw.Update != nil:
+			k, _ := tw.Update.Key["pk"].(*types.AttributeValueMemberS)
+			ok = tw.Update.ConditionExpression == nil || condOK(f.items[k.Value], aws.ToString(tw.Update.ConditionExpression), tw.Update.ExpressionAttributeNames)
+		default:
+			ok = true
+		}
+		if ok {
+			reasons = append(reasons, types.CancellationReason{})
+		} else {
+			failed = true
+			reasons = append(reasons, types.CancellationReason{Code: aws.String("ConditionalCheckFailed"), Message: aws.String("condition failed")})
+		}
+	}
+	if failed {
+		return nil, &types.TransactionCanceledException{CancellationReasons: reasons}
+	}
+	for _, tw := range in.TransactItems {
+		if tw.Update == nil {
+			continue
+		}
+		k, _ := tw.Update.Key["pk"].(*types.AttributeValueMemberS)
+		it, ok := f.items[k.Value]
+		if !ok {
+			it = map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: k.Value}}
+			f.items[k.Value] = it
+		}
+		expr := aws.ToString(tw.Update.UpdateExpression)
+		if strings.Contains(expr, "#m") {
+			it[tw.Update.ExpressionAttributeNames["#m"]] = tw.Update.ExpressionAttributeValues[":m"]
+		}
+		if strings.Contains(expr, "#c") {
+			it[tw.Update.ExpressionAttributeNames["#c"]] = tw.Update.ExpressionAttributeValues[":c"]
+		}
+	}
+	return &dynamodb.TransactWriteItemsOutput{}, nil
+}
+
+func (f *fakeSecretDDB) DeleteItem(_ context.Context, in *dynamodb.DeleteItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k, _ := in.Key["pk"].(*types.AttributeValueMemberS)
+	if err, ok := f.failDelete[k.Value]; ok {
+		delete(f.failDelete, k.Value)
+		return nil, err
+	}
+	delete(f.items, k.Value)
+	return &dynamodb.DeleteItemOutput{}, nil
+}
+
+func seedSecretDDB(pageSize int) *fakeSecretDDB {
+	items := map[string]map[string]types.AttributeValue{}
+	for _, pk := range []string{"PSECRETS#dp_abc#prj_1", "PSECRETS#dp_abc#prj_2", "PSECRETS#dp_abc1#prj_1",
+		"PSECRETS#dp_1#prj_1", "PSECRETS#dp_10#prj_1", "CLUSTER#dp_abc", "ORG#org_1", "PERSON#usr_1"} {
+		items[pk] = map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: pk},
+			"ct_sec_hf0001": &types.AttributeValueMemberB{Value: []byte("sealed")},
+			"key_ct":        &types.AttributeValueMemberB{Value: []byte("key")}}
+	}
+	return &fakeSecretDDB{items: items, pageSize: pageSize, failDelete: map[string]error{}}
+}
+
+func hasKey(f *fakeSecretDDB, pk string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.items[pk]
+	return ok
+}
+
+func TestForgetClusterRemovesOnlyItsProjects(t *testing.T) {
+	d := seedSecretDDB(2) // pages of two evaluated keys: several pages, some empty after the filter
+	st := &awsProjectSecrets{ddb: d, kms: fakeSecretKMS{}, table: "users", keyID: "alias/k"}
+	if err := st.ForgetCluster(context.Background(), "dp_abc"); err != nil {
+		t.Fatal(err)
+	}
+	if d.scanCalls < 3 {
+		t.Fatalf("scan calls %d, want paging", d.scanCalls)
+	}
+	for _, in := range d.scanInputs {
+		if in.ConsistentRead == nil || !*in.ConsistentRead || *in.ProjectionExpression != "pk" ||
+			*in.FilterExpression != "begins_with(pk, :p)" {
+			t.Fatalf("scan input %+v", in)
+		}
+		if got := in.ExpressionAttributeValues[":p"].(*types.AttributeValueMemberS).Value; got != "PSECRETS#dp_abc#" {
+			t.Fatalf("filter prefix %q", got)
+		}
+	}
+	for _, gone := range []string{"PSECRETS#dp_abc#prj_1", "PSECRETS#dp_abc#prj_2"} {
+		if hasKey(d, gone) {
+			t.Fatalf("%s kept", gone)
+		}
+	}
+	for _, kept := range []string{"PSECRETS#dp_abc1#prj_1", "PSECRETS#dp_1#prj_1", "PSECRETS#dp_10#prj_1",
+		"CLUSTER#dp_abc", "ORG#org_1", "PERSON#usr_1"} {
+		if !hasKey(d, kept) {
+			t.Fatalf("%s removed", kept)
+		}
+	}
+	// dp_1 is not dp_10.
+	if err := st.ForgetCluster(context.Background(), "dp_1"); err != nil {
+		t.Fatal(err)
+	}
+	if hasKey(d, "PSECRETS#dp_1#prj_1") || !hasKey(d, "PSECRETS#dp_10#prj_1") {
+		t.Fatal("dp_1/dp_10 crossed")
+	}
+}
+
+func TestForgetClusterFailureOnSecondPage(t *testing.T) {
+	d := seedSecretDDB(2)
+	d.failScanOn = 2
+	st := &awsProjectSecrets{ddb: d, kms: fakeSecretKMS{}, table: "users", keyID: "alias/k"}
+	if err := st.ForgetCluster(context.Background(), "dp_abc"); err == nil {
+		t.Fatal("scan failure not returned")
+	}
+	if !hasKey(d, "PSECRETS#dp_abc#prj_1") || !hasKey(d, "PSECRETS#dp_abc#prj_2") {
+		t.Fatal("a page failed, but keys already went")
+	}
+	if err := st.ForgetCluster(context.Background(), "dp_abc"); err != nil {
+		t.Fatal(err)
+	}
+	if hasKey(d, "PSECRETS#dp_abc#prj_1") || hasKey(d, "PSECRETS#dp_abc#prj_2") {
+		t.Fatal("second call did not finish")
+	}
+}
+
+func TestForgetClusterFailureOnOneDelete(t *testing.T) {
+	d := seedSecretDDB(100)
+	d.failDelete = map[string]error{"PSECRETS#dp_abc#prj_2": errors.New("delete failed")}
+	st := &awsProjectSecrets{ddb: d, kms: fakeSecretKMS{}, table: "users", keyID: "alias/k"}
+	if err := st.ForgetCluster(context.Background(), "dp_abc"); err == nil {
+		t.Fatal("delete failure not returned")
+	}
+	if hasKey(d, "PSECRETS#dp_abc#prj_1") || !hasKey(d, "PSECRETS#dp_abc#prj_2") {
+		t.Fatal("the failed delete should leave only its own key behind")
+	}
+	if err := st.ForgetCluster(context.Background(), "dp_abc"); err != nil {
+		t.Fatal(err)
+	}
+	if hasKey(d, "PSECRETS#dp_abc#prj_1") || hasKey(d, "PSECRETS#dp_abc#prj_2") {
+		t.Fatal("second call did not finish")
+	}
+}
+
+func TestForgetClusterRefusesABadDataPlane(t *testing.T) {
+	d := seedSecretDDB(2)
+	st := &awsProjectSecrets{ddb: d, kms: fakeSecretKMS{}, table: "users", keyID: "alias/k"}
+	for _, dp := range []string{"", "abc", "dp_ABC", "dp_"} {
+		if err := st.ForgetCluster(context.Background(), dp); err == nil {
+			t.Errorf("dp %q accepted", dp)
+		}
+	}
+	if d.scanCalls != 0 || len(d.items) != 8 {
+		t.Fatalf("bad dp reached the store: %d scans, %d items", d.scanCalls, len(d.items))
+	}
+}
+
+func TestSaveSecretRefusesAGoneCluster(t *testing.T) {
+	d := seedSecretDDB(2)
+	st := &awsProjectSecrets{ddb: d, kms: fakeSecretKMS{}, table: "users", keyID: "alias/k"}
+	v := "hf_abc"
+	meta := projectSecretMeta{ID: "sec_hf0001", Hosts: []string{"huggingface.co"}, Header: "Authorization"}
+	if err := st.SaveSecret(context.Background(), "dp_abc", "prj_9", meta, &v); err != nil {
+		t.Fatal(err)
+	}
+	d.items["CLUSTER#dp_abc"]["deleting_at"] = &types.AttributeValueMemberN{Value: "1"}
+	if err := st.SaveSecret(context.Background(), "dp_abc", "prj_9", meta, &v); !errors.Is(err, errNoClusterEntry) {
+		t.Fatalf("save after the entry went: %v", err)
+	}
+}
+
+func TestSaveOnSecondReplicaAfterMarkIsRefused(t *testing.T) {
+	d := seedSecretDDB(100)
+	a := &awsProjectSecrets{ddb: d, kms: fakeSecretKMS{}, table: "users", keyID: "alias/k"}
+	b := &awsProjectSecrets{ddb: d, kms: fakeSecretKMS{}, table: "users", keyID: "alias/k"}
+	v := "hf_abc"
+	meta := projectSecretMeta{ID: "sec_hf0001", Hosts: []string{"huggingface.co"}, Header: "Authorization"}
+	if err := b.SaveSecret(context.Background(), "dp_abc", "prj_1", meta, &v); err != nil {
+		t.Fatal(err)
+	}
+	// Replica A marks the Cluster; B's next save is refused, and A's scan finds B's earlier save.
+	d.items["CLUSTER#dp_abc"]["deleting_at"] = &types.AttributeValueMemberN{Value: "1"}
+	if err := b.SaveSecret(context.Background(), "dp_abc", "prj_1", meta, &v); !errors.Is(err, errNoClusterEntry) {
+		t.Fatalf("save after the mark: %v", err)
+	}
+	if err := a.ForgetCluster(context.Background(), "dp_abc"); err != nil {
+		t.Fatal(err)
+	}
+	if hasKey(d, "PSECRETS#dp_abc#prj_1") {
+		t.Fatal("the earlier save survived the deletion")
+	}
+}
+
+func TestSaveSecretRetriesATransactionConflict(t *testing.T) {
+	d := seedSecretDDB(100)
+	st := &awsProjectSecrets{ddb: d, kms: fakeSecretKMS{}, table: "users", keyID: "alias/k"}
+	d.conflictOnce = true
+	v := "hf_abc"
+	meta := projectSecretMeta{ID: "sec_hf0001", Hosts: []string{"huggingface.co"}, Header: "Authorization"}
+	if err := st.SaveSecret(context.Background(), "dp_abc", "prj_1", meta, &v); err != nil {
+		t.Fatalf("save after one conflict: %v", err)
+	}
+	if _, ok := d.items["PSECRETS#dp_abc#prj_1"]["ct_sec_hf0001"]; !ok {
+		t.Fatal("no secret saved")
+	}
+}
+
+func TestSaveSecretMarkedBetweenTriesIsRefused(t *testing.T) {
+	d := seedSecretDDB(100)
+	// The first transaction conflicts; the mark lands before the retry.
+	d.conflictOnce = true
+	orig := d
+	_ = orig
+	st := &awsProjectSecrets{ddb: &markAfterConflict{d: d}, kms: fakeSecretKMS{}, table: "users", keyID: "alias/k"}
+	v := "hf_abc"
+	meta := projectSecretMeta{ID: "sec_hf0001", Hosts: []string{"huggingface.co"}, Header: "Authorization"}
+	if err := st.SaveSecret(context.Background(), "dp_abc", "prj_1", meta, &v); !errors.Is(err, errNoClusterEntry) {
+		t.Fatalf("save marked between tries: %v", err)
+	}
+}
+
+// markAfterConflict marks the entry on the first transaction attempt, so the
+// retry sees the mark.
+type markAfterConflict struct{ d *fakeSecretDDB }
+
+func (m *markAfterConflict) GetItem(ctx context.Context, in *dynamodb.GetItemInput, o ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	return m.d.GetItem(ctx, in, o...)
+}
+func (m *markAfterConflict) PutItem(ctx context.Context, in *dynamodb.PutItemInput, o ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
+	return m.d.PutItem(ctx, in, o...)
+}
+func (m *markAfterConflict) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, o ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
+	return m.d.UpdateItem(ctx, in, o...)
+}
+func (m *markAfterConflict) DeleteItem(ctx context.Context, in *dynamodb.DeleteItemInput, o ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error) {
+	return m.d.DeleteItem(ctx, in, o...)
+}
+func (m *markAfterConflict) Scan(ctx context.Context, in *dynamodb.ScanInput, o ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error) {
+	return m.d.Scan(ctx, in, o...)
+}
+func (m *markAfterConflict) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, o ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
+	m.d.mu.Lock()
+	_, seen := m.d.items["CLUSTER#dp_abc"]["deleting_at"]
+	m.d.mu.Unlock()
+	if !seen {
+		m.d.items["CLUSTER#dp_abc"]["deleting_at"] = &types.AttributeValueMemberN{Value: "1"}
+		m.d.conflictOnce = true
+	}
+	return m.d.TransactWriteItems(ctx, in, o...)
+}
+
+func ccNames(c *types.ConditionCheck) map[string]string {
+	if c == nil {
+		return nil
+	}
+	return c.ExpressionAttributeNames
+}
+func ccVals(c *types.ConditionCheck) map[string]types.AttributeValue {
+	if c == nil {
+		return nil
+	}
+	return c.ExpressionAttributeValues
+}
+func upNames(u *types.Update) map[string]string {
+	if u == nil {
+		return nil
+	}
+	return u.ExpressionAttributeNames
+}
+func upVals(u *types.Update) map[string]types.AttributeValue {
+	if u == nil {
+		return nil
+	}
+	return u.ExpressionAttributeValues
+}
+
+func TestSaveSecretOtherCancellationCodeIsNotRetried(t *testing.T) {
+	d := seedSecretDDB(100)
+	d.cancelOnce = "SomeOtherCode"
+	st := &awsProjectSecrets{ddb: d, kms: fakeSecretKMS{}, table: "users", keyID: "alias/k"}
+	v := "hf_abc"
+	meta := projectSecretMeta{ID: "sec_hf0001", Hosts: []string{"huggingface.co"}, Header: "Authorization"}
+	err := st.SaveSecret(context.Background(), "dp_abc", "prj_1", meta, &v)
+	var tc *types.TransactionCanceledException
+	if !errors.As(err, &tc) {
+		t.Fatalf("want the cancellation as it came, got %v", err)
+	}
+	if v := d.items["PSECRETS#dp_abc#prj_1"]["ct_sec_hf0001"].(*types.AttributeValueMemberB).Value; string(v) != "sealed" {
+		t.Fatalf("a cancelled save changed the secret: %q", v)
 	}
 }

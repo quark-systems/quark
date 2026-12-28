@@ -23,6 +23,8 @@ type fakeStateStore struct {
 	mu   sync.Mutex
 	objs map[string]string
 	err  error
+	// deleteErrOnce is returned by the next Delete, then cleared.
+	deleteErrOnce error
 }
 
 func (f *fakeStateStore) List(_ context.Context, prefix string) ([]stateObject, error) {
@@ -63,6 +65,11 @@ func (f *fakeStateStore) Put(_ context.Context, key string, r io.Reader) (int64,
 func (f *fakeStateStore) Delete(_ context.Context, keys []string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.deleteErrOnce != nil {
+		err := f.deleteErrOnce
+		f.deleteErrOnce = nil
+		return err
+	}
 	for _, k := range keys {
 		delete(f.objs, k)
 	}
@@ -158,16 +165,23 @@ type stateRig struct {
 	at       time.Time
 	settings int
 	held     bool
+	// The cluster's entry as Entry reads it: exists by default.
+	entryExists bool
+	entryMarked bool
+	entryErr    error
 }
 
 func (r *stateRig) Lease(context.Context, string, time.Time) (bool, error) { return r.leased, nil }
 func (r *stateRig) Release(context.Context, string) error                  { return nil }
+func (r *stateRig) Entry(context.Context, string) (bool, bool, error) {
+	return r.entryExists, r.entryMarked, r.entryErr
+}
 func (r *stateRig) Workspaces(context.Context) ([]idleWorkspace, error) {
 	return []idleWorkspace{{User: "dp_a", Ref: clusterRef("dp_a"), Cluster: true}, {User: "someone"}}, nil
 }
 
 func newStateRig() *stateRig {
-	r := &stateRig{store: &fakeStateStore{objs: map[string]string{}}, leased: true, at: time.Unix(1_800_000_000, 0),
+	r := &stateRig{store: &fakeStateStore{objs: map[string]string{}}, leased: true, at: time.Unix(1_800_000_000, 0), entryExists: true,
 		core: &fakeCore{state: ateapi.ActorState_ACTOR_STATE_RUNNING}}
 	r.stateCopies = newStateCopies(r.store, r.core, r)
 	r.now = func() time.Time { return r.at }
@@ -385,5 +399,22 @@ func TestStateCopyEndpoint(t *testing.T) {
 	}
 	if err := p.RestoreState(ctx, ref, statePart{3, 4}, 5, bytes.NewReader([]byte("parts"))); err != nil || asked != "POST to=3.4" || body != "parts" {
 		t.Fatalf("%v %q %q", err, asked, body)
+	}
+}
+
+func TestStateCopyAfterPutRemovesAMarkedCopy(t *testing.T) {
+	r := newStateRig()
+	r.entryMarked = true
+	r.look("all")
+	if len(r.store.objs) != 0 {
+		t.Fatalf("copy kept for a marked Cluster: %v", r.store.objs)
+	}
+}
+
+func TestStateCopyBringsNothingBackToAMarkedCluster(t *testing.T) {
+	r := newStateRig()
+	r.entryMarked = true
+	if err := r.BringBack(context.Background(), "dp_a", clusterRef("dp_a")); !errors.Is(err, errClusterDeleting) {
+		t.Fatalf("BringBack: %v", err)
 	}
 }
