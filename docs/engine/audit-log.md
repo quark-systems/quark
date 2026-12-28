@@ -170,15 +170,18 @@ tied to a paired device, so its entry carries the device id and no
 person.
 
 - `auth.sign_in`, result `done`: `target_kind` is the way in (`oidc`,
-  `quark_cloud` or `device`), `target_id` the subject or the device id.
-  The actor is the person (accountable: the person who asked), or the
-  device (accountable: not known).
+  `quark_cloud`, `gateway` or `device`), `target_id` the subject or
+  the device id. For a gateway note the issuer and subject are those
+  of the original sign-in, never the gateway's, and the proof is
+  `gateway`. The actor is the person (accountable: the person who
+  asked), or the device (accountable: not known).
 - `auth.refuse`, result `refused`: `target_kind` is `auth_attempt`,
   `target_id` is a fixed kind from code — `oidc_missing`,
   `oidc_invalid`, `oidc_not_allowed`, `oidc_keys_unavailable`,
   `oidc_page`, `cloud_missing`, `cloud_invalid`,
-  `cloud_keys_unavailable`, `device_missing`, `device_unknown` or
-  `pair_code` — and the new
+  `cloud_keys_unavailable`, `device_missing`, `device_unknown`,
+  `pair_code`, `gateway_missing`, `gateway_invalid` or
+  `gateway_not_configured` — and the new
   `count` column holds how many attempts the entry stands for. The
   actor is `unknown` and the accountable person not known: nothing a
   refused request claims (name, email, subject, address, header) goes
@@ -189,11 +192,12 @@ A first page load is told apart from an attack by method and path: a
 `GET` for a non-`/v1` path without a token is sent on to the sign-in
 page, so it gets the `oidc_page` kind, still counted hourly like the
 others. Hooks sit in one accept and one refuse place in each gate:
-`hosted_auth::check` (OIDC), `remote_core::require` (Quark Cloud) and
+`hosted_auth::check` (OIDC), `hosted_auth::check_gateway` (gateway
+signed notes), `remote_core::require` (Quark Cloud) and
 `pairing::gate` / `Pairing::pair` and `Pairing::check` (devices and
-codes). A gateway in front that checks for quarkd, and an open
-hosted listener, check nothing in quarkd, so record nothing. A
-gateway's signed note is not recorded yet. A pairing attempt that is
+codes). A gateway in front that checks for quarkd without signing a
+note, and an open hosted listener, check nothing in quarkd, so record
+nothing. A pairing attempt that is
 not shaped like a code at all (wrong length or letters) is not
 counted under `pair_code`: only a well-formed code that does not
 work is.
@@ -219,7 +223,12 @@ counted, so there is at most one entry an hour per kind. A valid OIDC
 token whose email may not use this workspace is `oidc_not_allowed`,
 and a key fetch that fails is `oidc_keys_unavailable` /
 `cloud_keys_unavailable`, decided from a typed failure, never from
-error text; the answer to the client is unchanged. A failed audit
+error text; the answer to the client is unchanged. A gateway note
+that `verify` does not accept is `gateway_invalid`, a missing, empty
+or unreadable note is `gateway_missing`, and the 503 answer when the
+identity file is missing, empty or malformed is
+`gateway_not_configured`, each decided from where in the gate it was
+refused, never from error text. A failed audit
 write never refuses or slows a request; it is logged with the action
 and target kind (the way in) only, never the target, which for a
 sign-in is the person's id.

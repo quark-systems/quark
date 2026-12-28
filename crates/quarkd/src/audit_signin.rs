@@ -80,6 +80,13 @@ pub const REFUSAL_OIDC_NOT_ALLOWED: &str = "oidc_not_allowed";
 pub const REFUSAL_OIDC_KEYS_UNAVAILABLE: &str = "oidc_keys_unavailable";
 /// The control plane's keys could not be fetched.
 pub const REFUSAL_CLOUD_KEYS_UNAVAILABLE: &str = "cloud_keys_unavailable";
+/// No gateway identity note, an empty one, or one that is not readable text.
+pub const REFUSAL_GATEWAY_MISSING: &str = "gateway_missing";
+/// More than one gateway identity note, or one `verify` does not accept.
+pub const REFUSAL_GATEWAY_INVALID: &str = "gateway_invalid";
+/// The 503 answer when the gateway-pushed identity file is missing,
+/// empty or malformed, so no audience can be checked against.
+pub const REFUSAL_GATEWAY_NOT_CONFIGURED: &str = "gateway_not_configured";
 
 /// Where "now" comes from, so tests control the 12-hour and hourly
 /// windows without sleeping.
@@ -839,42 +846,14 @@ mod tests {
         // No panic, no error propagated: the request path is unaffected.
     }
 
-    // A capture for the global default subscriber: `set_default` is
-    // thread-local, and `write_blocking` runs the write on a
-    // `spawn_blocking` thread, so only a global subscriber sees it.
-    struct LogCapture(Arc<std::sync::Mutex<String>>);
-    impl std::io::Write for LogCapture {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_str(&String::from_utf8_lossy(buf));
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    struct LogCaptureWriter(Arc<std::sync::Mutex<String>>);
-    impl tracing_subscriber::fmt::MakeWriter<'_> for LogCaptureWriter {
-        type Writer = LogCapture;
-        fn make_writer(&self) -> LogCapture {
-            LogCapture(self.0.clone())
-        }
-    }
-    static LOG_CAPTURE: std::sync::OnceLock<Arc<std::sync::Mutex<String>>> =
-        std::sync::OnceLock::new();
-    static LOG_CAPTURE_INIT: std::sync::Once = std::sync::Once::new();
-
+    // The log capture is global and shared (see `test_logs`):
+    // `write_blocking` runs the write on a `spawn_blocking`
+    // thread, so only a global subscriber sees it. The buffer is
+    // never cleared, so the secrets below are made up for this
+    // test alone.
     #[tokio::test]
     async fn a_failed_sign_in_write_logs_no_person_id_email_or_name() {
-        let capture = LOG_CAPTURE.get_or_init(|| Arc::new(std::sync::Mutex::new(String::new())));
-        LOG_CAPTURE_INIT.call_once(|| {
-            let _ = tracing_subscriber::fmt()
-                .with_writer(LogCaptureWriter(capture.clone()))
-                .with_ansi(false)
-                .try_init();
-        });
+        let capture = crate::test_logs::install();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("quark.db");
         let store = Arc::new(Store::open(&path).unwrap());
@@ -893,27 +872,17 @@ mod tests {
             email: Some("person@example.invalid".into()),
             proof: Proof::Oidc,
         };
-        *capture.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
         tr.observe_person(&leaked);
         tr.wait_idle().await;
         let logs = capture.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        assert!(
-            logs.contains("could not record a sign-in"),
-            "expected the sign-in error line, got: {logs}"
-        );
-        assert!(
-            logs.contains("could not record a last-seen time"),
-            "expected the last-seen error line, got: {logs}"
-        );
+        assert!(logs.contains("could not record a sign-in"));
+        assert!(logs.contains("could not record a last-seen time"));
         for secret in [
             "subject-is-email@example.invalid",
             "person@example.invalid",
             "Leaked Person Name",
         ] {
-            assert!(
-                !logs.contains(secret),
-                "{secret} in failed-write logs: {logs}"
-            );
+            assert!(!logs.contains(secret));
         }
     }
 
