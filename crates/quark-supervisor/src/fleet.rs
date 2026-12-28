@@ -248,6 +248,10 @@ pub struct Generation {
     pub token_hash: Option<String>,
     /// Set once its session ended, with the exit code if one is known.
     pub exited: Option<Option<i32>>,
+    /// When its session ended, as recorded: an anchor, in this
+    /// machine's clock, that its server was gone by then.
+    #[serde(default)]
+    pub exited_at: Option<SystemTime>,
     /// When it was launched.
     #[serde(default)]
     pub started_at: Option<SystemTime>,
@@ -588,6 +592,7 @@ impl Worker {
                     agent_session,
                     token_hash,
                     exited: None,
+                    exited_at: None,
                     started_at: Some(at),
                     // Every launch types a brief or the message that woke it, so the
                     // agent is working until it says otherwise. Harnesses whose busy
@@ -674,6 +679,7 @@ impl Worker {
             } => {
                 if let Some(g) = self.current.as_mut().filter(|g| g.id == generation) {
                     g.exited = Some(code);
+                    g.exited_at = Some(at);
                     g.in_turn = false;
                     let ran = g.started_at.and_then(|s| at.duration_since(s).ok());
                     if ran.is_some_and(|ran| ran >= STEADY_AFTER) {

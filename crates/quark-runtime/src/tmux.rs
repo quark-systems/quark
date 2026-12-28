@@ -374,13 +374,18 @@ impl SessionBackend for TmuxSessions {
             }
             return Err(e);
         }
+        let pid = self
+            .tmux(&["list-panes", "-t", &spec.name, "-F", "#{pane_pid}"], None)
+            .await
+            .ok()
+            .and_then(|out| out.stdout_str().trim().parse().ok());
         Ok(SessionInfo {
             id: SessionId(spec.name.clone()),
             name: spec.name.clone(),
             task: spec.task.clone(),
             alive: true,
             exit_code: None,
-            pid: None,
+            pid,
         })
     }
 
@@ -492,9 +497,10 @@ impl SessionBackend for TmuxSessions {
         let out = self
             .tmux(
                 &[
-                    "list-sessions",
+                    "list-panes",
+                    "-a",
                     "-F",
-                    "#{session_name}|#{pane_dead}|#{pane_dead_status}",
+                    "#{session_name}|#{pane_dead}|#{pane_dead_status}|#{pane_pid}",
                 ],
                 None,
             )
@@ -503,7 +509,14 @@ impl SessionBackend for TmuxSessions {
             return Ok(Vec::new());
         }
         let out = out.check("listing sessions")?;
-        Ok(out.stdout_str().lines().filter_map(parse_session).collect())
+        // A session is a window; its first pane stands for it.
+        let mut seen = std::collections::HashSet::new();
+        Ok(out
+            .stdout_str()
+            .lines()
+            .filter_map(parse_session)
+            .filter(|s| seen.insert(s.id.clone()))
+            .collect())
     }
 }
 
@@ -586,7 +599,8 @@ impl OutputStream for Poll {
 /// tmux sometimes marks a pane dead without ever recording its status or
 /// signal, so an exited session can report no code.
 fn parse_session(line: &str) -> Option<SessionInfo> {
-    let mut f = line.rsplitn(3, '|');
+    let mut f = line.rsplitn(4, '|');
+    let pid = f.next()?.parse().ok();
     let status = f.next()?;
     let dead = f.next()? == "1";
     let name = f.next()?;
@@ -596,7 +610,7 @@ fn parse_session(line: &str) -> Option<SessionInfo> {
         task: None,
         alive: !dead,
         exit_code: if dead { status.parse().ok() } else { None },
-        pid: None,
+        pid,
     })
 }
 
@@ -610,13 +624,14 @@ mod tests {
 
     #[test]
     fn dead_panes_are_exited_with_any_known_code() {
-        let s = parse_session("sub-a|0|").unwrap();
+        let s = parse_session("sub-a|0||4242").unwrap();
         assert!(s.alive);
-        let s = parse_session("sub-a|1|").unwrap();
+        assert_eq!(s.pid, Some(4242));
+        let s = parse_session("sub-a|1||4242").unwrap();
         assert_eq!((s.alive, s.exit_code), (false, None));
-        let s = parse_session("sub-a|1|5").unwrap();
+        let s = parse_session("sub-a|1|5|4242").unwrap();
         assert_eq!((s.alive, s.exit_code), (false, Some(5)));
-        let s = parse_session("a|b|1|0").unwrap();
+        let s = parse_session("a|b|1|0|4242").unwrap();
         assert_eq!((s.name.as_str(), s.exit_code), ("a|b", Some(0)));
     }
 

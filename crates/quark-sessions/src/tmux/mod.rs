@@ -52,7 +52,7 @@ const REAP_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
 const TASK_OPTION: &str = "@quark_task";
 
 const LIST_FORMAT: &str = "#{session_id}|#{window_id}|#{pane_id}|#{pane_index}|#{pane_dead}|\
-#{pane_dead_status}|#{@quark_task}|#{window_name}";
+#{pane_dead_status}|#{@quark_task}|#{window_name}|#{pane_pid}";
 
 /// Sessions on one private tmux server. Cheap to clone.
 #[derive(Clone)]
@@ -81,6 +81,8 @@ struct Pane {
     dead_status: Option<i32>,
     name: String,
     task: Option<TaskId>,
+    /// The pane's process pid, on the tmux server's machine.
+    pid: Option<u32>,
 }
 
 impl TmuxBackend {
@@ -233,6 +235,9 @@ impl TmuxBackend {
 }
 
 fn parse_pane(line: &str) -> Option<Pane> {
+    // The pid comes last; the name may itself contain `|`.
+    let (line, pid) = line.rsplit_once('|')?;
+    let pid: Option<u32> = pid.parse().ok();
     let mut f = line.splitn(8, '|');
     let session_id = f.next()?.to_string();
     let window_id = f.next()?.to_string();
@@ -251,6 +256,7 @@ fn parse_pane(line: &str) -> Option<Pane> {
         dead_status,
         name,
         task,
+        pid,
     })
 }
 
@@ -275,7 +281,7 @@ fn info(p: Pane) -> SessionInfo {
         task: p.task,
         alive: !p.dead,
         exit_code: p.dead.then_some(p.dead_status).flatten(),
-        pid: None,
+        pid: p.pid,
     }
 }
 
@@ -304,12 +310,22 @@ impl SessionBackend for TmuxBackend {
                 ServerError::Parse(m) => CoreError::Invalid(m),
                 e => backend(e),
             })?;
-        let pane = server
-            .run(&["display-message", "-p", "-t", &target, "#{pane_id}"])
+        let shown = server
+            .run(&[
+                "display-message",
+                "-p",
+                "-t",
+                &target,
+                "#{pane_id}|#{pane_pid}",
+            ])
             .await
-            .map_err(backend)?
-            .trim()
-            .to_string();
+            .map_err(backend)?;
+        let mut fields = shown.trim().split('|');
+        let pane = fields.next().unwrap_or_default().to_string();
+        let pid = fields
+            .next()
+            .and_then(|v| v.parse().ok())
+            .filter(|p| *p != 0);
         if let Some(task) = &spec.task {
             server
                 .run(&["set-option", "-w", "-t", &pane, TASK_OPTION, task.as_str()])
@@ -323,7 +339,7 @@ impl SessionBackend for TmuxBackend {
             task: spec.task.clone(),
             alive: true,
             exit_code: None,
-            pid: None,
+            pid,
         })
     }
 
@@ -573,16 +589,18 @@ mod tests {
 
     #[test]
     fn parses_list_rows() {
-        let p = parse_pane("$1|@2|%4|0|0||t-1|work|er").unwrap();
+        let p = parse_pane("$1|@2|%4|0|0||t-1|work|er|4242").unwrap();
         assert_eq!(p.pane_id, "%4");
         assert_eq!(p.name, "work|er");
         assert_eq!(p.task, Some(TaskId::new("t-1")));
         assert!(!p.dead);
-        assert!(parse_pane("$1|@2|%4|0|0|||w").unwrap().task.is_none());
-        let dead = info(parse_pane("$1|@2|%4|0|1|3|t-1|w").unwrap());
+        assert_eq!(p.pid, Some(4242));
+        assert!(parse_pane("$1|@2|%4|0|0|||w|4242").unwrap().task.is_none());
+        let dead = info(parse_pane("$1|@2|%4|0|1|3|t-1|w|4242").unwrap());
         assert!(!dead.alive);
         assert_eq!(dead.exit_code, Some(3));
-        let unreaped = info(parse_pane("$1|@2|%4|0|1||t-1|w").unwrap());
+        assert_eq!(dead.pid, Some(4242));
+        let unreaped = info(parse_pane("$1|@2|%4|0|1||t-1|w|4242").unwrap());
         assert!(!unreaped.alive);
         assert_eq!(unreaped.exit_code, None);
         assert!(parse_pane("junk").is_none());

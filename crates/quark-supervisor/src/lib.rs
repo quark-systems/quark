@@ -27,6 +27,7 @@ pub mod events;
 mod fleet;
 pub mod hosts;
 pub mod launch;
+pub mod opencode_watch;
 // The settle code lives in `quark-settle`, shared with the relay on a
 // worker host; the path stays `quark_supervisor::opencode_settle`.
 pub use quark_settle as opencode_settle;

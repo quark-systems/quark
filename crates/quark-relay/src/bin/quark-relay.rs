@@ -13,6 +13,10 @@
 //! stdin, see `quark_relay::bob`).
 //! `quark-relay opencode`: what OpenCode wrote in one session (JSON on stdin,
 //! see `quark_relay::opencode`).
+//! `quark-relay opencode-server`: whether a worker screen process still
+//! has its own `opencode serve --stdio` child and whether its session
+//! is claimed by another server (JSON on stdin, see
+//! `quark_relay::opencode_server`).
 //! `quark-relay opencode-session`: whether OpenCode's database holds one
 //! exact session id (JSON on stdin, see `quark_relay::opencode_session`).
 //! `quark-relay opencode-jobs`: whether OpenCode's database has a
@@ -36,7 +40,7 @@ const USAGE: &str =
                      [--listen-port N] | quark-relay prepare | \
                      quark-relay conversation | quark-relay bob | \
                      quark-relay opencode | quark-relay opencode-session | \
-                     quark-relay opencode-jobs | \
+                     quark-relay opencode-jobs | quark-relay opencode-server | \
                      quark-relay opencode-settle | \
                      quark-relay opencode-settle-cancel | \
                      quark-relay worktree | quark-relay version";
@@ -117,6 +121,19 @@ async fn main() {
                 };
             let db = quark_transcript::opencode::db_from_env();
             let answer = quark_relay::opencode::run(&req, db.as_deref());
+            println!("{}", serde_json::to_string(&answer).unwrap_or_default());
+        }
+        Some("opencode-server") => {
+            let req: quark_relay::opencode_server::Request =
+                match serde_json::from_reader(std::io::stdin().lock()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("quark-relay opencode-server: {e}");
+                        std::process::exit(2);
+                    }
+                };
+            let db = quark_transcript::opencode::db_from_env();
+            let answer = quark_relay::opencode_server::run(&req, db.as_deref());
             println!("{}", serde_json::to_string(&answer).unwrap_or_default());
         }
         Some("opencode-session") => {

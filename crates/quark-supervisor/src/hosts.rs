@@ -161,6 +161,22 @@ pub trait HostPlace: Send + Sync {
         Ok(None)
     }
 
+    /// Whether the worker screen process `pid` still has its own
+    /// `opencode serve --stdio` child, and whether `session` is
+    /// claimed by another server, as the host's relay reports.
+    /// `None` when the relay is too old to know the question:
+    /// "cannot tell", never gone.
+    async fn opencode_server(
+        &self,
+        _pid: u32,
+        _session: &str,
+        _gone_since_ms: Option<i64>,
+        _last_turn_ms: Option<i64>,
+        _mark_only: bool,
+    ) -> Result<Option<ServerAnswer>> {
+        Ok(None)
+    }
+
     /// Settle one of Quark's own ended workers' OpenCode sessions in
     /// the host's database, as on this machine. `None` when the
     /// host's relay is too old to know the request: not a failure, so
@@ -221,6 +237,18 @@ pub trait HostPlace: Send + Sync {
         folder: &Path,
         env: &BTreeMap<String, String>,
     ) -> Result<Option<bool>>;
+}
+
+/// What a worker host's relay said about an OpenCode worker's
+/// server and session, as [`HostPlace::opencode_server`] returns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerAnswer {
+    pub state: quark_harness::opencode::ServerState,
+    pub claimed: quark_harness::opencode::Claimed,
+    pub claim_ms: Option<i64>,
+    /// The host's time when it answered, epoch ms: the domain a
+    /// first-Gone time must be kept in for its clock.
+    pub now_ms: Option<i64>,
 }
 
 /// What a host's cancel of a settle found.
