@@ -140,7 +140,10 @@ async fn call(
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
     let text = String::from_utf8(bytes.to_vec()).unwrap();
     for marker in ["FAKE-VALUE-9f3", "FAKE-TOKEN-7d2", "sk-audit-test"] {
-        assert!(!text.contains(marker), "{method} {uri}: {text}");
+        assert!(
+            !text.contains(marker),
+            "{method} {uri} answered with a secret value"
+        );
     }
     status
 }
