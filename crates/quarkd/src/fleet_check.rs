@@ -459,7 +459,13 @@ impl FleetCheck {
              Look at it and unblock it: steer it, relaunch or cancel it, or ask the user.",
             q.idle.as_secs() / 60
         );
-        deliver(&self.coordinator, q, &note, "a background command past the limit").await
+        deliver(
+            &self.coordinator,
+            q,
+            &note,
+            "a background command past the limit",
+        )
+        .await
     }
 
     async fn wake_stopped_mid(
@@ -674,11 +680,17 @@ mod tests {
         let t0 = Instant::now();
         let q = quiet("t", "g", 16);
         assert_eq!(kinds(&plan.decide(&[q.clone()], AFTER, t0)), ["nudge"]);
-        assert_eq!(kinds(&plan.decide(&[q.clone()], AFTER, t0 + mins(20))), ["wake"]);
+        assert_eq!(
+            kinds(&plan.decide(&[q.clone()], AFTER, t0 + mins(20))),
+            ["wake"]
+        );
         // The request failed: forget the wake, so it is not held
         // back for WAKE_EVERY by a wake nobody received.
         plan.wake_failed(&q);
-        assert_eq!(kinds(&plan.decide(&[q.clone()], AFTER, t0 + mins(25))), ["wake"]);
+        assert_eq!(
+            kinds(&plan.decide(&[q.clone()], AFTER, t0 + mins(25))),
+            ["wake"]
+        );
     }
 
     /// An event log whose appends always fail, so a coordinator's
@@ -691,14 +703,8 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl quark_core::EventLog for FailingEventLog {
-        async fn append(
-            &self,
-            event: quark_core::NewEvent,
-        ) -> quark_core::Result<quark_core::Seq> {
-            if self
-                .fail
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
+        async fn append(&self, event: quark_core::NewEvent) -> quark_core::Result<quark_core::Seq> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(quark_core::CoreError::Backend("test log is down".into()));
             }
             // Delegate to an in-memory log kept beside the flag.

@@ -1804,12 +1804,10 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert!(
-            fleet
-                .get(&ProjectId::from("p"), &TaskId::from("t1"))
-                .unwrap()
-                .stopped_mid()
-        );
+        assert!(fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap()
+            .stopped_mid());
     }
 
     #[tokio::test]
@@ -1862,7 +1860,8 @@ mod tests {
                 .get(&ProjectId::from("p"), &TaskId::from("t1"))
                 .unwrap();
             assert!(
-                !w.last_report().is_some_and(|r| r.state == "working" && r.done_before),
+                !w.last_report()
+                    .is_some_and(|r| r.state == "working" && r.done_before),
                 "a non-progress message must not start a round: {w:?}"
             );
             assert!(!w.stopped_mid());
@@ -1886,7 +1885,9 @@ mod tests {
         let w = fleet
             .get(&ProjectId::from("p"), &TaskId::from("t1"))
             .unwrap();
-        assert!(w.last_report().is_some_and(|r| r.state == "working" && r.done_before));
+        assert!(w
+            .last_report()
+            .is_some_and(|r| r.state == "working" && r.done_before));
     }
 
     #[tokio::test]
