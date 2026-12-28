@@ -1,0 +1,119 @@
+# Process-only isolation (Linux)
+
+A worker may run in a bubblewrap wrapper that gives it its own
+process list and nothing else. It is built in `crates/quark-isolation`
+(`HostIsolation::wrap_process_only`, checked by
+`check_process_only`) and is not used by any caller yet: no setting
+turns it on, and no worker starts this way until a caller decides to
+ask for it. The default, and `Sandbox`, are unchanged.
+
+It **stops accidents, not a worker that means harm**. A worker inside
+it can still reach the Docker socket, servers on loopback and the
+shared filesystem, and can write anywhere it could write before.
+What it cannot do is see, signal or read the environment of another
+worker's processes: they are in a different PID namespace, and
+`/proc` inside is fresh for that namespace. `sudo` and other setuid
+programs do not gain rights inside (bubblewrap sets
+`no_new_privs`). It is not available on macOS, which has no PID
+namespace equivalent.
+
+## What the wrapper does
+
+The command is started as
+
+```
+sh -c 'trap "" HUP TERM INT QUIT; exec "$@"' sh \
+  bwrap --unshare-user --unshare-pid --bind / / --dev-bind /dev /dev \
+    --proc /proc [--perms 0444 --ro-bind-data FD DEST ...] \
+    --chdir <worktree> -- env --default-signal=HUP,TERM,INT,QUIT <command>
+```
+
+- `--unshare-user`: explicit, because a non-root caller cannot make a
+  PID namespace without a user namespace unless `bwrap` is installed
+  setuid root; the behaviour should not depend on the installation.
+- `--unshare-pid` with `--proc`: the whole point of the mode.
+- `--bind / /` read-write and the host `/dev`: files and network are
+  exactly as today. No writable-path list, no network namespace.
+- No `--unshare-ipc`, `--unshare-uts` or `--unshare-cgroup`:
+  shared memory, host name and cgroup stay shared, as today. Only
+  processes are separated.
+- No `--new-session`: the agent must stay in the wrapper's process
+  group, so a group signal reaches it directly (below).
+- Exit code: `bwrap` returns the initial application process's exit
+  status (man `bwrap`, EXIT STATUS), so no translation is needed.
+
+### Signals
+
+`bwrap` has the default handling of HUP/TERM and dies on them,
+taking the agent with it before it can save. So HUP/TERM/INT/QUIT
+are ignored before `bwrap` starts and reset to default for the
+agent with `env --default-signal` (GNU coreutils 8.31 or newer;
+the check reports the mode unavailable without it). A signal sent
+only to the outer pid does **not** reach the agent — the caller
+must signal the whole process group, as Quark's stop does. Ctrl-C
+is the same group INT; Ctrl-Z stops the group and the agent
+stays stopped. There is a short moment at every start, before the
+outer `sh` has installed its traps, in which an INT ends the outer
+shell instead of reaching the agent. Tested in
+`crates/quark-isolation/tests/process_only.rs`. A session leader's
+group is orphaned, so Linux drops TSTP's default action for it
+whether wrapped or not; the Ctrl-Z test therefore compares wrapped
+and unwrapped in the same setting, and a real stop needs an
+interactive shell with job control in between (the Engine trial).
+
+`--die-with-parent` is a caller choice, off by default. The man page
+ties it to the thread that started the process (`PR_SET_PDEATHSIG`),
+not only to the process: Quark starts sessions on a blocking thread
+that ends after about 10 seconds idle, so with the flag on a worker
+would be killed shortly after launch. A caller that starts the
+process on a thread that outlives the worker may ask for it.
+
+### ssh configuration
+
+In the user namespace root-owned files appear owned by `nobody`,
+and ssh refuses a configuration file it does not find owned by the
+user or root. Only the files ssh *includes* need the fix:
+`/etc/ssh/ssh_config` itself is accepted as-is. At wrap time,
+`quark-isolation` follows every `Include` line in
+`/etc/ssh/ssh_config` (including lines after `Host` and `Match`
+lines — ssh opens Includes after `Host` even when it does not
+match, and following all of them is harmless), through absolute and
+relative paths, globs and symlinks, to a fixed depth of 3. A file
+is handed in only if ssh would accept it outside — a regular file
+owned by root or by the user, not writable by group or others,
+checked on the opened file. The open file is passed to `bwrap` as
+a descriptor and bound over its path with `--perms 0444
+--ro-bind-data`: inside it belongs to the user and is read-only,
+with nothing stored on disk. A file that fails the check stays as
+it is, so ssh still refuses it. Never a key, never
+`sshd_config*`, never `~/.ssh`.
+
+Other owner checks looked for, on this machine (bwrap 0.6.1):
+`git config --global` works inside; `sudo` fails inside for the
+separate reason above (`no_new_privs`), not file ownership;
+coreutils and Python do not check file owners. ssh's client
+configuration was the only one found.
+
+## The check
+
+`check_process_only` does not accept "`true` exits 0". It runs the
+wrapper around a check that fails if this process's pid is visible
+in `/proc` inside, or if `/proc` is not fresh (no pid 1). It also
+verifies `env --default-signal` exists, and, where `ssh` is
+installed and `ssh -G` works outside, that it still works inside
+with the ssh binds applied. A missing `bwrap`, a refused namespace
+and a namespace that still shows a host process are reported as
+different reasons, never as success. A caller that wants the mode
+should run it first and decide what a failure means; the check
+itself decides nothing.
+
+## Sources
+
+- Local man page: `man bwrap`, bubblewrap 0.6.1 (this machine).
+- Upstream man page: Debian testing `bwrap.1`, bubblewrap 0.13.1
+  (<https://manpages.debian.org/testing/bubblewrap/bwrap.1.en.html>),
+  checked 28 December 2026 for `--die-with-parent`, `--new-session`,
+  `--unshare-pid` and EXIT STATUS.
+- Behaviour above (signal handling, ssh, thread death) was tried on
+  this machine with processes the test started itself, in a temp
+  folder; see `crates/quark-isolation/tests/process_only.rs`.
