@@ -129,9 +129,12 @@ pub async fn create_project(
     }
     // On a data plane its creator is accountable for its commits.
     let owner = super::owners::caller_as_owner(claims.as_deref());
+    let changed_by = claims
+        .as_deref()
+        .and_then(crate::person::Person::from_claims);
     Ok((
         StatusCode::CREATED,
-        Json(create_and_provision(&state, input, owner).await?),
+        Json(create_and_provision(&state, input, owner, changed_by).await?),
     ))
 }
 
@@ -141,8 +144,9 @@ pub(super) async fn create_and_provision(
     state: &AppState,
     input: CreateProject,
     owner: Option<crate::store::ProjectOwner>,
+    changed_by: Option<crate::person::Person>,
 ) -> Result<Project, ApiError> {
-    create_and_provision_as(state, None, input, owner).await
+    create_and_provision_as(state, None, input, owner, changed_by).await
 }
 
 /// [`create_and_provision`] under `id` when given, as a Project import that
@@ -152,6 +156,7 @@ pub(super) async fn create_and_provision_as(
     id: Option<String>,
     input: CreateProject,
     owner: Option<crate::store::ProjectOwner>,
+    changed_by: Option<crate::person::Person>,
 ) -> Result<Project, ApiError> {
     let input = provision::normalize(input).map_err(ApiError::invalid)?;
     // A Project needs an agent to run its coordinator and workers.
@@ -173,7 +178,7 @@ pub(super) async fn create_and_provision_as(
     let project = db(state, move |s| {
         let p = s.create_project_as(id, input)?;
         if let Some(o) = &owner {
-            s.set_project_owner(&p.id, o)?;
+            s.set_project_owner_by(&p.id, o, changed_by.as_ref())?;
         }
         Ok(p)
     })
@@ -251,6 +256,7 @@ pub async fn project_action(
         Some((id, "split")) => Ok(super::project_split::apply_split(
             state,
             rt,
+            claims,
             Path(id.to_string()),
             Json(json(&body)?),
         )
@@ -299,6 +305,24 @@ const OWNER_VERBS: [&str; 9] = [
     "untransfer",
 ];
 
+fn is_owner(
+    owner: Option<crate::store::ProjectOwner>,
+    person: &crate::person::Person,
+    own_issuer: Option<&str>,
+) -> bool {
+    owner.is_some_and(|o| {
+        crate::person::person_match(
+            &crate::person::StoredPerson {
+                issuer: o.issuer.clone(),
+                subject: o.user_id.clone(),
+                proof: o.proof.clone(),
+            },
+            person,
+            own_issuer,
+        )
+    })
+}
+
 /// Refuses a signed-in caller who neither owns Project `id` nor is an
 /// admin. Without a token (the Local quarkd) everyone may.
 pub(super) async fn owner_or_admin(
@@ -314,21 +338,15 @@ pub(super) async fn owner_or_admin(
     }
     let pid = id.to_string();
     let owner = db(state, move |s| s.project_owner(&pid)).await?;
-    let candidate = crate::person::PersonKey::from_claims(c).unwrap_or(crate::person::PersonKey {
-        issuer: c.iss.trim_end_matches('/').to_owned(),
-        subject: c.sub.clone(),
-    });
-    if owner.is_some_and(|o| {
-        crate::person::keys_match(
-            &crate::person::PersonKey {
-                issuer: o.issuer.clone(),
-                subject: o.user_id.clone(),
-            },
-            &o.proof,
-            &candidate,
-            "quark_cloud",
-        )
-    }) {
+    // No person (a node or core token) means no match.
+    let Some(person) = crate::person::Person::from_claims(c) else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only the Project's owner or an admin may do that",
+        ));
+    };
+    if is_owner(owner, &person, state.store.own_issuer().as_deref()) {
         return Ok(());
     }
     Err(ApiError::new(
@@ -2592,6 +2610,44 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn an_oidc_or_declared_person_with_the_owners_id_is_not_the_owner() {
+        let owner = Some(crate::store::ProjectOwner::from_github(
+            "https://cp.example",
+            "usr_1",
+            Some("Ada"),
+            "1",
+            "ada",
+        ));
+        let person = |issuer: &str, proof: crate::person::Proof| crate::person::Person {
+            issuer: issuer.into(),
+            subject: "usr_1".into(),
+            name: None,
+            email: None,
+            proof,
+        };
+        assert!(is_owner(
+            owner.clone(),
+            &person("https://cp.example", crate::person::Proof::QuarkCloud),
+            Some("https://cp.example")
+        ));
+        assert!(!is_owner(
+            owner.clone(),
+            &person("https://id.example", crate::person::Proof::Oidc),
+            Some("https://cp.example")
+        ));
+        assert!(!is_owner(
+            owner.clone(),
+            &person("https://cp.example", crate::person::Proof::Declared),
+            Some("https://cp.example")
+        ));
+        assert!(!is_owner(
+            None,
+            &person("https://cp.example", crate::person::Proof::QuarkCloud),
+            Some("https://cp.example")
+        ));
     }
 
     #[test]

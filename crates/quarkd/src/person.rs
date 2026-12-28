@@ -111,92 +111,83 @@ impl Person {
     }
 }
 
-/// The `(issuer, subject)` pair identifying a person, as stored for an
-/// owner. A stored issuer may be empty (a row written before issuers were
-/// kept, or by an older quarkd): it means this Quark's own Quark Cloud
-/// and nothing else; see [`keys_match`].
+/// A person as stored for an owner: the issuer's subject, the issuer
+/// that vouched for them, and how they were verified (a proof string).
+/// An empty issuer means this Quark's own Quark Cloud; an empty proof
+/// marks a row an older quarkd wrote after a rollback, which is legacy
+/// Quark Cloud (older versions write only Quark Cloud owners) and is
+/// repaired at start by `Store::fill_empty_issuers`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct PersonKey {
+pub struct StoredPerson {
     pub issuer: String,
     pub subject: String,
+    pub proof: String,
 }
 
-impl PersonKey {
+impl StoredPerson {
     pub fn from_person(p: &Person) -> Self {
         Self {
             issuer: p.issuer.clone(),
             subject: p.subject.clone(),
+            proof: p.proof.as_str().into(),
         }
     }
-
-    pub fn from_claims(claims: &Claims) -> Option<Self> {
-        Person::from_claims(claims).map(|p| Self::from_person(&p))
-    }
 }
 
-/// This Quark's own Quark Cloud address (no trailing slash), set at start
-/// from the configured control plane. An empty stored issuer stands for
-/// this address and for nothing else.
-static OWN_ISSUER: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
-
-pub fn set_own_issuer(issuer: &str) {
-    if let Ok(mut g) = OWN_ISSUER.write() {
-        *g = Some(issuer.trim_end_matches('/').to_owned());
-    }
-}
-
-pub fn own_issuer() -> Option<String> {
-    OWN_ISSUER.read().ok().and_then(|g| g.clone())
-}
-
-/// The one comparison for people: stored record vs candidate, by issuer
-/// and subject, with the empty-issuer rule in this one place.
-///
-/// - A `declared` proof on either side never matches: a declared person
-///   passes no check that needs a sign-in.
-/// - An empty stored issuer means this Quark's own Quark Cloud: the
-///   candidate must be a proven Quark Cloud person from that issuer. An
-///   empty stored proof (a row an older quarkd wrote after a rollback)
-///   is likewise legacy Quark Cloud, so it matches the same way. When
-///   this Quark's own issuer is not yet known, an empty stored issuer
-///   still matches only a proven Quark Cloud candidate.
-/// - Otherwise issuer and subject must be equal, and the candidate must
-///   be proven.
-pub fn keys_match(
-    stored: &PersonKey,
-    stored_proof: &str,
-    candidate: &PersonKey,
-    candidate_proof: &str,
-) -> bool {
-    if stored_proof == "declared" || candidate_proof == "declared" {
-        return false;
-    }
-    if candidate_proof == "declared" || candidate_proof.is_empty() {
-        return false;
-    }
-    if stored_proof.is_empty() || stored.issuer.is_empty() {
-        if candidate_proof != "quark_cloud" || stored.subject != candidate.subject {
-            return false;
+impl Proof {
+    /// Parse a stored proof. Empty is legacy Quark Cloud (see
+    /// [`StoredPerson`]); anything unknown parses to `None` and never
+    /// matches.
+    pub fn parse(raw: &str) -> Option<Proof> {
+        match raw {
+            "" | "quark_cloud" => Some(Proof::QuarkCloud),
+            "oidc" => Some(Proof::Oidc),
+            "gateway" => Some(Proof::Gateway),
+            "declared" => Some(Proof::Declared),
+            _ => None,
         }
-        return match own_issuer() {
-            Some(own) => {
-                candidate.issuer == own
-                    || (!stored_proof.is_empty() && stored.issuer == candidate.issuer)
-            }
-            None => true,
-        };
     }
-    stored.issuer == candidate.issuer && stored.subject == candidate.subject
 }
 
-/// Whether the candidate person is the stored one (see [`keys_match`]).
-pub fn person_matches(stored: &PersonKey, stored_proof: &str, candidate: &Person) -> bool {
-    keys_match(
-        stored,
-        stored_proof,
-        &PersonKey::from_person(candidate),
-        candidate.proof.as_str(),
-    )
+/// Resolve an issuer for comparison: an empty one is this Quark's own
+/// Quark Cloud (`own_issuer`, when known; otherwise the empty string,
+/// which only matches another empty one).
+fn resolve_issuer(issuer: &str, own_issuer: Option<&str>) -> String {
+    if issuer.is_empty() {
+        own_issuer.unwrap_or("").to_owned()
+    } else {
+        issuer.to_owned()
+    }
+}
+
+/// The one comparison for people, taking two records: same person when
+/// the resolved issuers and subjects are equal and both proofs parse to
+/// a proven proof. A declared proof on either side never matches, and
+/// an unknown proof on either side never matches. `own_issuer` is this
+/// Quark's own Quark Cloud address, passed in so tests cannot affect
+/// each other through shared state.
+pub fn records_match(a: &StoredPerson, b: &StoredPerson, own_issuer: Option<&str>) -> bool {
+    let (Some(pa), Some(pb)) = (Proof::parse(&a.proof), Proof::parse(&b.proof)) else {
+        return false;
+    };
+    if !pa.is_proven() || !pb.is_proven() {
+        return false;
+    }
+    a.subject == b.subject
+        && resolve_issuer(&a.issuer, own_issuer) == resolve_issuer(&b.issuer, own_issuer)
+}
+
+impl Proof {
+    fn is_proven(&self) -> bool {
+        !matches!(self, Proof::Declared)
+    }
+}
+
+/// Whether the verified candidate is the stored person (see
+/// [`records_match`]). A candidate that is not a proven person, or a
+/// stored record with an unknown or declared proof, never matches.
+pub fn person_match(stored: &StoredPerson, candidate: &Person, own_issuer: Option<&str>) -> bool {
+    records_match(stored, &StoredPerson::from_person(candidate), own_issuer)
 }
 
 /// How a call came in, as far as Quark verifies it today. This is not the
@@ -266,76 +257,103 @@ mod tests {
     }
 
     #[test]
-    fn keys_match_uses_issuer_and_subject_and_empty_issuer_means_own_cloud() {
-        set_own_issuer("https://cp.example/");
-        let key = |issuer: &str, subject: &str| PersonKey {
+    fn records_match_uses_issuer_and_subject_and_empty_issuer_means_own_cloud() {
+        let rec = |issuer: &str, subject: &str, proof: &str| StoredPerson {
             issuer: issuer.into(),
             subject: subject.into(),
+            proof: proof.into(),
         };
+        let own = Some("https://cp.example");
         // Same subject, different issuers: different people.
-        assert!(!keys_match(
-            &key("https://cp.example", "u1"),
-            "quark_cloud",
-            &key("https://id.example", "u1"),
-            "oidc"
+        assert!(!records_match(
+            &rec("https://cp.example", "u1", "quark_cloud"),
+            &rec("https://id.example", "u1", "oidc"),
+            own
         ));
-        // OIDC subject equal to a Quark Cloud id does not match.
-        assert!(!keys_match(
-            &key("https://cp.example", "u1"),
-            "quark_cloud",
-            &key("https://id.example", "u1"),
-            "oidc"
+        assert!(records_match(
+            &rec("https://cp.example", "u1", "quark_cloud"),
+            &rec("https://cp.example", "u1", "quark_cloud"),
+            own
         ));
-        assert!(keys_match(
-            &key("https://cp.example", "u1"),
-            "quark_cloud",
-            &key("https://cp.example", "u1"),
-            "quark_cloud"
+        // Empty issuer means this Quark's own Quark Cloud, on either side.
+        assert!(records_match(
+            &rec("", "u1", "quark_cloud"),
+            &rec("https://cp.example", "u1", "quark_cloud"),
+            own
         ));
-        // Empty stored issuer matches only this Quark's own Quark Cloud.
-        assert!(keys_match(
-            &key("", "u1"),
-            "quark_cloud",
-            &key("https://cp.example", "u1"),
-            "quark_cloud"
+        assert!(records_match(
+            &rec("https://cp.example", "u1", "quark_cloud"),
+            &rec("", "u1", "quark_cloud"),
+            own
         ));
-        assert!(!keys_match(
-            &key("", "u1"),
-            "quark_cloud",
-            &key("https://other.example", "u1"),
-            "quark_cloud"
+        assert!(!records_match(
+            &rec("", "u1", "quark_cloud"),
+            &rec("https://other.example", "u1", "quark_cloud"),
+            own
         ));
-        assert!(!keys_match(
-            &key("", "u1"),
-            "quark_cloud",
-            &key("https://cp.example", "u1"),
-            "oidc"
+        assert!(!records_match(
+            &rec("", "u1", "quark_cloud"),
+            &rec("https://id.example", "u1", "oidc"),
+            own
         ));
-        // Empty stored proof (older quarkd row) is legacy Quark Cloud.
-        assert!(keys_match(
-            &key("", "u1"),
-            "",
-            &key("https://cp.example", "u1"),
-            "quark_cloud"
+        // Empty proof is legacy Quark Cloud (a rollback row).
+        assert!(records_match(
+            &rec("", "u1", ""),
+            &rec("https://cp.example", "u1", "quark_cloud"),
+            own
         ));
-        assert!(!keys_match(
-            &key("", "u1"),
-            "",
-            &key("https://cp.example", "u1"),
-            "oidc"
+        // Declared never matches, either side; unknown proofs never match.
+        assert!(!records_match(
+            &rec("https://id.example", "u1", "declared"),
+            &rec("https://id.example", "u1", "oidc"),
+            own
         ));
-        // Declared never matches, either side.
-        assert!(!keys_match(
-            &key("https://id.example", "u1"),
-            "declared",
-            &key("https://id.example", "u1"),
-            "oidc"
+        assert!(!records_match(
+            &rec("https://id.example", "u1", "oidc"),
+            &rec("https://id.example", "u1", "declared"),
+            own
         ));
-        assert!(!keys_match(
-            &key("https://id.example", "u1"),
-            "oidc",
-            &key("https://id.example", "u1"),
-            "declared"
+        assert!(!records_match(
+            &rec("https://id.example", "u1", "bogus"),
+            &rec("https://id.example", "u1", "oidc"),
+            own
+        ));
+        // With the own issuer unknown, an empty issuer only matches an
+        // empty one, never a named issuer.
+        assert!(!records_match(
+            &rec("", "u1", "quark_cloud"),
+            &rec("https://cp.example", "u1", "quark_cloud"),
+            None
+        ));
+        assert!(records_match(
+            &rec("", "u1", "quark_cloud"),
+            &rec("", "u1", "quark_cloud"),
+            None
+        ));
+    }
+
+    #[test]
+    fn person_match_needs_a_proven_candidate() {
+        let stored = StoredPerson {
+            issuer: "https://cp.example".into(),
+            subject: "u1".into(),
+            proof: "quark_cloud".into(),
+        };
+        let cloud = Person::from_claims(&claims("user", "u1", "https://cp.example")).unwrap();
+        assert!(person_match(&stored, &cloud, Some("https://cp.example")));
+        let oidc = Person::from_oidc("https://id.example".into(), "u1".into(), None, None).unwrap();
+        assert!(!person_match(&stored, &oidc, Some("https://cp.example")));
+        let declared = Person {
+            issuer: "https://cp.example".into(),
+            subject: "u1".into(),
+            name: None,
+            email: None,
+            proof: Proof::Declared,
+        };
+        assert!(!person_match(
+            &stored,
+            &declared,
+            Some("https://cp.example")
         ));
     }
 

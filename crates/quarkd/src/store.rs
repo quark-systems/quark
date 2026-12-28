@@ -213,6 +213,10 @@ pub struct Store {
     bus: broadcast::Sender<Event>,
     /// The activity timeline folded from `events` (`crate::activity`).
     activity: Mutex<crate::activity::ActivityModel>,
+    /// This Quark's own Quark Cloud address, set at start when the
+    /// control plane is configured; empty stored owner issuers stand
+    /// for it (see `crate::person::records_match`).
+    own_issuer: Mutex<Option<String>>,
 }
 
 impl Store {
@@ -241,7 +245,19 @@ impl Store {
             conn: Mutex::new(conn),
             bus,
             activity: Mutex::new(Default::default()),
+            own_issuer: Mutex::new(None),
         })
+    }
+
+    /// This Quark's own Quark Cloud address, when set at start.
+    pub fn own_issuer(&self) -> Option<String> {
+        self.own_issuer.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_own_issuer(&self, issuer: &str) {
+        if let Ok(mut g) = self.own_issuer.lock() {
+            *g = Some(issuer.trim_end_matches('/').to_owned());
+        }
     }
 
     /// Live events committed after this call.

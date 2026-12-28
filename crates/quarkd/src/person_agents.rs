@@ -404,20 +404,22 @@ fn write_private(
 }
 
 /// Whether account `a` is `owner`'s (a Quark Cloud person, by id): by
-/// issuer and subject, never by id alone.
-fn account_is_owner(a: &quark_systems::Account, owner_id: &str) -> bool {
+/// issuer and subject, never by id alone. `own_issuer` is this Quark's
+/// own Quark Cloud address, when known.
+fn account_is_owner(a: &quark_systems::Account, owner_id: &str, own_issuer: Option<&str>) -> bool {
     a.owner.as_ref().is_some_and(|w| {
-        crate::person::keys_match(
-            &crate::person::PersonKey {
+        crate::person::records_match(
+            &crate::person::StoredPerson {
                 issuer: w.issuer.clone(),
                 subject: w.user_id.clone(),
+                proof: "quark_cloud".into(),
             },
-            "quark_cloud",
-            &crate::person::PersonKey {
-                issuer: crate::person::own_issuer().unwrap_or_default(),
+            &crate::person::StoredPerson {
+                issuer: own_issuer.unwrap_or_default().to_owned(),
                 subject: owner_id.to_owned(),
+                proof: "quark_cloud".into(),
             },
-            "quark_cloud",
+            own_issuer,
         )
     })
 }
@@ -441,7 +443,9 @@ pub async fn reconcile(
             }
         }
     }
-    let theirs = |a: &quark_systems::Account| owner.is_some_and(|o| account_is_owner(a, &o.id));
+    let theirs = |a: &quark_systems::Account| {
+        owner.is_some_and(|o| account_is_owner(a, &o.id, accounts.own_issuer().as_deref()))
+    };
     let mut changes = Vec::new();
     let wanted_as =
         |a: &quark_systems::Account| want.iter().any(|(h, w)| *h == a.harness && *w == way_of(a));
@@ -523,7 +527,8 @@ pub async fn reconcile(
                         AccountOwner {
                             user_id: o.id.clone(),
                             name: o.name.clone(),
-                            issuer: String::new(),
+                            // The own issuer at once, when known.
+                            issuer: accounts.own_issuer().unwrap_or_default(),
                         },
                     )
                     .await?;
@@ -565,13 +570,17 @@ pub trait MoveTo: Send + Sync {
 /// Whether `a` is a sign-in `owner` kept in the runtime itself, from before
 /// sign-ins lived with a person's account: a token or key account of theirs
 /// for a harness Quark Cloud keeps sign-ins for.
-pub fn runtime_kept(a: &quark_systems::Account, owner: &OwnerRef) -> bool {
+pub fn runtime_kept(
+    a: &quark_systems::Account,
+    owner: &OwnerRef,
+    own_issuer: Option<&str>,
+) -> bool {
     !a.default
         && (a.api_key || a.token)
         && !kept(a)
         && a.team_id.is_none()
         && kind_of(&a.harness).is_some()
-        && account_is_owner(a, &owner.id)
+        && account_is_owner(a, &owner.id, own_issuer)
 }
 
 /// Moves the owner's runtime-kept sign-ins to their account on Quark Cloud.
@@ -596,10 +605,13 @@ pub async fn move_kept(
         return Ok((agents, changes));
     };
     let theirs = |k: &quark_systems::Account, harness: &str| {
-        kept(k) && !k.removing && k.harness == harness && account_is_owner(k, &owner.id)
+        kept(k)
+            && !k.removing
+            && k.harness == harness
+            && account_is_owner(k, &owner.id, accounts.own_issuer().as_deref())
     };
     for a in accounts.list().await? {
-        if !runtime_kept(&a, &owner) || a.removing {
+        if !runtime_kept(&a, &owner, accounts.own_issuer().as_deref()) || a.removing {
             continue;
         }
         let Some(kind) = kind_of(&a.harness) else {

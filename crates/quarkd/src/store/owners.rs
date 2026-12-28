@@ -124,10 +124,11 @@ pub struct WorkOwner {
 }
 
 impl WorkOwner {
-    pub fn key(&self) -> crate::person::PersonKey {
-        crate::person::PersonKey {
+    pub fn record(&self) -> crate::person::StoredPerson {
+        crate::person::StoredPerson {
             issuer: self.issuer.clone(),
             subject: self.subject.clone(),
+            proof: self.proof.clone(),
         }
     }
 }
@@ -223,13 +224,18 @@ impl Store {
 
     /// Fills the issuer of owner rows that still have none (written
     /// before issuers were kept) with this Quark's own Quark Cloud
-    /// address. Called at start when the control plane is configured.
+    /// address, and repairs rows an older quarkd wrote after a
+    /// rollback: an empty proof there means a Quark Cloud owner (older
+    /// versions write only those), so proof becomes `quark_cloud` and
+    /// `runs_work` true, as the migration set for existing rows.
+    /// Called at start when the control plane is configured.
     pub fn fill_empty_issuers(&self, issuer: &str) {
         let issuer = issuer.trim_end_matches('/');
         if issuer.is_empty() {
             return;
         }
-        let _ = self.write(|tx, _| {
+        self.set_own_issuer(issuer);
+        if let Err(e) = self.write(|tx, _| {
             tx.execute(
                 "UPDATE project_owners SET issuer = ?1 WHERE issuer = ''",
                 [issuer],
@@ -238,8 +244,18 @@ impl Store {
                 "UPDATE account_owners SET issuer = ?1 WHERE issuer = ''",
                 [issuer],
             )?;
+            tx.execute(
+                "UPDATE project_owners SET proof = 'quark_cloud', runs_work = 1
+                 WHERE proof = ''",
+                [],
+            )?;
             Ok(())
-        });
+        }) {
+            tracing::warn!(
+                error = %e,
+                "could not fill empty owner issuers or repair rollback owner rows"
+            );
+        }
     }
 
     /// Owner-change audit rows, for tests only. No route or other code
@@ -346,6 +362,69 @@ mod tests {
         assert!(crate::credentials::git_env(&s, &p.id)
             .contains(&("GIT_AUTHOR_NAME".into(), "Ada".into())));
         crate::credentials::set_core_git_identity(None);
+    }
+
+    #[test]
+    fn owner_fields_survive_a_round_trip_for_import_and_split() {
+        // Split and import pass the stored owner through unchanged, so
+        // the new fields must survive a write and a read. Old rows
+        // without them read with the defaults.
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut o =
+            ProjectOwner::from_github("https://cp.example", "usr_1", Some("Ada"), "1", "ada");
+        o.contact_email = "ada@example.com".into();
+        s.set_project_owner(&p.id, &o).unwrap();
+        assert_eq!(s.project_owner(&p.id).unwrap().unwrap(), o);
+    }
+
+    #[test]
+    fn an_oidc_owner_commits_as_the_app_and_the_event_log_names_no_person() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let oidc = crate::person::Person::from_oidc(
+            "https://id.example".into(),
+            "usr_1".into(),
+            Some("Hidden Name".into()),
+            Some("hidden@example.com".into()),
+        )
+        .unwrap();
+        s.set_project_owner_by(
+            &p.id,
+            &crate::store::ProjectOwner::from_person(&oidc),
+            Some(&oidc),
+        )
+        .unwrap();
+        // runs_work is false for an OIDC owner: commits carry the App.
+        crate::credentials::set_core_git_identity(Some(("app[bot]".into(), "1+app[bot]@x".into())));
+        assert_eq!(crate::credentials::git_env(&s, &p.id)[0].1, "app[bot]");
+        crate::credentials::set_core_git_identity(None);
+        // The event log holds nothing about the person: no event for
+        // the change, and no event payload names them.
+        let events = s.events_after(0, 100).unwrap();
+        assert!(
+            events.is_empty()
+                || events.iter().all(|e| {
+                    let v = serde_json::to_string(&e.payload).unwrap();
+                    !v.contains("Hidden Name")
+                        && !v.contains("hidden@example.com")
+                        && !v.contains("https://id.example")
+                        && !v.contains("usr_1")
+                }),
+            "event log must not hold person details: {events:?}"
+        );
+        // The private audit holds the change, without names or emails.
+        assert_eq!(s.owner_audit(&p.id).unwrap().len(), 1);
     }
 
     #[test]

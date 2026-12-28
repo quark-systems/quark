@@ -1813,6 +1813,7 @@ async fn an_account_the_orgs_agent_policies_dont_allow_is_refused() {
 #[tokio::test]
 async fn a_persons_own_account_runs_only_their_projects_work() {
     let s = setup();
+    s.store.set_own_issuer("https://cp.example");
     let ada = add(
         &s,
         json!({"harness": "claude-code", "config_dir": "/tmp/ada-claude"}),
@@ -1898,6 +1899,249 @@ async fn a_persons_own_account_runs_only_their_projects_work() {
     }
 }
 
+/// Expected values below are what the old code (1d021af5, `user_id`
+/// alone, no `runs_work`) gives for the same setups: the owner's own
+/// sign-in runs the coordinator and workers, commits carry the owner,
+/// and a shared sign-in serves everyone else. These rows are written
+/// as the pre-change version writes them (empty issuer, `runs_work`
+/// true, proof `quark_cloud` as the migration sets it), then the
+/// start step (`fill_empty_issuers`) runs.
+#[tokio::test]
+async fn pre_upgrade_rows_behave_like_the_old_code() {
+    // Case 1: a personal computer, no owner.
+    {
+        let s = setup();
+        let p = project(&s, "personal").await;
+        let lease = s
+            .accounts
+            .lease(&Holder::Coordinator(p.clone()), &agent(None))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.account_id, "default-claude-code");
+        // Relaunch: sticky, still the default.
+        let lease = s
+            .accounts
+            .lease(&Holder::Coordinator(p.clone()), &agent(None))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.account_id, "default-claude-code");
+        assert!(quarkd::credentials::git_env(&s.store, &p).is_empty());
+    }
+    // Case 2: a self-hosted Quark with shared sign-ins (no owner on
+    // the account, no owner on the Project).
+    {
+        let s = setup();
+        let dir = s.claude_dir("shared");
+        let shared = add(
+            &s,
+            json!({"harness": "claude-code", "config_dir": dir, "pools": ["team"]}),
+        )
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let p = project(&s, "shared").await;
+        let pool = s
+            .accounts
+            .pool_accounts("claude-code", Some(&p))
+            .await
+            .unwrap();
+        assert!(pool.iter().any(|a| a.id == shared));
+        let lease = s
+            .accounts
+            .lease(&Holder::Coordinator(p.clone()), &agent(Some("team")))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.account_id, shared);
+    }
+    // Case 3: a Quark Cloud Project with an owner who has a sign-in
+    // of their own beside a shared one. This case fails on bdbc5181:
+    // the migrated row has an empty proof, so no sign-in matched.
+    {
+        let s = setup();
+        let dir = s.claude_dir("ada");
+        let ada = add(
+            &s,
+            json!({"harness": "claude-code", "config_dir": dir, "pools": ["team"]}),
+        )
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        s.accounts
+            .set_owner(
+                &ada,
+                quark_systems::AccountOwner {
+                    user_id: "usr_ada".into(),
+                    name: "ada".into(),
+                    issuer: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let shared_dir = s.claude_dir("shared");
+        let shared = add(
+            &s,
+            json!({"harness": "claude-code", "config_dir": shared_dir, "pools": ["team"]}),
+        )
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        s.quota.set(&dir, reading("claude", 80.0));
+        s.accounts.refresh_quota(None).await.unwrap();
+        let p = project(&s, "cloud").await;
+        // As the old migration leaves the row: empty issuer, empty proof.
+        let mut owner = quarkd::store::ProjectOwner::from_github(
+            "https://cp.example",
+            "usr_ada",
+            Some("Ada"),
+            "1",
+            "ada",
+        );
+        owner.issuer = String::new();
+        // As the old migration leaves the row: no proof either.
+        owner.proof = String::new();
+        s.store.set_project_owner(&p, &owner).unwrap();
+        s.store.fill_empty_issuers("https://cp.example");
+        // Coordinator: the owner's own sign-in.
+        let lease = s
+            .accounts
+            .lease(&Holder::Coordinator(p.clone()), &agent(None))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.account_id, ada);
+        // Relaunch: sticky.
+        let lease = s
+            .accounts
+            .lease(&Holder::Coordinator(p.clone()), &agent(None))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.account_id, ada);
+        // Worker: the owner's account is marked as theirs.
+        let pool = s
+            .accounts
+            .pool_accounts("claude-code", Some(&p))
+            .await
+            .unwrap();
+        let own = pool.iter().find(|a| a.id == ada).unwrap();
+        assert!(own.own, "worker must see the owner's sign-in as theirs");
+        assert!(pool.iter().any(|a| a.id == shared));
+        // Commits carry the owner.
+        assert!(quarkd::credentials::git_env(&s.store, &p)
+            .contains(&("GIT_AUTHOR_NAME".into(), "Ada".into())));
+        // Rate limit: a worker moves from the owner's sign-in to the
+        // shared one in the same pool.
+        s.store
+            .apply_snapshot(
+                &p,
+                &FleetSnapshot {
+                    tasks: vec![engine_task("eng-1", "claude-code", TaskState::Running)],
+                },
+            )
+            .unwrap();
+        let task = s.store.list_tasks(&p).unwrap().remove(0);
+        let next = s
+            .accounts
+            .next_account(&task.id, "claude-code", Some("team"), std::slice::from_ref(&ada))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.account_id, shared);
+    }
+    // Case 4: a Quark Cloud Project without an owner: the owner's
+    // sign-in of someone else does not run it.
+    {
+        let s = setup();
+        let dir = s.claude_dir("ada");
+        let ada = add(&s, json!({"harness": "claude-code", "config_dir": dir})).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        s.accounts
+            .set_owner(
+                &ada,
+                quark_systems::AccountOwner {
+                    user_id: "usr_ada".into(),
+                    name: "ada".into(),
+                    issuer: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let p = project(&s, "no-owner").await;
+        let lease = s
+            .accounts
+            .lease(&Holder::Coordinator(p.clone()), &agent(None))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.account_id, "default-claude-code");
+        let pool = s
+            .accounts
+            .pool_accounts("claude-code", Some(&p))
+            .await
+            .unwrap();
+        assert!(!pool.iter().any(|a| a.id == ada));
+    }
+}
+
+#[tokio::test]
+async fn rollback_owner_rows_are_repaired_at_start() {
+    // An older quarkd after a rollback writes a row without the new
+    // columns: empty proof, runs_work 0. The start step repairs it to
+    // a Quark Cloud owner who runs the work, with the own issuer.
+    let s = setup();
+    let dir = s.claude_dir("ada");
+    let ada = add(&s, json!({"harness": "claude-code", "config_dir": dir})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    s.accounts
+        .set_owner(
+            &ada,
+            quark_systems::AccountOwner {
+                user_id: "usr_ada".into(),
+                name: "ada".into(),
+                issuer: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let p = project(&s, "rollback").await;
+    let mut owner = quarkd::store::ProjectOwner::from_github(
+        "https://cp.example",
+        "usr_ada",
+        Some("Ada"),
+        "1",
+        "ada",
+    );
+    owner.issuer = String::new();
+    owner.proof = String::new();
+    owner.runs_work = false;
+    s.store.set_project_owner(&p, &owner).unwrap();
+    assert_eq!(s.store.work_owner(Some(&p), None).unwrap(), None);
+    s.store.fill_empty_issuers("https://cp.example");
+    let stored = s.store.project_owner(&p).unwrap().unwrap();
+    assert_eq!(stored.issuer, "https://cp.example");
+    assert_eq!(stored.proof, "quark_cloud");
+    assert!(stored.runs_work);
+    s.quota.set(&dir, reading("claude", 80.0));
+    s.accounts.refresh_quota(None).await.unwrap();
+    let lease = s
+        .accounts
+        .lease(&Holder::Coordinator(p.clone()), &agent(None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.account_id, ada);
+}
+
 #[tokio::test]
 async fn an_oidc_sign_in_with_a_cloud_id_is_not_the_cloud_owner() {
     // The account is an OIDC person's (issuer https://id.example), whose
@@ -1956,6 +2200,7 @@ async fn an_oidc_sign_in_with_a_cloud_id_is_not_the_cloud_owner() {
 #[tokio::test]
 async fn a_projects_owner_signs_its_agents_in_as_themselves() {
     let s = setup();
+    s.store.set_own_issuer("https://cp.example");
     let dir = s.claude_dir("ada");
     let ada = add(&s, json!({"harness": "claude-code", "config_dir": dir})).await["id"]
         .as_str()

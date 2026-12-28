@@ -244,7 +244,6 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     // Quark's own Quark Cloud: fill their issuer from the configured
     // control plane, and remember it for the empty-issuer rule.
     if let Some(remote) = &config.remote {
-        crate::person::set_own_issuer(&remote.control_plane);
         store.fill_empty_issuers(&remote.control_plane);
     }
     // Again now that the store has created its database files.
