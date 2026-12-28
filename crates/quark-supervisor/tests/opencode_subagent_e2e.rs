@@ -4,7 +4,10 @@
 //! `cargo test -p quark-supervisor --test opencode_subagent_e2e -- --ignored`.
 //! Uses only a temporary HOME/XDG home, a scripted local provider (no real
 //! provider is ever reached) and a small local MCP server standing in for
-//! quarkd, which records every `tools/call`. The scripted model spawns a
+//! quarkd, which records every `tools/call`. OpenCode is started with
+//! `env_clear` and only PATH, HOME, the XDG folders, and a `QUARK_HOOK_URL`
+//! pointing at a small local hook server in this test, so the plugin
+//! under test can never reach a real Quark. The scripted model spawns a
 //! subagent that calls `quark_done`, then the main session calls it too.
 //! With Quark's plugin the subagent's call is refused and only the main
 //! session's arrives; without the plugin both arrive.
@@ -26,8 +29,10 @@ struct State {
 struct Servers {
     provider_port: u16,
     mcp_port: u16,
+    hook_port: u16,
     calls: Arc<Mutex<Vec<(String, String)>>>,
     requests: Arc<Mutex<Vec<String>>>,
+    hook_calls: Arc<Mutex<Vec<String>>>,
 }
 
 fn sse_tool(name: &str, args: serde_json::Value, call_id: &str) -> String {
@@ -229,11 +234,38 @@ async fn start_servers(agent: &str) -> Servers {
         });
     }
 
+    // Hook server: the plugin's own QUARK_HOOK_URL target. Records the
+    // path of every call (`busy`, `turn_end`, `ready`, ...) and answers
+    // 200, so turn signals stay inside this test.
+    let hook_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hook_port = hook_listener.local_addr().unwrap().port();
+    let hook_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let hook_calls = hook_calls.clone();
+        std::thread::spawn(move || {
+            for stream in hook_listener.incoming().flatten() {
+                let hook_calls = hook_calls.clone();
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let (line, _body) = read_request(&mut stream);
+                    if line.is_empty() {
+                        return;
+                    }
+                    let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    hook_calls.lock().unwrap().push(path.trim_start_matches('/').to_string());
+                    respond(&mut stream, "application/json", "{}");
+                });
+            }
+        });
+    }
+
     Servers {
         provider_port,
         mcp_port,
+        hook_port,
         calls,
         requests,
+        hook_calls,
     }
 }
 
@@ -267,29 +299,64 @@ fn read_blocking(stream: &mut std::net::TcpStream) -> String {
     String::from_utf8_lossy(&body).to_string()
 }
 
-fn env_for(home: &std::path::Path) -> HashMap<String, String> {
-    [
-        ("HOME", home.to_str().unwrap().to_string()),
+/// Read one HTTP request, returning its request line and body.
+fn read_request(stream: &mut std::net::TcpStream) -> (String, String) {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if stream.read_exact(&mut byte).is_err() {
+            return (String::new(), String::new());
+        }
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let head = String::from_utf8_lossy(&buf).to_string();
+    let line = head.lines().next().unwrap_or("").to_string();
+    let len: usize = head
+        .lines()
+        .find_map(|l| {
+            let lower = l.to_ascii_lowercase();
+            let v = lower.strip_prefix("content-length:")?.trim().to_string();
+            v.parse().ok()
+        })
+        .unwrap_or(0);
+    let mut body = vec![0u8; len];
+    if len > 0 && stream.read_exact(&mut body).is_err() {
+        return (line, String::new());
+    }
+    (line, String::from_utf8_lossy(&body).to_string())
+}
+
+fn env_for(home: &std::path::Path, hook_port: u16) -> HashMap<String, String> {
+    // Only what OpenCode needs, plus the test's own hook address and a
+    // dummy token. Nothing is inherited: `run_opencode` starts with
+    // `env_clear`, so a worker's QUARK_*/OPENCODE_* can never leak in.
+    let mut env: HashMap<String, String> = [
         (
-            "XDG_DATA_HOME",
-            home.join(".local/share").to_str().unwrap().to_string(),
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string()),
         ),
+        ("HOME".to_string(), home.to_str().unwrap().to_string()),
         (
-            "XDG_CONFIG_HOME",
-            home.join(".config").to_str().unwrap().to_string(),
+            "QUARK_HOOK_URL".to_string(),
+            format!("http://127.0.0.1:{hook_port}"),
         ),
-        (
-            "XDG_STATE_HOME",
-            home.join(".local/state").to_str().unwrap().to_string(),
-        ),
-        (
-            "XDG_CACHE_HOME",
-            home.join(".cache").to_str().unwrap().to_string(),
-        ),
+        ("QUARK_WORKER_TOKEN".to_string(), "test-token".to_string()),
     ]
     .into_iter()
-    .map(|(k, v)| (k.to_string(), v))
-    .collect()
+    .collect();
+    for (k, v) in [
+        ("XDG_DATA_HOME", home.join(".local/share")),
+        ("XDG_CONFIG_HOME", home.join(".config")),
+        ("XDG_STATE_HOME", home.join(".local/state")),
+        ("XDG_CACHE_HOME", home.join(".cache")),
+    ] {
+        env.insert(k.to_string(), v.to_str().unwrap().to_string());
+    }
+    env
 }
 
 fn write_config(home: &std::path::Path, servers: &Servers, with_plugin: bool) {
@@ -334,6 +401,7 @@ fn run_opencode(env: &HashMap<String, String>, dir: &std::path::Path, session: &
     let out = std::process::Command::new("opencode")
         .args(["run", "--session", session, "--model", "fake/test", prompt])
         .current_dir(dir)
+        .env_clear()
         .envs(env)
         .output()
         .unwrap();
@@ -352,7 +420,7 @@ async fn scenario(agent: &str, with_plugin: bool) {
     let work = tmp.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     write_config(&home, &servers, with_plugin);
-    let env = env_for(&home);
+    let env = env_for(&home, servers.hook_port);
     run_opencode(
         &env,
         &work,
@@ -366,13 +434,39 @@ async fn scenario(agent: &str, with_plugin: bool) {
             vec![("done".to_string(), "from main".to_string())],
             "only the main session's done may arrive"
         );
+        // The main session's turn reached the test's hook server; the
+        // subagent's turn did not (exactly one busy / turn_end, plus
+        // `ready` once the tools connected).
+        let hook_calls = servers.hook_calls.lock().unwrap().clone();
+        assert_eq!(
+            hook_calls.iter().filter(|c| *c == "busy").count(),
+            1,
+            "only the main session's start may be signalled: {hook_calls:?}"
+        );
+        assert_eq!(
+            hook_calls.iter().filter(|c| *c == "turn_end").count(),
+            1,
+            "only the main session's end may be signalled: {hook_calls:?}"
+        );
         let seen = servers.requests.lock().unwrap().join("\n");
         assert!(
             seen.contains("Return your result to the agent that started you"),
             "the subagent never saw the refusal"
         );
-        // A resume is the same main session: its done still arrives.
+        // A resume is the same main session: its done still arrives,
+        // and its turn is the only extra one signalled.
         run_opencode(&env, &work, "ses_main", "resume and call quark_done again");
+        let hook_calls = servers.hook_calls.lock().unwrap().clone();
+        assert_eq!(
+            hook_calls.iter().filter(|c| *c == "busy").count(),
+            2,
+            "one busy per main-session run, none for the subagent: {hook_calls:?}"
+        );
+        assert_eq!(
+            hook_calls.iter().filter(|c| *c == "turn_end").count(),
+            2,
+            "one turn_end per main-session run, none for the subagent: {hook_calls:?}"
+        );
         assert_eq!(
             servers.calls.lock().unwrap().clone(),
             vec![
@@ -387,6 +481,10 @@ async fn scenario(agent: &str, with_plugin: bool) {
             "without the plugin the subagent's done arrives too: {calls:?}"
         );
         assert!(calls.iter().any(|(_, s)| s == "from subagent"), "{calls:?}");
+        assert!(
+            servers.hook_calls.lock().unwrap().is_empty(),
+            "without the plugin nothing may reach the hook server either"
+        );
     }
 }
 

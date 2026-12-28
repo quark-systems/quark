@@ -92,8 +92,6 @@ export default {
     // OpenCode has read Quark's configuration. An `opencode` the worker runs itself is not
     // the worker, and must not signal turns in its name.
     if (ctx.options?.variable) delete process.env[ctx.options.variable];
-    if (!HOOK_URL) return;
-
     let stop = false;
     let events: AsyncIterator<any> | undefined;
     // Sessions OpenCode starts for a subagent run inside the worker's turn.
@@ -118,38 +116,6 @@ export default {
       return null;
     };
     const isNested = async (sessionID: string): Promise<boolean> => (await nestedState(sessionID)) === true;
-
-    // Permission requests open, by request id: a reply in the terminal
-    // (or through `watchPermission`) removes one, and polling stops.
-    const openPermissions = new Set<string>();
-    // Pick up the person's answer for one request and reply to OpenCode
-    // with it. Without an answer the request waits, as it would in the
-    // terminal; a reply that fails leaves it there too.
-    const watchPermission = async (sessionID: string, requestID: string) => {
-      openPermissions.add(requestID);
-      while (!stop && openPermissions.has(requestID)) {
-        try {
-          const res = await fetch(`${HOOK_URL}/permission-answer/${requestID}`, {
-            headers: { ...authHeaders },
-            signal: AbortSignal.timeout(2_000),
-          });
-          if (res.ok) {
-            const { decision } = await res.json();
-            if (decision === "once" || decision === "always" || decision === "reject") {
-              try {
-                await ctx.permission.reply({ sessionID, requestID, decision });
-              } catch (e) {
-                problem(`OpenCode would not take the answer for ${requestID}: ${String(e)}`);
-              }
-              return;
-            }
-          }
-        } catch {
-          // quarkd may be restarting; keep polling.
-        }
-        await sleep(500);
-      }
-    };
 
     // Only the worker's main session may use Quark's tools. A subagent
     // session (any session with a parent, however deep) gets the same
@@ -198,6 +164,41 @@ export default {
         if (state === null) throw new Error(UNKNOWN);
       });
     } catch { /* see above */ }
+
+    // The rest needs quarkd: turn signals, permissions and `ready`.
+    if (!HOOK_URL) return;
+
+    // Permission requests open, by request id: a reply in the terminal
+    // (or through `watchPermission`) removes one, and polling stops.
+    const openPermissions = new Set<string>();
+    // Pick up the person's answer for one request and reply to OpenCode
+    // with it. Without an answer the request waits, as it would in the
+    // terminal; a reply that fails leaves it there too.
+    const watchPermission = async (sessionID: string, requestID: string) => {
+      openPermissions.add(requestID);
+      while (!stop && openPermissions.has(requestID)) {
+        try {
+          const res = await fetch(`${HOOK_URL}/permission-answer/${requestID}`, {
+            headers: { ...authHeaders },
+            signal: AbortSignal.timeout(2_000),
+          });
+          if (res.ok) {
+            const { decision } = await res.json();
+            if (decision === "once" || decision === "always" || decision === "reject") {
+              try {
+                await ctx.permission.reply({ sessionID, requestID, decision });
+              } catch (e) {
+                problem(`OpenCode would not take the answer for ${requestID}: ${String(e)}`);
+              }
+              return;
+            }
+          }
+        } catch {
+          // quarkd may be restarting; keep polling.
+        }
+        await sleep(500);
+      }
+    };
 
     const follow = async () => {
       // Messages a person or Quark sent that the agent has yet to read.
