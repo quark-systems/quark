@@ -919,7 +919,13 @@ impl Accounts {
             }
         };
         self.announce(id, AccountChange::Updated).await;
-        Ok((self.get(id).await?, removed))
+        // Return the account fetched before the marker was cleared:
+        // on a core a default account stops being listed once its
+        // key marker is gone, so a refresh here would fail and lose
+        // the deletion outcome.
+        let mut account = account;
+        account.api_key = false;
+        Ok((account, removed))
     }
 
     /// The harness of a default account that can keep a key.
