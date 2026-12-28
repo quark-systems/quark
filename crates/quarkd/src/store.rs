@@ -69,7 +69,7 @@ pub use accounts::{default_account_id, AccountRow, AccountState, KEYCHAIN_PREFIX
 pub use artifacts::{ArtifactFilter, PendingArtifact, ARTIFACT_REFUSED_KIND, ARTIFACT_VERB};
 pub use audit::{
     Accountable, AccountableSource, AuditActorKind, AuditEntry, AuditLogRow, AuditPerson,
-    AuditResult,
+    AuditResult, TiePerson,
 };
 pub use coordinator::{
     child_decision_key, child_of_decision_key, coordinator_decision_id, coordinator_decision_key,

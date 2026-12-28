@@ -1712,12 +1712,13 @@ async fn deleting_an_owned_project_without_a_person_names_the_owner() {
     store
         .set_project_owner(
             &project.id,
-            &quarkd::store::ProjectOwner {
-                user_id: "usr_owner".into(),
-                name: "Owner Ada".into(),
-                email: "owner@example.com".into(),
-                github: "ownerada".into(),
-            },
+            &quarkd::store::ProjectOwner::from_github(
+                "https://cp.example",
+                "usr_owner",
+                Some("Owner Ada"),
+                "42",
+                "ownerada",
+            ),
         )
         .unwrap();
     // No Person extension: the creation falls back to the owner, and
@@ -1744,10 +1745,14 @@ async fn deleting_an_owned_project_without_a_person_names_the_owner() {
         204
     );
     let rows = store.audit_log_rows_for_tests().unwrap();
-    assert_eq!(rows.len(), 2);
-    for row in &rows {
+    // The owner.change from setting the owner, plus create and delete.
+    assert_eq!(rows.len(), 3);
+    for row in rows.iter().filter(|r| r.action != "owner.change") {
         assert_eq!(row.accountable_source, "owner");
         assert_eq!(row.accountable_subject.as_deref(), Some("usr_owner"));
-        assert_eq!(row.accountable_issuer, None);
+        assert_eq!(
+            row.accountable_issuer.as_deref(),
+            Some("https://cp.example")
+        );
     }
 }

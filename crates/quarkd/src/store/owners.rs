@@ -100,7 +100,7 @@ impl ProjectOwner {
         }
     }
 
-    fn from_row(r: &rusqlite::Row) -> rusqlite::Result<Self> {
+    pub(super) fn from_row(r: &rusqlite::Row) -> rusqlite::Result<Self> {
         let vouched: String = r.get(8)?;
         let mut owner = Self {
             user_id: r.get(0)?,
@@ -155,7 +155,57 @@ impl WorkOwner {
     }
 }
 
-const OWNER_SELECT: &str =
+/// An `owner.change` entry for moving from `before` to `after`
+/// (`None` when there is no owner on that side), or `None` when
+/// nothing changed: the same person by `records_match`, so filling
+/// in a legacy owner's issuer, or changing only the name, email,
+/// proof or `runs_work`, is no change. The accountable person is
+/// always explicit: the proven person who made the change
+/// (`asked`), else the owner before the change (`owner`), else
+/// `not_known` — never the writer's fallback, which after the
+/// update would name the new owner. A declared person stays the
+/// actor but is not proven, so is not `asked`.
+fn owner_change_entry(
+    project_id: &str,
+    before: Option<&ProjectOwner>,
+    after: Option<&ProjectOwner>,
+    changed_by: Option<&crate::person::Person>,
+    own_issuer: Option<&str>,
+) -> Option<super::AuditEntry> {
+    let changed = match (before, after) {
+        (None, Some(_)) | (Some(_), None) => true,
+        (Some(b), Some(a)) => !crate::person::records_match(&b.record(), &a.record(), own_issuer),
+        (None, None) => false,
+    };
+    if !changed {
+        return None;
+    }
+    let mut entry =
+        super::AuditEntry::new("owner.change", "project", project_id).with_project(project_id);
+    if let Some(p) = changed_by {
+        entry = entry.by_person(p.clone(), None);
+    }
+    if let Some(p) = changed_by.filter(|p| p.is_proven()) {
+        entry = entry.asked_by(p.clone());
+    } else if let Some(b) = before {
+        entry.accountable = Some(super::Accountable {
+            person: super::AuditPerson::from_owner(b),
+            source: super::AccountableSource::Owner,
+        });
+    } else {
+        entry.accountable = Some(super::Accountable {
+            person: super::AuditPerson::default(),
+            source: super::AccountableSource::NotKnown,
+        });
+    }
+    entry.owner_change = Some((
+        before.map(super::TiePerson::of),
+        after.map(super::TiePerson::of),
+    ));
+    Some(entry)
+}
+
+pub(super) const OWNER_SELECT: &str =
     "SELECT user_id, name, email, github, issuer, proof, contact_email, runs_work, issuer_subject FROM project_owners";
 
 impl Store {
@@ -174,16 +224,25 @@ impl Store {
         self.set_project_owner_by(project_id, owner, None)
     }
 
-    /// Sets the Project's owner, recording the change (previous and new
-    /// person, who made it if known, when) in the private
-    /// `project_owner_audit` table. A change of owner sets `runs_work`
-    /// again for the new person; it is never carried over.
+    /// Sets the Project's owner. A change of owner — the new person
+    /// is not the same person as before, by `records_match` — writes
+    /// an `owner.change` entry to `audit_log` in the same transaction;
+    /// setting the same person again (even with a filled-in issuer,
+    /// a new name or a different `runs_work`) writes none. This is
+    /// the only path that writes an owner row, so import, split and
+    /// transfer all go through it; `fill_empty_issuers` writes none,
+    /// as the repair corrects the record without changing the owner.
+    /// A change of owner sets `runs_work` again for the new person;
+    /// it is never carried over.
     pub fn set_project_owner_by(
         &self,
         project_id: &str,
         owner: &ProjectOwner,
         changed_by: Option<&crate::person::Person>,
     ) -> Result<()> {
+        let own_issuer = self.own_issuer();
+        let owner = owner.clone();
+        let changed_by = changed_by.cloned();
         self.write(|tx, _events| {
             let before: Option<ProjectOwner> = tx
                 .query_row(
@@ -192,12 +251,6 @@ impl Store {
                     ProjectOwner::from_row,
                 )
                 .optional()?;
-            let changed = before.as_ref().is_none_or(|b| {
-                b.user_id != owner.user_id
-                    || b.issuer != owner.issuer
-                    || b.proof != owner.proof
-                    || b.runs_work != owner.runs_work
-            });
             tx.execute(
                 "INSERT INTO project_owners (project_id, user_id, name, email, github, issuer, proof, contact_email, runs_work, issuer_subject, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?2, ?10)
@@ -217,28 +270,14 @@ impl Store {
                     now_rfc3339()
                 ],
             )?;
-            if changed {
-                tx.execute(
-                    "INSERT INTO project_owner_audit
-                     (ts, project_id, before_issuer, before_subject, before_proof,
-                      after_issuer, after_subject, after_proof, after_runs_work,
-                      changed_by_issuer, changed_by_subject, changed_by_proof)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                    params![
-                        now_rfc3339(),
-                        project_id,
-                        before.as_ref().map(|b| b.issuer.as_str()),
-                        before.as_ref().map(|b| b.user_id.as_str()),
-                        before.as_ref().map(|b| b.proof.as_str()),
-                        owner.issuer,
-                        owner.user_id,
-                        owner.proof,
-                        owner.runs_work as i64,
-                        changed_by.map(|p| p.issuer.as_str()),
-                        changed_by.map(|p| p.subject.as_str()),
-                        changed_by.map(|p| p.proof.as_str()),
-                    ],
-                )?;
+            if let Some(entry) = owner_change_entry(
+                project_id,
+                before.as_ref(),
+                Some(&owner),
+                changed_by.as_ref(),
+                own_issuer.as_deref(),
+            ) {
+                super::Store::record_audit_in_tx(tx, &entry)?;
             }
             Ok(())
         })
@@ -319,42 +358,6 @@ impl Store {
             );
         }
         foreign
-    }
-
-    /// Owner-change audit rows, for tests only. No route or other code
-    /// reads them.
-    #[cfg(test)]
-    #[allow(clippy::type_complexity)]
-    pub fn owner_audit(
-        &self,
-        project_id: &str,
-    ) -> Result<
-        Vec<(
-            Option<String>,
-            Option<String>,
-            String,
-            String,
-            bool,
-            Option<String>,
-        )>,
-    > {
-        self.read(|c| {
-            let mut st = c.prepare(
-                "SELECT before_issuer, before_subject, after_issuer, after_subject, after_runs_work, changed_by_subject
-                 FROM project_owner_audit WHERE project_id = ?1 ORDER BY id",
-            )?;
-            let rows = st.query_map([project_id], |r| {
-                Ok((
-                    r.get::<_, Option<String>>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)? != 0,
-                    r.get::<_, Option<String>>(5)?,
-                ))
-            })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
     }
 }
 
@@ -486,8 +489,11 @@ mod tests {
                 }),
             "event log must not hold person details: {events:?}"
         );
-        // The private audit holds the change, without names or emails.
-        assert_eq!(s.owner_audit(&p.id).unwrap().len(), 1);
+        // The audit log holds the change, without names or emails.
+        let rows = s.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "owner.change");
+        assert_eq!(rows[0].after_subject.as_deref(), Some("usr_1"));
     }
 
     #[test]
@@ -715,6 +721,143 @@ mod tests {
         assert_eq!(s2.fill_empty_issuers("https://cp.example"), 0);
     }
 
+    fn cloud_person(sub: &str) -> crate::person::Person {
+        crate::person::Person::from_claims(
+            &serde_json::from_value(serde_json::json!({
+                "iss": "https://cp.example", "sub": sub, "aud": "dp",
+                "iat": 0, "nbf": 0, "exp": 1, "jti": "j", "kind": "user",
+                "org": "org_1", "role": "admin", "name": "Changer",
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn owner_change_accountable_is_the_proven_changer_else_the_former_owner() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let first =
+            ProjectOwner::from_github("https://cp.example", "usr_1", Some("Ada"), "42", "ada");
+        let second =
+            ProjectOwner::from_github("https://cp.example", "usr_2", Some("Bo"), "43", "bo");
+        // Without a known person, the former owner is accountable.
+        s.set_project_owner(&p.id, &first).unwrap();
+        s.set_project_owner(&p.id, &second).unwrap();
+        // With a proven person, they are accountable (asked).
+        let third =
+            ProjectOwner::from_github("https://cp.example", "usr_3", Some("Cy"), "44", "cy");
+        s.set_project_owner_by(&p.id, &third, Some(&cloud_person("usr_changer")))
+            .unwrap();
+        let rows = s.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 3);
+        // First owner, no changer and no former owner: not known.
+        assert_eq!(rows[0].accountable_source, "not_known");
+        assert_eq!(rows[0].actor_kind, "unknown");
+        // Change without a changer: the former owner.
+        assert_eq!(rows[1].accountable_source, "owner");
+        assert_eq!(rows[1].accountable_subject.as_deref(), Some("usr_1"));
+        assert_eq!(rows[1].before_subject.as_deref(), Some("usr_1"));
+        assert_eq!(rows[1].after_subject.as_deref(), Some("usr_2"));
+        // Change with a proven changer: asked.
+        assert_eq!(rows[2].accountable_source, "asked");
+        assert_eq!(rows[2].accountable_subject.as_deref(), Some("usr_changer"));
+        assert_eq!(rows[2].actor_kind, "person");
+        assert_eq!(rows[2].before_subject.as_deref(), Some("usr_2"));
+    }
+
+    #[test]
+    fn setting_the_same_owner_again_writes_no_entry() {
+        let s = Store::open_in_memory().unwrap();
+        s.set_own_issuer("https://cp.example");
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let first =
+            ProjectOwner::from_github("https://cp.example", "usr_1", Some("Ada"), "42", "ada");
+        s.set_project_owner(&p.id, &first).unwrap();
+        // Same person, new name and runs_work: no entry.
+        let mut again = first.clone();
+        again.name = "Ada Lovelace".into();
+        again.runs_work = false;
+        s.set_project_owner(&p.id, &again).unwrap();
+        // Same person in legacy form (empty issuer and proof): no entry.
+        let mut legacy = first.clone();
+        legacy.issuer.clear();
+        legacy.proof.clear();
+        s.set_project_owner(&p.id, &legacy).unwrap();
+        let rows = s.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 1, "only the first owner was recorded");
+    }
+
+    #[test]
+    fn a_failed_audit_insert_rolls_the_owner_change_back() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let first =
+            ProjectOwner::from_github("https://cp.example", "usr_1", Some("Ada"), "42", "ada");
+        s.set_project_owner(&p.id, &first).unwrap();
+        {
+            let conn = s.conn.lock().unwrap();
+            conn.execute("DROP TABLE audit_log", []).unwrap();
+        }
+        let second =
+            ProjectOwner::from_github("https://cp.example", "usr_2", Some("Bo"), "43", "bo");
+        assert!(s.set_project_owner(&p.id, &second).is_err());
+        assert_eq!(s.project_owner(&p.id).unwrap().unwrap().user_id, "usr_1");
+    }
+
+    #[test]
+    fn a_removal_entry_has_null_after_columns() {
+        // There is no way to remove an owner today, so this tests
+        // the entry shape at the store level only.
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let first =
+            ProjectOwner::from_github("https://cp.example", "usr_1", Some("Ada"), "42", "ada");
+        s.set_project_owner(&p.id, &first).unwrap();
+        let entry = owner_change_entry(
+            &p.id,
+            Some(&first),
+            None,
+            Some(&cloud_person("usr_changer")),
+            Some("https://cp.example"),
+        )
+        .unwrap();
+        {
+            let mut conn = s.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            Store::record_audit_in_tx(&tx, &entry).unwrap();
+            tx.commit().unwrap();
+        }
+        let rows = s.audit_log_rows_for_tests().unwrap();
+        let removal = rows.last().unwrap();
+        assert_eq!(removal.action, "owner.change");
+        assert_eq!(removal.before_subject.as_deref(), Some("usr_1"));
+        assert_eq!(removal.after_subject, None);
+        assert_eq!(removal.after_issuer, None);
+        assert_eq!(removal.after_proof, None);
+        assert_eq!(removal.accountable_source, "asked");
+    }
+
     #[test]
     fn owner_change_is_recorded_and_runs_work_resets() {
         let s = Store::open_in_memory().unwrap();
@@ -736,16 +879,17 @@ mod tests {
         });
         declared.runs_work = false;
         s.set_project_owner(&p.id, &declared).unwrap();
-        let rows = s.owner_audit(&p.id).unwrap();
+        let rows = s.audit_log_rows_for_tests().unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].3, "usr_1");
-        assert!(rows[0].4, "Quark Cloud owner runs the work");
-        assert_eq!(rows[1].1.as_deref(), Some("usr_1"));
-        assert_eq!(rows[1].3, "rand_1");
-        assert!(
-            !rows[1].4,
-            "a change of owner does not carry runs_work over"
-        );
+        assert!(rows.iter().all(|r| r.action == "owner.change"));
+        // First owner: no before, after is the Quark Cloud owner.
+        assert_eq!(rows[0].before_subject, None);
+        assert_eq!(rows[0].after_subject.as_deref(), Some("usr_1"));
+        assert_eq!(rows[0].after_proof.as_deref(), Some("quark_cloud"));
+        // Change: the former owner is in the entry, the new one after.
+        assert_eq!(rows[1].before_subject.as_deref(), Some("usr_1"));
+        assert_eq!(rows[1].after_subject.as_deref(), Some("rand_1"));
+        assert_eq!(rows[1].after_proof.as_deref(), Some("declared"));
         let stored = s.project_owner(&p.id).unwrap().unwrap();
         assert!(!stored.runs_work);
         assert_eq!(stored.proof, "declared");

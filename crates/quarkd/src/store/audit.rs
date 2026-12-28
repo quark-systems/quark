@@ -8,8 +8,9 @@
 //! The actor and the accountable person use one shape — issuer, subject,
 //! name, email, proof — the same snapshot a [`crate::person::Person`]
 //! carries, without any token. A person with proof `declared` is
-//! written as such and is never proven. An owner's issuer is null until
-//! the owner record carries one (quark-sb3); it is never guessed.
+//! written as such and is never proven. An owner's issuer and proof
+//! are carried from the owner record, and are null when the record
+//! has none; they are never guessed.
 
 use rusqlite::{params, OptionalExtension, Transaction};
 
@@ -37,15 +38,43 @@ impl AuditPerson {
         }
     }
 
-    /// A Project owner: no issuer or proof is recorded for one, so both
-    /// are null; the subject is the owner's id.
+    /// A Project owner: issuer and proof from the record, null when
+    /// the record has none (never guessed); the subject is the
+    /// owner's id. Email is the contact address when there is one,
+    /// else the address the owner has now.
     pub fn from_owner(owner: &super::ProjectOwner) -> Self {
         Self {
-            issuer: None,
+            issuer: (!owner.issuer.is_empty()).then(|| owner.issuer.clone()),
             subject: Some(owner.user_id.clone()),
             name: Some(owner.name.clone()),
-            email: (!owner.email.is_empty()).then(|| owner.email.clone()),
-            proof: None,
+            email: if !owner.contact_email.is_empty() {
+                Some(owner.contact_email.clone())
+            } else if !owner.email.is_empty() {
+                Some(owner.email.clone())
+            } else {
+                None
+            },
+            proof: (!owner.proof.is_empty()).then(|| owner.proof.clone()),
+        }
+    }
+}
+
+/// Who a target was tied to, for the `owner.change` before/after
+/// columns: issuer, subject and proof only, no name or email. An
+/// empty issuer or proof becomes null, never a guess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TiePerson {
+    pub issuer: Option<String>,
+    pub subject: Option<String>,
+    pub proof: Option<String>,
+}
+
+impl TiePerson {
+    pub fn of(owner: &super::ProjectOwner) -> Self {
+        Self {
+            issuer: (!owner.issuer.is_empty()).then(|| owner.issuer.clone()),
+            subject: Some(owner.user_id.clone()),
+            proof: (!owner.proof.is_empty()).then(|| owner.proof.clone()),
         }
     }
 }
@@ -167,6 +196,10 @@ pub struct AuditEntry {
     pub actor_device_id: Option<String>,
     pub actor_id: Option<String>,
     pub accountable: Option<Accountable>,
+    /// For `owner.change` only: who the target was tied to before and
+    /// after (each `None` when there was no such owner). Null for
+    /// every other action.
+    pub owner_change: Option<(Option<TiePerson>, Option<TiePerson>)>,
 }
 
 impl AuditEntry {
@@ -186,6 +219,7 @@ impl AuditEntry {
             actor_device_id: None,
             actor_id: None,
             accountable: None,
+            owner_change: None,
         }
     }
 
@@ -218,6 +252,11 @@ impl AuditEntry {
         self
     }
 
+    pub fn with_project(mut self, project_id: impl Into<String>) -> Self {
+        self.project_id = Some(project_id.into());
+        self
+    }
+
     /// The accountable person is the person who asked.
     pub fn asked_by(mut self, person: Person) -> Self {
         self.accountable = Some(Accountable::asked(person));
@@ -231,15 +270,29 @@ impl AuditEntry {
             Some(a) => a.clone(),
             None => self.resolve_accountable(tx)?,
         };
+        let (before_issuer, before_subject, before_proof, after_issuer, after_subject, after_proof) =
+            match &self.owner_change {
+                Some((before, after)) => (
+                    before.as_ref().and_then(|p| p.issuer.clone()),
+                    before.as_ref().and_then(|p| p.subject.clone()),
+                    before.as_ref().and_then(|p| p.proof.clone()),
+                    after.as_ref().and_then(|p| p.issuer.clone()),
+                    after.as_ref().and_then(|p| p.subject.clone()),
+                    after.as_ref().and_then(|p| p.proof.clone()),
+                ),
+                None => (None, None, None, None, None, None),
+            };
         tx.execute(
             "INSERT INTO audit_log \
              (format_version, id, ts, project_id, action, result, target_kind, target_id, \
               actor_kind, actor_issuer, actor_subject, actor_name, actor_email, actor_proof, \
               actor_device_id, actor_id, \
               accountable_issuer, accountable_subject, accountable_name, accountable_email, \
-              accountable_proof, accountable_source) \
+              accountable_proof, accountable_source, \
+              before_issuer, before_subject, before_proof, \
+              after_issuer, after_subject, after_proof) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-                     ?17, ?18, ?19, ?20, ?21, ?22)",
+                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
             params![
                 1_i64,
                 uuid::Uuid::now_v7().to_string(),
@@ -263,6 +316,12 @@ impl AuditEntry {
                 accountable.person.email,
                 accountable.person.proof,
                 accountable.source.as_str(),
+                before_issuer,
+                before_subject,
+                before_proof,
+                after_issuer,
+                after_subject,
+                after_proof,
             ],
         )?;
         Ok(())
@@ -279,16 +338,9 @@ impl AuditEntry {
         };
         let owner: Option<super::ProjectOwner> = tx
             .query_row(
-                "SELECT user_id, name, email, github FROM project_owners WHERE project_id = ?1",
+                &format!("{} WHERE project_id = ?1", super::owners::OWNER_SELECT),
                 [project_id],
-                |r| {
-                    Ok(super::ProjectOwner {
-                        user_id: r.get(0)?,
-                        name: r.get(1)?,
-                        email: r.get(2)?,
-                        github: r.get(3)?,
-                    })
-                },
+                super::ProjectOwner::from_row,
             )
             .optional()?;
         match owner {
@@ -380,6 +432,12 @@ pub struct AuditLogRow {
     pub accountable_email: Option<String>,
     pub accountable_proof: Option<String>,
     pub accountable_source: String,
+    pub before_issuer: Option<String>,
+    pub before_subject: Option<String>,
+    pub before_proof: Option<String>,
+    pub after_issuer: Option<String>,
+    pub after_subject: Option<String>,
+    pub after_proof: Option<String>,
 }
 
 impl Store {
@@ -405,7 +463,8 @@ impl Store {
                  target_id, actor_kind, actor_issuer, actor_subject, actor_name, actor_email, \
                  actor_proof, actor_device_id, actor_id, accountable_issuer, \
                  accountable_subject, accountable_name, accountable_email, accountable_proof, \
-                 accountable_source FROM audit_log ORDER BY seq",
+                 accountable_source, before_issuer, before_subject, before_proof, \
+                 after_issuer, after_subject, after_proof FROM audit_log ORDER BY seq",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok(AuditLogRow {
@@ -436,6 +495,12 @@ impl Store {
                     accountable_email: r.get(20)?,
                     accountable_proof: r.get(21)?,
                     accountable_source: r.get(22)?,
+                    before_issuer: r.get(23)?,
+                    before_subject: r.get(24)?,
+                    before_proof: r.get(25)?,
+                    after_issuer: r.get(26)?,
+                    after_subject: r.get(27)?,
+                    after_proof: r.get(28)?,
                 })
             })?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -522,12 +587,13 @@ mod tests {
         store
             .set_project_owner(
                 &project.id,
-                &super::super::ProjectOwner {
-                    user_id: "usr_owner".into(),
-                    name: "Owner Ada".into(),
-                    email: "owner@example.com".into(),
-                    github: "ownerada".into(),
-                },
+                &super::super::ProjectOwner::from_github(
+                    "https://cp.example",
+                    "usr_owner",
+                    Some("Owner Ada"),
+                    "42",
+                    "ownerada",
+                ),
             )
             .unwrap();
         // No accountable given: the owner, with a null issuer.
@@ -560,14 +626,79 @@ mod tests {
         store.record_audit(&explicit).unwrap();
 
         let rows = store.audit_log_rows_for_tests().unwrap();
-        assert_eq!(rows[0].accountable_source, "not_known");
+        // rows[0] is the owner.change written by set_project_owner.
+        assert_eq!(rows[0].action, "owner.change");
         assert_eq!(rows[1].accountable_source, "not_known");
-        assert_eq!(rows[2].accountable_source, "owner");
-        assert_eq!(rows[2].accountable_issuer, None);
-        assert_eq!(rows[2].accountable_subject.as_deref(), Some("usr_owner"));
-        assert_eq!(rows[2].accountable_name.as_deref(), Some("Owner Ada"));
-        assert_eq!(rows[2].accountable_proof, None);
-        assert_eq!(rows[3].accountable_source, "not_known");
+        assert_eq!(rows[2].accountable_source, "not_known");
+        assert_eq!(rows[3].accountable_source, "owner");
+        assert_eq!(
+            rows[3].accountable_issuer.as_deref(),
+            Some("https://cp.example")
+        );
+        assert_eq!(rows[3].accountable_subject.as_deref(), Some("usr_owner"));
+        assert_eq!(rows[3].accountable_name.as_deref(), Some("Owner Ada"));
+        assert_eq!(
+            rows[3].accountable_email.as_deref(),
+            Some("42+ownerada@users.noreply.github.com")
+        );
+        assert_eq!(rows[3].accountable_proof.as_deref(), Some("quark_cloud"));
+        assert_eq!(rows[4].accountable_source, "not_known");
+    }
+
+    #[test]
+    fn accountable_fallback_carries_the_owner_issuer_and_null_for_a_mixed_row() {
+        let store = Store::open_in_memory().unwrap();
+        let project = store
+            .create_project(quark_systems::CreateProject {
+                name: "Owned".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .set_project_owner(
+                &project.id,
+                &super::super::ProjectOwner::from_github(
+                    "https://cp.example",
+                    "usr_owner",
+                    Some("Owner Ada"),
+                    "42",
+                    "ownerada",
+                ),
+            )
+            .unwrap();
+        // An entry of another action: the owner, with its issuer.
+        let mut e =
+            AuditEntry::new("secret.create", "project_secret", "sec_1").by_person(person(), None);
+        e.project_id = Some(project.id.clone());
+        store.record_audit(&e).unwrap();
+        // A mixed row (an older quarkd changed only user_id): the
+        // accountable person has no issuer, never a guess.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE project_owners SET user_id = 'usr_new' WHERE project_id = ?1",
+                [&project.id],
+            )
+            .unwrap();
+        }
+        let mut e =
+            AuditEntry::new("secret.create", "project_secret", "sec_2").by_person(person(), None);
+        e.project_id = Some(project.id.clone());
+        store.record_audit(&e).unwrap();
+        let rows = store.audit_log_rows_for_tests().unwrap();
+        let with_issuer = rows.iter().find(|r| r.target_id == "sec_1").unwrap();
+        assert_eq!(
+            with_issuer.accountable_issuer.as_deref(),
+            Some("https://cp.example")
+        );
+        assert_eq!(
+            with_issuer.accountable_proof.as_deref(),
+            Some("quark_cloud")
+        );
+        let mixed = rows.iter().find(|r| r.target_id == "sec_2").unwrap();
+        assert_eq!(mixed.accountable_issuer, None);
+        assert_eq!(mixed.accountable_subject.as_deref(), Some("usr_new"));
+        assert_eq!(mixed.accountable_proof, None);
     }
 
     #[test]

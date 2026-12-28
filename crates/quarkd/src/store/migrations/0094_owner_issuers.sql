@@ -45,24 +45,15 @@ ALTER TABLE account_owners ADD COLUMN issuer TEXT NOT NULL DEFAULT '';
 ALTER TABLE account_owners ADD COLUMN issuer_subject TEXT NOT NULL DEFAULT '';
 UPDATE account_owners SET issuer_subject = user_id;
 
--- Private record of every change of a Project's owner: who it was
--- before and after, who made the change if known, and when. Like
--- secret_audit, nothing reads this table: no route, event, export, log
--- line or telemetry. It holds issuers, subjects and proofs only, never
--- names or emails. Rows survive deletion of the Project (no foreign
--- key).
-CREATE TABLE project_owner_audit (
-    id INTEGER PRIMARY KEY,
-    ts TEXT NOT NULL,
-    project_id TEXT NOT NULL,
-    before_issuer TEXT,
-    before_subject TEXT,
-    before_proof TEXT,
-    after_issuer TEXT NOT NULL,
-    after_subject TEXT NOT NULL,
-    after_proof TEXT NOT NULL,
-    after_runs_work INTEGER NOT NULL,
-    changed_by_issuer TEXT,
-    changed_by_subject TEXT,
-    changed_by_proof TEXT
-);
+-- `owner.change` entries in `audit_log` (migration 0093) carry who
+-- the target was tied to before and after: the six columns below,
+-- filled only for `owner.change` and null for everything else. No
+-- names, no emails; a person whose issuer is not known keeps a null
+-- issuer, never a guess. Adding nullable columns does not raise
+-- `format_version`.
+ALTER TABLE audit_log ADD COLUMN before_issuer TEXT;
+ALTER TABLE audit_log ADD COLUMN before_subject TEXT;
+ALTER TABLE audit_log ADD COLUMN before_proof TEXT;
+ALTER TABLE audit_log ADD COLUMN after_issuer TEXT;
+ALTER TABLE audit_log ADD COLUMN after_subject TEXT;
+ALTER TABLE audit_log ADD COLUMN after_proof TEXT;

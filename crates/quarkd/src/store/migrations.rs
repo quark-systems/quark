@@ -442,8 +442,8 @@ mod tests {
     }
 
     #[test]
-    fn owner_issuers_migration_upgrades_from_92_and_keeps_existing_runners() {
-        const BEFORE: usize = 92;
+    fn owner_issuers_migration_upgrades_from_93_and_keeps_existing_runners() {
+        const BEFORE: usize = 93;
         let mut conn = Connection::open_in_memory().unwrap();
         for (i, m) in MIGRATIONS.iter().take(BEFORE).enumerate() {
             let tx = conn.transaction().unwrap();
@@ -468,7 +468,23 @@ mod tests {
             [],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO audit_log (format_version, id, ts, action, result, target_kind, target_id, \
+             actor_kind, accountable_source) VALUES (1, 'entry_1', 't', 'secret.create', 'done', \
+             'project_secret', 'sec_1', 'person', 'not_known')",
+            [],
+        )
+        .unwrap();
         migrate(&mut conn).unwrap();
+        // Rows already in audit_log survive, with the new columns null.
+        let kept: (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT action, before_subject, after_subject FROM audit_log WHERE id = 'entry_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, ("secret.create".to_string(), None, None));
         let (issuer, proof, runs_work, vouched): (String, String, i64, String) = conn
             .query_row(
                 "SELECT issuer, proof, runs_work, issuer_subject FROM project_owners WHERE project_id = 'p'",

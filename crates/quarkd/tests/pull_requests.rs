@@ -2072,7 +2072,6 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
              DROP TABLE pr_rebases;
              DROP TABLE secret_audit;
              DROP TABLE audit_log;
-             DROP TABLE project_owner_audit;
              -- 0094 adds columns to these pre-83 tables: recreate them
              -- in their old shape so the upgrade runs again.
              DROP TABLE project_owners;
