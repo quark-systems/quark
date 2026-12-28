@@ -63,7 +63,7 @@ impl AuditCall {
                     entry = entry.by_device(a.device.clone());
                 }
                 None => {
-                    entry.actor_kind = "unknown".into();
+                    entry.actor_kind = crate::store::AuditActorKind::Unknown;
                 }
             },
         }

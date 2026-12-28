@@ -122,6 +122,36 @@ impl AuditResult {
     }
 }
 
+/// Who acted, as far as Quark can prove it. Written as the same
+/// strings in the docs; an enum, not free text, so a typing mistake
+/// cannot stay in the log for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditActorKind {
+    Person,
+    Device,
+    Coordinator,
+    Worker,
+    AutomaticRule,
+    IssueTracker,
+    Quark,
+    Unknown,
+}
+
+impl AuditActorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Device => "device",
+            Self::Coordinator => "coordinator",
+            Self::Worker => "worker",
+            Self::AutomaticRule => "automatic_rule",
+            Self::IssueTracker => "issue_tracker",
+            Self::Quark => "quark",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// One audit entry, ready to insert. `accountable: None` asks the writer
 /// to fall back to the Project's owner (when a `project_id` is present);
 /// an explicit `Accountable` — including `NotKnown` — is kept as given.
@@ -132,7 +162,7 @@ pub struct AuditEntry {
     pub result: AuditResult,
     pub target_kind: String,
     pub target_id: String,
-    pub actor_kind: String,
+    pub actor_kind: AuditActorKind,
     pub actor: AuditPerson,
     pub actor_device_id: Option<String>,
     pub actor_id: Option<String>,
@@ -151,7 +181,7 @@ impl AuditEntry {
             result: AuditResult::Done,
             target_kind: target_kind.into(),
             target_id: target_id.into(),
-            actor_kind: "unknown".into(),
+            actor_kind: AuditActorKind::Unknown,
             actor: AuditPerson::default(),
             actor_device_id: None,
             actor_id: None,
@@ -162,7 +192,7 @@ impl AuditEntry {
     /// A proven or declared person acted, optionally through a paired
     /// device. The device id is kept beside the person.
     pub fn by_person(mut self, person: Person, device_id: Option<String>) -> Self {
-        self.actor_kind = "person".into();
+        self.actor_kind = AuditActorKind::Person;
         self.actor = AuditPerson::from_person(&person);
         self.actor_device_id = device_id;
         self
@@ -170,15 +200,15 @@ impl AuditEntry {
 
     /// A paired device acted, with no person tied to it.
     pub fn by_device(mut self, device_id: impl Into<String>) -> Self {
-        self.actor_kind = "device".into();
+        self.actor_kind = AuditActorKind::Device;
         self.actor_device_id = Some(device_id.into());
         self
     }
 
     /// An actor Quark can name only by kind and id: a coordinator, a
     /// worker, an automatic rule, an issue tracker, or Quark itself.
-    pub fn by_id(mut self, kind: &'static str, id: Option<String>) -> Self {
-        self.actor_kind = kind.into();
+    pub fn by_id(mut self, kind: AuditActorKind, id: Option<String>) -> Self {
+        self.actor_kind = kind;
         self.actor_id = id;
         self
     }
@@ -219,7 +249,7 @@ impl AuditEntry {
                 self.result.as_str(),
                 self.target_kind,
                 self.target_id,
-                self.actor_kind,
+                self.actor_kind.as_str(),
                 self.actor.issuer,
                 self.actor.subject,
                 self.actor.name,
@@ -247,22 +277,23 @@ impl AuditEntry {
                 source: AccountableSource::NotKnown,
             });
         };
-        let owner: Option<(String, String, String)> = tx
+        let owner: Option<super::ProjectOwner> = tx
             .query_row(
-                "SELECT user_id, name, email FROM project_owners WHERE project_id = ?1",
+                "SELECT user_id, name, email, github FROM project_owners WHERE project_id = ?1",
                 [project_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| {
+                    Ok(super::ProjectOwner {
+                        user_id: r.get(0)?,
+                        name: r.get(1)?,
+                        email: r.get(2)?,
+                        github: r.get(3)?,
+                    })
+                },
             )
             .optional()?;
         match owner {
-            Some((user_id, name, email)) => Ok(Accountable {
-                person: AuditPerson {
-                    issuer: None,
-                    subject: Some(user_id),
-                    name: Some(name),
-                    email: (!email.is_empty()).then_some(email),
-                    proof: None,
-                },
+            Some(owner) => Ok(Accountable {
+                person: AuditPerson::from_owner(&owner),
                 source: AccountableSource::Owner,
             }),
             None => Ok(Accountable {

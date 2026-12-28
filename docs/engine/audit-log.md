@@ -3,8 +3,8 @@
 `crates/quarkd/src/store/audit.rs` (writer) and
 `crates/quarkd/src/api/audit.rs` (`AuditCall`, for the API). One table,
 `audit_log` in `quark.db`, migration `0093_audit_log`. Nothing reads it
-yet: no route, no event, no export, no log line, no telemetry. PR 1
-writes only; reading comes later, once who may read it is decided.
+yet: no route, no event, no export, no log line, no telemetry. The
+writer writes only; reading comes once who may read it is decided.
 
 > An audit log kept only inside Quark helps trace work, but it is
 > **not tamper-proof**: agents run as the same user on the machine and
@@ -21,8 +21,9 @@ Project or account. No token or secret value is ever stored.
 - `format_version` — per row, `1` at first. Additive columns only; a
   later version is read for its common fields and flagged, never guessed
   at. A writer never writes an older version.
-- `id` — UUIDv7, unique. Stable identity for an outside copy to
-  de-duplicate on.
+- `id` — UUIDv7 for new rows, unique. Stable identity for an outside
+  copy to de-duplicate on. Rows copied from `secret_audit` carry the
+  id `backfill-<n>` instead (see [Taking over](#taking-over-secret_audit)).
 - `seq` — `INTEGER PRIMARY KEY AUTOINCREMENT`, assigned inside the
   write transaction. SQLite's `sqlite_sequence` is transactional, so a
   rolled-back insert rolls the counter back with it: **a rollback
@@ -44,8 +45,9 @@ who asked), `owner` (the Project's owner, the fallback), `not_known`,
 or `not_recorded` (rows taken over from `secret_audit`, whose
 accountable person was never recorded).
 
-The actor also has a `kind`: `person`, `device`, `coordinator`,
-`worker`, `automatic_rule`, `issue_tracker`, `quark`, or `unknown`.
+The actor also has a `kind` (`AuditActorKind`): `person`, `device`,
+`coordinator`, `worker`, `automatic_rule`, `issue_tracker`, `quark`, or
+`unknown`.
 A person and a device can both be present — a paired device acting as
 the person it was tied to keeps its device id beside the person. When
 Quark proves neither, the actor is `unknown` and every identity field
@@ -78,12 +80,12 @@ none.
 
 ## The writer
 
-One function, two call patterns:
+One core insert, two call patterns:
 
-- `AuditEntry::insert(tx)` inside a caller's transaction, for changes
-  that live in the database: entry and change commit or roll back
-  together.
-- `record_audit_after(state, entry)` after a change outside the
+- `Store::record_audit_in_tx(tx, entry)` inside a caller's transaction,
+  for changes that live in the database: entry and change commit or
+  roll back together.
+- `AuditCall::record_after(state, entry)` after a change outside the
   database has succeeded (secrets in the keychain or Secrets Manager,
   tokens): the write runs off the async runtime, and on failure it logs
   only action, target and Project — never a value or a token — and the
@@ -97,13 +99,21 @@ old `kind` + `action` pair to the plain verb plus result.
 
 Migration `0093_audit_log` copies every `secret_audit` row into
 `audit_log` (person → actor, old actions → plain verbs with results,
-accountable source `not_recorded`). The old table stays in place with
-no new writes, so existing rows survive; because it then holds names
-and emails twice, deletion by age must cover it too, and dropping it
-is a filed follow-up.
+accountable source `not_recorded`, id `backfill-<n>` — not a UUIDv7).
+The copy is not one-time only: opening the database reconciles any
+`secret_audit` row not yet in `audit_log`, because a schema-92 binary
+can still write `secret_audit` after the upgrade and re-upgrade would
+skip the migration. The old table stays in place with no new writes,
+so existing rows survive; because it then holds names and emails
+twice, deletion by age must delete from `secret_audit` in the same
+transaction as from `audit_log` — otherwise the next open copies the
+row back — and dropping it is a filed follow-up.
 
 ## Retention
 
-Not yet decided: no pruning runs on `audit_log`. Estimate at ~1 KB per
-entry: 200 actions/day ≈ 73 MB/year, 1,000/day ≈ 365 MB/year,
-2,000/day ≈ 730 MB/year.
+Not yet decided: no pruning runs on `audit_log` (or `secret_audit`).
+When age-based deletion lands it must delete from both tables in the
+same transaction: opening the database copies back any `secret_audit`
+row missing from `audit_log`, so deleting only from `audit_log`
+resurrects the row. Estimate at ~1 KB per entry: 200 actions/day ≈
+73 MB/year, 1,000/day ≈ 365 MB/year, 2,000/day ≈ 730 MB/year.

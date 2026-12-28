@@ -1079,7 +1079,7 @@ impl Accounts {
                         } else {
                             crate::store::AuditResult::Failed
                         });
-                entry.actor_kind = "unknown".into();
+                entry.actor_kind = crate::store::AuditActorKind::Unknown;
                 if let Err(e) = self.store.record_audit(&entry) {
                     tracing::error!(kind, project = "", error = %e, "could not record who changed a secret");
                 }

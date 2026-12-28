@@ -10,8 +10,11 @@ page lists every merged pull request.
 
 ### Added
 
+<<<<<<< HEAD
 - A pull request that adds or changes a lockfile version published less than seven days ago, or a yanked one, now fails a check, including indirect packages Dependabot's cooldown does not cover. An urgent security fix can pass by naming the exact package and version in `.github/lockfile-age-exceptions.txt`, where a reviewer sees it; a security update is proposed at once but fails this check until that line is added.
 - Quark now keeps a private record of who changed a secret — a Project secret, a Project credential, an account key or host token, or the classifier key — when it knows the person from a verified sign-in. No sign-in token is stored, and there is no way to view the record yet.
+=======
+>>>>>>> eb08328c (Audit log: typed actor kind, one owner conversion, doc fixes)
 - Quark's private record of who changed a secret is now an audit log with one format, and it also names who is accountable for each change: the person who asked, or else the Project's owner. Older records are carried over. There is no way to view the log yet.
 
 ### Fixed
