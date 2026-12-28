@@ -353,6 +353,19 @@ class LockfileAgeTest(unittest.TestCase):
         self.assertIn("vue 3.5.0", result.stderr)
         self.assertIn("not https://registry.npmjs.org", result.stderr)
 
+    def test_npm_deleting_one_installation_passes(self):
+        # Removing a duplicate installation path is not stripping an
+        # integrity field from the one that remains.
+        base = npm_lock(
+            {"name": "react", "version": "19.0.0", "integrity": "sha512-aaa"},
+            {"name": "react", "key": "other/node_modules/react",
+             "version": "19.0.0", "integrity": "sha512-aaa"})
+        head = npm_lock(
+            {"name": "react", "version": "19.0.0", "integrity": "sha512-aaa"})
+        result = self.run_check(
+            {"app/package-lock.json": base}, {"app/package-lock.json": head}, {})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_npm_integrity_added_where_there_was_none_passes(self):
         result = self.run_check(
             {"app/package-lock.json": npm_lock(("react", "19.0.0"))},

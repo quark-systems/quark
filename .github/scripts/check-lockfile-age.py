@@ -110,12 +110,13 @@ def parse_cargo(text):
 
 
 def parse_npm(text):
-    """Identity -> every entry with that identity in a package-lock.json.
-    Identity is (name, version, resolved), where name is the entry's
-    own `name` field when present (an alias entry's real name), not
-    the path key. A resolved move at the same version is a new entry.
-    Several installation paths can share an identity, so keep them
-    all: overwriting would hide a change to one occurrence."""
+    """Lockfile key -> entry for a package-lock.json. The key is the
+    installation path (web/node_modules/g,
+    node_modules/a/node_modules/b), so occurrences are matched by
+    path: deleting one installation is not stripping an integrity
+    field from another. The package name is the entry's own `name`
+    field when present (an alias entry's real name), else what
+    follows the last node_modules/."""
     entries = {}
     if not text.strip():
         return entries
@@ -124,12 +125,14 @@ def parse_npm(text):
             continue
         if not entry.get("version"):
             continue
-        # Keys can be nested (web/node_modules/g, or
-        # node_modules/a/node_modules/b): the name is what follows the
-        # last node_modules/.
-        name = entry.get("name") or key.rsplit("node_modules/", 1)[1]
-        entries.setdefault((name, entry["version"], entry.get("resolved", "")), []).append(dict(entry))
+        entry = dict(entry)
+        entry["name"] = entry.get("name") or key.rsplit("node_modules/", 1)[1]
+        entries[key] = entry
     return entries
+
+
+def npm_identity(entry):
+    return (entry["name"], entry["version"], entry.get("resolved", ""))
 
 
 PARSERS = {
@@ -186,13 +189,41 @@ def judgeable(entry):
 
 def npm_items(base_text, head_text, path):
     base, head = parse_npm(base_text), parse_npm(head_text)
+    base_identities = {npm_identity(entry) for entry in base.values()}
     items = []
-    for identity in sorted(head):
-        occurrences = [entry for entry in head[identity] if judgeable(entry)]
-        if not occurrences:
-            continue  # only local links and bundled packages: nothing to judge
-        name, version, resolved = identity
-        if identity not in base:
+    new_identities_seen = set()
+    for key in sorted(head):
+        entry = head[key]
+        if not judgeable(entry):
+            continue  # local links and bundled packages: nothing to judge
+        name, version, resolved = npm_identity(entry)
+        if key in base and npm_identity(base[key]) == (name, version, resolved):
+            # Same installation path and same version: compare its
+            # integrity by itself. An integrity added where there was
+            # none is fine; a changed or removed one is not.
+            before = base[key]
+            if judgeable(before) and before.get("integrity") and entry.get("integrity") \
+                    and before["integrity"] != entry["integrity"]:
+                items.append({"path": path, "ecosystem": "npm", "name": name,
+                              "version": version, "kind": "fail",
+                              "reason": f"integrity changed for {name} {version} "
+                                        f"at the same version"})
+            elif judgeable(before) and before.get("integrity") and not entry.get("integrity"):
+                items.append({"path": path, "ecosystem": "npm", "name": name,
+                              "version": version, "kind": "fail",
+                              "reason": f"integrity removed for {name} {version} "
+                                        f"at the same version"})
+        elif not entry.get("integrity"):
+            # A new installation path for a version already in the
+            # lockfile still needs its integrity.
+            items.append({"path": path, "ecosystem": "npm", "name": name,
+                          "version": version, "kind": "fail",
+                          "reason": f"new installation of {name} {version} "
+                                    f"has no integrity"})
+        elif (name, version, resolved) not in base_identities \
+                and (name, version, resolved) not in new_identities_seen:
+            # A new identity, judged once however many paths use it.
+            new_identities_seen.add((name, version, resolved))
             parsed = urllib.parse.urlparse(resolved) if resolved else None
             if parsed is None or parsed.scheme != "https" \
                     or parsed.hostname != NPM_REGISTRY_HOST:
@@ -201,7 +232,9 @@ def npm_items(base_text, head_text, path):
                               "reason": f"new package {name} {version} resolves to "
                                         f"{resolved or '(no resolved URL)'}, "
                                         f"not https://{NPM_REGISTRY_HOST}"})
-            elif not any(entry.get("integrity") for entry in occurrences):
+            elif not any(head[k].get("integrity") for k in head
+                         if npm_identity(head[k]) == (name, version, resolved)
+                         and judgeable(head[k])):
                 items.append({"path": path, "ecosystem": "npm", "name": name,
                               "version": version, "kind": "fail",
                               "reason": f"new package {name} {version} from "
@@ -209,29 +242,6 @@ def npm_items(base_text, head_text, path):
             else:
                 items.append({"path": path, "ecosystem": "npm", "name": name,
                               "version": version, "kind": "age"})
-        else:
-            # Compare every judgeable occurrence: an integrity added
-            # where there was none is fine; a changed or removed one
-            # for the same version is not, even when another
-            # occurrence is unchanged.
-            base_occurrences = [entry for entry in base[identity] if judgeable(entry)]
-            base_integrities = {entry["integrity"] for entry in base_occurrences
-                                if entry.get("integrity")}
-            if base_integrities and any(entry.get("integrity")
-                                        and entry["integrity"] not in base_integrities
-                                        for entry in occurrences):
-                items.append({"path": path, "ecosystem": "npm", "name": name,
-                              "version": version, "kind": "fail",
-                              "reason": f"integrity changed for {name} {version} "
-                                        f"at the same version"})
-            elif base_integrities and len([entry for entry in occurrences
-                                           if entry.get("integrity")]) \
-                    < len([entry for entry in base_occurrences
-                           if entry.get("integrity")]):
-                items.append({"path": path, "ecosystem": "npm", "name": name,
-                              "version": version, "kind": "fail",
-                              "reason": f"integrity removed for {name} {version} "
-                                        f"at the same version"})
     return items
 
 
