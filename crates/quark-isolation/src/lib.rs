@@ -226,7 +226,12 @@ async fn check_process_only_for(exe: &Path) -> Result<(), ProcessOnlyCheck> {
         Some(4) => return Err(ProcessOnlyCheck::NoFreshProc),
         Some(5) => {
             return Err(ProcessOnlyCheck::BwrapFailed(
-                "could not read namespace links (readlink missing?)".into(),
+                "could not read /proc/self/ns/pid".into(),
+            ));
+        }
+        Some(6) => {
+            return Err(ProcessOnlyCheck::BwrapFailed(
+                "could not read /proc/1/ns/pid".into(),
             ));
         }
         Some(code) => {
@@ -542,9 +547,8 @@ mod tests {
     #[tokio::test]
     async fn check_reports_a_wrapper_without_a_namespace() {
         // A fake "bwrap" that runs the command it is given without a
-        // namespace: the probe cannot verify a new namespace (the
-        // host's pid 1 is not readable here), so the check fails
-        // honestly instead of trusting a zero exit.
+        // namespace: the PID namespace inside is the host's, so the
+        // check must say so instead of trusting a zero exit.
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("bwrap");
         std::fs::write(
@@ -557,10 +561,10 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        assert!(matches!(
+        assert_eq!(
             check_process_only_for(&fake).await,
-            Err(ProcessOnlyCheck::BwrapFailed(_)) | Err(ProcessOnlyCheck::SamePidNamespace)
-        ));
+            Err(ProcessOnlyCheck::SamePidNamespace)
+        );
     }
 
     #[cfg(target_os = "linux")]

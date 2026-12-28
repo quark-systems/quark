@@ -183,17 +183,22 @@ pub fn process_only_argv(exe: &Path, cwd: &Path, opts: ProcessOnlyOptions) -> Ve
 /// the host's (passed as `$1`), and `/proc/1/ns/pid` inside must be
 /// the same namespace as `/proc/self/ns/pid` inside (a fresh
 /// `/proc` for this namespace). Exit 3 means the host namespace
-/// was seen; exit 4 means `/proc` was not fresh. Any other
-/// non-zero exit means `bwrap` itself failed.
+/// was seen; exit 4 means `/proc` was not fresh; exits 5 and 6
+/// mean `/proc/self/ns/pid` and `/proc/1/ns/pid` could not be
+/// read, in that order, so a wrapper that made no namespace is
+/// still reported as the host namespace even when `/proc/1` is
+/// unreadable. Any other non-zero exit means `bwrap` itself
+/// failed.
 pub(crate) fn process_only_probe_args(exe: &Path, host_ns: &str) -> Vec<String> {
     let mut a = process_only_argv(exe, Path::new("/"), ProcessOnlyOptions::default());
     a.extend([
         "/bin/sh".into(),
         "-c".into(),
         "self_ns=$(readlink /proc/self/ns/pid) || exit 5; \
-         one_ns=$(readlink /proc/1/ns/pid) || exit 5; \
-         [ -n \"$self_ns\" ] && [ -n \"$one_ns\" ] || exit 5; \
+         [ -n \"$self_ns\" ] || exit 5; \
          [ \"$self_ns\" != \"$1\" ] || exit 3; \
+         one_ns=$(readlink /proc/1/ns/pid) || exit 6; \
+         [ -n \"$one_ns\" ] || exit 6; \
          [ \"$one_ns\" = \"$self_ns\" ] || exit 4"
             .into(),
         "--".into(),
