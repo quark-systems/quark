@@ -152,6 +152,65 @@ async fn reads_steers_answers_and_controls_natively() {
     assert!(t.worktree.is_some(), "cancel keeps the worktree");
 }
 
+#[tokio::test]
+async fn a_relaunch_hands_an_unanswered_message_to_the_new_worker() {
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let engine = NativeEngine::new(env.log(), sup.clone());
+    let ws = ws(&env);
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    engine
+        .send_message(&ws, "t1", "fix the empty cart")
+        .await
+        .unwrap();
+    eventually("the message to reach the first worker", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l.contains("fix the empty cart"))
+    })
+    .await;
+
+    engine
+        .control(
+            &ws,
+            "t1",
+            &TaskControl::Relaunch {
+                harness: None,
+                model: None,
+                effort: None,
+                note: "Carry on.".into(),
+                account_env: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let g2 = engine.spawn(&ws, "t1").await.unwrap().unwrap();
+    assert_ne!(g2.generation, g.id);
+    eventually("the hand-over to reach the new worker", async || {
+        let lines = received(&env, "t1", &g2.generation);
+        lines.iter().any(|l| l.contains("fix the empty cart"))
+            && lines.iter().any(|l| l.contains("Check the state first"))
+    })
+    .await;
+    // Delivered to the new generation, still unanswered until it reports.
+    let messages = engine.messages(&ws, "t1").await.unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(
+        messages[0].status,
+        quark_systems::TaskMessageStatus::Delivered
+    );
+    // A report from the new worker answers the handed-over message.
+    engine.send_message(&ws, "t1", "finish").await.unwrap();
+    eventually("the new worker to answer", async || {
+        sup.tick().await.unwrap();
+        engine.messages(&ws, "t1").await.is_ok_and(|m| {
+            m.iter()
+                .all(|x| x.status == quark_systems::TaskMessageStatus::Answered)
+        })
+    })
+    .await;
+}
+
 /// A worker that asked, then reported itself blocked, still has its
 /// question answered: the hold closes and is not asked again.
 #[tokio::test]

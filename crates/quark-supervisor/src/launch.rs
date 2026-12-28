@@ -111,6 +111,9 @@ pub struct Inputs<'a> {
     pub note: Option<&'a str>,
     /// Steering messages its predecessors never received.
     pub steers: &'a [Steer],
+    /// Steering messages a predecessor received but did not answer,
+    /// handed over to this generation (see `Worker::handed_over`).
+    pub handed_over: &'a [Steer],
     pub extra_env: &'a BTreeMap<String, String>,
     /// The names of the variables the session starts with anyway, which the
     /// launch must not take over from the person.
@@ -305,6 +308,18 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
         }
         out.push('\n');
     }
+    if !i.handed_over.is_empty() {
+        out.push_str(
+            "\nMessages from before this restart, oldest first. Check the state first: \
+             they may already be done, and the note above may already cover them; \
+             do not do the work twice.\n",
+        );
+        for s in i.handed_over {
+            out.push_str("\n- ");
+            out.push_str(s.text.trim());
+        }
+        out.push('\n');
+    }
     // `find ~` from a worker made macOS ask the user, in QuarkBar's name, for
     // Desktop, Documents, Downloads, Photos and Full Disk Access.
     out.push_str(
@@ -430,6 +445,7 @@ mod tests {
             effort: Some("high"),
             note: None,
             steers,
+            handed_over: &[],
             extra_env: env,
             inherited: &NOTHING,
             config_unknown: false,
@@ -770,6 +786,26 @@ mod tests {
         let prompt = p.argv.last().unwrap();
         assert!(prompt.starts_with("You were parked."), "{prompt}");
         assert!(!prompt.contains("Fix the parser."), "{prompt}");
+    }
+
+    #[test]
+    fn handed_over_messages_are_told_they_may_already_be_done() {
+        let reg = ManifestRegistry::builtin();
+        let ids = (ProjectId::from("p"), TaskId::from("t1"));
+        let m = reg.get("codex").unwrap();
+        let env = BTreeMap::new();
+        let handed = [Steer::new("s1", "fix the empty cart")];
+        let mut i = inputs(&ids, m, &[], &env, None);
+        i.handed_over = &handed;
+        let p = plan(&i).unwrap();
+        assert!(
+            p.brief.contains("Messages from before this restart"),
+            "{}",
+            p.brief
+        );
+        assert!(p.brief.contains("Check the state first"), "{}", p.brief);
+        assert!(p.brief.contains("do not do the work twice"), "{}", p.brief);
+        assert!(p.brief.contains("- fix the empty cart"), "{}", p.brief);
     }
 
     #[test]

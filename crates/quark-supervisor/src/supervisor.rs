@@ -2329,6 +2329,10 @@ impl Supervisor {
             tracing::warn!(%project, %task, harness = %manifest.id, "no conversation id to resume; starting a new conversation");
             resume = false;
         }
+        // Messages a previous generation received but did not answer go
+        // to this one, in the brief and as a fresh delivery, so only a
+        // message from this generation after it answers them.
+        let handed_over: Vec<_> = w.handed_over(resume);
         // A resumed conversation already has its brief, memory included.
         let memory = match resume {
             true => None,
@@ -2373,6 +2377,7 @@ impl Supervisor {
             effort: effort.as_deref(),
             note,
             steers: &steers,
+            handed_over: &handed_over,
             extra_env: &env,
             inherited: &inherited,
             config_unknown,
@@ -2666,8 +2671,9 @@ impl Supervisor {
                 answer_dialogs(sessions.as_ref(), &session, &manifest, wait).await;
             });
         }
-        // Missed steering went into the brief, so it has been delivered.
-        for s in steers {
+        // Missed and handed-over steering went into the brief, so it has
+        // been delivered to this generation.
+        for s in steers.into_iter().chain(handed_over) {
             self.record(
                 project,
                 task,
