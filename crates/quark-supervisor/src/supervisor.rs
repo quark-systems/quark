@@ -3757,9 +3757,9 @@ impl Supervisor {
                 let g = w.current.as_ref().filter(|g| g.exited.is_none())?;
                 let record = states.get(&w.project, &w.task)?;
                 // An in-review worker with nothing to do is waiting, not
-                // quiet; one that started a turn on a steer and then
-                // went quiet may have hung, so it counts from the busy
-                // signal that started the turn.
+                // quiet. One working on a steer counts from its last
+                // activity, as a running worker does, but never from
+                // before the busy signal that started the turn.
                 let idle = match record.state {
                     TaskState::Running => {
                         let watch = watches
@@ -3769,9 +3769,14 @@ impl Supervisor {
                     }
                     TaskState::InReview => {
                         let steer = w.working_steer()?;
-                        std::time::SystemTime::now()
+                        let watch = watches
+                            .get(&(w.project.clone(), w.task.clone()))
+                            .filter(|x| x.generation == g.id)?;
+                        let since_active = watch.active_at.elapsed();
+                        let since_read = std::time::SystemTime::now()
                             .duration_since(steer.read_at?)
-                            .unwrap_or_default()
+                            .unwrap_or_default();
+                        since_active.min(since_read)
                     }
                     _ => return None,
                 };
@@ -4809,6 +4814,16 @@ impl Supervisor {
             if let Some(snap) = &snap {
                 t.parked += self.check_park(key, &g, &w, snap, state).await?;
             }
+            // Screen changes refresh the watch for a running worker via
+            // the stale check, but an in-review worker is only reached
+            // by the parking check, which is off when parking is. Keep
+            // its activity current while it works on a steer, so the
+            // fleet check counts quiet time from the last activity.
+            if state == TaskState::InReview && w.working_steer().is_some() {
+                if let Some(snap) = &snap {
+                    self.note_working_screen(key, &g, snap);
+                }
+            }
             if state == TaskState::Running {
                 if let Some(snap) = &snap {
                     t.stale += self.check_stale(key, &g, snap).await?;
@@ -5022,6 +5037,20 @@ impl Supervisor {
     }
 
     /// Park the worker if it has waited in review or on a decision with
+    /// Refresh the watch's activity when an in-review worker working on
+    /// a steer changes its screen, so `quiet_workers` sees its last
+    /// activity (the parking check does this too, when it runs).
+    fn note_working_screen(&self, key: &Key, g: &Generation, snap: &Snapshot) {
+        let screen = hash(&snap.bytes);
+        let mut watches = self.watches.lock().unwrap();
+        if let Some(watch) = watches.get_mut(key).filter(|x| x.generation == g.id) {
+            if watch.screen != screen {
+                watch.screen = screen;
+                watch.active_at = Instant::now();
+            }
+        }
+    }
+
     /// nothing to do for [`Config::park_after`]: no screen change, no
     /// message from it, none waiting for it or unanswered, no prompt on its
     /// screen (answering one needs the screen), healthy, and able to

@@ -1019,17 +1019,6 @@ impl Store {
                         let pull_request_url = kept_pull_request_url(tx, &old.id, et)?;
                         let (state, state_note) = if landed.contains(&old.id) {
                             merged_state(old)
-                        } else if old.state == TaskState::InReview
-                            && et.state == TaskState::Running
-                            && et.steer_working_since.is_some()
-                        {
-                            // Display only: the engine shows Running while
-                            // the worker works on a steer, but the stored
-                            // state stays InReview, so apply_forge_pr still
-                            // waits for finish_landed and the PR center can
-                            // mark leftovers first. The working note is
-                            // kept, so the stored row still says why.
-                            (TaskState::InReview, et.state_note.clone())
                         } else {
                             (et.state, et.state_note.clone())
                         };

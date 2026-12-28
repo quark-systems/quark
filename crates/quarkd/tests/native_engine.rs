@@ -1862,7 +1862,7 @@ async fn reports_unhealthy_workers_and_unanswered_steers() {
 }
 
 #[tokio::test]
-async fn an_in_review_worker_working_on_a_steer_shows_as_running() {
+async fn an_in_review_worker_on_a_steer_says_it_is_working_on_a_new_message() {
     use quark_core::worker::{Transport, WorkerEnvelope};
     use quark_core::WorkerProtocol;
     use quark_systems::TaskMessageStatus;
@@ -1916,8 +1916,9 @@ async fn an_in_review_worker_working_on_a_steer_shows_as_running() {
     };
     signal("busy").await;
     let t = engine.snapshot(&ws).await.unwrap().tasks.remove(0);
-    assert_eq!(t.state, TaskState::Running);
-    assert_eq!(t.state_note.as_deref(), Some("Working on the last steer."));
+    // The state stays InReview; the note says the worker is working.
+    assert_eq!(t.state, TaskState::InReview);
+    assert_eq!(t.state_note.as_deref(), Some("Working on a new message."));
     assert!(t.steer_working_since.is_some());
     assert_eq!(t.unanswered_since, None);
     let messages = engine.messages(&ws, "t1").await.unwrap();

@@ -197,18 +197,11 @@ pub(super) fn kind_of(task: &TaskId) -> TaskKind {
 
 fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>) -> EngineTask {
     let current = worker.current.as_ref();
-    // The ledger keeps `InReview` until the worker reports again (merging
-    // and the review loop key on it), but a worker that has started a
-    // turn on a newer steer is working, not waiting for review. Show
-    // that here; `apply_snapshot` keeps the stored state InReview for
-    // this display flip, and a quarkd restart replays the same `busy`
-    // signal and shows the same thing.
+    // The state is always the ledger's: an in-review task stays
+    // in review until the worker reports again, in the store and the
+    // API alike. What says the worker is working on a new message is
+    // the note and `steer_working_since`, not a flipped state.
     let working = worker.working_steer();
-    let state = if record.state == quark_systems::TaskState::InReview && working.is_some() {
-        quark_systems::TaskState::Running
-    } else {
-        record.state
-    };
     EngineTask {
         id: worker.task.to_string(),
         title: record
@@ -216,7 +209,7 @@ fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>)
             .clone()
             .unwrap_or_else(|| worker.assignment.title.clone()),
         kind: Some(kind_of(&worker.task)),
-        state,
+        state: record.state,
         // An unhealthy worker's reason says more than its last message,
         // which it wrote before it stopped; so does a parked one's.
         // A worker working on a steer is said so, not left with the
@@ -225,7 +218,7 @@ fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>)
             .health()
             .map(|u| u.reason.clone())
             .or_else(|| worker.parked_since().map(|_| PARKED_NOTE.to_string()))
-            .or_else(|| working.map(|_| "Working on the last steer.".to_string()))
+            .or_else(|| working.map(|_| "Working on a new message.".to_string()))
             .or_else(|| last.map(|e| e.note.clone()).filter(|n| !n.is_empty())),
         state_source: Some(SOURCE.to_string()),
         harness: Some(
