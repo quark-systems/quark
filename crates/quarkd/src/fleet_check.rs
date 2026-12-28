@@ -284,11 +284,7 @@ impl FleetCheck {
                 eligible.push(q);
                 continue;
             }
-            match self
-                .supervisor
-                .background_state(&q.project, &q.task)
-                .await
-            {
+            match self.supervisor.background_state(&q.project, &q.task).await {
                 quark_supervisor::BackgroundState::None => eligible.push(q),
                 quark_supervisor::BackgroundState::Running
                 | quark_supervisor::BackgroundState::Unknown => {
@@ -366,13 +362,8 @@ impl FleetCheck {
                             .supervisor
                             .worktree_uncommitted(&quiet.project, &quiet.task)
                             .await;
-                        self.wake_stopped_mid(
-                            &quiet,
-                            nudged,
-                            screen.ok().as_deref(),
-                            uncommitted,
-                        )
-                        .await;
+                        self.wake_stopped_mid(&quiet, nudged, screen.ok().as_deref(), uncommitted)
+                            .await;
                     } else {
                         let screen = self.supervisor.screen(&quiet.project, &quiet.task).await;
                         self.wake(&quiet, nudged, screen.ok().as_deref()).await;
@@ -526,6 +517,17 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_mid_worker_is_nudged_then_the_coordinator_is_woken() {
+        let plan = Plan::default();
+        let t0 = Instant::now();
+        let mut q = quiet("t", "g", 16);
+        q.stopped_mid = true;
+        assert_eq!(kinds(&plan.decide(&[q.clone()], AFTER, t0)), ["nudge"]);
+        assert!(plan.decide(&[q.clone()], AFTER, t0 + mins(5)).is_empty());
+        assert_eq!(kinds(&plan.decide(&[q], AFTER, t0 + mins(20))), ["wake"]);
+    }
+
+    #[test]
     fn a_worker_that_carries_on_is_left_alone() {
         let plan = Plan::default();
         let t0 = Instant::now();
@@ -609,8 +611,10 @@ mod tests {
         assert!(note.contains("fixing the review comment"));
         assert!(note.contains("uncommitted changes"));
         assert!(note.contains("not waiting"));
-        assert!(!stopped_mid_wake_note(&q, Some(mins(10)), None, Some(false))
-            .contains("has uncommitted changes."));
+        assert!(
+            !stopped_mid_wake_note(&q, Some(mins(10)), None, Some(false))
+                .contains("has uncommitted changes.")
+        );
     }
 
     #[test]

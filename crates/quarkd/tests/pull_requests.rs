@@ -2363,6 +2363,55 @@ async fn an_unanswered_message_does_not_hold_once_the_worker_cannot_answer() {
 }
 
 #[tokio::test]
+async fn standing_approval_is_held_while_the_worker_reports_working_after_done() {
+    let h = approved().await;
+    h.engine
+        .set_worker_working_after_done("ship-pr-center", true);
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .all(|w| !matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+    let held = held_reasons(&h);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].contains("new round"), "{held:?}");
+
+    // Done again: the merge goes ahead.
+    h.engine
+        .set_worker_working_after_done("ship-pr-center", false);
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .any(|w| matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+}
+
+#[tokio::test]
+async fn a_working_after_done_hold_ends_when_the_worker_cannot_answer() {
+    let h = approved().await;
+    h.engine
+        .set_worker_working_after_done("ship-pr-center", true);
+    h.engine.set_worker_can_answer("ship-pr-center", false);
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .any(|w| matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+}
+
+#[tokio::test]
 async fn uncommitted_changes_never_keep_a_task_open_after_a_merge() {
     let h = harness().await;
     h.engine.set_local_work(

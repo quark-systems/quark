@@ -810,8 +810,14 @@ mod tests {
         assert_eq!(running_jobs(&plain, "ses_live", 0), BackgroundJobs::Unknown);
         // A database without the table cannot tell either.
         let no_table = dir.path().join("empty.db");
-        rusqlite::Connection::open(&no_table).unwrap().close().unwrap();
-        assert_eq!(running_jobs(&no_table, "ses_live", 0), BackgroundJobs::Unknown);
+        rusqlite::Connection::open(&no_table)
+            .unwrap()
+            .close()
+            .unwrap();
+        assert_eq!(
+            running_jobs(&no_table, "ses_live", 0),
+            BackgroundJobs::Unknown
+        );
     }
 
     #[test]

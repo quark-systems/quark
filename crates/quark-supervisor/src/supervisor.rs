@@ -4409,11 +4409,7 @@ impl Supervisor {
     /// Whether the task's worktree (on this machine) has uncommitted
     /// changes, when it can be told cheaply. `None` for a worker host,
     /// a missing worktree, or a git that does not answer.
-    pub async fn worktree_uncommitted(
-        &self,
-        project: &ProjectId,
-        task: &TaskId,
-    ) -> Option<bool> {
+    pub async fn worktree_uncommitted(&self, project: &ProjectId, task: &TaskId) -> Option<bool> {
         let w = self.worker(project, task).ok()?;
         let wt = w.worktree.as_ref()?;
         if w.assignment.host.is_some() {

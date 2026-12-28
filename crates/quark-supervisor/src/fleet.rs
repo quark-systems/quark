@@ -475,16 +475,9 @@ impl Worker {
     /// permission traffic are not reports; a `done` (or a review
     /// result) marks the generation as having finished once, so a
     /// `working` after it is a new round.
-    fn record_report(
-        &mut self,
-        generation: &str,
-        at: SystemTime,
-        message: &WorkerMessage,
-    ) {
+    fn record_report(&mut self, generation: &str, at: SystemTime, message: &WorkerMessage) {
         let (state, note) = match message {
-            WorkerMessage::Report { state, note, .. } => {
-                (state.to_ascii_lowercase(), note.clone())
-            }
+            WorkerMessage::Report { state, note, .. } => (state.to_ascii_lowercase(), note.clone()),
             WorkerMessage::Done { summary, .. } => ("done".to_string(), summary.clone()),
             WorkerMessage::Review { summary, .. } => ("done".to_string(), summary.clone()),
             WorkerMessage::Ask { question, .. } => ("ask".to_string(), question.clone()),
@@ -498,7 +491,10 @@ impl Worker {
             at,
             done_before,
         });
-        if matches!(message, WorkerMessage::Done { .. } | WorkerMessage::Review { .. }) {
+        if matches!(
+            message,
+            WorkerMessage::Done { .. } | WorkerMessage::Review { .. }
+        ) {
             self.done_seen = true;
         }
     }
@@ -887,8 +883,7 @@ impl ReadModel for Fleet {
                             env.file.as_ref(),
                         );
                     }
-                    if w
-                        .current
+                    if w.current
                         .as_ref()
                         .is_some_and(|g| g.id == env.generation && g.exited.is_none())
                     {
@@ -1557,6 +1552,108 @@ mod tests {
             .unwrap();
         assert_eq!(worker(&fleet).working_steer(), None);
         assert_eq!(worker(&fleet).unanswered(), None);
+    }
+
+    #[tokio::test]
+    async fn stopped_mid_needs_a_done_before_a_working_and_a_ended_turn() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let report = |seq: u64, at: u64, state: &str| {
+            worker_event(
+                seq,
+                "t1",
+                "g1",
+                sys_ts(at),
+                WorkerMessage::Report {
+                    pull_requests: Vec::new(),
+                    state: state.into(),
+                    note: format!("{state} note"),
+                    key: None,
+                },
+            )
+        };
+        // A working report with no done before it is not stopped mid.
+        fleet.apply(&report(3, 110, "working")).await.unwrap();
+        assert!(!fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap()
+            .stopped_mid());
+        // Done, then a new turn starts and reports working: not
+        // stopped yet, the turn is still running.
+        fleet
+            .apply(&worker_event(
+                4,
+                "t1",
+                "g1",
+                sys_ts(120),
+                WorkerMessage::Done {
+                    summary: "done".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                5,
+                "t1",
+                "g1",
+                sys_ts(125),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet.apply(&report(6, 130, "working")).await.unwrap();
+        assert!(
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+                .current
+                .unwrap()
+                .in_turn
+        );
+        // Turn ends: stopped in the middle of the new round.
+        fleet
+            .apply(&worker_event(
+                7,
+                "t1",
+                "g1",
+                sys_ts(140),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert!(w.stopped_mid());
+        assert_eq!(w.last_report().unwrap().note, "working note");
+        // A fresh done ends it.
+        fleet
+            .apply(&worker_event(
+                8,
+                "t1",
+                "g1",
+                sys_ts(150),
+                WorkerMessage::Done {
+                    summary: "done again".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap()
+            .stopped_mid());
     }
 
     #[tokio::test]
