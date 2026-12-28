@@ -342,6 +342,8 @@ struct LocalHost {
     fail_cancel: Arc<std::sync::atomic::AtomicBool>,
     /// How many times the host was asked whether a session exists.
     session_checks: Arc<std::sync::atomic::AtomicUsize>,
+    /// When set, preparing the harness on the host fails.
+    fail_prepare: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait]
@@ -381,6 +383,9 @@ impl HostPlace for LocalHost {
         _folder: &std::path::Path,
         _env: &std::collections::BTreeMap<String, String>,
     ) -> quark_core::Result<Option<bool>> {
+        if self.fail_prepare.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(quark_core::CoreError::Backend("prepare failed".into()));
+        }
         Ok(None)
     }
 
@@ -483,6 +488,7 @@ async fn a_worker_host_session_is_not_queued_without_a_host_settle() {
                 slow_every: Arc::default(),
                 fail_cancel: Arc::default(),
                 session_checks: Arc::default(),
+                fail_prepare: Arc::default(),
             }),
         }))
         .with_settle(Arc::new(RecordingSettle(calls.clone())));
@@ -535,6 +541,7 @@ async fn a_worker_host_session_is_settled_through_the_host_settle() {
                 slow_every: Arc::default(),
                 fail_cancel: Arc::default(),
                 session_checks: Arc::default(),
+                fail_prepare: Arc::default(),
             }),
         }))
         .with_settle(Arc::new(RecordingSettle(local.clone())))
@@ -909,6 +916,7 @@ async fn a_host_session_is_queued_at_recover() {
                     slow_every: Arc::default(),
                     fail_cancel: Arc::default(),
                     session_checks: Arc::default(),
+                    fail_prepare: Arc::default(),
                 }),
             }))
             .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
@@ -939,6 +947,7 @@ async fn a_host_session_is_queued_at_recover() {
                 slow_every: Arc::default(),
                 fail_cancel: Arc::default(),
                 session_checks: Arc::default(),
+                fail_prepare: Arc::default(),
             }),
         }))
         .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
@@ -973,6 +982,7 @@ async fn a_live_host_session_is_not_queued_at_recover() {
                     slow_every: Arc::default(),
                     fail_cancel: Arc::default(),
                     session_checks: Arc::default(),
+                    fail_prepare: Arc::default(),
                 }),
             }))
             .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
@@ -996,6 +1006,7 @@ async fn a_live_host_session_is_not_queued_at_recover() {
                 slow_every: Arc::default(),
                 fail_cancel: Arc::default(),
                 session_checks: Arc::default(),
+                fail_prepare: Arc::default(),
             }),
         }))
         .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
@@ -1044,6 +1055,7 @@ async fn an_older_relay_host_settle_is_tried_once() {
                 slow_every: Arc::default(),
                 fail_cancel: Arc::default(),
                 session_checks: Arc::default(),
+                fail_prepare: Arc::default(),
             }),
         }))
         .with_host_settle(Arc::new(OldRelay));
@@ -1101,6 +1113,7 @@ async fn a_cancel_during_a_host_settle_stops_it() {
                 slow_every: Arc::default(),
                 fail_cancel: Arc::default(),
                 session_checks: Arc::default(),
+                fail_prepare: Arc::default(),
             }),
         }))
         .with_host_settle(Arc::new(BlockingHostSettle(calls.clone())));
@@ -1167,6 +1180,7 @@ async fn a_resume_after_a_lost_link_waits_for_the_host_settle() {
         slow_every: Arc::default(),
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
+        fail_prepare: Arc::default(),
     });
     let sup = env
         .supervisor(Arc::new(PtySupervisor::new()))
@@ -1223,6 +1237,7 @@ async fn a_resume_on_a_host_whose_session_is_gone_starts_fresh() {
         slow_every: Arc::default(),
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
+        fail_prepare: Arc::default(),
     });
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
@@ -1272,6 +1287,7 @@ async fn a_host_resume_on_the_dummy_model_starts_fresh() {
         slow_every: Arc::default(),
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
+        fail_prepare: Arc::default(),
     });
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
@@ -1325,6 +1341,7 @@ async fn a_slow_host_cancel_does_not_hold_up_another_tasks_recovery() {
         slow_every: Arc::default(),
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
+        fail_prepare: Arc::default(),
     });
     let sup = env
         .supervisor_with(pty.clone(), config)
@@ -1771,6 +1788,7 @@ async fn a_host_cancel_slow_every_time_makes_one_host_call() {
         slow_every: Arc::default(),
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
+        fail_prepare: Arc::default(),
     });
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
@@ -1849,14 +1867,17 @@ async fn host_supervisor(
     env: &Env,
     config: quark_supervisor::Config,
     place: Arc<LocalHost>,
-) -> Supervisor {
-    env.supervisor_with(Arc::new(PtySupervisor::new()), config)
+) -> (Supervisor, Arc<Mutex<Vec<(String, String)>>>) {
+    let host_calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
         .await
         .with_hosts(Arc::new(OneHost {
             place: place.clone(),
         }))
         .with_conversations(Arc::new(AlwaysConversations))
-        .with_host_settle(Arc::new(RecordingHostSettle(Arc::default())))
+        .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
+    (sup, host_calls)
 }
 #[tokio::test]
 async fn a_stale_job_failure_does_not_lock_out_a_finished_task() {
@@ -1872,8 +1893,9 @@ async fn a_stale_job_failure_does_not_lock_out_a_finished_task() {
         slow_every: Arc::default(),
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
+        fail_prepare: Arc::default(),
     });
-    let sup = host_supervisor(&env, env.config(), place.clone()).await;
+    let (sup, _host_calls) = host_supervisor(&env, env.config(), place.clone()).await;
     let (p, t, session) = host_finished(&env, &sup, &place).await;
     place
         .fail_cancel
@@ -1954,8 +1976,9 @@ async fn a_failed_job_deferrs_passes_without_host_work() {
         slow_every: Arc::default(),
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
+        fail_prepare: Arc::default(),
     });
-    let sup = host_supervisor(&env, config, place.clone()).await;
+    let (sup, _host_calls) = host_supervisor(&env, config, place.clone()).await;
     let (p, t) = ids("t1");
     let mut req = oc_request(&env, "t1");
     req.assignment.host = Some(quark_core::HostId::from("m1"));
@@ -2087,6 +2110,7 @@ async fn cancelling_while_a_job_runs_still_settles_on_a_host() {
         slow_every: Arc::default(),
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
+        fail_prepare: Arc::default(),
     });
     let host_calls = Arc::new(Mutex::new(Vec::new()));
     let sup = env
@@ -2145,6 +2169,7 @@ async fn an_unused_clear_result_is_dropped_and_the_settle_queued() {
         slow_every: Arc::default(),
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
+        fail_prepare: Arc::default(),
     });
     let host_calls = Arc::new(Mutex::new(Vec::new()));
     let sup = env
@@ -2196,7 +2221,7 @@ async fn an_unused_clear_result_is_dropped_and_the_settle_queued() {
 }
 
 #[tokio::test]
-async fn a_second_failure_waits_longer_than_the_first() {
+async fn a_failed_message_to_a_finished_task_still_settles_the_session() {
     let env = Env::new();
     let place = Arc::new(LocalHost {
         root: env.dir.path().join("host"),
@@ -2209,24 +2234,167 @@ async fn a_second_failure_waits_longer_than_the_first() {
         slow_every: Arc::default(),
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
+        fail_prepare: Arc::default(),
     });
-    let sup = host_supervisor(&env, env.config(), place.clone()).await;
-    let (p, t, _session) = host_finished(&env, &sup, &place).await;
+    let (sup, host_calls) = host_supervisor(&env, env.config(), place.clone()).await;
+    let (p, t, session) = host_finished(&env, &sup, &place).await;
+    eventually("initial settle ran", async || {
+        host_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(host, s)| host == "m1" && s == &session)
+    })
+    .await;
+    let before = host_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(host, s)| host == "m1" && s == &session)
+        .count();
     place
         .fail_cancel
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(sup.steer(&p, &t, "one").await.is_err());
-    // First failure waits 30 s. Past it, a person's request
-    // starts a second try, which also fails and must wait 60 s,
-    // not 30 s again.
-    tokio::time::sleep(std::time::Duration::from_secs(31)).await;
-    assert!(sup.steer(&p, &t, "two").await.is_err());
-    assert_eq!(place.cancelled.lock().unwrap().len(), 2);
-    tokio::time::sleep(std::time::Duration::from_secs(31)).await;
-    sup.tick().await.unwrap();
-    assert_eq!(
-        place.cancelled.lock().unwrap().len(),
-        2,
-        "the second failure waited only as long as the first"
-    );
+    assert!(sup.steer(&p, &t, "please fix").await.is_err());
+    // The failed job ended the hold without a launch using it:
+    // the settle is queued again, so the session is settled.
+    eventually("session settled after the failed message", async || {
+        sup.tick().await.unwrap();
+        host_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(host, s)| host == "m1" && s == &session)
+            .count()
+            > before
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_launch_failing_after_the_gate_still_settles_the_session() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    let place = Arc::new(LocalHost {
+        root: env.dir.path().join("host"),
+        cancelled: Arc::default(),
+        session_gone: Arc::default(),
+        start_fresh: Arc::default(),
+        slow_cancel: Arc::default(),
+        cancel_started: Arc::default(),
+        cancel_done: Arc::default(),
+        slow_every: Arc::default(),
+        fail_cancel: Arc::default(),
+        session_checks: Arc::default(),
+        fail_prepare: Arc::default(),
+    });
+    let (sup, host_calls) = host_supervisor(&env, config, place.clone()).await;
+    let (p, t) = ids("t1");
+    let mut req = oc_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    sup.spawn(req).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    eventually("parking settle ran", async || {
+        host_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(host, s)| host == "m1" && s == &session)
+    })
+    .await;
+    let before = host_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(host, s)| host == "m1" && s == &session)
+        .count();
+    // The gate clears, then the launch fails preparing the
+    // harness: the hold ends without a launch using the session.
+    place
+        .fail_prepare
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(!sup.wake_now(&p, &t).await.unwrap());
+    eventually("session settled after the failed launch", async || {
+        sup.tick().await.unwrap();
+        host_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(host, s)| host == "m1" && s == &session)
+            .count()
+            > before
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_second_failure_waits_longer_than_the_first() {
+    // A parked worker with a message waiting, so ticks retry it.
+    // The retry base is shortened to 400 ms for the test; the
+    // first failure waits one base, the second two bases.
+    quark_supervisor::RESUME_RETRY_BASE_MS.store(400, std::sync::atomic::Ordering::Relaxed);
+    let result = async {
+        let env = Env::new();
+        let mut config = env.config();
+        config.park_after = Some(std::time::Duration::ZERO);
+        let place = Arc::new(LocalHost {
+            root: env.dir.path().join("host"),
+            cancelled: Arc::default(),
+            session_gone: Arc::default(),
+            start_fresh: Arc::default(),
+            slow_cancel: Arc::default(),
+            cancel_started: Arc::default(),
+            cancel_done: Arc::default(),
+            slow_every: Arc::default(),
+            fail_cancel: Arc::default(),
+            session_checks: Arc::default(),
+            fail_prepare: Arc::default(),
+        });
+        let (sup, _host_calls) = host_supervisor(&env, config, place.clone()).await;
+        let (p, t) = ids("t1");
+        let mut req = oc_request(&env, "t1");
+        req.assignment.host = Some(quark_core::HostId::from("m1"));
+        sup.spawn(req).await.unwrap();
+        sup.steer(&p, &t, "ship it").await.unwrap();
+        eventually("parked", async || {
+            sup.tick().await.unwrap();
+            sup.task(&p, &t).unwrap().1.parked_since().is_some()
+        })
+        .await;
+        place
+            .fail_cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        sup.steer(&p, &t, "fix the failing check").await.unwrap();
+        eventually("first failure", async || {
+            sup.tick().await.unwrap();
+            place.cancelled.lock().unwrap().len() == 1
+        })
+        .await;
+        // Past the first wait: a tick starts the second try.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        eventually("second failure", async || {
+            sup.tick().await.unwrap();
+            place.cancelled.lock().unwrap().len() == 2
+        })
+        .await;
+        // Past one base again, but the second failure waits two:
+        // no third try yet.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        sup.tick().await.unwrap();
+        assert_eq!(
+            place.cancelled.lock().unwrap().len(),
+            2,
+            "the second failure waited only as long as the first"
+        );
+    }
+    .await;
+    quark_supervisor::RESUME_RETRY_BASE_MS.store(30 * 1000, std::sync::atomic::Ordering::Relaxed);
+    result
 }

@@ -590,16 +590,32 @@ struct SettleEntry {
 
 /// Releases a session's hold when a launch fails before the run is
 /// recorded. A recorded launch keeps the hold until the run ends.
+/// A hold that ends without a launch having used the session
+/// queues the settle again, so a session the job cancelled is not
+/// left for OpenCode to resume.
 struct HeldGuard {
     state: Arc<SettleState>,
     session: String,
     armed: bool,
+    settle: Option<Arc<dyn OpencodeSettle>>,
+    host_settle: Option<Arc<dyn HostOpencodeSettle>>,
+    host: Option<HostId>,
 }
 
 impl Drop for HeldGuard {
     fn drop(&mut self) {
         if self.armed {
             release_held(&self.state, &self.session);
+            if self.settle.is_some() || self.host_settle.is_some() {
+                queue_settle_state(
+                    &self.state,
+                    self.settle.clone(),
+                    self.host_settle.clone(),
+                    self.host.clone(),
+                    &self.session,
+                    Some(SystemTime::now()),
+                );
+            }
         }
     }
 }
@@ -643,6 +659,20 @@ pub(crate) static OFFLINE_WAIT_MS: std::sync::atomic::AtomicU64 =
 fn settle_retry_wait(attempts: u32) -> Duration {
     Duration::from_secs(30u64.saturating_mul(2u64.pow(attempts.min(5))))
         .min(Duration::from_secs(30 * 60))
+}
+
+/// The first wait before retrying a failed resume job, in
+/// milliseconds. Tests shorten it, as with [`OFFLINE_WAIT_MS`].
+pub static RESUME_RETRY_BASE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(30 * 1000);
+
+/// The wait before the next attempt of a resume job that has
+/// already run `attempts` times: the base, doubling per attempt,
+/// capped. One lost link holds a worker back for 30 s, not 2 minutes.
+fn resume_retry_wait(attempts: u32) -> Duration {
+    let base = RESUME_RETRY_BASE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    let factor = 2u64.pow(attempts.saturating_sub(1).min(5));
+    Duration::from_millis(base.saturating_mul(factor)).min(Duration::from_secs(30 * 60))
 }
 
 /// The production [`OpencodeSettle`], over OpenCode's database.
@@ -1337,31 +1367,10 @@ impl Supervisor {
     /// it until the job is used or dropped, so no settle starts in
     /// between. A finished failure is restarted only when its growing
     /// wait has passed.
-    fn start_resume_job_attempts(
-        &self,
-        host: Option<&HostId>,
-        session: &str,
-        attempts: Option<u32>,
-    ) {
+    fn start_resume_job_attempts(&self, host: Option<&HostId>, session: &str, attempts: u32) {
         let key = ResumeJobKey {
             host: host.cloned(),
             session: session.to_string(),
-        };
-        let attempts = match attempts {
-            Some(attempts) => attempts,
-            None => {
-                let inner = self.settle_state.inner.lock().unwrap();
-                match inner.jobs.get(&key) {
-                    Some(job) if matches!(job.status, ResumeJobStatus::Running) => return,
-                    Some(job) if matches!(job.status, ResumeJobStatus::Done(_)) => {
-                        if Instant::now() < job.next_try {
-                            return;
-                        }
-                        job.attempts + 1
-                    }
-                    _ => 1,
-                }
-            }
         };
         {
             let mut inner = self.settle_state.inner.lock().unwrap();
@@ -1461,7 +1470,7 @@ impl Supervisor {
             match gate {
                 Gate::Running => {}
                 Gate::Restart(attempts) => {
-                    self.start_resume_job_attempts(host, session, Some(attempts));
+                    self.start_resume_job_attempts(host, session, attempts);
                 }
             }
             if Instant::now() >= deadline {
@@ -2272,6 +2281,9 @@ impl Supervisor {
                     state: self.settle_state.clone(),
                     session: session.clone(),
                     armed: true,
+                    settle: self.settle.clone(),
+                    host_settle: self.host_settle.clone(),
+                    host: a.host.clone(),
                 });
                 // The settle-cancel job runs in the background and
                 // is never cut off by this pass; the gate looks at
@@ -6498,11 +6510,22 @@ async fn run_resume_job(
         }
         Err(why) => {
             tracing::warn!(session = %session, %why, "resume settle-cancel job failed; retrying later");
-            let attempts = job.attempts + 1;
             job.status = ResumeJobStatus::Done(ResumeJobResult::Failed(why));
-            job.next_try = Instant::now() + settle_retry_wait(attempts);
+            job.next_try = Instant::now() + resume_retry_wait(job.attempts);
             job.finished_at = Some(Instant::now());
             inner.held.remove(&session);
+            drop(inner);
+            // The hold ended without a launch using the session:
+            // queue the settle again. A wake retrying soon may
+            // cancel a settle started here again, which is fine.
+            queue_settle_state(
+                &state,
+                settle,
+                host_settle,
+                key.host.clone(),
+                &session,
+                Some(SystemTime::now()),
+            );
         }
     }
 }
