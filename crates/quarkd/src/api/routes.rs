@@ -124,6 +124,18 @@ pub async fn create_project(
     axum::Extension(rt): axum::Extension<std::sync::Arc<crate::runtime::DaemonRuntime>>,
     Json(input): Json<CreateProject>,
 ) -> Result<(StatusCode, Json<Project>), ApiError> {
+    // A token that stands for no person would leave the Project
+    // without an owner; refuse before anything is created.
+    if claims
+        .as_deref()
+        .is_some_and(|c| crate::person::Person::from_claims(c).is_none())
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "no_person",
+            "creating a Project takes a signed-in person",
+        ));
+    }
     if let Some(m) = &rt.memory {
         m.room_for(1, 0)?;
     }

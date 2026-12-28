@@ -120,6 +120,7 @@ impl ProjectOwner {
         if vouched.is_empty() || vouched != owner.user_id {
             owner.issuer.clear();
             owner.proof.clear();
+            owner.contact_email.clear();
             owner.runs_work = true;
         }
         Ok(owner)
@@ -289,12 +290,16 @@ impl Store {
         if let Err(e) = self.write(|tx, _| {
             tx.execute(
                 "UPDATE project_owners SET issuer = ?1, proof = 'quark_cloud', runs_work = 1,
-                        issuer_subject = user_id
+                        issuer_subject = user_id, contact_email = ''
                  WHERE issuer_subject = '' OR issuer_subject != user_id OR proof = ''",
                 [issuer],
             )?;
+            // Only a Quark Cloud owner takes this Quark's address:
+            // an oidc, gateway or declared owner with an empty
+            // issuer keeps it empty, so they never match a Quark
+            // Cloud person with the same id.
             tx.execute(
-                "UPDATE project_owners SET issuer = ?1 WHERE issuer = ''",
+                "UPDATE project_owners SET issuer = ?1 WHERE issuer = '' AND proof = 'quark_cloud'",
                 [issuer],
             )?;
             tx.execute(
@@ -499,7 +504,7 @@ mod tests {
             "https://id.example".into(),
             "oidc_sub".into(),
             Some("Former".into()),
-            None,
+            Some("former@example.com".into()),
         )
         .unwrap();
         s.set_project_owner(&p.id, &ProjectOwner::from_person(&oidc))
@@ -523,6 +528,8 @@ mod tests {
         assert_eq!(stored.user_id, "usr_new");
         assert_eq!((stored.issuer.as_str(), stored.proof.as_str()), ("", ""));
         assert!(stored.runs_work);
+        // The former owner's contact address does not carry over.
+        assert_eq!(stored.contact_email, "");
         assert_eq!(
             s.work_owner(Some(&p.id), None).unwrap(),
             Some(WorkOwner {
@@ -568,10 +575,65 @@ mod tests {
             ("https://cp.example", "quark_cloud")
         );
         assert!(repaired.runs_work);
+        assert_eq!(repaired.contact_email, "");
         assert_eq!(
             s.work_owner(Some(&p.id), None).unwrap().map(|w| w.issuer),
             Some("https://cp.example".to_string())
         );
+    }
+
+    #[test]
+    fn the_start_step_leaves_empty_issuers_of_non_cloud_proofs_alone() {
+        let s = Store::open_in_memory().unwrap();
+        let cloud = |sub: &str| {
+            crate::person::Person::from_claims(
+                &serde_json::from_value(serde_json::json!({
+                    "iss": "https://cp.example", "sub": sub, "aud": "dp",
+                    "iat": 0, "nbf": 0, "exp": 1, "jti": "j", "kind": "user",
+                    "org": "org_1", "role": "admin",
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        for (proof, sub) in [
+            ("oidc", "usr_oidc"),
+            ("gateway", "usr_gateway"),
+            ("declared", "usr_declared"),
+        ] {
+            let p = s
+                .create_project(quark_systems::CreateProject {
+                    name: format!("p-{proof}"),
+                    ..Default::default()
+                })
+                .unwrap();
+            s.set_project_owner(
+                &p.id,
+                &ProjectOwner {
+                    user_id: sub.into(),
+                    name: "Owner".into(),
+                    email: String::new(),
+                    github: String::new(),
+                    issuer: String::new(),
+                    proof: proof.into(),
+                    contact_email: String::new(),
+                    runs_work: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(s.fill_empty_issuers("https://cp.example"), 0);
+            let stored = s.project_owner(&p.id).unwrap().unwrap();
+            assert_eq!(stored.issuer, "", "{proof} issuer stays empty");
+            assert_eq!(stored.proof, proof, "{proof} proof unchanged");
+            assert!(
+                !crate::person::person_match(
+                    &stored.record(),
+                    &cloud(sub),
+                    Some("https://cp.example")
+                ),
+                "{proof} owner with an empty issuer does not match a Quark Cloud person"
+            );
+        }
     }
 
     #[test]

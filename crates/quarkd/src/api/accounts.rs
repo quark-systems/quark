@@ -246,6 +246,18 @@ pub async fn create(
     access: Option<Extension<crate::pairing::Access>>,
     Json(input): Json<CreateAccount>,
 ) -> Result<(StatusCode, Json<Account>), ApiError> {
+    // A token that stands for no person adds no owner, so refuse
+    // before anything is created.
+    if claims
+        .as_deref()
+        .is_some_and(|c| crate::person::Person::from_claims(c).is_none())
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "no_person",
+            "adding a sign-in takes a signed-in person",
+        ));
+    }
     let keyed = input
         .api_key
         .as_deref()

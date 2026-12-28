@@ -1290,6 +1290,51 @@ async fn a_token_without_a_person_sees_only_ownerless_accounts() {
 }
 
 #[tokio::test]
+async fn a_token_without_a_person_creates_nothing() {
+    let h = harness().await;
+    let dir = h
+        ._home
+        .path()
+        .join("node-config")
+        .to_string_lossy()
+        .into_owned();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(std::path::Path::new(&dir).join(".credentials.json"), "{}").unwrap();
+    let (status, body) = call_as(
+        &h.app,
+        "POST",
+        "/v1/accounts",
+        Some(json!({"harness": "claude-code", "config_dir": dir, "label": "node"})),
+        Some(node_claims()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "no_person");
+    // Nothing was created: the account is not listed.
+    let (_, listed) = call(&h.app, "GET", "/v1/accounts", None).await;
+    assert!(
+        !listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["config_dir"].as_str() == Some(dir.as_str())),
+        "a refused account is not created"
+    );
+    // The same for a Project.
+    let (status, body) = call_as(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({"name": "node-project"})),
+        Some(node_claims()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "no_person");
+    assert_eq!(h.store.list_projects().unwrap().len(), 0);
+}
+
+#[tokio::test]
 async fn terminal_routes_without_tmux() {
     let h = harness().await;
     let (status, project) = call(&h.app, "POST", "/v1/projects", Some(json!({"name": "p"}))).await;
