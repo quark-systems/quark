@@ -421,7 +421,7 @@ pub async fn clear_key(
             quark_supervisor::Lookup::Absent
         )
     };
-    let (account, removed) = state.accounts.clear_default_key(&id).await?;
+    let removed = state.accounts.clear_default_key(&id).await?;
     if kept {
         audit
             .record_after(
@@ -435,7 +435,9 @@ pub async fn clear_key(
             )
             .await;
     }
-    Ok(Json(account))
+    // Read the account again, as before this change: the response
+    // must describe the account without its key.
+    Ok(Json(state.accounts.get(&id).await?))
 }
 
 /// Keep a token the account's workers sign in with on worker hosts, where

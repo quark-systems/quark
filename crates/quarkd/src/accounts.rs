@@ -903,10 +903,13 @@ impl Accounts {
     }
 
     /// Forgets default account `id`'s kept key: it signs in from quarkd's
-    /// environment again. Returns the account and whether the key was
-    /// really removed from where it is kept: a failed deletion leaves
-    /// the value behind, and the caller must be able to tell.
-    pub async fn clear_default_key(&self, id: &str) -> Result<(Account, bool)> {
+    /// environment again. Returns only whether the key was really
+    /// removed from where it is kept: a failed deletion leaves the
+    /// value behind, and the caller must be able to tell. The caller
+    /// reads the account again afterwards, so the response reflects
+    /// the cleared key (and, on a core where the account then stops
+    /// being listed, the outcome is still known).
+    pub async fn clear_default_key(&self, id: &str) -> Result<bool> {
         let account = self.get(id).await?;
         self.default_key_harness(&account)?;
         let (store, id2, at) = (self.store.clone(), id.to_string(), now_rfc3339());
@@ -919,13 +922,7 @@ impl Accounts {
             }
         };
         self.announce(id, AccountChange::Updated).await;
-        // Return the account fetched before the marker was cleared:
-        // on a core a default account stops being listed once its
-        // key marker is gone, so a refresh here would fail and lose
-        // the deletion outcome.
-        let mut account = account;
-        account.api_key = false;
-        Ok((account, removed))
+        Ok(removed)
     }
 
     /// The harness of a default account that can keep a key.

@@ -1388,3 +1388,110 @@ async fn refusing_deletions_record_delete_failed_and_return_the_error() {
         );
     }
 }
+
+#[tokio::test]
+async fn clearing_a_default_key_returns_the_account_as_get_sees_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _memory, app, _accounts) = setup_refusing(dir.path());
+    let uri = "/v1/accounts/default-kiro/key";
+    assert_eq!(
+        call(&app, "PUT", uri, Some(json!({"api_key": "FAKE-KEY-1"}))).await,
+        200
+    );
+    // The refusing store leaves the value behind, but the response
+    // must still be exactly what a fresh GET gives.
+    let (status, cleared) = call_body(&app, "DELETE", uri, None).await;
+    assert_eq!(status, 200);
+    let (status, fetched) = call_body(&app, "GET", "/v1/accounts/default-kiro", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(cleared, fetched, "the response must match a fresh read");
+    assert_eq!(cleared["api_key"], false);
+    assert_eq!(actions(&store).len(), 2);
+    assert_eq!(
+        actions(&store)[1],
+        (
+            "account_key".into(),
+            "delete_failed".into(),
+            "default-kiro".into()
+        )
+    );
+}
+
+#[tokio::test]
+async fn clearing_a_default_key_on_a_core_records_exactly_one_deleted_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["claude", "kiro-cli"] {
+            std::fs::write(bin.join(name), "#!/bin/sh\necho ok\n").unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+    }
+    let harnesses = Arc::new(quarkd::harness::HarnessRegistry::new(
+        quarkd::harness::builtin(),
+        quarkd::harness::HostEnv {
+            path: Some(bin.into_os_string()),
+            home: Some(dir.path().join("home")),
+            vars: HashMap::new(),
+            ..Default::default()
+        },
+    ));
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let memory = Arc::new(quarkd::secrets::MemorySecrets::new());
+    let accounts = Arc::new(
+        quarkd::accounts::Accounts::new(
+            store.clone(),
+            harnesses.clone(),
+            Arc::new(quarkd::accounts::StubQuota::new()),
+            &["CLAUDE_CONFIG_DIR"],
+        )
+        .on_core()
+        .with_secrets(memory.clone()),
+    );
+    // Seed the key directly: on a core an unkeyed default account is
+    // not listed, so the API cannot set one there.
+    {
+        use quarkd::secrets::SecretStore as _;
+        memory
+            .set("quark/accounts/default-kiro", "FAKE-KEY-1")
+            .await
+            .unwrap();
+    }
+    store
+        .set_default_account_key("default-kiro", true, "2026-12-28T00:00:00Z")
+        .unwrap();
+    let app = api::router(AppState {
+        store: store.clone(),
+        engine: Arc::new(quarkd::engine::StubEngine::new()),
+        harnesses,
+        accounts,
+        sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
+        layout: quarkd::provision::Layout::new(dir.path().join("quark-home")),
+        chat: Arc::new(quarkd::chat::RecordingInput::new()),
+        forge: Arc::new(quarkd::forge::StubForge::new()),
+        events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+        triggers: None,
+        compaction: Default::default(),
+        beads: Default::default(),
+        coordinator: None,
+        side_chats: None,
+        pushes: false,
+    });
+    let uri = "/v1/accounts/default-kiro/key";
+    let (status, _cleared) = call_body(&app, "DELETE", uri, None).await;
+    eprintln!("core clear status: {status} body: {_cleared}");
+    // Exactly one row: the seeded key was never recorded as created
+    // through the API, and the clear records exactly one `deleted`.
+    assert_eq!(
+        actions(&store),
+        vec![(
+            "account_key".into(),
+            "deleted".into(),
+            "default-kiro".into()
+        )]
+    );
+}
