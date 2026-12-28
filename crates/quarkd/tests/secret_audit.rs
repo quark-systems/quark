@@ -927,7 +927,8 @@ async fn logs_hold_no_token_or_value() {
 }
 
 /// A secret store that keeps values but refuses every deletion, so a
-/// removal is asked for and the value stays.
+/// removal is asked for and the value stays (used to prove that a
+/// refused deletion records delete_failed, not deleted).
 #[derive(Clone)]
 struct RefusingDeletes(std::sync::Arc<MemorySecrets>);
 
