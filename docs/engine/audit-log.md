@@ -196,8 +196,9 @@ token whose email may not use this workspace is `oidc_not_allowed`,
 and a key fetch that fails is `oidc_keys_unavailable` /
 `cloud_keys_unavailable`, decided from a typed failure, never from
 error text; the answer to the client is unchanged. A failed audit
-write never refuses or slows a request; it is logged with action and
-target only.
+write never refuses or slows a request; it is logged with the action
+and target kind (the way in) only, never the target, which for a
+sign-in is the person's id.
 
 ## Retention
 
