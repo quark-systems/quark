@@ -1932,12 +1932,13 @@ impl Store {
     /// to the last known one: what is missing before that was pruned, or left
     /// out by the version that read it. A message the daemon typed in was
     /// recorded at its own time, so it is known by its text near then.
+    /// Also whether anything of this log was recorded before.
     pub fn unrecorded_transcript(
         &self,
         source: &TranscriptSource,
         entries: &[TranscriptEntry],
         strays: &[TranscriptEntry],
-    ) -> Result<Vec<TranscriptEntry>> {
+    ) -> Result<(Vec<TranscriptEntry>, bool)> {
         /// Longest between typing a message in and the harness logging it.
         const TYPED_WITHIN: time::Duration = time::Duration::minutes(10);
         type Key = (u8, time::OffsetDateTime);
@@ -1991,11 +1992,11 @@ impl Store {
                 tx.execute("DELETE FROM events WHERE seq = ?1", [seq])?;
             }
             for id in &seen {
-                tx.execute("UPDATE coordinator_outbox SET seen = 1 WHERE id = ?1", [id])?;
+                outbox::mark_seen(tx, id)?;
             }
             Ok(())
         })?;
-        Ok(fresh)
+        Ok((fresh, read > 0))
     }
 
     /// Appends one event per entry read from `path` and moves the source's

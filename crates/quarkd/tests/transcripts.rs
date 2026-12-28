@@ -365,9 +365,11 @@ async fn a_coordinators_conversation_comes_back_after_a_one_off_codex_run_was_re
         .unwrap();
     // Meanwhile the person wrote, which Quark recorded as it typed it in, and
     // the coordinator answered, unread.
+    let secret = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+    let typed = format!("And now? {secret}");
     let sent = h
         .store
-        .new_outbox_message(&pid, "And now?", quark_systems::OutboxState::Sending)
+        .new_outbox_message(&pid, &typed, quark_systems::OutboxState::Sending)
         .unwrap();
     h.store.finish_outbox_delivery(&sent.id, Ok(true)).unwrap();
     let typed_at = time::OffsetDateTime::now_utc()
@@ -376,7 +378,7 @@ async fn a_coordinators_conversation_comes_back_after_a_one_off_codex_run_was_re
     append(
         &session,
         &[
-            user(&typed_at, "And now?"),
+            user(&typed_at, &typed),
             reply(&typed_at, "Nothing left to do."),
         ],
     );
@@ -387,8 +389,13 @@ async fn a_coordinators_conversation_comes_back_after_a_one_off_codex_run_was_re
     );
 
     h.projector().refresh_all().await.unwrap();
-    let after = ["Ship it", "Shipped.", "And now?", "Nothing left to do."];
-    assert_eq!(texts(), after);
+    let after = texts();
+    assert_eq!(after.len(), 4, "{after:?}");
+    assert_eq!(after[..2], ["Ship it", "Shipped."]);
+    assert!(after[2].starts_with("And now?"), "{after:?}");
+    assert_eq!(after[3], "Nothing left to do.");
+    let kept = h.store.outbox_message(&sent.id).unwrap().text;
+    assert!(!kept.contains(&secret), "{kept}");
 
     // Read on from there, once, and past the next run.
     append(
@@ -400,6 +407,68 @@ async fn a_coordinators_conversation_comes_back_after_a_one_off_codex_run_was_re
     );
     h.projector().refresh_all().await.unwrap();
     assert_eq!(texts(), after);
+}
+
+#[tokio::test]
+async fn a_new_logs_limit_is_news_and_an_old_logs_is_not() {
+    use quark_transcript::SessionFormat;
+    use quarkd::store::TranscriptSource;
+    use quarkd::transcripts::TranscriptTap;
+
+    let h = harness();
+    let cwd = h.dir.path().join("workspace");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let (_, project) = call(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({"name": "Quark", "workspace_path": cwd})),
+    )
+    .await;
+    let pid = project["id"].as_str().unwrap().to_string();
+    // Both logs' times are before Quark reads them.
+    let log = |name: &str, at: &str| {
+        let path = h
+            .dir
+            .path()
+            .join(format!("claude/projects/{}/{name}.jsonl", slug(&cwd)));
+        append(
+            &path,
+            &[
+                json!({"type": "user", "timestamp": format!("{at}:00Z"),
+                       "message": {"role": "user", "content": name}}),
+                json!({"type": "assistant", "isApiErrorMessage": true, "error": "rate_limit",
+                       "timestamp": format!("{at}:01Z"),
+                       "message": {"model": "<synthetic>", "role": "assistant",
+                           "content": [{"type": "text", "text": "You've hit your session limit"}]}}),
+            ],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        path
+    };
+    // A new tap each time: one trusts the log it found for a while.
+    let limited = || {
+        TranscriptTap::new(h.store.clone(), h.roots.clone())
+            .poll(
+                &pid,
+                TranscriptSource::Coordinator {
+                    project_id: pid.clone(),
+                },
+                &cwd,
+                &[SessionFormat::Claude],
+                None,
+            )
+            .unwrap()
+            .rate_limit
+            .is_some()
+    };
+    let first = log("first", "2026-10-02T10:00");
+    assert!(limited());
+    log("second", "2026-10-02T11:00");
+    assert!(limited(), "the second log was never read");
+    let f = std::fs::File::options().append(true).open(&first).unwrap();
+    f.set_modified(std::time::SystemTime::now()).unwrap();
+    assert!(!limited(), "the first log's limit was acted on");
 }
 
 #[tokio::test]

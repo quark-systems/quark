@@ -455,21 +455,24 @@ impl TranscriptTap {
                 }
             }
         }
-        // A limit or error the log ended on before was acted on then.
-        if let Some(read_at) = self.store.transcript_read_at(source)? {
-            let new = |ts: &Option<String>| {
-                ts.as_deref()
-                    .and_then(parse_rfc3339)
-                    .is_none_or(|ts| ts > read_at)
-            };
-            batch.rate_limit = batch.rate_limit.take().filter(|l| new(&l.ts));
-            batch.api_error = batch.api_error.take().filter(|e| new(&e.ts));
-            batch.auth_error = batch.auth_error.take().filter(|e| new(&e.ts));
-        }
         let entries: Vec<_> = batch.entries.iter().map(|(_, e)| e.clone()).collect();
-        let fresh = self
+        let (fresh, read_before) = self
             .store
             .unrecorded_transcript(source, &entries, &strays)?;
+        // A limit or error this log ended on when it was read before was
+        // acted on then. In a log never read, or gone on since, it is news.
+        if read_before && fresh.is_empty() {
+            if let Some(read_at) = self.store.transcript_read_at(source)? {
+                let new = |ts: &Option<String>| {
+                    ts.as_deref()
+                        .and_then(parse_rfc3339)
+                        .is_none_or(|ts| ts > read_at)
+                };
+                batch.rate_limit = batch.rate_limit.take().filter(|l| new(&l.ts));
+                batch.api_error = batch.api_error.take().filter(|e| new(&e.ts));
+                batch.auth_error = batch.auth_error.take().filter(|e| new(&e.ts));
+            }
+        }
         batch.entries = fresh.into_iter().map(|e| (0, e)).collect();
         batch.agent_wrote &= !batch.entries.is_empty();
         self.apply(project_id, source, path, None, batch)
