@@ -4,9 +4,7 @@
 `crates/quarkd/src/api/audit.rs` (`AuditCall`, for the API). One table,
 `audit_log` in `quark.db`, migration `0093_audit_log`; sign-ins and
 refused attempts add `count` and the `audit_last_seen` table in
-migration `0094_audit_signin` (the number is re-checked on current
-main just before this one is marked ready, in case another pull
-request takes `0094` first). Nothing reads it yet: no route, no event, no export, no
+migration `0094_audit_signin`. Nothing reads it yet: no route, no event, no export, no
 log line, no telemetry. The writer writes only; reading comes once who
 may read it is decided.
 
@@ -153,8 +151,10 @@ person.
   device (accountable: not known).
 - `auth.refuse`, result `refused`: `target_kind` is `auth_attempt`,
   `target_id` is a fixed kind from code — `oidc_missing`,
-  `oidc_invalid`, `oidc_page`, `cloud_missing`, `cloud_invalid`,
-  `device_missing`, `device_unknown` or `pair_code` — and the new
+  `oidc_invalid`, `oidc_not_allowed`, `oidc_keys_unavailable`,
+  `oidc_page`, `cloud_missing`, `cloud_invalid`,
+  `cloud_keys_unavailable`, `device_missing`, `device_unknown` or
+  `pair_code` — and the new
   `count` column holds how many attempts the entry stands for. The
   actor is `unknown` and the accountable person not known: nothing a
   refused request claims (name, email, subject, address, header) goes
@@ -172,17 +172,27 @@ hosted listener, check nothing in quarkd, so record nothing.
 
 Last-seen times are kept in memory (bounded; the oldest way in is
 evicted past 10,000) and flushed to `audit_last_seen` — only issuer,
-subject, proof and time, rows older than 30 days removed — at most
-every five minutes per way in; the entry's own write also persists its
-last-seen time. Deciding under one lock means two simultaneous first
+subject, proof and time — at most every five minutes per way in, by a
+one-minute timer only: a request touches only its own key and never
+walks the table or writes for others. The entry's own write also
+persists its last-seen time, and a flush always stores the way in's
+own last request time, never moving a stored time backwards. Rows
+older than 30 days are pruned from the table and from memory about
+once a day. Deciding under one lock means two simultaneous first
 requests give one entry. A crash can lose up to five minutes of
 last-seen updates (so a way in may be recorded again after a restart),
 refusal counts pending until the hourly flush or the next attempt, and
 writes still in flight. Refusals write nothing per attempt: the first
 of a kind is written at once with count 1, later ones are counted in
-memory and written when the hour is over — by a one-minute timer even
-when no further attempt comes. A failed audit write never refuses or
-slows a request; it is logged with action and target only.
+memory and written when the hour is over — by the timer even when no
+further attempt comes — and a new hour starts with its attempt
+counted, so there is at most one entry an hour per kind. A valid OIDC
+token whose email may not use this workspace is `oidc_not_allowed`,
+and a key fetch that fails is `oidc_keys_unavailable` /
+`cloud_keys_unavailable`, decided from a typed failure, never from
+error text; the answer to the client is unchanged. A failed audit
+write never refuses or slows a request; it is logged with action and
+target only.
 
 ## Retention
 

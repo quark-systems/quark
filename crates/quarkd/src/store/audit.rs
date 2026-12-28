@@ -481,30 +481,34 @@ impl Store {
             tx.execute(
                 "INSERT INTO audit_last_seen (issuer, subject, proof, last_seen) \
                  VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT(issuer, subject, proof) DO UPDATE SET last_seen = excluded.last_seen",
+                 ON CONFLICT(issuer, subject, proof) DO UPDATE \
+                 SET last_seen = MAX(last_seen, excluded.last_seen)",
                 params![issuer, subject, proof, last_seen],
             )?;
             Ok(())
         })
     }
 
-    /// Every last-seen row, oldest first, dropping rows older than
-    /// `cutoff` (RFC3339) in the same pass. Used to seed the in-memory
-    /// sign-in tracker on start.
+    /// Last-seen rows, newest first, at most `limit`, dropping rows
+    /// older than `cutoff` (RFC3339) in the same write. Used to seed
+    /// the in-memory sign-in tracker on start.
     pub fn audit_last_seen_rows(
         &self,
         cutoff: &str,
+        limit: usize,
     ) -> Result<Vec<(String, String, String, String)>> {
-        self.read(|c| {
-            c.execute(
+        self.write(|tx, _| {
+            tx.execute(
                 "DELETE FROM audit_last_seen WHERE last_seen < ?1",
                 params![cutoff],
             )?;
-            let mut stmt = c.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT issuer, subject, proof, last_seen FROM audit_last_seen \
-                 ORDER BY last_seen",
+                 WHERE last_seen >= ?1 ORDER BY last_seen DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            let rows = stmt.query_map(params![cutoff, limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })
     }

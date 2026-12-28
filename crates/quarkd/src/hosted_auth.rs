@@ -237,7 +237,7 @@ async fn check(mut req: Request, next: Next, verifier: &OidcVerifier) -> Respons
         verifier.audit.refuse(kind);
         return unauthorized("token_missing", "a signed-in ID token is required");
     }
-    match verifier.verify(token).await {
+    match verifier.verify_inner(token).await {
         Ok(person) => {
             if let Some(person) = person.clone() {
                 verifier.audit.observe_person(&person);
@@ -248,7 +248,21 @@ async fn check(mut req: Request, next: Next, verifier: &OidcVerifier) -> Respons
             }
             next.run(req).await
         }
-        Err(e) => {
+        Err(VerifyFailure::NotAllowed) => {
+            verifier
+                .audit
+                .refuse(crate::audit_signin::REFUSAL_OIDC_NOT_ALLOWED);
+            tracing::warn!(path = %req.uri().path(), "rejected hosted request: email may not use this workspace");
+            unauthorized("token_invalid", "the ID token was not accepted")
+        }
+        Err(VerifyFailure::KeysUnavailable) => {
+            verifier
+                .audit
+                .refuse(crate::audit_signin::REFUSAL_OIDC_KEYS_UNAVAILABLE);
+            tracing::warn!(path = %req.uri().path(), "rejected hosted request: issuer keys unavailable");
+            unauthorized("token_invalid", "the ID token was not accepted")
+        }
+        Err(VerifyFailure::Other(e)) => {
             verifier
                 .audit
                 .refuse(crate::audit_signin::REFUSAL_OIDC_INVALID);
@@ -302,6 +316,19 @@ pub struct OidcVerifier {
     audit: Arc<crate::audit_signin::AuditTracker>,
 }
 
+/// Why [`OidcVerifier::verify_inner`] refused a token, typed so the
+/// gate can count a not-allowed email and unavailable keys apart from
+/// an invalid proof.
+pub enum VerifyFailure {
+    /// The token verified, but its email may not use this workspace.
+    NotAllowed,
+    /// The issuer's keys could not be fetched, so it was not checked.
+    KeysUnavailable,
+    /// Anything else: malformed, wrong signature, issuer, audience,
+    /// expired, and so on.
+    Other(anyhow::Error),
+}
+
 impl OidcVerifier {
     pub fn new(config: OidcConfig) -> Self {
         Self::with_store(config, crate::audit_signin::AuditTracker::without_store())
@@ -327,13 +354,46 @@ impl OidcVerifier {
     /// without one still gets in, as before, but names no one. Only
     /// verified claims are used, never a header.
     pub async fn verify(&self, token: &str) -> Result<Option<crate::person::Person>> {
-        let head = decode_header(token).context("not a JWT")?;
-        let kid = head.kid.clone().context("token names no key (kid)")?;
+        match self.verify_inner(token).await {
+            Ok(person) => Ok(person),
+            Err(VerifyFailure::NotAllowed) => {
+                bail!("token email may not use this workspace")
+            }
+            Err(VerifyFailure::KeysUnavailable) => {
+                bail!("issuer keys unavailable")
+            }
+            Err(VerifyFailure::Other(e)) => Err(e),
+        }
+    }
+
+    /// [`verify`](Self::verify) with a typed refusal, so the gate can
+    /// tell a not-allowed email and unavailable keys from an invalid
+    /// proof without reading error text.
+    pub async fn verify_inner(
+        &self,
+        token: &str,
+    ) -> std::result::Result<Option<crate::person::Person>, VerifyFailure> {
+        let head = match decode_header(token) {
+            Ok(head) => head,
+            Err(e) => {
+                return Err(VerifyFailure::Other(
+                    anyhow::Error::new(e).context("not a JWT"),
+                ))
+            }
+        };
+        let kid = head
+            .kid
+            .clone()
+            .ok_or_else(|| VerifyFailure::Other(anyhow::anyhow!("token names no key (kid)")))?;
         let key = match self.key(&kid).await {
             Some(key) => key,
             None => {
-                self.refresh().await?;
-                self.key(&kid).await.context("unknown signing key")?
+                if self.refresh().await.is_err() {
+                    return Err(VerifyFailure::KeysUnavailable);
+                }
+                self.key(&kid)
+                    .await
+                    .ok_or_else(|| VerifyFailure::Other(anyhow::anyhow!("unknown signing key")))?
             }
         };
         if !matches!(
@@ -348,7 +408,10 @@ impl OidcVerifier {
                 | Algorithm::ES384
                 | Algorithm::EdDSA
         ) {
-            bail!("algorithm {:?} not accepted", head.alg);
+            return Err(VerifyFailure::Other(anyhow::anyhow!(
+                "algorithm {:?} not accepted",
+                head.alg
+            )));
         }
         let mut v = Validation::new(head.alg);
         v.leeway = LEEWAY_SECS;
@@ -357,19 +420,14 @@ impl OidcVerifier {
         v.set_audience(&self.config.audience);
         v.set_required_spec_claims(&["exp", "iss", "aud"]);
         let claims = decode::<IdClaims>(token, &key, &v)
-            .context("token rejected")?
+            .map_err(|e| VerifyFailure::Other(anyhow::Error::new(e).context("token rejected")))?
             .claims;
         if !self.config.emails.is_empty() {
-            let email = claims
-                .email
-                .as_deref()
-                .map(str::to_ascii_lowercase)
-                .context("token has no email")?;
-            if claims.email_verified == Some(false) {
-                bail!("token email is not verified");
-            }
-            if !self.config.emails.contains(&email) {
-                bail!("{email} may not use this workspace");
+            let Some(email) = claims.email.as_deref().map(str::to_ascii_lowercase) else {
+                return Err(VerifyFailure::NotAllowed);
+            };
+            if claims.email_verified == Some(false) || !self.config.emails.contains(&email) {
+                return Err(VerifyFailure::NotAllowed);
             }
         }
         // Record the email only when it would pass today's own email
@@ -929,6 +987,281 @@ mod tests {
         let res = tower::ServiceExt::oneshot(app, req).await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(store.audit_log_rows_for_tests().unwrap().len(), 1);
+    }
+
+    // ---- gate-level audit tests -------------------------------------------
+
+    async fn store_verifier(
+        config: OidcConfig,
+        keys: Value,
+    ) -> (Arc<OidcVerifier>, Arc<crate::store::Store>) {
+        let store = Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let tracker = crate::audit_signin::AuditTracker::with_clock(
+            Some(store.clone()),
+            Arc::new(crate::audit_signin::SystemClock),
+        );
+        let verifier = OidcVerifier::with_store(config, tracker);
+        {
+            let mut guard = verifier.keys.write().await;
+            guard.set = serde_json::from_value(keys).unwrap();
+            guard.fetched = Some(Instant::now());
+        }
+        (Arc::new(verifier), store)
+    }
+
+    fn gate_app(verifier: Arc<OidcVerifier>) -> axum::Router {
+        axum::Router::new()
+            .route("/v1/ping", axum::routing::get(|| async { "ok" }))
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let verifier = verifier.clone();
+                    async move { check(req, next, &verifier).await }
+                },
+            ))
+    }
+
+    async fn body_text(res: axum::response::Response) -> String {
+        String::from_utf8(
+            axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    }
+
+    fn ping(uri: &str, token: Option<&str>) -> axum::http::Request<axum::body::Body> {
+        let mut builder = axum::http::Request::builder().method("GET").uri(uri);
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        builder.body(axum::body::Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn gate_records_missing_invalid_page_and_accepted() {
+        use axum::http::StatusCode;
+        use tower::ServiceExt as _;
+        let rsa = rsa_key();
+        let (verifier, store) = store_verifier(test_config(), rsa.1.clone()).await;
+        let app = gate_app(verifier.clone());
+        let res = app.clone().oneshot(ping("/v1/ping", None)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(body_text(res).await.contains("token_missing"));
+        verifier.audit.wait_idle().await;
+        let rows = store.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "auth.refuse");
+        assert_eq!(rows[0].target_id, "oidc_missing");
+        // A first page load is its own kind.
+        let res = app.clone().oneshot(ping("/", None)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        verifier.audit.wait_idle().await;
+        let rows = store.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].target_id, "oidc_page");
+        // A token from another key is invalid.
+        let other = rsa_key();
+        let bad = sign(
+            Alg::RS256,
+            &other.0,
+            &claims(now() + 300).modify(|c| c["sub"] = json!("user_42")),
+        );
+        let res = app
+            .clone()
+            .oneshot(ping("/v1/ping", Some(&bad)))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(body_text(res).await.contains("token_invalid"));
+        verifier.audit.wait_idle().await;
+        let rows = store.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].target_id, "oidc_invalid");
+        assert_eq!(rows[2].actor_kind, "unknown");
+        // An accepted token records a sign-in and gets through.
+        let good = sign(
+            Alg::RS256,
+            &rsa.0,
+            &claims(now() + 300).modify(|c| c["sub"] = json!("user_42")),
+        );
+        let res = app.oneshot(ping("/v1/ping", Some(&good))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        verifier.audit.wait_idle().await;
+        let rows = store.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[3].action, "auth.sign_in");
+        assert_eq!(rows[3].subject.as_deref(), Some("user_42"));
+    }
+
+    #[tokio::test]
+    async fn gate_counts_not_allowed_emails_and_unavailable_keys_apart() {
+        use axum::http::StatusCode;
+        use tower::ServiceExt as _;
+        let rsa = rsa_key();
+        let mut config = test_config();
+        config.emails = vec!["ada@example.com".into()];
+        let (verifier, store) = store_verifier(config, rsa.1.clone()).await;
+        let app = gate_app(verifier.clone());
+        let token = sign(
+            Alg::RS256,
+            &rsa.0,
+            &claims(now() + 300).modify(|c| {
+                c["sub"] = json!("user_42");
+                c["email"] = json!("mallory@other.example");
+            }),
+        );
+        let res = app.oneshot(ping("/v1/ping", Some(&token))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(body_text(res).await.contains("token_invalid"));
+        verifier.audit.wait_idle().await;
+        let rows = store.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target_id, "oidc_not_allowed");
+        assert_eq!(rows[0].actor_kind, "unknown");
+        assert_eq!(rows[0].subject, None);
+        // Keys that cannot be fetched: the answer is the same 401,
+        // but the kind says the sign-in service was down.
+        let mut config = test_config();
+        config.issuer = "http://127.0.0.1:1".into();
+        let store2 = Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let tracker = crate::audit_signin::AuditTracker::with_clock(
+            Some(store2.clone()),
+            Arc::new(crate::audit_signin::SystemClock),
+        );
+        let verifier2 = Arc::new(OidcVerifier::with_store(config, tracker));
+        let app2 = gate_app(verifier2.clone());
+        let token = sign(
+            Alg::RS256,
+            &rsa.0,
+            &claims(now() + 300).modify(|c| c["iss"] = json!("http://127.0.0.1:1")),
+        );
+        let res = app2.oneshot(ping("/v1/ping", Some(&token))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(body_text(res).await.contains("token_invalid"));
+        verifier2.audit.wait_idle().await;
+        let rows = store2.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target_id, "oidc_keys_unavailable");
+    }
+
+    struct Capture(Arc<std::sync::Mutex<String>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_str(&String::from_utf8_lossy(buf));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    struct CaptureWriter(Arc<std::sync::Mutex<String>>);
+    impl tracing_subscriber::fmt::MakeWriter<'_> for CaptureWriter {
+        type Writer = Capture;
+        fn make_writer(&self) -> Capture {
+            Capture(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn gate_claimed_text_and_tokens_never_reach_logs_or_rows() {
+        use axum::http::StatusCode;
+        use tower::ServiceExt as _;
+        use tracing_subscriber::util::SubscriberInitExt as _;
+        let rsa = rsa_key();
+        let (verifier, store) = store_verifier(test_config(), rsa.1.clone()).await;
+        let app = gate_app(verifier.clone());
+        let buf = Arc::new(std::sync::Mutex::new(String::new()));
+        let _guard = tracing_subscriber::fmt()
+            .with_writer(CaptureWriter(buf.clone()))
+            .with_ansi(false)
+            .set_default();
+        let other = rsa_key();
+        let bad = sign(
+            Alg::RS256,
+            &other.0,
+            &claims(now() + 300).modify(|c| {
+                c["sub"] = json!("claimed_sub_9");
+                c["name"] = json!("Claimed Mallory");
+                c["email"] = json!("mallory@evil.example");
+            }),
+        );
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/v1/ping")
+            .header("authorization", format!("Bearer {bad}"))
+            .header("x-quark-person", "mallory@evil.example")
+            .header("x-forwarded-user", "mallory")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let good = sign(
+            Alg::RS256,
+            &rsa.0,
+            &claims(now() + 300).modify(|c| c["sub"] = json!("user_42")),
+        );
+        let res = app.oneshot(ping("/v1/ping", Some(&good))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        verifier.audit.wait_idle().await;
+        drop(_guard);
+        let logs = buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(!logs.contains(&bad), "bad token in logs: {logs}");
+        assert!(!logs.contains(&good), "good token in logs: {logs}");
+        assert!(!logs.contains("mallory"), "claimed name in logs: {logs}");
+        let debug = format!("{:?}", store.audit_log_rows_for_tests().unwrap());
+        assert!(!debug.contains(&bad));
+        assert!(!debug.contains(&good));
+        assert!(!debug.contains("mallory"));
+        assert!(!debug.contains("claimed_sub_9"));
+        let seen = format!(
+            "{:?}",
+            store
+                .audit_last_seen_rows("2000-01-01T00:00:00Z", crate::audit_signin::MAX_SEEN)
+                .unwrap()
+        );
+        assert!(!seen.contains(&good));
+        assert!(!seen.contains("mallory"));
+    }
+
+    #[tokio::test]
+    async fn gate_answers_usually_when_the_audit_write_fails() {
+        use axum::http::StatusCode;
+        use tower::ServiceExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quark.db");
+        let store = Arc::new(crate::store::Store::open(&path).unwrap());
+        let rsa = rsa_key();
+        let tracker = crate::audit_signin::AuditTracker::with_clock(
+            Some(store.clone()),
+            Arc::new(crate::audit_signin::SystemClock),
+        );
+        let verifier = OidcVerifier::with_store(test_config(), tracker);
+        {
+            let mut guard = verifier.keys.write().await;
+            guard.set = serde_json::from_value(rsa.1.clone()).unwrap();
+            guard.fetched = Some(Instant::now());
+        }
+        let verifier = Arc::new(verifier);
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute("DROP TABLE audit_log", []).unwrap();
+        }
+        let app = gate_app(verifier.clone());
+        let res = app.clone().oneshot(ping("/v1/ping", None)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let good = sign(
+            Alg::RS256,
+            &rsa.0,
+            &claims(now() + 300).modify(|c| c["sub"] = json!("user_42")),
+        );
+        let res = app.oneshot(ping("/v1/ping", Some(&good))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        verifier.audit.wait_idle().await;
     }
 
     #[test]

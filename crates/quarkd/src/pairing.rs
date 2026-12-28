@@ -612,6 +612,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gate_records_missing_and_unknown_devices_and_accepts_a_paired_one() {
+        use axum::http::StatusCode;
+        use axum::middleware::from_fn;
+        use tower::ServiceExt as _;
+        let p = pairing();
+        let app = axum::Router::new()
+            .route("/v1/ping", axum::routing::get(|| async { "ok" }))
+            .layer(from_fn({
+                let p = p.clone();
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let p = p.clone();
+                    async move { gate(p, req, next).await }
+                }
+            }));
+        let req = |token: Option<&str>| {
+            let mut b = axum::http::Request::builder().method("GET").uri("/v1/ping");
+            if let Some(t) = token {
+                b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+            }
+            b.body(axum::body::Body::empty()).unwrap()
+        };
+        let body = |res: axum::response::Response| async move {
+            String::from_utf8(
+                axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap()
+        };
+        let res = app.clone().oneshot(req(None)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(body(res).await.contains("pairing_required"));
+        p.audit.wait_idle().await;
+        let rows = p.store.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target_id, "device_missing");
+        let res = app.clone().oneshot(req(Some("qkd_bogus"))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(body(res).await.contains("device_signed_out"));
+        p.audit.wait_idle().await;
+        let rows = p.store.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].target_id, "device_unknown");
+        let (code, _) = p.new_code().await.unwrap();
+        let (_device, token) = p.pair(&code, "Phone", "phone").await.unwrap();
+        let res = app.oneshot(req(Some(&token))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        p.audit.wait_idle().await;
+        let rows = p.store.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].action, "auth.sign_in");
+        assert_eq!(rows[2].actor_kind, "device");
+    }
+
+    #[tokio::test]
     async fn two_devices_racing_for_one_code_sign_in_one() {
         let p = pairing();
         let (code, _) = p.new_code().await.unwrap();
