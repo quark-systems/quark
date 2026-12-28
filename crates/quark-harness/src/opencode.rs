@@ -429,6 +429,23 @@ fn config(dir: &Path, variable: &str) -> String {
         .iter()
         .map(|t| json!({"action": format!("quark_{t}"), "resource": "*", "effect": "allow"}))
         .collect();
+    // The two built-in subagents (`explore`, `general`) run in child
+    // sessions with the worker's token, so deny every Quark tool but the
+    // read-only `recall` for them. Quark's configuration loads after the
+    // person's and the project's, and agent rules append last, so this
+    // deny wins over a rule there. Other subagents (custom, or a
+    // subagent of a subagent) are kept out by the plugin, which knows
+    // each session's parent.
+    let deny: Vec<_> = WORKER_TOOLS
+        .iter()
+        .filter(|t| **t != "recall")
+        .map(|t| json!({"action": format!("quark_{t}"), "resource": "*", "effect": "deny"}))
+        .collect();
+    let agents = serde_json::Map::from_iter(
+        ["explore", "general"]
+            .into_iter()
+            .map(|id| (id.to_string(), json!({"permissions": deny.clone()}))),
+    );
     json!({
         "mcp": {"servers": {"quark": {
             "type": "remote",
@@ -439,6 +456,7 @@ fn config(dir: &Path, variable: &str) -> String {
             "codemode": false,
         }}},
         "permissions": allow,
+        "agents": agents,
         "plugins": [{"package": dir, "options": {"variable": variable}}],
     })
     .to_string()
@@ -470,9 +488,22 @@ mod tests {
 
     fn check_config(text: &str) {
         let c: Value = serde_json::from_str(text).unwrap();
-        // Only these keys: nothing here sets a model, a provider or an agent.
+        // Only these keys: nothing here sets a model, a provider or an agent
+        // (the `agents` entry only denies Quark's tools for the two built-in
+        // subagents).
         let keys: Vec<&String> = c.as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["mcp", "permissions", "plugins"]);
+        assert_eq!(keys, ["agents", "mcp", "permissions", "plugins"]);
+        let agents = c["agents"].as_object().unwrap();
+        assert_eq!(agents.keys().collect::<Vec<_>>(), ["explore", "general"]);
+        for agent in agents.values() {
+            let rules = agent["permissions"].as_array().unwrap();
+            assert_eq!(rules.len(), WORKER_TOOLS.len() - 1);
+            for rule in rules {
+                assert_eq!(rule["effect"], "deny");
+                assert_ne!(rule["action"], "quark_recall");
+            }
+            assert!(rules.iter().any(|r| r["action"] == "quark_done"));
+        }
         let servers = c["mcp"]["servers"].as_object().unwrap();
         assert_eq!(servers.len(), 1);
         assert_eq!(servers["quark"]["url"], "{env:QUARK_MCP_URL}");

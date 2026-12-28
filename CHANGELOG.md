@@ -16,6 +16,7 @@ page lists every merged pull request.
 ### Fixed
 
 - A message left unanswered when a worker is replaced no longer blocks its pull request's automatic merge for good: the new worker gets the message again, and the merge waits only until the new worker answers it.
+- A subagent can no longer finish a worker's task by calling Quark's `done` tool (or its other tools) on the worker's token: for OpenCode and Claude Code, only the main session may use them (except the read-only `recall`), and every worker is told to make its subagents return their result instead of reporting themselves.
 - The locked `pin-project-lite` and `async-executor` versions are no longer ones their authors withdrew over memory-safety bugs.
 - A task in review whose worker has started work on a new steer now stays in review, with its note saying the worker is working on a new message, instead of looking stuck with the steer unanswered; the coordinator is told the same, with how long it has been. A worker that hangs on the message is found by the fleet check, a steer the worker never reacts to is still flagged, and merging still waits for the steer to be answered.
 - Resuming an OpenCode worker no longer waits up to a minute for a session settle to stop before other tasks are looked at: stopping the settle (and restoring a session left on the dummy model) runs as a background job, and a pass that finds it still running puts that worker's start off to the next pass while other tasks carry on. A worker's start still never runs beside a settle of its session.

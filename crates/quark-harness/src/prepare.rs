@@ -1543,6 +1543,117 @@ mod tests {
     }
 
     #[test]
+    fn claude_pretooluse_refuses_quark_tools_from_a_subagent_only() {
+        if shells().is_empty() {
+            return; // no shell on this host
+        }
+        let reg = ManifestRegistry::builtin();
+        let claude = reg.get("claude-code").unwrap();
+        let settings = claude
+            .launch
+            .optional
+            .iter()
+            .find_map(|group| {
+                group
+                    .iter()
+                    .position(|a| a == "--settings")
+                    .map(|i| group[i + 1].split("{if:").next().unwrap().to_string())
+            })
+            .expect("Claude Code gets --settings");
+        let v: Value = serde_json::from_str(&settings).unwrap();
+        let guard = v["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let matcher = v["hooks"]["PreToolUse"][0]["matcher"].as_str().unwrap();
+        assert_eq!(matcher, "^mcp__quark__(?!recall$).+$");
+        // The matcher is a JavaScript regular expression applied to the
+        // real tool name (Claude Code hooks reference, "Matcher patterns":
+        // a value with characters outside the exact-match set is tested
+        // with RegExp.prototype.test). Encode that pattern here and check
+        // it against every tool quarkd really offers: only `recall` may
+        // slip past, so a new closed tool cannot be forgotten.
+        let matcher_fires = |name: &str| {
+            name.strip_prefix("mcp__quark__")
+                .is_some_and(|rest| !rest.is_empty() && rest != "recall")
+        };
+        for tool in WORKER_TOOLS {
+            assert_eq!(
+                matcher_fires(&format!("mcp__quark__{tool}")),
+                *tool != "recall",
+                "matcher {matcher} and {tool}"
+            );
+        }
+        assert!(!matcher_fires("mcp__other__done"));
+        let run = |input: &str, token: bool| {
+            let mut c = std::process::Command::new("sh");
+            c.arg("-c")
+                .arg(&guard)
+                .env_remove("QUARK_WORKER_TOKEN")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
+            if token {
+                c.env("QUARK_WORKER_TOKEN", TEST_TOKEN);
+            }
+            let mut child = c.spawn().unwrap();
+            use std::io::Write as _;
+            child.stdin.take().unwrap().write_all(input.as_bytes()).ok();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let deny = run(
+            r#"{"agent_id":"a1","agent_type":"Explore","tool_name":"mcp__quark__done"}"#,
+            true,
+        );
+        assert!(deny.contains(r#""permissionDecision":"deny""#), "{deny}");
+        assert!(deny.contains("Return your result"), "{deny}");
+        // Every closed tool is denied from a subagent, and a closed
+        // tool's name (or `recall`'s) inside the arguments cannot change
+        // that: the matcher, not the script, exempts `recall`.
+        for tool in WORKER_TOOLS {
+            if *tool == "recall" {
+                continue;
+            }
+            let out = run(
+                &format!(r#"{{"agent_id":"a1","tool_name":"mcp__quark__{tool}"}}"#),
+                true,
+            );
+            assert!(
+                out.contains(r#""permissionDecision":"deny""#),
+                "{tool}: {out}"
+            );
+            for value in WORKER_TOOLS {
+                let out = run(
+                    &format!(
+                        r#"{{"agent_id":"a1","tool_name":"mcp__quark__done","tool_input":{{"summary":"mcp__quark__{value}"}}}}"#
+                    ),
+                    true,
+                );
+                assert!(
+                    out.contains(r#""permissionDecision":"deny""#),
+                    "{tool} with {value} in its arguments: {out}"
+                );
+            }
+        }
+        // The main session's own call is allowed, even when its
+        // arguments merely mention `agent_id` as a value.
+        assert!(run(r#"{"tool_name":"mcp__quark__done"}"#, true).is_empty());
+        assert!(run(
+            r#"{"tool_name":"mcp__quark__report","tool_input":{"note":"agent_id"}}"#,
+            true
+        )
+        .is_empty());
+        // `recall` from a subagent stays allowed because the matcher
+        // never fires for it (checked against every tool above); the
+        // script is only ever run for closed tools.
+        // A foreign server's tool is likewise left to the matcher
+        // (checked above), and without the worker token the script
+        // makes no decision at all.
+        assert!(run(r#"{"agent_id":"a1","tool_name":"mcp__quark__done"}"#, false).is_empty());
+    }
+
+    #[test]
     fn hook_commands_send_the_token_only_on_curls_stdin() {
         if shells().is_empty() || real_curl() == Path::new("curl") {
             return; // no shell or curl on this host

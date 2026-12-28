@@ -37,6 +37,10 @@ async fn fake_provider(hits: Arc<AtomicUsize>) -> u16 {
 
 fn env_for(home: &std::path::Path) -> std::collections::HashMap<String, String> {
     [
+        (
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string()),
+        ),
         ("HOME", home.to_str().unwrap().to_string()),
         (
             "XDG_DATA_HOME",
@@ -65,7 +69,10 @@ fn api(env: &std::collections::HashMap<String, String>, port: u16, password: &st
     let mut full = vec!["api", "--server", server.as_str()];
     full.extend_from_slice(args);
     let mut cmd = std::process::Command::new("opencode");
-    cmd.args(full).envs(env).env("OPENCODE_PASSWORD", password);
+    cmd.args(full)
+        .env_clear()
+        .envs(env)
+        .env("OPENCODE_PASSWORD", password);
     let out = cmd.output().unwrap();
     assert!(
         out.status.success(),
@@ -105,6 +112,7 @@ async fn cancelling_a_settle_restores_the_model_and_makes_no_model_call() {
             "--hostname",
             "127.0.0.1",
         ])
+        .env_clear()
         .envs(&env)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())

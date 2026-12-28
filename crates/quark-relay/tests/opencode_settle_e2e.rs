@@ -37,6 +37,10 @@ async fn fake_provider(hits: Arc<AtomicUsize>) -> u16 {
 
 fn env_for(home: &std::path::Path) -> std::collections::HashMap<String, String> {
     [
+        (
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string()),
+        ),
         ("HOME", home.to_str().unwrap().to_string()),
         (
             "XDG_DATA_HOME",
@@ -65,7 +69,10 @@ fn api(env: &std::collections::HashMap<String, String>, port: u16, password: &st
     let mut full = vec!["api", "--server", server.as_str()];
     full.extend_from_slice(args);
     let mut cmd = std::process::Command::new("opencode");
-    cmd.args(full).envs(env).env("OPENCODE_PASSWORD", password);
+    cmd.args(full)
+        .env_clear()
+        .envs(env)
+        .env("OPENCODE_PASSWORD", password);
     let out = cmd.output().unwrap();
     assert!(
         out.status.success(),
@@ -91,6 +98,7 @@ async fn marked_session(
             "--hostname",
             "127.0.0.1",
         ])
+        .env_clear()
         .envs(env)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -268,7 +276,7 @@ fn relay_cmd(
     stdin: &str,
 ) -> std::process::Output {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_quark-relay"));
-    cmd.args(args).envs(env);
+    cmd.args(args).env_clear().envs(env);
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
@@ -322,7 +330,7 @@ async fn a_settle_killed_after_the_switch_is_restored_by_the_next_attempt() {
     // First attempt: killed (SIGKILL) after the switch to the dummy
     // model, before any switch back.
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_quark-relay"));
-    cmd.args(["opencode-settle"]).envs(&env);
+    cmd.args(["opencode-settle"]).env_clear().envs(&env);
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::null());
@@ -407,7 +415,7 @@ async fn a_cancel_stops_a_running_settle_cleanly() {
     let _ = child.wait();
 
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_quark-relay"));
-    cmd.args(["opencode-settle"]).envs(&env);
+    cmd.args(["opencode-settle"]).env_clear().envs(&env);
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::null());
@@ -517,7 +525,7 @@ async fn a_cancel_after_a_killed_settle_restores_the_model() {
     let _ = child.wait();
 
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_quark-relay"));
-    cmd.args(["opencode-settle"]).envs(&env);
+    cmd.args(["opencode-settle"]).env_clear().envs(&env);
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::null());

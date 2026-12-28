@@ -342,6 +342,11 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
              status file below alone. Without them, use the file.\n",
         );
     }
+    out.push_str(
+        "\nIf you start subagents, tell each one in its prompt not to use Quark's tools or \
+         the status file, and to return its result to you. Only you report. (A subagent may \
+         use `recall`: it is read-only.)\n",
+    );
     out.push_str(&format!(
         "\nReport progress by appending one line per event to {}, such as \
          `working: <note>`, `blocked: <reason>`, `needs-decision [key=<slug>]: <question>`, \
@@ -558,6 +563,13 @@ mod tests {
         assert_eq!(p.files[1].0, Path::new("/state/p/t1/g1/tools/quark-memory"));
         assert_eq!(p.files[1].1, quark_worker::memory::MEMORY_SCRIPT);
         assert!(p.brief.contains("If you have Quark's own tools"));
+        // The worker must tell its subagents not to report themselves.
+        assert!(
+            p.brief
+                .contains("tell each one in its prompt not to use Quark's tools"),
+            "{}",
+            p.brief
+        );
 
         // agy lists MCP tools from its second turn, so its brief waits for
         // one short turn, on a resume too.
