@@ -120,83 +120,46 @@ pub async fn delete_project(
             "type the Project's name exactly to delete it",
         ));
     }
+    // The owner row cascades away with the Project, so capture it
+    // before anything is removed: the audit entries for the secrets
+    // and credentials use it as their accountable person when no
+    // person asked.
+    let owner_pid = id.clone();
+    let owner = db(&state, move |s| s.project_owner(&owner_pid)).await?;
     let project = archive(&state, &id).await?;
     let tasks = stop(&state, &project).await?;
+    // Worktrees go first: a refusal for work that has not landed
+    // must leave the secrets untouched, so the Project can be
+    // unarchived and the work finished. Secrets go before any file:
+    // a refusal here leaves the Project archived with its files,
+    // so deleting again retries. Each secret's row goes as soon as
+    // the secret itself is gone, so a retry handles only the rest.
     if let Some(ws) = workspace(&project) {
         release_worktrees(&state, &ws, &tasks).await?;
         // Before its clones go: their pool slots would point at nothing.
         crate::native_worktrees::retire_workspace(&ws.root).await;
     }
+    remove_project_secrets_for_deletion(
+        &state,
+        &audit,
+        &project.id,
+        owner.clone(),
+        crate::project_secrets::cloud(),
+    )
+    .await?;
     remove_files(&state, &project).await?;
     // Terminals are optional; without them there is nothing to forget.
     let _ = state.sessions.sync(&project.id, Vec::new()).await;
     let _ = state.sessions.set_coordinator(&project.id, None).await;
-    // What secrets this Project holds, before they go. One audit row
-    // per secret, written after the deletions below: `deleted` only
-    // for what really went, `delete_failed` for what was left behind.
-    // The owner row cascades away with the Project, so capture it
-    // before the deletion below: the audit entries for the secrets
-    // use it as their accountable person when no person asked.
-    let owner_pid = id.clone();
-    let owner = db(&state, move |s| s.project_owner(&owner_pid)).await?;
-    let secrets = db(&state, move |s| {
-        let secrets = s.project_secrets(&id)?;
-        s.delete_project(&id)?;
-        for x in secrets.iter().filter(|x| x.mode == "value") {
-            s.delete_project_secret(&id, &x.id)?;
-        }
-        Ok(secrets)
-    })
-    .await?;
-    let mut removed_secrets = Vec::new();
-    let mut failed_secrets = Vec::new();
-    for s in secrets.iter().filter(|s| s.mode == "value") {
-        let service = crate::project_secrets::service(&project.id, &s.id);
-        let store = state.accounts.credentials().secrets();
-        match store.delete(&service).await {
-            Ok(()) => removed_secrets.push(s.id.clone()),
-            Err(e) => {
-                tracing::warn!(project = %project.id, secret = %s.id, error = %e, "could not forget a project secret's value");
-                failed_secrets.push(s.id.clone());
-            }
-        }
-    }
+    let pid = id.clone();
+    db(&state, move |s| s.delete_project(&pid)).await?;
     let credential_outcomes = state
         .accounts
         .credentials()
         .forget_owner(crate::credentials::PROJECT, &project.id)
         .await;
-    // Record only what was really removed: value-mode secrets whose
-    // value went, and credentials that are no longer kept. Edge-mode
-    // secret rows stay in the store, so they are not recorded.
-    for secret_id in removed_secrets {
-        audit
-            .record_after(
-                &state,
-                audit.record_with_owner(
-                    "project_secret",
-                    "deleted",
-                    secret_id,
-                    Some(project.id.clone()),
-                    owner.clone(),
-                ),
-            )
-            .await;
-    }
-    for secret_id in failed_secrets {
-        audit
-            .record_after(
-                &state,
-                audit.record_with_owner(
-                    "project_secret",
-                    "delete_failed",
-                    secret_id,
-                    Some(project.id.clone()),
-                    owner.clone(),
-                ),
-            )
-            .await;
-    }
+    // Record only credentials that are no longer kept; secrets were
+    // recorded one by one in remove_project_secrets_for_deletion.
     for (kind, removed) in credential_outcomes {
         audit
             .record_after(
@@ -213,6 +176,113 @@ pub async fn delete_project(
     }
     tracing::info!(project = %project.id, name = %project.name, "Project deleted");
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Removes every secret a Project holds, one by one, after its
+/// worktrees are given back and before its files go. Every secret
+/// is removed at Quark Cloud, not
+/// only edge ones: `save` registers value-mode secrets there too, and
+/// `remove_secret` removes every mode the same way. A value-mode
+/// secret's local value goes as well. Each row is deleted as soon as
+/// its secret is really gone and recorded as `secret.delete` with
+/// result `done` in the audit log. On a Cloud
+/// failure the row stays, the secret is recorded as `secret.delete`
+/// with result `failed`, and
+/// this stops: deleting the Project again retries only what is left
+/// (removing one already gone is success at Quark Cloud and at the
+/// gateway). A local-store failure for a value-mode secret instead
+/// drops the row, records `secret.delete` with result `failed`, and goes on, as before.
+/// With no Cloud set, an edge secret cannot be forgotten at the
+/// edge: its row is dropped with a warning, recorded as `secret.delete`
+/// with result `failed`,
+/// and deletion carries on.
+async fn remove_project_secrets_for_deletion(
+    state: &AppState,
+    audit: &super::audit::AuditCall,
+    project_id: &str,
+    owner: Option<crate::store::ProjectOwner>,
+    cloud: Option<std::sync::Arc<dyn crate::project_secrets::Cloud>>,
+) -> Result<(), ApiError> {
+    let pid = project_id.to_string();
+    let secrets = db(state, move |s| s.project_secrets(&pid)).await?;
+    for secret in secrets {
+        if let Some(cloud) = &cloud {
+            if let Err(e) = cloud.remove(project_id, &secret.id).await {
+                audit
+                    .record_failed_with_owner(
+                        state,
+                        "project_secret",
+                        secret.id.clone(),
+                        Some(project_id.to_string()),
+                        owner.clone(),
+                    )
+                    .await;
+                return Err(super::project_secrets::cloud_unavailable(
+                    e,
+                    "the Project is archived, but Quark Cloud didn't remove the secret; delete it again",
+                ));
+            }
+        } else if secret.mode == "edge" {
+            let pid = project_id.to_string();
+            let sid = secret.id.clone();
+            db(state, move |s| s.delete_project_secret(&pid, &sid)).await?;
+            tracing::warn!(project = %project_id, secret = %secret.id, "no Quark Cloud to remove an edge secret from; dropped its row");
+            audit
+                .record_failed_with_owner(
+                    state,
+                    "project_secret",
+                    secret.id,
+                    Some(project_id.to_string()),
+                    owner.clone(),
+                )
+                .await;
+            continue;
+        }
+        // A local store that refuses still lets the Project go, as
+        // before: the row goes, `delete_failed` is recorded, and
+        // nothing claims the value went.
+        let mut local_failed = false;
+        if secret.mode == "value" {
+            let service = crate::project_secrets::service(project_id, &secret.id);
+            if let Err(e) = state
+                .accounts
+                .credentials()
+                .secrets()
+                .delete(&service)
+                .await
+            {
+                tracing::warn!(project = %project_id, secret = %secret.id, error = %e, "could not forget a project secret's value");
+                audit
+                    .record_failed_with_owner(
+                        state,
+                        "project_secret",
+                        secret.id.clone(),
+                        Some(project_id.to_string()),
+                        owner.clone(),
+                    )
+                    .await;
+                local_failed = true;
+            }
+        }
+        let pid = project_id.to_string();
+        let sid = secret.id.clone();
+        db(state, move |s| s.delete_project_secret(&pid, &sid)).await?;
+        if !local_failed {
+            audit
+                .record_after(
+                    state,
+                    audit.record_with_owner(
+                        "project_secret",
+                        "deleted",
+                        secret.id,
+                        Some(project_id.to_string()),
+                        owner.clone(),
+                    ),
+                )
+                .await;
+        }
+    }
+    Ok(())
 }
 
 /// Marks the Project archived, refusing one still being provisioned (its

@@ -110,6 +110,24 @@ impl AuditCall {
         .await;
     }
 
+    /// [`AuditCall::record_failed`], but with a Project owner captured
+    /// before the Project was deleted, so the entry still names the
+    /// accountable person when no person asked.
+    pub async fn record_failed_with_owner(
+        &self,
+        state: &AppState,
+        kind: &'static str,
+        secret_name: String,
+        project_id: Option<String>,
+        owner: Option<crate::store::ProjectOwner>,
+    ) {
+        self.record_after(
+            state,
+            self.record_with_owner(kind, "delete_failed", secret_name, project_id, owner),
+        )
+        .await;
+    }
+
     /// Writes the record right after the change succeeded. A failure
     /// here never undoes the change.
     pub async fn record_after(&self, state: &AppState, entry: AuditEntry) {

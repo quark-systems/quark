@@ -11,10 +11,16 @@ use quarkd::api::{self, AppState};
 use quarkd::harness::{HarnessRegistry, HostEnv};
 use quarkd::person::{Person, Proof};
 use quarkd::secrets::MemorySecrets;
+use quarkd::store::ProjectSecretRow;
 use quarkd::store::Store;
 use serde_json::{json, Value};
 
 fn setup(dir: &Path) -> (Arc<Store>, axum::Router) {
+    let (store, state) = setup_state(dir);
+    (store, api::router(state))
+}
+
+fn setup_state(dir: &Path) -> (Arc<Store>, AppState) {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     // A logged-in default Claude account, so host-token routes find it.
@@ -50,7 +56,7 @@ fn setup(dir: &Path) -> (Arc<Store>, axum::Router) {
         )
         .with_secrets(secrets.clone()),
     );
-    let app = api::router(AppState {
+    let state = AppState {
         store: store.clone(),
         engine,
         harnesses,
@@ -66,8 +72,8 @@ fn setup(dir: &Path) -> (Arc<Store>, axum::Router) {
         coordinator: None,
         side_chats: None,
         pushes: false,
-    });
-    (store, app)
+    };
+    (store, state)
 }
 
 fn cloud_person() -> Person {
@@ -1661,6 +1667,129 @@ async fn a_put_after_a_failed_clear_replaces_the_retained_key() {
     );
 }
 
+// Deleting a Project through the route, with no Cloud set (this
+// binary never sets one): an edge secret does not block deletion,
+// and a value-mode secret is forgotten as before.
+
+fn deletion_row(id: &str, project: &str, env: &str, mode: &str) -> ProjectSecretRow {
+    ProjectSecretRow {
+        id: id.into(),
+        project_id: project.into(),
+        name: env.into(),
+        env: env.into(),
+        hosts: vec!["huggingface.co".into()],
+        header: "Authorization".into(),
+        prefix: "Bearer ".into(),
+        mode: mode.into(),
+        hint: "9f3X".into(),
+        set_at: "2026-12-21T00:00:00Z".into(),
+        last_used: None,
+    }
+}
+
+#[tokio::test]
+async fn deleting_a_project_with_no_cloud_drops_an_edge_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, state) = setup_state(dir.path());
+    let app = api::router(state);
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "NoCloud".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .put_project_secret(&deletion_row(
+            "sec_edge001",
+            &project.id,
+            "HF_TOKEN",
+            "edge",
+        ))
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "DELETE",
+            &format!("/v1/projects/{}", project.id),
+            Some(json!({"confirm_name": "NoCloud"}))
+        )
+        .await,
+        204
+    );
+    assert!(store.get_project(&project.id).is_err());
+    assert!(store.project_secrets(&project.id).unwrap().is_empty());
+    let rows = store.audit_log_rows_for_tests().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, "project_secret");
+    assert_eq!(rows[0].action, "secret.delete");
+    assert_eq!(rows[0].result, "failed");
+    assert_eq!(rows[0].target_id, "sec_edge001");
+    assert_eq!(rows[0].project_id.as_deref(), Some(project.id.as_str()));
+    assert!(!format!("{rows:?}").contains("FAKE-VALUE-9f3"));
+}
+
+#[tokio::test]
+async fn deleting_a_project_keeps_value_mode_behaviour_without_a_cloud() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, state) = setup_state(dir.path());
+    let app = api::router(state.clone());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "ValueOnly".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .put_project_secret(&deletion_row(
+            "sec_value001",
+            &project.id,
+            "GROQ_KEY",
+            "value",
+        ))
+        .unwrap();
+    state
+        .accounts
+        .credentials()
+        .secrets()
+        .set(
+            &quarkd::project_secrets::service(&project.id, "sec_value001"),
+            "FAKE-VALUE-9f3",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "DELETE",
+            &format!("/v1/projects/{}", project.id),
+            Some(json!({"confirm_name": "ValueOnly"}))
+        )
+        .await,
+        204
+    );
+    assert!(store.get_project(&project.id).is_err());
+    assert!(store.project_secrets(&project.id).unwrap().is_empty());
+    assert!(matches!(
+        state
+            .accounts
+            .credentials()
+            .secrets()
+            .lookup(&quarkd::project_secrets::service(
+                &project.id,
+                "sec_value001"
+            ))
+            .await,
+        quark_supervisor::Lookup::Absent
+    ));
+    let rows = store.audit_log_rows_for_tests().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, "project_secret");
+    assert_eq!(rows[0].action, "secret.delete");
+    assert_eq!(rows[0].result, "done");
+    assert_eq!(rows[0].target_id, "sec_value001");
+    assert_eq!(rows[0].project_id.as_deref(), Some(project.id.as_str()));
+    assert!(!format!("{rows:?}").contains("FAKE-VALUE-9f3"));
+}
 #[test]
 fn rows_taken_over_from_secret_audit_keep_their_person_and_become_not_recorded() {
     let dir = tempfile::tempdir().unwrap();

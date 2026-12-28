@@ -130,3 +130,8 @@ path = "tests/project_export.rs"
 [[test]]
 name = "pull_requests"
 path = "tests/pull_requests.rs"
+
+# Solo binary: sets the process-wide Quark Cloud once, for its fake.
+[[test]]
+name = "project_delete_secrets"
+path = "tests/project_delete_secrets.rs"
