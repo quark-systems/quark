@@ -30,12 +30,8 @@ page lists every merged pull request.
 
 ### Fixed
 
-<<<<<<< HEAD
 - The locked `pin-project-lite` and `async-executor` versions are no longer ones their authors withdrew over memory-safety bugs.
 - A Codex coordinator's conversation no longer follows one-off Codex runs that Quark starts itself, such as the memory curator's. Their instructions, tool output and JSON showed up in the transcript, and the coordinator's own replies stopped appearing. An affected conversation repairs itself the first time this version reads it; the replies it had missed are added at the end, so one can sit below a later message.
-=======
-- A task in review whose worker has started work on a new steer now stays in review, with its note saying the worker is working on a new message, instead of looking stuck with the steer unanswered; the coordinator is told the same, with how long it has been. A worker that hangs on the message is found by the fleet check, a steer the worker never reacts to is still flagged, and merging still waits for the steer to be answered.
->>>>>>> b21a8c37 (Do not flip in-review state for a worker on a steer)
 - When the terminal's code fails to load once, Quark now tries again by itself in browsers built on WebKit too, instead of waiting for you to press Retry. This was checked in WebKit on Linux, not in Safari itself.
 - HTML comments in Markdown are recognised more simply; text between two comments now shows.
 - quarkd no longer bundles the `rsa` crate: sign-in tokens are now checked with AWS-LC, a C library quarkd now compiles for itself (it previously used the `ring` library for its encrypted connections). The accepted token types are unchanged, but sign-in tokens signed with RSA keys smaller than 2048 bits, or larger than 8192 bits, are no longer accepted.
