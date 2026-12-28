@@ -1433,7 +1433,27 @@ async fn clearing_a_default_key_returns_the_account_as_get_sees_it() {
     assert_eq!(status, 200);
     let (status, fetched) = call_body(&app, "GET", "/v1/accounts/default-kiro", None).await;
     assert_eq!(status, 200);
-    assert_eq!(cleared, fetched, "the response must match a fresh read");
+    // `quota` is read on its own in the background after the PUT above
+    // (`set_key` spawns `refresh_quota`), so a reading can land between
+    // the DELETE and this GET: one answer then carries `pending` and
+    // the other the stored reading. Compare everything but `quota`,
+    // and check separately that both answers carry it.
+    assert!(cleared.get("quota").is_some_and(Value::is_object));
+    assert!(fetched.get("quota").is_some_and(Value::is_object));
+    let mut cleared_without_quota = cleared.clone();
+    let mut fetched_without_quota = fetched.clone();
+    cleared_without_quota
+        .as_object_mut()
+        .unwrap()
+        .remove("quota");
+    fetched_without_quota
+        .as_object_mut()
+        .unwrap()
+        .remove("quota");
+    assert_eq!(
+        cleared_without_quota, fetched_without_quota,
+        "the response must match a fresh read, apart from quota"
+    );
     assert_eq!(cleared["api_key"], false);
     assert_eq!(actions(&store).len(), 2);
     assert_eq!(
