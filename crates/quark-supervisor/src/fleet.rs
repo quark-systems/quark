@@ -171,9 +171,11 @@ pub struct Unhealthy {
     pub since: SystemTime,
 }
 
-/// The newest report a worker made in its current generation: what it
-/// said, when, and whether a `done` came before it in this generation.
-/// Rebuilt from the event log, so a restart sees the same round.
+/// The newest report a worker made for its task: what it said, when,
+/// and whether a `done` came before it. The round belongs to the task,
+/// not the generation, so this is kept across wakes and relaunches
+/// (only a spawn starts over). Rebuilt from the event log, so a
+/// restart sees the same round.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastReport {
     pub generation: String,
@@ -182,7 +184,7 @@ pub struct LastReport {
     pub state: String,
     pub note: String,
     pub at: SystemTime,
-    /// A `done` was reported in this generation before this report.
+    /// A `done` was reported for the task before this report.
     pub done_before: bool,
 }
 
@@ -308,11 +310,12 @@ pub struct Worker {
     pub prepare_retries: u32,
     /// How the worktree went back, once it has.
     pub released: Option<ReturnOutcome>,
-    /// The newest report in the current generation, if any.
+    /// The newest report for the task, if any: kept across wakes and
+    /// relaunches, cleared only by a spawn.
     #[serde(default)]
     pub last_report: Option<LastReport>,
-    /// Whether a `done` was reported in the current generation (reset on
-    /// launch): a later `working` is then a new round, not the first.
+    /// Whether a `done` was reported for the task since its last spawn:
+    /// a later `working` is then a new round, not the first.
     #[serde(default)]
     pub done_seen: bool,
     /// The current generation was woken about stopping before reporting
@@ -474,10 +477,10 @@ impl Worker {
             .collect()
     }
 
-    /// Remember a report from the current generation. Signals and
-    /// permission traffic are not reports; a `done` (or a review
-    /// result) marks the generation as having finished once, so a
-    /// `working` after it is a new round.
+    /// Remember a report for the task. Signals and permission
+    /// traffic are not reports; a `done` (or a review result) marks
+    /// the task as having finished once, so a `working` after it is
+    /// a new round.
     /// Whether `message` was a report (not a signal or permission
     /// traffic).
     fn record_report(&mut self, generation: &str, at: SystemTime, message: &WorkerMessage) -> bool {
@@ -529,13 +532,14 @@ impl Worker {
                 self.resume_pending = None;
                 self.mid_round_woken = None;
                 // An unfinished round belongs to the task, not the
-                // generation: a wake or a crash recovery continues
+                // generation: a wake, a crash recovery or a relaunch
+                // (same task, worktree and pull request) continues
                 // the same round, so its last report and the `done`
                 // before it are kept (a `working` in the new
                 // generation is still a round after that `done`).
-                // A spawn or a relaunch from scratch starts a new
-                // task's work: the round starts over.
-                if matches!(cause, Cause::Spawn | Cause::Relaunch) {
+                // Only a spawn starts a new task's work: the round
+                // starts over.
+                if matches!(cause, Cause::Spawn) {
                     self.last_report = None;
                     self.done_seen = false;
                 }
@@ -1756,7 +1760,10 @@ mod tests {
             .unwrap();
         assert!(w.stopped_mid(), "round kept over the wake: {w:?}");
         assert!(w.last_report().is_some_and(|r| r.generation == "g2"));
-        // A relaunch from scratch starts over.
+        // A relaunch goes on with the same task, worktree and pull
+        // request, so the round survives it too: the merge hold and
+        // the stopped-mid gate are still in place, and the new
+        // generation's turn ending leaves it stopped mid-round.
         fleet
             .apply(&supervisor_event(
                 7,
@@ -1777,10 +1784,32 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert!(!fleet
+        let w = fleet
             .get(&ProjectId::from("p"), &TaskId::from("t1"))
-            .unwrap()
-            .stopped_mid());
+            .unwrap();
+        assert!(
+            w.last_report()
+                .is_some_and(|r| r.state == "working" && r.done_before),
+            "relaunch kept the round: {w:?}"
+        );
+        fleet
+            .apply(&worker_event(
+                8,
+                "t1",
+                "g3",
+                sys_ts(160),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+                .stopped_mid()
+        );
     }
 
     #[tokio::test]

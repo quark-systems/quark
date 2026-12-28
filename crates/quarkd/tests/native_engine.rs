@@ -2279,6 +2279,86 @@ async fn a_parked_stopped_mid_worker_still_holds_the_merge_until_done() {
     assert!(!engine.worker_working_after_done(&ws, "t1").await.unwrap());
 }
 
+/// A relaunch goes on with the same task, worktree and pull request,
+/// so a round in progress survives it: `done`, `working`, relaunch,
+/// and the merge is still held until a `done` from the new worker.
+#[tokio::test]
+async fn a_relaunch_keeps_the_merge_held_until_the_new_worker_reports_done() {
+    use quark_core::worker::Transport;
+    use quark_core::{WorkerMessage, WorkerProtocol};
+    use quarkd::engine::EngineAdapter;
+    let env = Env::new();
+    let sup = Arc::new(
+        env.supervisor_with(Arc::new(PtySupervisor::new()), env.config())
+            .await
+            .with_conversations(Arc::new(Logged)),
+    );
+    let engine = NativeEngine::new(env.log(), sup.clone());
+    let ws = ws(&env);
+    let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.steer(&p, &t, "resume the review").await.unwrap();
+    eventually("the steer", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id).contains(&"resume the review".to_string())
+    })
+    .await;
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "turn_end".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    assert!(engine.worker_working_after_done(&ws, "t1").await.unwrap());
+    sup.relaunch(&p, &t, quark_supervisor::Relaunch::default())
+        .await
+        .unwrap();
+    eventually("relaunched", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|c| c.id != g.id)
+    })
+    .await;
+    assert!(
+        engine.worker_working_after_done(&ws, "t1").await.unwrap(),
+        "a relaunch must not forget the round"
+    );
+    let new_gen = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: new_gen.id,
+            via: Transport::Hook,
+            message: WorkerMessage::Done {
+                summary: "done again".into(),
+                pull_request: None,
+                more_pull_requests: Vec::new(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    assert!(!engine.worker_working_after_done(&ws, "t1").await.unwrap());
+}
+
 /// Once the task is cancelled, a stopped-mid worker cannot answer,
 /// so the round no longer holds a merge by itself (the merge hold
 /// puts it in `unanswerable`, as for unanswered messages).
