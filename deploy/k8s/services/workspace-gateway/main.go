@@ -199,6 +199,32 @@ func main() {
 		slog.Error("id token check", "err", err)
 		os.Exit(2)
 	}
+	if keyFile, keyID := os.Getenv("GATEWAY_IDENTITY_SIGNING_KEY_FILE"), os.Getenv("GATEWAY_IDENTITY_SIGNING_KEY_ID"); keyFile != "" || keyID != "" {
+		var secret []byte
+		if keyFile != "" {
+			secret, err = os.ReadFile(keyFile)
+		} else {
+			out, err2 := secretsmanager.NewFromConfig(cfg).GetSecretValue(context.Background(), &secretsmanager.GetSecretValueInput{SecretId: &keyID})
+			if err2 == nil {
+				secret = []byte(aws.ToString(out.SecretString))
+			}
+			err = err2
+		}
+		if err != nil {
+			slog.Error("gateway identity signing key", "err", err)
+			os.Exit(2)
+		}
+		signer, err := parseGatewayIdentitySigner(string(secret))
+		if err != nil {
+			slog.Error("gateway identity signing key", "err", err)
+			os.Exit(2)
+		}
+		if !g.idToken.enforce {
+			slog.Warn("gateway identity signing key is set but ID_TOKEN_ENFORCE is off: signing no identity notes")
+		} else {
+			g.identity = signer
+		}
+	}
 	g.admins = parseAdminGroups(env("ADMIN_GROUPS", defaultAdminGroups))
 	g.multi = parseAdminGroups(env("MULTI_WORKSPACE_GROUPS", defaultMultiWorkspaceGroups))
 	if v := os.Getenv("PROMETHEUS_URL"); v != "" {

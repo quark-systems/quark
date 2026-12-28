@@ -499,6 +499,16 @@ struct ServeArgs {
     /// Only these people (ID token `email`) may use the hosted listener.
     #[arg(long, env = "QUARKD_HOSTED_OIDC_EMAIL", value_delimiter = ',')]
     hosted_oidc_email: Vec<String>,
+    /// A gateway's public key for identity notes, `<kid>:<base64url x>`
+    /// (repeatable, for rotation). With `--hosted-gateway-identity-file`,
+    /// turns the note check on; `--hosted-trust-gateway` may be set too
+    /// and then still means "check the note".
+    #[arg(long, env = "QUARKD_HOSTED_GATEWAY_KEY", value_delimiter = ',')]
+    hosted_gateway_key: Vec<String>,
+    /// File the gateway pushes this workspace's name into; read on each
+    /// request. Required with `--hosted-gateway-key`.
+    #[arg(long, env = "QUARKD_HOSTED_GATEWAY_IDENTITY_FILE")]
+    hosted_gateway_identity_file: Option<PathBuf>,
     /// Keep no secrets: account keys, tokens, Projects' secrets. By default
     /// they are kept on Linux (the system keyring or a sealed file) and on
     /// macOS (the Keychain) unless hosted, but never while the hosted
@@ -927,6 +937,8 @@ async fn run(
                 args.hosted_oidc_audience.clone(),
                 args.hosted_oidc_header.clone(),
                 args.hosted_oidc_email.clone(),
+                args.hosted_gateway_key.clone(),
+                args.hosted_gateway_identity_file.clone(),
             )?
             .or_open(args.hosted_allow_anyone_unsafe);
             let config = Config {

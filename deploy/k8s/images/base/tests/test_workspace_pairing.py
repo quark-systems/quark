@@ -3,6 +3,7 @@
 import base64
 import contextlib
 import http.client
+import io
 import http.server
 import json
 import os
@@ -47,6 +48,44 @@ def _make_openssh_key(key_type: str, payload_len: int = 32, comment: str = "") -
     blob = struct.pack(">I", len(type_bytes)) + type_bytes + (b"\x42" * payload_len)
     b64 = base64.b64encode(blob).decode("ascii")
     return f"{key_type} {b64} {comment}".strip()
+
+
+class GatewayIdentityTests(unittest.TestCase):
+    def _handler(self, body: bytes):
+        calls: list[tuple[int, str]] = []
+
+        class Fake:
+            headers = {"Content-Length": str(len(body))}
+            rfile = io.BytesIO(body)
+
+            def send_response(self, code: int) -> None:
+                calls.append((code, ""))
+
+            def end_headers(self) -> None:
+                pass
+
+            def send_error(self, code: int, message: str = "") -> None:
+                calls.append((code, message))
+
+        return Fake(), calls
+
+    def test_writes_name_atomically_with_mode_0600(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "gateway-identity"
+            with mock.patch.object(wp, "GATEWAY_IDENTITY", str(path)):
+                fake, calls = self._handler(json.dumps({"workspace": "jane#labs"}).encode())
+                wp.Handler.gateway_identity(fake)  # type: ignore[arg-type]
+            self.assertEqual(calls, [(204, "")])
+            self.assertEqual(path.read_text(), "jane#labs\n")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_rejects_malformed_names(self) -> None:
+        for bad in ["", "has space", "a#b#c", "#x", "x" * 65, "urn:quark:x"]:
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as d:
+                with mock.patch.object(wp, "GATEWAY_IDENTITY", str(Path(d) / "gateway-identity")):
+                    fake, calls = self._handler(json.dumps({"workspace": bad}).encode())
+                    wp.Handler.gateway_identity(fake)  # type: ignore[arg-type]
+                self.assertEqual(calls[0][0], 400, bad)
 
 
 class ValidateSshPublicKeyTests(unittest.TestCase):

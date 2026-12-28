@@ -7,11 +7,11 @@
 //! can change it. No `PartialEq` is offered on purpose: compare people with
 //! [`Person::same_person`], which uses only that pair.
 //!
-//! Only two proofs are filled in here: Quark Cloud and OIDC. `Gateway` and
-//! `Declared` are named so later work can use them, but nothing in this
-//! step builds one. A declared person is not proven: [`Person::is_proven`]
-//! is false for it, so a permission check must never accept one as a
-//! verified person.
+//! Proofs are filled in by Quark Cloud, OIDC and the gateway's signed
+//! identity note. `Declared` is named so later work can use it, but
+//! nothing builds one. A declared person is not proven:
+//! [`Person::is_proven`] is false for it, so a permission check must
+//! never accept one as a verified person.
 
 use quark_auth::{Claims, TokenKind};
 
@@ -22,7 +22,7 @@ pub enum Proof {
     QuarkCloud,
     /// An OIDC ID token, checked by [`crate::hosted_auth`].
     Oidc,
-    /// A gateway's signed identity. Not filled in yet.
+    /// A gateway's signed identity note, checked by [`crate::hosted_auth`].
     Gateway,
     /// Declared by the caller, with no verification. Not filled in yet.
     Declared,
@@ -85,6 +85,22 @@ impl Person {
             name: claims.name.clone(),
             email: None,
             proof: Proof::QuarkCloud,
+        })
+    }
+
+    /// The person a verified gateway identity note stands for, or `None`
+    /// when it has no (non-empty) `sub`. The issuer is taken exactly as
+    /// the verified note names it, as for OIDC.
+    pub fn from_gateway(claims: &Claims) -> Option<Person> {
+        if claims.sub.is_empty() {
+            return None;
+        }
+        Some(Person {
+            issuer: claims.iss.clone(),
+            subject: claims.sub.clone(),
+            name: claims.name.clone(),
+            email: claims.email.clone(),
+            proof: Proof::Gateway,
         })
     }
 
@@ -470,6 +486,57 @@ mod tests {
             &declared,
             Some("https://cp.example")
         ));
+    }
+
+    #[test]
+    fn gateway_notes_name_a_proven_person_and_claims_refuse_them() {
+        let mut c = claims("gateway", "sub_9", "https://id.example/");
+        c.name = Some("Ada".into());
+        c.email = Some("ada@example.com".into());
+        let p = Person::from_gateway(&c).unwrap();
+        assert_eq!(p.issuer, "https://id.example/");
+        assert_eq!(p.proof, Proof::Gateway);
+        assert!(p.is_proven());
+        assert_eq!(p.email.as_deref(), Some("ada@example.com"));
+        // from_claims never accepts a gateway note as a cloud person.
+        assert!(Person::from_claims(&c).is_none());
+        c.sub.clear();
+        assert!(Person::from_gateway(&c).is_none());
+    }
+
+    #[test]
+    fn a_gateway_proven_person_matches_by_the_original_sign_in_issuer_and_subject() {
+        // The note carries the sign-in service's issuer and the person's
+        // permanent id exactly as the ID token named them — never the
+        // gateway's — so the stored record and the candidate agree.
+        let mut c = claims("gateway", "sub_9", "https://id.example/");
+        c.name = Some("Ada".into());
+        let candidate = Person::from_gateway(&c).unwrap();
+        let stored = StoredPerson::from_person(&candidate);
+        assert_eq!(stored.issuer, "https://id.example/");
+        assert_eq!(stored.subject, "sub_9");
+        assert_eq!(stored.proof, "gateway");
+        assert!(records_match(&stored, &stored, Some("https://cp.example")));
+        assert!(person_match(
+            &stored,
+            &candidate,
+            Some("https://cp.example")
+        ));
+        assert!(same_record(&stored, &stored, Some("https://cp.example")));
+        // Same subject from another issuer is a different person, and a
+        // gateway record never matches an empty (own-Cloud) issuer.
+        let other = StoredPerson {
+            issuer: "https://other.example".into(),
+            subject: "sub_9".into(),
+            proof: "gateway".into(),
+        };
+        assert!(!records_match(&stored, &other, Some("https://cp.example")));
+        let empty = StoredPerson {
+            issuer: String::new(),
+            subject: "sub_9".into(),
+            proof: "gateway".into(),
+        };
+        assert!(!records_match(&empty, &stored, Some("https://cp.example")));
     }
 
     #[test]

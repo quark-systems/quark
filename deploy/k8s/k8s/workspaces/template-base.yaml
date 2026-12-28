@@ -25,7 +25,7 @@ containers:
   # No Bedrock: this persona's egress policy has no bedrock-proxy rule (egress-policy.yaml); see template-bedrock-users.yaml.
   wakeupProbe:
     httpGet:
-      path: /
+      path: /v1/health
       port: 8080
     # Cold boot in gVisor (sqlite migrations, quark startup); the default 30 s is tight.
     timeoutSeconds: 120

@@ -26,10 +26,16 @@ import (
 )
 
 // verifiedToken is what the policy needs from an ID token whose signature, issuer and audience already checked out.
+// Sub, Issuer, Name and EmailVerified are for the gateway identity note (identity.go): the person's permanent id
+// exactly as the token names it, never the email. They are only read after the policy above has passed.
 type verifiedToken struct {
 	Email            string
 	Groups           []string // the groups claim (OIDC_GROUPS_CLAIM); nil when the token has none
 	IssuedAt, Expiry time.Time
+	Sub              string
+	Issuer           string
+	Name             string
+	EmailVerified    bool
 }
 
 // idTokenProblem is the whole allow/deny decision for one request; "" means allowed, anything else is the reason.
@@ -176,8 +182,9 @@ type idTokenCheck struct {
 }
 
 // allow reports whether r may proceed, and the problem if its token failed. groups are the forwarded group header
-// values. Shadow mode always says yes.
-func (c *idTokenCheck) allow(r *http.Request, email string, groups []string) (bool, string) {
+// values. Shadow mode always says yes. The verified token is returned only when the problem is empty; callers use
+// it to sign an identity note, never to log a person's details.
+func (c *idTokenCheck) allow(r *http.Request, email string, groups []string) (bool, string, verifiedToken) {
 	now := c.now()
 	problem, tok := idTokenProblem(now, r.Header.Get("Authorization"), email, groups, func(raw string) (verifiedToken, error) {
 		t, err := c.verify(r.Context(), raw)
@@ -196,7 +203,22 @@ func (c *idTokenCheck) allow(r *http.Request, email string, groups []string) (bo
 		if err != nil {
 			return verifiedToken{}, err
 		}
-		return verifiedToken{Email: addr, Groups: gs, IssuedAt: t.IssuedAt, Expiry: t.Expiry}, nil
+		// An unreadable name means no name; it must never refuse a request.
+		var name string
+		if n, ok := claims["name"]; ok {
+			_ = json.Unmarshal(n, &name)
+		}
+		// Anything but true — the boolean, or the text "true" some sign-in
+		// services send — means not verified. Never refuse on this claim.
+		var verified bool
+		if v, ok := claims["email_verified"]; ok {
+			if err := json.Unmarshal(v, &verified); err != nil {
+				var s string
+				verified = json.Unmarshal(v, &s) == nil && strings.EqualFold(strings.TrimSpace(s), "true")
+			}
+		}
+		return verifiedToken{Email: addr, Groups: gs, IssuedAt: t.IssuedAt, Expiry: t.Expiry,
+			Sub: t.Subject, Issuer: t.Issuer, Name: name, EmailVerified: verified}, nil
 	}, c.grace)
 	if problem == "" {
 		// Measures the issuer's token lifetime and how old the forwarded token gets (see ID_TOKEN_ENFORCE in deployment.yaml).
@@ -204,7 +226,7 @@ func (c *idTokenCheck) allow(r *http.Request, email string, groups []string) (bo
 			slog.Info("id token ok", "email", email, "lifetime", tok.Expiry.Sub(tok.IssuedAt).String(),
 				"age", now.Sub(tok.IssuedAt).Round(time.Second).String(), "remaining", tok.Expiry.Sub(now).Round(time.Second).String())
 		}
-		return true, ""
+		return true, "", tok
 	}
 	if c.once("bad|"+email+"|"+problem, time.Minute, now) {
 		args := []any{"reason", problem, "email", email, "enforce", c.enforce}
@@ -213,7 +235,7 @@ func (c *idTokenCheck) allow(r *http.Request, email string, groups []string) (bo
 		}
 		slog.Warn("id token check failed", args...)
 	}
-	return !c.enforce, problem
+	return !c.enforce, problem, verifiedToken{}
 }
 
 // once is true at most once per key per every. The map is reset when it grows past 4096 keys (forged emails).

@@ -49,6 +49,11 @@ EMAIL = re.compile(r"[^\s<>@-][^\s<>@]{0,63}@[^\s<>@]{1,189}")
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}@[A-Za-z0-9][A-Za-z0-9.-]{0,62}")
 GITHUB = re.compile(r"[A-Za-z0-9-]{0,39}")  # GitHub login rules; "" = not connected
 MACHINE_INFO = os.path.expanduser("~/.local/state/workspace/machine-info")
+# This workspace's name for gateway identity notes: <id> or <id>#<extra name>. The gateway pushes it (like
+# /host-label); quarkd reads it and refuses requests while it is missing or malformed. Same reachability as
+# /authorized-keys: only atenet-router, whose mTLS allowlist admits workspace-gateway.
+GATEWAY_IDENTITY = os.path.expanduser("~/.local/state/workspace/gateway-identity")
+GATEWAY_WORKSPACE = re.compile(r"[A-Za-z0-9._-]{1,64}(?:#[A-Za-z0-9._-]{1,64})?")
 # A Quark Cluster's core (template quark-core): the settings workspace-gateway pushes on provisioning and on every cold
 # boot. On tmpfs, so a cold boot drops them (the secrets key never reaches the durable home); workspace-entrypoint
 # waits for core.env, which is written last, before it starts quarkd as a core.
@@ -791,6 +796,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/authorized-keys":
             self.authorized_keys()
             return
+        if self.path == "/gateway-identity":
+            self.gateway_identity()
+            return
         if self.path == "/core-config":
             self.core_config()
             return
@@ -951,6 +959,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with tempfile.NamedTemporaryFile("w", dir=d, delete=False) as f:
                 f.write(f"PRETTY_HOSTNAME={label}\nQUARK8S_GITHUB={github}\n")
             os.replace(f.name, MACHINE_INFO)
+        except (ValueError, KeyError, TypeError) as e:
+            self.send_error(400, type(e).__name__)
+            return
+        except OSError as e:
+            self.send_error(500, type(e).__name__)
+            return
+        self.send_response(204)
+        self.end_headers()
+
+    def gateway_identity(self) -> None:
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(min(size, 4096)))
+            name = body["workspace"]
+            if not (isinstance(name, str) and GATEWAY_WORKSPACE.fullmatch(name)):
+                raise ValueError("invalid workspace name")
+            d = os.path.dirname(GATEWAY_IDENTITY)
+            os.makedirs(d, exist_ok=True)
+            # mkstemp makes mode 0600; os.replace is atomic, so quarkd never reads a half-written name.
+            with tempfile.NamedTemporaryFile("w", dir=d, delete=False) as f:
+                f.write(name + "\n")
+            os.replace(f.name, GATEWAY_IDENTITY)
         except (ValueError, KeyError, TypeError) as e:
             self.send_error(400, type(e).__name__)
             return

@@ -13,24 +13,47 @@ import (
 func main() {
 	server := &http.Server{
 		Addr:              ":8080",
-		Handler:           workspaceWeb(loopbackProxy("8082"), loopbackProxy("8787")),
+		Handler:           workspaceWeb(loopbackProxy("8082", true), loopbackProxy("8787", false)),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 	log.Fatal(server.ListenAndServe())
 }
 
-func loopbackProxy(port string) *httputil.ReverseProxy {
+func loopbackProxy(port string, keepIdentity bool) *httputil.ReverseProxy {
+	return loopbackProxyTo("127.0.0.1:"+port, keepIdentity)
+}
+
+// loopbackProxyTo is loopbackProxy with an injectable target host, so tests
+// can point both halves at test servers.
+func loopbackProxyTo(target string, keepIdentity bool) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.Out.URL.Scheme = "http"
-			r.Out.URL.Host = "127.0.0.1:" + port
+			r.Out.URL.Host = target
 			// Both apps need the browser's Host. VSCodium also consults proxy headers
 			// when building its remote authority, so use Host as the sole source.
 			r.Out.Host = r.In.Host
 			r.Out.Header.Del("X-Original-Host")
 			r.Out.Header.Del("X-Forwarded-Port")
+			// The gateway's identity note is for quarkd only: the editor (and anything else on this port)
+			// must never see it. Quark's proxy keeps it; quarkd removes it before the API sees it.
+			if !keepIdentity {
+				stripIdentityHeader(r.Out.Header)
+			}
 		},
+	}
+}
+
+// stripIdentityHeader deletes the gateway identity note from a proxied request, in every spelling.
+func stripIdentityHeader(h http.Header) {
+	for k := range h {
+		if strings.EqualFold(k, "X-Quark-Gateway-Identity") ||
+			strings.HasPrefix(strings.ToLower(k), "x-quark-gateway-") ||
+			strings.HasPrefix(strings.ToLower(k), "x-gateway-identity") ||
+			strings.EqualFold(k, "X-Forwarded-Identity") {
+			delete(h, k)
+		}
 	}
 }
 

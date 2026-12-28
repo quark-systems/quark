@@ -36,7 +36,7 @@ containers:
     value: us.anthropic.claude-sonnet-5-5
   wakeupProbe:
     httpGet:
-      path: /
+      path: /v1/health
       port: 8080
     # Cold boot in gVisor (sqlite migrations, quark startup); the default 30 s is tight.
     timeoutSeconds: 120

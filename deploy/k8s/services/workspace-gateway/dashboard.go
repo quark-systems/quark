@@ -381,6 +381,10 @@ func (g *gateway) runUpdate(owner, ws *workspace, persona, what string) {
 			slog.Warn("update step", "user", ws.User, "name", ws.Name, "err", err)
 		}
 	})
+	// Upgrade repoints the SAME actor at a new template: forget any
+	// confirmation (including a remembered 404) so the next request pushes
+	// the name to the new image.
+	g.forgetIdentity(ws)
 	detail := ""
 	if err != nil {
 		slog.Error("update workspace", "user", ws.User, "name", ws.Name, "err", err)

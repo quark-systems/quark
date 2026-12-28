@@ -169,7 +169,8 @@ else
   # Quark's worker API stays on loopback :7380. {path} is the project folder.
   # The workspace gateway authenticates before forwarding here (see above),
   # so the hosted listener trusts it; loopback alone is not a caller check.
-  quarkd serve --hosted-listen 127.0.0.1:8082 --hosted-trust-gateway --web-dir /opt/quark/web \
+  quarkd serve --hosted-listen 127.0.0.1:8082 --hosted-trust-gateway \
+    --hosted-gateway-identity-file "$HOME/.local/state/workspace/gateway-identity" --web-dir /opt/quark/web \
     --github-connect-url '/quark8s/settings#github' \
     --editor-url '/code/?folder={path}' "$@" &
 fi

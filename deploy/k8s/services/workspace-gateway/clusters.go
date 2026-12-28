@@ -164,6 +164,7 @@ func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloud
 				r.SetURL(internal)
 				r.Out.Host = r.In.Host // Quark Cloud's pages and redirects are for the address the browser used
 				r.SetXForwarded()
+				stripIdentityHeaders(r.Out.Header)
 			},
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 				slog.Warn("quark cloud upstream", "err", err, "path", r.URL.Path)
@@ -183,6 +184,7 @@ func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloud
 			// access log of the router between here and the core.
 			r.Out.URL.RawQuery = withoutToken(r.Out.URL.RawQuery)
 			withoutSocketAuth(r.Out.Header)
+			stripIdentityHeaders(r.Out.Header)
 			// Quark Cloud's own session cookie stays with Quark Cloud.
 			var keep []string
 			for _, ck := range r.In.Cookies() {
@@ -255,6 +257,8 @@ func clusterError(w http.ResponseWriter, status int, code, message string) {
 }
 
 func (c *clusters) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Identity notes are for workspaces only; a client copy must never reach Quark Cloud or a core.
+	stripIdentityHeaders(r.Header)
 	switch {
 	case r.URL.Path == healthPath:
 		w.WriteHeader(http.StatusOK)

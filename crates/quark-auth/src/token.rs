@@ -27,6 +27,10 @@ pub enum TokenKind {
     Core,
     /// A person, for the control plane's own API. `sub` is the user id.
     Session,
+    /// A gateway's short-lived identity note for one workspace. `sub` is the
+    /// sign-in service's permanent id for the person, `aud` is the workspace.
+    /// Never accepted by the other kinds' verifiers.
+    Gateway,
 }
 
 impl TokenKind {
@@ -36,6 +40,7 @@ impl TokenKind {
         match self {
             TokenKind::User | TokenKind::Session => Duration::from_secs(15 * 60),
             TokenKind::Node | TokenKind::Core => Duration::from_secs(60 * 60),
+            TokenKind::Gateway => Duration::from_secs(120),
         }
     }
 }
@@ -65,6 +70,10 @@ pub struct Claims {
     /// A display name, for people only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The person's email, for a gateway identity note only, and only when
+    /// the sign-in service verified it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
     /// The person's GitHub account, `<numeric id>:<login>`, when they
     /// signed in with GitHub: what their commits are stamped with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,7 +107,7 @@ impl Claims {
                     return Err(AuthError::MissingClaim("org"));
                 }
             }
-            TokenKind::Session => {}
+            TokenKind::Session | TokenKind::Gateway => {}
             TokenKind::Node => {
                 if self.instance.as_deref().unwrap_or("").is_empty() {
                     return Err(AuthError::MissingClaim("instance"));
@@ -211,6 +220,25 @@ impl Issuer {
         self.sign(&c)
     }
 
+    /// A gateway identity note for `sub` at workspace `aud`. `email` is
+    /// included only when the caller already checked it was verified.
+    /// The gateway in Go signs these; this exists for tests and so the
+    /// format has one Rust definition.
+    pub fn gateway(
+        &self,
+        sub: &str,
+        aud: &str,
+        name: Option<&str>,
+        email: Option<&str>,
+        ttl: Duration,
+        now: OffsetDateTime,
+    ) -> Result<String, AuthError> {
+        let mut c = self.claims(TokenKind::Gateway, sub, aud, ttl, now)?;
+        c.name = name.map(Into::into);
+        c.email = email.map(Into::into);
+        self.sign(&c)
+    }
+
     fn claims(
         &self,
         kind: TokenKind,
@@ -237,6 +265,7 @@ impl Issuer {
             instance: None,
             pool: None,
             name: None,
+            email: None,
             github: None,
         })
     }
@@ -247,7 +276,11 @@ impl Issuer {
         claims.check_shape()?;
         let header = Header {
             alg: "EdDSA".into(),
-            typ: Some("JWT".into()),
+            // A gateway note must never be mistaken for a Quark token.
+            typ: Some(match claims.kind {
+                TokenKind::Gateway => "quark-gateway-identity".into(),
+                _ => "JWT".into(),
+            }),
             kid: self.key.kid().into(),
         };
         let head = B64.encode(serde_json::to_vec(&header).expect("header serializes"));
@@ -269,7 +302,7 @@ pub struct Verifier {
 
 impl Verifier {
     pub fn verify(&self, token: &str, now: OffsetDateTime) -> Result<Claims, AuthError> {
-        self.verify_inner(token, now, 0)
+        self.verify_inner(token, now, 0, Some(self.issuer.as_str()))
     }
 
     /// [`Verifier::verify`], also taking a token that expired less than
@@ -281,7 +314,24 @@ impl Verifier {
         now: OffsetDateTime,
         grace: Duration,
     ) -> Result<Claims, AuthError> {
-        self.verify_inner(token, now, grace.as_secs() as i64)
+        self.verify_inner(
+            token,
+            now,
+            grace.as_secs() as i64,
+            Some(self.issuer.as_str()),
+        )
+    }
+
+    /// Verifies a gateway identity note: the signature, `typ`, kind,
+    /// audience and time window as usual, but no pinned issuer — the note's
+    /// `iss` is whatever the sign-in service named itself. Callers must
+    /// still check the issuer's shape (https, or loopback in tests) before
+    /// trusting it.
+    pub fn verify_gateway(&self, token: &str, now: OffsetDateTime) -> Result<Claims, AuthError> {
+        if self.kind != TokenKind::Gateway {
+            return Err(AuthError::Kind);
+        }
+        self.verify_inner(token, now, 0, None)
     }
 
     fn verify_inner(
@@ -289,6 +339,7 @@ impl Verifier {
         token: &str,
         now: OffsetDateTime,
         grace: i64,
+        issuer: Option<&str>,
     ) -> Result<Claims, AuthError> {
         let mut parts = token.trim().split('.');
         let (Some(head), Some(body), Some(sig), None) =
@@ -299,6 +350,15 @@ impl Verifier {
         let header: Header = decode_json(head)?;
         if header.alg != "EdDSA" {
             return Err(AuthError::Algorithm);
+        }
+        // The type is part of the kind: a gateway note is never a JWT and
+        // a JWT is never a gateway note.
+        let want_typ = match self.kind {
+            TokenKind::Gateway => Some("quark-gateway-identity"),
+            _ => Some("JWT"),
+        };
+        if header.typ.as_deref() != want_typ {
+            return Err(AuthError::Kind);
         }
         let key = self.jwks.find(&header.kid).ok_or(AuthError::UnknownKey)?;
         let sig: [u8; 64] = B64
@@ -314,8 +374,10 @@ impl Verifier {
         .map_err(|_| AuthError::Signature)?;
 
         let claims: Claims = decode_json(body)?;
-        if claims.iss != self.issuer {
-            return Err(AuthError::Issuer);
+        if let Some(want) = issuer {
+            if claims.iss != want {
+                return Err(AuthError::Issuer);
+            }
         }
         if claims.aud != self.audience {
             return Err(AuthError::Audience);
@@ -352,7 +414,7 @@ fn decode_json<T: for<'de> Deserialize<'de>>(part: &str) -> Result<T, AuthError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::Jwks;
+    use crate::keys::{Jwk, Jwks};
 
     const CP: &str = "https://cp.example";
 
@@ -527,6 +589,100 @@ mod tests {
             nv.verify(&t, now()).unwrap().instance.as_deref(),
             Some("i-0abc")
         );
+    }
+
+    fn gateway_verifier(v: &Verifier) -> Verifier {
+        Verifier {
+            kind: TokenKind::Gateway,
+            ..v.clone()
+        }
+    }
+
+    fn gateway_token(i: &Issuer, aud: &str, ttl: u64) -> String {
+        i.gateway(
+            "sub_9",
+            aud,
+            Some("Ada"),
+            Some("ada@example.com"),
+            Duration::from_secs(ttl),
+            now(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_gateway_note_verifies_only_as_a_gateway_note() {
+        let (i, v) = setup();
+        let t = gateway_token(&i, "dp_1", 60);
+        let gv = gateway_verifier(&v);
+        let c = gv.verify_gateway(&t, now()).unwrap();
+        assert_eq!(c.sub, "sub_9");
+        assert_eq!(c.name.as_deref(), Some("Ada"));
+        assert_eq!(c.email.as_deref(), Some("ada@example.com"));
+        // An ordinary verifier refuses it, and a gateway verifier refuses
+        // an ordinary user token.
+        assert_eq!(v.verify(&t, now()), Err(AuthError::Kind));
+        assert_eq!(
+            gv.verify_gateway(&user(&i, "dp_1", 900), now()),
+            Err(AuthError::Kind)
+        );
+        // Wrong workspace, expiry and lifetime cap.
+        assert_eq!(
+            gv.verify_gateway(&gateway_token(&i, "dp_2", 60), now()),
+            Err(AuthError::Audience)
+        );
+        assert_eq!(
+            gv.verify_gateway(&t, now() + time::Duration::seconds(91)),
+            Err(AuthError::Expired)
+        );
+        assert_eq!(
+            i.gateway("sub_9", "dp_1", None, None, Duration::from_secs(121), now()),
+            Err(AuthError::Lifetime)
+        );
+        let mut c = gv.verify_gateway(&t, now()).unwrap();
+        c.exp = c.iat + 24 * 3600;
+        assert_eq!(
+            gv.verify_gateway(&i.sign(&c).unwrap(), now()),
+            Err(AuthError::Lifetime)
+        );
+    }
+
+    #[test]
+    fn a_note_made_by_the_go_gateway_verifies() {
+        // Golden vector: the same string deploy/k8s/services/workspace-gateway/identity_test.go
+        // asserts the Go signer produces (test-only key, fixed clock).
+        const GOLDEN: &str = "eyJhbGciOiJFZERTQSIsInR5cCI6InF1YXJrLWdhdGV3YXktaWRlbnRpdHkiLCJraWQiOiJ0ZXN0MSJ9.eyJpc3MiOiJodHRwczovL2lkLmV4YW1wbGUiLCJzdWIiOiJzdWJfOSIsImF1ZCI6IndzXzEiLCJpYXQiOjE4MDAwMDAwMDAsIm5iZiI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwMDYwLCJqdGkiOiIwMWEyYmIwZmMxMTM3NDUyYWVlYWE0OTcxZTBmNzM4YSIsImtpbmQiOiJnYXRld2F5IiwibmFtZSI6IkFkYSIsImVtYWlsIjoiYWRhQGV4YW1wbGUuY29tIn0.7X2Zrv4sjHH0C1hnaGELixZTkxVxx7k4aONn9Yjo3uoxrYjB0HCyxl5sih8vTPuRCoIjojIO4v7AjXMLFnuwAw";
+        let jwks = Jwks {
+            keys: vec![Jwk {
+                kty: "OKP".into(),
+                crv: "Ed25519".into(),
+                alg: Some("EdDSA".into()),
+                use_: Some("sig".into()),
+                kid: "test1".into(),
+                x: "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg".into(),
+            }],
+        };
+        let v = Verifier {
+            issuer: String::new(),
+            audience: "ws_1".into(),
+            kind: TokenKind::Gateway,
+            jwks,
+        };
+        let at = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let c = v.verify_gateway(GOLDEN, at).unwrap();
+        assert_eq!(c.sub, "sub_9");
+        assert_eq!(c.email.as_deref(), Some("ada@example.com"));
+        let mut tampered = GOLDEN.to_owned();
+        let pos = tampered.len() - 2;
+        tampered.replace_range(
+            pos..pos + 1,
+            if tampered.as_bytes()[pos] == b'A' {
+                "B"
+            } else {
+                "A"
+            },
+        );
+        assert_eq!(v.verify_gateway(&tampered, at), Err(AuthError::Signature));
     }
 
     #[test]

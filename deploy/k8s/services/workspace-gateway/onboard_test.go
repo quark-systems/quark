@@ -268,22 +268,25 @@ func (m *memRegistry) Log(_ context.Context, e requestLog) error {
 }
 
 type fakeProv struct {
-	mu        sync.Mutex
-	provErr   error
-	provDone  chan struct{}
-	provision []actorRef
-	personas  []string
-	provOpts  []egressOptions // Provision's, in order
-	provCtx   []error         // its contexts' errors, in order
-	egress    []string        // EgressPolicy calls: "atespace/name persona kiro=<bool>"
-	egressErr error
-	gitErr    error
-	git       []string // "atespace name <email>"
-	labels    []string // "atespace label github"
-	authKeys  [][]string
-	authRefs  []actorRef // AuthorizedKeys targets, in order
-	deleted   []actorRef
-	deleteErr error
+	mu               sync.Mutex
+	provErr          error
+	provDone         chan struct{}
+	provision        []actorRef
+	personas         []string
+	provOpts         []egressOptions // Provision's, in order
+	provCtx          []error         // its contexts' errors, in order
+	egress           []string        // EgressPolicy calls: "atespace/name persona kiro=<bool>"
+	egressErr        error
+	gitErr           error
+	git              []string // "atespace name <email>"
+	labels           []string // "atespace label github"
+	authKeys         [][]string
+	authRefs         []actorRef // AuthorizedKeys targets, in order
+	identities       []string   // "atespace actor workspace" pushes, in order
+	identityErr      error
+	identityNotFound bool // the pairing endpoint 404s, as on an image that predates it
+	deleted          []actorRef
+	deleteErr        error
 }
 
 func (f *fakeProv) Delete(_ context.Context, ref actorRef) error {
@@ -332,6 +335,18 @@ func (f *fakeProv) HostLabel(_ context.Context, ref actorRef, label, github stri
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.labels = append(f.labels, ref.atespace+" "+label+" "+github)
+	return nil
+}
+func (f *fakeProv) GatewayIdentity(_ context.Context, ref actorRef, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.identityNotFound {
+		return errGatewayIdentityUnsupported
+	}
+	if f.identityErr != nil {
+		return f.identityErr
+	}
+	f.identities = append(f.identities, ref.atespace+" "+ref.name+" "+name)
 	return nil
 }
 func (f *fakeProv) AuthorizedKeys(_ context.Context, ref actorRef, keys []string) error {

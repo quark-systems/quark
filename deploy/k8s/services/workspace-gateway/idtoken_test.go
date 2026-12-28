@@ -135,7 +135,7 @@ func TestIDTokenProblem(t *testing.T) {
 			if tc.header != "" {
 				r.Header.Set("Authorization", tc.header)
 			}
-			got, problem := c.allow(r, tc.email, tc.groups)
+			got, problem, _ := c.allow(r, tc.email, tc.groups)
 			if want := tc.want == ""; got != want || !strings.Contains(problem, tc.want) {
 				t.Fatalf("allow = %v (%q), want %v (%q)", got, problem, want, tc.want)
 			}
@@ -163,14 +163,50 @@ func TestIDTokenProblemReasons(t *testing.T) {
 	}
 }
 
+// Loose name/email_verified claims never refuse a request: an unreadable
+// name means no name; only true (boolean or the text "true") is verified.
+func TestIDTokenLooseNameAndEmailVerifiedClaims(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	s := newTestSigner(t)
+	cases := []struct {
+		name      string
+		mut       func(map[string]any)
+		wantName  string
+		wantVerif bool
+	}{
+		{"name as number", func(c map[string]any) { c["name"] = 7 }, "", false},
+		{"name as list", func(c map[string]any) { c["name"] = []any{"Jane"} }, "", false},
+		{"name as string", func(c map[string]any) { c["name"] = "Jane" }, "Jane", false},
+		{"email_verified text true", func(c map[string]any) { c["email_verified"] = "true" }, "", true},
+		{"email_verified text false", func(c map[string]any) { c["email_verified"] = "false" }, "", false},
+		{"email_verified boolean true", func(c map[string]any) { c["email_verified"] = true }, "", true},
+		{"email_verified number", func(c map[string]any) { c["email_verified"] = 1 }, "", false},
+		{"email_verified absent", func(c map[string]any) {}, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := s.check(true, 0, now)
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.Header.Set("Authorization", "Bearer "+s.sign(t, claims(now, tc.mut)))
+			ok, problem, tok := c.allow(r, "jane@example.org", nil)
+			if !ok || problem != "" {
+				t.Fatalf("allow = %v problem %q, want allowed", ok, problem)
+			}
+			if tok.Name != tc.wantName || tok.EmailVerified != tc.wantVerif {
+				t.Errorf("name=%q verified=%v, want %q %v", tok.Name, tok.EmailVerified, tc.wantName, tc.wantVerif)
+			}
+		})
+	}
+}
+
 func TestIDTokenShadowAndEnforce(t *testing.T) {
 	now := time.Now()
 	s := newTestSigner(t)
 	bad := httptest.NewRequest(http.MethodGet, "/", nil) // no Authorization
-	if ok, problem := s.check(false, 0, now).allow(bad, "jane@example.org", nil); !ok || problem == "" {
+	if ok, problem, _ := s.check(false, 0, now).allow(bad, "jane@example.org", nil); !ok || problem == "" {
 		t.Errorf("shadow mode must let a failing request through and still name the problem: %v %q", ok, problem)
 	}
-	if ok, problem := s.check(true, 0, now).allow(bad, "jane@example.org", nil); ok || problem != "no Authorization header" {
+	if ok, problem, _ := s.check(true, 0, now).allow(bad, "jane@example.org", nil); ok || problem != "no Authorization header" {
 		t.Errorf("enforce mode must block it: %v %q", ok, problem)
 	}
 }
@@ -185,7 +221,7 @@ func TestIDTokenFailsClosedWithoutJWKS(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer abc.def.ghi")
 	for _, enforce := range []bool{true, false} {
 		c := &idTokenCheck{verify: dv.verify, enforce: enforce, now: func() time.Time { return now }, logged: map[string]time.Time{}}
-		if got, _ := c.allow(r, "jane@example.org", nil); got == enforce {
+		if got, _, _ := c.allow(r, "jane@example.org", nil); got == enforce {
 			t.Errorf("enforce=%v allow=%v", enforce, got)
 		}
 	}

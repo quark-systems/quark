@@ -44,7 +44,7 @@ var (
 )
 
 type workspace struct {
-	User    string // USER#<User>; atespace u-<User>
+	User    string // the person's permanent registry id (bare id, created once per person and never reassigned); atespace u-<User>
 	Name    string // an extra workspace's name (extra.go); "" for the user's main workspace
 	Email   string // the owner's SSO email
 	Ref     actorRef
