@@ -331,6 +331,14 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
          that asks the user for access to their private folders. If you cannot find a file, \
          ask for its path.\n",
     );
+    out.push_str(
+        "\nStop only processes you started yourself, by the process id you saved when you \
+         started them; never use `pkill`, `killall` or a name pattern, because other workers \
+         and the person share this machine.\n\
+         Never print or search the environment of processes (`/proc/*/environ`, `ps e`, a bare \
+         `env` or `printenv`), because it holds access tokens; to check one variable, test only \
+         whether it is set.\n",
+    );
     if i.task.is_review() {
         out.push_str(&review_report(status, i.urls.is_some()));
         return out;
@@ -861,6 +869,42 @@ mod tests {
         let mut i = inputs(&ids, m, &[], &env, None);
         i.effort = Some("ludicrous");
         assert!(matches!(plan(&i), Err(CoreError::Invalid(_))));
+    }
+
+    #[test]
+    fn every_brief_forbids_name_kills_and_environment_searches() {
+        // Every built-in harness, new and resumed: the standing lines sit
+        // beside the `find ~` line, which a resumed worker also gets.
+        let reg = ManifestRegistry::builtin();
+        let ids = (ProjectId::from("p"), TaskId::from("t1"));
+        let env = BTreeMap::new();
+        for m in reg.all() {
+            for resume in [false, true] {
+                let mut i = inputs(&ids, m, &[], &env, None);
+                i.resume = resume;
+                let brief = compose_brief(&i, Path::new("/state/p/t1/g1/status"));
+                assert!(
+                    brief.contains("Stop only processes you started yourself"),
+                    "{} resume={resume}:\n{brief}",
+                    m.id
+                );
+                assert!(
+                    brief.contains("never use `pkill`, `killall` or a name pattern"),
+                    "{} resume={resume}:\n{brief}",
+                    m.id
+                );
+                assert!(
+                    brief.contains("Never print or search the environment of processes"),
+                    "{} resume={resume}:\n{brief}",
+                    m.id
+                );
+                assert!(
+                    brief.contains("`/proc/*/environ`") && brief.contains("a bare `env`"),
+                    "{} resume={resume}:\n{brief}",
+                    m.id
+                );
+            }
+        }
     }
 
     #[test]
