@@ -78,8 +78,9 @@ impl Store {
         self.write(|tx, _| record.insert(tx))
     }
 
-    /// Every recorded row, oldest first. Tests only.
-    pub fn secret_audit_rows(&self) -> Result<Vec<SecretAuditRow>> {
+    /// Every recorded row, oldest first. A test helper only: this table
+    /// has no supported reader, so do not build a feature on this name.
+    pub fn secret_audit_rows_for_tests(&self) -> Result<Vec<SecretAuditRow>> {
         self.read(|c| {
             let mut stmt = c.prepare(
                 "SELECT project_id, kind, action, secret_name, person_known, \

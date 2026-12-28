@@ -16,6 +16,18 @@ use serde_json::{json, Value};
 fn setup(dir: &Path) -> (Arc<Store>, axum::Router) {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
+    // A logged-in default Claude account, so host-token routes find it.
+    std::fs::create_dir_all(dir.join("home/.claude")).unwrap();
+    std::fs::write(dir.join("home/.claude/.credentials.json"), "{}").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["claude", "kiro-cli"] {
+            std::fs::write(bin.join(name), "#!/bin/sh\necho ok\n").unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+    }
     let harnesses = Arc::new(HarnessRegistry::new(
         quarkd::harness::builtin(),
         HostEnv {
@@ -79,6 +91,32 @@ fn oidc_person() -> Person {
     .unwrap()
 }
 
+async fn call_body(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (axum::http::StatusCode, Value) {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let req = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(match body {
+            Some(b) => axum::body::Body::from(b.to_string()),
+            None => axum::body::Body::empty(),
+        })
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({})),
+    )
+}
+
 async fn call(
     app: &axum::Router,
     method: &str,
@@ -132,7 +170,7 @@ async fn cloud_person_is_recorded_for_project_secrets() {
     )
     .await;
     assert_eq!(status, 200);
-    let rows = store.secret_audit_rows().unwrap();
+    let rows = store.secret_audit_rows_for_tests().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].kind, "project_secret");
     assert_eq!(rows[0].action, "created");
@@ -187,7 +225,7 @@ async fn oidc_person_is_recorded_for_credentials_and_classifier_key() {
         .await,
         200
     );
-    let rows = store.secret_audit_rows().unwrap();
+    let rows = store.secret_audit_rows_for_tests().unwrap();
     assert_eq!(rows.len(), 3);
     assert_eq!(
         rows.iter()
@@ -229,7 +267,7 @@ async fn without_a_person_the_record_says_not_known_and_events_stay_clean() {
         .await,
         200
     );
-    let rows = store.secret_audit_rows().unwrap();
+    let rows = store.secret_audit_rows_for_tests().unwrap();
     assert_eq!(rows.len(), 1);
     assert!(!rows[0].person_known);
     assert_eq!(rows[0].issuer, None);
@@ -268,6 +306,601 @@ async fn audit_rows_survive_project_deletion() {
         200
     );
     store.delete_project(&project.id).unwrap();
-    assert_eq!(store.secret_audit_rows().unwrap().len(), 1);
+    assert_eq!(store.secret_audit_rows_for_tests().unwrap().len(), 1);
     assert_eq!(Proof::QuarkCloud.as_str(), "quark_cloud");
+}
+
+fn actions(store: &Store) -> Vec<(String, String, String)> {
+    store
+        .secret_audit_rows_for_tests()
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.kind, r.action, r.secret_name))
+        .collect()
+}
+
+#[tokio::test]
+async fn project_secret_edits_without_a_value_are_changed_or_hosts_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = setup(dir.path());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Audit".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let uri = format!("/v1/projects/{}/secrets", project.id);
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &uri,
+            Some(project_secret_body("FAKE-VALUE-9f3"))
+        )
+        .await,
+        200
+    );
+    let secret_id = store
+        .project_secrets(&project.id)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .id;
+    let one = format!("{uri}/{secret_id}");
+    // Settings only: no value, same hosts.
+    let mut body = project_secret_body("");
+    body.as_object_mut().unwrap().remove("value");
+    assert_eq!(call(&app, "PUT", &one, Some(body.clone())).await, 200);
+    // Settings only, hosts change.
+    body.as_object_mut().unwrap()["hosts"] = json!(["example.com"]);
+    assert_eq!(call(&app, "PUT", &one, Some(body)).await, 200);
+    // A new value replaces.
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            &one,
+            Some(project_secret_body("FAKE-VALUE-9f3"))
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        actions(&store),
+        vec![
+            ("project_secret".into(), "created".into(), secret_id.clone()),
+            ("project_secret".into(), "changed".into(), secret_id.clone()),
+            (
+                "project_secret".into(),
+                "hosts_changed".into(),
+                secret_id.clone()
+            ),
+            ("project_secret".into(), "replaced".into(), secret_id),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn clearing_something_not_kept_writes_no_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = setup(dir.path());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Audit".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "DELETE",
+            &format!("/v1/projects/{}/github-token", project.id),
+            None
+        )
+        .await,
+        200
+    );
+    assert_eq!(call(&app, "DELETE", "/v1/classifier-key", None).await, 204);
+    assert_eq!(
+        call(&app, "DELETE", "/v1/accounts/default-kiro/key", None).await,
+        200
+    );
+    assert_eq!(
+        call(
+            &app,
+            "DELETE",
+            "/v1/accounts/default-claude-code/host-token",
+            None
+        )
+        .await,
+        200
+    );
+    assert!(store.secret_audit_rows_for_tests().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn account_key_and_host_token_created_replaced_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = setup(dir.path());
+    let app = app.layer(axum::Extension(oidc_person()));
+    let key_uri = "/v1/accounts/default-kiro/key";
+    assert_eq!(
+        call(&app, "PUT", key_uri, Some(json!({"api_key": "FAKE-KEY-1"}))).await,
+        200
+    );
+    assert_eq!(
+        call(&app, "PUT", key_uri, Some(json!({"api_key": "FAKE-KEY-2"}))).await,
+        200
+    );
+    assert_eq!(call(&app, "DELETE", key_uri, None).await, 200);
+    let host_uri = "/v1/accounts/default-claude-code/host-token";
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            host_uri,
+            Some(json!({"token": "FAKE-TOKEN-7d2"}))
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            host_uri,
+            Some(json!({"token": "FAKE-TOKEN-7d2"}))
+        )
+        .await,
+        200
+    );
+    assert_eq!(call(&app, "DELETE", host_uri, None).await, 200);
+    assert_eq!(
+        actions(&store),
+        vec![
+            (
+                "account_key".into(),
+                "created".into(),
+                "default-kiro".into()
+            ),
+            (
+                "account_key".into(),
+                "replaced".into(),
+                "default-kiro".into()
+            ),
+            (
+                "account_key".into(),
+                "deleted".into(),
+                "default-kiro".into()
+            ),
+            (
+                "account_host_token".into(),
+                "created".into(),
+                "default-claude-code".into()
+            ),
+            (
+                "account_host_token".into(),
+                "replaced".into(),
+                "default-claude-code".into()
+            ),
+            (
+                "account_host_token".into(),
+                "deleted".into(),
+                "default-claude-code".into()
+            ),
+        ]
+    );
+    assert!(!format!("{:?}", store.secret_audit_rows_for_tests().unwrap()).contains("FAKE-KEY"));
+}
+
+#[tokio::test]
+async fn creating_and_deleting_a_key_account_records_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = setup(dir.path());
+    let app = app.layer(axum::Extension(cloud_person()));
+    let (status, account) = call_body(
+        &app,
+        "POST",
+        "/v1/accounts",
+        Some(json!({"harness": "kiro", "api_key": "FAKE-KEY-1"})),
+    )
+    .await;
+    assert_eq!(status, 201, "{account}");
+    let id = account["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        call(&app, "DELETE", &format!("/v1/accounts/{id}"), None).await,
+        204
+    );
+    assert_eq!(
+        actions(&store),
+        vec![
+            ("account_key".into(), "created".into(), id.clone()),
+            ("account_key".into(), "deleted".into(), id),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn hook_secret_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = setup(dir.path());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Audit".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .set_issue_tracking(
+            &project.id,
+            &quark_systems::IssueTracking {
+                provider: quark_systems::IssueProviderKind::Github,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/v1/projects/{}/issue-tracking:hook", project.id),
+            None
+        )
+        .await,
+        200
+    );
+    let rows = store.secret_audit_rows_for_tests().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, "project_credential");
+    assert_eq!(rows[0].action, "created");
+    assert_eq!(rows[0].secret_name, "issue-hook-secret");
+    assert_eq!(rows[0].project_id.as_deref(), Some(project.id.as_str()));
+}
+
+#[tokio::test]
+async fn deleting_a_project_through_the_route_records_one_row_per_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = setup(dir.path());
+    let app = app.layer(axum::Extension(oidc_person()));
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Audit".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/v1/projects/{}/secrets", project.id),
+            Some(project_secret_body("FAKE-VALUE-9f3"))
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            &format!("/v1/projects/{}/github-token", project.id),
+            Some(json!({"token": "FAKE-TOKEN-7d2"}))
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        call(
+            &app,
+            "DELETE",
+            &format!("/v1/projects/{}", project.id),
+            Some(json!({"confirm_name": "Audit"}))
+        )
+        .await,
+        204
+    );
+    let rows = store.secret_audit_rows_for_tests().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.kind.as_str(), r.action.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("project_secret", "created"),
+            ("project_credential", "created"),
+            ("project_secret", "deleted"),
+            ("project_credential", "deleted"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_known_persons_change_leaks_nowhere_a_viewer_can_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = setup(dir.path());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Audit".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let app = app.layer(axum::Extension(oidc_person()));
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            &format!("/v1/projects/{}/github-token", project.id),
+            Some(json!({"token": "FAKE-TOKEN-7d2"}))
+        )
+        .await,
+        200
+    );
+    let (status, activity) = call_body(
+        &app,
+        "GET",
+        &format!("/v1/projects/{}/activity", project.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{activity}");
+    let (_, all_activity) = call_body(&app, "GET", "/v1/activity", None).await;
+    let (_, manifest) = call_body(
+        &app,
+        "GET",
+        &format!("/v1/projects/{}/export?dry_run=true", project.id),
+        None,
+    )
+    .await;
+    for text in [
+        serde_json::to_string(&activity).unwrap(),
+        serde_json::to_string(&all_activity).unwrap(),
+        serde_json::to_string(&manifest).unwrap(),
+    ] {
+        for secret in [
+            "Grace Hopper",
+            "grace@example.com",
+            "https://id.example",
+            "sub_oidc_1",
+        ] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+    // The event stream replays the store events: none names the person.
+    for event in store.events_after(0, 100).unwrap() {
+        let text = serde_json::to_string(&event.payload).unwrap();
+        for secret in [
+            "Grace Hopper",
+            "grace@example.com",
+            "https://id.example",
+            "sub_oidc_1",
+        ] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_oidc_person_creating_a_project_leaves_no_owner_row() {
+    let dir = tempfile::tempdir().unwrap();
+    // A fake claude install and login, so a coordinator agent is set up.
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(dir.path().join("home/.claude")).unwrap();
+    std::fs::write(dir.path().join("home/.claude/.credentials.json"), "{}").unwrap();
+    let mut exe = std::fs::File::create(bin.join("claude")).unwrap();
+    use std::io::Write as _;
+    write!(exe, "#!/bin/sh\necho '2.1.200 (Claude Code)'\n").unwrap();
+    drop(exe);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    let (store, mut app) = {
+        let bin = dir.path().join("bin");
+        let harnesses = Arc::new(quarkd::harness::HarnessRegistry::new(
+            quarkd::harness::builtin(),
+            quarkd::harness::HostEnv {
+                path: Some(bin.into_os_string()),
+                home: Some(dir.path().join("home")),
+                vars: HashMap::new(),
+                ..Default::default()
+            },
+        ));
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let accounts = Arc::new(
+            quarkd::accounts::Accounts::new(
+                store.clone(),
+                harnesses.clone(),
+                Arc::new(quarkd::accounts::StubQuota::new()),
+                &["CLAUDE_CONFIG_DIR"],
+            )
+            .with_secrets(Arc::new(quarkd::secrets::MemorySecrets::new())),
+        );
+        let app = api::router(AppState {
+            store: store.clone(),
+            engine: Arc::new(quarkd::engine::StubEngine::new()),
+            harnesses,
+            accounts,
+            sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
+            layout: quarkd::provision::Layout::new(dir.path().join("quark-home")),
+            chat: Arc::new(quarkd::chat::RecordingInput::new()),
+            forge: Arc::new(quarkd::forge::StubForge::new()),
+            events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+            triggers: None,
+            compaction: Default::default(),
+            beads: Default::default(),
+            coordinator: None,
+            side_chats: None,
+            pushes: false,
+        });
+        (store, app)
+    };
+    let _ = &mut app;
+    let app = app.layer(axum::Extension(oidc_person()));
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let (status, created) = call_body(
+        &app,
+        "POST",
+        "/v1/projects",
+        Some(json!({"name": "Oidc Project", "workspace_path": ws})),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    assert!(store.project_owner(&id).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_put_off_removal_records_delete_requested_with_the_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let harnesses = Arc::new(quarkd::harness::HarnessRegistry::new(
+        quarkd::harness::builtin(),
+        quarkd::harness::HostEnv {
+            path: Some(bin.into_os_string()),
+            home: Some(dir.path().join("home")),
+            vars: HashMap::new(),
+            ..Default::default()
+        },
+    ));
+    let db_path = dir.path().join("quark.db");
+    let store = Arc::new(Store::open(&db_path).unwrap());
+    let accounts = Arc::new(
+        quarkd::accounts::Accounts::new(
+            store.clone(),
+            harnesses.clone(),
+            Arc::new(quarkd::accounts::StubQuota::new()),
+            &["CLAUDE_CONFIG_DIR"],
+        )
+        .with_secrets(Arc::new(quarkd::secrets::MemorySecrets::new())),
+    );
+    let app = api::router(AppState {
+        store: store.clone(),
+        engine: Arc::new(quarkd::engine::StubEngine::new()),
+        harnesses,
+        accounts,
+        sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
+        layout: quarkd::provision::Layout::new(dir.path().join("quark-home")),
+        chat: Arc::new(quarkd::chat::RecordingInput::new()),
+        forge: Arc::new(quarkd::forge::StubForge::new()),
+        events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+        triggers: None,
+        compaction: Default::default(),
+        beads: Default::default(),
+        coordinator: None,
+        side_chats: None,
+        pushes: false,
+    });
+    let app = app.layer(axum::Extension(oidc_person()));
+    let (status, account) = call_body(
+        &app,
+        "POST",
+        "/v1/accounts",
+        Some(json!({"harness": "kiro", "api_key": "FAKE-KEY-1"})),
+    )
+    .await;
+    assert_eq!(status, 201, "{account}");
+    let id = account["id"].as_str().unwrap().to_string();
+    // A running task holds the account, so removal is put off.
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Holder".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "busy_timeout", 5000).unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id, project_id, engine_id, title, state, account_id, created_at, updated_at) \
+             VALUES ('task_1', ?1, 'eng_1', 'Work', 'running', ?2, '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
+            rusqlite::params![project.id, id],
+        )
+        .unwrap();
+    }
+    let (status, outcome) = call_body(
+        &app,
+        "POST",
+        &format!("/v1/accounts/{id}/remove"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{outcome}");
+    assert_eq!(outcome["removed"], false);
+    let rows = store.secret_audit_rows_for_tests().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.kind.as_str(), r.action.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("account_key", "created"),
+            ("account_key", "delete_requested")
+        ]
+    );
+    assert!(rows[1].person_known);
+    assert_eq!(rows[1].subject.as_deref(), Some("sub_oidc_1"));
+}
+
+#[tokio::test]
+async fn logs_hold_no_token_or_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = setup(dir.path());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Audit".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    {
+        struct Writer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Writer {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+            type Writer = Writer;
+            fn make_writer(&'a self) -> Writer {
+                Writer(self.0.clone())
+            }
+        }
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Captured(captured.clone()))
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                &format!("/v1/projects/{}/github-token", project.id),
+                Some(json!({"token": "FAKE-TOKEN-7d2"}))
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/v1/projects/{}/secrets", project.id),
+                Some(project_secret_body("FAKE-VALUE-9f3"))
+            )
+            .await,
+            200
+        );
+    }
+    let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+    assert!(!text.contains("FAKE-TOKEN-7d2"), "{text}");
+    assert!(!text.contains("FAKE-VALUE-9f3"), "{text}");
 }

@@ -160,13 +160,11 @@ pub async fn make_hook(
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let existed = state
-        .accounts
-        .credentials()
-        .kept(PROJECT, &id, HOOK_SECRET)
-        .ok()
-        .flatten()
-        .is_some();
+    let action = match state.accounts.credentials().kept(PROJECT, &id, HOOK_SECRET) {
+        Ok(Some(_)) => "replaced",
+        Ok(None) => "created",
+        Err(_) => "set",
+    };
     state
         .accounts
         .credentials()
@@ -177,7 +175,7 @@ pub async fn make_hook(
             &state,
             audit.record(
                 "project_credential",
-                if existed { "replaced" } else { "created" },
+                action,
                 HOOK_SECRET.to_string(),
                 Some(id.clone()),
             ),

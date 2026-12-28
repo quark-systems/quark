@@ -194,10 +194,11 @@ pub async fn put_key(
     let audit = super::secret_audit::AuditCall::new(person, access);
     let (service, binding, value) = checked(input)?;
     let credentials = state.accounts.credentials();
-    let existed = status(&state, &service)
-        .await
-        .map(|s| s.saved)
-        .unwrap_or(false);
+    let action = match status(&state, &service).await {
+        Ok(s) if s.saved => "replaced",
+        Ok(_) => "created",
+        Err(_) => "set",
+    };
     // Key and binding in one value, in one write: a crash or a failed
     // replace leaves either the old pair whole or the new pair whole,
     // never a key without its binding.
@@ -212,12 +213,7 @@ pub async fn put_key(
     audit
         .record_after(
             &state,
-            audit.record(
-                "classifier_key",
-                if existed { "replaced" } else { "created" },
-                service.clone(),
-                None,
-            ),
+            audit.record("classifier_key", action, service.clone(), None),
         )
         .await;
     tracing::info!(
@@ -248,6 +244,7 @@ pub async fn delete_key(
     ensure_secrets(&rt)?;
     let audit = super::secret_audit::AuditCall::new(person, access);
     let service = checked_service(q.get("service").map_or("quark/classifier", String::as_str))?;
+    let saved = status(&state, &service).await.map(|s| s.saved);
     state
         .accounts
         .credentials()
@@ -255,12 +252,14 @@ pub async fn delete_key(
         .delete(&service)
         .await
         .map_err(store_failed)?;
-    audit
-        .record_after(
-            &state,
-            audit.record("classifier_key", "deleted", service.clone(), None),
-        )
-        .await;
+    if matches!(saved, Err(_) | Ok(true)) {
+        audit
+            .record_after(
+                &state,
+                audit.record("classifier_key", "deleted", service.clone(), None),
+            )
+            .await;
+    }
     tracing::info!(%service, "removed a classifier key");
     Ok(StatusCode::NO_CONTENT)
 }

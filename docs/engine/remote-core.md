@@ -86,5 +86,5 @@ A Quark Cluster on Kubernetes (`deploy/k8s`) runs its core in a Substrate actor,
 
 - Nodes dialling in over the relay (next), and the node count in the heartbeat.
 - Auditing each request's user in the event log (the claims are on the request already).
-- Viewing the private record Quark keeps of who changed a secret when it knows the person. The record holds no sign-in token and is not in the event log, so the line above stays true; who may read the record, and how long it is kept, is not decided yet.
+- Viewing the private record Quark keeps of who changed a secret when it knows the person. The record holds no sign-in token and is not in the event log, so the line above stays true; who may read the record, and how long it is kept, is not decided yet. Backups copy `quark.db` whole, so they hold these records too.
 - Waking a stopped core from the control plane.

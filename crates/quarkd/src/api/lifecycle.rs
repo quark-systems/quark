@@ -153,11 +153,15 @@ pub async fn delete_project(
         Ok(secrets)
     })
     .await?;
+    let mut removed_secrets = Vec::new();
     for s in secrets.iter().filter(|s| s.mode == "value") {
         let service = crate::project_secrets::service(&project.id, &s.id);
         let store = state.accounts.credentials().secrets();
-        if let Err(e) = store.delete(&service).await {
-            tracing::warn!(project = %project.id, secret = %s.id, error = %e, "could not forget a project secret's value");
+        match store.delete(&service).await {
+            Ok(()) => removed_secrets.push(s.id.clone()),
+            Err(e) => {
+                tracing::warn!(project = %project.id, secret = %s.id, error = %e, "could not forget a project secret's value");
+            }
         }
     }
     state
@@ -165,31 +169,43 @@ pub async fn delete_project(
         .credentials()
         .forget_owner(crate::credentials::PROJECT, &project.id)
         .await;
-    for secret in &secrets {
+    // Record only what was really removed: value-mode secrets whose
+    // value went, and credentials that are no longer kept. Edge-mode
+    // secret rows stay in the store, so they are not recorded.
+    for secret_id in removed_secrets {
         audit
             .record_after(
                 &state,
                 audit.record(
                     "project_secret",
                     "deleted",
-                    secret.id.clone(),
+                    secret_id,
                     Some(project.id.clone()),
                 ),
             )
             .await;
     }
     for kind in credential_kinds {
-        audit
-            .record_after(
-                &state,
-                audit.record(
-                    "project_credential",
-                    "deleted",
-                    kind,
-                    Some(project.id.clone()),
-                ),
-            )
-            .await;
+        let still_kept = state
+            .accounts
+            .credentials()
+            .kept(crate::credentials::PROJECT, &project.id, &kind)
+            .ok()
+            .flatten()
+            .is_some();
+        if !still_kept {
+            audit
+                .record_after(
+                    &state,
+                    audit.record(
+                        "project_credential",
+                        "deleted",
+                        kind,
+                        Some(project.id.clone()),
+                    ),
+                )
+                .await;
+        }
     }
     tracing::info!(project = %project.id, name = %project.name, "Project deleted");
     Ok(StatusCode::NO_CONTENT)

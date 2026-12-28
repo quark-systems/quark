@@ -468,12 +468,18 @@ pub async fn change_secret(
     let old = old.ok_or_else(ApiError::not_found)?;
     let (rules, edge) = rules().await?;
     let input = checked(input, &rules, edge, Some(&old), &others)?;
-    let record = audit.record(
-        "project_secret",
-        "replaced",
-        secret.clone(),
-        Some(id.clone()),
-    );
+    // A new value replaces the secret. Without one, only its settings
+    // change: `hosts_changed` when where it may be sent changes, else
+    // `changed` (which hosts it may go to decides where the secret can
+    // go, so it is worth its own action).
+    let action = if input.value.is_some() {
+        "replaced"
+    } else if input.hosts != old.hosts {
+        "hosts_changed"
+    } else {
+        "changed"
+    };
+    let record = audit.record("project_secret", action, secret.clone(), Some(id.clone()));
     Ok(Json(
         save(&state, &id, &secret, input, Some(old), Some(record)).await?,
     ))

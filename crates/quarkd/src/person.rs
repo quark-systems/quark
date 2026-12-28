@@ -112,16 +112,16 @@ impl Person {
 }
 
 /// How a call came in, as far as Quark verifies it today. This is not the
-/// person: a paired device is a device, and a coordinator or worker is a
-/// session. Never present one of these as the person behind a change.
+/// person: a paired device is a device. Never present it as the person
+/// behind a change. Quark verifies nothing about a coordinator's or a
+/// worker's call on these routes (a coordinator's `x-quark-launch`
+/// header is only a first-turn marker for one harness, and carries no
+/// identity), so those calls record as `Unknown` unless they arrive
+/// through a paired device or a signed token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Provenance {
     /// A paired device's id, from [`crate::pairing::Access`].
     Device(String),
-    /// A coordinator session, with its task id when Quark knows it.
-    Coordinator(String),
-    /// A worker session, with its task id when Quark knows it.
-    Worker(String),
     /// Nothing Quark verifies about how the call came in.
     Unknown,
 }
@@ -130,17 +130,13 @@ impl Provenance {
     pub fn kind(&self) -> &'static str {
         match self {
             Provenance::Device(_) => "device",
-            Provenance::Coordinator(_) => "coordinator",
-            Provenance::Worker(_) => "worker",
             Provenance::Unknown => "unknown",
         }
     }
 
     pub fn id(&self) -> Option<&str> {
         match self {
-            Provenance::Device(id) | Provenance::Coordinator(id) | Provenance::Worker(id) => {
-                Some(id)
-            }
+            Provenance::Device(id) => Some(id),
             Provenance::Unknown => None,
         }
     }

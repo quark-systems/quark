@@ -48,6 +48,91 @@ pub async fn get(
     Ok(Json(credentials(&state, &id).await?))
 }
 
+/// Whether a value was kept before a change. A failed check is
+/// `Unknown`, never silently "not kept": a set then records `set`,
+/// and a clear still records (the delete may have removed something).
+enum Prior {
+    Kept,
+    Absent,
+    Unknown,
+}
+
+fn prior_of(
+    kept: Result<Option<quark_systems::KeptCredential>, crate::store::StoreError>,
+) -> Prior {
+    match kept {
+        Ok(Some(_)) => Prior::Kept,
+        Ok(None) => Prior::Absent,
+        Err(_) => Prior::Unknown,
+    }
+}
+
+/// Keep `kind` for the Project, then record it. The prior check, the
+/// write and the row live in one place so every token kind agrees.
+async fn set_token(
+    state: &AppState,
+    audit: &super::secret_audit::AuditCall,
+    id: &str,
+    kind: &str,
+    token: &str,
+) -> Result<Json<ProjectCredentials>, ApiError> {
+    credentials(state, id).await?;
+    let prior = prior_of(state.accounts.credentials().kept(PROJECT, id, kind));
+    state
+        .accounts
+        .credentials()
+        .set(PROJECT, id, kind, token)
+        .await?;
+    let action = match prior {
+        Prior::Kept => "replaced",
+        Prior::Absent => "created",
+        Prior::Unknown => "set",
+    };
+    audit
+        .record_after(
+            state,
+            audit.record(
+                "project_credential",
+                action,
+                kind.to_string(),
+                Some(id.to_string()),
+            ),
+        )
+        .await;
+    Ok(Json(credentials(state, id).await?))
+}
+
+/// Forget `kind` for the Project, then record it — only when one was
+/// kept, so clearing nothing writes no row.
+async fn clear_token(
+    state: &AppState,
+    audit: &super::secret_audit::AuditCall,
+    id: &str,
+    kind: &str,
+) -> Result<Json<ProjectCredentials>, ApiError> {
+    credentials(state, id).await?;
+    let prior = prior_of(state.accounts.credentials().kept(PROJECT, id, kind));
+    state
+        .accounts
+        .credentials()
+        .clear(PROJECT, id, kind)
+        .await?;
+    if !matches!(prior, Prior::Absent) {
+        audit
+            .record_after(
+                state,
+                audit.record(
+                    "project_credential",
+                    "deleted",
+                    kind.to_string(),
+                    Some(id.to_string()),
+                ),
+            )
+            .await;
+    }
+    Ok(Json(credentials(state, id).await?))
+}
+
 /// Keep a GitHub token for the Project, replacing any earlier one. Its
 /// workers on worker hosts clone, push and use `gh` with it (a
 /// fine-grained token for the Project's repos). This machine's workers
@@ -64,6 +149,7 @@ pub async fn get(
         (status = 404, body = ErrorBody)
     )
 )]
+
 pub async fn set_github_token(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
@@ -74,33 +160,7 @@ pub async fn set_github_token(
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
     let audit = super::secret_audit::AuditCall::new(person, access);
-    credentials(&state, &id).await?;
-    let existed = state
-        .accounts
-        .credentials()
-        .kept(PROJECT, &id, GITHUB_TOKEN)
-        .ok()
-        .flatten()
-        .is_some();
-    state
-        .accounts
-        .credentials()
-        .set(PROJECT, &id, GITHUB_TOKEN, &input.token)
-        .await?;
-    let action = if existed { "replaced" } else { "created" };
-    audit
-        .record_after(
-            &state,
-            audit.record(
-                "project_credential",
-                action,
-                GITHUB_TOKEN.to_string(),
-                Some(id.clone()),
-            ),
-        )
-        .await;
-    tracing::info!(project = %id, "kept a GitHub token for the Project");
-    Ok(Json(credentials(&state, &id).await?))
+    set_token(&state, &audit, &id, GITHUB_TOKEN, &input.token).await
 }
 
 /// Forget the Project's GitHub token, from where it is kept too.
@@ -123,24 +183,7 @@ pub async fn clear_github_token(
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
     let audit = super::secret_audit::AuditCall::new(person, access);
-    credentials(&state, &id).await?;
-    state
-        .accounts
-        .credentials()
-        .clear(PROJECT, &id, GITHUB_TOKEN)
-        .await?;
-    audit
-        .record_after(
-            &state,
-            audit.record(
-                "project_credential",
-                "deleted",
-                GITHUB_TOKEN.to_string(),
-                Some(id.clone()),
-            ),
-        )
-        .await;
-    Ok(Json(credentials(&state, &id).await?))
+    clear_token(&state, &audit, &id, GITHUB_TOKEN).await
 }
 
 /// Keep the Atlassian API token Quark uses for the Project's Jira issues,
@@ -168,33 +211,7 @@ pub async fn set_jira_token(
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
     let audit = super::secret_audit::AuditCall::new(person, access);
-    credentials(&state, &id).await?;
-    let existed = state
-        .accounts
-        .credentials()
-        .kept(PROJECT, &id, JIRA_TOKEN)
-        .ok()
-        .flatten()
-        .is_some();
-    state
-        .accounts
-        .credentials()
-        .set(PROJECT, &id, JIRA_TOKEN, &input.token)
-        .await?;
-    let action = if existed { "replaced" } else { "created" };
-    audit
-        .record_after(
-            &state,
-            audit.record(
-                "project_credential",
-                action,
-                JIRA_TOKEN.to_string(),
-                Some(id.clone()),
-            ),
-        )
-        .await;
-    tracing::info!(project = %id, "kept a Jira token for the Project");
-    Ok(Json(credentials(&state, &id).await?))
+    set_token(&state, &audit, &id, JIRA_TOKEN, &input.token).await
 }
 
 /// Forget the Project's Jira token, from where it is kept too.
@@ -217,24 +234,7 @@ pub async fn clear_jira_token(
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
     let audit = super::secret_audit::AuditCall::new(person, access);
-    credentials(&state, &id).await?;
-    state
-        .accounts
-        .credentials()
-        .clear(PROJECT, &id, JIRA_TOKEN)
-        .await?;
-    audit
-        .record_after(
-            &state,
-            audit.record(
-                "project_credential",
-                "deleted",
-                JIRA_TOKEN.to_string(),
-                Some(id.clone()),
-            ),
-        )
-        .await;
-    Ok(Json(credentials(&state, &id).await?))
+    clear_token(&state, &audit, &id, JIRA_TOKEN).await
 }
 
 /// Keep the Linear API key Quark uses for the Project's Linear issues,
@@ -261,33 +261,7 @@ pub async fn set_linear_token(
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
     let audit = super::secret_audit::AuditCall::new(person, access);
-    credentials(&state, &id).await?;
-    let existed = state
-        .accounts
-        .credentials()
-        .kept(PROJECT, &id, LINEAR_TOKEN)
-        .ok()
-        .flatten()
-        .is_some();
-    state
-        .accounts
-        .credentials()
-        .set(PROJECT, &id, LINEAR_TOKEN, &input.token)
-        .await?;
-    let action = if existed { "replaced" } else { "created" };
-    audit
-        .record_after(
-            &state,
-            audit.record(
-                "project_credential",
-                action,
-                LINEAR_TOKEN.to_string(),
-                Some(id.clone()),
-            ),
-        )
-        .await;
-    tracing::info!(project = %id, "kept a Linear key for the Project");
-    Ok(Json(credentials(&state, &id).await?))
+    set_token(&state, &audit, &id, LINEAR_TOKEN, &input.token).await
 }
 
 /// Forget the Project's Linear API key, from where it is kept too.
@@ -310,24 +284,7 @@ pub async fn clear_linear_token(
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
     let audit = super::secret_audit::AuditCall::new(person, access);
-    credentials(&state, &id).await?;
-    state
-        .accounts
-        .credentials()
-        .clear(PROJECT, &id, LINEAR_TOKEN)
-        .await?;
-    audit
-        .record_after(
-            &state,
-            audit.record(
-                "project_credential",
-                "deleted",
-                LINEAR_TOKEN.to_string(),
-                Some(id.clone()),
-            ),
-        )
-        .await;
-    Ok(Json(credentials(&state, &id).await?))
+    clear_token(&state, &audit, &id, LINEAR_TOKEN).await
 }
 
 #[derive(utoipa::OpenApi)]

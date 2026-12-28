@@ -2005,6 +2005,7 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
              DROP TABLE pr_thread_resolved;
              DROP TABLE pr_merge_wait_reports;
              DROP TABLE pr_rebases;
+             DROP TABLE secret_audit;
              PRAGMA user_version = 83;",
         )
         .unwrap();

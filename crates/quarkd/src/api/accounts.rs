@@ -229,7 +229,9 @@ pub async fn create(
             )
             .await;
     }
-    if had_token {
+    // An api_key takes precedence in Accounts::create, so a token
+    // supplied alongside it is never stored.
+    if had_token && !keyed {
         audit
             .record_after(
                 &state,
@@ -360,20 +362,16 @@ pub async fn set_key(
     let harness = state.accounts.get(&id).await?.harness;
     ensure_allowed(&harness, crate::agent_policies::Way::ApiKey)?;
     ensure_kept_here(&harness)?;
-    let existed = db(&state, |s| s.default_account_keys())
-        .await
-        .map(|keys| keys.contains(&id))
-        .unwrap_or(false);
+    let action = match db(&state, |s| s.default_account_keys()).await {
+        Ok(keys) if keys.contains(&id) => "replaced",
+        Ok(_) => "created",
+        Err(_) => "set",
+    };
     let account = state.accounts.set_default_key(&id, &input.api_key).await?;
     audit
         .record_after(
             &state,
-            audit.record(
-                "account_key",
-                if existed { "replaced" } else { "created" },
-                id.clone(),
-                None,
-            ),
+            audit.record("account_key", action, id.clone(), None),
         )
         .await;
     let accounts = state.accounts.clone();
@@ -409,13 +407,18 @@ pub async fn clear_key(
     ensure_may_change(&state, claims.as_deref(), &id).await?;
     ensure_secrets(&rt)?;
     let audit = super::secret_audit::AuditCall::new(person, access);
+    let kept = db(&state, |s| s.default_account_keys())
+        .await
+        .map(|keys| keys.contains(&id));
     let account = state.accounts.clear_default_key(&id).await?;
-    audit
-        .record_after(
-            &state,
-            audit.record("account_key", "deleted", id.clone(), None),
-        )
-        .await;
+    if matches!(kept, Err(_) | Ok(true)) {
+        audit
+            .record_after(
+                &state,
+                audit.record("account_key", "deleted", id.clone(), None),
+            )
+            .await;
+    }
     Ok(Json(account))
 }
 
@@ -450,27 +453,20 @@ pub async fn set_host_token(
     let harness = state.accounts.get(&id).await?.harness;
     ensure_allowed(&harness, crate::agent_policies::Way::Subscription)?;
     ensure_kept_here(&harness)?;
-    let existed = state
-        .accounts
-        .credentials()
-        .kept(
-            crate::credentials::ACCOUNT,
-            &id,
-            crate::credentials::HOST_TOKEN,
-        )
-        .ok()
-        .flatten()
-        .is_some();
+    let action = match state.accounts.credentials().kept(
+        crate::credentials::ACCOUNT,
+        &id,
+        crate::credentials::HOST_TOKEN,
+    ) {
+        Ok(Some(_)) => "replaced",
+        Ok(None) => "created",
+        Err(_) => "set",
+    };
     let account = state.accounts.set_host_token(&id, &input.token).await?;
     audit
         .record_after(
             &state,
-            audit.record(
-                "account_host_token",
-                if existed { "replaced" } else { "created" },
-                id.clone(),
-                None,
-            ),
+            audit.record("account_host_token", action, id.clone(), None),
         )
         .await;
     Ok(Json(account))
@@ -500,13 +496,20 @@ pub async fn clear_host_token(
     ensure_may_change(&state, claims.as_deref(), &id).await?;
     ensure_secrets(&rt)?;
     let audit = super::secret_audit::AuditCall::new(person, access);
+    let kept = state.accounts.credentials().kept(
+        crate::credentials::ACCOUNT,
+        &id,
+        crate::credentials::HOST_TOKEN,
+    );
     let account = state.accounts.clear_host_token(&id).await?;
-    audit
-        .record_after(
-            &state,
-            audit.record("account_host_token", "deleted", id.clone(), None),
-        )
-        .await;
+    if !matches!(kept, Ok(None)) {
+        audit
+            .record_after(
+                &state,
+                audit.record("account_host_token", "deleted", id.clone(), None),
+            )
+            .await;
+    }
     Ok(Json(account))
 }
 
@@ -529,17 +532,18 @@ async fn account_secrets_kept(state: &AppState, id: &str) -> (bool, Vec<String>)
     (has_key, kinds)
 }
 
-async fn record_account_secrets_deleted(
+async fn record_account_secrets(
     state: &AppState,
     audit: &super::secret_audit::AuditCall,
     id: &str,
     before: (bool, Vec<String>),
+    action: &'static str,
 ) {
     if before.0 {
         audit
             .record_after(
                 state,
-                audit.record("account_key", "deleted", id.to_string(), None),
+                audit.record("account_key", action, id.to_string(), None),
             )
             .await;
     }
@@ -550,9 +554,18 @@ async fn record_account_secrets_deleted(
             "account_key"
         };
         audit
-            .record_after(state, audit.record(kind, "deleted", id.to_string(), None))
+            .record_after(state, audit.record(kind, action, id.to_string(), None))
             .await;
     }
+}
+
+async fn record_account_secrets_deleted(
+    state: &AppState,
+    audit: &super::secret_audit::AuditCall,
+    id: &str,
+    before: (bool, Vec<String>),
+) {
+    record_account_secrets(state, audit, id, before, "deleted").await
 }
 
 /// What disabling or removing an account touches, before anything changes.
@@ -664,6 +677,11 @@ pub async fn remove(
     let removed = state.accounts.remove_when_idle(&id).await?;
     if removed {
         record_account_secrets_deleted(&state, &audit, &id, before).await;
+    } else {
+        // Put off until its work finishes: keep who asked, so the
+        // later "deleted" rows (written by the cleanup, with no person
+        // known) still have a person behind the request.
+        record_account_secrets(&state, &audit, &id, before, "delete_requested").await;
     }
     let account = if removed {
         None
