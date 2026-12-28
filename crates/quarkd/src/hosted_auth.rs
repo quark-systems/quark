@@ -43,6 +43,15 @@ use tokio::sync::RwLock;
 
 use crate::pairing::Pairing;
 
+/// The one header a gateway's identity note travels in. Fixed on purpose:
+/// no setting chooses another name.
+pub const GATEWAY_IDENTITY_HEADER: &str = "x-quark-gateway-identity";
+
+/// Set on the 503 `gateway_identity_not_configured` answer so the gateway in
+/// front can forget its confirmation and push the name again, without reading
+/// the response body.
+pub const GATEWAY_IDENTITY_NOT_CONFIGURED_HEADER: &str = "x-quark-gateway-identity-not-configured";
+
 /// How long an unknown `kid` waits before the keys are fetched again.
 const REFETCH_AFTER: Duration = Duration::from_secs(60);
 /// Clock skew allowed on `exp` and `nbf`.
@@ -57,9 +66,21 @@ pub enum HostedAuth {
     /// `--hosted-allow-anyone-unsafe`: nobody is checked.
     Open,
     /// A gateway in front checks every caller (`--hosted-trust-gateway`).
+    /// No identity is known.
     TrustGateway,
+    /// A gateway in front checks every caller and signs an identity note
+    /// for each request (`--hosted-gateway-key`).
+    Gateway(GatewayConfig),
     /// quarkd checks an OIDC ID token on every request.
     Oidc(OidcConfig),
+}
+
+/// The gateway identity-note check: the gateway's public keys, and the
+/// file the gateway pushes this workspace's name into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayConfig {
+    pub jwks: quark_auth::Jwks,
+    pub identity_file: std::path::PathBuf,
 }
 
 /// The ID tokens the hosted listener accepts.
@@ -78,13 +99,38 @@ pub struct OidcConfig {
 
 impl HostedAuth {
     /// Builds the setting from the command line, refusing contradictions.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_args(
         trust_gateway: bool,
         issuer: Option<String>,
         audience: Vec<String>,
         header: Option<String>,
         emails: Vec<String>,
+        gateway_keys: Vec<String>,
+        identity_file: Option<std::path::PathBuf>,
     ) -> Result<Self> {
+        if !gateway_keys.is_empty() {
+            // The gateway-key settings alone turn the note check on; the
+            // trust flag may be set with them (the workspace entrypoint
+            // always passes it) and must never mean "trust without a
+            // check". Keys without the identity file stop the start. The
+            // file alone is a no-op: the entrypoint always passes it, and
+            // only keys turn the check on.
+            if identity_file.is_none() {
+                bail!("--hosted-gateway-key needs --hosted-gateway-identity-file: the gateway must push this workspace's name");
+            }
+            if issuer.is_some_and(|s| !s.trim().is_empty())
+                || !audience.is_empty()
+                || header.is_some()
+                || !emails.is_empty()
+            {
+                bail!("--hosted-gateway-key contradicts --hosted-oidc-*; pick one");
+            }
+            return Ok(Self::Gateway(GatewayConfig {
+                jwks: parse_gateway_keys(&gateway_keys)?,
+                identity_file: identity_file.unwrap(),
+            }));
+        }
         let issuer = issuer.map(|s| s.trim().trim_end_matches('/').to_owned());
         let audience: Vec<String> = audience
             .into_iter()
@@ -137,7 +183,9 @@ impl HostedAuth {
             }
         }
     }
+}
 
+impl HostedAuth {
     /// Checks nobody when `unsafe_open` (`--hosted-allow-anyone-unsafe`) is
     /// set and no other check was chosen: one that was stays in force.
     pub fn or_open(self, unsafe_open: bool) -> Self {
@@ -183,6 +231,17 @@ impl HostedAuth {
                 tracing::info!("hosted listener trusts the gateway in front to check callers");
                 router
             }
+            Self::Gateway(config) => {
+                tracing::info!("hosted listener checks the gateway's signed identity notes");
+                let checker = Arc::new(GatewayChecker {
+                    jwks: config.jwks.clone(),
+                    identity_file: config.identity_file.clone(),
+                });
+                router.layer(middleware::from_fn(move |req: Request, next: Next| {
+                    let checker = checker.clone();
+                    async move { check_gateway(req, next, &checker).await }
+                }))
+            }
             Self::Oidc(config) => {
                 tracing::info!(issuer = %config.issuer, header = %config.header, "hosted listener checks OIDC ID tokens");
                 let verifier = Arc::new(OidcVerifier::with_store(
@@ -199,6 +258,93 @@ impl HostedAuth {
             }
         }
     }
+}
+
+/// Parses `--hosted-gateway-key <kid>:<base64url x>` entries into a JWK set.
+/// Only Ed25519 public keys are accepted; a duplicate `kid` stops the start.
+fn parse_gateway_keys(entries: &[String]) -> Result<quark_auth::Jwks> {
+    use base64::Engine as _;
+    let mut seen = BTreeSet::new();
+    let mut keys = Vec::new();
+    // Errors name only the position in the list, never the entry: an entry
+    // pasted with the private key by mistake must not reach the log.
+    for (i, entry) in entries.iter().enumerate() {
+        let pos = i + 1;
+        let (kid, x) = entry.split_once(':').with_context(|| {
+            format!("--hosted-gateway-key entry {pos} must be <kid>:<base64url x>")
+        })?;
+        if kid.is_empty() || !kid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            bail!("--hosted-gateway-key entry {pos}: bad kid");
+        }
+        if !seen.insert(kid.to_owned()) {
+            bail!("--hosted-gateway-key entry {pos}: duplicate kid");
+        }
+        let _bytes: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(x)
+            .with_context(|| format!("--hosted-gateway-key entry {pos}: x is not base64url"))?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("--hosted-gateway-key entry {pos}: x is not 32 bytes"))?;
+        keys.push(quark_auth::Jwk {
+            kty: "OKP".into(),
+            crv: "Ed25519".into(),
+            alg: Some("EdDSA".into()),
+            use_: Some("sig".into()),
+            kid: kid.into(),
+            x: x.into(),
+        });
+    }
+    let jwks = quark_auth::Jwks { keys };
+    for (i, entry) in entries.iter().enumerate() {
+        let kid = entry.split_once(':').map(|(k, _)| k).unwrap_or("");
+        if !jwks.has_key(kid) {
+            bail!(
+                "--hosted-gateway-key entry {}: x is not an Ed25519 public key",
+                i + 1
+            );
+        }
+    }
+    Ok(jwks)
+}
+
+/// A workspace name as the gateway pushes it: `<id>` or `<id>#<name>`,
+/// 1–64 allowed characters on each side. The same pattern the pairing
+/// endpoint enforces when it writes the file.
+pub fn valid_workspace_name(name: &str) -> bool {
+    let mut parts = name.split('#');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    match parts.next() {
+        None => ok(first),
+        Some(second) => ok(first) && ok(second) && parts.next().is_none(),
+    }
+}
+
+/// An issuer a gateway note may name: https anywhere, or plain http on
+/// loopback (tests only). Anything else — `urn:quark:...` in particular,
+/// which is how a declared person is written — is refused.
+fn allowed_issuer(iss: &str) -> bool {
+    // Parse as a URL: the host is everything up to the first `/` (a port or
+    // an IPv6 bracket is part of it), so splitting on `:` would lose `[::1]`.
+    let Ok(url) = url::Url::parse(iss) else {
+        return false;
+    };
+    if url.scheme() == "https" {
+        return !url.host_str().unwrap_or("").is_empty();
+    }
+    if url.scheme() != "http" {
+        return false;
+    }
+    matches!(
+        url.host_str(),
+        Some("localhost") | Some("127.0.0.1") | Some("[::1]")
+    )
 }
 
 async fn check(mut req: Request, next: Next, verifier: &OidcVerifier) -> Response {
@@ -285,13 +431,119 @@ async fn check(mut req: Request, next: Next, verifier: &OidcVerifier) -> Respons
 }
 
 fn unauthorized(code: &str, message: &str) -> Response {
+    error_response(StatusCode::UNAUTHORIZED, code, message)
+}
+
+fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
     let body = ErrorBody {
         error: ErrorDetail {
             code: code.into(),
             message: message.into(),
         },
     };
-    (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response()
+    (status, axum::Json(body)).into_response()
+}
+
+/// Verifies gateway identity notes against the configured public keys,
+/// for the workspace named in the gateway-pushed identity file.
+struct GatewayChecker {
+    jwks: quark_auth::Jwks,
+    identity_file: std::path::PathBuf,
+}
+
+impl GatewayChecker {
+    fn workspace_name(&self) -> Result<String> {
+        let raw = std::fs::read_to_string(&self.identity_file).with_context(|| {
+            format!(
+                "reading gateway identity file {}",
+                self.identity_file.display()
+            )
+        })?;
+        let name = raw.trim();
+        if !valid_workspace_name(name) {
+            bail!(
+                "gateway identity file {} holds no valid workspace name",
+                self.identity_file.display()
+            );
+        }
+        Ok(name.into())
+    }
+
+    fn verify(&self, token: &str, audience: &str) -> Result<crate::person::Person> {
+        let verifier = quark_auth::Verifier {
+            issuer: String::new(),
+            audience: audience.into(),
+            kind: quark_auth::TokenKind::Gateway,
+            jwks: self.jwks.clone(),
+        };
+        let claims = verifier
+            .verify_gateway(token, time::OffsetDateTime::now_utc())
+            .context("gateway identity note rejected")?;
+        if !allowed_issuer(&claims.iss) {
+            bail!("gateway identity note names a non-https issuer");
+        }
+        crate::person::Person::from_gateway(&claims)
+            .context("gateway identity note names no person")
+    }
+}
+
+async fn check_gateway(mut req: Request, next: Next, checker: &GatewayChecker) -> Response {
+    // Health and tracker webhooks need no sign-in (see the OIDC check); a
+    // stray note on either is stripped, never trusted.
+    if (req.method() == axum::http::Method::GET && req.uri().path() == "/v1/health")
+        || (req.method() == axum::http::Method::POST
+            && req.uri().path().starts_with(crate::api::ISSUE_HOOK_PATH))
+    {
+        req.headers_mut().remove(GATEWAY_IDENTITY_HEADER);
+        return next.run(req).await;
+    }
+    let Ok(audience) = checker.workspace_name() else {
+        let mut resp = error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway_identity_not_configured",
+            "this workspace's name has not been pushed by the gateway yet; try again shortly",
+        );
+        resp.headers_mut()
+            .insert(GATEWAY_IDENTITY_NOT_CONFIGURED_HEADER, "1".parse().unwrap());
+        return resp;
+    };
+    let values: Vec<_> = req
+        .headers()
+        .get_all(GATEWAY_IDENTITY_HEADER)
+        .iter()
+        .collect();
+    if values.len() > 1 {
+        return unauthorized(
+            "gateway_identity_invalid",
+            "more than one gateway identity note was sent",
+        );
+    }
+    let Some(raw) = values.first().and_then(|v| v.to_str().ok()).map(str::trim) else {
+        return unauthorized(
+            "gateway_identity_missing",
+            "a signed gateway identity note is required",
+        );
+    };
+    if raw.is_empty() {
+        return unauthorized(
+            "gateway_identity_missing",
+            "a signed gateway identity note is required",
+        );
+    }
+    match checker.verify(raw, &audience) {
+        Ok(person) => {
+            req.headers_mut().remove(GATEWAY_IDENTITY_HEADER);
+            req.extensions_mut().insert(person);
+            next.run(req).await
+        }
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), path = %req.uri().path(), "rejected gateway identity note");
+            unauthorized(
+                "gateway_identity_invalid",
+                "the gateway identity note was not accepted",
+            )
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1277,6 +1529,12 @@ mod tests {
         }
     }
 
+    // The two log-capture tests install a thread-local default
+    // subscriber; serialize them so a capture never sees another
+    // test's subscriber installed first.
+    static LOG_CAPTURE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+
     #[tokio::test]
     async fn gate_claimed_text_and_tokens_never_reach_logs_or_rows() {
         use axum::http::StatusCode;
@@ -1286,6 +1544,12 @@ mod tests {
         let (verifier, store) = store_verifier(test_config(), rsa.1.clone()).await;
         let app = gate_app(verifier.clone());
         let buf = Arc::new(std::sync::Mutex::new(String::new()));
+        // Hold the capture lock only around the subscriber install and
+        // the requests it captures, never across the setup above.
+        let _log_lock = LOG_CAPTURE_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
         let _guard = tracing_subscriber::fmt()
             .with_writer(CaptureWriter(buf.clone()))
             .with_ansi(false)
@@ -1319,6 +1583,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         verifier.audit.wait_idle().await;
         drop(_guard);
+        drop(_log_lock);
         let logs = buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert!(!logs.contains(&bad), "bad token in logs: {logs}");
         assert!(!logs.contains(&good), "good token in logs: {logs}");
@@ -1388,11 +1653,11 @@ mod tests {
     fn settings_refuse_contradictions() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            HostedAuth::from_args(false, None, vec![], None, vec![]).unwrap(),
+            HostedAuth::from_args(false, None, vec![], None, vec![], vec![], None).unwrap(),
             HostedAuth::Paired
         );
         assert_eq!(
-            HostedAuth::from_args(true, None, vec![], None, vec![]).unwrap(),
+            HostedAuth::from_args(true, None, vec![], None, vec![], vec![], None).unwrap(),
             HostedAuth::TrustGateway
         );
         assert!(HostedAuth::from_args(
@@ -1400,7 +1665,9 @@ mod tests {
             Some("https://id.example".into()),
             s(&["a"]),
             None,
-            vec![]
+            vec![],
+            vec![],
+            None,
         )
         .is_err());
         assert!(HostedAuth::from_args(
@@ -1408,20 +1675,30 @@ mod tests {
             Some("https://id.example".into()),
             vec![],
             None,
-            vec![]
+            vec![],
+            vec![],
+            None,
         )
         .is_err());
-        assert!(HostedAuth::from_args(false, None, s(&["a"]), None, vec![]).is_err());
-        assert!(
-            HostedAuth::from_args(false, Some("id.example".into()), s(&["a"]), None, vec![])
-                .is_err()
-        );
+        assert!(HostedAuth::from_args(false, None, s(&["a"]), None, vec![], vec![], None).is_err());
+        assert!(HostedAuth::from_args(
+            false,
+            Some("id.example".into()),
+            s(&["a"]),
+            None,
+            vec![],
+            vec![],
+            None
+        )
+        .is_err());
         let HostedAuth::Oidc(c) = HostedAuth::from_args(
             false,
             Some("https://id.example/".into()),
             s(&["quark"]),
             Some("X-Forwarded-Id-Token".into()),
             s(&["Dana@Example.com"]),
+            vec![],
+            None,
         )
         .unwrap() else {
             panic!("expected oidc")
@@ -1429,5 +1706,612 @@ mod tests {
         assert_eq!(c.issuer, "https://id.example");
         assert_eq!(c.header, "x-forwarded-id-token");
         assert_eq!(c.emails, ["dana@example.com"]);
+    }
+
+    #[test]
+    fn gateway_settings_are_half_set_and_bad_keys_stop_the_start() {
+        let key = quark_auth::KeyPair::generate().unwrap();
+        let entry = format!("{}:{}", key.kid(), key.public().x);
+        let file = Some(std::path::PathBuf::from("/tmp/gateway-identity"));
+        // Keys with the trust flag still mean "check the note".
+        let HostedAuth::Gateway(_) = HostedAuth::from_args(
+            true,
+            None,
+            vec![],
+            None,
+            vec![],
+            vec![entry.clone()],
+            file.clone(),
+        )
+        .unwrap() else {
+            panic!("expected gateway");
+        };
+        assert!(HostedAuth::from_args(
+            false,
+            None,
+            vec![],
+            None,
+            vec![],
+            vec![entry.clone()],
+            None
+        )
+        .is_err());
+        // The identity file alone (as the entrypoint passes it) turns nothing on.
+        assert_eq!(
+            HostedAuth::from_args(true, None, vec![], None, vec![], vec![], file.clone()).unwrap(),
+            HostedAuth::TrustGateway
+        );
+        assert!(HostedAuth::from_args(
+            false,
+            None,
+            vec![],
+            None,
+            vec![],
+            vec![entry.clone(), entry.clone()],
+            file.clone()
+        )
+        .is_err());
+        assert!(HostedAuth::from_args(
+            false,
+            None,
+            vec![],
+            None,
+            vec![],
+            vec!["k:AAAA".into()],
+            file.clone()
+        )
+        .is_err());
+        assert!(HostedAuth::from_args(
+            false,
+            None,
+            vec![],
+            None,
+            vec![],
+            vec!["no-colon".into()],
+            file.clone()
+        )
+        .is_err());
+        // A private key pasted by mistake (<kid>.<seed>, no colon) must not
+        // reach the error: only the position is named, never the text.
+        // Test-only seed: base64url of bytes 0..31.
+        let err = HostedAuth::from_args(
+            false,
+            None,
+            vec![],
+            None,
+            vec![],
+            vec![
+                entry.clone(),
+                "k2.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),
+            ],
+            file,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("entry 2"), "msg: {msg}");
+        assert!(
+            !msg.contains("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"),
+            "msg leaks the seed: {msg}"
+        );
+        // No keys and no file: today's bare trust, unchanged.
+        assert_eq!(
+            HostedAuth::from_args(true, None, vec![], None, vec![], vec![], None).unwrap(),
+            HostedAuth::TrustGateway
+        );
+    }
+
+    fn gateway_checker(dir: &std::path::Path, name: &str) -> (GatewayChecker, quark_auth::Issuer) {
+        let key = quark_auth::KeyPair::generate().unwrap();
+        let file = dir.join("gateway-identity");
+        std::fs::write(&file, name).unwrap();
+        (
+            GatewayChecker {
+                jwks: quark_auth::Jwks::of(&[&key]),
+                identity_file: file,
+            },
+            quark_auth::Issuer::new("https://id.example", key),
+        )
+    }
+
+    async fn gateway_app(checker: GatewayChecker) -> axum::Router {
+        let checker = Arc::new(checker);
+        axum::Router::new()
+            .route(
+                "/v1/projects",
+                axum::routing::get(|req: axum::extract::Request| async move {
+                    let person = req.extensions().get::<crate::person::Person>();
+                    let header_seen = req.headers().contains_key(GATEWAY_IDENTITY_HEADER);
+                    match (person, header_seen) {
+                        (Some(p), false) => {
+                            format!("{}:{}:{}", p.issuer, p.subject, p.proof.as_str())
+                        }
+                        _ => "no-person-or-header-left".into(),
+                    }
+                }),
+            )
+            .route(
+                "/v1/health",
+                axum::routing::get(|req: axum::extract::Request| async move {
+                    if req.headers().contains_key(GATEWAY_IDENTITY_HEADER) {
+                        "header-left".to_string()
+                    } else {
+                        "ok".to_string()
+                    }
+                }),
+            )
+            .route(
+                "/v1/hooks/issues/{*rest}",
+                axum::routing::post(|req: axum::extract::Request| async move {
+                    if req.headers().contains_key(GATEWAY_IDENTITY_HEADER) {
+                        "header-left".to_string()
+                    } else {
+                        "ok".to_string()
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let checker = checker.clone();
+                    async move { check_gateway(req, next, &checker).await }
+                },
+            ))
+    }
+
+    #[tokio::test]
+    async fn gateway_note_puts_the_person_and_is_removed_before_the_api() {
+        use tower::ServiceExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (checker, issuer) = gateway_checker(dir.path(), "ws_1");
+        let app = gateway_app(checker).await;
+        let now = time::OffsetDateTime::now_utc();
+        let token = issuer
+            .gateway(
+                "sub_9",
+                "ws_1",
+                Some("Ada"),
+                Some("ada@example.com"),
+                Duration::from_secs(60),
+                now,
+            )
+            .unwrap();
+        let req = axum::http::Request::builder()
+            .uri("/v1/projects")
+            .header(GATEWAY_IDENTITY_HEADER, &token)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            String::from_utf8(
+                axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .into()
+            )
+            .unwrap(),
+            "https://id.example:sub_9:gateway"
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_refuses_missing_duplicate_wrong_and_expired_notes() {
+        use tower::ServiceExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (checker, issuer) = gateway_checker(dir.path(), "ws_1");
+        let app = gateway_app(checker).await;
+        let now = time::OffsetDateTime::now_utc();
+        let good = issuer
+            .gateway("sub_9", "ws_1", None, None, Duration::from_secs(60), now)
+            .unwrap();
+        let cases: Vec<axum::http::Request<axum::body::Body>> = vec![
+            // missing
+            axum::http::Request::builder()
+                .uri("/v1/projects")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+            // duplicate copies of a good note
+            axum::http::Request::builder()
+                .uri("/v1/projects")
+                .header(GATEWAY_IDENTITY_HEADER, &good)
+                .header(GATEWAY_IDENTITY_HEADER, &good)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+            // wrong workspace
+            axum::http::Request::builder()
+                .uri("/v1/projects")
+                .header(
+                    GATEWAY_IDENTITY_HEADER,
+                    issuer
+                        .gateway("sub_9", "ws_2", None, None, Duration::from_secs(60), now)
+                        .unwrap(),
+                )
+                .body(axum::body::Body::empty())
+                .unwrap(),
+            // expired (minted in the past)
+            axum::http::Request::builder()
+                .uri("/v1/projects")
+                .header(
+                    GATEWAY_IDENTITY_HEADER,
+                    issuer
+                        .gateway(
+                            "sub_9",
+                            "ws_1",
+                            None,
+                            None,
+                            Duration::from_secs(60),
+                            now - time::Duration::seconds(300),
+                        )
+                        .unwrap(),
+                )
+                .body(axum::body::Body::empty())
+                .unwrap(),
+            // a declared-person style issuer, signed with the *right* key:
+            // only the issuer check can refuse this one, not the signature
+            axum::http::Request::builder()
+                .uri("/v1/projects")
+                .header(
+                    GATEWAY_IDENTITY_HEADER,
+                    quark_auth::Issuer::new("urn:quark:instance:x", issuer.key().clone())
+                        .gateway("sub_9", "ws_1", None, None, Duration::from_secs(60), now)
+                        .unwrap(),
+                )
+                .body(axum::body::Body::empty())
+                .unwrap(),
+            // a note from a different key carrying the same kid: the
+            // verifier looks keys up by kid, so the signature must fail
+            // against the trusted key (seed 0x01 repeated, test only)
+            axum::http::Request::builder()
+                .uri("/v1/projects")
+                .header(
+                    GATEWAY_IDENTITY_HEADER,
+                    quark_auth::Issuer::new(
+                        "https://id.example",
+                        quark_auth::KeyPair::from_secret(&format!(
+                            "{}.AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+                            issuer.key().kid()
+                        ))
+                        .unwrap(),
+                    )
+                    .gateway("sub_9", "ws_1", None, None, Duration::from_secs(60), now)
+                    .unwrap(),
+                )
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        ];
+        for req in cases {
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_missing_empty_or_malformed_identity_file_is_a_503() {
+        use tower::ServiceExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let key = quark_auth::KeyPair::generate().unwrap();
+        let issuer = quark_auth::Issuer::new("https://id.example", key.clone());
+        let token = issuer
+            .gateway(
+                "sub_9",
+                "ws_1",
+                None,
+                None,
+                Duration::from_secs(60),
+                time::OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        for contents in [None, Some(""), Some("  "), Some("bad name!"), Some("a#b#c")] {
+            let file = dir.path().join("gateway-identity");
+            match contents {
+                Some(c) => std::fs::write(&file, c).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&file);
+                }
+            }
+            let checker = GatewayChecker {
+                jwks: quark_auth::Jwks::of(&[&key]),
+                identity_file: file,
+            };
+            let app = gateway_app(checker).await;
+            let req = axum::http::Request::builder()
+                .uri("/v1/projects")
+                .header(GATEWAY_IDENTITY_HEADER, &token)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.oneshot(req).await.unwrap().status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "contents {contents:?}"
+            );
+        }
+    }
+
+    // Log capture: neither an accepted nor a refused note may put the
+    // note, its signature, or a key into the log.
+    #[derive(Clone)]
+    struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn gateway_note_never_reaches_the_log() {
+        let _log_lock = LOG_CAPTURE_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .blocking_lock();
+        use tower::ServiceExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (checker, issuer) = gateway_checker(dir.path(), "ws_1");
+        let app = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(gateway_app(checker));
+        let now = time::OffsetDateTime::now_utc();
+        let good = issuer
+            .gateway(
+                "sub_9",
+                "ws_1",
+                Some("Ada"),
+                Some("ada@example.com"),
+                Duration::from_secs(60),
+                now,
+            )
+            .unwrap();
+        let mut tampered = good.clone();
+        let pos = tampered.len() - 2;
+        tampered.replace_range(
+            pos..pos + 1,
+            if tampered.as_bytes()[pos] == b'A' {
+                "B"
+            } else {
+                "A"
+            },
+        );
+        let key_x = issuer.key().public().x.clone();
+        let run = |token: &str| -> (axum::http::StatusCode, String) {
+            use tracing_subscriber::layer::SubscriberExt as _;
+            let buf = LogBuf(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+            let layer = tracing_subscriber::fmt::layer()
+                .with_writer(buf.clone())
+                .with_ansi(false);
+            let subscriber = tracing_subscriber::registry().with(layer);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let status = tracing::subscriber::with_default(subscriber, || {
+                rt.block_on(async {
+                    let req = axum::http::Request::builder()
+                        .uri("/v1/projects")
+                        .header(GATEWAY_IDENTITY_HEADER, token)
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                    app.clone().oneshot(req).await.unwrap().status()
+                })
+            });
+            let logged = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+            (status, logged)
+        };
+        let (status, logs) = run(&good);
+        assert_eq!(status, StatusCode::OK);
+        for secret in [&good, &key_x] {
+            assert!(
+                !logs.contains(secret.as_str()),
+                "accepted note leaked into the log:\n{logs}"
+            );
+        }
+        let (status, logs) = run(&tampered);
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            logs.contains("rejected gateway identity note"),
+            "logs:\n{logs}"
+        );
+        for secret in [&tampered, &good, &key_x] {
+            assert!(
+                !logs.contains(secret.as_str()),
+                "refused note leaked into the log:\n{logs}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_health_needs_no_note() {
+        use tower::ServiceExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (checker, _) = gateway_checker(dir.path(), "ws_1");
+        let app = gateway_app(checker).await;
+        let req = axum::http::Request::builder()
+            .uri("/v1/health")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn gateway_not_yet_valid_note_is_refused() {
+        use tower::ServiceExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (checker, issuer) = gateway_checker(dir.path(), "ws_1");
+        let app = gateway_app(checker).await;
+        let now = time::OffsetDateTime::now_utc();
+        let token = issuer
+            .gateway(
+                "sub_9",
+                "ws_1",
+                None,
+                None,
+                Duration::from_secs(60),
+                now + time::Duration::seconds(300),
+            )
+            .unwrap();
+        let req = axum::http::Request::builder()
+            .uri("/v1/projects")
+            .header(GATEWAY_IDENTITY_HEADER, &token)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_rotation_two_keys_then_old_removed() {
+        use tower::ServiceExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let old_key = quark_auth::KeyPair::generate().unwrap();
+        let new_key = quark_auth::KeyPair::generate().unwrap();
+        let file = dir.path().join("gateway-identity");
+        std::fs::write(&file, "ws_1").unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        let old_issuer = quark_auth::Issuer::new("https://id.example", old_key.clone());
+        let new_issuer = quark_auth::Issuer::new("https://id.example", new_key.clone());
+        // Both keys valid at once: notes from either pass.
+        for (jwks, label) in [(quark_auth::Jwks::of(&[&old_key, &new_key]), "both keys")] {
+            let app = gateway_app(GatewayChecker {
+                jwks,
+                identity_file: file.clone(),
+            })
+            .await;
+            for issuer in [&old_issuer, &new_issuer] {
+                let req = axum::http::Request::builder()
+                    .uri("/v1/projects")
+                    .header(
+                        GATEWAY_IDENTITY_HEADER,
+                        issuer
+                            .gateway("sub_9", "ws_1", None, None, Duration::from_secs(60), now)
+                            .unwrap(),
+                    )
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                assert_eq!(
+                    app.clone().oneshot(req).await.unwrap().status(),
+                    StatusCode::OK,
+                    "{label}"
+                );
+            }
+        }
+        // Old key removed: its notes now fail, the new key's still pass.
+        let app = gateway_app(GatewayChecker {
+            jwks: quark_auth::Jwks::of(&[&new_key]),
+            identity_file: file,
+        })
+        .await;
+        for (issuer, want) in [
+            (&old_issuer, StatusCode::UNAUTHORIZED),
+            (&new_issuer, StatusCode::OK),
+        ] {
+            let req = axum::http::Request::builder()
+                .uri("/v1/projects")
+                .header(
+                    GATEWAY_IDENTITY_HEADER,
+                    issuer
+                        .gateway("sub_9", "ws_1", None, None, Duration::from_secs(60), now)
+                        .unwrap(),
+                )
+                .body(axum::body::Body::empty())
+                .unwrap();
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), want);
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_health_and_hooks_strip_a_stray_note() {
+        use tower::ServiceExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (checker, issuer) = gateway_checker(dir.path(), "ws_1");
+        let app = gateway_app(checker).await;
+        let token = issuer
+            .gateway(
+                "sub_9",
+                "ws_1",
+                None,
+                None,
+                Duration::from_secs(60),
+                time::OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        for (method, uri) in [
+            (axum::http::Method::GET, "/v1/health"),
+            (axum::http::Method::POST, "/v1/hooks/issues/x"),
+        ] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(GATEWAY_IDENTITY_HEADER, &token)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{uri}");
+            assert_eq!(
+                String::from_utf8(
+                    axum::body::to_bytes(res.into_body(), usize::MAX)
+                        .await
+                        .unwrap()
+                        .into()
+                )
+                .unwrap(),
+                "ok",
+                "{uri}: stray note must be gone before the handler"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_missing_identity_file_marks_the_503_for_the_gateway() {
+        use tower::ServiceExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let key = quark_auth::KeyPair::generate().unwrap();
+        let checker = GatewayChecker {
+            jwks: quark_auth::Jwks::of(&[&key]),
+            identity_file: dir.path().join("absent"),
+        };
+        let app = gateway_app(checker).await;
+        let req = axum::http::Request::builder()
+            .uri("/v1/projects")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            res.headers().get(GATEWAY_IDENTITY_NOT_CONFIGURED_HEADER),
+            Some(&"1".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn workspace_name_pattern_matches_the_pairing_endpoint() {
+        assert!(valid_workspace_name("ws_1"));
+        assert!(valid_workspace_name("ws_1#extra"));
+        assert!(!valid_workspace_name(""));
+        assert!(!valid_workspace_name("a#b#c"));
+        assert!(!valid_workspace_name("has space"));
+        assert!(!valid_workspace_name("#x"));
+        assert!(allowed_issuer("https://id.example"));
+        assert!(allowed_issuer("http://127.0.0.1:8080"));
+        assert!(allowed_issuer("http://[::1]:8080"));
+        assert!(allowed_issuer("http://[::1]/"));
+        assert!(allowed_issuer("http://localhost:8443/path"));
+        assert!(!allowed_issuer("urn:quark:instance:x"));
+        assert!(!allowed_issuer("http://id.example"));
+        assert!(!allowed_issuer("http://127.0.0.2"));
+        assert!(!allowed_issuer("https://"));
     }
 }

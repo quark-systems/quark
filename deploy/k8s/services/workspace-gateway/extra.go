@@ -107,6 +107,7 @@ func (g *gateway) provisionExtra(owner, x *workspace) {
 		if who := githubLogin(owner); who != "" {
 			_ = g.prov.HostLabel(ctx, x.Ref, who+"@"+x.Name, who)
 		}
+		g.pushGatewayIdentity(ctx, x)
 	}
 	e.WorkerPod, e.Node = g.prov.Assignment(ctx, x.Ref)
 	detail := "" // the record's detail is shown to the user: the error, not the request log's persona
@@ -143,6 +144,7 @@ func (g *gateway) deleteExtra(w http.ResponseWriter, r *http.Request, email stri
 		return
 	}
 	e := requestLog{User: x.User, Email: email, Action: "delete-extra", Result: "ok", Ref: x.Ref, Detail: x.Persona}
+	g.forgetIdentity(x)
 	if err := g.prov.Delete(ctx, x.Ref); err != nil {
 		slog.Error("delete extra actor", "user", x.User, "name", name, "err", err)
 		e.Result, e.Detail = "failed", err.Error()

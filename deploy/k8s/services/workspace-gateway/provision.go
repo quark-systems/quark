@@ -48,6 +48,9 @@ type provisioner interface {
 	HostLabel(ctx context.Context, ref actorRef, label, github string) error
 	// AuthorizedKeys atomically replaces ~/.ssh/authorized_keys in the workspace via workspace-pairing.
 	AuthorizedKeys(ctx context.Context, ref actorRef, keys []string) error
+	// GatewayIdentity writes this workspace's name (gatewayIdentityName) to its identity file via workspace-pairing,
+	// so quarkd knows which audience its gateway identity notes must name.
+	GatewayIdentity(ctx context.Context, ref actorRef, name string) error
 	Assignment(ctx context.Context, ref actorRef) (pod, node string)
 	// Delete removes the actor and its egress policy (an extra workspace, extra.go); gone already is fine.
 	Delete(ctx context.Context, ref actorRef) error
@@ -795,6 +798,16 @@ func (p *ateProvisioner) HostLabel(ctx context.Context, ref actorRef, label, git
 	return p.post(ctx, ref, "/host-label", body)
 }
 
+func (p *ateProvisioner) GatewayIdentity(ctx context.Context, ref actorRef, name string) error {
+	body, _ := json.Marshal(map[string]string{"workspace": name})
+	err := p.post(ctx, ref, "/gateway-identity", body)
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) && statusErr.status == http.StatusNotFound {
+		return errGatewayIdentityUnsupported
+	}
+	return err
+}
+
 func (p *ateProvisioner) AuthorizedKeys(ctx context.Context, ref actorRef, keys []string) error {
 	if keys == nil {
 		keys = []string{}
@@ -809,6 +822,16 @@ func (p *ateProvisioner) post(ctx context.Context, ref actorRef, path string, bo
 	for i := 0; i < 3; i++ {
 		if err = p.postOnce(ctx, ref, path, body); err == nil {
 			return nil
+		}
+		// Only the gateway identity push is helped by stopping on a 404
+		// (an image without the endpoint): the other pairing endpoints
+		// keep their cold-boot retries.
+		var se *httpStatusError
+		if path == "/gateway-identity" && errors.As(err, &se) && se.status == http.StatusNotFound {
+			return err
+		}
+		if i == 2 {
+			break
 		}
 		select {
 		case <-ctx.Done():
@@ -831,7 +854,23 @@ func (p *ateProvisioner) postOnce(ctx context.Context, ref actorRef, path string
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("workspace endpoint %s: HTTP %d", path, resp.StatusCode)
+		return &httpStatusError{path: path, status: resp.StatusCode}
 	}
 	return nil
 }
+
+// httpStatusError is a non-204 answer from a workspace endpoint. Callers that can live without the endpoint
+// (the gateway identity push, on an image that predates it) match on the status.
+type httpStatusError struct {
+	path   string
+	status int
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("workspace endpoint %s: HTTP %d", e.path, e.status)
+}
+
+// errGatewayIdentityUnsupported is a 404 from /gateway-identity: the workspace image predates the endpoint
+// and its quarkd has no gateway keys, so there is no name to push. Signing is on, but the workspace still
+// works under --hosted-trust-gateway; blocking it would break the gateway-first rollout.
+var errGatewayIdentityUnsupported = errors.New("workspace image has no /gateway-identity endpoint")

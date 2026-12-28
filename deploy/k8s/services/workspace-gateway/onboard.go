@@ -657,6 +657,7 @@ func (g *gateway) provision(email string, ws *workspace) {
 	e.WorkerPod, e.Node = g.prov.Assignment(ctx, ws.Ref)
 	if err == nil {
 		g.pushHostLabel(ctx, ws, e.Node)
+		g.pushGatewayIdentity(ctx, ws)
 	}
 	if err := g.reg.SetStatus(ctx, ws.User, e.Result, e.Detail); err != nil {
 		slog.Error("set status", "user", ws.User, "err", err)

@@ -794,6 +794,42 @@ mod tests {
         assert_eq!(rows[0].actor_device_id.as_deref(), Some("dev_1"));
     }
     #[test]
+    fn gateway_proven_persons_are_written_like_any_other_proven_person() {
+        let store = Store::open_in_memory().unwrap();
+        let gateway = Person {
+            issuer: "https://id.example".into(),
+            subject: "sub_9".into(),
+            name: Some("Ada".into()),
+            email: Some("ada@example.com".into()),
+            proof: crate::person::Proof::Gateway,
+        };
+        assert!(gateway.is_proven());
+        let mut entry = AuditEntry::new("secret.create", "project_secret", "sec_1")
+            .by_person(gateway.clone(), None);
+        entry = entry.asked_by(gateway);
+        store.record_audit(&entry).unwrap();
+        let rows = store.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows[0].actor_kind, "person");
+        assert_eq!(rows[0].issuer.as_deref(), Some("https://id.example"));
+        assert_eq!(rows[0].subject.as_deref(), Some("sub_9"));
+        assert_eq!(rows[0].name.as_deref(), Some("Ada"));
+        assert_eq!(rows[0].email.as_deref(), Some("ada@example.com"));
+        assert_eq!(rows[0].proof.as_deref(), Some("gateway"));
+        assert_eq!(
+            rows[0].accountable_issuer.as_deref(),
+            Some("https://id.example")
+        );
+        assert_eq!(rows[0].accountable_subject.as_deref(), Some("sub_9"));
+        assert_eq!(rows[0].accountable_name.as_deref(), Some("Ada"));
+        assert_eq!(
+            rows[0].accountable_email.as_deref(),
+            Some("ada@example.com")
+        );
+        assert_eq!(rows[0].accountable_proof.as_deref(), Some("gateway"));
+        assert_eq!(rows[0].accountable_source, "asked");
+    }
+
+    #[test]
     fn rows_written_by_a_rolled_back_binary_are_reconciled_on_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("quark.db");

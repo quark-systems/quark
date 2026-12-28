@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"log/slog"
@@ -22,32 +23,36 @@ type actorRef struct{ atespace, name string }
 func normalizeEmail(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 
 type gateway struct {
-	emailHeader  string // set by oauth2-proxy; NetworkPolicy admits only oauth2-proxy pods
-	reg          registry
-	prov         provisioner
-	actorPort    int
-	proxy        *httputil.ReverseProxy
-	github       *githubConnect  // nil: GitHub onboarding is disabled
-	admin        *adminSource    // nil: no /quark8s/admin
-	resources    *resourceSource // nil: no Prometheus, /quark8s/admin/resources says so
-	bob          apiKeyStore     // nil: no Bob API key form (bob.go)
-	kiro         apiKeyStore     // nil: no Kiro API key form (kiro.go)
-	sshMode      sshMode         // SSH_ACCESS (ssh_policy.go); "" is disabled
-	sshHost      string          // what SSH clients connect to, for the settings page
-	sshPort      string
-	sshPolicy    sshPolicyStore
-	sshKeys      sshKeyStore      // nil: no SSH authorized_keys form (ssh_keys.go)
-	fetchGHKeys  githubKeyFetcher // fetches /users/<login>/keys when GitHub auto-pull is enabled
-	actorRunning func(context.Context, actorRef) (bool, error)
-	appHost      string        // APP_WORKSPACE_HOST: where the Quark apps reach the workspace; "": no app pairing
-	personas     *personaSet   // what an admin may pick when creating a workspace (persona.go)
-	teams        teams         // SSO group -> persona for new workspaces (persona.go); none: personas.def
-	groupsHeader string        // set by oauth2-proxy, like emailHeader
-	admins       adminGroups   // SSO groups of the admins (persona.go)
-	multi        adminGroups   // MULTI_WORKSPACE_GROUPS: may have extra workspaces without being an admin (persona.go)
-	idle         *idleConfig   // nil: idle suspend off (IDLE_TIMEOUT=0), no settings section
-	waker        actorWaker    // nil: proxy without checking the actor's state first (waking.go)
-	idToken      *idTokenCheck // nil: don't verify oauth2-proxy's ID token (idtoken.go)
+	emailHeader            string // set by oauth2-proxy; NetworkPolicy admits only oauth2-proxy pods
+	reg                    registry
+	prov                   provisioner
+	actorPort              int
+	proxy                  *httputil.ReverseProxy
+	github                 *githubConnect  // nil: GitHub onboarding is disabled
+	admin                  *adminSource    // nil: no /quark8s/admin
+	resources              *resourceSource // nil: no Prometheus, /quark8s/admin/resources says so
+	bob                    apiKeyStore     // nil: no Bob API key form (bob.go)
+	kiro                   apiKeyStore     // nil: no Kiro API key form (kiro.go)
+	sshMode                sshMode         // SSH_ACCESS (ssh_policy.go); "" is disabled
+	sshHost                string          // what SSH clients connect to, for the settings page
+	sshPort                string
+	sshPolicy              sshPolicyStore
+	sshKeys                sshKeyStore      // nil: no SSH authorized_keys form (ssh_keys.go)
+	fetchGHKeys            githubKeyFetcher // fetches /users/<login>/keys when GitHub auto-pull is enabled
+	actorRunning           func(context.Context, actorRef) (bool, error)
+	appHost                string                       // APP_WORKSPACE_HOST: where the Quark apps reach the workspace; "": no app pairing
+	personas               *personaSet                  // what an admin may pick when creating a workspace (persona.go)
+	teams                  teams                        // SSO group -> persona for new workspaces (persona.go); none: personas.def
+	groupsHeader           string                       // set by oauth2-proxy, like emailHeader
+	admins                 adminGroups                  // SSO groups of the admins (persona.go)
+	multi                  adminGroups                  // MULTI_WORKSPACE_GROUPS: may have extra workspaces without being an admin (persona.go)
+	idle                   *idleConfig                  // nil: idle suspend off (IDLE_TIMEOUT=0), no settings section
+	waker                  actorWaker                   // nil: proxy without checking the actor's state first (waking.go)
+	idToken                *idTokenCheck                // nil: don't verify oauth2-proxy's ID token (idtoken.go)
+	identity               *gatewayIdentitySigner       // nil: sign no identity notes (key unset, or ID_TOKEN_ENFORCE off)
+	identitySeen           map[string]identitySeenEntry // gatewayIdentityName -> last push outcome for this replica (identity.go)
+	now                    func() time.Time
+	identityUnsupportedTTL time.Duration // how long a 404 (pre-endpoint image) is remembered before re-pushing
 	// The settings page's Version column (workspaces.go): the running actor's template name, and the directory of the
 	// template-<persona>.yaml files that say what each persona pins now. nil, "": no versions.
 	liveTemplate func(context.Context, actorRef) (string, error)
@@ -79,15 +84,18 @@ const readyTTL = 10 * time.Second
 
 func newGateway(emailHeader string, reg registry, prov provisioner, actorPort int, d *routerDialer) *gateway {
 	g := &gateway{emailHeader: emailHeader, groupsHeader: "X-Forwarded-Groups", reg: reg, prov: prov, actorPort: actorPort, ready: map[string]cachedWorkspace{},
-		labels:       map[string]string{},
-		sshRefreshed: map[string]time.Time{},
-		ssoNoted:     map[string]time.Time{},
-		running:      map[actorRef]time.Time{},
-		wakes:        map[actorRef]wake{},
-		admins:       parseAdminGroups(defaultAdminGroups),
-		multi:        parseAdminGroups(defaultMultiWorkspaceGroups),
-		updateDrain:  defaultUpdateDrain,
-		personas:     &personaSet{names: []string{defaultPersona}, def: defaultPersona}}
+		labels:                 map[string]string{},
+		now:                    time.Now,
+		identityUnsupportedTTL: identityUnsupportedTTLDefault,
+		identitySeen:           map[string]identitySeenEntry{},
+		sshRefreshed:           map[string]time.Time{},
+		ssoNoted:               map[string]time.Time{},
+		running:                map[actorRef]time.Time{},
+		wakes:                  map[actorRef]wake{},
+		admins:                 parseAdminGroups(defaultAdminGroups),
+		multi:                  parseAdminGroups(defaultMultiWorkspaceGroups),
+		updateDrain:            defaultUpdateDrain,
+		personas:               &personaSet{names: []string{defaultPersona}, def: defaultPersona}}
 	g.proxy = &httputil.ReverseProxy{
 		// The URL host is only the pool key DialContext decodes; the client's Host header goes through unchanged.
 		Rewrite: func(r *httputil.ProxyRequest) {
@@ -97,6 +105,20 @@ func newGateway(emailHeader string, reg registry, prov provisioner, actorPort in
 			r.Out.Host = r.In.Host
 			r.SetXForwarded()
 			stripForwarded(r.Out.Header)
+			// The note is made here, on the outbound request, after every client copy is gone: the verified
+			// person and the workspace name travel in the request context, never in a client header.
+			stripIdentityHeaders(r.Out.Header)
+			if g.identity != nil {
+				if person, ok := r.In.Context().Value(verifiedPersonKey{}).(verifiedToken); ok {
+					if name, ok := r.In.Context().Value(identityNameKey{}).(string); ok && name != "" {
+						if note, err := g.identity.issue(person, name); err == nil {
+							r.Out.Header.Set(gatewayIdentityHeader, note)
+						} else {
+							slog.Warn("gateway identity note", "kid", g.identity.kid, "err", "issue-failed")
+						}
+					}
+				}
+			}
 		},
 		Transport: &http.Transport{
 			DialContext:         d.DialContext,
@@ -105,6 +127,16 @@ func newGateway(emailHeader string, reg registry, prov provisioner, actorPort in
 		},
 		// A bare 5xx (the router timing out a held request) would show the browser a blank error page.
 		ModifyResponse: func(resp *http.Response) error {
+			// quarkd says, by header alone, that the name was never pushed
+			// (file lost, or never written): forget the confirmation so the
+			// next request pushes again instead of answering 503 forever.
+			if resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get(gatewayIdentityNotConfiguredHeader) != "" {
+				if name, ok := resp.Request.Context().Value(identityNameKey{}).(string); ok && name != "" {
+					g.mu.Lock()
+					delete(g.identitySeen, name)
+					g.mu.Unlock()
+				}
+			}
 			bare := resp.ContentLength == 0 || (resp.ContentLength < 0 && resp.Header.Get("Content-Type") == "")
 			if resp.StatusCode >= 502 && resp.StatusCode <= 504 && bare && wantsPage(resp.Request) {
 				return &bareUpstream{code: resp.StatusCode}
@@ -124,6 +156,8 @@ func newGateway(emailHeader string, reg registry, prov provisioner, actorPort in
 }
 
 type actorKey struct{}
+type verifiedPersonKey struct{}
+type identityNameKey struct{}
 
 // stripForwarded keeps oauth2-proxy credentials and routing headers away from the actor, which
 // runs code we don't trust with the user's OIDC ID token. oauth2-proxy sets `Authorization: Bearer <id_token>` on every
@@ -163,9 +197,13 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if g.idToken != nil { // shadow mode (ID_TOKEN_ENFORCE=false) always allows
-		if ok, problem := g.idToken.allow(r, email, r.Header.Values(g.groupsHeader)); !ok {
+		var person verifiedToken
+		if ok, problem, verified := g.idToken.allow(r, email, r.Header.Values(g.groupsHeader)); !ok {
 			rejectIDToken(w, r, problem)
 			return
+		} else if problem == "" {
+			person = verified
+			r = r.WithContext(context.WithValue(r.Context(), verifiedPersonKey{}, person))
 		}
 	}
 	if to := legacyRedirect(r.URL.Path); to != "" {
@@ -240,9 +278,21 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		ws = x
 	}
+	r = r.WithContext(context.WithValue(r.Context(), identityNameKey{}, gatewayIdentityName(ws)))
+	// Wake first: a suspended workspace gets the quick not-ready page and its resume starts, instead of
+	// the identity push waiting through the cold boot. Only a running workspace needs its name pushed,
+	// synchronously when this replica has not confirmed it yet; a failed push holds the request.
+	// When signing is off, nothing is pushed and nothing is waited for.
 	if ok, wk := g.awake(r.Context(), ws.Ref); !ok {
 		notReady(w, r, wk)
 		return
+	}
+	if g.identity != nil {
+		if err := g.confirmIdentity(r.Context(), ws); err != nil {
+			// confirmIdentity already logged this push; do not log it twice.
+			notReady(w, r, wake{started: time.Now(), err: err})
+			return
+		}
 	}
 	r = r.WithContext(context.WithValue(r.Context(), actorKey{}, ws.Ref))
 	g.proxy.ServeHTTP(w, r)
@@ -263,6 +313,86 @@ func legacyRedirect(requestPath string) string {
 		return githubPath
 	}
 	return ""
+}
+
+const identityUnsupportedTTLDefault = time.Minute
+
+// identitySeenEntry is what this replica remembers about one workspace's name push.
+// unsupportedUntil zero means a successful push; otherwise a 404 (an image
+// without the endpoint) remembered until then, so a later image on the SAME
+// actor ref is re-checked instead of locked out forever.
+type identitySeenEntry struct {
+	ref              actorRef
+	unsupportedUntil time.Time
+}
+
+func (g *gateway) rememberIdentity(name string, ref actorRef, unsupported bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	e := identitySeenEntry{ref: ref}
+	if unsupported {
+		e.unsupportedUntil = g.now().Add(g.identityUnsupportedTTL)
+	}
+	g.identitySeen[name] = e
+}
+
+// confirmIdentity pushes ws's name to the workspace when this replica has not confirmed it for this actor yet
+// (keyed by the workspace, extra name included, and by actor ref). A 404 is remembered only briefly, and a
+// failed push is not remembered at all: the next request tries again. Callers hold the request on error.
+func (g *gateway) confirmIdentity(ctx context.Context, ws *workspace) error {
+	name := gatewayIdentityName(ws)
+	g.mu.Lock()
+	seen, ok := g.identitySeen[name]
+	g.mu.Unlock()
+	if ok && seen.ref == ws.Ref && (seen.unsupportedUntil.IsZero() || g.now().Before(seen.unsupportedUntil)) {
+		return nil
+	}
+	if err := g.prov.GatewayIdentity(ctx, ws.Ref, name); err != nil {
+		if errors.Is(err, errGatewayIdentityUnsupported) {
+			g.rememberIdentity(name, ws.Ref, true)
+			return nil
+		}
+		slog.Warn("gateway identity push", "status", pushStatus(err))
+		return err
+	}
+	g.rememberIdentity(name, ws.Ref, false)
+	return nil
+}
+
+// pushGatewayIdentity pushes ws's name once, best effort, and forgets any earlier confirmation, so the next
+// request re-pushes. Used after provision, restore and migration, before the workspace is marked ready.
+// With signing off nothing is pushed: no note will ever need the name.
+func (g *gateway) pushGatewayIdentity(ctx context.Context, ws *workspace) {
+	if g.identity == nil {
+		return
+	}
+	g.forgetIdentity(ws)
+	if err := g.prov.GatewayIdentity(ctx, ws.Ref, gatewayIdentityName(ws)); err != nil {
+		if errors.Is(err, errGatewayIdentityUnsupported) {
+			g.rememberIdentity(gatewayIdentityName(ws), ws.Ref, true)
+			return
+		}
+		slog.Warn("gateway identity push", "status", pushStatus(err))
+		return
+	}
+	g.rememberIdentity(gatewayIdentityName(ws), ws.Ref, false)
+}
+
+// pushStatus is the only part of a push error a log may carry: the HTTP
+// status, or a fixed word for the other failure kinds.
+func pushStatus(err error) string {
+	var se *httpStatusError
+	if errors.As(err, &se) {
+		return fmt.Sprintf("HTTP %d", se.status)
+	}
+	return "unreachable"
+}
+
+// forgetIdentity drops this replica's memory that ws's name was pushed, so the next request re-pushes it.
+func (g *gateway) forgetIdentity(ws *workspace) {
+	g.mu.Lock()
+	delete(g.identitySeen, gatewayIdentityName(ws))
+	g.mu.Unlock()
 }
 
 // readyWorkspace returns email's workspace once it is ready (cached for readyTTL) or updating (not cached); nil otherwise.

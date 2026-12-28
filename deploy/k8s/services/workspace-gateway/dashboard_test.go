@@ -251,6 +251,29 @@ func dashboardFixture(t *testing.T) (*gateway, *memRegistry, *fakeUpgrader) {
 	return g, reg, up
 }
 
+// After runUpdate the same actor ref must be pushed again: Upgrade
+// repoints the same actor at a new template, so a confirmation (or a
+// remembered 404) from the old image must not suppress the next push.
+func TestRunUpdateForgetsIdentityConfirmation(t *testing.T) {
+	g, reg, _ := dashboardFixture(t)
+	owner, _ := reg.Lookup(context.Background(), "jane@example.org")
+	prov := g.prov.(*fakeProv)
+	g.rememberIdentity(gatewayIdentityName(owner), owner.Ref, false)
+	if len(g.identitySeen) != 1 {
+		t.Fatalf("setup: %v", g.identitySeen)
+	}
+	g.runUpdate(owner, owner, "base", "workspace-base-v26 -> workspace-base-v27")
+	if _, ok := g.identitySeen[gatewayIdentityName(owner)]; ok {
+		t.Fatal("runUpdate must forget the identity confirmation")
+	}
+	if err := g.confirmIdentity(context.Background(), owner); err != nil {
+		t.Fatal(err)
+	}
+	if len(prov.identities) != 1 || prov.identities[0] != "u-jane workspace jane" {
+		t.Fatalf("pushes = %v, want one for the same actor ref after the update", prov.identities)
+	}
+}
+
 func TestDashboard(t *testing.T) {
 	g, _, _ := dashboardFixture(t)
 

@@ -125,6 +125,11 @@ impl Jwks {
         }
     }
 
+    /// Whether `kid` names a usable Ed25519 signing key in this set.
+    pub fn has_key(&self, kid: &str) -> bool {
+        self.find(kid).is_some()
+    }
+
     pub(crate) fn find(&self, kid: &str) -> Option<VerifyingKey> {
         self.keys
             .iter()

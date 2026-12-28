@@ -705,6 +705,8 @@ async fn hosted_listener_requires_a_valid_id_token_when_an_issuer_is_set() {
         vec!["quark-proxy".into()],
         None,
         vec!["dana@example.com".into()],
+        vec![],
+        None,
     )
     .unwrap();
     // The API echoes whether the token header got through.
