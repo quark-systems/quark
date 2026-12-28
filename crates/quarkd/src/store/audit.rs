@@ -273,6 +273,54 @@ impl AuditEntry {
     }
 }
 
+/// Copies any `secret_audit` rows not yet in `audit_log`. Migration
+/// 0093 backfills the rows present at upgrade time, but a rollback to
+/// the schema-92 binary writes `secret_audit` again (the migration is
+/// additive, so that binary still opens the database), and re-upgrade
+/// would skip the one-time backfill. Running this on every open makes
+/// the re-upgrade pick up the rollback rows too. The `backfill-<id>`
+/// id marks what the migration already copied.
+pub(super) fn reconcile_legacy_secret_audit(conn: &mut rusqlite::Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO audit_log \
+         (format_version, id, ts, project_id, action, result, target_kind, target_id, \
+          actor_kind, actor_issuer, actor_subject, actor_name, actor_email, actor_proof, \
+          actor_device_id, actor_id, \
+          accountable_issuer, accountable_subject, accountable_name, accountable_email, \
+          accountable_proof, accountable_source) \
+         SELECT 1, printf('backfill-%d', s.id), s.ts, s.project_id, \
+             CASE s.kind WHEN 'project_secret' THEN 'secret' \
+                         WHEN 'project_credential' THEN 'credential' ELSE s.kind END \
+             || '.' || CASE s.action WHEN 'created' THEN 'create' \
+                                     WHEN 'replaced' THEN 'replace' \
+                                     WHEN 'changed' THEN 'change' \
+                                     WHEN 'hosts_changed' THEN 'change_hosts' \
+                                     WHEN 'set' THEN 'set' \
+                                     WHEN 'deleted' THEN 'delete' \
+                                     WHEN 'delete_failed' THEN 'delete' \
+                                     WHEN 'delete_requested' THEN 'delete' \
+                                     ELSE s.action END, \
+             CASE s.action WHEN 'delete_failed' THEN 'failed' \
+                           WHEN 'delete_requested' THEN 'requested' ELSE 'done' END, \
+             s.kind, s.secret_name, \
+             CASE WHEN s.person_known = 1 THEN 'person' \
+                  WHEN s.provenance_kind = 'device' THEN 'device' ELSE 'unknown' END, \
+             CASE WHEN s.person_known = 1 THEN s.issuer END, \
+             CASE WHEN s.person_known = 1 THEN s.subject END, \
+             CASE WHEN s.person_known = 1 THEN s.name END, \
+             CASE WHEN s.person_known = 1 THEN s.email END, \
+             CASE WHEN s.person_known = 1 THEN s.proof END, \
+             CASE WHEN s.provenance_kind = 'device' THEN s.provenance_id END, \
+             NULL, NULL, NULL, NULL, NULL, NULL, 'not_recorded' \
+         FROM secret_audit s \
+         WHERE NOT EXISTS (SELECT 1 FROM audit_log a WHERE a.id = printf('backfill-%d', s.id))",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// One recorded row, for tests only. The table has no supported reader
 /// yet, so do not build a feature on this name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -513,4 +561,34 @@ mod tests {
         assert_eq!(rows[0].proof.as_deref(), Some("declared"));
         assert_eq!(rows[0].actor_device_id.as_deref(), Some("dev_1"));
     }
+    #[test]
+    fn rows_written_by_a_rolled_back_binary_are_reconciled_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quark.db");
+        drop(Store::open(&path).unwrap());
+        // Simulate the schema-92 binary writing after the 0093
+        // upgrade: a row appears in secret_audit only.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO secret_audit (ts, project_id, kind, action, secret_name, \
+                 person_known, issuer, subject, name, email, proof, provenance_kind, \
+                 provenance_id) VALUES ('2026-12-01T00:00:00Z', NULL, 'account_key', \
+                 'deleted', 'acct_1', 0, NULL, NULL, NULL, NULL, NULL, 'unknown', NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let rows = store.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "account_key.delete");
+        assert_eq!(rows[0].result, "done");
+        assert_eq!(rows[0].accountable_source, "not_recorded");
+        drop(store);
+        // Reopening again must not copy it a second time.
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.audit_log_rows_for_tests().unwrap().len(), 1);
+    }
+
 }

@@ -232,6 +232,9 @@ impl Store {
         // from costing an fsync per chunk.
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         migrations::migrate(&mut conn)?;
+        // A schema-92 binary can still write `secret_audit` while the
+        // database is at schema 93; carry any such rows over now.
+        audit::reconcile_legacy_secret_audit(&mut conn)?;
         let (bus, _) = broadcast::channel(BUS_CAPACITY);
         Ok(Store {
             conn: Mutex::new(conn),
