@@ -336,6 +336,8 @@ struct LocalHost {
     slow_cancel: Arc<std::sync::atomic::AtomicBool>,
     cancel_started: Arc<std::sync::atomic::AtomicBool>,
     cancel_done: Arc<std::sync::atomic::AtomicBool>,
+    /// When set, every host cancel takes 3 s, not just the first.
+    slow_every: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait]
@@ -406,7 +408,9 @@ impl HostPlace for LocalHost {
         _within: std::time::Duration,
     ) -> quark_core::Result<Option<quark_supervisor::SettleCancel>> {
         self.cancelled.lock().unwrap().push(session.to_string());
-        if self.slow_cancel.load(std::sync::atomic::Ordering::SeqCst)
+        if self.slow_every.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        } else if self.slow_cancel.load(std::sync::atomic::Ordering::SeqCst)
             && !self
                 .cancel_started
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -467,6 +471,7 @@ async fn a_worker_host_session_is_not_queued_without_a_host_settle() {
                 slow_cancel: Arc::default(),
                 cancel_started: Arc::default(),
                 cancel_done: Arc::default(),
+                slow_every: Arc::default(),
             }),
         }))
         .with_settle(Arc::new(RecordingSettle(calls.clone())));
@@ -516,6 +521,7 @@ async fn a_worker_host_session_is_settled_through_the_host_settle() {
                 slow_cancel: Arc::default(),
                 cancel_started: Arc::default(),
                 cancel_done: Arc::default(),
+                slow_every: Arc::default(),
             }),
         }))
         .with_settle(Arc::new(RecordingSettle(local.clone())))
@@ -887,6 +893,7 @@ async fn a_host_session_is_queued_at_recover() {
                     slow_cancel: Arc::default(),
                     cancel_started: Arc::default(),
                     cancel_done: Arc::default(),
+                    slow_every: Arc::default(),
                 }),
             }))
             .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
@@ -914,6 +921,7 @@ async fn a_host_session_is_queued_at_recover() {
                 slow_cancel: Arc::default(),
                 cancel_started: Arc::default(),
                 cancel_done: Arc::default(),
+                slow_every: Arc::default(),
             }),
         }))
         .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
@@ -945,6 +953,7 @@ async fn a_live_host_session_is_not_queued_at_recover() {
                     slow_cancel: Arc::default(),
                     cancel_started: Arc::default(),
                     cancel_done: Arc::default(),
+                    slow_every: Arc::default(),
                 }),
             }))
             .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
@@ -965,6 +974,7 @@ async fn a_live_host_session_is_not_queued_at_recover() {
                 slow_cancel: Arc::default(),
                 cancel_started: Arc::default(),
                 cancel_done: Arc::default(),
+                slow_every: Arc::default(),
             }),
         }))
         .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
@@ -1010,6 +1020,7 @@ async fn an_older_relay_host_settle_is_tried_once() {
                 slow_cancel: Arc::default(),
                 cancel_started: Arc::default(),
                 cancel_done: Arc::default(),
+                slow_every: Arc::default(),
             }),
         }))
         .with_host_settle(Arc::new(OldRelay));
@@ -1064,6 +1075,7 @@ async fn a_cancel_during_a_host_settle_stops_it() {
                 slow_cancel: Arc::default(),
                 cancel_started: Arc::default(),
                 cancel_done: Arc::default(),
+                slow_every: Arc::default(),
             }),
         }))
         .with_host_settle(Arc::new(BlockingHostSettle(calls.clone())));
@@ -1127,6 +1139,7 @@ async fn a_resume_after_a_lost_link_waits_for_the_host_settle() {
         slow_cancel: Arc::default(),
         cancel_started: Arc::default(),
         cancel_done: Arc::default(),
+        slow_every: Arc::default(),
     });
     let sup = env
         .supervisor(Arc::new(PtySupervisor::new()))
@@ -1180,6 +1193,7 @@ async fn a_resume_on_a_host_whose_session_is_gone_starts_fresh() {
         slow_cancel: Arc::default(),
         cancel_started: Arc::default(),
         cancel_done: Arc::default(),
+        slow_every: Arc::default(),
     });
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
@@ -1226,6 +1240,7 @@ async fn a_host_resume_on_the_dummy_model_starts_fresh() {
         slow_cancel: Arc::default(),
         cancel_started: Arc::default(),
         cancel_done: Arc::default(),
+        slow_every: Arc::default(),
     });
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
@@ -1276,6 +1291,7 @@ async fn a_slow_host_cancel_does_not_hold_up_another_tasks_recovery() {
         slow_cancel: Arc::default(),
         cancel_started: Arc::default(),
         cancel_done: Arc::default(),
+        slow_every: Arc::default(),
     });
     let sup = env
         .supervisor_with(pty.clone(), config)
@@ -1295,25 +1311,28 @@ async fn a_slow_host_cancel_does_not_hold_up_another_tasks_recovery() {
         sup.task(&p, &t1).unwrap().1.parked_since().is_some()
     })
     .await;
+    place
+        .slow_cancel
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // A waiting message makes the next pass attempt the wake.
+    sup.steer(&p, &t1, "fix the failing check").await.unwrap();
     // A second, local task whose worker then dies: its recovery must
     // not wait on the first task's slow host cancel.
     let (p2, t2) = ids("t2");
     sup.spawn(env.request("t2")).await.unwrap();
     let t2_session = sup.task(&p2, &t2).unwrap().1.current.unwrap().session;
     pty.kill(&t2_session).await.unwrap();
-    place
-        .slow_cancel
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // One pass: the host task's wake defers on the slow cancel,
+    // and the second task recovers in the same pass.
     let started = std::time::Instant::now();
-    let woken = sup.wake_now(&p, &t1).await.unwrap();
-    let elapsed = started.elapsed();
+    let tick = sup.tick().await.unwrap();
     assert!(
-        !woken,
-        "a resume must not launch beside a settle still stopping"
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "pass waited on the slow host"
     );
     assert!(
-        elapsed < std::time::Duration::from_secs(2),
-        "wake waited {elapsed:?} on the slow host"
+        sup.task(&p, &t1).unwrap().1.parked_since().is_some(),
+        "the host task was launched beside its settle"
     );
     assert!(
         place
@@ -1325,12 +1344,6 @@ async fn a_slow_host_cancel_does_not_hold_up_another_tasks_recovery() {
         !place.cancel_done.load(std::sync::atomic::Ordering::SeqCst),
         "the slow cancel finished early"
     );
-    assert!(
-        sup.task(&p, &t1).unwrap().1.parked_since().is_some(),
-        "the host task was launched beside its settle"
-    );
-    // The other task recovers while the host cancel is still running.
-    let tick = sup.tick().await.unwrap();
     assert_eq!(tick.recovered, 1, "second task not recovered: {tick:?}");
     assert!(
         !place.cancel_done.load(std::sync::atomic::Ordering::SeqCst),
@@ -1390,17 +1403,22 @@ async fn a_slow_local_settle_does_not_hold_up_another_tasks_recovery() {
     sup.spawn(env.request("t2")).await.unwrap();
     let t2_session = sup.task(&p2, &t2).unwrap().1.current.unwrap().session;
     pty.kill(&t2_session).await.unwrap();
+    // One pass: the parked wake defers on the slow settle, and the
+    // second task recovers in the same pass.
     let started = std::time::Instant::now();
-    assert!(!sup.wake_now(&p, &t1).await.unwrap());
+    let tick = sup.tick().await.unwrap();
     assert!(
         started.elapsed() < std::time::Duration::from_secs(2),
-        "wake waited on the slow local settle"
+        "pass waited on the slow local settle"
+    );
+    assert!(
+        sup.task(&p, &t1).unwrap().1.parked_since().is_some(),
+        "the parked task was launched beside its settle"
     );
     assert!(
         !calls.lock().unwrap().contains(&format!("stopped:{old}")),
         "the local settle stopped early"
     );
-    let tick = sup.tick().await.unwrap();
     assert_eq!(tick.recovered, 1, "second task not recovered: {tick:?}");
     assert!(
         !calls.lock().unwrap().contains(&format!("stopped:{old}")),
@@ -1442,9 +1460,15 @@ async fn a_cancel_during_a_settle_wait_is_respected() {
             .contains(&format!("started:{session}"))
     })
     .await;
-    // The wake defers on the slow settle; cancelling before it stops
-    // must not be undone by a later wake of the cancelled task.
-    assert!(!sup.wake_now(&p, &t).await.unwrap());
+    // A pass defers the wake on the slow settle; cancelling before
+    // it stops must not be undone by a later wake of the cancelled
+    // task, and the session must be settled again (the deferred
+    // wake had already cancelled the running settle).
+    sup.tick().await.unwrap();
+    assert!(
+        sup.task(&p, &t).unwrap().1.parked_since().is_some(),
+        "the wake did not defer"
+    );
     sup.cancel(&p, &t).await.unwrap();
     assert!(!sup.wake_now(&p, &t).await.unwrap());
     sup.tick().await.unwrap();
@@ -1452,5 +1476,313 @@ async fn a_cancel_during_a_settle_wait_is_respected() {
     assert!(
         sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::Cancelled,
         "the task was not left cancelled"
+    );
+    eventually("session settled again after cancel", async || {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == &format!("started:{session}"))
+            .count()
+            >= 2
+    })
+    .await;
+}
+
+/// A restore that takes 3 s every time and starts over if the
+/// caller drops it, as a private-server restore does. The job must
+/// run it once, to completion, not restart it on every pass.
+struct SlowRestoreSettle(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl OpencodeSettle for SlowRestoreSettle {
+    async fn settle(
+        &self,
+        _session: &str,
+        _deadline: Option<std::time::SystemTime>,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> SettleOutcome {
+        SettleOutcome::Skipped
+    }
+    async fn restore_if_dummy(&self, session: &str) -> quark_supervisor::DummyRestore {
+        self.0.lock().unwrap().push(session.to_string());
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        quark_supervisor::DummyRestore::Restored
+    }
+}
+
+#[tokio::test]
+async fn an_opened_terminal_wake_that_defers_is_remembered_by_ticks() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(AlwaysConversations))
+        .with_settle(Arc::new(SlowToStopSettle(calls.clone())));
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    eventually("settle running", async || {
+        calls
+            .lock()
+            .unwrap()
+            .contains(&format!("started:{session}"))
+    })
+    .await;
+    // Opening the terminal defers on the slow settle. No further
+    // wake_now is called: ticks alone must wake the worker, which
+    // only happens if the opening was remembered.
+    assert!(!sup.wake_now(&p, &t).await.unwrap());
+    eventually("woken by ticks alone", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_none()
+    })
+    .await;
+    assert_eq!(agent_session(&sup, &p, &t), session);
+}
+
+#[tokio::test]
+async fn a_slow_restore_runs_once_to_completion_and_resumes() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(AlwaysConversations))
+        .with_settle(Arc::new(SlowRestoreSettle(calls.clone())));
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    // A pass defers while the restore runs in the background.
+    sup.tick().await.unwrap();
+    assert!(
+        sup.task(&p, &t).unwrap().1.parked_since().is_some(),
+        "the wake did not defer on the slow restore"
+    );
+    // The job finishes in the background; a later wake uses its
+    // result, the same session resumes, and the restore ran once.
+    eventually("woken", async || {
+        sup.wake_now(&p, &t).await.unwrap() && sup.task(&p, &t).unwrap().1.parked_since().is_none()
+    })
+    .await;
+    assert_eq!(agent_session(&sup, &p, &t), session);
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| **c == session)
+            .count(),
+        1,
+        "restore ran more than once: {:?}",
+        calls.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_message_to_a_finished_worker_waits_for_the_settle_and_arrives_once() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = Arc::new(
+        env.supervisor_with(pty.clone(), env.config())
+            .await
+            .with_conversations(Arc::new(AlwaysConversations))
+            .with_settle(Arc::new(SlowToStopSettle(calls.clone()))),
+    );
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let old = agent_session(&sup, &p, &t);
+    // Unpushed work keeps the worktree, so the finished task can
+    // be started again.
+    sup.steer(&p, &t, "commit it").await.unwrap();
+    sup.steer(&p, &t, "none meant").await.unwrap();
+    eventually("task done", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::Done
+    })
+    .await;
+    let g = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
+    let _ = pty.kill(&g.session).await;
+    eventually("exited and settle running", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .unwrap()
+            .exited
+            .is_some()
+            && calls.lock().unwrap().contains(&format!("started:{old}"))
+    })
+    .await;
+    // A person's message restarts the finished worker; it waits
+    // for the settle job instead of erroring.
+    let steer_task = sup.clone();
+    let (p2, t2) = ids("t2");
+    sup.spawn(env.request("t2")).await.unwrap();
+    let t2_before = sup.task(&p2, &t2).unwrap().1.current.unwrap().id;
+    let t2_session = sup.task(&p2, &t2).unwrap().1.current.unwrap().session;
+    pty.kill(&t2_session).await.unwrap();
+    let handle = tokio::spawn({
+        let p = p.clone();
+        let t = t.clone();
+        async move { steer_task.steer(&p, &t, "fix the failing check").await }
+    });
+    // Another task recovers while the person's restart waits.
+    eventually("second task recovered", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p2, &t2)
+            .unwrap()
+            .1
+            .current
+            .is_some_and(|g| g.id != t2_before && g.exited.is_none())
+    })
+    .await;
+    let id = handle.await.unwrap().unwrap();
+    assert!(!id.is_empty());
+    eventually("message delivered to the new generation", async || {
+        let generation = sup.task(&p, &t).unwrap().1.current.unwrap().id;
+        common::received(&env, "t1", &generation)
+            .iter()
+            .filter(|line| line.contains("fix the failing check"))
+            .count()
+            == 1
+    })
+    .await;
+    assert_eq!(agent_session(&sup, &p, &t), old);
+}
+
+#[tokio::test]
+async fn a_restart_during_a_settle_wait_still_recovers_the_task() {
+    // A running settle-cancel job lives in the supervisor's
+    // process, so a quarkd restart drops it: the new supervisor
+    // starts a fresh job and asks again (idempotent), and the task
+    // is still recovered, never beside a settle.
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    let pty = Arc::new(PtySupervisor::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let session = {
+        let sup = env
+            .supervisor_with(pty.clone(), config)
+            .await
+            .with_conversations(Arc::new(AlwaysConversations))
+            .with_settle(Arc::new(SlowToStopSettle(calls.clone())));
+        let (p, t) = ids("t1");
+        sup.spawn(oc_request(&env, "t1")).await.unwrap();
+        let session = agent_session(&sup, &p, &t);
+        sup.steer(&p, &t, "ship it").await.unwrap();
+        eventually("parked", async || {
+            sup.tick().await.unwrap();
+            sup.task(&p, &t).unwrap().1.parked_since().is_some()
+        })
+        .await;
+        eventually("settle running", async || {
+            calls
+                .lock()
+                .unwrap()
+                .contains(&format!("started:{session}"))
+        })
+        .await;
+        // Start a settle-cancel job, then restart the supervisor.
+        sup.tick().await.unwrap();
+        session
+    };
+    let sup2 = env
+        .supervisor_with(pty, env.config())
+        .await
+        .with_conversations(Arc::new(AlwaysConversations))
+        .with_settle(Arc::new(SlowToStopSettle(calls.clone())));
+    let (p, t) = ids("t1");
+    sup2.recover().await.unwrap();
+    eventually("recovered after restart", async || {
+        let _ = sup2.wake_now(&p, &t).await.unwrap();
+        sup2.task(&p, &t).unwrap().1.parked_since().is_none()
+    })
+    .await;
+    assert_eq!(agent_session(&sup2, &p, &t), session);
+}
+
+#[tokio::test]
+async fn a_host_cancel_slow_every_time_makes_one_host_call() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    let place = Arc::new(LocalHost {
+        root: env.dir.path().join("host"),
+        cancelled: Arc::default(),
+        session_gone: Arc::default(),
+        start_fresh: Arc::default(),
+        slow_cancel: Arc::default(),
+        cancel_started: Arc::default(),
+        cancel_done: Arc::default(),
+        slow_every: Arc::default(),
+    });
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(OneHost {
+            place: place.clone(),
+        }))
+        .with_conversations(Arc::new(AlwaysConversations));
+    let (p, t) = ids("t1");
+    let mut req = oc_request(&env, "t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    sup.spawn(req).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    place
+        .slow_every
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    // Several passes while the one host call runs: still one call.
+    for _ in 0..3 {
+        sup.tick().await.unwrap();
+    }
+    assert_eq!(
+        place.cancelled.lock().unwrap().len(),
+        1,
+        "host asked more than once: {:?}",
+        place.cancelled.lock().unwrap()
+    );
+    assert!(
+        sup.task(&p, &t).unwrap().1.parked_since().is_some(),
+        "the wake did not defer on the slow host cancel"
+    );
+    eventually("resumed after the host answers", async || {
+        let _ = sup.wake_now(&p, &t).await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_none()
+    })
+    .await;
+    assert_eq!(agent_session(&sup, &p, &t), session);
+    assert_eq!(
+        place.cancelled.lock().unwrap().len(),
+        1,
+        "host asked again after the job finished: {:?}",
+        place.cancelled.lock().unwrap()
     );
 }
