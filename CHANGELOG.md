@@ -22,6 +22,7 @@ page lists every merged pull request.
 ### Fixed
 
 - Deleting a Project now also removes its secrets from the Quark Cluster, so they do not stay behind after the Project is gone. If the Quark Cluster cannot be reached, the Project stays archived and deleting it again finishes the removal.
+- Quark now also cleans up secrets of Projects deleted earlier.
 - A message left unanswered when a worker is replaced no longer blocks its pull request's automatic merge for good: the new worker gets the message again, and the merge waits only until the new worker answers it.
 - A subagent can no longer finish a worker's task by calling Quark's `done` tool (or its other tools) on the worker's token: for OpenCode and Claude Code, only the main session may use them (except the read-only `recall`), and every worker is told to make its subagents return their result instead of reporting themselves.
 - The locked `pin-project-lite` and `async-executor` versions are no longer ones their authors withdrew over memory-safety bugs.

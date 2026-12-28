@@ -74,6 +74,7 @@ pub mod native_triggers;
 pub mod native_worktrees;
 pub mod nudge;
 pub mod org_agents;
+pub mod orphan_secrets;
 pub mod outbox;
 pub mod overview;
 pub mod own_push;
@@ -888,6 +889,12 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         // Quark Cloud checks Projects' custom secrets and passes those at the
         // edge on to the Quark Cluster.
         project_secrets::set_cloud(core.clone());
+        // Clean up secrets of Projects deleted before deletion
+        // removed their secrets. Runs a minute after start, and
+        // only here, where a Quark Cloud is configured.
+        if let Some(t) = orphan_secrets::spawn(state.clone(), project_secrets::cloud()) {
+            remote_tasks.push(t);
+        }
         if let Some(c) = &cloud {
             match cloud_credentials::serve(c.clone()).await {
                 Ok(t) => remote_tasks.push(t),
