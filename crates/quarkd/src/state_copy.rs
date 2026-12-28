@@ -1192,12 +1192,16 @@ mod tests {
             });
             let _stop = Stop(stop);
             // A save with nothing committed since the last one is right to
-            // say `Packed::Nothing`; wait for a new commit first, so each
-            // round has a change to find. One deadline for all rounds.
+            // say `Packed::Nothing`. The counter lags the writer: it commits
+            // before it counts, so when `seen` is read after a save, at most
+            // one commit may be in the database but not yet counted, and that
+            // one may already be packed. Wait for two more counts than
+            // `seen`, so at least one counted commit is known to be after
+            // the last save. One deadline for all rounds.
             let deadline = Instant::now() + Duration::from_secs(30);
             let mut seen = writes.load(std::sync::atomic::Ordering::Relaxed);
             for round in 0..8 {
-                while writes.load(std::sync::atomic::Ordering::Relaxed) <= seen {
+                while writes.load(std::sync::atomic::Ordering::Relaxed) < seen + 2 {
                     assert!(
                         Instant::now() < deadline,
                         "round {round}: no new commit in 30s (last seen {seen})"
