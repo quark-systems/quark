@@ -23,6 +23,7 @@ page lists every merged pull request.
 
 ### Fixed
 
+- The locked `pin-project-lite` and `async-executor` versions are no longer ones their authors withdrew over memory-safety bugs.
 - A Codex coordinator's conversation no longer follows one-off Codex runs that Quark starts itself, such as the memory curator's. Their instructions, tool output and JSON showed up in the transcript, and the coordinator's own replies stopped appearing. An affected conversation repairs itself the first time this version reads it; the replies it had missed are added at the end, so one can sit below a later message.
 - When the terminal's code fails to load once, Quark now tries again by itself in browsers built on WebKit too, instead of waiting for you to press Retry. This was checked in WebKit on Linux, not in Safari itself.
 - HTML comments in Markdown are recognised more simply; text between two comments now shows.
