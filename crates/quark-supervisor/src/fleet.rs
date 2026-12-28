@@ -319,18 +319,23 @@ impl Worker {
         matches!(self.released, Some(ReturnOutcome::Returned))
     }
 
-    /// The last steering message delivered to the current generation that
-    /// the worker has started a turn on (`busy` after delivery) and not
-    /// answered yet, while the generation is still in that turn. A
-    /// delivered message with no `busy` yet is not this: the worker has
-    /// not reacted to it.
+    /// The newest steering message delivered to the current generation
+    /// that the worker has started a turn on (`busy` after delivery)
+    /// and not answered yet, while the generation is still in that
+    /// turn. Any such steer counts, not only the newest delivered one:
+    /// a later message (a fleet-check nudge) the worker has not
+    /// reacted to must not hide an earlier one it is still working on.
+    /// A delivered message with no `busy` yet is not this: the worker
+    /// has not reacted to it.
     pub fn working_steer(&self) -> Option<&Steer> {
         let current = self
             .current
             .as_ref()
             .filter(|g| g.exited.is_none() && g.in_turn)?;
-        self.unanswered().filter(|s| {
-            s.delivered_to.as_deref() == Some(current.id.as_str()) && s.read_at.is_some()
+        self.steers.iter().rev().find(|s| {
+            s.delivered_to.as_deref() == Some(current.id.as_str())
+                && s.read_at.is_some()
+                && s.answered_at.is_none()
         })
     }
 

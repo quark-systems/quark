@@ -5036,7 +5036,6 @@ impl Supervisor {
         .await
     }
 
-    /// Park the worker if it has waited in review or on a decision with
     /// Refresh the watch's activity when an in-review worker working on
     /// a steer changes its screen, so `quiet_workers` sees its last
     /// activity (the parking check does this too, when it runs).
@@ -5051,6 +5050,7 @@ impl Supervisor {
         }
     }
 
+    /// Park the worker if it has waited in review or on a decision with
     /// nothing to do for [`Config::park_after`]: no screen change, no
     /// message from it, none waiting for it or unanswered, no prompt on its
     /// screen (answering one needs the screen), healthy, and able to
