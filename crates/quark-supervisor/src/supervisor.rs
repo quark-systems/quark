@@ -3756,17 +3756,30 @@ impl Supervisor {
             .filter_map(|w| {
                 let g = w.current.as_ref().filter(|g| g.exited.is_none())?;
                 let record = states.get(&w.project, &w.task)?;
-                if record.state != TaskState::Running {
-                    return None;
-                }
-                let watch = watches
-                    .get(&(w.project.clone(), w.task.clone()))
-                    .filter(|x| x.generation == g.id)?;
+                // An in-review worker with nothing to do is waiting, not
+                // quiet; one that started a turn on a steer and then
+                // went quiet may have hung, so it counts from the busy
+                // signal that started the turn.
+                let idle = match record.state {
+                    TaskState::Running => {
+                        let watch = watches
+                            .get(&(w.project.clone(), w.task.clone()))
+                            .filter(|x| x.generation == g.id)?;
+                        watch.active_at.elapsed()
+                    }
+                    TaskState::InReview => {
+                        let steer = w.working_steer()?;
+                        std::time::SystemTime::now()
+                            .duration_since(steer.read_at?)
+                            .unwrap_or_default()
+                    }
+                    _ => return None,
+                };
                 Some(Quiet {
                     project: w.project.clone(),
                     task: w.task.clone(),
                     generation: g.id.clone(),
-                    idle: watch.active_at.elapsed(),
+                    idle,
                 })
             })
             .collect();

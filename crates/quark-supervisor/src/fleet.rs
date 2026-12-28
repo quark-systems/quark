@@ -1380,6 +1380,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stale_status_file_line_after_busy_leaves_the_steer_unanswered_not_working() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let mark = quark_core::worker::StatusMark {
+            identity: "file-1".into(),
+            len: 10,
+            epoch: 0,
+        };
+        for ev in [
+            supervisor_event(
+                3,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Steer {
+                    id: "s1".into(),
+                    text: "one more thing".into(),
+                },
+            ),
+            supervisor_event(
+                4,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: Some(mark.clone()),
+                },
+            ),
+        ] {
+            fleet.apply(&ev).await.unwrap();
+        }
+        fleet
+            .apply(&worker_event(
+                5,
+                "t1",
+                "g1",
+                sys_ts(111),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let worker = || {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+        };
+        assert!(worker().working_steer().is_some());
+        // A status-file line at or below the delivery mark was written
+        // before the steer: it ends the turn but never answers it, so
+        // the steer is unanswered and no longer working, not neither.
+        let stale_env = WorkerEnvelope {
+            task: TaskId::from("t1"),
+            generation: "g1".into(),
+            via: Transport::File,
+            message: WorkerMessage::Done {
+                summary: "already there".into(),
+                pull_request: None,
+                more_pull_requests: Vec::new(),
+            },
+            file: Some(mark),
+        };
+        let mut stale = NewEvent::typed(
+            HostId::from("h"),
+            ProjectId::from("p"),
+            Some(TaskId::from("t1")),
+            kinds::WORKER,
+            &stale_env,
+        )
+        .unwrap()
+        .with_seq(Seq(6));
+        stale.ts = sys_ts(112).into();
+        fleet.apply(&stale).await.unwrap();
+        let w = worker();
+        assert_eq!(w.working_steer(), None);
+        let steer = w.unanswered().unwrap();
+        assert_eq!(steer.id, "s1");
+        assert!(steer.read_at.is_some());
+        assert_eq!(steer.answered_at, None);
+    }
+
+    #[tokio::test]
     async fn turn_tracking_handles_done_blocked_and_released_workers() {
         let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
         for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {

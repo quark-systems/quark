@@ -517,8 +517,12 @@ fn task_line(t: &EngineTask) -> String {
     if t.unhealthy.is_some() {
         line.push_str(" [unhealthy]");
     }
-    if t.steer_working_since.is_some() {
-        line.push_str(" [worker is working on the last steer]");
+    if let Some(since) = t.steer_working_since {
+        let quiet = since.elapsed().unwrap_or_default();
+        line.push_str(&format!(
+            " [working on the last steer for {}]",
+            duration_words(quiet)
+        ));
     } else if let Some(since) = t.unanswered_since {
         let quiet = since.elapsed().unwrap_or_default();
         line.push_str(&format!(
@@ -2176,7 +2180,7 @@ mod tests {
         working.unanswered_since = Some(std::time::SystemTime::now());
         assert_eq!(
             task_line(&working),
-            "t1 [running] t1 title: note [worker is working on the last steer]"
+            "t1 [running] t1 title: note [working on the last steer for 0s]"
         );
         let waiting = task("t1", TaskState::InReview);
         assert_eq!(task_line(&waiting), "t1 [in_review] t1 title: note");

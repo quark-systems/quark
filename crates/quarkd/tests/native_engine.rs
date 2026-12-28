@@ -1861,9 +1861,6 @@ async fn reports_unhealthy_workers_and_unanswered_steers() {
     ));
 }
 
-/// A number in a message is looked up on the forge (quark#687): one from the
-/// task's own work is recorded, one it only refers to is not, and a `done`
-/// that opens with one is taken at its word if it exists.
 #[tokio::test]
 async fn an_in_review_worker_working_on_a_steer_shows_as_running() {
     use quark_core::worker::{Transport, WorkerEnvelope};
@@ -1935,6 +1932,9 @@ async fn an_in_review_worker_working_on_a_steer_shows_as_running() {
     assert_eq!(messages.last().unwrap().status, TaskMessageStatus::Answered);
 }
 
+/// A number in a message is looked up on the forge (quark#687): one from the
+/// task's own work is recorded, one it only refers to is not, and a `done`
+/// that opens with one is taken at its word if it exists.
 #[tokio::test]
 async fn a_pull_request_given_by_number_is_looked_up() {
     use quarkd::forge::{ForgePr, StubForge};

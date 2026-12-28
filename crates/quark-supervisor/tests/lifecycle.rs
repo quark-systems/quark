@@ -2386,6 +2386,52 @@ async fn a_quiet_worker_is_nudged_unless_a_menu_is_up() {
 }
 
 #[tokio::test]
+async fn quiet_workers_covers_an_in_review_worker_on_a_steer_but_not_one_at_rest() {
+    let env = Env::new();
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    // In review with nothing to do: not quiet, never nudged.
+    assert!(sup.quiet_workers().is_empty());
+
+    sup.steer(&p, &t, "fix the review comment").await.unwrap();
+    eventually("the steer", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "fix the review comment")
+    })
+    .await;
+    // Delivered but no turn yet: still not quiet.
+    sup.tick().await.unwrap();
+    assert!(sup.quiet_workers().is_empty());
+
+    // The worker starts a turn on the steer.
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "busy".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    let quiet = sup.quiet_workers();
+    assert_eq!(quiet.len(), 1, "{quiet:?}");
+    assert_eq!((&quiet[0].task, &quiet[0].generation), (&t, &g.id));
+}
+
+#[tokio::test]
 async fn a_steer_the_worker_ignores_stays_delivered() {
     let env = Env::new();
     let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;

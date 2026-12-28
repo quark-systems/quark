@@ -3145,6 +3145,28 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_while_the_worker_works_on_a_steer_waits_for_finish_landed() {
+        let (store, project_id) = store_with_pr();
+        let id = store.ensure_pull_requests().unwrap()[0].id.clone();
+        store
+            .apply_snapshot(&project_id, &in_review_snapshot())
+            .unwrap();
+        // The worker started a turn on a new steer: the engine shows
+        // Running, but the stored state stays InReview.
+        let mut working = in_review_snapshot();
+        working.tasks[0].state = TaskState::Running;
+        working.tasks[0].steer_working_since = Some(std::time::SystemTime::now());
+        store.apply_snapshot(&project_id, &working).unwrap();
+        assert_eq!(pr_task(&store, &project_id).state, TaskState::InReview);
+        store.apply_forge_pr(&id, &merged_pr()).unwrap();
+        // Not finished here: leftovers are marked between the sync and
+        // finish_landed, as for any in-review task.
+        assert_eq!(pr_task(&store, &project_id).state, TaskState::InReview);
+        store.finish_landed().unwrap();
+        assert_eq!(pr_task(&store, &project_id).state, TaskState::Done);
+    }
+
+    #[test]
     fn an_engine_task_that_disappears_after_its_merge_is_done() {
         let (store, project_id) = store_with_pr();
         let id = store.ensure_pull_requests().unwrap()[0].id.clone();
