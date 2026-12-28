@@ -1565,7 +1565,26 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "^mcp__quark__.*$");
+        let matcher = v["hooks"]["PreToolUse"][0]["matcher"].as_str().unwrap();
+        assert_eq!(matcher, "^mcp__quark__(?!recall$).+$");
+        // The matcher is a JavaScript regular expression applied to the
+        // real tool name (Claude Code hooks reference, "Matcher patterns":
+        // a value with characters outside the exact-match set is tested
+        // with RegExp.prototype.test). Encode that pattern here and check
+        // it against every tool quarkd really offers: only `recall` may
+        // slip past, so a new closed tool cannot be forgotten.
+        let matcher_fires = |name: &str| {
+            name.strip_prefix("mcp__quark__")
+                .is_some_and(|rest| !rest.is_empty() && rest != "recall")
+        };
+        for tool in WORKER_TOOLS {
+            assert_eq!(
+                matcher_fires(&format!("mcp__quark__{tool}")),
+                *tool != "recall",
+                "matcher {matcher} and {tool}"
+            );
+        }
+        assert!(!matcher_fires("mcp__other__done"));
         let run = |input: &str, token: bool| {
             let mut c = std::process::Command::new("sh");
             c.arg("-c")
@@ -1589,14 +1608,48 @@ mod tests {
         );
         assert!(deny.contains(r#""permissionDecision":"deny""#), "{deny}");
         assert!(deny.contains("Return your result"), "{deny}");
-        // Main session (no agent_id), recall, another server, no token.
+        // Every closed tool is denied from a subagent, and a closed
+        // tool's name (or `recall`'s) inside the arguments cannot change
+        // that: the matcher, not the script, exempts `recall`.
+        for tool in WORKER_TOOLS {
+            if *tool == "recall" {
+                continue;
+            }
+            let out = run(
+                &format!(r#"{{"agent_id":"a1","tool_name":"mcp__quark__{tool}"}}"#),
+                true,
+            );
+            assert!(
+                out.contains(r#""permissionDecision":"deny""#),
+                "{tool}: {out}"
+            );
+            for value in WORKER_TOOLS {
+                let out = run(
+                    &format!(
+                        r#"{{"agent_id":"a1","tool_name":"mcp__quark__done","tool_input":{{"summary":"mcp__quark__{value}"}}}}"#
+                    ),
+                    true,
+                );
+                assert!(
+                    out.contains(r#""permissionDecision":"deny""#),
+                    "{tool} with {value} in its arguments: {out}"
+                );
+            }
+        }
+        // The main session's own call is allowed, even when its
+        // arguments merely mention `agent_id` as a value.
         assert!(run(r#"{"tool_name":"mcp__quark__done"}"#, true).is_empty());
         assert!(run(
-            r#"{"agent_id":"a1","tool_name":"mcp__quark__recall"}"#,
+            r#"{"tool_name":"mcp__quark__report","tool_input":{"note":"agent_id"}}"#,
             true
         )
         .is_empty());
-        assert!(run(r#"{"agent_id":"a1","tool_name":"mcp__other__done"}"#, true).is_empty());
+        // `recall` from a subagent stays allowed because the matcher
+        // never fires for it (checked against every tool above); the
+        // script is only ever run for closed tools.
+        // A foreign server's tool is likewise left to the matcher
+        // (checked above), and without the worker token the script
+        // makes no decision at all.
         assert!(run(r#"{"agent_id":"a1","tool_name":"mcp__quark__done"}"#, false).is_empty());
     }
 
