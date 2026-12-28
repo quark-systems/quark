@@ -24,6 +24,8 @@ struct FakeCloud {
     fail: Mutex<std::collections::HashSet<String>>,
     markers: Mutex<HashMap<String, PathBuf>>,
     files_at_remove: Mutex<Vec<(String, String, bool)>>,
+    attempt_times: Mutex<Vec<tokio::time::Instant>>,
+    notified: tokio::sync::Notify,
 }
 
 impl FakeCloud {
@@ -33,6 +35,8 @@ impl FakeCloud {
             fail: Mutex::new(std::collections::HashSet::new()),
             markers: Mutex::new(HashMap::new()),
             files_at_remove: Mutex::new(Vec::new()),
+            attempt_times: Mutex::new(Vec::new()),
+            notified: tokio::sync::Notify::new(),
         }
     }
     fn reset(&self) {
@@ -40,6 +44,7 @@ impl FakeCloud {
         self.fail.lock().unwrap().clear();
         self.markers.lock().unwrap().clear();
         self.files_at_remove.lock().unwrap().clear();
+        self.attempt_times.lock().unwrap().clear();
     }
     fn removed_for(&self, project: &str) -> Vec<String> {
         self.removed
@@ -77,6 +82,11 @@ impl quarkd::project_secrets::Cloud for FakeCloud {
         Ok(())
     }
     async fn remove(&self, project: &str, id: &str) -> anyhow::Result<()> {
+        self.attempt_times
+            .lock()
+            .unwrap()
+            .push(tokio::time::Instant::now());
+        self.notified.notify_one();
         // Removing one already gone is success, as at Quark Cloud
         // and at the gateway: only `fail` refuses.
         let present = self
@@ -100,7 +110,26 @@ impl quarkd::project_secrets::Cloud for FakeCloud {
     }
 }
 
-fn setup(dir: &Path) -> (Arc<Store>, Arc<quarkd::engine::StubEngine>, axum::Router) {
+fn setup(
+    dir: &Path,
+) -> (
+    Arc<Store>,
+    Arc<quarkd::engine::StubEngine>,
+    quarkd::api::AppState,
+    axum::Router,
+) {
+    setup_with_secrets(dir, Arc::new(quarkd::secrets::MemorySecrets::new()))
+}
+
+fn setup_with_secrets(
+    dir: &Path,
+    secrets: Arc<dyn quarkd::secrets::SecretStore>,
+) -> (
+    Arc<Store>,
+    Arc<quarkd::engine::StubEngine>,
+    quarkd::api::AppState,
+    axum::Router,
+) {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir_all(dir.join("home/.claude")).unwrap();
@@ -125,7 +154,6 @@ fn setup(dir: &Path) -> (Arc<Store>, Arc<quarkd::engine::StubEngine>, axum::Rout
     ));
     let store = Arc::new(Store::open_in_memory().unwrap());
     let engine: Arc<quarkd::engine::StubEngine> = Arc::new(quarkd::engine::StubEngine::new());
-    let secrets = Arc::new(quarkd::secrets::MemorySecrets::new());
     let accounts = Arc::new(
         quarkd::accounts::Accounts::new(
             store.clone(),
@@ -152,7 +180,7 @@ fn setup(dir: &Path) -> (Arc<Store>, Arc<quarkd::engine::StubEngine>, axum::Rout
         side_chats: None,
         pushes: false,
     };
-    (store, engine, api::router(state))
+    (store, engine, state.clone(), api::router(state))
 }
 
 async fn call_body(
@@ -231,7 +259,7 @@ async fn deleting_a_project_removes_every_secret_at_the_cloud() {
     let cloud = cloud();
     cloud.reset();
     let dir = tempfile::tempdir().unwrap();
-    let (store, _engine, app) = setup(dir.path());
+    let (store, _engine, _state, app) = setup(dir.path());
     let project = store
         .create_project(quark_systems::CreateProject {
             name: "DeleteMe".into(),
@@ -284,7 +312,7 @@ async fn a_refused_removal_keeps_the_project_and_a_second_delete_finishes_it() {
     let cloud = cloud();
     cloud.reset();
     let dir = tempfile::tempdir().unwrap();
-    let (store, _engine, app) = setup(dir.path());
+    let (store, _engine, _state, app) = setup(dir.path());
     let project = store
         .create_project(quark_systems::CreateProject {
             name: "RetryMe".into(),
@@ -373,7 +401,7 @@ async fn unlanded_work_refuses_before_any_secret_is_removed() {
     let cloud = cloud();
     cloud.reset();
     let dir = tempfile::tempdir().unwrap();
-    let (store, engine, app) = setup(dir.path());
+    let (store, engine, _state, app) = setup(dir.path());
     let project = store
         .create_project(quark_systems::CreateProject {
             name: "Unlanded".into(),
@@ -430,4 +458,523 @@ async fn unlanded_work_refuses_before_any_secret_is_removed() {
     let kept = store.get_project(&project.id).unwrap();
     assert!(kept.archived_at.is_some());
     assert!(audit_actions(&store).is_empty());
+}
+
+fn sweep(state: quarkd::api::AppState) -> quarkd::orphan_secrets::OrphanSecrets {
+    quarkd::orphan_secrets::OrphanSecrets::new(
+        state,
+        cloud() as Arc<dyn quarkd::project_secrets::Cloud>,
+    )
+}
+
+/// Deletes a Project the way the code before 872 did: the Project
+/// row goes, only value-mode secret rows go, Quark Cloud is never
+/// asked. The edge row (and its Cloud entry) is left behind.
+fn delete_the_old_way(store: &Store, project_id: &str) {
+    let secrets = store.project_secrets(project_id).unwrap();
+    store.delete_project(project_id).unwrap();
+    for x in secrets.iter().filter(|x| x.mode == "value") {
+        store.delete_project_secret(project_id, &x.id).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sweep_removes_a_leftover_from_the_old_deletion() {
+    let _guard = TEST_LOCK.lock().await;
+    let fake = cloud();
+    fake.reset();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _engine, state, _app) = setup(dir.path());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Leftover".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .put_project_secret(&row("sec_edge001", &project.id, "HF_TOKEN", "edge"))
+        .unwrap();
+    store
+        .put_project_secret(&row("sec_value001", &project.id, "GROQ_KEY", "value"))
+        .unwrap();
+    delete_the_old_way(&store, &project.id);
+    assert_eq!(store.project_secrets(&project.id).unwrap().len(), 1);
+    let mut sweep = sweep(state);
+    let pass = sweep.pass().await;
+    assert_eq!(pass.removed, 1);
+    assert_eq!(
+        fake.removed_for(&project.id),
+        vec!["sec_edge001".to_string()]
+    );
+    assert!(store.project_secrets(&project.id).unwrap().is_empty());
+    assert_eq!(
+        audit_actions(&store),
+        vec![("secret.delete".into(), "done".into(), "sec_edge001".into())]
+    );
+    let rows = store.audit_log_rows_for_tests().unwrap();
+    let entry = rows.iter().find(|r| r.kind == "project_secret").unwrap();
+    assert_eq!(entry.actor_kind, "unknown");
+    assert!(!entry.actor_known);
+}
+
+#[tokio::test]
+async fn sweep_keeps_the_row_when_the_edge_cannot_be_reached_then_succeeds() {
+    let _guard = TEST_LOCK.lock().await;
+    let fake = cloud();
+    fake.reset();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _engine, state, _app) = setup(dir.path());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "EdgeDown".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .put_project_secret(&row("sec_edge001", &project.id, "HF_TOKEN", "edge"))
+        .unwrap();
+    store
+        .put_project_secret(&row("sec_edge002", &project.id, "GROQ_KEY", "edge"))
+        .unwrap();
+    delete_the_old_way(&store, &project.id);
+    fake.fail.lock().unwrap().insert("sec_edge001".into());
+    let mut sweep = sweep(state);
+    let pass = sweep.pass().await;
+    assert!(pass.edge_failed);
+    assert_eq!(pass.removed, 0);
+    // First row in env order fails, so the pass stops: both rows stay.
+    assert_eq!(store.project_secrets(&project.id).unwrap().len(), 2);
+    assert_eq!(
+        audit_actions(&store),
+        vec![(
+            "secret.delete".into(),
+            "failed".into(),
+            "sec_edge001".into()
+        )]
+    );
+    // A second pass tries the fresh secret first and removes it,
+    // then records no second `failed` for the same secret.
+    let pass = sweep.pass().await;
+    assert!(pass.edge_failed);
+    assert_eq!(pass.removed, 1);
+    assert_eq!(audit_actions(&store).len(), 2);
+    fake.fail.lock().unwrap().remove("sec_edge001");
+    let pass = sweep.pass().await;
+    assert_eq!(pass.removed, 1);
+    assert!(store.project_secrets(&project.id).unwrap().is_empty());
+    assert_eq!(
+        audit_actions(&store),
+        vec![
+            (
+                "secret.delete".into(),
+                "failed".into(),
+                "sec_edge001".into()
+            ),
+            ("secret.delete".into(), "done".into(), "sec_edge002".into()),
+            ("secret.delete".into(), "done".into(), "sec_edge001".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sweep_leaves_existing_archived_and_provisioning_projects_alone() {
+    let _guard = TEST_LOCK.lock().await;
+    let fake = cloud();
+    fake.reset();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _engine, state, _app) = setup(dir.path());
+    let live = store
+        .create_project(quark_systems::CreateProject {
+            name: "Live".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let archived = store
+        .create_project(quark_systems::CreateProject {
+            name: "Archived".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store.set_project_archived(&archived.id, true).unwrap();
+    let provisioning = store
+        .create_project(quark_systems::CreateProject {
+            name: "Provisioning".into(),
+            repos: vec![quark_systems::RepoSource {
+                url: "/tmp/nonexistent".into(),
+                name: None,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    for (p, id, env) in [
+        (&live, "sec_live001", "HF_TOKEN"),
+        (&archived, "sec_arch001", "HF_TOKEN"),
+        (&provisioning, "sec_prov001", "HF_TOKEN"),
+    ] {
+        store
+            .put_project_secret(&row(id, &p.id, env, "edge"))
+            .unwrap();
+    }
+    let mut sweep = sweep(state);
+    let pass = sweep.pass().await;
+    assert_eq!(pass, quarkd::orphan_secrets::Pass::default());
+    assert!(fake.removed.lock().unwrap().is_empty());
+    assert_eq!(store.orphan_project_secrets().unwrap().len(), 0);
+    assert!(audit_actions(&store).is_empty());
+}
+
+#[test]
+fn a_row_delete_keeps_a_secret_when_the_project_is_back() {
+    let store = Store::open_in_memory().unwrap();
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Back".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .put_project_secret(&row("sec_edge001", &project.id, "HF_TOKEN", "edge"))
+        .unwrap();
+    // Project exists: the conditional delete takes nothing.
+    assert!(!store
+        .delete_project_secret_if_no_project(&project.id, "sec_edge001")
+        .unwrap());
+    assert_eq!(store.project_secrets(&project.id).unwrap().len(), 1);
+    // Project gone: the same statement deletes the row.
+    store.delete_project(&project.id).unwrap();
+    assert!(store
+        .delete_project_secret_if_no_project(&project.id, "sec_edge001")
+        .unwrap());
+    assert!(store.project_secrets(&project.id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn spawn_does_nothing_without_a_cloud() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_store, _engine, state, _app) = setup(dir.path());
+    // No Cloud: no task is spawned, so nothing can be removed.
+    assert!(quarkd::orphan_secrets::spawn(state, None).is_none());
+}
+
+#[tokio::test]
+async fn sweep_removes_what_it_can_and_stops_at_the_first_edge_failure() {
+    let _guard = TEST_LOCK.lock().await;
+    let fake = cloud();
+    fake.reset();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _engine, state, _app) = setup(dir.path());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Halfway".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    // Id order: sec_edge001 first, sec_edge002 second. Refuse the
+    // second: the first is already gone.
+    store
+        .put_project_secret(&row("sec_edge001", &project.id, "HF_TOKEN", "edge"))
+        .unwrap();
+    store
+        .put_project_secret(&row("sec_edge002", &project.id, "GROQ_KEY", "edge"))
+        .unwrap();
+    delete_the_old_way(&store, &project.id);
+    fake.fail.lock().unwrap().insert("sec_edge002".into());
+    let mut sweep = sweep(state);
+    let pass = sweep.pass().await;
+    assert_eq!(pass.removed, 1);
+    assert!(pass.edge_failed);
+    assert_eq!(
+        fake.removed_for(&project.id),
+        vec!["sec_edge001".to_string()]
+    );
+    let left = store.project_secrets(&project.id).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, "sec_edge002");
+    assert_eq!(
+        audit_actions(&store),
+        vec![
+            ("secret.delete".into(), "done".into(), "sec_edge001".into()),
+            (
+                "secret.delete".into(),
+                "failed".into(),
+                "sec_edge002".into()
+            ),
+        ]
+    );
+}
+
+/// A secret store whose first delete fails, then behaves normally.
+struct FailOnceSecrets {
+    inner: quarkd::secrets::MemorySecrets,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl quark_supervisor::Secrets for FailOnceSecrets {
+    async fn get(&self, service: &str) -> Result<String, String> {
+        self.inner.get(service).await
+    }
+    async fn lookup(&self, service: &str) -> quark_supervisor::Lookup {
+        self.inner.lookup(service).await
+    }
+}
+
+#[async_trait::async_trait]
+impl quarkd::secrets::SecretStore for FailOnceSecrets {
+    async fn set(&self, service: &str, secret: &str) -> Result<(), String> {
+        self.inner.set(service, secret).await
+    }
+    async fn delete(&self, service: &str) -> Result<(), String> {
+        if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Err("fake local store failure".into());
+        }
+        self.inner.delete(service).await
+    }
+}
+
+#[tokio::test]
+async fn sweep_keeps_a_value_row_when_the_local_value_cannot_go() {
+    let _guard = TEST_LOCK.lock().await;
+    let fake = cloud();
+    fake.reset();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _engine, state, _app) = setup_with_secrets(
+        dir.path(),
+        Arc::new(FailOnceSecrets {
+            inner: quarkd::secrets::MemorySecrets::new(),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        }),
+    );
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "LocalDown".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .put_project_secret(&row("sec_value001", &project.id, "GROQ_KEY", "value"))
+        .unwrap();
+    // The old way already dropped this row; recreate the leftover by
+    // deleting only the Project, as a failed local delete would.
+    store.delete_project(&project.id).unwrap();
+    let mut sweep = sweep(state);
+    let pass = sweep.pass().await;
+    assert!(pass.local_failed);
+    assert_eq!(pass.removed, 0);
+    // Edge (Cloud) was asked and is idempotent, but the row stays
+    // until the local value can go.
+    assert_eq!(
+        fake.removed_for(&project.id),
+        vec!["sec_value001".to_string()]
+    );
+    assert_eq!(store.project_secrets(&project.id).unwrap().len(), 1);
+    assert_eq!(
+        audit_actions(&store),
+        vec![(
+            "secret.delete".into(),
+            "failed".into(),
+            "sec_value001".into()
+        )]
+    );
+    let pass = sweep.pass().await;
+    assert_eq!(pass.removed, 1);
+    assert!(store.project_secrets(&project.id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_secret_that_always_fails_goes_last_so_others_still_go() {
+    let _guard = TEST_LOCK.lock().await;
+    let fake = cloud();
+    fake.reset();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _engine, state, _app) = setup(dir.path());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "StuckFirst".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .put_project_secret(&row("sec_edge001", &project.id, "HF_TOKEN", "edge"))
+        .unwrap();
+    store
+        .put_project_secret(&row("sec_edge002", &project.id, "GROQ_KEY", "edge"))
+        .unwrap();
+    delete_the_old_way(&store, &project.id);
+    fake.fail.lock().unwrap().insert("sec_edge001".into());
+    let mut sweep = sweep(state);
+    let pass = sweep.pass().await;
+    assert!(pass.edge_failed);
+    assert_eq!(store.project_secrets(&project.id).unwrap().len(), 2);
+    // Next pass: the fresh secret goes first and is removed, even
+    // though sec_edge001 still refuses.
+    let pass = sweep.pass().await;
+    assert_eq!(pass.removed, 1);
+    assert!(pass.edge_failed);
+    let left = store.project_secrets(&project.id).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, "sec_edge001");
+}
+
+#[test]
+fn project_exists_distinguishes_present_from_absent() {
+    let store = Store::open_in_memory().unwrap();
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Exists".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(store.project_exists(&project.id).unwrap());
+    assert!(!store.project_exists("prj_nope").unwrap());
+}
+
+/// Waits until the fake Cloud has been tried `want` times, blocking
+/// on its notification so the paused clock moves by itself when
+/// nothing runs, blocking work included.
+async fn wait_attempts(fake: &FakeCloud, want: usize) {
+    // Let the spawned sweep register its first sleep before blocking.
+    tokio::task::yield_now().await;
+    tokio::time::timeout(std::time::Duration::from_secs(100 * 60 * 60), async {
+        while fake.attempt_times.lock().unwrap().len() < want {
+            fake.notified.notified().await;
+        }
+    })
+    .await
+    .expect("the sweep did not try the secret in time");
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_ends_when_nothing_is_left() {
+    let _guard = TEST_LOCK.lock().await;
+    let fake = cloud();
+    fake.reset();
+    let dir = tempfile::tempdir().unwrap();
+    let (_store, _engine, state, _app) = setup(dir.path());
+    let task = tokio::spawn(
+        quarkd::orphan_secrets::OrphanSecrets::new(
+            state,
+            cloud() as Arc<dyn quarkd::project_secrets::Cloud>,
+        )
+        .run(),
+    );
+    // The paused clock moves by itself once nothing runs.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(300), task)
+        .await
+        .expect("the sweep did not end");
+    assert!(fake.attempt_times.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_ends_after_everything_was_removed() {
+    let _guard = TEST_LOCK.lock().await;
+    let fake = cloud();
+    fake.reset();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _engine, state, _app) = setup(dir.path());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "RunDone".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .put_project_secret(&row("sec_edge001", &project.id, "HF_TOKEN", "edge"))
+        .unwrap();
+    store.delete_project(&project.id).unwrap();
+    let task = tokio::spawn(
+        quarkd::orphan_secrets::OrphanSecrets::new(
+            state,
+            cloud() as Arc<dyn quarkd::project_secrets::Cloud>,
+        )
+        .run(),
+    );
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(300), task)
+        .await
+        .expect("the sweep did not end");
+    assert!(store.project_secrets(&project.id).unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_waits_one_two_four_hours_capped_at_a_day() {
+    let _guard = TEST_LOCK.lock().await;
+    let fake = cloud();
+    fake.reset();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _engine, state, _app) = setup(dir.path());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "RunBackoff".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .put_project_secret(&row("sec_edge001", &project.id, "HF_TOKEN", "edge"))
+        .unwrap();
+    store.delete_project(&project.id).unwrap();
+    fake.fail.lock().unwrap().insert("sec_edge001".into());
+    let task = tokio::spawn(
+        quarkd::orphan_secrets::OrphanSecrets::new(
+            state,
+            cloud() as Arc<dyn quarkd::project_secrets::Cloud>,
+        )
+        .run(),
+    );
+    wait_attempts(&fake, 8).await;
+    // Distances between tries: 1, 2, 4, 8, 16, 24, 24 hours.
+    let times = fake.attempt_times.lock().unwrap().clone();
+    let hour = std::time::Duration::from_secs(60 * 60);
+    let waits: Vec<std::time::Duration> = times.windows(2).map(|w| w[1] - w[0]).collect();
+    assert_eq!(
+        waits,
+        vec![
+            hour,
+            hour * 2,
+            hour * 4,
+            hour * 8,
+            hour * 16,
+            hour * 24,
+            hour * 24
+        ]
+    );
+    assert!(!task.is_finished());
+}
+
+#[tokio::test]
+async fn longest_ago_first_lets_the_second_secret_go() {
+    let _guard = TEST_LOCK.lock().await;
+    let fake = cloud();
+    fake.reset();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _engine, state, _app) = setup(dir.path());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Rotate".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .put_project_secret(&row("sec_edge001", &project.id, "HF_TOKEN", "edge"))
+        .unwrap();
+    store
+        .put_project_secret(&row("sec_edge002", &project.id, "GROQ_KEY", "edge"))
+        .unwrap();
+    delete_the_old_way(&store, &project.id);
+    // Both refused: A goes first in pass 1, B first in pass 2.
+    fake.fail
+        .lock()
+        .unwrap()
+        .extend(["sec_edge001".into(), "sec_edge002".into()]);
+    let mut sweep = sweep(state);
+    assert!(sweep.pass().await.edge_failed);
+    assert!(sweep.pass().await.edge_failed);
+    // Only A is refused now. A was tried longest ago, so it goes
+    // first and blocks pass 3; B goes first in pass 4 and is gone.
+    fake.fail.lock().unwrap().remove("sec_edge002");
+    assert!(sweep.pass().await.edge_failed);
+    let pass = sweep.pass().await;
+    assert_eq!(pass.removed, 1);
+    let left = store.project_secrets(&project.id).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, "sec_edge001");
 }

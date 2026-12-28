@@ -17,7 +17,7 @@ use crate::store::{AuditEntry, AuditResult};
 /// The person and provenance a handler reads from the request
 /// extensions. Absence of a [`Person`] means Quark does not know who
 /// the change was made by.
-pub(super) struct AuditCall {
+pub(crate) struct AuditCall {
     pub person: Option<Person>,
     pub access: Option<crate::pairing::Access>,
 }

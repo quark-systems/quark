@@ -136,6 +136,48 @@ impl Store {
     pub fn delete_project_secret(&self, project_id: &str, id: &str) -> Result<()> {
         self.write(|tx, _| delete_project_secret_tx(tx, project_id, id))
     }
+
+    /// Whether a Project with `id` exists. `Ok(false)` is the only
+    /// answer that means gone: an error means unknown, and callers
+    /// must not treat unknown as gone.
+    pub fn project_exists(&self, id: &str) -> Result<bool> {
+        self.read(|c| {
+            Ok(
+                c.query_row("SELECT 1 FROM projects WHERE id = ?1", [id], |_| Ok(true))
+                    .optional()?
+                    .is_some(),
+            )
+        })
+    }
+
+    /// Secrets whose Project no longer exists: rows left behind when a
+    /// Project was deleted before its secrets were removed with it.
+    /// Archived, provisioning and moved Projects still have a row, so
+    /// their secrets are never returned here.
+    pub fn orphan_project_secrets(&self) -> Result<Vec<ProjectSecretRow>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "{SELECT} WHERE NOT EXISTS (SELECT 1 FROM projects WHERE projects.id = project_secrets.project_id) ORDER BY project_id, id"
+            ))?;
+            let rows = stmt.query_map([], row_from)?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    /// Deletes the secret's row only if no Project with its id exists
+    /// at this moment. Returns whether a row was deleted. A Project
+    /// recreated under the same id between the orphan check and this
+    /// delete keeps its secret's row.
+    pub fn delete_project_secret_if_no_project(&self, project_id: &str, id: &str) -> Result<bool> {
+        self.write(|tx, _| {
+            let n = tx.execute(
+                "DELETE FROM project_secrets WHERE project_id = ?1 AND id = ?2
+                 AND NOT EXISTS (SELECT 1 FROM projects WHERE id = ?1)",
+                rusqlite::params![project_id, id],
+            )?;
+            Ok(n > 0)
+        })
+    }
 }
 
 fn put_project_secret_tx(tx: &rusqlite::Transaction, row: &ProjectSecretRow) -> Result<()> {

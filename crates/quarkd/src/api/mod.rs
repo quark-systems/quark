@@ -4,7 +4,7 @@ mod accounts;
 mod activity;
 mod artifacts;
 mod attachments;
-mod audit;
+pub(crate) mod audit;
 pub(crate) mod automation;
 mod beads;
 mod classifier_key;
