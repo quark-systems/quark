@@ -1834,6 +1834,7 @@ async fn a_persons_own_account_runs_only_their_projects_work() {
             quark_systems::AccountOwner {
                 user_id: "usr_ada".into(),
                 name: "ada".into(),
+                issuer: String::new(),
             },
         )
         .await
@@ -1852,13 +1853,25 @@ async fn a_persons_own_account_runs_only_their_projects_work() {
     s.store
         .set_project_owner(
             &adas,
-            &quarkd::store::ProjectOwner::from_github("usr_ada", None, "1", "ada"),
+            &quarkd::store::ProjectOwner::from_github(
+                "https://cp.example",
+                "usr_ada",
+                None,
+                "1",
+                "ada",
+            ),
         )
         .unwrap();
     s.store
         .set_project_owner(
             &bens,
-            &quarkd::store::ProjectOwner::from_github("usr_ben", None, "2", "ben"),
+            &quarkd::store::ProjectOwner::from_github(
+                "https://cp.example",
+                "usr_ben",
+                None,
+                "2",
+                "ben",
+            ),
         )
         .unwrap();
     let ids =
@@ -1886,6 +1899,61 @@ async fn a_persons_own_account_runs_only_their_projects_work() {
 }
 
 #[tokio::test]
+async fn an_oidc_sign_in_with_a_cloud_id_is_not_the_cloud_owner() {
+    // The account is an OIDC person's (issuer https://id.example), whose
+    // subject happens to equal the Quark Cloud owner's id. It must get
+    // none of the Project owner's sign-ins.
+    let s = setup();
+    let dir = s.claude_dir("ada");
+    let ada = add(&s, json!({"harness": "claude-code", "config_dir": dir})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    s.accounts
+        .set_owner(
+            &ada,
+            quark_systems::AccountOwner {
+                user_id: "usr_ada".into(),
+                name: "ada".into(),
+                issuer: "https://id.example".into(),
+            },
+        )
+        .await
+        .unwrap();
+    s.quota.set(&dir, reading("claude", 80.0));
+    s.accounts.refresh_quota(None).await.unwrap();
+    let adas = project(&s, "adas").await;
+    s.store
+        .set_project_owner(
+            &adas,
+            &quarkd::store::ProjectOwner::from_github(
+                "https://cp.example",
+                "usr_ada",
+                None,
+                "1",
+                "ada",
+            ),
+        )
+        .unwrap();
+    let pool = s
+        .accounts
+        .pool_accounts("claude-code", Some(&adas))
+        .await
+        .unwrap();
+    assert!(
+        !pool.iter().any(|a| a.id == ada),
+        "OIDC sign-in with the same subject must not run the owner's work: {pool:?}"
+    );
+    let lease = s
+        .accounts
+        .lease(&Holder::Coordinator(adas), &agent(None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(lease.account_id, ada);
+}
+
+#[tokio::test]
 async fn a_projects_owner_signs_its_agents_in_as_themselves() {
     let s = setup();
     let dir = s.claude_dir("ada");
@@ -1899,6 +1967,7 @@ async fn a_projects_owner_signs_its_agents_in_as_themselves() {
             quark_systems::AccountOwner {
                 user_id: "usr_ada".into(),
                 name: "ada".into(),
+                issuer: String::new(),
             },
         )
         .await
@@ -1909,7 +1978,13 @@ async fn a_projects_owner_signs_its_agents_in_as_themselves() {
     s.store
         .set_project_owner(
             &adas,
-            &quarkd::store::ProjectOwner::from_github("usr_ada", None, "1", "ada"),
+            &quarkd::store::ProjectOwner::from_github(
+                "https://cp.example",
+                "usr_ada",
+                None,
+                "1",
+                "ada",
+            ),
         )
         .unwrap();
     let lease = |p: &str| {
@@ -2109,6 +2184,7 @@ async fn the_owners_runtime_kept_sign_ins_move_to_their_account() {
                 quark_systems::AccountOwner {
                     user_id: user.into(),
                     name: user.into(),
+                    issuer: String::new(),
                 },
             )
             .await
@@ -2195,6 +2271,7 @@ async fn the_owners_runtime_kept_sign_ins_move_to_their_account() {
             quark_systems::AccountOwner {
                 user_id: "usr_1".into(),
                 name: "usr_1".into(),
+                issuer: String::new(),
             },
         )
         .await

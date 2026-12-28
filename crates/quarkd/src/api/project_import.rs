@@ -592,7 +592,20 @@ async fn target(
     };
     if let Some((_, Some(have))) = &existing {
         // Importing into someone else's Project would add to their work.
-        if owner.as_ref().is_some_and(|o| o.user_id != have.user_id) {
+        if owner.as_ref().is_some_and(|o| {
+            !crate::person::keys_match(
+                &crate::person::PersonKey {
+                    issuer: have.issuer.clone(),
+                    subject: have.user_id.clone(),
+                },
+                &have.proof,
+                &crate::person::PersonKey {
+                    issuer: o.issuer.clone(),
+                    subject: o.user_id.clone(),
+                },
+                &o.proof,
+            )
+        }) {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "project_exists",

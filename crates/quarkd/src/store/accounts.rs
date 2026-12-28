@@ -488,13 +488,15 @@ impl Store {
         &self,
     ) -> Result<std::collections::HashMap<String, quark_systems::AccountOwner>> {
         self.read(|c| {
-            let mut st = c.prepare("SELECT account_id, user_id, name FROM account_owners")?;
+            let mut st =
+                c.prepare("SELECT account_id, user_id, name, issuer FROM account_owners")?;
             let rows = st.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     quark_systems::AccountOwner {
                         user_id: r.get(1)?,
                         name: r.get(2)?,
+                        issuer: r.get(3)?,
                     },
                 ))
             })?;
@@ -502,32 +504,50 @@ impl Store {
         })
     }
 
-    /// The Quark Cloud user who owns the Project a task's worker or a
-    /// coordinator works in; `None` for a Project with no owner.
+    /// The owner whose sign-ins run the work in a Project a task's worker
+    /// or a coordinator works in: only when the owner also runs the
+    /// work. `None` for a Project with no owner, and for one whose owner
+    /// only accounts for it, which behaves as one with no owner.
     pub fn work_owner(
         &self,
         project_id: Option<&str>,
         task_id: Option<&str>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<super::owners::WorkOwner>> {
         self.read(|c| {
-            Ok(match (project_id, task_id) {
+            use super::owners::WorkOwner;
+            let row = match (project_id, task_id) {
                 (Some(p), _) => c
                     .query_row(
-                        "SELECT user_id FROM project_owners WHERE project_id = ?1",
+                        "SELECT user_id, issuer, proof FROM project_owners
+                         WHERE project_id = ?1 AND runs_work != 0",
                         [p],
-                        |r| r.get(0),
+                        |r| {
+                            Ok(WorkOwner {
+                                subject: r.get(0)?,
+                                issuer: r.get(1)?,
+                                proof: r.get(2)?,
+                            })
+                        },
                     )
                     .optional()?,
                 (None, Some(t)) => c
                     .query_row(
-                        "SELECT po.user_id FROM tasks t JOIN project_owners po ON po.project_id = t.project_id
-                         WHERE t.id = ?1",
+                        "SELECT po.user_id, po.issuer, po.proof FROM tasks t
+                         JOIN project_owners po ON po.project_id = t.project_id
+                         WHERE t.id = ?1 AND po.runs_work != 0",
                         [t],
-                        |r| r.get(0),
+                        |r| {
+                            Ok(WorkOwner {
+                                subject: r.get(0)?,
+                                issuer: r.get(1)?,
+                                proof: r.get(2)?,
+                            })
+                        },
                     )
                     .optional()?,
                 (None, None) => None,
-            })
+            };
+            Ok(row)
         })
     }
 
@@ -539,9 +559,9 @@ impl Store {
     ) -> Result<()> {
         self.write(|tx, _events| {
             tx.execute(
-                "INSERT INTO account_owners (account_id, user_id, name) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(account_id) DO UPDATE SET user_id = ?2, name = ?3",
-                params![account_id, owner.user_id, owner.name],
+                "INSERT INTO account_owners (account_id, user_id, name, issuer) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(account_id) DO UPDATE SET user_id = ?2, name = ?3, issuer = ?4",
+                params![account_id, owner.user_id, owner.name, owner.issuer],
             )?;
             Ok(())
         })

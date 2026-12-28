@@ -131,10 +131,15 @@ pub enum AccountSource {
 /// The person an account belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct AccountOwner {
-    /// Their Quark Cloud user id.
+    /// Their Quark Cloud user id (the issuer's subject).
     pub user_id: String,
     /// Their name or login, for display.
     pub name: String,
+    /// The issuer that vouched for them (the control plane's address, no
+    /// trailing slash). Empty for rows written before issuers were kept:
+    /// that means this Quark's own Quark Cloud and nothing else.
+    #[serde(default)]
+    pub issuer: String,
 }
 
 /// A credential Quark keeps, as the API shows it: never the secret, only enough to recognise it.

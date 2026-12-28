@@ -78,7 +78,7 @@ pub use credentials::CredentialRow;
 pub use decisions::is_imported_decision;
 pub use failover::is_daemon_decision;
 pub use memory::{NewProposal, PendingLearning};
-pub use owners::ProjectOwner;
+pub use owners::{ProjectOwner, WorkOwner};
 pub use project_secrets::ProjectSecretRow;
 pub use pull_requests::{
     artifact_id, artifact_path, BaseClosed, CoordinatorMerge, MergeTellState, MergeWaitRow,

@@ -406,7 +406,7 @@ impl Issues {
             .project_owner(project_id)
             .ok()
             .flatten()
-            .map(|o| o.name)
+            .and_then(|o| owner_name(&o))
     }
 }
 
@@ -610,9 +610,43 @@ impl IssueProvider for Builtin {
     }
 }
 
+/// The owner's name for a tracker, which may be public: only a Quark
+/// Cloud owner who also runs the work is named. A declared or OIDC
+/// owner's name never appears here.
+fn owner_name(o: &crate::store::ProjectOwner) -> Option<String> {
+    (o.runs_work && (o.proof == "quark_cloud" || o.proof.is_empty())).then(|| o.name.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_declared_or_oidc_owner_name_never_reaches_a_tracker() {
+        let mut cloud = crate::store::ProjectOwner::from_github(
+            "https://cp.example",
+            "usr_1",
+            Some("Ada"),
+            "42",
+            "ada",
+        );
+        assert_eq!(owner_name(&cloud).as_deref(), Some("Ada"));
+        cloud.runs_work = false;
+        assert_eq!(owner_name(&cloud), None);
+        for proof in ["oidc", "declared"] {
+            let o = crate::store::ProjectOwner {
+                user_id: "usr_1".into(),
+                name: "Hidden".into(),
+                email: String::new(),
+                github: String::new(),
+                issuer: "https://id.example".into(),
+                proof: proof.into(),
+                contact_email: String::new(),
+                runs_work: true,
+            };
+            assert_eq!(owner_name(&o), None, "{proof} owner's name stays out");
+        }
+    }
 
     #[test]
     fn an_agent_write_carries_both_authors() {

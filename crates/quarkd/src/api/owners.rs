@@ -16,13 +16,16 @@ use crate::store::ProjectOwner;
 /// without a GitHub account in it.
 pub(super) fn caller_as_owner(claims: Option<&Claims>) -> Option<ProjectOwner> {
     let c = claims?;
+    let issuer = c.iss.trim_end_matches('/');
     let Some((id, login)) = c.github_account() else {
         return Some(ProjectOwner::without_github(
+            issuer,
             &c.sub,
             c.name.as_deref().unwrap_or(&c.sub),
         ));
     };
     Some(ProjectOwner::from_github(
+        issuer,
         &c.sub,
         c.name.as_deref(),
         id,
@@ -75,9 +78,12 @@ pub async fn put(
         ));
     };
     let o = owner.clone();
+    let changed_by = claims
+        .as_deref()
+        .and_then(crate::person::Person::from_claims);
     db(&state, move |s| {
         s.get_project(&id)?;
-        s.set_project_owner(&id, &o)
+        s.set_project_owner_by(&id, &o, changed_by.as_ref())
     })
     .await?;
     Ok(Json(owner))

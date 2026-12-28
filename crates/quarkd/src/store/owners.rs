@@ -10,21 +10,47 @@ use crate::now_rfc3339;
 /// The person a Project's commits are authored and committed as.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 pub struct ProjectOwner {
-    /// Their Quark Cloud user id.
+    /// Their Quark Cloud user id: the issuer's subject for them.
     pub user_id: String,
     /// The name commits carry.
     pub name: String,
     /// GitHub's noreply address for them, so GitHub links the commits to
-    /// their account.
+    /// their account. Empty for people who are not from GitHub; never
+    /// the contact email.
     pub email: String,
     /// Their GitHub login.
     pub github: String,
+    /// The issuer that vouched for them (the control plane's address, no
+    /// trailing slash). Empty means this Quark's own Quark Cloud.
+    #[serde(default)]
+    pub issuer: String,
+    /// How they were verified: `quark_cloud`, `oidc`, `gateway` or
+    /// `declared`. Empty marks a row an older quarkd wrote.
+    #[serde(default)]
+    pub proof: String,
+    /// Their contact email, kept apart from the commit address above.
+    /// Never returned by the owner API.
+    #[serde(skip_serializing)]
+    #[serde(default)]
+    pub contact_email: String,
+    /// Whether the owner also runs the work: their agent sign-ins run it
+    /// and its commits carry them. False for declared and OIDC owners,
+    /// for anyone filled in automatically, and for a Project whose
+    /// owner only accounts for it.
+    #[serde(default)]
+    pub runs_work: bool,
 }
 
 impl ProjectOwner {
     /// From a signed-in person's GitHub account: `name` when they have one,
-    /// else their login.
-    pub fn from_github(user_id: &str, name: Option<&str>, github_id: &str, login: &str) -> Self {
+    /// else their login. On Quark Cloud the owner also runs the work.
+    pub fn from_github(
+        issuer: &str,
+        user_id: &str,
+        name: Option<&str>,
+        github_id: &str,
+        login: &str,
+    ) -> Self {
         Self {
             user_id: user_id.into(),
             name: name
@@ -34,6 +60,10 @@ impl ProjectOwner {
                 .into(),
             email: format!("{github_id}+{login}@users.noreply.github.com"),
             github: login.into(),
+            issuer: issuer.trim_end_matches('/').into(),
+            proof: "quark_cloud".into(),
+            contact_email: String::new(),
+            runs_work: true,
         }
     }
 
@@ -41,52 +71,209 @@ impl ProjectOwner {
     /// Cloud on one machine): they own the Project, so their own agent
     /// sign-ins run its work, but its commits carry the App, as with no
     /// owner.
-    pub fn without_github(user_id: &str, name: &str) -> Self {
+    pub fn without_github(issuer: &str, user_id: &str, name: &str) -> Self {
         Self {
             user_id: user_id.into(),
             name: name.into(),
             email: String::new(),
             github: String::new(),
+            issuer: issuer.trim_end_matches('/').into(),
+            proof: "quark_cloud".into(),
+            contact_email: String::new(),
+            runs_work: true,
+        }
+    }
+
+    /// From a verified person who is not from Quark Cloud (OIDC, or a
+    /// declared person): they are accountable for the Project but do not
+    /// run its work, so no sign-in or commit follows them.
+    pub fn from_person(p: &crate::person::Person) -> Self {
+        Self {
+            user_id: p.subject.clone(),
+            name: p.name.clone().unwrap_or_default(),
+            email: String::new(),
+            github: String::new(),
+            issuer: p.issuer.clone(),
+            proof: p.proof.as_str().into(),
+            contact_email: p.email.clone().unwrap_or_default(),
+            runs_work: false,
+        }
+    }
+
+    fn from_row(r: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            user_id: r.get(0)?,
+            name: r.get(1)?,
+            email: r.get(2)?,
+            github: r.get(3)?,
+            issuer: r.get(4)?,
+            proof: r.get(5)?,
+            contact_email: r.get(6)?,
+            runs_work: r.get::<_, i64>(7)? != 0,
+        })
+    }
+}
+
+/// The owner whose sign-ins run the work in a Project: their issuer's
+/// subject, the issuer, and how they were verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkOwner {
+    pub issuer: String,
+    pub subject: String,
+    pub proof: String,
+}
+
+impl WorkOwner {
+    pub fn key(&self) -> crate::person::PersonKey {
+        crate::person::PersonKey {
+            issuer: self.issuer.clone(),
+            subject: self.subject.clone(),
         }
     }
 }
+
+const OWNER_SELECT: &str =
+    "SELECT user_id, name, email, github, issuer, proof, contact_email, runs_work FROM project_owners";
 
 impl Store {
     pub fn project_owner(&self, project_id: &str) -> Result<Option<ProjectOwner>> {
         self.read(|c| {
             Ok(c.query_row(
-                "SELECT user_id, name, email, github FROM project_owners WHERE project_id = ?1",
+                &format!("{OWNER_SELECT} WHERE project_id = ?1"),
                 [project_id],
-                |r| {
-                    Ok(ProjectOwner {
-                        user_id: r.get(0)?,
-                        name: r.get(1)?,
-                        email: r.get(2)?,
-                        github: r.get(3)?,
-                    })
-                },
+                ProjectOwner::from_row,
             )
             .optional()?)
         })
     }
 
     pub fn set_project_owner(&self, project_id: &str, owner: &ProjectOwner) -> Result<()> {
+        self.set_project_owner_by(project_id, owner, None)
+    }
+
+    /// Sets the Project's owner, recording the change (previous and new
+    /// person, who made it if known, when) in the private
+    /// `project_owner_audit` table. A change of owner sets `runs_work`
+    /// again for the new person; it is never carried over.
+    pub fn set_project_owner_by(
+        &self,
+        project_id: &str,
+        owner: &ProjectOwner,
+        changed_by: Option<&crate::person::Person>,
+    ) -> Result<()> {
         self.write(|tx, _events| {
+            let before: Option<ProjectOwner> = tx
+                .query_row(
+                    &format!("{OWNER_SELECT} WHERE project_id = ?1"),
+                    [project_id],
+                    ProjectOwner::from_row,
+                )
+                .optional()?;
+            let changed = before.as_ref().is_none_or(|b| {
+                b.user_id != owner.user_id
+                    || b.issuer != owner.issuer
+                    || b.proof != owner.proof
+                    || b.runs_work != owner.runs_work
+            });
             tx.execute(
-                "INSERT INTO project_owners (project_id, user_id, name, email, github, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO project_owners (project_id, user_id, name, email, github, issuer, proof, contact_email, runs_work, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(project_id) DO UPDATE SET user_id = ?2, name = ?3, email = ?4,
-                     github = ?5, updated_at = ?6",
+                     github = ?5, issuer = ?6, proof = ?7, contact_email = ?8,
+                     runs_work = ?9, updated_at = ?10",
                 params![
                     project_id,
                     owner.user_id,
                     owner.name,
                     owner.email,
                     owner.github,
+                    owner.issuer,
+                    owner.proof,
+                    owner.contact_email,
+                    owner.runs_work as i64,
                     now_rfc3339()
                 ],
             )?;
+            if changed {
+                tx.execute(
+                    "INSERT INTO project_owner_audit
+                     (ts, project_id, before_issuer, before_subject, before_proof,
+                      after_issuer, after_subject, after_proof, after_runs_work,
+                      changed_by_issuer, changed_by_subject, changed_by_proof)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        now_rfc3339(),
+                        project_id,
+                        before.as_ref().map(|b| b.issuer.as_str()),
+                        before.as_ref().map(|b| b.user_id.as_str()),
+                        before.as_ref().map(|b| b.proof.as_str()),
+                        owner.issuer,
+                        owner.user_id,
+                        owner.proof,
+                        owner.runs_work as i64,
+                        changed_by.map(|p| p.issuer.as_str()),
+                        changed_by.map(|p| p.subject.as_str()),
+                        changed_by.map(|p| p.proof.as_str()),
+                    ],
+                )?;
+            }
             Ok(())
+        })
+    }
+
+    /// Fills the issuer of owner rows that still have none (written
+    /// before issuers were kept) with this Quark's own Quark Cloud
+    /// address. Called at start when the control plane is configured.
+    pub fn fill_empty_issuers(&self, issuer: &str) {
+        let issuer = issuer.trim_end_matches('/');
+        if issuer.is_empty() {
+            return;
+        }
+        let _ = self.write(|tx, _| {
+            tx.execute(
+                "UPDATE project_owners SET issuer = ?1 WHERE issuer = ''",
+                [issuer],
+            )?;
+            tx.execute(
+                "UPDATE account_owners SET issuer = ?1 WHERE issuer = ''",
+                [issuer],
+            )?;
+            Ok(())
+        });
+    }
+
+    /// Owner-change audit rows, for tests only. No route or other code
+    /// reads them.
+    #[cfg(test)]
+    pub fn owner_audit(
+        &self,
+        project_id: &str,
+    ) -> Result<
+        Vec<(
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            bool,
+            Option<String>,
+        )>,
+    > {
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT before_issuer, before_subject, after_issuer, after_subject, after_runs_work, changed_by_subject
+                 FROM project_owner_audit WHERE project_id = ?1 ORDER BY id",
+            )?;
+            let rows = st.query_map([project_id], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)? != 0,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 }
@@ -108,7 +295,7 @@ mod tests {
         assert!(crate::credentials::git_env(&s, &p.id).is_empty());
         crate::credentials::set_core_git_identity(Some(("app[bot]".into(), "1+app[bot]@x".into())));
         assert_eq!(crate::credentials::git_env(&s, &p.id)[0].1, "app[bot]");
-        let o = ProjectOwner::from_github("usr_1", Some("Ada"), "42", "ada");
+        let o = ProjectOwner::from_github("https://cp.example", "usr_1", Some("Ada"), "42", "ada");
         s.set_project_owner(&p.id, &o).unwrap();
         assert_eq!(s.project_owner(&p.id).unwrap(), Some(o));
         let env = crate::credentials::git_env(&s, &p.id);
@@ -121,10 +308,78 @@ mod tests {
         crate::credentials::set_core_git_identity(Some(("app[bot]".into(), "1+app[bot]@x".into())));
         s.set_project_owner(
             &p.id,
-            &ProjectOwner::without_github("test-dana", "dana (test)"),
+            &ProjectOwner::without_github("https://cp.example", "test-dana", "dana (test)"),
         )
         .unwrap();
         assert_eq!(crate::credentials::git_env(&s, &p.id)[0].1, "app[bot]");
         crate::credentials::set_core_git_identity(None);
+    }
+
+    #[test]
+    fn an_accountable_only_owner_runs_no_work_and_commits_as_the_app() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut o =
+            ProjectOwner::from_github("https://cp.example", "usr_1", Some("Ada"), "42", "ada");
+        o.runs_work = false;
+        s.set_project_owner(&p.id, &o).unwrap();
+        assert_eq!(s.work_owner(Some(&p.id), None).unwrap(), None);
+        crate::credentials::set_core_git_identity(Some(("app[bot]".into(), "1+app[bot]@x".into())));
+        assert_eq!(
+            crate::credentials::git_env(&s, &p.id)[0].1,
+            "app[bot]",
+            "no owner identity when the owner does not run the work"
+        );
+        o.runs_work = true;
+        s.set_project_owner(&p.id, &o).unwrap();
+        let w = s.work_owner(Some(&p.id), None).unwrap().unwrap();
+        assert_eq!(
+            (w.issuer.as_str(), w.subject.as_str()),
+            ("https://cp.example", "usr_1")
+        );
+        assert!(crate::credentials::git_env(&s, &p.id)
+            .contains(&("GIT_AUTHOR_NAME".into(), "Ada".into())));
+        crate::credentials::set_core_git_identity(None);
+    }
+
+    #[test]
+    fn owner_change_is_recorded_and_runs_work_resets() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let first =
+            ProjectOwner::from_github("https://cp.example", "usr_1", Some("Ada"), "42", "ada");
+        s.set_project_owner(&p.id, &first).unwrap();
+        let mut declared = ProjectOwner::from_person(&crate::person::Person {
+            issuer: "urn:quark:instance:x".into(),
+            subject: "rand_1".into(),
+            name: Some("Dana".into()),
+            email: None,
+            proof: crate::person::Proof::Declared,
+        });
+        declared.runs_work = false;
+        s.set_project_owner(&p.id, &declared).unwrap();
+        let rows = s.owner_audit(&p.id).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].3, "usr_1");
+        assert!(rows[0].4, "Quark Cloud owner runs the work");
+        assert_eq!(rows[1].1.as_deref(), Some("usr_1"));
+        assert_eq!(rows[1].3, "rand_1");
+        assert!(
+            !rows[1].4,
+            "a change of owner does not carry runs_work over"
+        );
+        let stored = s.project_owner(&p.id).unwrap().unwrap();
+        assert!(!stored.runs_work);
+        assert_eq!(stored.proof, "declared");
     }
 }

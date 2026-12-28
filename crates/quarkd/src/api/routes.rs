@@ -314,7 +314,21 @@ pub(super) async fn owner_or_admin(
     }
     let pid = id.to_string();
     let owner = db(state, move |s| s.project_owner(&pid)).await?;
-    if owner.is_some_and(|o| o.user_id == c.sub) {
+    let candidate = crate::person::PersonKey::from_claims(c).unwrap_or(crate::person::PersonKey {
+        issuer: c.iss.trim_end_matches('/').to_owned(),
+        subject: c.sub.clone(),
+    });
+    if owner.is_some_and(|o| {
+        crate::person::keys_match(
+            &crate::person::PersonKey {
+                issuer: o.issuer.clone(),
+                subject: o.user_id.clone(),
+            },
+            &o.proof,
+            &candidate,
+            "quark_cloud",
+        )
+    }) {
         return Ok(());
     }
     Err(ApiError::new(

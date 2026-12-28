@@ -139,6 +139,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0091_merge_cooldown", additive),
     migration!("0092_secret_audit", additive),
     migration!("0093_audit_log", additive),
+    migration!("0094_owner_issuers", additive),
 ];
 
 /// The schema version a fully migrated database has.
@@ -438,6 +439,53 @@ mod tests {
             })
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn owner_issuers_migration_upgrades_from_92_and_keeps_existing_runners() {
+        const BEFORE: usize = 92;
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, m) in MIGRATIONS.iter().take(BEFORE).enumerate() {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(m.sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        conn.execute(
+            "INSERT INTO projects (id, name, created_at, updated_at) VALUES ('p', 'P', 't', 't')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_owners (project_id, user_id, name, email, github, updated_at)
+             VALUES ('p', 'usr_1', 'Ada', '42+ada@users.noreply.github.com', 'ada', 't')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO account_owners (account_id, user_id, name) VALUES ('a1', 'usr_1', 'Ada')",
+            [],
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let (issuer, runs_work): (String, i64) = conn
+            .query_row(
+                "SELECT issuer, runs_work FROM project_owners WHERE project_id = 'p'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(issuer, "", "issuer stays empty until start fills it");
+        assert_eq!(runs_work, 1, "existing owners ran their work");
+        let issuer: String = conn
+            .query_row(
+                "SELECT issuer FROM account_owners WHERE account_id = 'a1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(issuer, "");
     }
 
     #[test]

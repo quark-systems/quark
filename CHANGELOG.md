@@ -14,6 +14,10 @@ page lists every merged pull request.
 - Quark now keeps a private record of who changed a secret — a Project secret, a Project credential, an account key or host token, or the classifier key — when it knows the person from a verified sign-in. No sign-in token is stored, and there is no way to view the record yet.
 - Quark's private record of who changed a secret is now an audit log with one format, and it also names who is accountable for each change: the person who asked, or else the Project's owner. Older records are carried over. There is no way to view the log yet.
 
+### Changed
+
+- People are now matched by who vouched for them as well as their id, so a sign-in from one service can no longer be mistaken for a Quark Cloud account with the same id. A Project's owner also records whether they run its work: an accountable-only owner no longer changes which sign-ins run it or who its commits are authored as, and every change of owner is kept in a private record.
+
 ### Fixed
 
 - A message left unanswered when a worker is replaced no longer blocks its pull request's automatic merge for good: the new worker gets the message again, and the merge waits only until the new worker answers it.

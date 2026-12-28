@@ -29,6 +29,7 @@ fn owner_of(c: &Claims) -> quark_systems::AccountOwner {
     quark_systems::AccountOwner {
         user_id: c.sub.clone(),
         name,
+        issuer: c.iss.trim_end_matches('/').to_owned(),
     }
 }
 
@@ -58,9 +59,26 @@ async fn ensure_may_change(
     ))
 }
 
+fn account_owner_is(a: &Account, c: &Claims) -> bool {
+    a.owner.as_ref().is_some_and(|o| {
+        crate::person::keys_match(
+            &crate::person::PersonKey {
+                issuer: o.issuer.clone(),
+                subject: o.user_id.clone(),
+            },
+            "quark_cloud",
+            &crate::person::PersonKey {
+                issuer: c.iss.trim_end_matches('/').to_owned(),
+                subject: c.sub.clone(),
+            },
+            "quark_cloud",
+        )
+    })
+}
+
 fn may_change(a: &Account, c: &Claims) -> bool {
     match &a.owner {
-        Some(o) => o.user_id == c.sub,
+        Some(_) => account_owner_is(a, c),
         None => c.role == Some(quark_auth::Role::Admin),
     }
 }
@@ -149,7 +167,7 @@ pub async fn list(
 fn visible_to(a: &Account, claims: Option<&Claims>) -> bool {
     match (claims, &a.owner) {
         (None, _) | (_, None) => true,
-        (Some(c), Some(o)) => o.user_id == c.sub,
+        (Some(c), Some(_)) => account_owner_is(a, c),
     }
 }
 
@@ -1023,6 +1041,7 @@ mod tests {
             owner: owner.map(|u| AccountOwner {
                 user_id: u.into(),
                 name: u.into(),
+                issuer: String::new(),
             }),
         }
     }
