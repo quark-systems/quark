@@ -1543,6 +1543,64 @@ mod tests {
     }
 
     #[test]
+    fn claude_pretooluse_refuses_quark_tools_from_a_subagent_only() {
+        if shells().is_empty() {
+            return; // no shell on this host
+        }
+        let reg = ManifestRegistry::builtin();
+        let claude = reg.get("claude-code").unwrap();
+        let settings = claude
+            .launch
+            .optional
+            .iter()
+            .find_map(|group| {
+                group
+                    .iter()
+                    .position(|a| a == "--settings")
+                    .map(|i| group[i + 1].split("{if:").next().unwrap().to_string())
+            })
+            .expect("Claude Code gets --settings");
+        let v: Value = serde_json::from_str(&settings).unwrap();
+        let guard = v["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "^mcp__quark__.*$");
+        let run = |input: &str, token: bool| {
+            let mut c = std::process::Command::new("sh");
+            c.arg("-c")
+                .arg(&guard)
+                .env_remove("QUARK_WORKER_TOKEN")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
+            if token {
+                c.env("QUARK_WORKER_TOKEN", TEST_TOKEN);
+            }
+            let mut child = c.spawn().unwrap();
+            use std::io::Write as _;
+            child.stdin.take().unwrap().write_all(input.as_bytes()).ok();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let deny = run(
+            r#"{"agent_id":"a1","agent_type":"Explore","tool_name":"mcp__quark__done"}"#,
+            true,
+        );
+        assert!(deny.contains(r#""permissionDecision":"deny""#), "{deny}");
+        assert!(deny.contains("Return your result"), "{deny}");
+        // Main session (no agent_id), recall, another server, no token.
+        assert!(run(r#"{"tool_name":"mcp__quark__done"}"#, true).is_empty());
+        assert!(run(
+            r#"{"agent_id":"a1","tool_name":"mcp__quark__recall"}"#,
+            true
+        )
+        .is_empty());
+        assert!(run(r#"{"agent_id":"a1","tool_name":"mcp__other__done"}"#, true).is_empty());
+        assert!(run(r#"{"agent_id":"a1","tool_name":"mcp__quark__done"}"#, false).is_empty());
+    }
+
+    #[test]
     fn hook_commands_send_the_token_only_on_curls_stdin() {
         if shells().is_empty() || real_curl() == Path::new("curl") {
             return; // no shell or curl on this host

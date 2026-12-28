@@ -343,8 +343,9 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
         );
     }
     out.push_str(
-        "\nSubagents: do not call Quark's tools or append to the status file; return your \
-         result to you instead.\n",
+        "\nIf you start subagents, tell each one in its prompt not to use Quark's tools or \
+         the status file, and to return its result to you. Only you report. (A subagent may \
+         use `recall`: it is read-only.)\n",
     );
     out.push_str(&format!(
         "\nReport progress by appending one line per event to {}, such as \
@@ -562,9 +563,10 @@ mod tests {
         assert_eq!(p.files[1].0, Path::new("/state/p/t1/g1/tools/quark-memory"));
         assert_eq!(p.files[1].1, quark_worker::memory::MEMORY_SCRIPT);
         assert!(p.brief.contains("If you have Quark's own tools"));
-        // Subagents must not finish or report the task themselves.
+        // The worker must tell its subagents not to report themselves.
         assert!(
-            p.brief.contains("Subagents: do not call Quark's tools"),
+            p.brief
+                .contains("tell each one in its prompt not to use Quark's tools"),
             "{}",
             p.brief
         );

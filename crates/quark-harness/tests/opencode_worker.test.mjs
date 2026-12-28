@@ -24,7 +24,7 @@ async function until(what, check) {
 }
 
 /** The plugin running in a fake OpenCode whose Quark server has `status`. */
-async function start({ status = { status: "connected" }, answer = () => 200 } = {}) {
+async function start({ status = { status: "connected" }, answer = () => 200, failGet = 0 } = {}) {
   const calls = [];
   const quarkd = createServer((req, res) => {
     const call = { name: req.url.split("/").pop(), key: req.headers["idempotency-key"] };
@@ -57,11 +57,17 @@ async function start({ status = { status: "connected" }, answer = () => 200 } = 
     options: { variable: "OPENCODE_CONFIG_CONTENT" },
     event: { subscribe },
     session: {
-      get: async ({ sessionID }) => ({
-        id: sessionID,
-        parentID:
-          sessionID === "ses_child" ? "ses_main" : sessionID === "ses_grandchild" ? "ses_child" : undefined,
-      }),
+      get: async ({ sessionID }) => {
+        if (failGet > 0) {
+          failGet--;
+          throw new Error("session lookup failed");
+        }
+        return {
+          id: sessionID,
+          parentID:
+            sessionID === "ses_child" ? "ses_main" : sessionID === "ses_grandchild" ? "ses_child" : undefined,
+        };
+      },
       hook: async (name, fn) => {
         if (name === "context") hooks.context.push(fn);
         return { dispose: async () => {} };
@@ -146,7 +152,9 @@ test("a signal quarkd could not record is sent again under the same key", async 
   assert.notEqual(oc.calls[1].key, oc.calls[2].key);
 });
 
-const CLOSED = ["report", "ask", "learned", "pull_request", "artifact", "artifacts", "read_artifact", "resolve_comment", "done"];
+// `quark_fresh` is on no list anywhere: every `quark_*` tool but recall
+// is closed, whatever its name.
+const CLOSED = ["report", "ask", "learned", "pull_request", "artifact", "artifacts", "read_artifact", "resolve_comment", "done", "fresh"];
 
 test("a subagent's context has no Quark tools but recall, the main session keeps all", async () => {
   const oc = await start();
@@ -190,6 +198,42 @@ test("a subagent calling a closed Quark tool is refused before it runs", async (
   }
   await oc.hooks.tool[0]({ sessionID: "ses_child", tool: "quark_recall", input: {} });
   await oc.hooks.tool[0]({ sessionID: "ses_child", tool: "read", input: {} });
+});
+
+test("a foreign tool called done, ask or report stays open to a subagent", async () => {
+  const oc = await start();
+  const child = { sessionID: "ses_child", tools: { done: {}, ask: {}, report: {}, quark_done: {}, quark_recall: {} } };
+  await oc.hooks.context[0](child);
+  assert.deepEqual(Object.keys(child.tools).sort(), ["ask", "done", "quark_recall", "report"]);
+  for (const name of ["done", "ask", "report"]) {
+    const ev = { sessionID: "ses_child", action: name, effect: "allow" };
+    await oc.hooks.permission[0](ev);
+    assert.equal(ev.effect, "allow", name);
+    await oc.hooks.tool[0]({ sessionID: "ses_child", tool: name, input: {} });
+  }
+});
+
+test("a lookup that fails once is asked again and still refuses a subagent", async () => {
+  const oc = await start({ failGet: 1 });
+  const child = { sessionID: "ses_child", tools: { quark_done: {}, quark_recall: {} } };
+  await oc.hooks.context[0](child);
+  assert.deepEqual(Object.keys(child.tools), ["quark_recall"]);
+  await assert.rejects(() => oc.hooks.tool[0]({ sessionID: "ses_child", tool: "quark_done", input: {} }), /started you/);
+});
+
+test("a lookup that keeps failing refuses, saying Quark could not tell", async () => {
+  const oc = await start({ failGet: 99 });
+  await assert.rejects(
+    () => oc.hooks.tool[0]({ sessionID: "ses_child", tool: "quark_done", input: {} }),
+    /could not tell.*main session may call it again/s,
+  );
+  const child = { sessionID: "ses_child", tools: { quark_done: {}, quark_recall: {} } };
+  await oc.hooks.context[0](child);
+  assert.deepEqual(Object.keys(child.tools), ["quark_recall"]);
+  const ev = { sessionID: "ses_child", action: "quark_done", effect: "allow" };
+  await oc.hooks.permission[0](ev);
+  assert.equal(ev.effect, "deny");
+  assert.match(ev.message, /could not tell/);
 });
 
 test("it is ready once OpenCode has Quark's tools", async () => {

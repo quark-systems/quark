@@ -179,8 +179,8 @@ Every worker's brief carries the same rule in one line, for the agents below tha
 | Agent | Subagent and Quark's tools |
 |---|---|
 | OpenCode | Closed, as above: plugin by session parent, plus a `deny` for `explore` and `general` in Quark's configuration. |
-| Claude Code | Not closed. Built-in subagents (Explore, Plan, general-purpose) include MCP tools, so a subagent has the `quark` server the main session was launched with. Quark defines no subagents of its own to restrict with `disallowedTools`, and a settings rule would apply to the main session too. The brief line is the only guard. |
-| Codex | Not closed. A custom agent inherits the parent's MCP servers and cannot override `mcp_servers`, so a subagent has the `quark` server. The brief line is the only guard. |
+| Claude Code | Closed. The `PreToolUse` hook Quark adds with `--settings` (matcher `^mcp__quark__.*$`) denies a Quark tool other than `recall` when the hook input carries `agent_id`, which Claude Code sets only inside a subagent or teammate (hooks reference, [code.claude.com/docs/en/hooks.md](https://code.claude.com/docs/en/hooks.md)); the main session has no `agent_id` and is left alone. |
+| Codex | Not closed. A custom agent inherits the parent's MCP servers and cannot override `mcp_servers`, so a subagent has the `quark` server. Codex's `PreToolUse` input has no field naming the subagent (`session_id` is the parent's; `agent_id`/`agent_type` appear only on `SubagentStart`/`SubagentStop`, [developers.openai.com/codex/hooks](https://developers.openai.com/codex/hooks/)), so no hook can tell a subagent's call apart. The brief line is the only guard. |
 | Kiro CLI, IBM Bob, Antigravity CLI, Pi | Not closed. Quark has no documented way, in the versions it checks, to keep a subagent from the tools the main session gets (Kiro's agent file, Bob's plugin, agy's added folder, Pi's extension). The brief line is the only guard. |
 | All other agents | No Quark tools to close; only the status file, which the brief line covers. |
 
