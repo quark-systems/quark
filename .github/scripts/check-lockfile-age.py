@@ -213,13 +213,24 @@ def npm_items(base_text, head_text, path):
                               "version": version, "kind": "fail",
                               "reason": f"integrity removed for {name} {version} "
                                         f"at the same version"})
-        elif not entry.get("integrity"):
+        elif (name, version, resolved) in base_identities:
             # A new installation path for a version already in the
-            # lockfile still needs its integrity.
-            items.append({"path": path, "ecosystem": "npm", "name": name,
-                          "version": version, "kind": "fail",
-                          "reason": f"new installation of {name} {version} "
-                                    f"has no integrity"})
+            # lockfile (a hoist): compare its integrity against the
+            # base occurrences of the same identity. Missing integrity
+            # on a new installation is a failure, as is a changed one.
+            base_integrities = {before["integrity"] for before in base.values()
+                                if npm_identity(before) == (name, version, resolved)
+                                and judgeable(before) and before.get("integrity")}
+            if not entry.get("integrity"):
+                items.append({"path": path, "ecosystem": "npm", "name": name,
+                              "version": version, "kind": "fail",
+                              "reason": f"new installation of {name} {version} "
+                                        f"has no integrity"})
+            elif base_integrities and entry["integrity"] not in base_integrities:
+                items.append({"path": path, "ecosystem": "npm", "name": name,
+                              "version": version, "kind": "fail",
+                              "reason": f"integrity changed for {name} {version} "
+                                        f"at the same version"})
         elif (name, version, resolved) not in base_identities \
                 and (name, version, resolved) not in new_identities_seen:
             # A new identity, judged once however many paths use it.
@@ -384,8 +395,9 @@ def check(items, registry, exceptions, now):
     for distinct packages are fetched in parallel first, so the number
     of packages does not cost one request-time each in sequence."""
     problems, lines = [], []
-    age_items = [item for item in items if item["kind"] == "age"
-                 and (item["ecosystem"], item["name"], item["version"]) not in exceptions]
+    # Excepted items still need their registry lookup: an exception
+    # excuses only the age, never a yanked version.
+    age_items = [item for item in items if item["kind"] == "age"]
     wanted = sorted({(item["ecosystem"], item["name"]) for item in age_items})
     if wanted:
         # Best effort only: a package that cannot be read here is
@@ -406,11 +418,6 @@ def check(items, registry, exceptions, now):
         if item["kind"] == "fail":
             problems.append(f"FAIL: {path}: {item['reason']}")
             continue
-        reason = exceptions.get((item["ecosystem"], name, version))
-        if reason is not None:
-            lines.append(f"ok: {path}: {name} {version} excepted as a security "
-                         f"update: {reason} (see {EXCEPTIONS_FILE})")
-            continue
         try:
             if item["ecosystem"] == "cargo":
                 published, yanked = registry.crate(name, version)
@@ -424,7 +431,13 @@ def check(items, registry, exceptions, now):
         if yanked:
             problems.append(
                 f"FAIL: {path}: {name} {version}: yanked (published {published.isoformat()}, "
-                f"age {format_age(age)}); yanked versions are never accepted")
+                f"age {format_age(age)}); yanked versions are never accepted, "
+                f"exception or not")
+            continue
+        reason = exceptions.get((item["ecosystem"], name, version))
+        if reason is not None and age < MIN_AGE_SECONDS:
+            lines.append(f"ok: {path}: {name} {version} excepted as a security "
+                         f"update: {reason} (see {EXCEPTIONS_FILE})")
             continue
         if age < MIN_AGE_SECONDS:
             old_enough_at = datetime.fromtimestamp(

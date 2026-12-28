@@ -353,6 +353,28 @@ class LockfileAgeTest(unittest.TestCase):
         self.assertIn("vue 3.5.0", result.stderr)
         self.assertIn("not https://registry.npmjs.org", result.stderr)
 
+    def test_npm_hoisted_path_with_changed_integrity_fails(self):
+        # The package moves from a nested path to the root path, and
+        # its integrity changes at the same version and resolved URL.
+        base = npm_lock(
+            {"name": "react", "key": "parent/node_modules/react",
+             "version": "19.0.0", "integrity": "sha512-aaa"})
+        head = npm_lock(
+            {"name": "react", "version": "19.0.0", "integrity": "sha512-bbb"})
+        result = self.run_check(
+            {"app/package-lock.json": base}, {"app/package-lock.json": head}, {})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("integrity changed", result.stderr)
+
+    def test_exception_does_not_excuse_a_yanked_crate(self):
+        result = self.run_check(
+            {"Cargo.lock": cargo_lock(("uuid", "1.29.3"))},
+            {"Cargo.lock": cargo_lock(("uuid", "1.30.0"))},
+            {"cargo:uuid": {"1.30.0": {"pubtime": "2026-12-26T00:00:00Z", "yanked": True}}},
+            exceptions="cargo uuid 1.30.0 CVE-2026-0001 security fix, must ship now\n")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("yanked", result.stderr)
+
     def test_npm_deleting_one_installation_passes(self):
         # Removing a duplicate installation path is not stripping an
         # integrity field from the one that remains.
