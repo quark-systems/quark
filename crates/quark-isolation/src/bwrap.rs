@@ -190,8 +190,11 @@ pub(crate) fn process_only_probe_args(exe: &Path, host_ns: &str) -> Vec<String> 
     a.extend([
         "/bin/sh".into(),
         "-c".into(),
-        "[ \"$(readlink /proc/self/ns/pid)\" != \"$1\" ] || exit 3; \
-         [ \"$(readlink /proc/1/ns/pid)\" = \"$(readlink /proc/self/ns/pid)\" ] || exit 4"
+        "self_ns=$(readlink /proc/self/ns/pid) || exit 5; \
+         one_ns=$(readlink /proc/1/ns/pid) || exit 5; \
+         [ -n \"$self_ns\" ] && [ -n \"$one_ns\" ] || exit 5; \
+         [ \"$self_ns\" != \"$1\" ] || exit 3; \
+         [ \"$one_ns\" = \"$self_ns\" ] || exit 4"
             .into(),
         "--".into(),
         host_ns.into(),
@@ -367,7 +370,7 @@ mod ssh {
         let Some(name) = first.as_os_str().to_str() else {
             return Vec::new();
         };
-        if !name.contains(['*', '?']) {
+        if !name.contains(['*', '?', '[']) {
             prefix.push(name);
             return expand_rest(prefix, rest.to_vec());
         }
@@ -642,6 +645,15 @@ mod ssh {
                     dir.path().join("vendors/b/client.conf"),
                 ]
             );
+        }
+
+        #[test]
+        fn bracket_only_components_expand() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("10.conf"), "Host *\n").unwrap();
+            std::fs::write(dir.path().join("9a.conf"), "Host *\n").unwrap();
+            let pattern = format!("{}/[0-9][0-9].conf", dir.path().display());
+            assert_eq!(expand_include(&pattern), vec![dir.path().join("10.conf")]);
         }
 
         #[test]

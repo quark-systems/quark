@@ -224,6 +224,11 @@ async fn check_process_only_for(exe: &Path) -> Result<(), ProcessOnlyCheck> {
         Some(0) => {}
         Some(3) => return Err(ProcessOnlyCheck::SamePidNamespace),
         Some(4) => return Err(ProcessOnlyCheck::NoFreshProc),
+        Some(5) => {
+            return Err(ProcessOnlyCheck::BwrapFailed(
+                "could not read namespace links (readlink missing?)".into(),
+            ));
+        }
         Some(code) => {
             let first = String::from_utf8_lossy(&out.stderr)
                 .lines()
@@ -535,10 +540,11 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn check_reports_a_wrapper_that_shows_host_pids() {
+    async fn check_reports_a_wrapper_without_a_namespace() {
         // A fake "bwrap" that runs the command it is given without a
-        // namespace: the PID namespace inside is the host's, so the
-        // check must say so instead of trusting a zero exit.
+        // namespace: the probe cannot verify a new namespace (the
+        // host's pid 1 is not readable here), so the check fails
+        // honestly instead of trusting a zero exit.
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("bwrap");
         std::fs::write(
@@ -551,10 +557,42 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        assert_eq!(
+        assert!(matches!(
             check_process_only_for(&fake).await,
-            Err(ProcessOnlyCheck::SamePidNamespace)
-        );
+            Err(ProcessOnlyCheck::BwrapFailed(_)) | Err(ProcessOnlyCheck::SamePidNamespace)
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn check_passes_with_a_real_new_namespace() {
+        // A fake "bwrap" that makes a real PID namespace with a
+        // fresh /proc via unshare: the check must pass.
+        let Some(unshare) = find_on_path("unshare") else {
+            eprintln!("SKIPPED unshare: no unshare on PATH");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("bwrap");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec {} --user --map-root-user --pid --fork --mount-proc \"$@\"\n",
+                unshare.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The namespace probe passes; the fake ignores the ssh
+        // binds, so only the ssh step may fail.
+        assert!(matches!(
+            check_process_only_for(&fake).await,
+            Ok(()) | Err(ProcessOnlyCheck::SshConfig(_))
+        ));
     }
 
     #[cfg(target_os = "linux")]
