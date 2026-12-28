@@ -679,16 +679,19 @@ mod tests {
         let plan = Plan::default();
         let t0 = Instant::now();
         let q = quiet("t", "g", 16);
-        assert_eq!(kinds(&plan.decide(&[q.clone()], AFTER, t0)), ["nudge"]);
         assert_eq!(
-            kinds(&plan.decide(&[q.clone()], AFTER, t0 + mins(20))),
+            kinds(&plan.decide(std::slice::from_ref(&q), AFTER, t0)),
+            ["nudge"]
+        );
+        assert_eq!(
+            kinds(&plan.decide(std::slice::from_ref(&q), AFTER, t0 + mins(20))),
             ["wake"]
         );
         // The request failed: forget the wake, so it is not held
         // back for WAKE_EVERY by a wake nobody received.
         plan.wake_failed(&q);
         assert_eq!(
-            kinds(&plan.decide(&[q.clone()], AFTER, t0 + mins(25))),
+            kinds(&plan.decide(std::slice::from_ref(&q), AFTER, t0 + mins(25))),
             ["wake"]
         );
     }
