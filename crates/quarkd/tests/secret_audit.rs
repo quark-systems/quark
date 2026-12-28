@@ -281,8 +281,14 @@ async fn without_a_person_the_record_says_not_known_and_events_stay_clean() {
     // The event log gained nothing about the person or the value.
     for event in store.events_after(0, 100).unwrap() {
         let text = serde_json::to_string(&event.payload).unwrap();
-        assert!(!text.contains("FAKE-VALUE-9f3"), "{text}");
-        assert!(!text.contains("usr_ada"), "{text}");
+        assert!(
+            !text.contains("FAKE-VALUE-9f3"),
+            "a value leaked into a readable surface"
+        );
+        assert!(
+            !text.contains("usr_ada"),
+            "a person leaked into a readable surface"
+        );
     }
     // An OIDC person does not become a Project owner.
     assert!(store.project_owner(&project.id).unwrap().is_none());
@@ -510,7 +516,7 @@ async fn creating_and_deleting_a_key_account_records_the_key() {
         Some(json!({"harness": "kiro", "api_key": "FAKE-KEY-1"})),
     )
     .await;
-    assert_eq!(status, 201, "{account}");
+    assert_eq!(status, 201, "unexpected status creating account");
     let id = account["id"].as_str().unwrap().to_string();
     assert_eq!(
         call(&app, "DELETE", &format!("/v1/accounts/{id}"), None).await,
@@ -646,7 +652,7 @@ async fn a_known_persons_change_leaks_nowhere_a_viewer_can_read() {
         None,
     )
     .await;
-    assert_eq!(status, 200, "{activity}");
+    assert_eq!(status, 200, "unexpected status reading activity");
     let (_, all_activity) = call_body(&app, "GET", "/v1/activity", None).await;
     let (_, manifest) = call_body(
         &app,
@@ -666,7 +672,10 @@ async fn a_known_persons_change_leaks_nowhere_a_viewer_can_read() {
             "https://id.example",
             "sub_oidc_1",
         ] {
-            assert!(!text.contains(secret), "{text}");
+            assert!(
+                !text.contains(secret),
+                "a person leaked into a readable surface"
+            );
         }
     }
     // The event stream replays the store events: none names the person.
@@ -678,7 +687,10 @@ async fn a_known_persons_change_leaks_nowhere_a_viewer_can_read() {
             "https://id.example",
             "sub_oidc_1",
         ] {
-            assert!(!text.contains(secret), "{text}");
+            assert!(
+                !text.contains(secret),
+                "a person leaked into a readable surface"
+            );
         }
     }
 }
@@ -752,7 +764,7 @@ async fn an_oidc_person_creating_a_project_leaves_no_owner_row() {
         Some(json!({"name": "Oidc Project", "workspace_path": ws})),
     )
     .await;
-    assert_eq!(status, 201, "{created}");
+    assert_eq!(status, 201, "unexpected status creating project");
     let id = created["id"].as_str().unwrap().to_string();
     assert!(store.project_owner(&id).unwrap().is_none());
 }
@@ -807,7 +819,7 @@ async fn a_put_off_removal_records_delete_requested_with_the_person() {
         Some(json!({"harness": "kiro", "api_key": "FAKE-KEY-1"})),
     )
     .await;
-    assert_eq!(status, 201, "{account}");
+    assert_eq!(status, 201, "unexpected status creating account");
     let id = account["id"].as_str().unwrap().to_string();
     // A running task holds the account, so removal is put off.
     let project = store
@@ -833,7 +845,7 @@ async fn a_put_off_removal_records_delete_requested_with_the_person() {
         Some(json!({})),
     )
     .await;
-    assert_eq!(status, 200, "{outcome}");
+    assert_eq!(status, 200, "unexpected status removing account");
     assert_eq!(outcome["removed"], false);
     let rows = store.secret_audit_rows_for_tests().unwrap();
     assert_eq!(
@@ -905,8 +917,14 @@ async fn logs_hold_no_token_or_value() {
         );
     }
     let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
-    assert!(!text.contains("FAKE-TOKEN-7d2"), "{text}");
-    assert!(!text.contains("FAKE-VALUE-9f3"), "{text}");
+    assert!(
+        !text.contains("FAKE-TOKEN-7d2"),
+        "a token leaked into the logs"
+    );
+    assert!(
+        !text.contains("FAKE-VALUE-9f3"),
+        "a value leaked into a readable surface"
+    );
 }
 
 /// A secret store that keeps values but refuses every deletion, so a
@@ -1037,7 +1055,7 @@ async fn a_refused_account_deletion_records_delete_failed() {
         Some(json!({"harness": "kiro", "api_key": "FAKE-KEY-1"})),
     )
     .await;
-    assert_eq!(status, 201, "{account}");
+    assert_eq!(status, 201, "unexpected status creating account");
     let id = account["id"].as_str().unwrap().to_string();
     assert_eq!(
         call(&app, "DELETE", &format!("/v1/accounts/{id}"), None).await,
@@ -1174,7 +1192,7 @@ async fn finish_removals_records_delete_failed_when_the_store_refuses() {
         Some(json!({"harness": "kiro", "api_key": "FAKE-KEY-1"})),
     )
     .await;
-    assert_eq!(status, 201, "{account}");
+    assert_eq!(status, 201, "unexpected status creating account");
     let id = account["id"].as_str().unwrap().to_string();
     let project = store
         .create_project(quark_systems::CreateProject {
@@ -1199,7 +1217,7 @@ async fn finish_removals_records_delete_failed_when_the_store_refuses() {
         Some(json!({})),
     )
     .await;
-    assert_eq!(status, 200, "{outcome}");
+    assert_eq!(status, 200, "unexpected status removing account");
     assert_eq!(outcome["removed"], false);
     // Work finishes; the cleanup runs on its own, with no person.
     {

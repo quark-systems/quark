@@ -406,11 +406,23 @@ pub async fn clear_key(
     ensure_may_change(&state, claims.as_deref(), &id).await?;
     ensure_secrets(&rt)?;
     let audit = super::secret_audit::AuditCall::new(person, access);
-    let kept = db(&state, |s| s.default_account_keys())
-        .await
-        .map(|keys| keys.contains(&id));
+    // Presence from the secret store itself, not the marker:
+    // `clear_default_key` clears the marker before deleting, so a
+    // retry after a failed deletion must still see the key is there.
+    let kept = {
+        // A failed lookup counts as kept: do not skip the record.
+        !matches!(
+            state
+                .accounts
+                .credentials()
+                .secrets()
+                .lookup(&crate::accounts::key_service(&id))
+                .await,
+            quark_supervisor::Lookup::Absent
+        )
+    };
     let (account, removed) = state.accounts.clear_default_key(&id).await?;
-    if matches!(kept, Err(_) | Ok(true)) {
+    if kept {
         audit
             .record_after(
                 &state,
