@@ -140,10 +140,9 @@ async fn call(
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
     let text = String::from_utf8(bytes.to_vec()).unwrap();
     for marker in ["FAKE-VALUE-9f3", "FAKE-TOKEN-7d2", "sk-audit-test"] {
-        assert!(
-            !text.contains(marker),
-            "{method} {uri} answered with a secret value"
-        );
+        // No request data in the message: a response must never echo
+        // a secret value, and the failure text must not either.
+        assert!(!text.contains(marker), "a response echoed a secret value");
     }
     status
 }
