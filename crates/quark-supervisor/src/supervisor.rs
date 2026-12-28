@@ -4782,7 +4782,10 @@ impl Supervisor {
         let has_claim = |repo: &str| !pull_requests::claims_in(message, repo).1.is_empty();
         // git is only asked about the repo when there may be a number.
         let text = match message {
-            WorkerMessage::Report { note, .. } => note.contains(|c: char| c.is_ascii_digit()),
+            WorkerMessage::Report { note, .. }
+            | WorkerMessage::PullRequest { note, .. } => {
+                note.contains(|c: char| c.is_ascii_digit())
+            }
             WorkerMessage::Done { .. } => true,
             _ => false,
         };

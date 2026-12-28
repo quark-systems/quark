@@ -257,10 +257,8 @@ fn tool_message(name: &str, args: &Value) -> Result<WorkerMessage, ToolError> {
                         .into(),
                 ));
             }
-            WorkerMessage::Report {
-                state: "working".into(),
+            WorkerMessage::PullRequest {
                 note: optional("note").unwrap_or_else(|| format!("pull request {}", prs[0])),
-                key: None,
                 pull_requests: prs,
             }
         }

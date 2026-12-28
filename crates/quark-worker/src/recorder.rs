@@ -418,6 +418,7 @@ fn validate(message: &WorkerMessage) -> Result<()> {
     };
     match message {
         WorkerMessage::Report { state, .. } => empty("state", state),
+        WorkerMessage::PullRequest { note, .. } => empty("note", note),
         WorkerMessage::Ask { key, question } => {
             empty("key", key)?;
             empty("question", question)

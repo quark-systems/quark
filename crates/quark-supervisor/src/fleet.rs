@@ -1813,6 +1813,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_progress_report_starts_a_new_round_after_done() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        fleet
+            .apply(&worker_event(
+                3,
+                "t1",
+                "g1",
+                sys_ts(110),
+                WorkerMessage::Done {
+                    summary: "done".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        let non_rounds = [
+            WorkerMessage::PullRequest {
+                pull_requests: vec!["https://github.com/o/r/pull/9".into()],
+                note: "https://github.com/o/r/pull/9".into(),
+            },
+            WorkerMessage::Learned {
+                fact: "tests need one thread".into(),
+            },
+            WorkerMessage::Artifact {
+                path: "plan.md".into(),
+                title: Some("Plan".into()),
+                slug: None,
+                kind: None,
+            },
+            WorkerMessage::Ask {
+                key: "default".into(),
+                question: "which one?".into(),
+            },
+        ];
+        let mut seq = 4u64;
+        for m in non_rounds {
+            fleet
+                .apply(&worker_event(seq, "t1", "g1", sys_ts(110 + seq), m))
+                .await
+                .unwrap();
+            seq += 1;
+            let w = fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap();
+            assert!(
+                !w.last_report().is_some_and(|r| r.state == "working" && r.done_before),
+                "a non-progress message must not start a round: {w:?}"
+            );
+            assert!(!w.stopped_mid());
+        }
+        // A real progress report still is a round.
+        fleet
+            .apply(&worker_event(
+                seq,
+                "t1",
+                "g1",
+                sys_ts(200),
+                WorkerMessage::Report {
+                    pull_requests: Vec::new(),
+                    state: "working".into(),
+                    note: "fixing".into(),
+                    key: None,
+                },
+            ))
+            .await
+            .unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert!(w.last_report().is_some_and(|r| r.state == "working" && r.done_before));
+    }
+
+    #[tokio::test]
     async fn a_report_or_a_delivery_closes_the_mid_round_wake_gate() {
         let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
         for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {

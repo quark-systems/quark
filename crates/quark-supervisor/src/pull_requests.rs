@@ -76,6 +76,14 @@ pub(crate) fn claims_in(
             claims = quark_worker::pull_request_claims(note, repo);
             claims.iter_mut().for_each(|c| c.leads = false);
         }
+        WorkerMessage::PullRequest {
+            note,
+            pull_requests,
+            ..
+        } if pull_requests.is_empty() => {
+            claims = quark_worker::pull_request_claims(note, repo);
+            claims.iter_mut().for_each(|c| c.leads = false);
+        }
         WorkerMessage::Done {
             summary,
             pull_request,
@@ -118,7 +126,8 @@ pub(crate) fn claims_in(
 /// `message` naming `urls` too, after those it has.
 pub(crate) fn with_pull_requests(message: &mut WorkerMessage, urls: Vec<String>) {
     match message {
-        WorkerMessage::Report { pull_requests, .. } => pull_requests.extend(urls),
+        WorkerMessage::Report { pull_requests, .. }
+        | WorkerMessage::PullRequest { pull_requests, .. } => pull_requests.extend(urls),
         WorkerMessage::Done {
             pull_request,
             more_pull_requests,
