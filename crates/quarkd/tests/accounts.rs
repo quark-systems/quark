@@ -2048,7 +2048,12 @@ async fn pre_upgrade_rows_behave_like_the_old_code() {
         let task = s.store.list_tasks(&p).unwrap().remove(0);
         let next = s
             .accounts
-            .next_account(&task.id, "claude-code", Some("team"), std::slice::from_ref(&ada))
+            .next_account(
+                &task.id,
+                "claude-code",
+                Some("team"),
+                std::slice::from_ref(&ada),
+            )
             .await
             .unwrap()
             .unwrap();
