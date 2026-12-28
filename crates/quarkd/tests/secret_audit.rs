@@ -1698,3 +1698,56 @@ fn rows_taken_over_from_secret_audit_keep_their_person_and_become_not_recorded()
     assert_eq!(rows[0].accountable_source, "not_recorded");
     assert_eq!(rows[0].accountable_subject, None);
 }
+
+#[tokio::test]
+async fn deleting_an_owned_project_without_a_person_names_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = setup(dir.path());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Owned".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .set_project_owner(
+            &project.id,
+            &quarkd::store::ProjectOwner {
+                user_id: "usr_owner".into(),
+                name: "Owner Ada".into(),
+                email: "owner@example.com".into(),
+                github: "ownerada".into(),
+            },
+        )
+        .unwrap();
+    // No Person extension: the creation falls back to the owner, and
+    // the deletion must too, even though the owner row cascades away
+    // with the Project before the deletion entries are written.
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/v1/projects/{}/secrets", project.id),
+            Some(project_secret_body("FAKE-VALUE-9f3"))
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        call(
+            &app,
+            "DELETE",
+            &format!("/v1/projects/{}", project.id),
+            Some(json!({"confirm_name": "Owned"}))
+        )
+        .await,
+        204
+    );
+    let rows = store.audit_log_rows_for_tests().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!(row.accountable_source, "owner");
+        assert_eq!(row.accountable_subject.as_deref(), Some("usr_owner"));
+        assert_eq!(row.accountable_issuer, None);
+    }
+}

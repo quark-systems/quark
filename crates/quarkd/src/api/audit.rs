@@ -70,6 +70,30 @@ impl AuditCall {
         entry
     }
 
+    /// [`AuditCall::record`], but with a Project owner captured before
+    /// the Project (and its owner row) was deleted: the writer's
+    /// fallback would find no owner then, so the snapshot is passed
+    /// explicitly. A person who asked still wins.
+    pub fn record_with_owner(
+        &self,
+        kind: &'static str,
+        action: &'static str,
+        secret_name: String,
+        project_id: Option<String>,
+        owner: Option<crate::store::ProjectOwner>,
+    ) -> AuditEntry {
+        let mut entry = self.record(kind, action, secret_name, project_id);
+        if self.person.is_none() {
+            if let Some(owner) = owner {
+                entry.accountable = Some(crate::store::Accountable {
+                    person: crate::store::AuditPerson::from_owner(&owner),
+                    source: crate::store::AccountableSource::Owner,
+                });
+            }
+        }
+        entry
+    }
+
     /// Records a removal that was asked for and did not happen, then
     /// the caller returns the error as before.
     pub async fn record_failed(
