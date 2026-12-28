@@ -97,10 +97,14 @@ fn answers_unpushed_and_local_work_and_zero_when_pushed() {
 }
 
 #[test]
-fn a_primary_checkout_or_a_bad_head_is_an_error_not_zero() {
+fn a_primary_checkout_answers_and_a_bad_head_is_an_error_not_zero() {
     let (dir, wt) = feat_worktree();
+    // A primary checkout is a standalone clone root, as on a worker
+    // host: it answers, even when git cannot count its unpushed work.
+    let out = relay(&serde_json::json!({"worktree": dir.path()}).to_string());
+    let got: quark_relay::worktree::Answer = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(got.error.is_none(), "{got:?}");
     for stdin in [
-        serde_json::json!({"worktree": dir.path()}).to_string(),
         serde_json::json!({"worktree": wt, "head_sha": "HEAD"}).to_string(),
         serde_json::json!({"worktree": wt, "head_sha": "../etc"}).to_string(),
     ] {

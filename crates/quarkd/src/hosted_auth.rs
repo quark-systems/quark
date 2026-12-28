@@ -385,6 +385,356 @@ impl OidcVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::rsa::KeySize;
+    use aws_lc_rs::signature::{
+        EcdsaKeyPair, Ed25519KeyPair, KeyPair as _, ECDSA_P256_SHA256_FIXED_SIGNING,
+        ECDSA_P384_SHA384_FIXED_SIGNING,
+    };
+    use base64::Engine as _;
+    use jsonwebtoken::{encode, Algorithm as Alg, EncodingKey, Header};
+    use serde_json::{json, Value};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const ISSUER: &str = "https://id.example";
+    const AUDIENCE: &str = "quark-proxy";
+
+    fn now() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    fn claims(exp: i64) -> Value {
+        json!({"iss": ISSUER, "aud": AUDIENCE, "exp": exp})
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn test_config() -> OidcConfig {
+        OidcConfig {
+            issuer: ISSUER.into(),
+            audience: vec![AUDIENCE.into()],
+            header: "authorization".into(),
+            emails: vec![],
+        }
+    }
+
+    /// A verifier whose key set is seeded directly, so no issuer is fetched.
+    async fn verifier_with(keys: Value) -> OidcVerifier {
+        let verifier = OidcVerifier::new(test_config());
+        let mut keys_guard = verifier.keys.write().await;
+        keys_guard.set = serde_json::from_value(keys).unwrap();
+        keys_guard.fetched = Some(Instant::now());
+        drop(keys_guard);
+        verifier
+    }
+
+    /// A throwaway signing key: either a jsonwebtoken encoding key, or an
+    /// RSA key pair kept whole (jsonwebtoken's aws-lc signer takes a PKCS#1
+    /// DER, not the PKCS#8 one aws-lc-rs exports, so RSA tokens are signed
+    /// by hand below).
+    enum TestKey {
+        Encoding(EncodingKey),
+        Rsa(aws_lc_rs::signature::RsaKeyPair),
+    }
+
+    fn sign(alg: Alg, key: &TestKey, claims: &Value) -> String {
+        let mut header = Header::new(alg);
+        header.kid = Some("k1".into());
+        match key {
+            TestKey::Encoding(key) => encode(&header, claims, key).unwrap(),
+            TestKey::Rsa(pair) => {
+                let signing = match alg {
+                    Alg::RS256 => &aws_lc_rs::signature::RSA_PKCS1_SHA256,
+                    Alg::RS384 => &aws_lc_rs::signature::RSA_PKCS1_SHA384,
+                    Alg::RS512 => &aws_lc_rs::signature::RSA_PKCS1_SHA512,
+                    Alg::PS256 => &aws_lc_rs::signature::RSA_PSS_SHA256,
+                    Alg::PS384 => &aws_lc_rs::signature::RSA_PSS_SHA384,
+                    Alg::PS512 => &aws_lc_rs::signature::RSA_PSS_SHA512,
+                    _ => panic!("RSA key for {alg:?}"),
+                };
+                let input = format!(
+                    "{}.{}",
+                    b64(serde_json::to_string(&header).unwrap().as_bytes()),
+                    b64(serde_json::to_string(claims).unwrap().as_bytes())
+                );
+                let mut sig = vec![0u8; pair.public_modulus_len()];
+                pair.sign(signing, &SystemRandom::new(), input.as_bytes(), &mut sig)
+                    .unwrap();
+                format!("{input}.{}", b64(&sig))
+            }
+        }
+    }
+
+    /// One RSA 2048 key, its public JWK, and a signing key for RS/PS.
+    fn rsa_key() -> (TestKey, Value) {
+        let pair = aws_lc_rs::signature::RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+        let pubkey = pair.public_key();
+        let jwk = json!({"keys": [{
+            "kty": "RSA", "kid": "k1", "use": "sig",
+            "n": b64(pubkey.modulus().big_endian_without_leading_zero()),
+            "e": b64(pubkey.exponent().big_endian_without_leading_zero()),
+        }]});
+        (TestKey::Rsa(pair), jwk)
+    }
+
+    fn ec_key(
+        alg: &'static aws_lc_rs::signature::EcdsaSigningAlgorithm,
+        crv: &str,
+    ) -> (TestKey, Value) {
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(alg, &SystemRandom::new()).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref()).unwrap();
+        let pubkey: &[u8] = pair.public_key().as_ref();
+        let half = (pubkey.len() - 1) / 2;
+        let jwk = json!({"keys": [{
+            "kty": "EC", "crv": crv, "kid": "k1", "use": "sig",
+            "x": b64(&pubkey[1..1 + half]),
+            "y": b64(&pubkey[1 + half..]),
+        }]});
+        (
+            TestKey::Encoding(EncodingKey::from_ec_der(pkcs8.as_ref())),
+            jwk,
+        )
+    }
+
+    fn ed_key() -> (TestKey, Value) {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let jwk = json!({"keys": [{
+            "kty": "OKP", "crv": "Ed25519", "kid": "k1", "use": "sig",
+            "x": b64(pair.public_key().as_ref()),
+        }]});
+        (
+            TestKey::Encoding(EncodingKey::from_ed_der(pkcs8.as_ref())),
+            jwk,
+        )
+    }
+
+    fn run_openssl(args: &[&str]) -> Vec<u8> {
+        let out = std::process::Command::new("openssl")
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("openssl {args:?}: {e}"));
+        assert!(
+            out.status.success(),
+            "openssl {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    /// A 1024-bit RSA key (PEM) and its public JWK. aws-lc-rs refuses to
+    /// load keys under 2048 bits, so the key is made and read back with the
+    /// `openssl` CLI (present on GitHub runners) instead of bringing the
+    /// `rsa` crate back as a dev-dependency.
+    fn rsa_1024() -> (tempfile::TempDir, Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let pem = dir.path().join("key.pem");
+        run_openssl(&[
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:1024",
+            "-out",
+            pem.to_str().unwrap(),
+        ]);
+        let modulus_hex = String::from_utf8(run_openssl(&[
+            "rsa",
+            "-in",
+            pem.to_str().unwrap(),
+            "-modulus",
+            "-noout",
+        ]))
+        .unwrap();
+        let modulus_hex = modulus_hex
+            .strip_prefix("Modulus=")
+            .unwrap()
+            .trim()
+            .trim_start_matches("00");
+        let mut n = Vec::with_capacity(modulus_hex.len() / 2);
+        for i in (0..modulus_hex.len()).step_by(2) {
+            n.push(u8::from_str_radix(&modulus_hex[i..i + 2], 16).unwrap());
+        }
+        assert_eq!(n.len(), 128, "1024-bit modulus");
+        let text = String::from_utf8(run_openssl(&[
+            "rsa",
+            "-in",
+            pem.to_str().unwrap(),
+            "-text",
+            "-noout",
+        ]))
+        .unwrap();
+        let exponent: u32 = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("publicExponent: "))
+            .and_then(|e| e.split(' ').next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut e = Vec::new();
+        let mut v = exponent;
+        while v > 0 {
+            e.push((v & 0xff) as u8);
+            v >>= 8;
+        }
+        e.reverse();
+        (
+            dir,
+            json!({"keys": [{
+                "kty": "RSA", "kid": "k1", "use": "sig",
+                "n": b64(&n), "e": b64(&e),
+            }]}),
+        )
+    }
+
+    #[tokio::test]
+    async fn refuses_an_rsa_key_smaller_than_2048_bits() {
+        // The old rust_crypto backend (the `rsa` crate) accepted any modulus
+        // up to 4096 bits, so a correctly signed 1024-bit token was accepted.
+        // aws-lc-rs only verifies 2048 to 8192 bits, so it is refused now.
+        let (dir, jwk) = rsa_1024();
+        let verifier = verifier_with(jwk).await;
+        let input = format!(
+            "{}.{}",
+            b64(br#"{"alg":"RS256","typ":"JWT","kid":"k1"}"#),
+            b64(serde_json::to_string(&claims(now() + 300))
+                .unwrap()
+                .as_bytes())
+        );
+        let sig = {
+            use std::io::Write as _;
+            use std::process::{Command, Stdio};
+            let mut child = Command::new("openssl")
+                .args([
+                    "dgst",
+                    "-sha256",
+                    "-sign",
+                    dir.path().join("key.pem").to_str().unwrap(),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            out.stdout
+        };
+        let token = format!("{input}.{}", b64(&sig));
+        assert!(verifier.verify(&token).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn accepts_correctly_signed_tokens_for_each_accepted_family() {
+        let good = claims(now() + 300);
+        let rsa = rsa_key();
+        let verifier = verifier_with(rsa.1.clone()).await;
+        for alg in [
+            Alg::RS256,
+            Alg::RS384,
+            Alg::RS512,
+            Alg::PS256,
+            Alg::PS384,
+            Alg::PS512,
+        ] {
+            assert!(
+                verifier.verify(&sign(alg, &rsa.0, &good)).await.is_ok(),
+                "{alg:?}"
+            );
+        }
+        let es256 = ec_key(&ECDSA_P256_SHA256_FIXED_SIGNING, "P-256");
+        verifier_with(es256.1)
+            .await
+            .verify(&sign(Alg::ES256, &es256.0, &good))
+            .await
+            .unwrap();
+        let es384 = ec_key(&ECDSA_P384_SHA384_FIXED_SIGNING, "P-384");
+        verifier_with(es384.1)
+            .await
+            .verify(&sign(Alg::ES384, &es384.0, &good))
+            .await
+            .unwrap();
+        let ed = ed_key();
+        verifier_with(ed.1)
+            .await
+            .verify(&sign(Alg::EdDSA, &ed.0, &good))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn refuses_changed_signature_wrong_issuer_audience_and_expired() {
+        let rsa = rsa_key();
+        let verifier = verifier_with(rsa.1).await;
+        let good = claims(now() + 300);
+        // Signed by a different RSA key, but naming the published kid.
+        let other = rsa_key();
+        assert!(verifier
+            .verify(&sign(Alg::RS256, &other.0, &good))
+            .await
+            .is_err());
+        // Signature segment altered after signing.
+        let mut token = sign(Alg::RS256, &rsa.0, &good);
+        let sig_start = token.rfind('.').unwrap() + 1;
+        token.replace_range(
+            sig_start..sig_start + 1,
+            if token.as_bytes()[sig_start] == b'A' {
+                "B"
+            } else {
+                "A"
+            },
+        );
+        assert!(verifier.verify(&token).await.is_err());
+        for bad in [
+            claims(now() + 300).modify(|c| c["iss"] = json!("https://other.example")),
+            claims(now() + 300).modify(|c| c["aud"] = json!("someone-else")),
+            claims(now() - 600),
+        ] {
+            assert!(verifier
+                .verify(&sign(Alg::RS256, &rsa.0, &bad))
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_hs256_and_none() {
+        let rsa = rsa_key();
+        let verifier = verifier_with(rsa.1).await;
+        let good = claims(now() + 300);
+        let hs = sign(
+            Alg::HS256,
+            &TestKey::Encoding(EncodingKey::from_secret(b"secret")),
+            &good,
+        );
+        assert!(verifier.verify(&hs).await.is_err());
+        let none = format!(
+            "{}.{}.",
+            b64(br#"{"alg":"none","typ":"JWT","kid":"k1"}"#),
+            b64(serde_json::to_string(&good).unwrap().as_bytes())
+        );
+        assert!(verifier.verify(&none).await.is_err());
+    }
+
+    trait Modify {
+        fn modify(self, f: impl FnOnce(&mut Value)) -> Value;
+    }
+    impl Modify for Value {
+        fn modify(mut self, f: impl FnOnce(&mut Value)) -> Value {
+            f(&mut self);
+            self
+        }
+    }
 
     #[test]
     fn the_override_opens_only_what_nothing_else_checks() {

@@ -405,17 +405,19 @@ impl NativeVerify {
                 .await
                 .map_err(core)?
             {
-                self.merge_held(
-                    ws,
-                    task,
-                    url,
-                    &format!(
-                        "{url} merged with {} still left: {}",
-                        left.len(),
-                        left.join("; ")
-                    ),
-                )
-                .await?;
+                self.merge
+                    .record_merge_left(
+                        &project,
+                        task,
+                        url,
+                        &format!(
+                            "{url} merged with {} still left: {}",
+                            left.len(),
+                            left.join("; ")
+                        ),
+                    )
+                    .await
+                    .map_err(core)?;
             }
             crate::clone_sync::after_merge(worker.assignment.repo.clone());
             return Ok(());

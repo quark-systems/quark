@@ -136,7 +136,10 @@ impl Steer {
         // delivery, or the file could not be read) the sequence guard
         // above is all there is.
         if let (Some(mark), Some(file)) = (&self.delivered_mark, file) {
-            if mark.identity == file.identity && file.len <= mark.len {
+            // At or below the mark's epoch: a reader rebuilt after a
+            // restart starts at epoch zero, below a persisted mark's
+            // epoch, and its pre-delivery lines still fall under it.
+            if mark.identity == file.identity && file.epoch <= mark.epoch && file.len <= mark.len {
                 return;
             }
         }

@@ -45,6 +45,29 @@ pub struct PrOwner {
     pub task: Option<TaskTarget>,
 }
 
+/// One wait row as stored, including `from_sha`, which the
+/// app-facing [`MergeWait`] does not carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeWaitRow {
+    pub kind: MergeWaitKind,
+    pub text: String,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub head_sha: Option<String>,
+    pub from_sha: Option<String>,
+}
+
+/// When a pull request's merge cooldown began: the first forge read
+/// that saw it out of draft on `head_sha`. A head Quark itself
+/// rebased keeps the epoch, with `from_sha` the head it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeCooldown {
+    pub head_sha: Option<String>,
+    pub from_sha: Option<String>,
+    /// RFC 3339 epoch start.
+    pub since: String,
+}
+
 /// What the store knows about telling the engine of a merge, from
 /// [`Store::merge_tell_state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,6 +498,35 @@ impl Store {
             if let Some(comments) = &pr.comments {
                 apply_comments(tx, events, &old, comments)?;
             }
+            if let Some(reactions) = &pr.reactions {
+                tx.execute(
+                    "DELETE FROM pr_reactions WHERE pull_request_id = ?1",
+                    [id],
+                )?;
+                for reaction in reactions {
+                    tx.execute(
+                        "INSERT INTO pr_reactions (pull_request_id, user, content, created_at)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT (pull_request_id, user, content) DO UPDATE SET created_at = excluded.created_at",
+                        params![id, reaction.user, reaction.content, reaction.created_at],
+                    )?;
+                }
+            }
+            if let Some(resolved) = &pr.thread_resolved {
+                tx.execute(
+                    "DELETE FROM pr_thread_resolved WHERE pull_request_id = ?1",
+                    [id],
+                )?;
+                for thread in resolved {
+                    tx.execute(
+                        "INSERT INTO pr_thread_resolved (pull_request_id, thread_id, resolved)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT (pull_request_id, thread_id) DO UPDATE SET resolved = excluded.resolved",
+                        params![id, thread.thread_id, thread.resolved as i64],
+                    )?;
+                }
+            }
+            apply_merge_cooldown(tx, &old, pr)?;
 
             // A wait belongs to one open head: it goes when the pull
             // request merges or closes, or when its head moves. A
@@ -555,6 +607,56 @@ impl Store {
             quark_telemetry::capture(pr_finished(&new));
         }
         Ok(new)
+    }
+
+    /// The merge cooldown's epoch for `id`, if one is running.
+    pub fn merge_cooldown(&self, id: &str) -> Result<Option<MergeCooldown>> {
+        self.read(|c| {
+            Ok(c
+                .query_row(
+                    "SELECT head_sha, from_sha, since FROM pr_merge_cooldowns WHERE pull_request_id = ?1",
+                    [id],
+                    |r| {
+                        Ok(MergeCooldown {
+                            head_sha: r.get(0)?,
+                            from_sha: r.get(1)?,
+                            since: r.get(2)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+    }
+
+    /// The reactions the forge last reported for `id`.
+    pub fn reactions_for(&self, id: &str) -> Result<Vec<crate::forge::PrReaction>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT user, content, created_at FROM pr_reactions WHERE pull_request_id = ?1",
+            )?;
+            let rows = stmt.query_map([id], |r| {
+                Ok(crate::forge::PrReaction {
+                    user: r.get(0)?,
+                    content: r.get(1)?,
+                    created_at: r.get(2)?,
+                })
+            })?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    /// Which inline threads of `id` the forge last reported resolved,
+    /// keyed by the first comment's id.
+    pub fn thread_resolved(&self, id: &str) -> Result<std::collections::HashMap<String, bool>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT thread_id, resolved FROM pr_thread_resolved WHERE pull_request_id = ?1",
+            )?;
+            let rows = stmt.query_map([id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+            })?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })
     }
 
     /// Records why reading a pull request failed. Emits `pr.updated` only
@@ -821,6 +923,46 @@ impl Store {
                 },
                 reported,
             ))
+        })
+    }
+
+    /// The wait row on `id`, if any.
+    pub fn merge_wait_row(&self, id: &str) -> Result<Option<MergeWaitRow>> {
+        self.read(|c| {
+            #[allow(clippy::type_complexity)]
+            let row: Option<(String, String, Option<String>, Option<String>, Option<String>, Option<String>)> = c
+                .query_row(
+                    "SELECT kind, text, since, until, head_sha, from_sha FROM pr_merge_waits WHERE pull_request_id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()?;
+            Ok(row.map(|(kind, text, since, until, head_sha, from_sha)| MergeWaitRow {
+                kind: parse_enum(&kind).unwrap_or(MergeWaitKind::Refused),
+                text,
+                since,
+                until,
+                head_sha,
+                from_sha,
+            }))
+        })
+    }
+
+    /// Puts a wait row back exactly as it was: kind, text, `since`,
+    /// `until`, head and `from_sha`. Emits `pr.updated`.
+    pub fn restore_merge_wait(&self, id: &str, row: &MergeWaitRow) -> Result<()> {
+        let kind_name = enum_str(&row.kind)?;
+        self.write(|tx, events| {
+            tx.execute(
+                "INSERT INTO pr_merge_waits (pull_request_id, head_sha, from_sha, kind, text, since, until)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (pull_request_id) DO UPDATE SET head_sha = excluded.head_sha,
+                     from_sha = excluded.from_sha, kind = excluded.kind, text = excluded.text,
+                     since = excluded.since, until = excluded.until",
+                params![id, row.head_sha, row.from_sha, kind_name, row.text, row.since, row.until],
+            )?;
+            emit_pr(tx, events, id)?;
+            Ok(())
         })
     }
 
@@ -1184,9 +1326,9 @@ impl Store {
         })
     }
 
-    /// Whether the coordinator was told that pull request `pr_id`'s
-    /// leftovers could not be told about (the `Unknown` give-up), so
-    /// the leftovers are never looked at again. Kept apart from
+    /// Whether pull request `pr_id`'s leftovers are settled (made, given
+    /// up as unknowable, or its task was cancelled), so the leftovers
+    /// are never looked at again. Kept apart from
     /// `host_unasked_tells`: a host that could not be asked about an
     /// open pull request says nothing about its leftovers once it
     /// merges, which must still be looked at.
@@ -1201,9 +1343,8 @@ impl Store {
         })
     }
 
-    /// Records that the coordinator was told pull request `pr_id`'s
-    /// leftovers could not be told about, so a restart does not look
-    /// at them again or report a second time.
+    /// Records that pull request `pr_id`'s leftovers are settled, so a
+    /// restart does not look at them again or report a second time.
     pub fn mark_leftovers_unknown_told(&self, pr_id: &str) -> Result<()> {
         self.write(|tx, _| {
             tx.execute(
@@ -1388,19 +1529,35 @@ impl Store {
     /// holding them. A cancelled task's pull request waits for a person:
     /// the cancel said stop, so only someone choosing to merge lands it.
     pub fn standing_approval_ready(&self) -> Result<Vec<PrOwner>> {
+        self.standing_approval_list(false)
+    }
+
+    /// Like [`Self::standing_approval_ready`] but including pull requests
+    /// whose last read failed: while GitHub is limiting, those reads fail
+    /// with a sync error, and the rate-limit wait must still be shown for
+    /// them. Callers use this only to display a wait, never to merge.
+    pub fn standing_approval_waiting(&self) -> Result<Vec<PrOwner>> {
+        self.standing_approval_list(true)
+    }
+
+    fn standing_approval_list(&self, include_sync_error: bool) -> Result<Vec<PrOwner>> {
+        let sync_error = if include_sync_error {
+            ""
+        } else {
+            "AND pr.sync_error IS NULL "
+        };
         let ids: Vec<String> = self.read(|c| {
-            let mut stmt = c.prepare(concat!(
+            let mut stmt = c.prepare(&format!(
                 "SELECT pr.id FROM pull_requests pr JOIN projects p ON p.id = pr.project_id
                  WHERE p.standing_approval = 1 AND pr.state = 'open'
                    AND pr.mergeable = 'mergeable' AND pr.checks_state = 'passing'
                    AND pr.review_decision IN ('approved', 'none')
-                   AND pr.task_id IS NOT NULL AND pr.sync_error IS NULL
-                   AND (pr.default_branch IS NULL OR pr.base_ref IS NULL OR ",
-                is_target!("pr"),
-                ")
+                   AND pr.task_id IS NOT NULL {sync_error}
+                   AND (pr.default_branch IS NULL OR pr.base_ref IS NULL OR {})
                    AND NOT EXISTS (SELECT 1 FROM tasks t
                        WHERE t.id = pr.task_id AND t.state = 'cancelled')
-                 ORDER BY pr.created_at, pr.id"
+                 ORDER BY pr.created_at, pr.id",
+                is_target!("pr")
             ))?;
             let rows = stmt.query_map([], |r| r.get(0))?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -2095,6 +2252,96 @@ fn load_comments(c: &Connection, pr: &str) -> Result<Vec<PrComment>> {
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
+/// Keeps the merge cooldown's epoch for `pr` current after a forge
+/// read. Draft, merged and closed pull requests have no epoch; a
+/// Project with the cooldown off keeps none either. A new head
+/// restarts the epoch, except a head Quark itself rebased from the
+/// stored head (the `pr_rebases` chain), which keeps its start: a
+/// rebase Quark did to merge must not keep a pull request waiting
+/// for ever.
+fn apply_merge_cooldown(tx: &Transaction, old: &PullRequest, pr: &ForgePr) -> Result<()> {
+    let minutes: u32 = tx
+        .query_row(
+            "SELECT spec FROM projects WHERE id = ?1",
+            [&old.project_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| {
+            v.get("merge_cooldown_minutes")
+                .and_then(serde_json::Value::as_u64)
+        })
+        .unwrap_or(0) as u32;
+    if minutes == 0 || pr.state.is_final() || pr.state == PullRequestState::Draft {
+        tx.execute(
+            "DELETE FROM pr_merge_cooldowns WHERE pull_request_id = ?1",
+            [&old.id],
+        )?;
+        return Ok(());
+    }
+    let existing: Option<(Option<String>, String)> = tx
+        .query_row(
+            "SELECT head_sha, since FROM pr_merge_cooldowns WHERE pull_request_id = ?1",
+            [&old.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let since = match existing {
+        Some((head, since)) if head == pr.head_sha => since,
+        Some((head, since)) if pr.head_sha.is_some() => {
+            // Quark's own rebase: walk the recorded chain back from
+            // the new head; reaching the stored head keeps the epoch.
+            let mut current = pr.head_sha.clone().unwrap();
+            let mut seen = std::collections::HashSet::new();
+            let mut rebased_from_stored = false;
+            for _ in 0..32 {
+                if !seen.insert(current.clone()) {
+                    break;
+                }
+                let from: Option<String> = tx
+                    .query_row(
+                        "SELECT from_sha FROM pr_rebases WHERE pull_request_url = ?1 AND to_sha = ?2 ORDER BY recorded_at DESC LIMIT 1",
+                        params![old.url, current],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                match from {
+                    Some(f) if Some(f.as_str()) == head.as_deref() => {
+                        rebased_from_stored = true;
+                        break;
+                    }
+                    Some(f) => current = f,
+                    None => break,
+                }
+            }
+            if rebased_from_stored {
+                since
+            } else {
+                now_rfc3339()
+            }
+        }
+        _ => now_rfc3339(),
+    };
+    tx.execute(
+        "INSERT INTO pr_merge_cooldowns (pull_request_id, head_sha, from_sha, since)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (pull_request_id) DO UPDATE SET head_sha = excluded.head_sha,
+             from_sha = excluded.from_sha, since = excluded.since",
+        params![
+            old.id,
+            pr.head_sha,
+            (pr.head_sha != old.head_sha)
+                .then(|| old.head_sha.clone())
+                .flatten(),
+            since
+        ],
+    )?;
+    Ok(())
+}
+
 /// Orders a pull request's reviews and comments into its conversation.
 /// Inline comments are grouped into threads by the comment they reply to,
 /// and each thread goes with the review its first comment was left in.
@@ -2603,6 +2850,8 @@ mod tests {
             title: "PR center".into(),
             body: String::new(),
             comments: None,
+            reactions: None,
+            thread_resolved: None,
             default_branch: None,
             author: Some("claude".into()),
             state: PullRequestState::Open,
@@ -2767,6 +3016,61 @@ mod tests {
             closed_at: Some("2026-10-03T00:00:00Z".into()),
             ..forge_pr(CheckStatus::Success)
         }
+    }
+
+    #[test]
+    fn merge_cooldown_epoch_starts_on_leaving_draft_keeps_on_quarks_rebase_and_restarts_on_a_push()
+    {
+        let (store, project_id) = store_with_pr();
+        store
+            .update_project(
+                &project_id,
+                quark_systems::UpdateProject {
+                    merge_cooldown_minutes: Some(5),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let id = store.ensure_pull_requests().unwrap()[0].id.clone();
+        let url = store.get_pull_request(&id).unwrap().url;
+        let mut draft = forge_pr(CheckStatus::Success);
+        draft.state = PullRequestState::Draft;
+        store.apply_forge_pr(&id, &draft).unwrap();
+        assert!(store.merge_cooldown(&id).unwrap().is_none());
+        store
+            .apply_forge_pr(&id, &forge_pr(CheckStatus::Success))
+            .unwrap();
+        let epoch = store.merge_cooldown(&id).unwrap().unwrap();
+        assert_eq!(epoch.head_sha.as_deref(), Some("abc"));
+        let first_since = epoch.since.clone();
+        // The same head keeps the epoch.
+        store
+            .apply_forge_pr(&id, &forge_pr(CheckStatus::Success))
+            .unwrap();
+        assert_eq!(
+            store.merge_cooldown(&id).unwrap().unwrap().since,
+            first_since
+        );
+        // Quark's own rebase keeps it too.
+        store.record_pr_rebase(&url, "abc", "rebased").unwrap();
+        let mut rebased = forge_pr(CheckStatus::Success);
+        rebased.head_sha = Some("rebased".into());
+        store.apply_forge_pr(&id, &rebased).unwrap();
+        let epoch = store.merge_cooldown(&id).unwrap().unwrap();
+        assert_eq!(epoch.head_sha.as_deref(), Some("rebased"));
+        assert_eq!(epoch.since, first_since);
+        // A new push restarts it.
+        let mut pushed = forge_pr(CheckStatus::Success);
+        pushed.head_sha = Some("pushed".into());
+        store.apply_forge_pr(&id, &pushed).unwrap();
+        let epoch = store.merge_cooldown(&id).unwrap().unwrap();
+        assert_eq!(epoch.head_sha.as_deref(), Some("pushed"));
+        assert_ne!(epoch.since, first_since);
+        // Going back to draft, or turning the cooldown off, drops it.
+        let mut redraft = pushed.clone();
+        redraft.state = PullRequestState::Draft;
+        store.apply_forge_pr(&id, &redraft).unwrap();
+        assert!(store.merge_cooldown(&id).unwrap().is_none());
     }
 
     fn pr_task(store: &Store, project_id: &str) -> quark_systems::Task {
@@ -3072,6 +3376,28 @@ mod tests {
         store.finish_landed().unwrap();
         assert_eq!(pr_task(&store, &project_id).state, TaskState::Done);
         assert!(store.stranded_untold().unwrap().is_empty());
+    }
+
+    #[test]
+    fn waiting_includes_a_sync_error_ready_does_not() {
+        let (store, project_id) = store_with_pr();
+        let id = store.ensure_pull_requests().unwrap()[0].id.clone();
+        store
+            .apply_forge_pr(&id, &forge_pr(CheckStatus::Success))
+            .unwrap();
+        store
+            .update_project(
+                &project_id,
+                quark_systems::UpdateProject {
+                    standing_approval: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(store.standing_approval_ready().unwrap().len(), 1);
+        store.set_pr_sync_error(&id, "rate limited").unwrap();
+        assert!(store.standing_approval_ready().unwrap().is_empty());
+        assert_eq!(store.standing_approval_waiting().unwrap().len(), 1);
     }
 
     #[test]

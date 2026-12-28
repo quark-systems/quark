@@ -30,6 +30,16 @@ pub struct Project {
     /// asking. Maps to the engine's merge posture for the Project's repos.
     #[serde(default)]
     pub standing_approval: bool,
+    /// Minutes after a pull request leaves draft, with its head
+    /// unchanged, before standing approval may merge it. `0` (the
+    /// default) turns the cooldown off.
+    #[serde(default)]
+    pub merge_cooldown_minutes: u32,
+    /// Forge login whose review or thumbs up on the current head ends
+    /// the cooldown early, e.g. `chatgpt-codex-connector`. `None`
+    /// means no named reviewer: the cooldown always runs its course.
+    #[serde(default)]
+    pub merge_cooldown_reviewer: Option<String>,
     /// When a merge re-checks a finished pull request whose base has moved
     /// on. `always` (the default) rebases and re-checks; `same_files`
     /// merges on the checks the head already passed when main changed no
@@ -144,6 +154,9 @@ impl MergeRecheck {
     }
 }
 
+/// The longest a Project may wait out a merge cooldown, in minutes.
+pub const MAX_MERGE_COOLDOWN_MINUTES: u32 = 120;
+
 pub fn default_merge_recheck_exempt() -> Vec<String> {
     vec!["CHANGELOG.md".to_string()]
 }
@@ -157,6 +170,13 @@ pub struct UpdateProject {
     /// Turn standing approval on or off. Needs the Project's workspace when
     /// the Project has repos.
     pub standing_approval: Option<bool>,
+    /// Minutes after leaving draft before standing approval may merge;
+    /// `0` turns the cooldown off. At most
+    /// [`MAX_MERGE_COOLDOWN_MINUTES`].
+    pub merge_cooldown_minutes: Option<u32>,
+    /// Forge login whose review or thumbs up on the current head ends
+    /// the cooldown early; an empty string clears it.
+    pub merge_cooldown_reviewer: Option<String>,
     /// When merges re-check a finished pull request whose base moved on.
     pub merge_recheck: Option<MergeRecheck>,
     /// Files left out of the `same_files` comparison, replacing the list.

@@ -16,6 +16,14 @@ pub struct ProjectSettings {
     /// Merge this Project's pull requests as soon as they are green, without
     /// asking.
     pub standing_approval: bool,
+    /// Minutes after leaving draft before standing approval may merge;
+    /// `0` turns the cooldown off.
+    #[serde(default)]
+    pub merge_cooldown_minutes: u32,
+    /// Forge login whose review or thumbs up on the current head ends
+    /// the cooldown early; absent means no named reviewer.
+    #[serde(default)]
+    pub merge_cooldown_reviewer: Option<String>,
     /// When a merge re-checks a finished pull request whose base moved on.
     pub merge_recheck: MergeRecheck,
     /// Files left out of the `same_files` comparison.
@@ -129,6 +137,13 @@ pub struct MemorySummary {
 pub struct UpdateProjectSettings {
     /// Turn standing approval on or off.
     pub standing_approval: Option<bool>,
+    /// Minutes after leaving draft before standing approval may merge;
+    /// `0` turns the cooldown off. At most
+    /// [`crate::MAX_MERGE_COOLDOWN_MINUTES`].
+    pub merge_cooldown_minutes: Option<u32>,
+    /// Forge login whose review or thumbs up on the current head ends
+    /// the cooldown early; an empty string clears it.
+    pub merge_cooldown_reviewer: Option<String>,
     /// When a merge re-checks a finished pull request whose base moved on.
     pub merge_recheck: Option<MergeRecheck>,
     /// Files left out of the `same_files` comparison, replacing the list.

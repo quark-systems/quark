@@ -8,8 +8,14 @@ page lists every merged pull request.
 
 ## Unreleased
 
+### Changed
+
+- The desktop app and its build tools are on newer versions of the libraries they already use, with no change to how Quark works.
+
 ### Added
 
+- Dependabot checks the Rust dependencies (both `Cargo.lock` files) and the app's npm dependencies weekly, grouping minor and patch updates into one pull request per manifest, leaving major updates out and waiting seven days after a release before proposing it. Security updates are not held back by this.
+- A Project can wait out a cooldown in minutes after a pull request leaves draft, with its head unchanged, before Quark merges it by itself, so a review that starts when the pull request turns green can come back before the merge. 0 (the default) turns it off. A named reviewer’s answer on the current head ends the wait early, and a review comment still unanswered holds it. Your own merge is never held by it.
 - On a Quark Cluster, worker hosts can keep their files on disks of their own (`worker_host_disk_gib`), so clones, builds and
   conversations outlive a crash. A host from before is replaced once it is idle with nothing on it that is only there.
 - Agent sidecar on Quark Clusters: a deployment can run a daemon of its own beside the agents in every Cluster actor.
@@ -25,10 +31,21 @@ page lists every merged pull request.
 
 ### Fixed
 
+- When the terminal's code fails to load once, Quark now tries again by itself in browsers built on WebKit too, instead of waiting for you to press Retry. This was checked in WebKit on Linux, not in Safari itself.
+- HTML comments in Markdown are recognised more simply; text between two comments now shows.
+- quarkd no longer bundles the `rsa` crate: sign-in tokens are now checked with AWS-LC, a C library quarkd now compiles for itself (it previously used the `ring` library for its encrypted connections). The accepted token types are unchanged, but sign-in tokens signed with RSA keys smaller than 2048 bits, or larger than 8192 bits, are no longer accepted.
+- A merge cooldown no longer holds on a resolved review thread past the first page of threads, reads thread resolution from the pull request's own host, keeps the stored reactions when a reactions read cannot be parsed, and does not re-read every comment list on each refresh after a failed reactions read.
+- A pull request that merged while its worker host cannot be reached is reported to the coordinator once instead of about every pass, also when its task was cancelled, and its task finishes. If the host comes back with commits that were never pushed, its worktree is kept.
 - quarkd no longer logs "reading status file … No such file" every few seconds for each worker on a connected worker host that never wrote a status file.
 - Workers start again on a worker host that is still on an older release than the rest of the runtime, as when its upgrade failed. Every start there failed with "unknown field `fatal_patterns`". OpenCode workers still need the host upgraded.
+- A worker on a worker host now shows whether its work is pushed, as one on this computer does, instead of always looking unasked.
+- A pull request waiting on automatic merge keeps the reason it was last refused through a temporary hold, and shows its age in relative time with the exact time on hover, counting up on an idle page.
+- A pull request waiting on automatic merge now says GitHub is limiting requests even when that limit stopped its last read.
+- An OpenCode worker on a worker host whose configuration variables clash now says to fix them on that host.
+- A worker's report after its status file is cut short counts again instead of being ignored.
 
 - A finished, cancelled or relaunched OpenCode worker no longer starts working again when someone opens OpenCode on the host: Quark now settles the worker's session, so OpenCode does not resume it on its own. This covers built-in providers too, by switching the settle run to a dummy provider and back.
+- The same settling now happens for OpenCode workers on a separate worker host: its relay settles the session in that host's own OpenCode database, so opening OpenCode there no longer resumes finished workers. Quark tries again when a host is offline. A host with an older relay is left as it was until its relay is updated.
 
 ## 0.5.0-beta.4
 
@@ -145,9 +162,6 @@ page lists every merged pull request.
 - A worker's access token no longer appears in a process's arguments: every tmux window's variables go in a private file the pane shell sources and deletes, instead of `new-window -e NAME=value`, and a worker without the MCP `recall` tool reads memory through a `quark-memory` script that sends the header on curl's standard input and URL-encodes its words. A trailing `;` in an argument now arrives unchanged instead of ending the tmux command. Tightening `~/.quark` and worker files now removes group and other access only, so a runnable file keeps its run bit instead of becoming 0600.
 - A merge that already landed is no longer reported again after a quarkd restart, and messages sent after it merged are no longer counted as left behind by it. While a task has another open pull request, a merged one is told with no leftovers named or recorded, and a merge that landed with work left is no longer shown to the coordinator as "merge held". A pull request that merged before this arrived is told with no leftovers named, once its task lands.
 - When the `gh` and `git` scripts fall back to the real programs because quarkd or `quark-relay` cannot run, the real program's error messages, input, output and exit code now pass through unchanged, instead of its errors being hidden.
-- An image preview in a pull request's diff no longer shows a 300 × 150 placeholder and a wrong fit when its
-  load event reaches the page before the image has decoded: it now waits for the decode and measures the real
-  size, falling back to 300 × 150 only for an SVG with no natural size.
 - Choosing Reject on a rewritten OpenCode permission question no longer allows the action. A rewrite of a permission question must keep each option mapped to an original choice (`Allow once`, `Allow always` only when offered, `Reject` always there), checked when the question is asked, and the answer is sent to OpenCode as the decision's name (`once`, `always`, `reject`), never as a position in the rewritten list. This applies to a rewritten question, identified by its hold id (`<task>:<key>`), as well as to one still in the worker's own wording. A rewritten question already open whose options cannot be mapped is refused at answer time and left open. Only a person may choose `always`, and making a rule from it is refused; the person's reason stays on the decision's record, not in the choice sent to OpenCode.
 - Project secrets now show when a worker last received them, instead of always saying "not used yet". Quark records the time when a launch starts with the secret, on this machine and on worker hosts; a secret with no record says "No use recorded yet", since it may have been used before recording started, and replacing its value clears the record.
 - Git started by Quark now uses the credential helpers of the repository it will really use — `git -C`, `--git-dir`, `--work-tree`, `-c` and `GIT_DIR` included — instead of those of the directory it was started in, which could override a repository's own helpers with `gh`'s. The `gh` and `git` scripts in `~/.quark/shims` also fall back to the real `gh` and `git` (with `gh` still off the session bus) when quarkd or `quark-relay` cannot run, for example while it is being rebuilt.

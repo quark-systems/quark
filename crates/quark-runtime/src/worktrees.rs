@@ -408,14 +408,11 @@ fi"#;
     }
 
     async fn return_merged(&self, worktree: &Worktree) -> Result<ReturnOutcome> {
-        // A merged pull request's commits were squashed or rebased on the
-        // default branch; only uncommitted changes still matter.
-        let work = self.landed(&worktree.path).await?;
-        if work.uncommitted {
-            return Ok(ReturnOutcome::Kept { work });
-        }
-        self.remove(&worktree.path).await?;
-        Ok(ReturnOutcome::Returned)
+        // The merged pull request's own commits were pushed, so they do not
+        // count as unpushed here even after a squash. One that does was
+        // never pushed, and removing the clone would lose it: the merge may
+        // have landed while the host was away and could not be asked.
+        self.return_worktree(worktree).await
     }
 
     async fn discard_worktree(&self, worktree: &Worktree) -> Result<ReturnOutcome> {
@@ -684,6 +681,34 @@ mod tests {
             p.return_worktree(&wt).await.unwrap(),
             ReturnOutcome::Returned
         );
+        assert!(!wt.path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_merged_clone_is_kept_only_for_work_never_pushed() {
+        let w = world();
+        let p = provider(&w);
+        let wt = p.get(&request(&w, None)).await.unwrap();
+        let commit = |name: &str| {
+            std::fs::write(wt.path.join(name), name).unwrap();
+            git(&wt.path, &["add", "."]);
+            git(&wt.path, &["commit", "--quiet", "-m", name]);
+        };
+        // Pushed for the pull request, then one more that never was.
+        commit("b.txt");
+        git(&wt.path, &["push", "--quiet", "origin", "quark/t1"]);
+        commit("c.txt");
+        assert!(matches!(
+            p.return_merged(&wt).await.unwrap(),
+            ReturnOutcome::Kept { work } if !work.uncommitted && work.unpushed_commits == 1
+        ));
+        assert!(wt.path.join("c.txt").is_file());
+        // Only the pushed commit, on no default branch (a squash landed
+        // it, and origin's branch is gone): given back.
+        git(&wt.path, &["reset", "--quiet", "--hard", "HEAD^"]);
+        let origin = w.repo.parent().unwrap().join("origin.git");
+        git(&origin, &["branch", "-D", "quark/t1"]);
+        assert_eq!(p.return_merged(&wt).await.unwrap(), ReturnOutcome::Returned);
         assert!(!wt.path.exists());
     }
 

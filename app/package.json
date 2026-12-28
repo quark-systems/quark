@@ -18,33 +18,33 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@tailwindcss/vite": "^4.3.3",
-    "@tauri-apps/api": "~2.12.2",
-    "@tauri-apps/plugin-dialog": "^2.8.1",
-    "@tauri-apps/plugin-opener": "^2.6.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/api": "~2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-opener": "^2.7.3",
     "@xterm/addon-fit": "0.12.0-beta.336",
     "@xterm/addon-webgl": "0.20.0-beta.333",
     "@xterm/xterm": "6.1.0-beta.340",
     "cmdk": "^1.1.1",
-    "highlight.js": "^11.12.0",
-    "marked": "^18.0.14",
+    "highlight.js": "^11.13.0",
+    "marked": "^18.4.2",
     "mermaid": "^13.0.0",
-    "posthog-js": "^1.462.0",
-    "radix-ui": "^1.7.0",
+    "posthog-js": "^1.467.2",
+    "radix-ui": "^1.9.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "tailwindcss": "^4.3.3"
   },
   "devDependencies": {
-    "@playwright/test": "^1.56.0",
-    "@tauri-apps/cli": "^2.12.1",
-    "@types/node": "^22.0.0",
+    "@playwright/test": "^1.66.1",
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/node": "^22.20.8",
     "@types/react": "^18.3.31",
     "@types/react-dom": "^18.3.7",
-    "@vitejs/plugin-react": "^6.1.1",
-    "typescript": "^7.0.2",
+    "@vitejs/plugin-react": "^6.3.1",
+    "typescript": "^7.1.2",
     "vite": "^8.4.4",
-    "vitest": "^5.0.3",
-    "ws": "^8.18.0"
+    "vitest": "^5.1.2",
+    "ws": "^8.23.4"
   }
 }

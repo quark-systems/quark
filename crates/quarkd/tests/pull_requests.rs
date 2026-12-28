@@ -138,6 +138,8 @@ fn forge_pr(state: PullRequestState, check: CheckStatus) -> ForgePr {
         title: "PR center".into(),
         body: String::new(),
         comments: None,
+        reactions: None,
+        thread_resolved: None,
         default_branch: None,
         author: Some("claude".into()),
         state,
@@ -1581,6 +1583,126 @@ async fn host_unasked_leftovers_finish_after_the_report_limit() {
     assert!(held[0].contains("could not be asked"), "{held:?}");
 }
 
+/// Passes until nothing changes, then more, with a restart in between:
+/// the merge is told with what was left once, and cleanly once.
+async fn stays_settled(h: &Harness, task_id: &str) {
+    h.center.refresh().await;
+    h.center.refresh().await;
+    let merges = merged_writes(h);
+    let held = held_reasons(h);
+    assert_eq!(
+        merges.iter().filter(|left| !left.is_empty()).count(),
+        1,
+        "{merges:?}"
+    );
+    assert!(merges.last().unwrap().is_empty(), "{merges:?}");
+    let center = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    for _ in 0..3 {
+        h.center.refresh().await;
+        center.refresh().await;
+    }
+    assert_eq!(merged_writes(h), merges);
+    assert_eq!(held_reasons(h), held);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+    assert_eq!(h.store.get_task(task_id).unwrap().state, TaskState::Done);
+}
+
+#[tokio::test]
+async fn a_host_that_never_answers_is_told_once_after_a_merge() {
+    let h = harness().await;
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    assert_eq!(held_reasons(&h).len(), 1);
+    stays_settled(&h, &task_id).await;
+    assert_eq!(held_reasons(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn a_host_unasked_before_the_merge_is_told_once_after_it() {
+    let h = approved().await;
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    h.center.refresh().await;
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    stays_settled(&h, &task_id).await;
+    assert_eq!(held_reasons(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn a_cancelled_task_on_a_host_that_never_answers_is_told_once() {
+    let h = harness().await;
+    let waiting = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::from_secs(60 * 60));
+    h.engine.set_local_work_unasked("ship-pr-center", "abc123");
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    waiting.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    // Still within the wait: told what was left, and kept open.
+    assert_eq!(h.store.leftovers_ids().unwrap().len(), 1);
+    h.store
+        .apply_snapshot(
+            &h.project_id,
+            &FleetSnapshot {
+                tasks: vec![EngineTask {
+                    id: "ship-pr-center".into(),
+                    title: "PR center".into(),
+                    kind: Some(TaskKind::Ship),
+                    state: TaskState::Cancelled,
+                    state_note: None,
+                    state_source: None,
+                    harness: Some("claude".into()),
+                    pull_request_url: Some(URL.into()),
+                    pull_request_urls: vec![URL.into()],
+                    terminal: None,
+                    worktree: None,
+                    worktree_at: None,
+                    agent_session: None,
+                    host: None,
+                    unhealthy: None,
+                    unanswered_since: None,
+                    parked_at: None,
+                    warnings: Vec::new(),
+                    session_ended: false,
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        h.store.get_task(&task_id).unwrap().state,
+        TaskState::Cancelled
+    );
+    waiting.refresh().await;
+    waiting.refresh().await;
+    let merges = merged_writes(&h);
+    for _ in 0..3 {
+        waiting.refresh().await;
+    }
+    assert_eq!(merged_writes(&h), merges);
+    assert_eq!(
+        merges.iter().filter(|left| !left.is_empty()).count(),
+        1,
+        "{merges:?}"
+    );
+    assert!(held_reasons(&h).is_empty());
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+}
+
 #[tokio::test]
 async fn uncommitted_changes_do_not_hold_but_are_mentioned() {
     let h = approved().await;
@@ -1878,6 +2000,9 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
              DROP TABLE host_unasked_tells;
              DROP TABLE leftovers_unknown_tells;
              DROP TABLE pr_merge_waits;
+             DROP TABLE pr_merge_cooldowns;
+             DROP TABLE pr_reactions;
+             DROP TABLE pr_thread_resolved;
              DROP TABLE pr_merge_wait_reports;
              DROP TABLE pr_rebases;
              PRAGMA user_version = 83;",
@@ -3955,6 +4080,71 @@ async fn a_refusal_other_than_a_failing_base_is_not_tried_again() {
 }
 
 #[tokio::test]
+async fn a_refusal_survives_a_temporary_hold_and_shows_again() {
+    let h = approved().await;
+    h.engine.refuse_merges_with_cause(Some((
+        "refused for good",
+        false,
+        quark_verify::RefusalCause::Refused,
+    )));
+    h.center.refresh().await;
+    let since = merge_wait_of(&h).await.unwrap()["since"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // A temporary hold overwrites the refusal while it lasts.
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Please look again.",
+            TaskMessageStatus::Delivered,
+        )],
+    );
+    h.center.refresh().await;
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "unanswered_message"
+    );
+    // The hold clears: the refusal comes back instead of vanishing,
+    // and the head is not tried again.
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Please look again.",
+            TaskMessageStatus::Answered,
+        )],
+    );
+    h.center.refresh().await;
+    let wait = merge_wait_of(&h).await.unwrap();
+    assert_eq!(wait["kind"], "refused");
+    // Restored as it was: the age counts from the original refusal.
+    assert_eq!(wait["since"], since);
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn a_rate_limit_is_shown_for_a_pull_request_whose_sync_failed() {
+    let h = approved().await;
+    let limited = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO)
+        .limiting_until(Some(std::time::Instant::now() + Duration::from_secs(60)));
+    // First pass syncs the pull request in without merging (limited).
+    limited.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 0);
+    h.forge.set_rate_limited(URL, true);
+    limited.refresh().await;
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "rate_limited",
+        "a failed sync must not hide the rate-limit wait"
+    );
+    assert_eq!(h.engine.merge_attempts(), 0);
+}
+
+#[tokio::test]
 async fn two_pull_requests_waiting_on_a_failing_base_merge_one_after_another() {
     const SECOND: &str = "https://github.com/quark-systems/quark/pull/17";
     let h = harness().await;
@@ -4070,4 +4260,666 @@ async fn a_main_failing_head_still_asks_after_a_hold_replaces_its_wait() {
     let wait = merge_wait_of(&h).await.unwrap();
     assert_eq!(wait["kind"], "main_failing");
     assert!(wait["text"].as_str().unwrap().contains("try again"));
+}
+
+fn set_cooldown(h: &Harness, minutes: u32, reviewer: Option<&str>) {
+    h.store
+        .update_project(
+            &h.project_id,
+            quark_systems::UpdateProject {
+                merge_cooldown_minutes: Some(minutes),
+                merge_cooldown_reviewer: reviewer.map(str::to_string),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
+fn center_at(h: &Harness, at: time::OffsetDateTime) -> PrCenter {
+    PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone()).now_for_tests(move || at)
+}
+
+#[tokio::test]
+async fn cooldown_holds_a_green_pull_request_until_it_runs_out() {
+    let h = approved().await;
+    set_cooldown(&h, 5, None);
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "cooldown");
+    assert_eq!(h.engine.merge_attempts(), 0);
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn cooldown_off_by_default_merges_at_once() {
+    let h = approved().await;
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn named_reviewers_review_ends_the_cooldown_early() {
+    let h = approved().await;
+    set_cooldown(&h, 5, Some("chatgpt-codex-connector"));
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.reviews = vec![Review {
+        id: "r1".into(),
+        author: Some("chatgpt-codex-connector".into()),
+        state: ReviewState::Approved,
+        body: String::new(),
+        submitted_at: None,
+        commit: Some("abc123".into()),
+    }];
+    h.forge.set(URL, pr);
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn named_reviewers_thumbs_up_ends_the_cooldown_early() {
+    let h = approved().await;
+    set_cooldown(&h, 5, Some("chatgpt-codex-connector"));
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.reactions = Some(vec![quarkd::forge::PrReaction {
+        user: "chatgpt-codex-connector[bot]".into(),
+        content: "+1".into(),
+        created_at: Some("2999-01-01T00:00:00Z".into()),
+    }]);
+    h.forge.set(URL, pr);
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn a_silent_reviewer_never_blocks_beyond_the_cooldown() {
+    let h = approved().await;
+    set_cooldown(&h, 5, Some("chatgpt-codex-connector"));
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "cooldown");
+    assert_eq!(h.engine.merge_attempts(), 0);
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn an_unanswered_review_comment_holds_past_the_cooldown_and_reaches_the_worker() {
+    let h = approved().await;
+    set_cooldown(&h, 5, None);
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.reviews = vec![Review {
+        id: "r1".into(),
+        author: Some("matt".into()),
+        state: ReviewState::Commented,
+        body: "Please fix the empty cart message.".into(),
+        submitted_at: None,
+        commit: Some("abc123".into()),
+    }];
+    h.forge.set(URL, pr);
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "review_unanswered"
+    );
+    assert_eq!(h.engine.merge_attempts(), 0);
+    let told: Vec<String> = h
+        .engine
+        .writes()
+        .into_iter()
+        .filter_map(|w| match w {
+            StubWrite::Message { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        told.iter()
+            .any(|t| t.contains("commented on your pull request")),
+        "{told:?}"
+    );
+    // A new push answers the review: the epoch restarts and the
+    // cooldown runs again, then the merge goes through.
+    let mut pushed = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pushed.head_sha = Some("def456".into());
+    h.forge.set(URL, pushed);
+    center_at(&h, later).refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn a_quarkd_restart_neither_loses_nor_restarts_the_cooldown() {
+    let h = approved().await;
+    set_cooldown(&h, 5, None);
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "cooldown");
+    let fresh = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone());
+    fresh.refresh().await;
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "cooldown");
+    assert_eq!(h.engine.merge_attempts(), 0);
+}
+
+#[tokio::test]
+async fn a_persons_merge_click_is_not_held_by_the_cooldown() {
+    let h = harness().await;
+    h.store
+        .update_project(
+            &h.project_id,
+            quark_systems::UpdateProject {
+                standing_approval: Some(true),
+                merge_cooldown_minutes: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 0);
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let id = list[0]["id"].as_str().unwrap().to_string();
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/pull-requests/{id}:merge"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+fn inline_comment(id: &str, author: &str, review_id: &str, in_reply_to: Option<&str>) -> PrComment {
+    PrComment {
+        id: id.into(),
+        kind: PrCommentKind::Inline,
+        author: Some(author.into()),
+        body: "A finding.".into(),
+        created_at: Some("2026-10-02T16:20:00Z".into()),
+        updated_at: None,
+        url: None,
+        review_id: Some(review_id.into()),
+        path: Some("src/lib.rs".into()),
+        line: Some(10),
+        original_line: Some(10),
+        side: Some(DiffSide::New),
+        commit: Some("abc123".into()),
+        in_reply_to: in_reply_to.map(str::to_string),
+    }
+}
+
+fn codex_review_pr() -> ForgePr {
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.reviews = vec![Review {
+        id: "r1".into(),
+        author: Some("chatgpt-codex-connector[bot]".into()),
+        state: ReviewState::Commented,
+        body: "One finding: the empty cart message is stale.".into(),
+        submitted_at: None,
+        commit: Some("abc123".into()),
+    }];
+    pr.comments = Some(vec![inline_comment(
+        "c1",
+        "chatgpt-codex-connector[bot]",
+        "r1",
+        None,
+    )]);
+    pr
+}
+
+#[tokio::test]
+async fn codex_findings_hold_until_the_worker_answers_a_thread() {
+    let h = approved().await;
+    set_cooldown(&h, 5, Some("chatgpt-codex-connector"));
+    h.forge.set(URL, codex_review_pr());
+    h.center.refresh().await;
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "review_unanswered"
+    );
+    assert_eq!(h.engine.merge_attempts(), 0);
+    // The worker is told about the review, as review comments are today.
+    let told: Vec<String> = h
+        .engine
+        .writes()
+        .into_iter()
+        .filter_map(|w| match w {
+            StubWrite::Message { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        told.iter()
+            .any(|t| t.contains("commented on your pull request")),
+        "{told:?}"
+    );
+    // The worker answers the thread from the account that opened the
+    // pull request, and pushes nothing.
+    let mut answered = codex_review_pr();
+    answered.comments = Some(vec![
+        inline_comment("c1", "chatgpt-codex-connector[bot]", "r1", None),
+        inline_comment("c2", "claude", "r1", Some("c1")),
+    ]);
+    h.forge.set(URL, answered);
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn a_resolved_thread_answers_the_review() {
+    let h = approved().await;
+    set_cooldown(&h, 5, None);
+    let mut pr = codex_review_pr();
+    pr.thread_resolved = Some(vec![quarkd::forge::ThreadResolved {
+        thread_id: "c1".into(),
+        resolved: true,
+    }]);
+    h.forge.set(URL, pr);
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn a_review_without_threads_is_answered_by_answering_the_message() {
+    let h = approved().await;
+    set_cooldown(&h, 5, None);
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.reviews = vec![Review {
+        id: "r1".into(),
+        author: Some("matt".into()),
+        state: ReviewState::Commented,
+        body: "Please fix the empty cart message.".into(),
+        submitted_at: None,
+        commit: Some("abc123".into()),
+    }];
+    h.forge.set(URL, pr);
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "review_unanswered"
+    );
+    assert_eq!(h.engine.merge_attempts(), 0);
+    // The worker answers the message Quark sent it about the review,
+    // built the way Quark builds it.
+    let stored = h
+        .store
+        .get_pull_request(&h.store.ensure_pull_requests().unwrap()[0].id)
+        .unwrap();
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            &quarkd::pr_center::review_message(&stored, &stored.reviews[0]),
+            TaskMessageStatus::Answered,
+        )],
+    );
+    center_at(&h, later).refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn turning_the_cooldown_on_while_a_green_pull_request_is_open_waits() {
+    let h = approved().await;
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+    set_cooldown(&h, 5, None);
+    // The next forge read fails, so no epoch is recorded yet: the
+    // merge waits instead of going through at once.
+    h.forge.set_rate_limited(URL, true);
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+    h.forge.set_rate_limited(URL, false);
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "cooldown");
+}
+
+#[tokio::test]
+async fn an_empty_body_review_with_threads_is_findings_not_an_answer() {
+    let h = approved().await;
+    set_cooldown(&h, 5, Some("chatgpt-codex-connector"));
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.reviews = vec![Review {
+        id: "r1".into(),
+        author: Some("chatgpt-codex-connector[bot]".into()),
+        state: ReviewState::Commented,
+        body: String::new(),
+        submitted_at: None,
+        commit: Some("abc123".into()),
+    }];
+    pr.comments = Some(vec![inline_comment(
+        "c1",
+        "chatgpt-codex-connector[bot]",
+        "r1",
+        None,
+    )]);
+    h.forge.set(URL, pr);
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "review_unanswered"
+    );
+    assert_eq!(h.engine.merge_attempts(), 0);
+}
+
+#[tokio::test]
+async fn only_a_later_approval_answers_an_earlier_review() {
+    let asking = |at: &str| Review {
+        id: "r1".into(),
+        author: Some("matt".into()),
+        state: ReviewState::Commented,
+        body: "Please fix the empty cart message.".into(),
+        submitted_at: Some(at.into()),
+        commit: Some("abc123".into()),
+    };
+    let approval = |at: &str| Review {
+        id: "r2".into(),
+        author: Some("other".into()),
+        state: ReviewState::Approved,
+        body: String::new(),
+        submitted_at: Some(at.into()),
+        commit: Some("abc123".into()),
+    };
+    // Approval before the review: still holds.
+    let h = approved().await;
+    set_cooldown(&h, 5, None);
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.reviews = vec![
+        asking("2026-10-02T16:20:00Z"),
+        approval("2026-10-02T16:10:00Z"),
+    ];
+    h.forge.set(URL, pr);
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 0);
+    // Approval after the review answers it.
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.reviews = vec![
+        asking("2026-10-02T16:20:00Z"),
+        approval("2026-10-02T16:30:00Z"),
+    ];
+    h.forge.set(URL, pr);
+    center_at(&h, later).refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn answering_an_earlier_review_does_not_answer_a_later_one_from_the_same_person() {
+    let h = approved().await;
+    set_cooldown(&h, 5, None);
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.reviews = vec![
+        Review {
+            id: "r1".into(),
+            author: Some("matt".into()),
+            state: ReviewState::Commented,
+            body: "First finding.".into(),
+            submitted_at: None,
+            commit: Some("abc123".into()),
+        },
+        Review {
+            id: "r2".into(),
+            author: Some("matt".into()),
+            state: ReviewState::Commented,
+            body: "Second finding.".into(),
+            submitted_at: None,
+            commit: Some("abc123".into()),
+        },
+    ];
+    h.forge.set(URL, pr);
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "review_unanswered"
+    );
+    // Only the first review's message is answered.
+    let stored = h
+        .store
+        .get_pull_request(&h.store.ensure_pull_requests().unwrap()[0].id)
+        .unwrap();
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            &quarkd::pr_center::review_message(&stored, &stored.reviews[0]),
+            TaskMessageStatus::Answered,
+        )],
+    );
+    center_at(&h, later).refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 0);
+    // Answering the second one's message releases the merge.
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![
+            steer(
+                "m1",
+                &quarkd::pr_center::review_message(&stored, &stored.reviews[0]),
+                TaskMessageStatus::Answered,
+            ),
+            steer(
+                "m2",
+                &quarkd::pr_center::review_message(&stored, &stored.reviews[1]),
+                TaskMessageStatus::Answered,
+            ),
+        ],
+    );
+    center_at(&h, later).refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+}
+
+#[tokio::test]
+async fn a_bot_review_with_threads_sends_nothing_and_does_not_hold_with_the_cooldown_off() {
+    let h = approved().await;
+    h.forge.set(URL, codex_review_pr());
+    h.center.refresh().await;
+    assert_eq!(h.engine.merge_attempts(), 1);
+    let told: Vec<String> = h
+        .engine
+        .writes()
+        .into_iter()
+        .filter_map(|w| match w {
+            StubWrite::Message { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !told
+            .iter()
+            .any(|t| t.contains("commented on your pull request")),
+        "{told:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_kept_last_try_reason_comes_back_after_a_cooldown_replaces_it() {
+    let h = approved().await;
+    h.engine.refuse_merges_with_cause(Some((
+        "refused for good",
+        false,
+        quark_verify::RefusalCause::Refused,
+    )));
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "refused");
+    // The cooldown replaces the reason; it must come back whole.
+    set_cooldown(&h, 5, None);
+    h.center.refresh().await;
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "cooldown");
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "refused");
+}
+
+#[tokio::test]
+async fn a_kept_last_try_reason_comes_back_after_an_unanswered_review_replaces_it() {
+    let h = approved().await;
+    h.engine.refuse_merges_with_cause(Some((
+        "refused for good",
+        false,
+        quark_verify::RefusalCause::Refused,
+    )));
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "refused");
+    // An unanswered review replaces the reason; answering it by
+    // pushing nothing is not possible here, so answer the message
+    // and let the kept reason come back.
+    set_cooldown(&h, 5, None);
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.reviews = vec![Review {
+        id: "r1".into(),
+        author: Some("matt".into()),
+        state: ReviewState::Commented,
+        body: "Please fix the empty cart message.".into(),
+        submitted_at: None,
+        commit: Some("abc123".into()),
+    }];
+    h.forge.set(URL, pr);
+    h.center.refresh().await;
+    assert_eq!(
+        merge_wait_of(&h).await.unwrap()["kind"],
+        "review_unanswered"
+    );
+    let stored = h
+        .store
+        .get_pull_request(&h.store.ensure_pull_requests().unwrap()[0].id)
+        .unwrap();
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            &quarkd::pr_center::review_message(&stored, &stored.reviews[0]),
+            TaskMessageStatus::Answered,
+        )],
+    );
+    let later = time::OffsetDateTime::now_utc() + time::Duration::minutes(6);
+    center_at(&h, later).refresh().await;
+    assert_eq!(merge_wait_of(&h).await.unwrap()["kind"], "refused");
+}
+
+/// A thread resolved on GitHub without `updatedAt` moving releases
+/// the hold, through `sync` with the real `GhForge` and a fake `gh`.
+#[tokio::test]
+async fn sync_picks_up_a_resolved_thread_without_updated_at_moving() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let project = store
+        .create_project(CreateProject {
+            name: "Quark".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .update_project(
+            &project.id,
+            quark_systems::UpdateProject {
+                merge_cooldown_minutes: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .apply_snapshot(
+            &project.id,
+            &FleetSnapshot {
+                tasks: vec![EngineTask {
+                    id: "ship-pr-center".into(),
+                    title: "PR center".into(),
+                    kind: Some(TaskKind::Ship),
+                    state: TaskState::InReview,
+                    state_note: None,
+                    state_source: None,
+                    harness: Some("claude".into()),
+                    pull_request_url: Some(URL.into()),
+                    pull_request_urls: Vec::new(),
+                    terminal: None,
+                    worktree: None,
+                    worktree_at: None,
+                    agent_session: None,
+                    host: None,
+                    unhealthy: None,
+                    unanswered_since: None,
+                    parked_at: None,
+                    warnings: Vec::new(),
+                    session_ended: false,
+                }],
+            },
+        )
+        .unwrap();
+    let id = store.ensure_pull_requests().unwrap()[0].id.clone();
+    // The thread is unresolved until the flag file appears, then
+    // resolved; `updatedAt` never moves either way.
+    let flag = dir.path().join("resolved");
+    let script = dir.path().join("gh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n\
+             pr) echo '{{\"number\":16,\"title\":\"PR center\",\"body\":\"\",\"state\":\"OPEN\",\"isDraft\":false,\"author\":{{\"login\":\"claude\"}},\"headRefName\":\"claude/pr-center\",\"baseRefName\":\"main\",\"headRefOid\":\"abc123\",\"mergeable\":\"MERGEABLE\",\"reviewDecision\":\"\",\"additions\":10,\"deletions\":2,\"changedFiles\":2,\"createdAt\":\"2026-10-02T16:00:00Z\",\"updatedAt\":\"2026-10-02T16:10:00Z\",\"mergedAt\":null,\"closedAt\":null,\"statusCheckRollup\":[{{\"__typename\":\"CheckRun\",\"name\":\"CI / test\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"detailsUrl\":\"https://example.invalid/run/1\",\"startedAt\":\"2026-10-02T16:05:00Z\",\"completedAt\":\"2026-10-02T16:08:00Z\"}}],\"reviews\":[{{\"id\":\"PRR_100\",\"author\":{{\"login\":\"chatgpt-codex-connector\"}},\"state\":\"COMMENTED\",\"body\":\"One finding.\",\"submittedAt\":\"2026-10-02T16:20:00Z\",\"commit\":{{\"oid\":\"abc123\"}}}}],\"reactionGroups\":[]}}';;\n\
+             api) case \"$*\" in *graphql*) if [ -f {flag} ]; then res=true; else res=false; fi; echo \"{{\\\"data\\\":{{\\\"repository\\\":{{\\\"pullRequest\\\":{{\\\"reviewThreads\\\":{{\\\"nodes\\\":[{{\\\"isResolved\\\":$res,\\\"comments\\\":{{\\\"nodes\\\":[{{\\\"id\\\":\\\"RC_10\\\"}}]}}}}]}}}}}}}}}}\";; *) case \"$5\" in *pulls/16/comments*) echo '[{{\"id\":10,\"node_id\":\"RC_10\",\"user\":{{\"login\":\"chatgpt-codex-connector[bot]\"}},\"body\":\"Why?\",\"pull_request_review_id\":100,\"path\":\"src/a.rs\",\"line\":7,\"original_line\":5,\"side\":\"RIGHT\",\"commit_id\":\"abc123\",\"created_at\":\"2026-10-02T16:30:00Z\"}}]';; *pulls/16/reviews*) echo '[{{\"id\":100,\"node_id\":\"PRR_100\"}}]';; *) echo '[]';; esac;; esac;;\nesac\n",
+            flag = flag.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let gh = quarkd::forge::GhForge::new(script.display().to_string());
+    let forge: &dyn quarkd::forge::Forge = &gh;
+
+    // First sync: the thread is unresolved, as recorded.
+    quarkd::pr_center::sync(&store, forge, &id, URL)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.thread_resolved(&id).unwrap().get("RC_10"),
+        Some(&false)
+    );
+    // Waiting on the review, the thread is resolved on GitHub.
+    store
+        .set_merge_wait(
+            &id,
+            Some("abc123"),
+            None,
+            quark_systems::MergeWaitKind::ReviewUnanswered,
+            "A review comment on this pull request is still unanswered.",
+            None,
+        )
+        .unwrap();
+    std::fs::write(&flag, "").unwrap();
+    quarkd::pr_center::sync(&store, forge, &id, URL)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.thread_resolved(&id).unwrap().get("RC_10"),
+        Some(&true)
+    );
+    // The next refresh, still within the five minutes, keeps it.
+    quarkd::pr_center::sync(&store, forge, &id, URL)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.thread_resolved(&id).unwrap().get("RC_10"),
+        Some(&true)
+    );
 }

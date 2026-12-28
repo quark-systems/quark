@@ -36,8 +36,22 @@ Standing approval (the PR center) tries a head once and logs a lasting refusal a
 
 ### Why an automatic merge waits
 
-With Merge when green on, a green pull request merges by itself. When it
-does not, the pull request's row in the PR list and its page say in plain
+With Merge when green on, a green pull request merges by itself. A
+Project may set a cooldown in minutes (0, the default, turns it off):
+standing approval then waits until the pull request has been out of
+draft, on one head, for that long, so a review that starts when the
+pull request turns green can answer before the merge. A new push
+restarts the cooldown; a rebase Quark itself did to merge keeps the
+epoch, so it cannot keep a pull request waiting for ever. The named
+reviewer, if the Project sets one, ends the cooldown early with a
+review on the current head or a thumbs up given after the head was
+pushed; a silent reviewer never blocks beyond the cooldown. A review
+comment on the current head that is still unanswered holds past the
+cooldown until the worker answers it, and reaches the worker the way
+review comments do today (a changes-requested review, or a person's
+comment; a bot's plain comment does not). The epoch is stored on each
+forge read, so a quarkd restart neither loses nor restarts it, and a
+person's own merge is never held. When it does not, the pull request's row in the PR list and its page say in plain
 words that automatic merging is waiting, what waits, and since when — an
 unanswered message to the worker, commits the worker has not pushed, a
 check that could not be made, the last try ending without a merge, a base

@@ -62,6 +62,27 @@ describe("loadPart", () => {
     expect(new Set(asked).size).toBe(2);
   });
 
+  it("asks again when the browser's error leaves the address out, as WebKit does", async () => {
+    const again = vi.fn();
+    let asked = 0;
+    const load = async (): Promise<{ make: number }> => {
+      if (++asked === 1) throw new TypeError("Importing a module script failed.");
+      return { make: 7 };
+    };
+    expect(await loadPart(load, "make", again)).toBe(7);
+    expect(asked).toBe(2);
+    expect(again).not.toHaveBeenCalled();
+  });
+
+  it("says why when it stays gone, also when the error leaves the address out", async () => {
+    vi.stubGlobal("document", { querySelector: () => ({ src: OLD }) });
+    vi.stubGlobal("location", { href: PAGE + "#/t/1" });
+    answer({ html: index("index-old.js") });
+    const err = await loadPart(async () => { throw new TypeError("Importing a module script failed."); }, "x" as never).catch((e) => e);
+    expect(err).toBeInstanceOf(PartError);
+    expect(err.why).toBe("failed");
+  });
+
   it("says why when it stays gone", async () => {
     vi.stubGlobal("document", { querySelector: () => ({ src: OLD }) });
     vi.stubGlobal("location", { href: PAGE + "#/t/1" });

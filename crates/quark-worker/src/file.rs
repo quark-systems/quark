@@ -415,6 +415,12 @@ pub struct StatusFile {
     path: PathBuf,
     who: WorkerIdentity,
     offset: u64,
+    /// Cuts in place seen so far: each time a read starts below the
+    /// cursor, the file was shortened and its next lines are new.
+    epoch: u64,
+    /// The length of a cut a delivery mark already adopted, so the
+    /// next read does not count that same cut again.
+    pending_cut_len: Option<u64>,
     repo: Option<String>,
 }
 
@@ -425,6 +431,8 @@ impl StatusFile {
             path: path.into(),
             who: who.via_file(),
             offset: 0,
+            epoch: 0,
+            pending_cut_len: None,
             repo: None,
         }
     }
@@ -452,13 +460,42 @@ impl StatusFile {
     }
 
     /// The file as it stands now: identity and length. `None` when it is
-    /// missing or its identity cannot be read.
-    pub fn mark(&self) -> Option<StatusMark> {
+    /// missing or its identity cannot be read. A file shorter than the
+    /// cursor was cut before this mark: adopt the cut here, so the
+    /// mark guards the cut file's lines and the next read does not
+    /// count the same cut again.
+    pub fn mark(&mut self) -> Option<StatusMark> {
         let md = std::fs::metadata(&self.path).ok()?;
+        // Count a cut only when the file is shorter than the cut
+        // already adopted: two marks before the next read see the
+        // same cut, and counting it twice would make lines already
+        // in the file look newer than the first mark.
+        if md.len() < self.offset && self.pending_cut_len.is_none_or(|len| md.len() < len) {
+            self.epoch += 1;
+            self.pending_cut_len = Some(md.len());
+        }
         Some(StatusMark {
             identity: identity_of(&md)?,
             len: md.len(),
+            epoch: self.epoch,
         })
+    }
+
+    /// Records that a delivery mark on a file read elsewhere adopted a
+    /// cut at `len`, so the next read does not count that same cut.
+    /// Returns the reader's epoch after adopting it. A cut at or
+    /// above one already adopted is not counted again.
+    pub fn adopt_cut(&mut self, len: u64) -> u64 {
+        if self.pending_cut_len.is_none_or(|adopted| len < adopted) {
+            self.epoch += 1;
+            self.pending_cut_len = Some(len);
+        }
+        self.epoch
+    }
+
+    /// Cuts in place seen so far, for a delivery mark read elsewhere.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// The file's path, as the worker writes it.
@@ -476,6 +513,22 @@ impl StatusFile {
         (start, bytes, identity): (u64, Vec<u8>, Option<String>),
         recorder: &Recorder,
     ) -> Result<Polled> {
+        // Reading from below the cursor means the file was cut in place:
+        // the lines that follow belong to a new epoch, not to the old
+        // contents a delivery mark may still name by length. A cut a
+        // delivery mark already adopted is not counted again, unless
+        // the file was cut again below that length.
+        if start < self.offset
+            && self
+                .pending_cut_len
+                .is_none_or(|len| start + (bytes.len() as u64) < len)
+        {
+            self.epoch += 1;
+        }
+        // The adopted cut is spent by this read, however the file has
+        // since grown: a later cut above the old length must count
+        // again, so the old length does not stay behind.
+        self.pending_cut_len = None;
         self.offset = start;
         let mut polled = Polled::default();
         let mut at = start;
@@ -495,6 +548,7 @@ impl StatusFile {
                         envelope.file = Some(StatusMark {
                             identity: identity.clone(),
                             len: at + end as u64 + 1,
+                            epoch: self.epoch,
                         });
                     }
                     match recorder.receive_as(id, envelope).await {
@@ -893,6 +947,31 @@ mod tests {
         let mut again = StatusFile::new(&path, WorkerIdentity::new("t1", "g2"));
         assert_eq!(again.poll(&rec).await.unwrap().recorded, 2);
         assert_eq!(log.events().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_cut_after_the_file_grew_past_the_cursor_counts_again() {
+        let (rec, _, _) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t1.status");
+        let mut sf = StatusFile::new(&path, WorkerIdentity::new("t1", "g2"));
+        std::fs::write(&path, "working: a long line that the first poll consumes\n").unwrap();
+        sf.poll(&rec).await.unwrap();
+        // Cut, adopted by a mark.
+        std::fs::write(&path, "working: a\n").unwrap();
+        assert_eq!(sf.mark().unwrap().epoch, 1);
+        // Grow past the cursor, then read: the adopted cut is spent.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(f, "working: enough more to pass the old cursor").unwrap();
+        writeln!(f, "working: and then some more").unwrap();
+        drop(f);
+        sf.poll(&rec).await.unwrap();
+        // A later cut above the adopted length counts as a new cut.
+        std::fs::write(&path, "working: cut again, still short of the cursor\n").unwrap();
+        assert_eq!(sf.mark().unwrap().epoch, 2);
     }
 
     #[tokio::test]

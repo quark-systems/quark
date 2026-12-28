@@ -2072,6 +2072,116 @@ async fn a_cut_status_file_in_the_gap_does_not_answer_until_past_the_mark() {
     );
 }
 
+/// The status file cut in place after delivery: the new line is shorter
+/// than the delivery's mark, but it was written after the message was
+/// typed, so it answers.
+#[tokio::test]
+async fn a_status_file_cut_after_delivery_answers_from_the_new_contents() {
+    let env = Env::new();
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    append_status(
+        &g.dir.join("status"),
+        "working: a long line that the poll before delivery consumes",
+    );
+    sup.tick().await.unwrap();
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Delivered
+    );
+    // Cut in place (same file) to a short new line.
+    std::fs::write(g.dir.join("status"), "working: after the cut\n").unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Answered
+    );
+}
+
+/// Two messages delivered over one cut, before the next read: the cut
+/// counts once, so the line already in the cut file answers neither.
+#[tokio::test]
+async fn two_marks_over_one_cut_do_not_answer_either_message() {
+    let env = Env::new();
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_before_delivered_hook(std::sync::Arc::new(|path: &std::path::Path| {
+            std::fs::write(path, "working: an old line in the cut file\n").unwrap();
+        }));
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    append_status(
+        &g.dir.join("status"),
+        "working: a long line that the poll before delivery consumes",
+    );
+    sup.tick().await.unwrap();
+    sup.steer(&p, &t, "first").await.unwrap();
+    sup.steer(&p, &t, "second").await.unwrap();
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    assert!(
+        w.steers
+            .iter()
+            .all(|s| s.status() == quark_supervisor::SteerStatus::Delivered),
+        "{:?}",
+        w.steers.iter().map(|s| s.status()).collect::<Vec<_>>()
+    );
+    append_status(&g.dir.join("status"), "working: after both marks");
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    assert!(w
+        .steers
+        .iter()
+        .all(|s| s.status() == quark_supervisor::SteerStatus::Answered));
+}
+
+/// Two messages delivered over one cut on a worker host: the same,
+/// through the host's mark.
+#[tokio::test]
+async fn two_marks_over_one_cut_on_a_worker_host_answer_neither() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    std::fs::create_dir_all(&there).unwrap();
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }))
+        .with_before_delivered_hook(std::sync::Arc::new(|path: &std::path::Path| {
+            std::fs::write(path, "working: an old line in the cut file\n").unwrap();
+        }));
+    let (p, t) = ids("t1");
+    let g = sup
+        .spawn(host_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    append_status(
+        &g.dir.join("status"),
+        "working: a long line that the poll before delivery consumes",
+    );
+    sup.tick().await.unwrap();
+    sup.steer(&p, &t, "first").await.unwrap();
+    sup.steer(&p, &t, "second").await.unwrap();
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    assert!(
+        w.steers
+            .iter()
+            .all(|s| s.status() == quark_supervisor::SteerStatus::Delivered),
+        "{:?}",
+        w.steers.iter().map(|s| s.status()).collect::<Vec<_>>()
+    );
+}
+
 /// On a worker host, a gap line does not answer either: the delivery's
 /// mark is read through the host, as are the lines.
 #[tokio::test]
@@ -2108,6 +2218,47 @@ async fn a_gap_line_on_a_worker_host_does_not_answer() {
     assert_eq!(
         sup.task(&p, &t).unwrap().1.steers[0].status(),
         quark_supervisor::SteerStatus::Answered
+    );
+}
+
+/// On a worker host, a file cut and polled before the steer does not
+/// make the delivery mark disagree with the reader: a gap line still
+/// does not answer.
+#[tokio::test]
+async fn a_cut_host_status_file_before_the_steer_keeps_the_gap_guard() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    std::fs::create_dir_all(&there).unwrap();
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }))
+        .with_before_delivered_hook(std::sync::Arc::new(|path: &std::path::Path| {
+            append_status(path, "working: written in the gap");
+        }));
+    let (p, t) = ids("t1");
+    let g = sup
+        .spawn(host_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    append_status(
+        &g.dir.join("status"),
+        "working: a long line that the poll before the cut consumes",
+    );
+    sup.tick().await.unwrap();
+    std::fs::write(g.dir.join("status"), "working: after the cut\n").unwrap();
+    sup.tick().await.unwrap();
+    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        quark_supervisor::SteerStatus::Delivered
     );
 }
 
@@ -2920,6 +3071,7 @@ impl quark_supervisor::HostPlace for HereAsThere {
             .map(|md| quark_core::worker::StatusMark {
                 identity: format!("{}:{}", md.dev(), md.ino()),
                 len: md.len(),
+                epoch: 0,
             }))
     }
 

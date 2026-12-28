@@ -148,6 +148,32 @@ pub trait HostPlace: Send + Sync {
         Ok(None)
     }
 
+    /// Settle one of Quark's own ended workers' OpenCode sessions in
+    /// the host's database, as on this machine. `None` when the
+    /// host's relay is too old to know the request: not a failure, so
+    /// the caller does not retry. An `Err` means the settle did not
+    /// run (the link ended, it timed out, or the answer was
+    /// unreadable) and is retried by the caller.
+    async fn opencode_settle(
+        &self,
+        _session: &str,
+        _claim_deadline: Option<std::time::SystemTime>,
+    ) -> Result<Option<crate::opencode_settle::SettleOutcome>> {
+        Ok(None)
+    }
+
+    /// Ask a settle of `session` running there to stop cleanly and
+    /// wait, bounded, until it has. `None` when the relay is too
+    /// old to know the request (it never ran a settle, so nothing
+    /// waits).
+    async fn opencode_settle_cancel(
+        &self,
+        _session: &str,
+        _within: std::time::Duration,
+    ) -> Result<Option<SettleCancel>> {
+        Ok(None)
+    }
+
     /// Commits in `worktree` that are on no remote, as the relay's
     /// `worktree` command reads them there (the same check as this
     /// machine's [`quark_worktree::checks::unpushed_commits_in`]).
@@ -182,6 +208,19 @@ pub trait HostPlace: Send + Sync {
         folder: &Path,
         env: &BTreeMap<String, String>,
     ) -> Result<Option<bool>>;
+}
+
+/// What a host's cancel of a settle found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleCancel {
+    /// Clear to resume as usual.
+    Clear,
+    /// Clear, but the session is on the settle dummy model with
+    /// nothing remembered to restore it: start a new conversation.
+    ClearStartFresh,
+    /// A settle did not stop in time, or a remembered original
+    /// could not be confirmed restored: do not resume beside it.
+    NotClear,
 }
 
 const AWS_CREDENTIALS_URI: &str = "AWS_CONTAINER_CREDENTIALS_FULL_URI";

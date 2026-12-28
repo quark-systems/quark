@@ -139,6 +139,10 @@ pub struct Inputs<'a> {
     /// host whose probe did not run): OpenCode starts without Quark's
     /// tools, so nothing the person set can be taken over.
     pub config_unknown: bool,
+    /// Whether the worker starts on a worker host, so a configuration
+    /// conflict is fixed in that host's session environment, not in
+    /// Quark's own.
+    pub on_host: bool,
     /// The id a new conversation of the agent gets
     /// (`Launch::new_session_id`).
     pub agent_session: Option<&'a str>,
@@ -251,7 +255,7 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
             quark_harness::opencode::FILE_ENV
         ));
     } else if i.urls.is_some() {
-        match quark_harness::opencode::wire(m, &worker_dir, &env, i.inherited) {
+        match quark_harness::opencode::wire(m, &worker_dir, &env, i.inherited, i.on_host) {
             Some(Ok(w)) => {
                 env.extend(w.env);
                 files.extend(w.files);
@@ -455,6 +459,7 @@ mod tests {
             extra_env: env,
             inherited: &NOTHING,
             config_unknown: false,
+            on_host: false,
             agent_session: None,
             deployment_env: &NO_ENV,
             urls,
