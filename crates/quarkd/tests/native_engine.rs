@@ -2279,6 +2279,55 @@ async fn a_parked_stopped_mid_worker_still_holds_the_merge_until_done() {
     assert!(!engine.worker_working_after_done(&ws, "t1").await.unwrap());
 }
 
+/// Once the task is cancelled, a stopped-mid worker cannot answer,
+/// so the round no longer holds a merge by itself (the merge hold
+/// puts it in `unanswerable`, as for unanswered messages).
+#[tokio::test]
+async fn a_cancelled_stopped_mid_worker_cannot_answer() {
+    use quark_core::worker::Transport;
+    use quark_core::{WorkerMessage, WorkerProtocol};
+    use quarkd::engine::EngineAdapter;
+    use quarkd::engine::TaskControl;
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let engine = NativeEngine::new(env.log(), sup.clone());
+    let ws = ws(&env);
+    let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.steer(&p, &t, "resume the review").await.unwrap();
+    eventually("the steer", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id).contains(&"resume the review".to_string())
+    })
+    .await;
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "turn_end".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    assert!(engine.worker_working_after_done(&ws, "t1").await.unwrap());
+    assert!(engine.worker_can_answer(&ws, "t1").await.unwrap());
+    engine
+        .control(&ws, "t1", &TaskControl::Cancel)
+        .await
+        .unwrap();
+    assert!(!engine.worker_can_answer(&ws, "t1").await.unwrap());
+}
+
 #[tokio::test]
 async fn an_in_review_worker_on_a_steer_says_it_is_working_on_a_new_message() {
     use quark_core::worker::{Transport, WorkerEnvelope};
