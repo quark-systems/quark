@@ -144,6 +144,47 @@ export default {
       }
     };
 
+    // Only the worker's main session may use Quark's tools. A subagent
+    // session (any session with a parent, however deep) gets the same
+    // token, so it must be kept out here: a subagent calling `done`
+    // would finish the whole task. `recall` is read-only and stays open.
+    // Three hooks, each a backstop for the others: hide the tools from
+    // the model, deny the permission, and refuse the call itself. The
+    // message tells the subagent to return its result instead of retrying.
+    const CLOSED_TOOLS = new Set([
+      "report", "ask", "learned", "pull_request", "artifact", "artifacts",
+      "read_artifact", "resolve_comment", "done",
+    ]);
+    const REFUSAL =
+      "Quark's tools are only for the main session. Return your result to the agent that started you; do not call a Quark tool and do not retry it.";
+    const closedTool = (name: unknown): string | undefined => {
+      if (typeof name !== "string") return undefined;
+      const bare = name.startsWith("quark_") ? name.slice(6) : name.startsWith("quark.") ? name.slice(6) : name;
+      return CLOSED_TOOLS.has(bare) ? bare : undefined;
+    };
+    try {
+      await ctx.session.hook("context", async (event: any) => {
+        if (!event?.tools || !(await isNested(event.sessionID))) return;
+        for (const key of Object.keys(event.tools)) {
+          if (closedTool(key)) delete event.tools[key];
+        }
+      });
+    } catch { /* older OpenCode without session hooks: the other hooks still guard */ }
+    try {
+      await ctx.permission.hook("evaluate", async (event: any) => {
+        if (!closedTool(event?.action) || !(await isNested(event.sessionID))) return;
+        event.effect = "deny";
+        event.message = REFUSAL;
+      });
+    } catch { /* see above */ }
+    try {
+      await ctx.tool.hook("execute.before", async (event: any) => {
+        const sessionID = event?.sessionID ?? event?.context?.sessionID;
+        const tool = event?.tool ?? event?.toolID ?? event?.name;
+        if (closedTool(tool) && sessionID && (await isNested(sessionID))) throw new Error(REFUSAL);
+      });
+    } catch { /* see above */ }
+
     const follow = async () => {
       // Messages a person or Quark sent that the agent has yet to read.
       const messages = new Set<string>();
