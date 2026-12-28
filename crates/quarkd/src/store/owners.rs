@@ -101,7 +101,8 @@ impl ProjectOwner {
     }
 
     fn from_row(r: &rusqlite::Row) -> rusqlite::Result<Self> {
-        Ok(Self {
+        let vouched: String = r.get(8)?;
+        let mut owner = Self {
             user_id: r.get(0)?,
             name: r.get(1)?,
             email: r.get(2)?,
@@ -110,7 +111,27 @@ impl ProjectOwner {
             proof: r.get(5)?,
             contact_email: r.get(6)?,
             runs_work: r.get::<_, i64>(7)? != 0,
-        })
+        };
+        // A mixed row (an older quarkd changed `user_id` but left the
+        // new columns of the former owner) or a rollback row (the
+        // column is empty) is a legacy Quark Cloud owner: the new
+        // columns are the former owner's, so drop them and read as
+        // the old code did, until `fill_empty_issuers` repairs it.
+        if vouched.is_empty() || vouched != owner.user_id {
+            owner.issuer.clear();
+            owner.proof.clear();
+            owner.runs_work = true;
+        }
+        Ok(owner)
+    }
+
+    /// The stored record for people comparisons.
+    pub fn record(&self) -> crate::person::StoredPerson {
+        crate::person::StoredPerson {
+            issuer: self.issuer.clone(),
+            subject: self.user_id.clone(),
+            proof: self.proof.clone(),
+        }
     }
 }
 
@@ -134,7 +155,7 @@ impl WorkOwner {
 }
 
 const OWNER_SELECT: &str =
-    "SELECT user_id, name, email, github, issuer, proof, contact_email, runs_work FROM project_owners";
+    "SELECT user_id, name, email, github, issuer, proof, contact_email, runs_work, issuer_subject FROM project_owners";
 
 impl Store {
     pub fn project_owner(&self, project_id: &str) -> Result<Option<ProjectOwner>> {
@@ -177,11 +198,11 @@ impl Store {
                     || b.runs_work != owner.runs_work
             });
             tx.execute(
-                "INSERT INTO project_owners (project_id, user_id, name, email, github, issuer, proof, contact_email, runs_work, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "INSERT INTO project_owners (project_id, user_id, name, email, github, issuer, proof, contact_email, runs_work, issuer_subject, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?2, ?10)
                  ON CONFLICT(project_id) DO UPDATE SET user_id = ?2, name = ?3, email = ?4,
                      github = ?5, issuer = ?6, proof = ?7, contact_email = ?8,
-                     runs_work = ?9, updated_at = ?10",
+                     runs_work = ?9, issuer_subject = ?2, updated_at = ?10",
                 params![
                     project_id,
                     owner.user_id,
@@ -225,29 +246,65 @@ impl Store {
     /// Fills the issuer of owner rows that still have none (written
     /// before issuers were kept) with this Quark's own Quark Cloud
     /// address, and repairs rows an older quarkd wrote after a
-    /// rollback: an empty proof there means a Quark Cloud owner (older
-    /// versions write only those), so proof becomes `quark_cloud` and
+    /// rollback or when changing an owner: a row whose `issuer_subject`
+    /// is empty or differs from `user_id` (or whose proof is empty)
+    /// names a former owner in its new columns, so issuer becomes
+    /// this Quark's own Quark Cloud, proof `quark_cloud` and
     /// `runs_work` true, as the migration set for existing rows.
+    /// Returns, and logs once (count only), how many stored Quark
+    /// Cloud owners — Projects and sign-ins — carry an address other
+    /// than the configured one; those rows are left alone.
     /// Called at start when the control plane is configured.
-    pub fn fill_empty_issuers(&self, issuer: &str) {
+    pub fn fill_empty_issuers(&self, issuer: &str) -> usize {
         let issuer = issuer.trim_end_matches('/');
         if issuer.is_empty() {
-            return;
+            return 0;
         }
         self.set_own_issuer(issuer);
+        let foreign = self
+            .read(|c| {
+                let projects: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM project_owners
+                     WHERE proof = 'quark_cloud' AND issuer != '' AND issuer != ?1
+                       AND issuer_subject != '' AND issuer_subject = user_id",
+                    [issuer],
+                    |r| r.get(0),
+                )?;
+                let accounts: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM account_owners
+                     WHERE issuer != '' AND issuer != ?1
+                       AND issuer_subject != '' AND issuer_subject = user_id",
+                    [issuer],
+                    |r| r.get(0),
+                )?;
+                Ok((projects + accounts).max(0) as usize)
+            })
+            .unwrap_or(0);
+        if foreign > 0 {
+            tracing::warn!(
+                count = foreign,
+                "stored Quark Cloud owners carry an address other than the configured control plane"
+            );
+        }
         if let Err(e) = self.write(|tx, _| {
+            tx.execute(
+                "UPDATE project_owners SET issuer = ?1, proof = 'quark_cloud', runs_work = 1,
+                        issuer_subject = user_id
+                 WHERE issuer_subject = '' OR issuer_subject != user_id OR proof = ''",
+                [issuer],
+            )?;
             tx.execute(
                 "UPDATE project_owners SET issuer = ?1 WHERE issuer = ''",
                 [issuer],
             )?;
             tx.execute(
-                "UPDATE account_owners SET issuer = ?1 WHERE issuer = ''",
+                "UPDATE account_owners SET issuer = ?1, issuer_subject = user_id
+                 WHERE issuer_subject = '' OR issuer_subject != user_id",
                 [issuer],
             )?;
             tx.execute(
-                "UPDATE project_owners SET proof = 'quark_cloud', runs_work = 1
-                 WHERE proof = ''",
-                [],
+                "UPDATE account_owners SET issuer = ?1 WHERE issuer = ''",
+                [issuer],
             )?;
             Ok(())
         }) {
@@ -256,6 +313,7 @@ impl Store {
                 "could not fill empty owner issuers or repair rollback owner rows"
             );
         }
+        foreign
     }
 
     /// Owner-change audit rows, for tests only. No route or other code
@@ -425,6 +483,174 @@ mod tests {
         );
         // The private audit holds the change, without names or emails.
         assert_eq!(s.owner_audit(&p.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_mixed_owner_row_from_an_older_quarkd_is_legacy_until_repaired() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        // An OIDC owner, written by this version.
+        let oidc = crate::person::Person::from_oidc(
+            "https://id.example".into(),
+            "oidc_sub".into(),
+            Some("Former".into()),
+            None,
+        )
+        .unwrap();
+        s.set_project_owner(&p.id, &ProjectOwner::from_person(&oidc))
+            .unwrap();
+        // An older quarkd changes the owner the old way: only the
+        // four old columns move; issuer, proof, runs_work and
+        // issuer_subject still name the former owner.
+        {
+            let conn = s.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE project_owners SET user_id = 'usr_new', name = 'New',
+                        email = '9+new@users.noreply.github.com', github = 'new'
+                 WHERE project_id = ?1",
+                [&p.id],
+            )
+            .unwrap();
+        }
+        // Before the repair: the new owner matches as a legacy Quark
+        // Cloud owner; the former issuer, under either id, does not.
+        let stored = s.project_owner(&p.id).unwrap().unwrap();
+        assert_eq!(stored.user_id, "usr_new");
+        assert_eq!((stored.issuer.as_str(), stored.proof.as_str()), ("", ""));
+        assert!(stored.runs_work);
+        assert_eq!(
+            s.work_owner(Some(&p.id), None).unwrap(),
+            Some(WorkOwner {
+                issuer: String::new(),
+                subject: "usr_new".into(),
+                proof: String::new(),
+            })
+        );
+        let own = Some("https://cp.example");
+        let cloud_new = crate::person::Person::from_claims(
+            &serde_json::from_value(serde_json::json!({
+                "iss": "https://cp.example", "sub": "usr_new", "aud": "dp",
+                "iat": 0, "nbf": 0, "exp": 1, "jti": "j", "kind": "user",
+                "org": "org_1", "role": "admin",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(crate::person::person_match(
+            &stored.record(),
+            &cloud_new,
+            own
+        ));
+        assert!(!crate::person::person_match(&stored.record(), &oidc, own));
+        let former_id_as_cloud = crate::person::Person::from_oidc(
+            "https://id.example".into(),
+            "usr_new".into(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!crate::person::person_match(
+            &stored.record(),
+            &former_id_as_cloud,
+            own
+        ));
+        // The start step repairs issuer, proof, runs_work and the
+        // vouched-for subject.
+        assert_eq!(s.fill_empty_issuers("https://cp.example"), 0);
+        let repaired = s.project_owner(&p.id).unwrap().unwrap();
+        assert_eq!(
+            (repaired.issuer.as_str(), repaired.proof.as_str()),
+            ("https://cp.example", "quark_cloud")
+        );
+        assert!(repaired.runs_work);
+        assert_eq!(
+            s.work_owner(Some(&p.id), None).unwrap().map(|w| w.issuer),
+            Some("https://cp.example".to_string())
+        );
+    }
+
+    #[test]
+    fn a_mixed_account_owner_row_is_legacy_until_repaired() {
+        let s = Store::open_in_memory().unwrap();
+        s.set_account_owner(
+            "acc_1",
+            &quark_systems::AccountOwner {
+                user_id: "usr_old".into(),
+                name: "Old".into(),
+                issuer: "https://cp.example".into(),
+            },
+        )
+        .unwrap();
+        {
+            let conn = s.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE account_owners SET user_id = 'usr_new', name = 'New'
+                 WHERE account_id = 'acc_1'",
+                [],
+            )
+            .unwrap();
+        }
+        // The issuer still names the former owner: legacy, so it
+        // reads with an empty issuer until the repair.
+        let owners = s.account_owners().unwrap();
+        assert_eq!(owners["acc_1"].issuer, "");
+        assert_eq!(owners["acc_1"].user_id, "usr_new");
+        assert_eq!(s.fill_empty_issuers("https://cp.example"), 0);
+        assert_eq!(
+            s.account_owners().unwrap()["acc_1"].issuer,
+            "https://cp.example"
+        );
+    }
+
+    #[test]
+    fn fill_empty_issuers_counts_foreign_cloud_owners_without_touching_them() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        s.set_project_owner(
+            &p.id,
+            &ProjectOwner::from_github("https://other.example", "usr_1", Some("Ada"), "1", "ada"),
+        )
+        .unwrap();
+        s.set_account_owner(
+            "acc_1",
+            &quark_systems::AccountOwner {
+                user_id: "usr_2".into(),
+                name: "Bo".into(),
+                issuer: "https://other.example".into(),
+            },
+        )
+        .unwrap();
+        s.set_account_owner(
+            "acc_2",
+            &quark_systems::AccountOwner {
+                user_id: "usr_3".into(),
+                name: "Cy".into(),
+                issuer: "https://cp.example".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(s.fill_empty_issuers("https://cp.example"), 2);
+        assert_eq!(
+            s.project_owner(&p.id).unwrap().unwrap().issuer,
+            "https://other.example"
+        );
+        assert_eq!(
+            s.account_owners().unwrap()["acc_1"].issuer,
+            "https://other.example"
+        );
+        // All matching: no warning count.
+        let s2 = Store::open_in_memory().unwrap();
+        assert_eq!(s2.fill_empty_issuers("https://cp.example"), 0);
     }
 
     #[test]

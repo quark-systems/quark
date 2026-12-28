@@ -833,19 +833,7 @@ fn belongs_to(
     have: &crate::store::ProjectOwner,
     own_issuer: Option<&str>,
 ) -> bool {
-    crate::person::records_match(
-        &crate::person::StoredPerson {
-            issuer: have.issuer.clone(),
-            subject: have.user_id.clone(),
-            proof: have.proof.clone(),
-        },
-        &crate::person::StoredPerson {
-            issuer: o.issuer.clone(),
-            subject: o.user_id.clone(),
-            proof: o.proof.clone(),
-        },
-        own_issuer,
-    )
+    crate::person::records_match(&have.record(), &o.record(), own_issuer)
 }
 
 fn count(n: usize) -> ImportCount {

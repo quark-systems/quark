@@ -2130,7 +2130,15 @@ async fn rollback_owner_rows_are_repaired_at_start() {
     owner.proof = String::new();
     owner.runs_work = false;
     s.store.set_project_owner(&p, &owner).unwrap();
-    assert_eq!(s.store.work_owner(Some(&p), None).unwrap(), None);
+    // Before the repair the row already reads as a legacy Quark
+    // Cloud owner who runs the work, whatever its stale columns say.
+    assert_eq!(
+        s.store
+            .work_owner(Some(&p), None)
+            .unwrap()
+            .map(|w| w.subject),
+        Some("usr_ada".to_string())
+    );
     s.store.fill_empty_issuers("https://cp.example");
     let stored = s.store.project_owner(&p).unwrap().unwrap();
     assert_eq!(stored.issuer, "https://cp.example");

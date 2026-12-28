@@ -173,6 +173,15 @@ pub fn records_match(a: &StoredPerson, b: &StoredPerson, own_issuer: Option<&str
     if !pa.is_proven() || !pb.is_proven() {
         return false;
     }
+    // An empty issuer stands for this Quark's own Quark Cloud only
+    // when the proof is Quark Cloud (or empty, which parses to it),
+    // never for oidc, gateway or declared.
+    if a.issuer.is_empty() && !matches!(pa, Proof::QuarkCloud) {
+        return false;
+    }
+    if b.issuer.is_empty() && !matches!(pb, Proof::QuarkCloud) {
+        return false;
+    }
     a.subject == b.subject
         && resolve_issuer(&a.issuer, own_issuer) == resolve_issuer(&b.issuer, own_issuer)
 }
@@ -330,6 +339,33 @@ mod tests {
             &rec("", "u1", "quark_cloud"),
             None
         ));
+    }
+
+    #[test]
+    fn an_empty_issuer_is_own_cloud_only_for_quark_cloud_proofs() {
+        let rec = |proof: &str| StoredPerson {
+            issuer: String::new(),
+            subject: "u1".into(),
+            proof: proof.into(),
+        };
+        let cloud = StoredPerson {
+            issuer: "https://cp.example".into(),
+            subject: "u1".into(),
+            proof: "quark_cloud".into(),
+        };
+        let own = Some("https://cp.example");
+        assert!(records_match(&rec(""), &cloud, own));
+        assert!(records_match(&rec("quark_cloud"), &cloud, own));
+        for proof in ["oidc", "gateway", "declared"] {
+            assert!(
+                !records_match(&rec(proof), &cloud, own),
+                "empty issuer with {proof} proof is not own Quark Cloud"
+            );
+            assert!(
+                !records_match(&cloud, &rec(proof), own),
+                "empty issuer with {proof} proof is not own Quark Cloud, either side"
+            );
+        }
     }
 
     #[test]

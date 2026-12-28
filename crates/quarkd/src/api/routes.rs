@@ -310,17 +310,7 @@ fn is_owner(
     person: &crate::person::Person,
     own_issuer: Option<&str>,
 ) -> bool {
-    owner.is_some_and(|o| {
-        crate::person::person_match(
-            &crate::person::StoredPerson {
-                issuer: o.issuer.clone(),
-                subject: o.user_id.clone(),
-                proof: o.proof.clone(),
-            },
-            person,
-            own_issuer,
-        )
-    })
+    owner.is_some_and(|o| crate::person::person_match(&o.record(), person, own_issuer))
 }
 
 /// Refuses a signed-in caller who neither owns Project `id` nor is an

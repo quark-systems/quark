@@ -20,17 +20,20 @@ use crate::{classifier, crew_dispatch, project_repo};
 use quark_auth::Claims;
 
 /// The person a signed-in caller is, as an account's owner.
-fn owner_of(c: &Claims) -> quark_systems::AccountOwner {
+/// Built through [`crate::person::Person::from_claims`]: a node or
+/// core token stands for no person and never becomes an owner.
+fn owner_of(c: &Claims) -> Option<quark_systems::AccountOwner> {
+    let person = crate::person::Person::from_claims(c)?;
     let name = c
         .github_account()
         .map(|(_, login)| login.to_string())
-        .or_else(|| c.name.clone())
-        .unwrap_or_else(|| c.sub.clone());
-    quark_systems::AccountOwner {
-        user_id: c.sub.clone(),
+        .or_else(|| person.name.clone())
+        .unwrap_or_else(|| person.subject.clone());
+    Some(quark_systems::AccountOwner {
+        user_id: person.subject,
         name,
-        issuer: c.iss.trim_end_matches('/').to_owned(),
-    }
+        issuer: person.issuer,
+    })
 }
 
 /// On a Quark Cluster an agent sign-in is only ever its owner's: they
@@ -267,8 +270,8 @@ pub async fn create(
     let mut account = state.accounts.create(input).await?;
     // On a Quark Cluster the sign-in is the caller's own: only their
     // Projects' work runs under it.
-    if let Some(c) = claims.as_deref() {
-        account = state.accounts.set_owner(&account.id, owner_of(c)).await?;
+    if let Some(owner) = claims.as_deref().and_then(owner_of) {
+        account = state.accounts.set_owner(&account.id, owner).await?;
     }
     if keyed {
         audit
@@ -1077,6 +1080,27 @@ mod tests {
             email: None,
             proof,
         }
+    }
+
+    #[test]
+    fn owner_of_builds_from_a_person_and_never_from_a_node_or_core() {
+        let claims_of_kind = |kind: &str, github: Option<&str>| {
+            serde_json::from_value(serde_json::json!({
+                "iss": "https://cp.example/", "sub": "usr_1", "aud": "dp", "iat": 0,
+                "nbf": 0, "exp": 1, "jti": "j", "kind": kind, "org": "org_1",
+                "role": "admin", "name": "Ada L", "github": github,
+            }))
+            .unwrap()
+        };
+        let o = owner_of(&claims_of_kind("user", Some("42:ada"))).unwrap();
+        assert_eq!(
+            (o.user_id.as_str(), o.name.as_str(), o.issuer.as_str()),
+            ("usr_1", "ada", "https://cp.example")
+        );
+        let o = owner_of(&claims_of_kind("user", None)).unwrap();
+        assert_eq!(o.name, "Ada L");
+        assert!(owner_of(&claims_of_kind("node", Some("42:ada"))).is_none());
+        assert!(owner_of(&claims_of_kind("core", Some("42:ada"))).is_none());
     }
 
     #[test]

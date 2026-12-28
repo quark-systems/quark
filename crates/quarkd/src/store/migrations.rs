@@ -469,11 +469,11 @@ mod tests {
         )
         .unwrap();
         migrate(&mut conn).unwrap();
-        let (issuer, proof, runs_work): (String, String, i64) = conn
+        let (issuer, proof, runs_work, vouched): (String, String, i64, String) = conn
             .query_row(
-                "SELECT issuer, proof, runs_work FROM project_owners WHERE project_id = 'p'",
+                "SELECT issuer, proof, runs_work, issuer_subject FROM project_owners WHERE project_id = 'p'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
         assert_eq!(issuer, "", "issuer stays empty until start fills it");
@@ -482,14 +482,16 @@ mod tests {
             "existing owners are Quark Cloud owners"
         );
         assert_eq!(runs_work, 1, "existing owners ran their work");
-        let issuer: String = conn
+        assert_eq!(vouched, "usr_1", "migration vouches for the existing owner");
+        let (issuer, vouched): (String, String) = conn
             .query_row(
-                "SELECT issuer FROM account_owners WHERE account_id = 'a1'",
+                "SELECT issuer, issuer_subject FROM account_owners WHERE account_id = 'a1'",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
         assert_eq!(issuer, "");
+        assert_eq!(vouched, "usr_1");
     }
 
     #[test]

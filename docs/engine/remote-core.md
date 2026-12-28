@@ -80,6 +80,8 @@ A Quark Cluster on Kubernetes (`deploy/k8s`) runs its core in a Substrate actor,
 
 - **Hosted core.** `--role core` together with `--hosted-listen` and `--web-dir`: the hosted listener serves the web app and the full API (shells included), behind the same token gate and route policy as the public listener, which isn't started. Shells are admin-only, reads included: watching one is as much as typing in it.
 - **Internal control plane address.** `--control-plane` stays the issuer people's tokens are checked against (the public URL, such as `http://quark.localhost:8091` on a laptop). `--control-plane-internal` is where the core fetches keys, registers and heartbeats, such as `http://quark-control.quark-cloud.svc.cluster.local:8080`. Plain http is allowed only for a URL on this machine (`localhost`, `*.localhost`, loopback) and, for the internal address, a cluster service (`*.svc`, `*.svc.cluster.local`).
+
+  Do not change `--control-plane` until quark-gn8 (a list of earlier addresses, so owners recorded under them still match) is done: stored Project and sign-in owners carry the address they were recorded under, and changing it would make people lose access to their Projects and sign-ins.
 - **Sealed secrets file.** `--secrets-key-file <path>` keeps secrets in `<home>/remote/secrets.sealed` instead of Secrets Manager: each value sealed with ChaCha20-Poly1305 under a 32-byte key (raw or base64 in the file), with its service name as associated data. The key lives outside the actor and is handed in on every boot, so the durable home alone opens nothing. `--region` is then not needed. Since nothing outside quarkd can write that file, the registration code comes in a file too (`--registration-code-file`), read on first start only.
 
 ## Not yet
