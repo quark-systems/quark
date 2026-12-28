@@ -141,6 +141,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0093_audit_log", additive),
     migration!("0094_owner_issuers", additive),
     migration!("0095_audit_signin", additive),
+    migration!("0096_audit_log_retention", additive),
 ];
 
 /// The schema version a fully migrated database has.

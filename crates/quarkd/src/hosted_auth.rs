@@ -222,10 +222,24 @@ impl HostedAuth {
                 tracing::warn!(
                     "the hosted listener checks no caller (--hosted-allow-anyone-unsafe): \
                      anyone who can reach it can use the web app and the browser /v1 API, \
-                     terminals included; secrets stay refused. Without the flag each \
-                     device signs in with a code"
+                     terminals included; secrets and the audit log stay refused. \
+                     Without the flag each device signs in with a code"
                 );
-                router
+                // Like secrets (refused by `ensure_secrets` because
+                // this listener keeps none), the audit log is refused
+                // outright: whoever can reach this listener is not
+                // checked, so reading who did what would be open.
+                router.layer(middleware::from_fn(|req: Request, next: Next| async move {
+                    let path = req.uri().path().to_string();
+                    if path == "/v1/audit-log" || path.starts_with("/v1/audit-log/") {
+                        return error_response(
+                            StatusCode::NOT_IMPLEMENTED,
+                            "audit_log_disabled",
+                            "the audit log is not available on a listener that checks nobody",
+                        );
+                    }
+                    next.run(req).await
+                }))
             }
             Self::TrustGateway => {
                 tracing::info!("hosted listener trusts the gateway in front to check callers");
@@ -1632,6 +1646,55 @@ mod tests {
         let res = app.oneshot(ping("/v1/ping", Some(&good))).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         verifier.audit.wait_idle().await;
+    }
+
+    #[tokio::test]
+    async fn the_unchecked_listener_refuses_the_audit_log() {
+        use tower::ServiceExt as _;
+        let app = HostedAuth::Open.apply(
+            axum::Router::new()
+                .route(
+                    "/v1/audit-log/search",
+                    axum::routing::post(|| async { "ok" }),
+                )
+                .route(
+                    "/v1/audit-log/settings",
+                    axum::routing::get(|| async { "ok" }),
+                )
+                .route("/v1/status", axum::routing::get(|| async { "ok" })),
+            None,
+            None,
+        );
+        let req = |method: &str, path: &str| {
+            axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(req("POST", "/v1/audit-log/search"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(req("GET", "/v1/audit-log/settings"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            app.oneshot(req("GET", "/v1/status"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
     }
 
     #[test]

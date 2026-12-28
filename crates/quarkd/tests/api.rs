@@ -2595,3 +2595,97 @@ async fn a_phone_registers_for_notifications_and_can_be_forgotten() {
         StatusCode::NOT_FOUND
     );
 }
+
+#[tokio::test]
+async fn audit_log_is_read_and_set_through_the_router() {
+    let h = harness().await;
+    let person = quarkd::person::Person::from_oidc(
+        "https://id.example".into(),
+        "sub_ada".into(),
+        Some("Ada".into()),
+        Some("ada@example.com".into()),
+    )
+    .unwrap();
+    let mut entry = quarkd::store::AuditEntry::new("secret.create", "project_secret", "sec_1")
+        .by_person(person, None);
+    entry.project_id = Some("proj_1".into());
+    h.store.record_audit(&entry).unwrap();
+    // Writing an audit entry publishes no event: it stays out of
+    // /v1/events and the activity folded from events.
+    assert!(h.store.events_after(0, 10).unwrap().is_empty());
+
+    // Reading is a POST with a JSON body: an empty object gives
+    // the newest page, and there is no GET route any more.
+    let (status, body) = call(&h.app, "POST", "/v1/audit-log/search", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        call(&h.app, "GET", "/v1/audit-log", None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    // Unknown fields are refused.
+    assert_eq!(
+        call(
+            &h.app,
+            "POST",
+            "/v1/audit-log/search",
+            Some(json!({"surprise": 1}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(body["entries"][0]["action"], "secret.create");
+    assert_eq!(body["entries"][0]["actor"]["subject"], "sub_ada");
+    assert_eq!(body["entries"][0]["actor"]["proven"], true);
+    assert_eq!(body["retention_days"], 365);
+    assert!(body["pruned"].is_null());
+
+    let (status, body) = call(
+        &h.app,
+        "PUT",
+        "/v1/audit-log/settings",
+        Some(json!({"retention_days": 90})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["retention_days"], 90);
+    // The change itself is recorded, in order.
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        "/v1/audit-log/search",
+        Some(json!({"limit": 10})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["entries"][0]["action"], "audit_log.change_retention");
+    assert_eq!(body["entries"][0]["target_id"], "retention:365->90");
+    assert_eq!(body["retention_days"], 90);
+    // Out of range is a clear 400 and changes nothing.
+    let (status, _) = call(
+        &h.app,
+        "PUT",
+        "/v1/audit-log/settings",
+        Some(json!({"retention_days": 5})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = call(&h.app, "GET", "/v1/audit-log/settings", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["retention_days"], 90);
+    // Answers carry no-store.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/audit-log/search")
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let res = h.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(
+        res.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+}

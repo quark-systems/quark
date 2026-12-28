@@ -12,12 +12,13 @@ page lists every merged pull request.
 
 - On Linux, a worker can run in a wrapper that gives it its own process list (its own PID namespace and fresh `/proc`) while files and network stay as they are. Nothing uses it yet; it stops accidents between workers, not a worker that means harm.
 - A pull request that adds or changes a lockfile version published less than seven days ago, or a yanked one, now fails a check, including indirect packages Dependabot's cooldown does not cover. An urgent security fix can pass by naming the exact package and version in `.github/lockfile-age-exceptions.txt`, where a reviewer sees it; a security update is proposed at once but fails this check until that line is added.
-- Quark now keeps a private record of who changed a secret — a Project secret, a Project credential, an account key or host token, or the classifier key — when it knows the person from a verified sign-in. No sign-in token is stored, and there is no way to view the record yet.
-- Quark's private record of who changed a secret is now an audit log with one format, and it also names who is accountable for each change: the person who asked, or else the Project's owner. Older records are carried over. There is no way to view the log yet.
-- The audit log now also records when a person or a paired device first appears after 12 hours away, and refused sign-in attempts, at most once an hour per kind. No sign-in token is stored, and there is no way to view the log yet.
+- Quark now keeps a private record of who changed a secret — a Project secret, a Project credential, an account key or host token, or the classifier key — when it knows the person from a verified sign-in. No sign-in token is stored.
+- Quark's private record of who changed a secret is now an audit log with one format, and it also names who is accountable for each change: the person who asked, or else the Project's owner. Older records are carried over.
+- The audit log now also records when a person or a paired device first appears after 12 hours away, and refused sign-in attempts, at most once an hour per kind. No sign-in token is stored.
 - The audit log now also records sign-ins and refused attempts that come through a gateway's signed identity note, in the same way as other sign-ins.
 - Behind a gateway that signs in people itself, Quark can now know who is behind a request from a short-lived signed note the gateway adds, instead of only trusting the gateway. It is off by default and needs the gateway and each workspace to be set up together; nothing changes until both are.
-- The audit log now also records when a Project is deleted, who deleted it and who owned it, so the removal of its secrets is no longer the only trace. There is no way to view the log yet.
+- The audit log now also records when a Project is deleted, who deleted it and who owned it, so the removal of its secrets is no longer the only trace.
+- Administrators can now view the audit log, with filters and paging, and choose how long it is kept (one year by default, or everything); older entries are then deleted on their own.
 
 ### Changed
 
