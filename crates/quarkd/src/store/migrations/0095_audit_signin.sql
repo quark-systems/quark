@@ -11,11 +11,11 @@ ALTER TABLE audit_log ADD COLUMN count INTEGER;
 -- sign-in for everyone again. Only who (issuer, subject) and the way in
 -- (proof) and when: no name, email, token or value. Rows older than 30
 -- days are removed when the table is loaded.
-CREATE TABLE audit_last_seen (
+CREATE TABLE IF NOT EXISTS audit_last_seen (
     issuer TEXT NOT NULL,
     subject TEXT NOT NULL,
     proof TEXT NOT NULL,
     last_seen TEXT NOT NULL,
     PRIMARY KEY (issuer, subject, proof)
 );
-CREATE INDEX audit_last_seen_seen ON audit_last_seen (last_seen);
+CREATE INDEX IF NOT EXISTS audit_last_seen_seen ON audit_last_seen (last_seen);
