@@ -480,12 +480,7 @@ impl Worker {
     /// `working` after it is a new round.
     /// Whether `message` was a report (not a signal or permission
     /// traffic).
-    fn record_report(
-        &mut self,
-        generation: &str,
-        at: SystemTime,
-        message: &WorkerMessage,
-    ) -> bool {
+    fn record_report(&mut self, generation: &str, at: SystemTime, message: &WorkerMessage) -> bool {
         let (state, note) = match message {
             WorkerMessage::Report { state, note, .. } => (state.to_ascii_lowercase(), note.clone()),
             WorkerMessage::Done { summary, .. } => ("done".to_string(), summary.clone()),
@@ -1756,7 +1751,9 @@ mod tests {
             ))
             .await
             .unwrap();
-        let w = fleet.get(&ProjectId::from("p"), &TaskId::from("t1")).unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
         assert!(w.stopped_mid(), "round kept over the wake: {w:?}");
         assert!(w.last_report().is_some_and(|r| r.generation == "g2"));
         // A relaunch from scratch starts over.
@@ -1780,7 +1777,10 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert!(!fleet.get(&ProjectId::from("p"), &TaskId::from("t1")).unwrap().stopped_mid());
+        assert!(!fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap()
+            .stopped_mid());
     }
 
     #[tokio::test]
@@ -1801,7 +1801,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            fleet.get(&ProjectId::from("p"), &TaskId::from("t1")).unwrap().mid_round_woken.as_deref(),
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+                .mid_round_woken
+                .as_deref(),
             Some("g1")
         );
         fleet
@@ -1820,7 +1824,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            fleet.get(&ProjectId::from("p"), &TaskId::from("t1")).unwrap().mid_round_woken,
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+                .mid_round_woken,
             None,
             "a report closes the gate"
         );
@@ -1849,7 +1856,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            fleet.get(&ProjectId::from("p"), &TaskId::from("t1")).unwrap().mid_round_woken,
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+                .mid_round_woken,
             None,
             "a delivery closes the gate"
         );

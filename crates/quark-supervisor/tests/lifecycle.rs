@@ -4404,7 +4404,11 @@ async fn a_stopped_mid_worker_on_a_host_waits_for_its_background_command() {
     sup.steer(&p, &t, "ship it").await.unwrap();
     sup.steer(&p, &t, "resume the review").await.unwrap();
     eventually("both steers read", async || {
-        let got = received(&env, "t1", &g.id);
+        let got: Vec<String> = std::fs::read_to_string(g.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
         got.contains(&"ship it".to_string()) && got.contains(&"resume the review".to_string())
     })
     .await;
@@ -4448,7 +4452,92 @@ async fn a_stopped_mid_worker_on_a_host_waits_for_its_background_command() {
     );
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     assert_eq!(sup.tick().await.unwrap().parked, 1);
-    assert!(sup.task(&p, &t).unwrap().1.parked.clone().unwrap().stopped_mid);
+    assert!(
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .parked
+            .clone()
+            .unwrap()
+            .stopped_mid
+    );
+}
+
+/// A second stop in the same round is woken about again: a report
+/// after the first wake closes the gate, so parking waits for a
+/// second wake instead of going ahead on the first.
+#[tokio::test]
+async fn a_second_stop_in_the_same_round_is_not_parked_on_the_first_wake() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    config.background_limit = std::time::Duration::ZERO;
+    config.background_cache = std::time::Duration::ZERO;
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(Logged));
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "resume the review").await.unwrap();
+    eventually("both steers read", async || {
+        let got = received(&env, "t1", &g.id);
+        got.contains(&"ship it".to_string()) && got.contains(&"resume the review".to_string())
+    })
+    .await;
+    let signal = |message: quark_core::worker::WorkerMessage| {
+        let sup = &sup;
+        let t = t.clone();
+        let g = g.clone();
+        async move {
+            sup.recorder()
+                .receive(quark_core::worker::WorkerEnvelope {
+                    task: t,
+                    generation: g.id,
+                    via: quark_core::worker::Transport::Hook,
+                    message,
+                    file: None,
+                })
+                .await
+                .unwrap();
+        }
+    };
+    signal(quark_core::worker::WorkerMessage::Signal {
+        signal: "turn_end".into(),
+    })
+    .await;
+    sup.tick().await.unwrap();
+    assert!(sup.task(&p, &t).unwrap().1.stopped_mid());
+    sup.record_mid_round_woken(&p, &t, &g.id).await.unwrap();
+    // Stops again: reports working, turn ends. The first wake no
+    // longer covers it.
+    signal(quark_core::worker::WorkerMessage::Report {
+        pull_requests: Vec::new(),
+        state: "working".into(),
+        note: "again".into(),
+        key: None,
+    })
+    .await;
+    signal(quark_core::worker::WorkerMessage::Signal {
+        signal: "turn_end".into(),
+    })
+    .await;
+    sup.tick().await.unwrap();
+    assert!(sup.task(&p, &t).unwrap().1.stopped_mid());
+    assert_eq!(sup.tick().await.unwrap().parked, 0);
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_none());
+    sup.record_mid_round_woken(&p, &t, &g.id).await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().parked, 1);
+    assert!(
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .parked
+            .clone()
+            .unwrap()
+            .stopped_mid
+    );
 }
 
 /// Waking a parked worker whose session check cannot tell waits and

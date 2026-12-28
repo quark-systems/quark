@@ -5790,12 +5790,10 @@ impl Supervisor {
             }) {
                 return Ok(0);
             }
-            let bg = tokio::time::timeout(
-                BACKGROUND_ASK_TIMEOUT,
-                self.background_state(project, task),
-            )
-            .await
-            .unwrap_or(BackgroundState::Unknown);
+            let bg =
+                tokio::time::timeout(BACKGROUND_ASK_TIMEOUT, self.background_state(project, task))
+                    .await
+                    .unwrap_or(BackgroundState::Unknown);
             let may_park = match bg {
                 BackgroundState::None => true,
                 // Cannot tell (every agent but OpenCode, an older
@@ -5807,9 +5805,7 @@ impl Supervisor {
                 // A command is running: the coordinator was told at
                 // the limit; park only after another `park_after`
                 // of quiet past it, so it cannot run for ever.
-                BackgroundState::Running => {
-                    idle >= self.config.background_limit + after
-                }
+                BackgroundState::Running => idle >= self.config.background_limit + after,
             };
             if !may_park || !self.resumable(w).await.unwrap_or(false) {
                 return Ok(0);
