@@ -908,12 +908,12 @@ test("PR diff marks the files that conflict with the base branch", async ({ page
 
 test("PR diff: a preview opened before the other version has loaded keeps its image", async ({ page }) => {
   // An image already in memory can load as soon as it is in the page, before React's effects run.
+  // Swallow any later load, so only that early, real one can measure the image.
   await page.addInitScript(() => {
     const sel = "[data-testid=image-preview-viewport] img";
     new MutationObserver((changes) => {
       for (const n of changes.flatMap((c) => [...c.addedNodes])) {
         if (!(n instanceof HTMLImageElement) || !n.matches(sel)) continue;
-        n.dispatchEvent(new Event("load"));
         n.addEventListener("load", (e) => e.stopImmediatePropagation(), { capture: true });
       }
     }).observe(document, { childList: true, subtree: true });
