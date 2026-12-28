@@ -74,6 +74,7 @@ async fn set_token(
     audit: &super::secret_audit::AuditCall,
     id: &str,
     kind: &str,
+    label: &str,
     token: &str,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     credentials(state, id).await?;
@@ -99,6 +100,7 @@ async fn set_token(
             ),
         )
         .await;
+    tracing::info!(project = %id, "kept a {label} for the Project");
     Ok(Json(credentials(state, id).await?))
 }
 
@@ -123,7 +125,10 @@ async fn clear_token(
                 state,
                 audit.record(
                     "project_credential",
-                    "deleted",
+                    match prior {
+                        Prior::Unknown => "delete_failed",
+                        _ => "deleted",
+                    },
                     kind.to_string(),
                     Some(id.to_string()),
                 ),
@@ -149,7 +154,6 @@ async fn clear_token(
         (status = 404, body = ErrorBody)
     )
 )]
-
 pub async fn set_github_token(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
@@ -160,7 +164,15 @@ pub async fn set_github_token(
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
     let audit = super::secret_audit::AuditCall::new(person, access);
-    set_token(&state, &audit, &id, GITHUB_TOKEN, &input.token).await
+    set_token(
+        &state,
+        &audit,
+        &id,
+        GITHUB_TOKEN,
+        "GitHub token",
+        &input.token,
+    )
+    .await
 }
 
 /// Forget the Project's GitHub token, from where it is kept too.
@@ -211,7 +223,7 @@ pub async fn set_jira_token(
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
     let audit = super::secret_audit::AuditCall::new(person, access);
-    set_token(&state, &audit, &id, JIRA_TOKEN, &input.token).await
+    set_token(&state, &audit, &id, JIRA_TOKEN, "Jira token", &input.token).await
 }
 
 /// Forget the Project's Jira token, from where it is kept too.
@@ -261,7 +273,15 @@ pub async fn set_linear_token(
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
     let audit = super::secret_audit::AuditCall::new(person, access);
-    set_token(&state, &audit, &id, LINEAR_TOKEN, &input.token).await
+    set_token(
+        &state,
+        &audit,
+        &id,
+        LINEAR_TOKEN,
+        "Linear key",
+        &input.token,
+    )
+    .await
 }
 
 /// Forget the Project's Linear API key, from where it is kept too.

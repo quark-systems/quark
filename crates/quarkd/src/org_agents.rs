@@ -83,7 +83,7 @@ pub async fn reconcile(accounts: &Accounts, kinds: &[String]) -> anyhow::Result<
         .filter(|a| provided(a) && !a.removing && !wanted.contains(&a.harness.as_str()))
     {
         // Running work keeps it until it finishes.
-        if accounts.remove_when_idle(&a.id).await? {
+        if accounts.remove_when_idle(&a.id).await?.0 {
             changes.push(format!("removed {} for {}", a.id, a.harness));
         } else {
             changes.push(format!("removing {} for {} once idle", a.id, a.harness));

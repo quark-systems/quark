@@ -131,19 +131,9 @@ pub async fn delete_project(
     // Terminals are optional; without them there is nothing to forget.
     let _ = state.sessions.sync(&project.id, Vec::new()).await;
     let _ = state.sessions.set_coordinator(&project.id, None).await;
-    // What secrets this Project holds, before they go: project secrets
-    // and kept credentials. One audit row per secret, written after
-    // the deletions below succeed.
-    let pid2 = id.clone();
-    let credential_kinds = db(&state, move |s| {
-        Ok(s.credentials()?
-            .into_iter()
-            .filter(|r| r.scope == crate::credentials::PROJECT && r.owner == pid2)
-            .map(|r| r.kind)
-            .collect::<Vec<_>>())
-    })
-    .await
-    .unwrap_or_default();
+    // What secrets this Project holds, before they go. One audit row
+    // per secret, written after the deletions below: `deleted` only
+    // for what really went, `delete_failed` for what was left behind.
     let secrets = db(&state, move |s| {
         let secrets = s.project_secrets(&id)?;
         s.delete_project(&id)?;
@@ -154,6 +144,7 @@ pub async fn delete_project(
     })
     .await?;
     let mut removed_secrets = Vec::new();
+    let mut failed_secrets = Vec::new();
     for s in secrets.iter().filter(|s| s.mode == "value") {
         let service = crate::project_secrets::service(&project.id, &s.id);
         let store = state.accounts.credentials().secrets();
@@ -161,10 +152,11 @@ pub async fn delete_project(
             Ok(()) => removed_secrets.push(s.id.clone()),
             Err(e) => {
                 tracing::warn!(project = %project.id, secret = %s.id, error = %e, "could not forget a project secret's value");
+                failed_secrets.push(s.id.clone());
             }
         }
     }
-    state
+    let credential_outcomes = state
         .accounts
         .credentials()
         .forget_owner(crate::credentials::PROJECT, &project.id)
@@ -185,27 +177,31 @@ pub async fn delete_project(
             )
             .await;
     }
-    for kind in credential_kinds {
-        let still_kept = state
-            .accounts
-            .credentials()
-            .kept(crate::credentials::PROJECT, &project.id, &kind)
-            .ok()
-            .flatten()
-            .is_some();
-        if !still_kept {
-            audit
-                .record_after(
-                    &state,
-                    audit.record(
-                        "project_credential",
-                        "deleted",
-                        kind,
-                        Some(project.id.clone()),
-                    ),
-                )
-                .await;
-        }
+    for secret_id in failed_secrets {
+        audit
+            .record_after(
+                &state,
+                audit.record(
+                    "project_secret",
+                    "delete_failed",
+                    secret_id,
+                    Some(project.id.clone()),
+                ),
+            )
+            .await;
+    }
+    for (kind, removed) in credential_outcomes {
+        audit
+            .record_after(
+                &state,
+                audit.record(
+                    "project_credential",
+                    if removed { "deleted" } else { "delete_failed" },
+                    kind,
+                    Some(project.id.clone()),
+                ),
+            )
+            .await;
     }
     tracing::info!(project = %project.id, name = %project.name, "Project deleted");
     Ok(StatusCode::NO_CONTENT)

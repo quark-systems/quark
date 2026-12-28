@@ -15,8 +15,12 @@ pub struct SecretChangeRecord {
     /// `project_secret`, `project_credential`, `account_key`,
     /// `account_host_token` or `classifier_key`.
     pub kind: &'static str,
-    /// `created`, `replaced`, `deleted` or `set` (when prior existence
-    /// cannot be known without reading the value).
+    /// One of: `created`, `replaced`, `changed` (settings only, no new
+    /// value), `hosts_changed` (settings only, and where the secret may
+    /// be sent changed), `set` (prior existence could not be known),
+    /// `deleted`, `delete_requested` (a removal put off until work
+    /// finishes), or `delete_failed` (a removal was asked for and the
+    /// value could not be removed).
     pub action: &'static str,
     /// The secret's id, credential kind, classifier service, or the
     /// account id for account kinds.

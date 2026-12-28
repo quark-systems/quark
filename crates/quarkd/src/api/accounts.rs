@@ -295,12 +295,11 @@ pub async fn delete(
 ) -> Result<StatusCode, ApiError> {
     ensure_may_change(&state, claims.as_deref(), &id).await?;
     let audit = super::secret_audit::AuditCall::new(person, access);
-    let before = account_secrets_kept(&state, &id).await;
     let (_, plan, _) = gather(&state, &id, AccountChangeAction::Remove).await?;
     account_change::check(&plan, &BTreeMap::new())
         .map_err(|e| ApiError::new(StatusCode::CONFLICT, "needs_disposition", e))?;
-    state.accounts.delete(&id).await?;
-    record_account_secrets_deleted(&state, &audit, &id, before).await;
+    let outcomes = state.accounts.delete(&id).await?;
+    record_account_outcomes(&state, &audit, &id, outcomes).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -410,12 +409,17 @@ pub async fn clear_key(
     let kept = db(&state, |s| s.default_account_keys())
         .await
         .map(|keys| keys.contains(&id));
-    let account = state.accounts.clear_default_key(&id).await?;
+    let (account, removed) = state.accounts.clear_default_key(&id).await?;
     if matches!(kept, Err(_) | Ok(true)) {
         audit
             .record_after(
                 &state,
-                audit.record("account_key", "deleted", id.clone(), None),
+                audit.record(
+                    "account_key",
+                    if removed { "deleted" } else { "delete_failed" },
+                    id.clone(),
+                    None,
+                ),
             )
             .await;
     }
@@ -501,15 +505,22 @@ pub async fn clear_host_token(
         &id,
         crate::credentials::HOST_TOKEN,
     );
-    let account = state.accounts.clear_host_token(&id).await?;
+    let cleared = state.accounts.clear_host_token(&id).await;
     if !matches!(kept, Ok(None)) {
+        // A refused removal still leaves the token in the store.
+        let action = if cleared.is_ok() {
+            "deleted"
+        } else {
+            "delete_failed"
+        };
         audit
             .record_after(
                 &state,
-                audit.record("account_host_token", "deleted", id.clone(), None),
+                audit.record("account_host_token", action, id.clone(), None),
             )
             .await;
     }
+    let account = cleared?;
     Ok(Json(account))
 }
 
@@ -559,13 +570,32 @@ async fn record_account_secrets(
     }
 }
 
-async fn record_account_secrets_deleted(
+/// Records deletion outcomes: `deleted` only for secrets really
+/// removed, `delete_failed` for ones left behind.
+async fn record_account_outcomes(
     state: &AppState,
     audit: &super::secret_audit::AuditCall,
     id: &str,
-    before: (bool, Vec<String>),
+    outcomes: Vec<(String, bool)>,
 ) {
-    record_account_secrets(state, audit, id, before, "deleted").await
+    for (kind, removed) in outcomes {
+        let kind = if kind == crate::credentials::HOST_TOKEN {
+            "account_host_token"
+        } else {
+            "account_key"
+        };
+        audit
+            .record_after(
+                state,
+                audit.record(
+                    kind,
+                    if removed { "deleted" } else { "delete_failed" },
+                    id.to_string(),
+                    None,
+                ),
+            )
+            .await;
+    }
 }
 
 /// What disabling or removing an account touches, before anything changes.
@@ -674,9 +704,9 @@ pub async fn remove(
         &input.dispositions,
     )
     .await?;
-    let removed = state.accounts.remove_when_idle(&id).await?;
+    let (removed, outcomes) = state.accounts.remove_when_idle(&id).await?;
     if removed {
-        record_account_secrets_deleted(&state, &audit, &id, before).await;
+        record_account_outcomes(&state, &audit, &id, outcomes).await;
     } else {
         // Put off until its work finishes: keep who asked, so the
         // later "deleted" rows (written by the cleanup, with no person

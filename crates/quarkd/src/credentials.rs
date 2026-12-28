@@ -247,20 +247,30 @@ impl Credentials {
     }
 
     /// Forget every credential `owner` has, as it goes away. Failures are
-    /// logged: the owner is gone either way.
-    pub async fn forget_owner(&self, scope: &str, owner: &str) {
+    /// logged: the owner is gone either way. Returns one `(kind,
+    /// removed)` pair per credential that was kept, so a caller can tell
+    /// what really went; a listing failure returns what is known
+    /// (nothing) rather than guessing.
+    pub async fn forget_owner(&self, scope: &str, owner: &str) -> Vec<(String, bool)> {
         let rows = match self.store.credentials() {
             Ok(rows) => rows,
             Err(e) => {
                 tracing::warn!(%owner, error = %e, "could not list credentials to forget");
-                return;
+                return Vec::new();
             }
         };
+        let mut out = Vec::new();
         for r in rows.iter().filter(|r| r.scope == scope && r.owner == owner) {
-            if let Err(e) = self.clear(scope, owner, &r.kind).await {
-                tracing::warn!(%owner, kind = %r.kind, error = %e, "could not forget a credential");
-            }
+            let removed = match self.clear(scope, owner, &r.kind).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(%owner, kind = %r.kind, error = %e, "could not forget a credential");
+                    false
+                }
+            };
+            out.push((r.kind.clone(), removed));
         }
+        out
     }
 
     /// The reference variable for `owner`'s `kind` credential as `var`, for

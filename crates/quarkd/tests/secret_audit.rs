@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use quark_supervisor::Secrets as _;
 use quarkd::accounts::Accounts;
 use quarkd::api::{self, AppState};
 use quarkd::harness::{HarnessRegistry, HostEnv};
@@ -903,4 +904,317 @@ async fn logs_hold_no_token_or_value() {
     let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
     assert!(!text.contains("FAKE-TOKEN-7d2"), "{text}");
     assert!(!text.contains("FAKE-VALUE-9f3"), "{text}");
+}
+
+/// A secret store that keeps values but refuses every deletion, so a
+/// removal is asked for and the value stays.
+#[derive(Clone)]
+struct RefusingDeletes(std::sync::Arc<MemorySecrets>);
+
+#[async_trait::async_trait]
+impl quark_supervisor::Secrets for RefusingDeletes {
+    async fn get(&self, service: &str) -> Result<String, String> {
+        self.0.get(service).await
+    }
+    async fn lookup(&self, service: &str) -> quark_supervisor::Lookup {
+        self.0.lookup(service).await
+    }
+}
+
+#[async_trait::async_trait]
+impl quarkd::secrets::SecretStore for RefusingDeletes {
+    async fn set(&self, service: &str, secret: &str) -> Result<(), String> {
+        self.0.set(service, secret).await
+    }
+    async fn delete(&self, _service: &str) -> Result<(), String> {
+        Err("refusing to delete".into())
+    }
+}
+
+fn setup_refusing(
+    dir: &Path,
+) -> (
+    Arc<Store>,
+    Arc<MemorySecrets>,
+    axum::Router,
+    Arc<quarkd::accounts::Accounts>,
+) {
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(dir.join("home/.claude")).unwrap();
+    std::fs::write(dir.join("home/.claude/.credentials.json"), "{}").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["claude", "kiro-cli"] {
+            std::fs::write(bin.join(name), "#!/bin/sh\necho ok\n").unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+    }
+    let harnesses = Arc::new(quarkd::harness::HarnessRegistry::new(
+        quarkd::harness::builtin(),
+        quarkd::harness::HostEnv {
+            path: Some(bin.into_os_string()),
+            home: Some(dir.join("home")),
+            vars: HashMap::new(),
+            ..Default::default()
+        },
+    ));
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let memory = Arc::new(MemorySecrets::new());
+    let accounts = Arc::new(
+        quarkd::accounts::Accounts::new(
+            store.clone(),
+            harnesses.clone(),
+            Arc::new(quarkd::accounts::StubQuota::new()),
+            &["CLAUDE_CONFIG_DIR"],
+        )
+        .with_secrets(Arc::new(RefusingDeletes(memory.clone()))),
+    );
+    let app = api::router(AppState {
+        store: store.clone(),
+        engine: Arc::new(quarkd::engine::StubEngine::new()),
+        harnesses,
+        accounts: accounts.clone(),
+        sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
+        layout: quarkd::provision::Layout::new(dir.join("quark-home")),
+        chat: Arc::new(quarkd::chat::RecordingInput::new()),
+        forge: Arc::new(quarkd::forge::StubForge::new()),
+        events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+        triggers: None,
+        compaction: Default::default(),
+        beads: Default::default(),
+        coordinator: None,
+        side_chats: None,
+        pushes: false,
+    });
+    (store, memory, app, accounts)
+}
+
+#[tokio::test]
+async fn a_refused_key_deletion_records_delete_failed_and_keeps_the_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, memory, app, _accounts) = setup_refusing(dir.path());
+    let uri = "/v1/accounts/default-kiro/key";
+    assert_eq!(
+        call(&app, "PUT", uri, Some(json!({"api_key": "FAKE-KEY-1"}))).await,
+        200
+    );
+    assert_eq!(call(&app, "DELETE", uri, None).await, 200);
+    assert_eq!(
+        memory.get("quark/accounts/default-kiro").await.unwrap(),
+        "FAKE-KEY-1"
+    );
+    assert_eq!(
+        actions(&store),
+        vec![
+            (
+                "account_key".into(),
+                "created".into(),
+                "default-kiro".into()
+            ),
+            (
+                "account_key".into(),
+                "delete_failed".into(),
+                "default-kiro".into()
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_account_deletion_records_delete_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, memory, app, _accounts) = setup_refusing(dir.path());
+    let (status, account) = call_body(
+        &app,
+        "POST",
+        "/v1/accounts",
+        Some(json!({"harness": "kiro", "api_key": "FAKE-KEY-1"})),
+    )
+    .await;
+    assert_eq!(status, 201, "{account}");
+    let id = account["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        call(&app, "DELETE", &format!("/v1/accounts/{id}"), None).await,
+        204
+    );
+    assert!(!memory.services().is_empty());
+    assert_eq!(
+        actions(&store),
+        vec![
+            ("account_key".into(), "created".into(), id.clone()),
+            ("account_key".into(), "delete_failed".into(), id),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_project_deletion_records_delete_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _memory, app, _accounts) = setup_refusing(dir.path());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Audit".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/v1/projects/{}/secrets", project.id),
+            Some(project_secret_body("FAKE-VALUE-9f3"))
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            &format!("/v1/projects/{}/github-token", project.id),
+            Some(json!({"token": "FAKE-TOKEN-7d2"}))
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        call(
+            &app,
+            "DELETE",
+            &format!("/v1/projects/{}", project.id),
+            Some(json!({"confirm_name": "Audit"}))
+        )
+        .await,
+        204
+    );
+    assert_eq!(
+        actions(&store),
+        vec![
+            (
+                "project_secret".into(),
+                "created".into(),
+                store.secret_audit_rows_for_tests().unwrap()[0]
+                    .secret_name
+                    .clone()
+            ),
+            (
+                "project_credential".into(),
+                "created".into(),
+                "github-token".into()
+            ),
+            (
+                "project_secret".into(),
+                "delete_failed".into(),
+                store.secret_audit_rows_for_tests().unwrap()[0]
+                    .secret_name
+                    .clone(),
+            ),
+            (
+                "project_credential".into(),
+                "delete_failed".into(),
+                "github-token".into()
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn finish_removals_records_delete_failed_when_the_store_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let harnesses = Arc::new(quarkd::harness::HarnessRegistry::new(
+        quarkd::harness::builtin(),
+        quarkd::harness::HostEnv {
+            path: Some(bin.into_os_string()),
+            home: Some(dir.path().join("home")),
+            vars: HashMap::new(),
+            ..Default::default()
+        },
+    ));
+    let db_path = dir.path().join("quark.db");
+    let store = Arc::new(Store::open(&db_path).unwrap());
+    let memory = Arc::new(MemorySecrets::new());
+    let accounts = Arc::new(
+        quarkd::accounts::Accounts::new(
+            store.clone(),
+            harnesses.clone(),
+            Arc::new(quarkd::accounts::StubQuota::new()),
+            &["CLAUDE_CONFIG_DIR"],
+        )
+        .with_secrets(Arc::new(RefusingDeletes(memory.clone()))),
+    );
+    let app = api::router(AppState {
+        store: store.clone(),
+        engine: Arc::new(quarkd::engine::StubEngine::new()),
+        harnesses,
+        accounts: accounts.clone(),
+        sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
+        layout: quarkd::provision::Layout::new(dir.path().join("quark-home")),
+        chat: Arc::new(quarkd::chat::RecordingInput::new()),
+        forge: Arc::new(quarkd::forge::StubForge::new()),
+        events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+        triggers: None,
+        compaction: Default::default(),
+        beads: Default::default(),
+        coordinator: None,
+        side_chats: None,
+        pushes: false,
+    });
+    let (status, account) = call_body(
+        &app,
+        "POST",
+        "/v1/accounts",
+        Some(json!({"harness": "kiro", "api_key": "FAKE-KEY-1"})),
+    )
+    .await;
+    assert_eq!(status, 201, "{account}");
+    let id = account["id"].as_str().unwrap().to_string();
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "Holder".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "busy_timeout", 5000).unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id, project_id, engine_id, title, state, account_id, created_at, updated_at) \
+             VALUES ('task_1', ?1, 'eng_1', 'Work', 'running', ?2, '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
+            rusqlite::params![project.id, id],
+        )
+        .unwrap();
+    }
+    let (status, outcome) = call_body(
+        &app,
+        "POST",
+        &format!("/v1/accounts/{id}/remove"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{outcome}");
+    assert_eq!(outcome["removed"], false);
+    // Work finishes; the cleanup runs on its own, with no person.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("DELETE FROM tasks WHERE id = 'task_1'", [])
+            .unwrap();
+    }
+    assert_eq!(accounts.finish_removals().await.unwrap(), vec![id.clone()]);
+    assert!(!memory.services().is_empty());
+    let rows = store.secret_audit_rows_for_tests().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.kind.as_str(), r.action.as_str(), r.person_known))
+            .collect::<Vec<_>>(),
+        vec![
+            ("account_key", "created", false),
+            ("account_key", "delete_requested", false),
+            ("account_key", "delete_failed", false),
+        ]
+    );
 }

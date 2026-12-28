@@ -256,7 +256,16 @@ pub async fn delete_key(
         audit
             .record_after(
                 &state,
-                audit.record("classifier_key", "deleted", service.clone(), None),
+                audit.record(
+                    "classifier_key",
+                    if matches!(saved, Err(_)) {
+                        "delete_failed"
+                    } else {
+                        "deleted"
+                    },
+                    service.clone(),
+                    None,
+                ),
             )
             .await;
     }
