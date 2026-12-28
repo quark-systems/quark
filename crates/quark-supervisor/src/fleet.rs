@@ -118,8 +118,11 @@ impl Steer {
         }
     }
 
-    /// A worker message from `generation` at `seq`: a turn starting reads
-    /// the message, anything else answers it.
+    /// A worker message from `generation` at `seq`: a turn starting, or
+    /// naming a pull request, reads the message; anything else answers
+    /// it. Naming a pull request is not answering: the worker may
+    /// still be working on the message, and the steer must stay
+    /// unanswered (holding a merge) until a turn ends or it reports.
     fn acknowledge(
         &mut self,
         generation: &str,
@@ -153,6 +156,12 @@ impl Steer {
             // The agent starting says nothing about a message.
             WorkerMessage::Signal { signal } if signal == "ready" => {}
             WorkerMessage::Signal { signal } if signal == "busy" => {
+                self.read_at.get_or_insert(at);
+            }
+            // Naming a pull request shows the worker has seen the
+            // message, like `busy`, but says nothing about finishing
+            // the work it started on.
+            WorkerMessage::PullRequest { .. } => {
                 self.read_at.get_or_insert(at);
             }
             _ => {
@@ -379,13 +388,13 @@ impl Worker {
     }
 
     /// The newest steering message delivered to the current generation
-    /// that the worker has started a turn on (`busy` after delivery)
-    /// and not answered yet, while the generation is still in that
-    /// turn. Any such steer counts, not only the newest delivered one:
-    /// a later message (a fleet-check nudge) the worker has not
-    /// reacted to must not hide an earlier one it is still working on.
-    /// A delivered message with no `busy` yet is not this: the worker
-    /// has not reacted to it.
+    /// that the worker has reacted to (`busy` after delivery, or a
+    /// pull request named) and not answered yet, while the generation
+    /// is still in that turn. Any such steer counts, not only the
+    /// newest delivered one: a later message (a fleet-check nudge)
+    /// the worker has not reacted to must not hide an earlier one it
+    /// is still working on. A delivered message with no reaction yet
+    /// is not this: the worker has not reacted to it.
     pub fn working_steer(&self) -> Option<&Steer> {
         let current = self
             .current
@@ -1583,6 +1592,97 @@ mod tests {
             .unwrap();
         assert_eq!(worker(&fleet).working_steer(), None);
         assert_eq!(worker(&fleet).unanswered(), None);
+    }
+
+    #[tokio::test]
+    async fn naming_a_pull_request_reads_a_steer_but_does_not_answer_it() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        let events = {
+            let mut evs = assign_and_launch("t1", "g1", 1, sys_ts(100)).to_vec();
+            evs.push(worker_event(
+                3,
+                "t1",
+                "g1",
+                sys_ts(110),
+                WorkerMessage::Done {
+                    summary: "finished".into(),
+                    pull_request: Some("https://github.com/o/r/pull/7".into()),
+                    more_pull_requests: Vec::new(),
+                },
+            ));
+            evs.push(supervisor_event(
+                4,
+                "t1",
+                sys_ts(120),
+                SupervisorEvent::Steer {
+                    id: "s1".into(),
+                    text: "one more thing".into(),
+                },
+            ));
+            evs.push(supervisor_event(
+                5,
+                "t1",
+                sys_ts(120),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ));
+            evs
+        };
+        for ev in &events {
+            fleet.apply(ev).await.unwrap();
+        }
+        // No `busy` signal (harnesses with pane/transcript turn
+        // signals send none): naming the pull request is the
+        // reaction, so the steer is read, not answered.
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g1",
+                sys_ts(121),
+                WorkerMessage::PullRequest {
+                    pull_requests: vec!["https://github.com/o/r/pull/7".into()],
+                    note: "https://github.com/o/r/pull/7".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let worker = |fleet: &Fleet| {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+        };
+        let w = worker(&fleet);
+        let steer = w.steers.iter().find(|s| s.id == "s1").unwrap();
+        assert_eq!(steer.read_at, Some(sys_ts(121)));
+        assert_eq!(steer.answered_at, None);
+        assert_eq!(steer.status(), SteerStatus::Read);
+        // Still in turn and read: working on the steer, so the
+        // merge hold on the unanswered steer stands.
+        assert!(w.working_steer().is_some());
+        assert!(w.unanswered().is_some());
+        // The turn ending answers it and ends the working state.
+        fleet
+            .apply(&worker_event(
+                7,
+                "t1",
+                "g1",
+                sys_ts(130),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let w = worker(&fleet);
+        let steer = w.steers.iter().find(|s| s.id == "s1").unwrap();
+        assert_eq!(steer.answered_at, Some(sys_ts(130)));
+        assert_eq!(steer.status(), SteerStatus::Answered);
+        assert_eq!(w.working_steer(), None);
+        assert_eq!(w.unanswered(), None);
     }
 
     #[tokio::test]

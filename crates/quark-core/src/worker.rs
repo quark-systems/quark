@@ -80,8 +80,10 @@ pub enum WorkerMessage {
     },
     /// A pull request named while still working (`pr: <link>`, or the
     /// `pull_request` tool): recorded on the task at once, but not a
-    /// progress report, so it never starts a round or holds a merge.
-    /// Only a real progress report (`working`, `blocked`, …) does.
+    /// progress report, so it never starts a round. It also only
+    /// marks a steer as read, not answered: the steer still holds a
+    /// merge until a turn ends or the worker reports. Only a real
+    /// progress report (`working`, `blocked`, …) starts a round.
     PullRequest {
         pull_requests: Vec<String>,
         note: String,

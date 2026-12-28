@@ -2480,6 +2480,78 @@ async fn an_in_review_worker_on_a_steer_says_it_is_working_on_a_new_message() {
     assert_eq!(messages.last().unwrap().status, TaskMessageStatus::Answered);
 }
 
+/// Naming a pull request after a steer is read, not answered: the
+/// unanswered steer still holds a merge (and starts no round), until
+/// the worker reports done.
+#[tokio::test]
+async fn naming_a_pull_request_after_a_steer_still_holds_the_merge() {
+    use quark_core::worker::{Transport, WorkerEnvelope};
+    use quark_core::WorkerProtocol;
+    use quark_systems::TaskMessageStatus;
+    use quarkd::engine::EngineAdapter;
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let engine = NativeEngine::new(env.log(), sup.clone());
+    let ws = ws(&env);
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+
+    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    eventually("review", async || {
+        state(&engine, &ws, "t1").await == TaskState::InReview
+    })
+    .await;
+    engine
+        .send_message(&ws, "t1", "fix the review comment")
+        .await
+        .unwrap();
+    eventually("the steer", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "fix the review comment")
+    })
+    .await;
+    // The worker names its pull request while still working on it.
+    sup.recorder()
+        .receive(WorkerEnvelope {
+            task: TaskId::from("t1"),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: quark_core::WorkerMessage::PullRequest {
+                pull_requests: vec!["https://github.com/o/r/pull/7".into()],
+                note: "https://github.com/o/r/pull/7".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    let messages = engine.messages(&ws, "t1").await.unwrap();
+    assert_eq!(messages.last().unwrap().status, TaskMessageStatus::Read);
+    // No round was started, but the steer is unanswered, so the
+    // merge hold on unanswered messages still stands.
+    assert!(!engine.worker_working_after_done(&ws, "t1").await.unwrap());
+    assert!(engine.worker_can_answer(&ws, "t1").await.unwrap());
+    // Reporting done answers the steer and frees the merge.
+    sup.recorder()
+        .receive(WorkerEnvelope {
+            task: TaskId::from("t1"),
+            generation: g.id,
+            via: Transport::Hook,
+            message: quark_core::WorkerMessage::Done {
+                summary: "fixed".into(),
+                pull_request: Some("https://github.com/o/r/pull/7".into()),
+                more_pull_requests: Vec::new(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    let messages = engine.messages(&ws, "t1").await.unwrap();
+    assert_eq!(messages.last().unwrap().status, TaskMessageStatus::Answered);
+    assert!(!engine.worker_working_after_done(&ws, "t1").await.unwrap());
+}
+
 /// A number in a message is looked up on the forge (quark#687): one from the
 /// task's own work is recorded, one it only refers to is not, and a `done`
 /// that opens with one is taken at its word if it exists.
