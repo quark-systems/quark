@@ -1680,8 +1680,28 @@ fn rows_taken_over_from_secret_audit_keep_their_person_and_become_not_recorded()
             [],
         )
         .unwrap();
-        conn.execute_batch("DROP TABLE audit_log; PRAGMA user_version = 92;")
-            .unwrap();
+        // 0094 also adds columns to the owner tables: recreate
+        // them in their old shape so the upgrade runs again.
+        conn.execute_batch(
+            "DROP TABLE audit_log;
+             DROP TABLE project_owners;
+             CREATE TABLE project_owners (
+                 project_id  TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+                 user_id     TEXT NOT NULL,
+                 name        TEXT NOT NULL,
+                 email       TEXT NOT NULL,
+                 github      TEXT NOT NULL,
+                 updated_at  TEXT NOT NULL
+             );
+             DROP TABLE account_owners;
+             CREATE TABLE account_owners (
+                 account_id  TEXT PRIMARY KEY,
+                 user_id     TEXT NOT NULL,
+                 name        TEXT NOT NULL
+             );
+             PRAGMA user_version = 92;",
+        )
+        .unwrap();
     }
     // Reopening runs migrations; the row must survive, as a plain
     // verb with a failed result and a not_recorded accountable source.
