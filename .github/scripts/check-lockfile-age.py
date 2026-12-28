@@ -187,6 +187,11 @@ def judgeable(entry):
                                           and not entry.get("resolved"))
 
 
+def npm_fail(path, name, version, reason):
+    return {"path": path, "ecosystem": "npm", "name": name,
+            "version": version, "kind": "fail", "reason": reason}
+
+
 def npm_items(base_text, head_text, path):
     base, head = parse_npm(base_text), parse_npm(head_text)
     base_identities = {npm_identity(entry) for entry in base.values()}
@@ -197,62 +202,74 @@ def npm_items(base_text, head_text, path):
         if not judgeable(entry):
             continue  # local links and bundled packages: nothing to judge
         name, version, resolved = npm_identity(entry)
-        if key in base and npm_identity(base[key]) == (name, version, resolved):
-            # Same installation path and same version: compare its
-            # integrity by itself. An integrity added where there was
-            # none is fine; a changed or removed one is not.
-            before = base[key]
-            if judgeable(before) and before.get("integrity") and entry.get("integrity") \
+        before = base.get(key)
+        if before is not None and judgeable(before) \
+                and before["name"] == name and before["version"] == version:
+            # Same installation path and version, whatever the resolved
+            # URL now says: compare integrity by itself, and validate
+            # a changed resolved URL's origin. An integrity added where
+            # there was none is fine; a changed or removed one is not.
+            if before.get("integrity") and entry.get("integrity") \
                     and before["integrity"] != entry["integrity"]:
-                items.append({"path": path, "ecosystem": "npm", "name": name,
-                              "version": version, "kind": "fail",
-                              "reason": f"integrity changed for {name} {version} "
-                                        f"at the same version"})
-            elif judgeable(before) and before.get("integrity") and not entry.get("integrity"):
-                items.append({"path": path, "ecosystem": "npm", "name": name,
-                              "version": version, "kind": "fail",
-                              "reason": f"integrity removed for {name} {version} "
-                                        f"at the same version"})
-        elif (name, version, resolved) in base_identities:
+                items.append(npm_fail(path, name, version,
+                                      f"integrity changed for {name} {version} "
+                                      f"at the same version"))
+            elif before.get("integrity") and not entry.get("integrity"):
+                items.append(npm_fail(path, name, version,
+                                      f"integrity removed for {name} {version} "
+                                      f"at the same version"))
+            elif before.get("resolved") != resolved:
+                parsed = urllib.parse.urlparse(resolved) if resolved else None
+                if parsed is None or parsed.scheme != "https" \
+                        or parsed.hostname != NPM_REGISTRY_HOST:
+                    items.append(npm_fail(path, name, version,
+                                          f"{name} {version} now resolves to "
+                                          f"{resolved or '(no resolved URL)'}, "
+                                          f"not https://{NPM_REGISTRY_HOST}"))
+            continue
+        if (name, version, resolved) in base_identities:
             # A new installation path for a version already in the
             # lockfile (a hoist): compare its integrity against the
-            # base occurrences of the same identity. Missing integrity
-            # on a new installation is a failure, as is a changed one.
+            # base occurrences of the same identity.
             base_integrities = {before["integrity"] for before in base.values()
                                 if npm_identity(before) == (name, version, resolved)
                                 and judgeable(before) and before.get("integrity")}
             if not entry.get("integrity"):
-                items.append({"path": path, "ecosystem": "npm", "name": name,
-                              "version": version, "kind": "fail",
-                              "reason": f"new installation of {name} {version} "
-                                        f"has no integrity"})
+                items.append(npm_fail(path, name, version,
+                                      f"new installation of {name} {version} "
+                                      f"has no integrity"))
             elif base_integrities and entry["integrity"] not in base_integrities:
-                items.append({"path": path, "ecosystem": "npm", "name": name,
-                              "version": version, "kind": "fail",
-                              "reason": f"integrity changed for {name} {version} "
-                                        f"at the same version"})
-        elif (name, version, resolved) not in base_identities \
-                and (name, version, resolved) not in new_identities_seen:
-            # A new identity, judged once however many paths use it.
-            new_identities_seen.add((name, version, resolved))
-            parsed = urllib.parse.urlparse(resolved) if resolved else None
-            if parsed is None or parsed.scheme != "https" \
-                    or parsed.hostname != NPM_REGISTRY_HOST:
-                items.append({"path": path, "ecosystem": "npm", "name": name,
-                              "version": version, "kind": "fail",
-                              "reason": f"new package {name} {version} resolves to "
-                                        f"{resolved or '(no resolved URL)'}, "
-                                        f"not https://{NPM_REGISTRY_HOST}"})
-            elif not any(head[k].get("integrity") for k in head
-                         if npm_identity(head[k]) == (name, version, resolved)
-                         and judgeable(head[k])):
-                items.append({"path": path, "ecosystem": "npm", "name": name,
-                              "version": version, "kind": "fail",
-                              "reason": f"new package {name} {version} from "
-                                        f"{NPM_REGISTRY_HOST} has no integrity"})
-            else:
-                items.append({"path": path, "ecosystem": "npm", "name": name,
-                              "version": version, "kind": "age"})
+                items.append(npm_fail(path, name, version,
+                                      f"integrity changed for {name} {version} "
+                                      f"at the same version"))
+            continue
+        if (name, version, resolved) in new_identities_seen:
+            continue  # already judged, with every occurrence, below
+        # A new identity, judged once: origin first, then every
+        # judgeable occurrence must carry the same integrity.
+        new_identities_seen.add((name, version, resolved))
+        occurrences = [head[k] for k in head
+                       if npm_identity(head[k]) == (name, version, resolved)
+                       and judgeable(head[k])]
+        parsed = urllib.parse.urlparse(resolved) if resolved else None
+        if parsed is None or parsed.scheme != "https" \
+                or parsed.hostname != NPM_REGISTRY_HOST:
+            items.append(npm_fail(path, name, version,
+                                  f"new package {name} {version} resolves to "
+                                  f"{resolved or '(no resolved URL)'}, "
+                                  f"not https://{NPM_REGISTRY_HOST}"))
+        elif any(not occurrence.get("integrity") for occurrence in occurrences):
+            items.append(npm_fail(path, name, version,
+                                  f"new package {name} {version} from "
+                                  f"{NPM_REGISTRY_HOST} has no integrity "
+                                  f"on every installation"))
+        elif len({occurrence["integrity"] for occurrence in occurrences}) > 1:
+            items.append(npm_fail(path, name, version,
+                                  f"installations of {name} {version} carry "
+                                  f"different integrity values"))
+        else:
+            items.append({"path": path, "ecosystem": "npm", "name": name,
+                          "version": version, "kind": "age"})
     return items
 
 

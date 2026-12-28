@@ -375,6 +375,50 @@ class LockfileAgeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("yanked", result.stderr)
 
+    def test_new_identity_with_one_bare_installation_fails(self):
+        # The same new identity at two paths: one with integrity, one
+        # without. Accepting the first must not excuse the second.
+        result = self.run_check(
+            {"app/package-lock.json": npm_lock(("react", "19.0.0"))},
+            {"app/package-lock.json": npm_lock(
+                ("react", "19.0.0"),
+                {"name": "vue", "version": "3.5.0", "integrity": "sha512-aaa"},
+                {"name": "vue", "key": "parent/node_modules/vue",
+                 "version": "3.5.0", "no_integrity": True})},
+            {"npm:vue": {"3.5.0": "2026-12-10T00:00:00.000Z"}})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("vue 3.5.0", result.stderr)
+        self.assertIn("no integrity", result.stderr)
+
+    def test_new_identity_with_conflicting_integrity_fails(self):
+        result = self.run_check(
+            {"app/package-lock.json": npm_lock(("react", "19.0.0"))},
+            {"app/package-lock.json": npm_lock(
+                ("react", "19.0.0"),
+                {"name": "vue", "version": "3.5.0", "integrity": "sha512-aaa"},
+                {"name": "vue", "key": "parent/node_modules/vue",
+                 "version": "3.5.0", "integrity": "sha512-bbb"})},
+            {"npm:vue": {"3.5.0": "2026-12-10T00:00:00.000Z"}})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("different integrity", result.stderr)
+
+    def test_resolved_change_with_integrity_change_fails(self):
+        # Same key, same name and version, but the resolved URL and
+        # the integrity both change: the integrity comparison must
+        # not be bypassed by the new URL.
+        result = self.run_check(
+            {"app/package-lock.json": npm_lock(
+                {"name": "react", "version": "19.0.0",
+                 "resolved": "https://registry.npmjs.org/react/-/react-19.0.0.tgz",
+                 "integrity": "sha512-aaa"})},
+            {"app/package-lock.json": npm_lock(
+                {"name": "react", "version": "19.0.0",
+                 "resolved": "https://registry.npmjs.org/react/-/react-19.0.0.tgz?download=1",
+                 "integrity": "sha512-bbb"})},
+            {})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("integrity changed", result.stderr)
+
     def test_npm_deleting_one_installation_passes(self):
         # Removing a duplicate installation path is not stripping an
         # integrity field from the one that remains.
