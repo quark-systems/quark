@@ -572,6 +572,16 @@ mod tests {
             eprintln!("SKIPPED unshare: no unshare on PATH");
             return;
         };
+        // Some runners refuse user namespaces outright; skip, say so.
+        if !std::process::Command::new(&unshare)
+            .args(["--user", "--map-root-user", "--pid", "--fork", "--mount-proc", "true"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            eprintln!("SKIPPED unshare: user namespaces refused on this host");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("bwrap");
         std::fs::write(
