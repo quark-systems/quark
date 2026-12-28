@@ -524,7 +524,9 @@ impl AuditTracker {
         }
         if self.store.is_some() {
             self.write_blocking(move |store| {
-                let _ = store.prune_audit_last_seen(&cutoff);
+                if let Err(e) = store.prune_audit_last_seen(&cutoff) {
+                    tracing::error!(action = "auth.sign_in", error = ?e, "could not prune audit last-seen times");
+                }
             });
         }
     }

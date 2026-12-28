@@ -248,18 +248,30 @@ async fn check(mut req: Request, next: Next, verifier: &OidcVerifier) -> Respons
             }
             next.run(req).await
         }
-        Err(VerifyFailure::NotAllowed) => {
+        Err(VerifyFailure::NotAllowed(reason)) => {
             verifier
                 .audit
                 .refuse(crate::audit_signin::REFUSAL_OIDC_NOT_ALLOWED);
-            tracing::warn!(path = %req.uri().path(), "rejected hosted request: email may not use this workspace");
+            let why = match reason {
+                NotAllowedReason::NoEmail => "token has no email",
+                NotAllowedReason::Unverified => "token email is not verified",
+                NotAllowedReason::NotListed => "token email is not on the list",
+            };
+            tracing::warn!(path = %req.uri().path(), why, "rejected hosted request: email may not use this workspace");
             unauthorized("token_invalid", "the ID token was not accepted")
         }
-        Err(VerifyFailure::KeysUnavailable) => {
+        Err(VerifyFailure::KeysUnavailable(error)) => {
             verifier
                 .audit
                 .refuse(crate::audit_signin::REFUSAL_OIDC_KEYS_UNAVAILABLE);
-            tracing::warn!(path = %req.uri().path(), "rejected hosted request: issuer keys unavailable");
+            match error {
+                Some(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), path = %req.uri().path(), "rejected hosted request: issuer keys unavailable")
+                }
+                None => {
+                    tracing::warn!(path = %req.uri().path(), "rejected hosted request: issuer keys unavailable (last fetch failed)")
+                }
+            }
             unauthorized("token_invalid", "the ID token was not accepted")
         }
         Err(VerifyFailure::Other(e)) => {
@@ -305,6 +317,10 @@ struct IdClaims {
 struct Keys {
     set: JwkSet,
     fetched: Option<Instant>,
+    /// The last fetch that was really tried failed. While true, an
+    /// unknown key means the sign-in service is down, not a bad
+    /// token; the throttle keeps one failed fetch from hammering it.
+    fetch_failed: bool,
 }
 
 /// Checks ID tokens against an issuer's published keys, fetched lazily and
@@ -319,11 +335,22 @@ pub struct OidcVerifier {
 /// Why [`OidcVerifier::verify_inner`] refused a token, typed so the
 /// gate can count a not-allowed email and unavailable keys apart from
 /// an invalid proof.
+/// Why a verified OIDC token may not use this workspace. Fixed
+/// reasons only: never the email itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotAllowedReason {
+    NoEmail,
+    Unverified,
+    NotListed,
+}
+
 pub enum VerifyFailure {
     /// The token verified, but its email may not use this workspace.
-    NotAllowed,
+    NotAllowed(NotAllowedReason),
     /// The issuer's keys could not be fetched, so it was not checked.
-    KeysUnavailable,
+    /// The error is `Some` when a fetch was really tried, `None`
+    /// when the throttle remembered the last failure.
+    KeysUnavailable(Option<anyhow::Error>),
     /// Anything else: malformed, wrong signature, issuer, audience,
     /// expired, and so on.
     Other(anyhow::Error),
@@ -344,6 +371,7 @@ impl OidcVerifier {
             keys: RwLock::new(Keys {
                 set: JwkSet { keys: Vec::new() },
                 fetched: None,
+                fetch_failed: false,
             }),
             audit,
         }
@@ -356,10 +384,10 @@ impl OidcVerifier {
     pub async fn verify(&self, token: &str) -> Result<Option<crate::person::Person>> {
         match self.verify_inner(token).await {
             Ok(person) => Ok(person),
-            Err(VerifyFailure::NotAllowed) => {
+            Err(VerifyFailure::NotAllowed(_)) => {
                 bail!("token email may not use this workspace")
             }
-            Err(VerifyFailure::KeysUnavailable) => {
+            Err(VerifyFailure::KeysUnavailable(_)) => {
                 bail!("issuer keys unavailable")
             }
             Err(VerifyFailure::Other(e)) => Err(e),
@@ -387,14 +415,19 @@ impl OidcVerifier {
             .ok_or_else(|| VerifyFailure::Other(anyhow::anyhow!("token names no key (kid)")))?;
         let key = match self.key(&kid).await {
             Some(key) => key,
-            None => {
-                if self.refresh().await.is_err() {
-                    return Err(VerifyFailure::KeysUnavailable);
+            None => match self.refresh().await {
+                Err(e) => return Err(VerifyFailure::KeysUnavailable(Some(e))),
+                Ok(()) => {
+                    // A throttled refresh returns Ok without fetching;
+                    // remember whether the last real fetch failed.
+                    if self.keys.read().await.fetch_failed {
+                        return Err(VerifyFailure::KeysUnavailable(None));
+                    }
+                    self.key(&kid).await.ok_or_else(|| {
+                        VerifyFailure::Other(anyhow::anyhow!("unknown signing key"))
+                    })?
                 }
-                self.key(&kid)
-                    .await
-                    .ok_or_else(|| VerifyFailure::Other(anyhow::anyhow!("unknown signing key")))?
-            }
+            },
         };
         if !matches!(
             head.alg,
@@ -424,10 +457,13 @@ impl OidcVerifier {
             .claims;
         if !self.config.emails.is_empty() {
             let Some(email) = claims.email.as_deref().map(str::to_ascii_lowercase) else {
-                return Err(VerifyFailure::NotAllowed);
+                return Err(VerifyFailure::NotAllowed(NotAllowedReason::NoEmail));
             };
-            if claims.email_verified == Some(false) || !self.config.emails.contains(&email) {
-                return Err(VerifyFailure::NotAllowed);
+            if claims.email_verified == Some(false) {
+                return Err(VerifyFailure::NotAllowed(NotAllowedReason::Unverified));
+            }
+            if !self.config.emails.contains(&email) {
+                return Err(VerifyFailure::NotAllowed(NotAllowedReason::NotListed));
             }
         }
         // Record the email only when it would pass today's own email
@@ -466,42 +502,55 @@ impl OidcVerifier {
         }
         // Count a failed fetch too, so a broken issuer isn't hammered.
         keys.fetched = Some(Instant::now());
-        let url = format!("{}/.well-known/openid-configuration", self.config.issuer);
-        let discovery: Discovery = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .with_context(|| format!("fetching {url}"))?
-            .json()
-            .await
-            .with_context(|| format!("reading {url}"))?;
-        if discovery.issuer.trim_end_matches('/') != self.config.issuer {
-            bail!(
-                "issuer {} publishes a different issuer ({})",
-                self.config.issuer,
-                discovery.issuer
-            );
+        let fetched: Result<JwkSet> = async {
+            let url = format!("{}/.well-known/openid-configuration", self.config.issuer);
+            let discovery: Discovery = self
+                .http
+                .get(&url)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .with_context(|| format!("fetching {url}"))?
+                .json()
+                .await
+                .with_context(|| format!("reading {url}"))?;
+            if discovery.issuer.trim_end_matches('/') != self.config.issuer {
+                bail!(
+                    "issuer {} publishes a different issuer ({})",
+                    self.config.issuer,
+                    discovery.issuer
+                );
+            }
+            let set: JwkSet = self
+                .http
+                .get(&discovery.jwks_uri)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .with_context(|| format!("fetching {}", discovery.jwks_uri))?
+                .json()
+                .await
+                .with_context(|| format!("reading {}", discovery.jwks_uri))?;
+            Ok(set)
         }
-        let set: JwkSet = self
-            .http
-            .get(&discovery.jwks_uri)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .with_context(|| format!("fetching {}", discovery.jwks_uri))?
-            .json()
-            .await
-            .with_context(|| format!("reading {}", discovery.jwks_uri))?;
-        let kids: BTreeSet<_> = set
-            .keys
-            .iter()
-            .filter_map(|k| k.common.key_id.clone())
-            .collect();
-        tracing::debug!(?kids, "fetched hosted OIDC keys");
-        keys.set = set;
-        Ok(())
+        .await;
+        match fetched {
+            Ok(set) => {
+                keys.fetch_failed = false;
+                let kids: BTreeSet<_> = set
+                    .keys
+                    .iter()
+                    .filter_map(|k| k.common.key_id.clone())
+                    .collect();
+                tracing::debug!(?kids, "fetched hosted OIDC keys");
+                keys.set = set;
+                Ok(())
+            }
+            Err(e) => {
+                keys.fetch_failed = true;
+                Err(e)
+            }
+        }
     }
 }
 
@@ -1144,6 +1193,67 @@ mod tests {
         let rows = store2.audit_log_rows_for_tests().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].target_id, "oidc_keys_unavailable");
+    }
+
+    #[tokio::test]
+    async fn gate_outage_counts_every_request_as_keys_unavailable_until_keys_return() {
+        use axum::http::StatusCode;
+        use tower::ServiceExt as _;
+        let rsa = rsa_key();
+        let mut config = test_config();
+        config.issuer = "http://127.0.0.1:1".into();
+        let store = Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let tracker = crate::audit_signin::AuditTracker::with_clock(
+            Some(store.clone()),
+            Arc::new(crate::audit_signin::SystemClock),
+        );
+        let verifier = Arc::new(OidcVerifier::with_store(config, tracker));
+        let app = gate_app(verifier.clone());
+        let token = sign(
+            Alg::RS256,
+            &rsa.0,
+            &claims(now() + 300).modify(|c| {
+                c["iss"] = json!("http://127.0.0.1:1");
+                c["sub"] = json!("user_42");
+            }),
+        );
+        // First request really tries to fetch and fails; the next
+        // ones are throttled, but the remembered failure still
+        // counts them as an outage, not as attacks.
+        for _ in 0..3 {
+            let res = app
+                .clone()
+                .oneshot(ping("/v1/ping", Some(&token)))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        }
+        verifier.audit.wait_idle().await;
+        let rows = store.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 1, "one hourly entry: {rows:?}");
+        assert_eq!(rows[0].target_id, "oidc_keys_unavailable");
+        // Keys return: an unknown key is an invalid proof again.
+        {
+            let mut guard = verifier.keys.write().await;
+            guard.set = serde_json::from_value(rsa.1.clone()).unwrap();
+            guard.fetched = Some(Instant::now());
+            guard.fetch_failed = false;
+        }
+        let other = rsa_key();
+        let bad = sign(
+            Alg::RS256,
+            &other.0,
+            &claims(now() + 300).modify(|c| {
+                c["iss"] = json!("http://127.0.0.1:1");
+                c["sub"] = json!("user_42");
+            }),
+        );
+        let res = app.oneshot(ping("/v1/ping", Some(&bad))).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        verifier.audit.wait_idle().await;
+        let rows = store.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].target_id, "oidc_invalid");
     }
 
     struct Capture(Arc<std::sync::Mutex<String>>);

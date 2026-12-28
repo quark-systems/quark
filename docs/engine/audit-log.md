@@ -168,7 +168,11 @@ others. Hooks sit in one accept and one refuse place in each gate:
 `hosted_auth::check` (OIDC), `remote_core::require` (Quark Cloud) and
 `pairing::gate` / `Pairing::pair` and `Pairing::check` (devices and
 codes). A gateway in front that checks for quarkd, and an open
-hosted listener, check nothing in quarkd, so record nothing.
+hosted listener, check nothing in quarkd, so record nothing. A
+gateway's signed note is not recorded yet. A pairing attempt that is
+not shaped like a code at all (wrong length or letters) is not
+counted under `pair_code`: only a well-formed code that does not
+work is.
 
 Last-seen times are kept in memory (bounded; the oldest way in is
 evicted past 10,000) and flushed to `audit_last_seen` — only issuer,
@@ -179,7 +183,8 @@ persists its last-seen time, and a flush always stores the way in's
 own last request time, never moving a stored time backwards. Rows
 older than 30 days are pruned from the table and from memory about
 once a day. Deciding under one lock means two simultaneous first
-requests give one entry. A crash can lose up to five minutes of
+requests give one entry. Stopping quarkd — by crash, by normal stop,
+or by update — can lose up to five minutes of
 last-seen updates (so a way in may be recorded again after a restart),
 refusal counts pending until the hourly flush or the next attempt, and
 writes still in flight. Refusals write nothing per attempt: the first

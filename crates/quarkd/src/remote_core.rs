@@ -322,6 +322,10 @@ pub struct Auth {
     data_plane: String,
     jwks: RwLock<Jwks>,
     fetched: Mutex<Option<Instant>>,
+    /// The last key fetch that was really tried failed. While true,
+    /// an unknown key means the control plane is down, not a bad
+    /// token; the refetch throttle keeps one failure from hammering it.
+    fetch_failed: Mutex<bool>,
     http: reqwest::Client,
     audit: Arc<crate::audit_signin::AuditTracker>,
 }
@@ -330,8 +334,10 @@ pub struct Auth {
 /// can count unavailable control-plane keys apart from an invalid
 /// token.
 pub enum CloudFailure {
-    /// The control plane's keys could not be fetched.
-    KeysUnavailable,
+    /// The control plane's keys could not be fetched. The error is
+    /// `Some` when a fetch was really tried, `None` when the
+    /// throttle remembered the last failure.
+    KeysUnavailable(Option<anyhow::Error>),
     /// Anything else the token check said.
     Other(AuthError),
 }
@@ -352,6 +358,7 @@ impl Auth {
             data_plane: cfg.data_plane.clone(),
             jwks: RwLock::new(Jwks::default()),
             fetched: Mutex::new(None),
+            fetch_failed: Mutex::new(false),
             http,
             audit: crate::audit_signin::AuditTracker::with_clock(
                 store,
@@ -384,6 +391,7 @@ impl Auth {
             data_plane: data_plane.into(),
             jwks: RwLock::new(jwks),
             fetched: Mutex::new(Some(Instant::now() + Duration::from_secs(1 << 30))),
+            fetch_failed: Mutex::new(false),
             http: reqwest::Client::new(),
             audit: crate::audit_signin::AuditTracker::without_store(),
         }
@@ -401,7 +409,7 @@ impl Auth {
     pub async fn verify(&self, token: &str) -> Result<Claims, AuthError> {
         match self.verify_classified(token).await {
             Ok(claims) => Ok(claims),
-            Err(CloudFailure::KeysUnavailable) => Err(AuthError::UnknownKey),
+            Err(CloudFailure::KeysUnavailable(_)) => Err(AuthError::UnknownKey),
             Err(CloudFailure::Other(e)) => Err(e),
         }
     }
@@ -412,14 +420,20 @@ impl Auth {
     /// as before: `unknown signing key`.
     pub async fn verify_classified(&self, token: &str) -> Result<Claims, CloudFailure> {
         match self.verifier().verify(token, OffsetDateTime::now_utc()) {
-            Err(AuthError::UnknownKey) if self.may_refetch() => {
-                if let Err(e) = self.refresh().await {
+            Err(AuthError::UnknownKey) if self.may_refetch() => match self.refresh().await {
+                Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "could not fetch the control plane's keys");
-                    return Err(CloudFailure::KeysUnavailable);
+                    Err(CloudFailure::KeysUnavailable(Some(e)))
                 }
-                self.verifier()
+                Ok(()) => self
+                    .verifier()
                     .verify(token, OffsetDateTime::now_utc())
-                    .map_err(CloudFailure::Other)
+                    .map_err(CloudFailure::Other),
+            },
+            Err(AuthError::UnknownKey) if *self.fetch_failed.lock().unwrap() => {
+                // The throttle says no, and the last real fetch
+                // failed: still an outage, not a bad token.
+                Err(CloudFailure::KeysUnavailable(None))
             }
             Ok(claims) => Ok(claims),
             Err(e) => Err(CloudFailure::Other(e)),
@@ -438,16 +452,29 @@ impl Auth {
     }
 
     pub async fn refresh(&self) -> anyhow::Result<()> {
-        let jwks: Jwks = self
-            .http
-            .get(format!("{}/.well-known/jwks.json", self.reach))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        *self.jwks.write().unwrap() = jwks;
-        Ok(())
+        let fetched: anyhow::Result<Jwks> = async {
+            let jwks: Jwks = self
+                .http
+                .get(format!("{}/.well-known/jwks.json", self.reach))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok(jwks)
+        }
+        .await;
+        match fetched {
+            Ok(jwks) => {
+                *self.fetch_failed.lock().unwrap() = false;
+                *self.jwks.write().unwrap() = jwks;
+                Ok(())
+            }
+            Err(e) => {
+                *self.fetch_failed.lock().unwrap() = true;
+                Err(e)
+            }
+        }
     }
 }
 
@@ -536,9 +563,12 @@ pub async fn require(State(auth): State<Arc<Auth>>, mut req: Request, next: Next
     };
     let claims = match auth.verify_classified(&token).await {
         Ok(c) => c,
-        Err(CloudFailure::KeysUnavailable) => {
+        Err(CloudFailure::KeysUnavailable(error)) => {
             auth.audit
                 .refuse(crate::audit_signin::REFUSAL_CLOUD_KEYS_UNAVAILABLE);
+            if let Some(e) = error {
+                tracing::warn!(error = %format!("{e:#}"), "refused a request: control plane keys unavailable");
+            }
             return refuse(
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
@@ -2226,6 +2256,86 @@ mod tests {
         let rows = store2.audit_log_rows_for_tests().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].target_id, "cloud_keys_unavailable");
+    }
+
+    #[tokio::test]
+    async fn require_outage_counts_every_request_as_keys_unavailable_until_keys_return() {
+        use axum::http::StatusCode;
+        use quark_auth::{Issuer, Jwks, KeyPair, Person as AuthPerson, Role};
+        use std::sync::Arc;
+        use time::OffsetDateTime;
+        use tower::ServiceExt as _;
+
+        let key = KeyPair::generate().unwrap();
+        let dead_key = KeyPair::from_secret(&key.to_secret()).unwrap();
+        let store = Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let dead = Auth::with_keys_store(
+            "http://127.0.0.1:1",
+            "dp1",
+            Jwks::default(),
+            Some(store.clone()),
+        );
+        *dead.fetched.lock().unwrap() = None;
+        let dead = Arc::new(dead);
+        let app = axum::Router::new()
+            .route("/v1/status", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(dead.clone(), require))
+            .with_state(store.clone());
+        let token = Issuer::new("http://127.0.0.1:1", key)
+            .user(
+                &AuthPerson {
+                    sub: "usr_ada",
+                    org: "org_1",
+                    role: Role::Admin,
+                    name: Some("Ada Lovelace"),
+                    github: None,
+                },
+                "dp1",
+                std::time::Duration::from_secs(300),
+                OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        let req = |t: &str| {
+            axum::http::Request::builder()
+                .method("GET")
+                .uri("/v1/status")
+                .header("authorization", format!("Bearer {t}"))
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        for _ in 0..3 {
+            let res = app.clone().oneshot(req(&token)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        }
+        dead.audit.wait_idle().await;
+        let rows = store.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 1, "one hourly entry: {rows:?}");
+        assert_eq!(rows[0].target_id, "cloud_keys_unavailable");
+        // Keys return: an unknown key is an invalid proof again.
+        *dead.jwks.write().unwrap() = Jwks::of(&[&dead_key]);
+        *dead.fetch_failed.lock().unwrap() = false;
+        *dead.fetched.lock().unwrap() = Some(Instant::now());
+        let other = KeyPair::generate().unwrap();
+        let bad = Issuer::new("http://127.0.0.1:1", other)
+            .user(
+                &AuthPerson {
+                    sub: "usr_mallory",
+                    org: "org_1",
+                    role: Role::Admin,
+                    name: Some("Mallory"),
+                    github: None,
+                },
+                "dp1",
+                std::time::Duration::from_secs(300),
+                OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        let res = app.oneshot(req(&bad)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        dead.audit.wait_idle().await;
+        let rows = store.audit_log_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].target_id, "cloud_invalid");
     }
 
     #[tokio::test]
