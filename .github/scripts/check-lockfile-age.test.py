@@ -242,6 +242,22 @@ class LockfileAgeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("integrity changed", result.stderr)
 
+    def test_npm_integrity_change_on_one_of_two_installations_fails(self):
+        # Same identity at two installation paths; only the root entry's
+        # integrity changes, the nested one is left alone.
+        base = npm_lock(
+            {"name": "react", "version": "19.0.0", "integrity": "sha512-aaa"},
+            {"name": "react", "key": "other/node_modules/react",
+             "version": "19.0.0", "integrity": "sha512-aaa"})
+        head = npm_lock(
+            {"name": "react", "version": "19.0.0", "integrity": "sha512-bbb"},
+            {"name": "react", "key": "other/node_modules/react",
+             "version": "19.0.0", "integrity": "sha512-aaa"})
+        result = self.run_check(
+            {"app/package-lock.json": base}, {"app/package-lock.json": head}, {})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("integrity changed", result.stderr)
+
     def test_npm_integrity_added_where_there_was_none_passes(self):
         result = self.run_check(
             {"app/package-lock.json": npm_lock(("react", "19.0.0"))},

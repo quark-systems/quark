@@ -110,10 +110,12 @@ def parse_cargo(text):
 
 
 def parse_npm(text):
-    """Identity -> entry for a package-lock.json. Identity is
-    (name, version, resolved), where name is the entry's own `name`
-    field when present (an alias entry's real name), not the path key.
-    A resolved move at the same version is a new entry."""
+    """Identity -> every entry with that identity in a package-lock.json.
+    Identity is (name, version, resolved), where name is the entry's
+    own `name` field when present (an alias entry's real name), not
+    the path key. A resolved move at the same version is a new entry.
+    Several installation paths can share an identity, so keep them
+    all: overwriting would hide a change to one occurrence."""
     entries = {}
     for key, entry in json.loads(text).get("packages", {}).items():
         if not key.startswith("node_modules/"):
@@ -121,7 +123,7 @@ def parse_npm(text):
         if not entry.get("version"):
             continue
         name = entry.get("name") or key[len("node_modules/"):].split("node_modules/")[-1]
-        entries[(name, entry["version"], entry.get("resolved", ""))] = dict(entry)
+        entries.setdefault((name, entry["version"], entry.get("resolved", "")), []).append(dict(entry))
     return entries
 
 
@@ -162,9 +164,9 @@ def npm_items(base_text, head_text, path):
     base, head = parse_npm(base_text), parse_npm(head_text)
     items = []
     for identity in sorted(head):
-        entry = head[identity]
+        occurrences = head[identity]
         name, version, resolved = identity
-        if entry.get("link") or entry.get("inBundle"):
+        if any(entry.get("link") or entry.get("inBundle") for entry in occurrences):
             continue  # local links and bundled packages: nothing to judge
         if identity not in base:
             host = urllib.parse.urlparse(resolved).hostname if resolved else None
@@ -177,14 +179,19 @@ def npm_items(base_text, head_text, path):
             else:
                 items.append({"path": path, "ecosystem": "npm", "name": name,
                               "version": version, "kind": "age"})
-        elif entry.get("integrity") and base[identity].get("integrity") \
-                and entry["integrity"] != base[identity]["integrity"]:
-            # An integrity added where there was none is fine; a changed
-            # one for the same version is not.
-            items.append({"path": path, "ecosystem": "npm", "name": name,
-                          "version": version, "kind": "fail",
-                          "reason": f"integrity changed for {name} {version} "
-                                    f"at the same version"})
+        else:
+            # Compare every occurrence: an integrity added where there
+            # was none is fine; a changed one for the same version is
+            # not, even when another occurrence is unchanged.
+            base_integrities = {entry["integrity"] for entry in base[identity]
+                                if entry.get("integrity")}
+            if base_integrities and any(entry.get("integrity")
+                                        and entry["integrity"] not in base_integrities
+                                        for entry in occurrences):
+                items.append({"path": path, "ecosystem": "npm", "name": name,
+                              "version": version, "kind": "fail",
+                              "reason": f"integrity changed for {name} {version} "
+                                        f"at the same version"})
     return items
 
 
