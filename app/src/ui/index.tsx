@@ -127,6 +127,7 @@ export type { SetupStep } from "./SetupList";
 export { SecretField } from "./SecretField";
 export type { SecretState } from "./SecretField";
 export { CopyField } from "./CopyField";
+export { SecretBox } from "./SecretBox";
 export { TokenInput } from "./TokenInput";
 export { RolePicker, ROLES, roleLabel } from "./RolePicker";
 export type { OrgRole } from "./RolePicker";

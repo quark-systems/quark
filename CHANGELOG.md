@@ -8,6 +8,8 @@ page lists every merged pull request.
 
 ## Unreleased
 
+- Usage analytics no longer send ids in page addresses at either level, or a person's name in a Copy button's label at `content`; values shown once (secrets, one-time links and sign-in codes) are left out at both levels, and session replay is off.
+
 ### Added
 
 - On Linux, a worker can run in a wrapper that gives it its own process list (its own PID namespace and fresh `/proc`) while files and network stay as they are. Nothing uses it yet; it stops accidents between workers, not a worker that means harm.

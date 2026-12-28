@@ -2,7 +2,7 @@
 // sign-in, and a code for one more. Shown only when that Quark signs devices in this way.
 import React, { useEffect, useRef, useState } from "react";
 import { api, type PairedDevice, type PairingCode } from "../api";
-import { CopyField, Button, Dialog, FieldError, Fit } from "../ui";
+import { CopyField, Button, Dialog, FieldError, Fit, SecretBox } from "../ui";
 import { ago, errText } from "../util";
 
 const LINE = "m-0 leading-normal text-dim wrap-anywhere";
@@ -78,7 +78,7 @@ function DeviceCodeDialog({ known, onClose }: { known: PairedDevice[]; onClose: 
         : error ? <FieldError>{error}</FieldError>
           : !code ? <p className={LINE}>Getting a code…</p>
             : (
-              <div className="flex min-w-0 flex-col gap-3.5">
+              <SecretBox className="flex min-w-0 flex-col gap-3.5">
                 {code.qr && (
                   // Dark on white in either theme: a camera needs the contrast, and the white edge.
                   <svg viewBox={`-4 -4 ${code.qr.size + 8} ${code.qr.size + 8}`} className="size-44 self-center rounded-m bg-white" role="img"
@@ -89,7 +89,7 @@ function DeviceCodeDialog({ known, onClose }: { known: PairedDevice[]; onClose: 
                 {code.address && <CopyField label="Address" value={code.address} />}
                 <output className="self-center font-mono text-[24px] tracking-[0.08em] text-fg" aria-label="Code" data-testid="device-code-value">{code.code}</output>
                 <p className={LINE}>It works once, for 10 minutes. Whoever uses it can do everything you can here.</p>
-              </div>
+              </SecretBox>
             )}
     </Dialog>
   );

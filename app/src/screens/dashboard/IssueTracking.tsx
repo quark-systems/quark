@@ -8,7 +8,7 @@ import { githubRepo } from "../../issues";
 import { secretsOffText } from "../../secrets";
 import { useCapabilities } from "../../store";
 import { ago, errText } from "../../util";
-import { Button, ControlRow, Disclosure, Field, FieldHint, FormActions, FormError, OptionCards, TextInput } from "../../ui";
+import { Button, ControlRow, Disclosure, Field, FieldHint, FormActions, FormError, OptionCards, SecretBox, TextInput } from "../../ui";
 
 const PROVIDERS: { value: IssueProviderKind; label: string; description: string }[] = [
   { value: "builtin", label: "Built in", description: "Issues live in this project's own Beads database, outside its repos." },
@@ -315,11 +315,11 @@ function Webhook({ pid }: { pid: string }) {
       <div className="flex flex-col gap-2" data-testid="issue-tracking-webhook">
         <FieldHint>Quark reads the tracker every two minutes. On a Quark Cluster, a webhook from the tracker shows changes at once. Making a new secret replaces the old one.</FieldHint>
         {hook && (
-          <div className="flex flex-col gap-1">
+          <SecretBox className="flex flex-col gap-1">
             <Field label="Path"><TextInput mono readOnly value={hook.path} data-testid="issue-tracking-webhook-path" /></Field>
             <Field label="Secret (shown once)"><TextInput mono readOnly value={hook.secret} data-testid="issue-tracking-webhook-secret" /></Field>
             <FieldHint><span data-testid="issue-tracking-webhook-how">{hook.how}</span></FieldHint>
-          </div>
+          </SecretBox>
         )}
         {err && <FormError>{err}</FormError>}
         <div>

@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import type { Decision } from "../api";
 import { useStore } from "../store";
-import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES, Dialog, Spinner, Banner, ToastProvider, useToast, PersonMark, ProductMark, AgentRow, SetupList, SecretField, CopyField, TokenInput, RolePicker, StatTile, UsageBar, EmptyState, Drawer, Facts, inviteeKind, Meter, ScopeMark, ScopeStrip, AlarmRow, StackBar, NodeCard, GroupChip, TreeCell, LineChart, HostColumn, WorkerChip, MapLinks, mapWidth, mapHeight, Lane, LaneCard, EventSpark, CostBar, CostKey, SlotTrack } from ".";
+import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES, Dialog, Spinner, Banner, ToastProvider, useToast, PersonMark, ProductMark, AgentRow, SetupList, SecretField, CopyField, SecretBox, TokenInput, RolePicker, StatTile, UsageBar, EmptyState, Drawer, Facts, inviteeKind, Meter, ScopeMark, ScopeStrip, AlarmRow, StackBar, NodeCard, GroupChip, TreeCell, LineChart, HostColumn, WorkerChip, MapLinks, mapWidth, mapHeight, Lane, LaneCard, EventSpark, CostBar, CostKey, SlotTrack } from ".";
 import type { OrgRole, SecretState } from ".";
 
 export interface CatalogueEntry {
@@ -724,8 +724,14 @@ export const CATALOGUE: CatalogueEntry[] = [
   {
     name: "CopyField",
     when: "Hand over a value to copy, such as an invitation link.",
-    contract: "value (copied whole), label, max characters shown (the middle is cut), onCopied. The button says Copied for two seconds.",
+    contract: "value (copied whole), label, max characters shown (the middle is cut), onCopied. The button says Copied for two seconds. Protected by default: ph-no-capture, no value in title or aria-label; secret={false} only for a plain value.",
     example: () => <div style={{ width: "100%", maxWidth: 360 }}><CopyField label="Invitation link" value="https://quark.example/join/7Hq2mT4vK9pLx2Wc8nRbZ1x9" /></div>,
+  },
+  {
+    name: "SecretBox",
+    when: "Wrap anything that shows or takes a value shown once: a secret, a one-time link, a sign-in code, a QR code for one.",
+    contract: "children only. Sets ph-no-capture on the wrapper, so click capture leaves its text, attributes and inner clicks out at both levels. Put no value in title or aria-label inside.",
+    example: () => <SecretBox><div style={{ width: "100%", maxWidth: 360 }}><CopyField label="Invitation link" value="https://quark.example/join/7Hq2mT4vK9pLx2Wc8nRbZ1x9" /></div></SecretBox>,
   },
   {
     name: "TokenInput",

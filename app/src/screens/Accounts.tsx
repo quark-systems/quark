@@ -317,7 +317,7 @@ function AccountRow({ account: a, onError, keyEnv, harness, keychainEnabled, clo
           </button>
         ))}
         {keying && (
-          <form className="pool-form" onSubmit={(e) => { e.preventDefault(); void saveKey(); }}>
+          <form className="pool-form ph-no-capture" ph-no-capture="" onSubmit={(e) => { e.preventDefault(); void saveKey(); }}>
             <input autoFocus type="password" value={key} onChange={(e) => setKey(e.target.value)}
               placeholder={keyEnv ?? "API key"} aria-label={`API key for ${a.label}`} autoComplete="off"
               className={badKey ? "invalid" : ""} />
@@ -569,20 +569,20 @@ function AddAccount({ harnesses, accounts, keychainEnabled, secrets }: { secrets
         </div>
       )}
       {tokened ? (
-        <>
+        <div className="ph-no-capture" ph-no-capture="">
           <input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)}
             placeholder="Paste a token" aria-label="Token" className={badToken ? "invalid" : ""} data-testid="account-token" />
           {badToken && <div className="field-error">A token has no spaces, quotes or backslashes.</div>}
           <div className="hint-line">Make one with <span className="mono">{current?.h?.host_token_command}</span>, signed in as this account. Quark keeps it in {secretsHome(secrets)}, never in its database or logs.</div>
-        </>
+        </div>
       ) : keyed ? (
-        <>
+        <div className="ph-no-capture" ph-no-capture="">
           <input type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)}
             placeholder={`${current?.h?.key_env ?? "API key"}`} aria-label="API key" className={badKey ? "invalid" : ""} />
           {badKey && <div className="field-error">An API key has no spaces, quotes or backslashes.</div>}
           <input value={team} onChange={(e) => setTeam(e.target.value)} placeholder="Team ID (only for a general key)" aria-label="Team ID" />
           <div className="hint-line">The key is kept in {secretsHome(secrets)}, never in Quark's database or logs.</div>
-        </>
+        </div>
       ) : (
         <>
           <input value={dir} onChange={(e) => setDir(e.target.value)} placeholder="/Users/you/.claude-work"

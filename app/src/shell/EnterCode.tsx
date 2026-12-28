@@ -6,7 +6,7 @@ import { api, ApiError, isHostedPage } from "../api";
 import { go } from "../nav";
 import { pairWithCode } from "../remote";
 import { start } from "../store";
-import { Button, Field, Fit, StateShape, TextInput } from "../ui";
+import { Button, Field, Fit, SecretBox, StateShape, TextInput } from "../ui";
 import { errText } from "../util";
 import { showConnection } from "./ConnectionSwitcher";
 import { useConnections, wayBack } from "./connectionStatus";
@@ -19,10 +19,12 @@ export function CodeField({ value, onChange, error, disabled }: {
   value: string; onChange: (v: string) => void; error?: React.ReactNode; disabled?: boolean;
 }) {
   return (
-    <Field label="Code" error={error} hint={<>Run <span className="mono">quarkd pair</span> on the computer this Quark runs on, or open Connections on a device that is signed in and choose Sign in a device. A code works once, for 10 minutes.</>}>
-      <TextInput mono value={value} disabled={disabled} invalid={!!error} onChange={(e) => onChange(e.target.value)} placeholder="BCDF-GHJK"
-        autoComplete="one-time-code" autoCapitalize="characters" spellCheck={false} data-testid="pair-code" />
-    </Field>
+    <SecretBox>
+      <Field label="Code" error={error} hint={<>Run <span className="mono">quarkd pair</span> on the computer this Quark runs on, or open Connections on a device that is signed in and choose Sign in a device. A code works once, for 10 minutes.</>}>
+        <TextInput mono value={value} disabled={disabled} invalid={!!error} onChange={(e) => onChange(e.target.value)} placeholder="BCDF-GHJK"
+          autoComplete="one-time-code" autoCapitalize="characters" spellCheck={false} data-testid="pair-code" />
+      </Field>
+    </SecretBox>
   );
 }
 

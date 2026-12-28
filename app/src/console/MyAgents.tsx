@@ -4,7 +4,7 @@
 // Quark Cluster's edge and never shown again. Disconnecting asks first.
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { AGENTS } from "../agentCatalog";
-import { AgentRow, Banner, CopyField, Dialog, EmptyState, SecretField, Spinner, useToast } from "../ui";
+import { AgentRow, Banner, CopyField, Dialog, EmptyState, SecretBox, SecretField, Spinner, useToast } from "../ui";
 import { ButtonLink } from "../ui/button";
 import { api, type AgentPolicy, type ChatGptCode, type ChatGptFinish, type KiroCode, type KiroFinish, type MyAgent } from "./api";
 import { policyFor, PROJECT_AGENTS } from "./Agents";
@@ -267,13 +267,13 @@ function ConnectWithCode({ flow, onClose, connected, other }: {
       action={code ? `Waiting for ${flow.provider}…` : error ? "Start again" : flow.signIn} running="Starting…" canAct={!code} onAction={start}>
       <p className="m-0 text-dim">{flow.intro}</p>
       {code && (
-        <div className="flex flex-col gap-1.5" data-testid={`${flow.testid}-code`}>
+        <SecretBox className="flex flex-col gap-1.5" testid={`${flow.testid}-code`}>
           <span className="font-medium">1. Copy this code</span>
           <CopyField label="Your code" value={code.user_code} />
           <span className="font-medium">2. Open {flow.provider}'s sign-in page, sign in, and enter the code</span>
           <ButtonLink kind="primary" href={code.verification_uri} target="_blank" rel="noreferrer" data-testid={`${flow.testid}-open`}>Open {flow.provider}'s page</ButtonLink>
           <span className="flex items-center gap-2 text-dim"><Spinner label="Waiting for you to enter the code" /></span>
-        </div>
+        </SecretBox>
       )}
       {error && <Banner tone="danger" title={`${flow.agent} isn't connected.`}>{error}</Banner>}
       {other && !code && <button type="button" className="self-start text-accent underline" onClick={other} data-testid="use-api-key">{flow.otherLabel}</button>}
