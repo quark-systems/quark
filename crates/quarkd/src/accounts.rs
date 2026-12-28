@@ -903,17 +903,26 @@ impl Accounts {
     }
 
     /// Forgets default account `id`'s kept key: it signs in from quarkd's
-    /// environment again.
-    pub async fn clear_default_key(&self, id: &str) -> Result<Account> {
+    /// environment again. Returns only whether the key was really
+    /// removed from where it is kept: a failed deletion leaves the
+    /// value behind, and the caller must be able to tell. The caller
+    /// reads the account again afterwards, so the response reflects
+    /// the cleared key (and, on a core where the account then stops
+    /// being listed, the outcome is still known).
+    pub async fn clear_default_key(&self, id: &str) -> Result<bool> {
         let account = self.get(id).await?;
         self.default_key_harness(&account)?;
         let (store, id2, at) = (self.store.clone(), id.to_string(), now_rfc3339());
         blocking(move || store.set_default_account_key(&id2, false, &at)).await?;
-        if let Err(e) = self.secrets.delete(&key_service(id)).await {
-            tracing::warn!(account = %id, error = %e, "could not remove the account's key from where it is kept");
-        }
+        let removed = match self.secrets.delete(&key_service(id)).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(account = %id, error = %e, "could not remove the account's key from where it is kept");
+                false
+            }
+        };
         self.announce(id, AccountChange::Updated).await;
-        self.get(id).await
+        Ok(removed)
     }
 
     /// The harness of a default account that can keep a key.
@@ -960,8 +969,9 @@ impl Accounts {
         self.get(id).await
     }
 
-    /// Removes an added account. Default accounts stay.
-    pub async fn delete(&self, id: &str) -> Result<()> {
+    /// Removes an added account. Default accounts stay. Returns one
+    /// `(kind, removed)` pair per secret that was kept.
+    pub async fn delete(&self, id: &str) -> Result<Vec<(String, bool)>> {
         let account = self.get(id).await?;
         if account.default {
             return Err(AccountError::Conflict(
@@ -970,10 +980,10 @@ impl Accounts {
         }
         let (store, id2) = (self.store.clone(), id.to_string());
         blocking(move || store.delete_account(&id2)).await?;
-        self.forget_key(&account).await;
+        let forgotten = self.forget_key(&account).await;
         self.forget_quota_order(id).await;
         self.announce(id, AccountChange::Removed).await;
-        Ok(())
+        Ok(forgotten)
     }
 
     /// Enables an account for Quark again, calling off a pending removal.
@@ -996,8 +1006,9 @@ impl Accounts {
     }
 
     /// Disables an added account and removes it once nothing runs under it.
-    /// True when it is gone already.
-    pub async fn remove_when_idle(&self, id: &str) -> Result<bool> {
+    /// Returns whether it is gone already, and when it is, one
+    /// `(kind, removed)` pair per secret that was kept.
+    pub async fn remove_when_idle(&self, id: &str) -> Result<(bool, Vec<(String, bool)>)> {
         let account = self.get(id).await?;
         if account.default {
             return Err(AccountError::Conflict(
@@ -1007,17 +1018,20 @@ impl Accounts {
         let (store, id2) = (self.store.clone(), id.to_string());
         let removed =
             blocking(move || store.remove_account_when_idle(&id2, &now_rfc3339())).await?;
-        if removed {
-            self.forget_key(&account).await;
+        let forgotten = if removed {
+            let forgotten = self.forget_key(&account).await;
             self.forget_quota_order(id).await;
-        }
+            forgotten
+        } else {
+            Vec::new()
+        };
         let change = if removed {
             AccountChange::Removed
         } else {
             AccountChange::Removing
         };
         self.announce(id, change).await;
-        Ok(removed)
+        Ok((removed, forgotten))
     }
 
     /// Removes the accounts waiting on their work whose work has finished.
@@ -1030,17 +1044,43 @@ impl Accounts {
         let done = blocking(move || store.finish_removals()).await?;
         for id in &done {
             tracing::info!(account = %id, "removed the account now that its work finished");
+            // No person is known here: the removal was requested
+            // earlier, and this cleanup runs on its own. Record what
+            // was really removed, and what was left behind.
             self.forget_quota_order(id).await;
             self.announce(id, AccountChange::Removed).await;
-            self.credentials
+            let mut outcomes: Vec<(String, bool)> = self
+                .credentials
                 .forget_owner(credentials::ACCOUNT, id)
                 .await;
             if let Some(r) = rows
                 .iter()
                 .find(|r| &r.id == id && r.key_service().is_some())
             {
-                if let Err(e) = self.secrets.delete(&key_service(&r.id)).await {
-                    tracing::warn!(account = %id, error = %e, "could not remove the account's key from where it is kept");
+                let removed = match self.secrets.delete(&key_service(&r.id)).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!(account = %id, error = %e, "could not remove the account's key from where it is kept");
+                        false
+                    }
+                };
+                outcomes.push(("account_key".into(), removed));
+            }
+            for (kind, removed) in outcomes {
+                let record = crate::store::SecretChangeRecord {
+                    project_id: None,
+                    kind: if kind == credentials::HOST_TOKEN {
+                        "account_host_token"
+                    } else {
+                        "account_key"
+                    },
+                    action: if removed { "deleted" } else { "delete_failed" },
+                    secret_name: id.clone(),
+                    person: None,
+                    provenance: crate::person::Provenance::Unknown,
+                };
+                if let Err(e) = self.store.record_secret_change(&record) {
+                    tracing::error!(kind = record.kind, project = "", error = %e, "could not record who changed a secret");
                 }
             }
         }
@@ -1069,15 +1109,25 @@ impl Accounts {
         }
     }
 
-    async fn forget_key(&self, account: &Account) {
-        self.credentials
+    /// Forgets an account's secrets as it goes away. Returns one
+    /// `(kind, removed)` pair per secret that was kept, so a caller can
+    /// tell what really went.
+    async fn forget_key(&self, account: &Account) -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = self
+            .credentials
             .forget_owner(credentials::ACCOUNT, &account.id)
             .await;
         if account.api_key && !account.default {
-            if let Err(e) = self.secrets.delete(&key_service(&account.id)).await {
-                tracing::warn!(account = %account.id, error = %e, "could not remove the account's key from where it is kept");
-            }
+            let removed = match self.secrets.delete(&key_service(&account.id)).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(account = %account.id, error = %e, "could not remove the account's key from where it is kept");
+                    false
+                }
+            };
+            out.push(("account_key".into(), removed));
         }
+        out
     }
 
     /// Chooses the account `holder` starts under with `config` and records

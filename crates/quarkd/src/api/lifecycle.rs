@@ -17,7 +17,7 @@
 
 use std::path::Path;
 
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Extension, Path as UrlPath, State};
 use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{DeleteProject, ErrorBody, Project, ProjectStatus, TaskState};
@@ -105,9 +105,12 @@ pub async fn unarchive_project(
 )]
 pub async fn delete_project(
     State(state): State<AppState>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
     UrlPath(id): UrlPath<String>,
     Json(input): Json<DeleteProject>,
 ) -> Result<StatusCode, ApiError> {
+    let audit = super::secret_audit::AuditCall::new(person, access);
     let pid = id.clone();
     let project = db(&state, move |s| s.get_project(&pid)).await?;
     if input.confirm_name.trim() != project.name {
@@ -128,6 +131,9 @@ pub async fn delete_project(
     // Terminals are optional; without them there is nothing to forget.
     let _ = state.sessions.sync(&project.id, Vec::new()).await;
     let _ = state.sessions.set_coordinator(&project.id, None).await;
+    // What secrets this Project holds, before they go. One audit row
+    // per secret, written after the deletions below: `deleted` only
+    // for what really went, `delete_failed` for what was left behind.
     let secrets = db(&state, move |s| {
         let secrets = s.project_secrets(&id)?;
         s.delete_project(&id)?;
@@ -137,18 +143,66 @@ pub async fn delete_project(
         Ok(secrets)
     })
     .await?;
+    let mut removed_secrets = Vec::new();
+    let mut failed_secrets = Vec::new();
     for s in secrets.iter().filter(|s| s.mode == "value") {
         let service = crate::project_secrets::service(&project.id, &s.id);
         let store = state.accounts.credentials().secrets();
-        if let Err(e) = store.delete(&service).await {
-            tracing::warn!(project = %project.id, secret = %s.id, error = %e, "could not forget a project secret's value");
+        match store.delete(&service).await {
+            Ok(()) => removed_secrets.push(s.id.clone()),
+            Err(e) => {
+                tracing::warn!(project = %project.id, secret = %s.id, error = %e, "could not forget a project secret's value");
+                failed_secrets.push(s.id.clone());
+            }
         }
     }
-    state
+    let credential_outcomes = state
         .accounts
         .credentials()
         .forget_owner(crate::credentials::PROJECT, &project.id)
         .await;
+    // Record only what was really removed: value-mode secrets whose
+    // value went, and credentials that are no longer kept. Edge-mode
+    // secret rows stay in the store, so they are not recorded.
+    for secret_id in removed_secrets {
+        audit
+            .record_after(
+                &state,
+                audit.record(
+                    "project_secret",
+                    "deleted",
+                    secret_id,
+                    Some(project.id.clone()),
+                ),
+            )
+            .await;
+    }
+    for secret_id in failed_secrets {
+        audit
+            .record_after(
+                &state,
+                audit.record(
+                    "project_secret",
+                    "delete_failed",
+                    secret_id,
+                    Some(project.id.clone()),
+                ),
+            )
+            .await;
+    }
+    for (kind, removed) in credential_outcomes {
+        audit
+            .record_after(
+                &state,
+                audit.record(
+                    "project_credential",
+                    if removed { "deleted" } else { "delete_failed" },
+                    kind,
+                    Some(project.id.clone()),
+                ),
+            )
+            .await;
+    }
     tracing::info!(project = %project.id, name = %project.name, "Project deleted");
     Ok(StatusCode::NO_CONTENT)
 }

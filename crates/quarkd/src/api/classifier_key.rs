@@ -186,11 +186,19 @@ pub async fn get_key(
 pub async fn put_key(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
     Json(input): Json<SetClassifierKey>,
 ) -> Result<Json<ClassifierKeyStatus>, ApiError> {
     ensure_secrets(&rt)?;
+    let audit = super::secret_audit::AuditCall::new(person, access);
     let (service, binding, value) = checked(input)?;
     let credentials = state.accounts.credentials();
+    let action = match status(&state, &service).await {
+        Ok(s) if s.saved => "replaced",
+        Ok(_) => "created",
+        Err(_) => "set",
+    };
     // Key and binding in one value, in one write: a crash or a failed
     // replace leaves either the old pair whole or the new pair whole,
     // never a key without its binding.
@@ -202,6 +210,12 @@ pub async fn put_key(
         )
         .await
         .map_err(store_failed)?;
+    audit
+        .record_after(
+            &state,
+            audit.record("classifier_key", action, service.clone(), None),
+        )
+        .await;
     tracing::info!(
         %service,
         provider = %binding.provider,
@@ -223,17 +237,40 @@ pub async fn put_key(
 pub async fn delete_key(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
+    person: Option<Extension<crate::person::Person>>,
+    access: Option<Extension<crate::pairing::Access>>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Result<StatusCode, ApiError> {
     ensure_secrets(&rt)?;
+    let audit = super::secret_audit::AuditCall::new(person, access);
     let service = checked_service(q.get("service").map_or("quark/classifier", String::as_str))?;
-    state
+    let saved = status(&state, &service).await.map(|s| s.saved);
+    // The action follows from the deletion's own result, not from the
+    // earlier check.
+    let deleted = state
         .accounts
         .credentials()
         .secrets()
         .delete(&service)
-        .await
-        .map_err(store_failed)?;
+        .await;
+    if matches!(saved, Err(_) | Ok(true)) {
+        audit
+            .record_after(
+                &state,
+                audit.record(
+                    "classifier_key",
+                    if deleted.is_ok() {
+                        "deleted"
+                    } else {
+                        "delete_failed"
+                    },
+                    service.clone(),
+                    None,
+                ),
+            )
+            .await;
+    }
+    deleted.map_err(store_failed)?;
     tracing::info!(%service, "removed a classifier key");
     Ok(StatusCode::NO_CONTENT)
 }

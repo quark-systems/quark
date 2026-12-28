@@ -433,7 +433,7 @@ pub async fn reconcile(
         .filter(|a| kept(a) && !a.removing && !(theirs(a) && wanted_as(a)))
     {
         // Running work keeps it until it finishes.
-        if accounts.remove_when_idle(&a.id).await? {
+        if accounts.remove_when_idle(&a.id).await?.0 {
             changes.push(format!("removed {} for {}", a.id, a.harness));
         } else {
             changes.push(format!("removing {} for {} once idle", a.id, a.harness));
@@ -640,7 +640,7 @@ pub async fn move_kept(
                         )
                         .await?;
                 }
-                if accounts.remove_when_idle(&a.id).await? {
+                if accounts.remove_when_idle(&a.id).await?.0 {
                     changes.push(format!(
                         "removed the runtime's own {} for {}",
                         a.id, a.harness

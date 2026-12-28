@@ -26,3 +26,6 @@ mod project_repos;
 
 #[path = "side_chats.rs"]
 mod side_chats;
+
+#[path = "secret_audit.rs"]
+mod secret_audit;

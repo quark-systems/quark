@@ -493,6 +493,9 @@ pub async fn require(State(auth): State<Arc<Auth>>, mut req: Request, next: Next
         );
     }
     let by_protocol = socket_protocols(&req).any(|p| p == SOCKET_PROTOCOL);
+    if let Some(person) = crate::person::Person::from_claims(&claims) {
+        req.extensions_mut().insert(person);
+    }
     req.extensions_mut().insert(claims);
     let mut r = next.run(req).await;
     if by_protocol && r.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -516,7 +519,7 @@ pub fn public_router(api: axum::Router, auth: Arc<Auth>, info: CoreInfo) -> axum
             async move { Json((*info).clone()) }
         }),
     )
-    .layer(axum::middleware::from_fn_with_state(auth, require))
+    .layer(axum::middleware::from_fn_with_state(auth.clone(), require))
     .layer(axum::middleware::map_response(|mut r: Response| async {
         r.headers_mut()
             .insert(SOCKET_AUTH_HEADER, header::HeaderValue::from_static("core"));
@@ -2048,6 +2051,91 @@ mod tests {
             "/v1/projects/p/dispatch:test"
         ));
         assert!(!path_matches("/v1/update/*", "/v1/updates"));
+    }
+
+    #[tokio::test]
+    async fn require_puts_the_verified_person_on_the_request() {
+        use axum::extract::State as AxState;
+        use axum::http::StatusCode;
+        use axum::routing::put;
+        use quark_auth::{Issuer, Jwks, KeyPair, Person as AuthPerson, Role};
+        use std::sync::Arc;
+        use time::OffsetDateTime;
+
+        let key = KeyPair::generate().unwrap();
+        let auth = Arc::new(Auth::with_keys(
+            "https://cp.example",
+            "dp1",
+            Jwks::of(&[&key]),
+        ));
+        let store = Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let record =
+            async move |AxState(store): AxState<Arc<crate::store::Store>>,
+                        person: Option<axum::Extension<crate::person::Person>>| {
+                let Some(axum::Extension(person)) = person else {
+                    return StatusCode::UNAUTHORIZED;
+                };
+                store
+                    .record_secret_change(&crate::store::SecretChangeRecord {
+                        project_id: Some("p1".into()),
+                        kind: "project_credential",
+                        action: "created",
+                        secret_name: "github-token".into(),
+                        person: Some(person),
+                        provenance: crate::person::Provenance::Unknown,
+                    })
+                    .unwrap();
+                StatusCode::OK
+            };
+        let app = axum::Router::new()
+            .route("/v1/projects/p1/github-token", put(record))
+            .layer(axum::middleware::from_fn_with_state(auth.clone(), require))
+            .with_state(store.clone());
+        let issuer = Issuer::new("https://cp.example", key);
+        let token = issuer
+            .user(
+                &AuthPerson {
+                    sub: "usr_ada",
+                    org: "org_1",
+                    role: Role::Admin,
+                    name: Some("Ada Lovelace"),
+                    github: None,
+                },
+                "dp1",
+                std::time::Duration::from_secs(300),
+                OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        // A caller-supplied identity header must change nothing: the
+        // row names the token's person, not the header's.
+        let req = axum::http::Request::builder()
+            .method("PUT")
+            .uri("/v1/projects/p1/github-token")
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-quark-person", "mallory@evil.example")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = tower::ServiceExt::oneshot(app, req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let rows = store.secret_audit_rows_for_tests().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].subject.as_deref(), Some("usr_ada"));
+        assert_eq!(rows[0].name.as_deref(), Some("Ada Lovelace"));
+        assert!(!format!("{rows:?}").contains("mallory"));
+        // The header alone, without a token, gets nothing in.
+        let app = axum::Router::new()
+            .route("/v1/projects/p1/github-token", put(record))
+            .layer(axum::middleware::from_fn_with_state(auth, require))
+            .with_state(store.clone());
+        let req = axum::http::Request::builder()
+            .method("PUT")
+            .uri("/v1/projects/p1/github-token")
+            .header("x-quark-person", "mallory@evil.example")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = tower::ServiceExt::oneshot(app, req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(store.secret_audit_rows_for_tests().unwrap().len(), 1);
     }
 
     #[test]
