@@ -11,6 +11,7 @@ pub mod agent_policies;
 pub mod ai_spans;
 pub mod api;
 pub mod artifacts;
+pub mod audit_signin;
 pub mod backup;
 pub mod beads;
 pub mod chat;
@@ -834,6 +835,14 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         places: native.as_ref().map(|n| n.places.clone()),
         pressure_hold: pressure_hold_fn,
     });
+    // Audit refusals whose hour has ended are written even when no
+    // further attempt comes; last-seen times flush on the same tick.
+    let audit_flush_task = tokio::spawn(async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            audit_signin::flush_all_registered();
+        }
+    });
     let decision_beads_task = api::spawn_decision_beads(state.clone());
     let task_issues_task = api::spawn_task_issues(state.clone());
     let issue_poller_task = api::spawn_issue_poller(state.clone());
@@ -850,7 +859,11 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     // A hosted core's token-gated app, served on the hosted listener below.
     let mut hosted_core_app = None;
     if let (Some(r), Some((core, http))) = (config.remote.clone(), core.clone()) {
-        let auth = Arc::new(remote_core::Auth::new(&r, http));
+        let auth = Arc::new(remote_core::Auth::with_store(
+            &r,
+            http,
+            Some(state.store.clone()),
+        ));
         if let Err(e) = auth.refresh().await {
             tracing::warn!(error = %format!("{e:#}"), "control plane keys not fetched yet; will retry on first token");
         }
@@ -961,10 +974,11 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             Some(app) => app,
             None => config.hosted_auth.apply(
                 guard::hosted_router(
-                    api::router_with_runtime(state, runtime, &[]),
+                    api::router_with_runtime(state.clone(), runtime, &[]),
                     config.web_dir.clone(),
                 ),
                 pairing,
+                Some(state.store.clone()),
             ),
         };
         let hosted_app = guard::count_writes(hosted_app, activity);
@@ -1006,6 +1020,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         t.abort();
     }
     usage_task.abort();
+    audit_flush_task.abort();
     decision_beads_task.abort();
     task_issues_task.abort();
     issue_poller_task.abort();

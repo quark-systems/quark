@@ -200,6 +200,9 @@ pub struct AuditEntry {
     /// after (each `None` when there was no such owner). Null for
     /// every other action.
     pub owner_change: Option<(Option<TiePerson>, Option<TiePerson>)>,
+    /// How many attempts one refusal entry stands for; `None` for every
+    /// other entry. See migration 0095.
+    pub count: Option<i64>,
 }
 
 impl AuditEntry {
@@ -220,6 +223,7 @@ impl AuditEntry {
             actor_id: None,
             accountable: None,
             owner_change: None,
+            count: None,
         }
     }
 
@@ -262,6 +266,12 @@ impl AuditEntry {
         self.accountable = Some(Accountable::asked(person));
         self
     }
+
+    /// How many attempts this (refusal) entry stands for.
+    pub fn with_count(mut self, count: i64) -> Self {
+        self.count = Some(count);
+        self
+    }
 }
 
 impl AuditEntry {
@@ -290,9 +300,9 @@ impl AuditEntry {
               accountable_issuer, accountable_subject, accountable_name, accountable_email, \
               accountable_proof, accountable_source, \
               before_issuer, before_subject, before_proof, \
-              after_issuer, after_subject, after_proof) \
+              after_issuer, after_subject, after_proof, count) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
             params![
                 1_i64,
                 uuid::Uuid::now_v7().to_string(),
@@ -322,6 +332,7 @@ impl AuditEntry {
                 after_issuer,
                 after_subject,
                 after_proof,
+                self.count,
             ],
         )?;
         Ok(())
@@ -438,6 +449,7 @@ pub struct AuditLogRow {
     pub after_issuer: Option<String>,
     pub after_subject: Option<String>,
     pub after_proof: Option<String>,
+    pub count: Option<i64>,
 }
 
 impl Store {
@@ -455,6 +467,63 @@ impl Store {
         entry.insert(tx)
     }
 
+    /// Records (or refreshes) when one way in was last seen, for the
+    /// sign-in throttle. Only issuer, subject, proof and time: no name,
+    /// email, token or value.
+    pub fn upsert_audit_last_seen(
+        &self,
+        issuer: &str,
+        subject: &str,
+        proof: &str,
+        last_seen: &str,
+    ) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "INSERT INTO audit_last_seen (issuer, subject, proof, last_seen) \
+                 VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(issuer, subject, proof) DO UPDATE \
+                 SET last_seen = MAX(last_seen, excluded.last_seen)",
+                params![issuer, subject, proof, last_seen],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Last-seen rows, newest first, at most `limit`, dropping rows
+    /// older than `cutoff` (RFC3339) in the same write. Used to seed
+    /// the in-memory sign-in tracker on start.
+    pub fn audit_last_seen_rows(
+        &self,
+        cutoff: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String, String, String)>> {
+        self.write(|tx, _| {
+            tx.execute(
+                "DELETE FROM audit_last_seen WHERE last_seen < ?1",
+                params![cutoff],
+            )?;
+            let mut stmt = tx.prepare(
+                "SELECT issuer, subject, proof, last_seen FROM audit_last_seen \
+                 WHERE last_seen >= ?1 ORDER BY last_seen DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![cutoff, limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
+    /// Removes last-seen rows older than `cutoff` (RFC3339).
+    pub fn prune_audit_last_seen(&self, cutoff: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "DELETE FROM audit_last_seen WHERE last_seen < ?1",
+                params![cutoff],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Every recorded row, oldest first. A test helper only.
     pub fn audit_log_rows_for_tests(&self) -> Result<Vec<AuditLogRow>> {
         self.read(|c| {
@@ -464,7 +533,7 @@ impl Store {
                  actor_proof, actor_device_id, actor_id, accountable_issuer, \
                  accountable_subject, accountable_name, accountable_email, accountable_proof, \
                  accountable_source, before_issuer, before_subject, before_proof, \
-                 after_issuer, after_subject, after_proof FROM audit_log ORDER BY seq",
+                 after_issuer, after_subject, after_proof, count FROM audit_log ORDER BY seq",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok(AuditLogRow {
@@ -501,6 +570,7 @@ impl Store {
                     after_issuer: r.get(26)?,
                     after_subject: r.get(27)?,
                     after_proof: r.get(28)?,
+                    count: r.get(29)?,
                 })
             })?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
