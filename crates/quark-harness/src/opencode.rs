@@ -119,6 +119,50 @@ pub enum SessionState {
     Unknown,
 }
 
+/// Whether a session has a background job still running, as far as its
+/// database could be told. [`Unknown`](Self::Unknown) means the `job`
+/// table could not be read (no such table, a locked or unreadable
+/// database): not proof that nothing runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundJobs {
+    Running,
+    None,
+    #[default]
+    Unknown,
+}
+
+/// Whether `id` has a `job` row still `running` created at or after
+/// `since_ms` (Unix milliseconds, the table's own clock): a shell command
+/// OpenCode moved to the background, or a subagent job. Rows are keyed by
+/// the session that started them (`session_id`) or the child session a
+/// subagent runs in (`child_session_id`). A row alone proves nothing: a
+/// command killed with its worker leaves one behind still saying
+/// `running`, so only rows created at or after the current generation's
+/// launch (`since_ms`) count, and a leftover from an earlier generation
+/// does not. Read-only, like [`session_state`].
+pub fn running_jobs(db: &Path, id: &str, since_ms: i64) -> BackgroundJobs {
+    if !well_formed_session_id(id) {
+        return BackgroundJobs::Unknown;
+    }
+    // A worker that has run has a database; a missing one means we
+    // are looking in the wrong place, not that nothing runs.
+    if !db.exists() {
+        return BackgroundJobs::Unknown;
+    }
+    match read_only(db, |con| {
+        let mut stmt = con.prepare(
+            "SELECT 1 FROM job WHERE status = 'running' AND time_created >= ?1 \
+             AND (session_id = ?2 OR child_session_id = ?2) LIMIT 1",
+        )?;
+        stmt.exists(rusqlite::params![since_ms, id])
+    }) {
+        Ok(true) => BackgroundJobs::Running,
+        Ok(false) => BackgroundJobs::None,
+        Err(_) => BackgroundJobs::Unknown,
+    }
+}
+
 /// Whether `id` is the shape of an OpenCode session id Quark gives a
 /// worker: `ses_` then letters, digits, `-` or `_`. Anything else (a path,
 /// a query, whitespace, another harness's id) is not looked up.
@@ -737,6 +781,47 @@ mod tests {
             })
         );
         assert_eq!(session_activity(&db, "ses_absent"), None);
+    }
+
+    #[test]
+    fn running_jobs_counts_only_current_generation_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE job (notification_id TEXT PRIMARY KEY, id TEXT, session_id TEXT, \
+             child_session_id TEXT, kind TEXT, title TEXT, status TEXT, output TEXT, \
+             error TEXT, recovery TEXT, time_created INTEGER, time_updated INTEGER); \
+             INSERT INTO job VALUES ('n1','j1','ses_live',NULL,'shell','t','running',NULL,NULL,NULL,1000,1000); \
+             INSERT INTO job VALUES ('n2','j2','ses_live',NULL,'shell','old','running',NULL,NULL,NULL,10,10); \
+             INSERT INTO job VALUES ('n3','j3','ses_other','ses_live','shell','t','running',NULL,NULL,NULL,2000,2000); \
+             INSERT INTO job VALUES ('n4','j4','ses_live',NULL,'shell','done','done',NULL,NULL,NULL,3000,3000);",
+        )
+        .unwrap();
+        drop(con);
+        // From the current generation (started at 1000): both live rows count.
+        assert_eq!(running_jobs(&db, "ses_live", 1000), BackgroundJobs::Running);
+        // A generation started after them sees nothing.
+        assert_eq!(running_jobs(&db, "ses_live", 3001), BackgroundJobs::None);
+        // A missing database cannot tell (a worker that ran has
+        // one); an unreadable one cannot tell either.
+        assert_eq!(
+            running_jobs(&dir.path().join("absent.db"), "ses_live", 0),
+            BackgroundJobs::Unknown
+        );
+        let plain = dir.path().join("plain.db");
+        std::fs::write(&plain, b"not a database").unwrap();
+        assert_eq!(running_jobs(&plain, "ses_live", 0), BackgroundJobs::Unknown);
+        // A database without the table cannot tell either.
+        let no_table = dir.path().join("empty.db");
+        rusqlite::Connection::open(&no_table)
+            .unwrap()
+            .close()
+            .unwrap();
+        assert_eq!(
+            running_jobs(&no_table, "ses_live", 0),
+            BackgroundJobs::Unknown
+        );
     }
 
     #[test]

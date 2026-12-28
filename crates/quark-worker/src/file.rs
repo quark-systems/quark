@@ -39,7 +39,9 @@ use crate::recorder::{Recorder, WorkerIdentity};
 /// colon or at the head of the note), `learned` to
 /// [`WorkerMessage::Learned`], `artifact [path=<file>]` to
 /// [`WorkerMessage::Artifact`] (also `[slug=...]`, `[kind=...]`; the note is
-/// its title), and any other verb to
+/// its title), `pr` (and its spellings) to
+/// [`WorkerMessage::PullRequest`] — a link named while still working, not a
+/// progress report, so it never starts a round — and any other verb to
 /// [`WorkerMessage::Report`] with the verb as the state; a `blocked` report
 /// keeps its stated key, because firstmate opens a decision for it. The verb
 /// ends at the first space or `[`. A line starting with `{` is a JSON worker
@@ -123,9 +125,7 @@ pub fn parse_status_line_in(line: &str, repo: Option<&str>) -> Result<Option<Wor
                 )))
             }
         },
-        "pr" | "pull-request" | "pull_request" => WorkerMessage::Report {
-            key: None,
-            state: "working".into(),
+        "pr" | "pull-request" | "pull_request" => WorkerMessage::PullRequest {
             pull_requests: pull_requests_named(&note, repo),
             note,
         },
@@ -706,10 +706,8 @@ mod tests {
         );
         assert_eq!(
             parse("pr: https://github.com/o/r/pull/9 opened, checks running"),
-            WorkerMessage::Report {
-                state: "working".into(),
+            WorkerMessage::PullRequest {
                 note: "https://github.com/o/r/pull/9 opened, checks running".into(),
-                key: None,
                 pull_requests: vec!["https://github.com/o/r/pull/9".into()],
             }
         );

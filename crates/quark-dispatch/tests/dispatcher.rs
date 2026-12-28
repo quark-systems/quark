@@ -740,6 +740,7 @@ async fn a_parked_worker_frees_its_slot_until_it_wakes() {
         .append(supervisor(quark_supervisor::SupervisorEvent::Parked {
             generation: "g1".into(),
             idle_secs: 600,
+            stopped_mid: false,
         }))
         .await
         .unwrap();

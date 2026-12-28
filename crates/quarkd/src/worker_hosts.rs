@@ -1093,6 +1093,14 @@ impl quark_supervisor::HostPlace for Place {
         ask_opencode_session(self.exec.as_ref(), &self.relay, session).await
     }
 
+    async fn opencode_running_jobs(
+        &self,
+        session: &str,
+        since_ms: i64,
+    ) -> quark_core::Result<Option<quark_harness::opencode::BackgroundJobs>> {
+        ask_opencode_jobs(self.exec.as_ref(), &self.relay, session, since_ms).await
+    }
+
     /// Whether each OpenCode configuration variable is set in a session
     /// made exactly as a worker's: a throwaway tmux session on this
     /// host's socket, no `-e` of its own. The relay's environment is
@@ -1212,6 +1220,35 @@ async fn ask_opencode_session(
     }
     let answer: quark_relay::opencode_session::Answer = serde_json::from_slice(&out.stdout)
         .map_err(|e| CoreError::Backend(format!("quark-relay opencode-session: {e}")))?;
+    Ok(Some(answer.state))
+}
+
+/// Whether `session` has a background job still running on the host,
+/// asked of its relay. `None` when the relay is too old to know the
+/// question.
+async fn ask_opencode_jobs(
+    exec: &dyn Exec,
+    relay: &str,
+    session: &str,
+    since_ms: i64,
+) -> quark_core::Result<Option<quark_harness::opencode::BackgroundJobs>> {
+    let req = quark_relay::opencode_jobs::Request {
+        session: session.to_string(),
+        since_ms,
+    };
+    let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
+    let out = exec
+        .run(
+            &Cmd::new([relay, "opencode-jobs"])
+                .stdin(body)
+                .timeout(Duration::from_secs(10)),
+        )
+        .await?;
+    if !out.success() && out.stderr_str().starts_with("usage: quark-relay") {
+        return Ok(None);
+    }
+    let answer: quark_relay::opencode_jobs::Answer = serde_json::from_slice(&out.stdout)
+        .map_err(|e| CoreError::Backend(format!("quark-relay opencode-jobs: {e}")))?;
     Ok(Some(answer.state))
 }
 

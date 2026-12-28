@@ -118,8 +118,11 @@ impl Steer {
         }
     }
 
-    /// A worker message from `generation` at `seq`: a turn starting reads
-    /// the message, anything else answers it.
+    /// A worker message from `generation` at `seq`: a turn starting, or
+    /// naming a pull request, reads the message; anything else answers
+    /// it. Naming a pull request is not answering: the worker may
+    /// still be working on the message, and the steer must stay
+    /// unanswered (holding a merge) until a turn ends or it reports.
     fn acknowledge(
         &mut self,
         generation: &str,
@@ -155,6 +158,12 @@ impl Steer {
             WorkerMessage::Signal { signal } if signal == "busy" => {
                 self.read_at.get_or_insert(at);
             }
+            // Naming a pull request shows the worker has seen the
+            // message, like `busy`, but says nothing about finishing
+            // the work it started on.
+            WorkerMessage::PullRequest { .. } => {
+                self.read_at.get_or_insert(at);
+            }
             _ => {
                 self.read_at.get_or_insert(at);
                 self.answered_at = Some(at);
@@ -171,11 +180,31 @@ pub struct Unhealthy {
     pub since: SystemTime,
 }
 
+/// The newest report a worker made for its task: what it said, when,
+/// and whether a `done` came before it. The round belongs to the task,
+/// not the generation, so this is kept across wakes and relaunches
+/// (only a spawn starts over). Rebuilt from the event log, so a
+/// restart sees the same round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastReport {
+    pub generation: String,
+    /// Lower-case report state: `working`, `done`, `blocked`, … (`done`
+    /// and `review` for the `Done` and `Review` messages).
+    pub state: String,
+    pub note: String,
+    pub at: SystemTime,
+    /// A `done` was reported for the task before this report.
+    pub done_before: bool,
+}
+
 /// A worker stopped while it waited, to be woken when it is needed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Parked {
     pub generation: String,
     pub since: SystemTime,
+    /// Parked after stopping before reporting done, not while waiting.
+    #[serde(default)]
+    pub stopped_mid: bool,
 }
 
 /// A session check that could not tell whether the conversation still
@@ -290,6 +319,19 @@ pub struct Worker {
     pub prepare_retries: u32,
     /// How the worktree went back, once it has.
     pub released: Option<ReturnOutcome>,
+    /// The newest report for the task, if any: kept across wakes and
+    /// relaunches, cleared only by a spawn.
+    #[serde(default)]
+    pub last_report: Option<LastReport>,
+    /// Whether a `done` was reported for the task since its last spawn:
+    /// a later `working` is then a new round, not the first.
+    #[serde(default)]
+    pub done_seen: bool,
+    /// The current generation was woken about stopping before reporting
+    /// done, after the fleet check nudged it and it still did not report:
+    /// parking may then go ahead. Recorded so a restart keeps the gate.
+    #[serde(default)]
+    pub mid_round_woken: Option<String>,
 }
 
 /// What a launch warning is about: the worker started but may pause,
@@ -346,13 +388,13 @@ impl Worker {
     }
 
     /// The newest steering message delivered to the current generation
-    /// that the worker has started a turn on (`busy` after delivery)
-    /// and not answered yet, while the generation is still in that
-    /// turn. Any such steer counts, not only the newest delivered one:
-    /// a later message (a fleet-check nudge) the worker has not
-    /// reacted to must not hide an earlier one it is still working on.
-    /// A delivered message with no `busy` yet is not this: the worker
-    /// has not reacted to it.
+    /// that the worker has reacted to (`busy` after delivery, or a
+    /// pull request named) and not answered yet, while the generation
+    /// is still in that turn. Any such steer counts, not only the
+    /// newest delivered one: a later message (a fleet-check nudge)
+    /// the worker has not reacted to must not hide an earlier one it
+    /// is still working on. A delivered message with no reaction yet
+    /// is not this: the worker has not reacted to it.
     pub fn working_steer(&self) -> Option<&Steer> {
         let current = self
             .current
@@ -396,6 +438,35 @@ impl Worker {
             .filter(|p| p.generation == current.id)
     }
 
+    /// Whether the worker stopped in the middle of a new round: its
+    /// turn has ended, its newest report is `working`, and a `done`
+    /// came before that report. The round belongs to the task, so
+    /// the `done` and the `working` may be in different generations
+    /// (a wake or a recovery in between). One test for the
+    /// supervisor's parking, the fleet check and the merge hold. A
+    /// worker at rest after `done` (newest report `done`) and one
+    /// waiting on a decision after asking are not this.
+    pub fn stopped_mid(&self) -> bool {
+        let Some(g) = self.current.as_ref() else {
+            return false;
+        };
+        g.exited.is_none()
+            && !g.in_turn
+            && self
+                .last_report
+                .as_ref()
+                .is_some_and(|r| r.state == "working" && r.done_before)
+    }
+
+    /// The newest report, if any. Kept across a wake or recovery, so
+    /// a parked worker's last report still says what it was doing;
+    /// a finished or cancelled task is separated from a live round
+    /// by `worker_can_answer`, not by dropping the report here.
+    pub fn last_report(&self) -> Option<&LastReport> {
+        self.current.as_ref()?;
+        self.last_report.as_ref()
+    }
+
     /// Why the current generation cannot work, while it cannot.
     pub fn health(&self) -> Option<&Unhealthy> {
         let current = self.current.as_ref()?;
@@ -413,6 +484,37 @@ impl Worker {
             .iter()
             .filter(|w| w.generation == current.id)
             .collect()
+    }
+
+    /// Remember a report for the task. Signals and permission
+    /// traffic are not reports; a `done` (or a review result) marks
+    /// the task as having finished once, so a `working` after it is
+    /// a new round.
+    /// Whether `message` was a report (not a signal or permission
+    /// traffic).
+    fn record_report(&mut self, generation: &str, at: SystemTime, message: &WorkerMessage) -> bool {
+        let (state, note) = match message {
+            WorkerMessage::Report { state, note, .. } => (state.to_ascii_lowercase(), note.clone()),
+            WorkerMessage::Done { summary, .. } => ("done".to_string(), summary.clone()),
+            WorkerMessage::Review { summary, .. } => ("done".to_string(), summary.clone()),
+            WorkerMessage::Ask { question, .. } => ("ask".to_string(), question.clone()),
+            _ => return false,
+        };
+        let done_before = self.done_seen;
+        self.last_report = Some(LastReport {
+            generation: generation.to_string(),
+            state,
+            note,
+            at,
+            done_before,
+        });
+        if matches!(
+            message,
+            WorkerMessage::Done { .. } | WorkerMessage::Review { .. }
+        ) {
+            self.done_seen = true;
+        }
+        true
     }
 
     fn apply(&mut self, event: SupervisorEvent, at: SystemTime, seq: Seq) {
@@ -437,6 +539,19 @@ impl Worker {
                 self.unhealthy = None;
                 self.parked = None;
                 self.resume_pending = None;
+                self.mid_round_woken = None;
+                // An unfinished round belongs to the task, not the
+                // generation: a wake, a crash recovery or a relaunch
+                // (same task, worktree and pull request) continues
+                // the same round, so its last report and the `done`
+                // before it are kept (a `working` in the new
+                // generation is still a round after that `done`).
+                // Only a spawn starts a new task's work: the round
+                // starts over.
+                if matches!(cause, Cause::Spawn) {
+                    self.last_report = None;
+                    self.done_seen = false;
+                }
                 // A new launch starts clean: no warnings, no retry count.
                 self.warnings.clear();
                 self.prepare_retries = 0;
@@ -498,6 +613,12 @@ impl Worker {
                 generation,
                 mark,
             } => {
+                // A message reaching the worker closes the wake gate,
+                // as a report does: what it does next is a new stop
+                // to wake about, not the one already told.
+                if self.current.as_ref().is_some_and(|g| g.id == generation) {
+                    self.mid_round_woken = None;
+                }
                 if let Some(s) = self.steers.iter_mut().find(|s| s.id == id) {
                     // A delivery to a different generation than the last
                     // one is a hand-over: the new worker has not read or
@@ -565,7 +686,11 @@ impl Worker {
                     }
                 }
             }
-            SupervisorEvent::Parked { generation, .. } => {
+            SupervisorEvent::Parked {
+                generation,
+                stopped_mid,
+                ..
+            } => {
                 if let Some(g) = self.current.as_mut().filter(|g| g.id == generation) {
                     g.in_turn = false;
                 }
@@ -573,7 +698,13 @@ impl Worker {
                     self.parked = Some(Parked {
                         generation,
                         since: at,
+                        stopped_mid,
                     });
+                }
+            }
+            SupervisorEvent::MidRoundWoken { generation } => {
+                if self.current.as_ref().is_some_and(|g| g.id == generation) {
+                    self.mid_round_woken = Some(generation);
                 }
             }
             SupervisorEvent::ResumeCheck { generation, opened } => {
@@ -756,7 +887,9 @@ impl ReadModel for Fleet {
                     // worker had its chance before reporting; without
                     // this, a worker that reported `done` would keep
                     // every old message unanswered for good. A turn
-                    // signal alone does not answer it.
+                    // signal alone does not answer it, and neither
+                    // does naming a pull request: that only reads a
+                    // steer the new generation was delivered to.
                     if matches!(
                         &env.message,
                         WorkerMessage::Report { .. }
@@ -785,6 +918,18 @@ impl ReadModel for Fleet {
                             &env.message,
                             env.file.as_ref(),
                         );
+                    }
+                    if w.current
+                        .as_ref()
+                        .is_some_and(|g| g.id == env.generation && g.exited.is_none())
+                    {
+                        // A report after the coordinator was woken
+                        // closes the wake gate: a second stop in this
+                        // round is woken about again, not parked
+                        // silently on the first wake.
+                        if w.record_report(&env.generation, at, &env.message) {
+                            w.mid_round_woken = None;
+                        }
                     }
                     if let Some(g) = w
                         .current
@@ -865,6 +1010,9 @@ impl ReadModel for Fleet {
                         warnings: Vec::new(),
                         prepare_retries: 0,
                         released: None,
+                        last_report: None,
+                        done_seen: false,
+                        mid_round_woken: None,
                     },
                 );
             }
@@ -1338,6 +1486,7 @@ mod tests {
                 SupervisorEvent::Parked {
                     generation: "g1".into(),
                     idle_secs: 600,
+                    stopped_mid: false,
                 },
             ))
             .await
@@ -1445,6 +1594,484 @@ mod tests {
             .unwrap();
         assert_eq!(worker(&fleet).working_steer(), None);
         assert_eq!(worker(&fleet).unanswered(), None);
+    }
+
+    #[tokio::test]
+    async fn naming_a_pull_request_reads_a_steer_but_does_not_answer_it() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        let events = {
+            let mut evs = assign_and_launch("t1", "g1", 1, sys_ts(100)).to_vec();
+            evs.push(worker_event(
+                3,
+                "t1",
+                "g1",
+                sys_ts(110),
+                WorkerMessage::Done {
+                    summary: "finished".into(),
+                    pull_request: Some("https://github.com/o/r/pull/7".into()),
+                    more_pull_requests: Vec::new(),
+                },
+            ));
+            evs.push(supervisor_event(
+                4,
+                "t1",
+                sys_ts(120),
+                SupervisorEvent::Steer {
+                    id: "s1".into(),
+                    text: "one more thing".into(),
+                },
+            ));
+            evs.push(supervisor_event(
+                5,
+                "t1",
+                sys_ts(120),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ));
+            evs
+        };
+        for ev in &events {
+            fleet.apply(ev).await.unwrap();
+        }
+        // No `busy` signal (harnesses with pane/transcript turn
+        // signals send none): naming the pull request is the
+        // reaction, so the steer is read, not answered.
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g1",
+                sys_ts(121),
+                WorkerMessage::PullRequest {
+                    pull_requests: vec!["https://github.com/o/r/pull/7".into()],
+                    note: "https://github.com/o/r/pull/7".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let worker = |fleet: &Fleet| {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+        };
+        let w = worker(&fleet);
+        let steer = w.steers.iter().find(|s| s.id == "s1").unwrap();
+        assert_eq!(steer.read_at, Some(sys_ts(121)));
+        assert_eq!(steer.answered_at, None);
+        assert_eq!(steer.status(), SteerStatus::Read);
+        // Still in turn and read: working on the steer, so the
+        // merge hold on the unanswered steer stands.
+        assert!(w.working_steer().is_some());
+        assert!(w.unanswered().is_some());
+        // The turn ending answers it and ends the working state.
+        fleet
+            .apply(&worker_event(
+                7,
+                "t1",
+                "g1",
+                sys_ts(130),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let w = worker(&fleet);
+        let steer = w.steers.iter().find(|s| s.id == "s1").unwrap();
+        assert_eq!(steer.answered_at, Some(sys_ts(130)));
+        assert_eq!(steer.status(), SteerStatus::Answered);
+        assert_eq!(w.working_steer(), None);
+        assert_eq!(w.unanswered(), None);
+    }
+
+    #[tokio::test]
+    async fn stopped_mid_needs_a_done_before_a_working_and_a_ended_turn() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let report = |seq: u64, at: u64, state: &str| {
+            worker_event(
+                seq,
+                "t1",
+                "g1",
+                sys_ts(at),
+                WorkerMessage::Report {
+                    pull_requests: Vec::new(),
+                    state: state.into(),
+                    note: format!("{state} note"),
+                    key: None,
+                },
+            )
+        };
+        // A working report with no done before it is not stopped mid.
+        fleet.apply(&report(3, 110, "working")).await.unwrap();
+        assert!(!fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap()
+            .stopped_mid());
+        // Done, then a new turn starts and reports working: not
+        // stopped yet, the turn is still running.
+        fleet
+            .apply(&worker_event(
+                4,
+                "t1",
+                "g1",
+                sys_ts(120),
+                WorkerMessage::Done {
+                    summary: "done".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                5,
+                "t1",
+                "g1",
+                sys_ts(125),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet.apply(&report(6, 130, "working")).await.unwrap();
+        assert!(
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+                .current
+                .unwrap()
+                .in_turn
+        );
+        // Turn ends: stopped in the middle of the new round.
+        fleet
+            .apply(&worker_event(
+                7,
+                "t1",
+                "g1",
+                sys_ts(140),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert!(w.stopped_mid());
+        assert_eq!(w.last_report().unwrap().note, "working note");
+        // A fresh done ends it.
+        fleet
+            .apply(&worker_event(
+                8,
+                "t1",
+                "g1",
+                sys_ts(150),
+                WorkerMessage::Done {
+                    summary: "done again".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap()
+            .stopped_mid());
+    }
+
+    #[tokio::test]
+    async fn a_round_survives_a_wake_and_stopped_mid_again_without_a_done_there() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let w1 = worker_event(
+            3,
+            "t1",
+            "g1",
+            sys_ts(110),
+            WorkerMessage::Done {
+                summary: "done".into(),
+                pull_request: None,
+                more_pull_requests: Vec::new(),
+            },
+        );
+        fleet.apply(&w1).await.unwrap();
+        // Parked, then woken by a review message: new generation, no
+        // done in it. A working report there is still a round after
+        // the earlier done.
+        fleet
+            .apply(&supervisor_event(
+                4,
+                "t1",
+                sys_ts(120),
+                SupervisorEvent::Launched {
+                    generation: "g2".into(),
+                    session: SessionId("s-t1-g2".into()),
+                    backend: "tmux".into(),
+                    cause: Cause::Wake,
+                    dir: PathBuf::from("/tmp/w"),
+                    harness: "codex".into(),
+                    model: None,
+                    effort: None,
+                    agent_session: None,
+                    token_hash: None,
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                5,
+                "t1",
+                "g2",
+                sys_ts(130),
+                WorkerMessage::Report {
+                    pull_requests: Vec::new(),
+                    state: "working".into(),
+                    note: "fixing".into(),
+                    key: None,
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g2",
+                sys_ts(140),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert!(w.stopped_mid(), "round kept over the wake: {w:?}");
+        assert!(w.last_report().is_some_and(|r| r.generation == "g2"));
+        // A relaunch goes on with the same task, worktree and pull
+        // request, so the round survives it too: the merge hold and
+        // the stopped-mid gate are still in place, and the new
+        // generation's turn ending leaves it stopped mid-round.
+        fleet
+            .apply(&supervisor_event(
+                7,
+                "t1",
+                sys_ts(150),
+                SupervisorEvent::Launched {
+                    generation: "g3".into(),
+                    session: SessionId("s-t1-g3".into()),
+                    backend: "tmux".into(),
+                    cause: Cause::Relaunch,
+                    dir: PathBuf::from("/tmp/w"),
+                    harness: "codex".into(),
+                    model: None,
+                    effort: None,
+                    agent_session: None,
+                    token_hash: None,
+                },
+            ))
+            .await
+            .unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert!(
+            w.last_report()
+                .is_some_and(|r| r.state == "working" && r.done_before),
+            "relaunch kept the round: {w:?}"
+        );
+        fleet
+            .apply(&worker_event(
+                8,
+                "t1",
+                "g3",
+                sys_ts(160),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap()
+            .stopped_mid());
+    }
+
+    #[tokio::test]
+    async fn only_a_progress_report_starts_a_new_round_after_done() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        fleet
+            .apply(&worker_event(
+                3,
+                "t1",
+                "g1",
+                sys_ts(110),
+                WorkerMessage::Done {
+                    summary: "done".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        let non_rounds = [
+            WorkerMessage::PullRequest {
+                pull_requests: vec!["https://github.com/o/r/pull/9".into()],
+                note: "https://github.com/o/r/pull/9".into(),
+            },
+            WorkerMessage::Learned {
+                fact: "tests need one thread".into(),
+            },
+            WorkerMessage::Artifact {
+                path: "plan.md".into(),
+                title: Some("Plan".into()),
+                slug: None,
+                kind: None,
+            },
+            WorkerMessage::Ask {
+                key: "default".into(),
+                question: "which one?".into(),
+            },
+        ];
+        let mut seq = 4u64;
+        for m in non_rounds {
+            fleet
+                .apply(&worker_event(seq, "t1", "g1", sys_ts(110 + seq), m))
+                .await
+                .unwrap();
+            seq += 1;
+            let w = fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap();
+            assert!(
+                !w.last_report()
+                    .is_some_and(|r| r.state == "working" && r.done_before),
+                "a non-progress message must not start a round: {w:?}"
+            );
+            assert!(!w.stopped_mid());
+        }
+        // A real progress report still is a round.
+        fleet
+            .apply(&worker_event(
+                seq,
+                "t1",
+                "g1",
+                sys_ts(200),
+                WorkerMessage::Report {
+                    pull_requests: Vec::new(),
+                    state: "working".into(),
+                    note: "fixing".into(),
+                    key: None,
+                },
+            ))
+            .await
+            .unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert!(w
+            .last_report()
+            .is_some_and(|r| r.state == "working" && r.done_before));
+    }
+
+    #[tokio::test]
+    async fn a_report_or_a_delivery_closes_the_mid_round_wake_gate() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        fleet
+            .apply(&supervisor_event(
+                3,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::MidRoundWoken {
+                    generation: "g1".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+                .mid_round_woken
+                .as_deref(),
+            Some("g1")
+        );
+        fleet
+            .apply(&worker_event(
+                4,
+                "t1",
+                "g1",
+                sys_ts(120),
+                WorkerMessage::Report {
+                    pull_requests: Vec::new(),
+                    state: "working".into(),
+                    note: "again".into(),
+                    key: None,
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+                .mid_round_woken,
+            None,
+            "a report closes the gate"
+        );
+        fleet
+            .apply(&supervisor_event(
+                5,
+                "t1",
+                sys_ts(130),
+                SupervisorEvent::MidRoundWoken {
+                    generation: "g1".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&supervisor_event(
+                6,
+                "t1",
+                sys_ts(140),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+                .mid_round_woken,
+            None,
+            "a delivery closes the gate"
+        );
     }
 
     #[tokio::test]
@@ -2063,6 +2690,74 @@ mod tests {
                     summary: "finished".into(),
                     pull_request: None,
                     more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert!(w.steers[0].answered_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_from_a_new_generation_does_not_answer_a_stale_steer() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        for ev in [
+            steer_delivered(3, "s1", sys_ts(110)),
+            supervisor_event(
+                4,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet.apply(&ev).await.unwrap();
+        }
+        // A log from before hand-overs: g2 launches with no delivery.
+        fleet
+            .apply(&launched(5, "g2", Cause::Recover, sys_ts(120)))
+            .await
+            .unwrap();
+        // Naming a pull request is not a report, a done or a
+        // question: it does not answer the stale steer either.
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g2",
+                sys_ts(121),
+                WorkerMessage::PullRequest {
+                    pull_requests: vec!["https://github.com/o/r/pull/7".into()],
+                    note: "https://github.com/o/r/pull/7".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert_eq!(w.steers[0].answered_at, None);
+        assert_eq!(w.steers[0].read_at, None);
+        // A progress report from the current generation does.
+        fleet
+            .apply(&worker_event(
+                7,
+                "t1",
+                "g2",
+                sys_ts(130),
+                WorkerMessage::Report {
+                    pull_requests: Vec::new(),
+                    state: "working".into(),
+                    note: "carrying on".into(),
+                    key: None,
                 },
             ))
             .await

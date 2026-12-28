@@ -26,7 +26,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use quark_coordinator::Coordinator;
 use quark_core::{ProjectId, TaskId};
@@ -121,6 +121,20 @@ impl Plan {
         acts
     }
 
+    /// A wake for `q` did not go through: forget that it was woken,
+    /// so the next sweep tries again instead of waiting out
+    /// [`WAKE_EVERY`] for a wake nobody received.
+    pub fn wake_failed(&self, q: &Quiet) {
+        if let Some(s) = self
+            .seen
+            .lock()
+            .unwrap()
+            .get_mut(&(q.project.clone(), q.task.clone()))
+        {
+            s.woken = None;
+        }
+    }
+
     /// The nudge for `q` found a dialog: wake the coordinator instead,
     /// unless it was woken for this worker recently. Returns whether to.
     pub fn dialog(&self, q: &Quiet, now: Instant) -> bool {
@@ -146,6 +160,79 @@ pub fn nudge_message(idle: Duration) -> String {
          is finished, report done. Otherwise carry on.",
         idle.as_secs() / 60
     )
+}
+
+/// What a stopped-mid worker is told when nudged: it reported
+/// `working` after a `done`, then its turn ended without a report.
+pub fn stopped_mid_nudge_message(idle: Duration) -> String {
+    format!(
+        "{FLEET_CHECK_NUDGE_PREFIX} you reported working after your last done, but your turn \
+         ended and nothing has happened for {} minutes. Carry on, or report what you wait \
+         on (blocked, or ask your question). If your work is finished, report done.",
+        idle.as_secs() / 60
+    )
+}
+
+/// What the coordinator is told about a worker that stopped in the
+/// middle of a new round after its nudge: what it last reported, how
+/// long ago, and whether its worktree has uncommitted changes.
+pub fn stopped_mid_wake_note(
+    q: &Quiet,
+    nudged: Option<Duration>,
+    screen: Option<&str>,
+    uncommitted: Option<bool>,
+) -> String {
+    let mins = |d: Duration| d.as_secs() / 60;
+    let mut note = format!(
+        "this worker stopped in the middle of a new round: it reported `working` after its \
+         last done, then its turn ended, and it has been quiet for {} minutes",
+        mins(q.idle)
+    );
+    if let Some(r) = &q.last_report {
+        note.push_str(&format!(
+            " (its last report, {} minutes ago, said: {})",
+            SystemTime::now()
+                .duration_since(r.at)
+                .map(mins)
+                .unwrap_or_default(),
+            first_line(&r.note)
+        ));
+    }
+    match nudged {
+        Some(ago) => note.push_str(&format!(" after it was nudged {} minutes ago", mins(ago))),
+        None => note.push_str(" on a dialog or menu, so it was not nudged"),
+    }
+    match uncommitted {
+        Some(true) => note.push_str(". Its worktree has uncommitted changes"),
+        Some(false) => note.push_str(". Its worktree has no uncommitted changes"),
+        None => {}
+    }
+    note.push_str(
+        ". It stopped before reporting done, so it is not waiting. Look at it and unblock \
+         it: steer it, relaunch or cancel it, or ask the user.",
+    );
+    if let Some(screen) = screen {
+        let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+        let tail = &lines[lines.len().saturating_sub(SCREEN_LINES)..];
+        if !tail.is_empty() {
+            note.push_str("\nIts screen ends:\n```\n");
+            note.push_str(&tail.join("\n"));
+            note.push_str("\n```");
+        }
+    }
+    note
+}
+
+fn first_line(text: &str) -> String {
+    let line: String = text
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(120)
+        .collect();
+    line
 }
 
 /// What the coordinator is told about a stuck worker.
@@ -180,10 +267,43 @@ pub fn wake_note(q: &Quiet, nudged: Option<Duration>, screen: Option<&str>) -> S
     note
 }
 
+/// Send `note` to the coordinator. Whether it went through: `true`
+/// only when the request was accepted, or when no coordinator runs
+/// at all. With no coordinator there is nobody to tell and no later
+/// sweep will find one, so callers record the wake gate anyway and
+/// let parking proceed after `park_after` instead of leaving the
+/// worker running for ever (logged, so the absence is not silent).
+/// A request error returns `false`: the gate and any throttle stay
+/// unset and the next sweep tries again.
+async fn deliver(
+    coordinator: &Option<Arc<Coordinator>>,
+    q: &Quiet,
+    note: &str,
+    what: &str,
+) -> bool {
+    let Some(c) = coordinator else {
+        tracing::warn!(project = %q.project, task = %q.task, "no coordinator runs to tell about {what}; the wake gate is recorded so the worker is not left running for ever");
+        return true;
+    };
+    match c.request(&q.project, Some(q.task.clone()), note, BY).await {
+        Ok(_) => {
+            tracing::info!(project = %q.project, task = %q.task, "woke the coordinator about {what}");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(project = %q.project, task = %q.task, error = %e, "could not wake the coordinator about {what}");
+            false
+        }
+    }
+}
+
 pub struct FleetCheck {
     supervisor: Arc<Supervisor>,
     coordinator: Option<Arc<Coordinator>>,
     plan: Plan,
+    /// When a stopped-mid worker was woken about a background command
+    /// past the limit, so it is not woken every sweep.
+    background_woken: Mutex<HashMap<(ProjectId, TaskId), Instant>>,
 }
 
 impl FleetCheck {
@@ -192,6 +312,7 @@ impl FleetCheck {
             supervisor,
             coordinator,
             plan: Plan::default(),
+            background_woken: Mutex::default(),
         }
     }
 
@@ -199,14 +320,64 @@ impl FleetCheck {
     pub async fn check(&self) -> Vec<Act> {
         let after = self.supervisor.config().stale_after;
         let now = Instant::now();
-        let acts = self
-            .plan
-            .decide(&self.supervisor.quiet_workers(), after, now);
+        let limit = self.supervisor.config().background_limit;
+        let mut eligible = Vec::new();
+        let mut over_limit = Vec::new();
+        for q in self.supervisor.quiet_workers() {
+            if !q.stopped_mid {
+                eligible.push(q);
+                continue;
+            }
+            match self.supervisor.background_state(&q.project, &q.task).await {
+                // No command, or cannot tell (every agent but
+                // OpenCode, an older relay, a host out of reach): a
+                // nudge does no harm to a worker waiting on a
+                // command, so nudge and wake at the usual times;
+                // parking alone waits until the limit.
+                quark_supervisor::BackgroundState::None
+                | quark_supervisor::BackgroundState::Unknown => eligible.push(q),
+                // A command is provably running: stay quiet until
+                // the limit, then tell the coordinator.
+                quark_supervisor::BackgroundState::Running => {
+                    if q.idle >= limit {
+                        over_limit.push(q);
+                    }
+                }
+            }
+        }
         let mut done = Vec::new();
+        for q in over_limit {
+            if self.background_woken_recently(&q, now) {
+                continue;
+            }
+            // Record only after the wake went through: an error
+            // leaves the gate and the throttle unset, so a later
+            // sweep tries again instead of parking silently.
+            if self.wake_background(&q).await {
+                self.background_woken
+                    .lock()
+                    .unwrap()
+                    .insert((q.project.clone(), q.task.clone()), now);
+                self.supervisor
+                    .record_mid_round_woken(&q.project, &q.task, &q.generation)
+                    .await
+                    .ok();
+                stalled(&q, "background_limit");
+                done.push(Act::Wake {
+                    quiet: q,
+                    nudged: None,
+                });
+            }
+        }
+        let acts = self.plan.decide(&eligible, after, now);
         for act in acts {
             match act {
                 Act::Nudge(q) => {
-                    let message = nudge_message(q.idle);
+                    let message = if q.stopped_mid {
+                        stopped_mid_nudge_message(q.idle)
+                    } else {
+                        nudge_message(q.idle)
+                    };
                     match self.supervisor.nudge(&q.project, &q.task, &message).await {
                         Ok(Nudge::Sent(_)) => {
                             tracing::info!(project = %q.project, task = %q.task, idle_secs = q.idle.as_secs(), "nudged a quiet worker");
@@ -215,12 +386,15 @@ impl FleetCheck {
                         }
                         Ok(Nudge::Dialog(screen)) => {
                             if self.plan.dialog(&q, now) {
-                                stalled(&q, "dialog");
-                                self.wake(&q, None, Some(&screen)).await;
-                                done.push(Act::Wake {
-                                    quiet: q,
-                                    nudged: None,
-                                });
+                                if self.wake(&q, None, Some(&screen)).await {
+                                    stalled(&q, "dialog");
+                                    done.push(Act::Wake {
+                                        quiet: q,
+                                        nudged: None,
+                                    });
+                                } else {
+                                    self.plan.wake_failed(&q);
+                                }
                             }
                         }
                         Err(e) => {
@@ -229,30 +403,91 @@ impl FleetCheck {
                     }
                 }
                 Act::Wake { quiet, nudged } => {
-                    stalled(&quiet, "coordinator_woken");
-                    let screen = self.supervisor.screen(&quiet.project, &quiet.task).await;
-                    self.wake(&quiet, nudged, screen.ok().as_deref()).await;
-                    done.push(Act::Wake { quiet, nudged });
+                    let woken = if quiet.stopped_mid {
+                        let screen = self.supervisor.screen(&quiet.project, &quiet.task).await;
+                        let uncommitted = self
+                            .supervisor
+                            .worktree_uncommitted(&quiet.project, &quiet.task)
+                            .await;
+                        self.wake_stopped_mid(&quiet, nudged, screen.ok().as_deref(), uncommitted)
+                            .await
+                    } else {
+                        let screen = self.supervisor.screen(&quiet.project, &quiet.task).await;
+                        self.wake(&quiet, nudged, screen.ok().as_deref()).await
+                    };
+                    if woken {
+                        stalled(&quiet, "coordinator_woken");
+                        if quiet.stopped_mid {
+                            // Parking waits for this: record the wake
+                            // only now that it went through, so the
+                            // supervisor parks only after it.
+                            self.supervisor
+                                .record_mid_round_woken(
+                                    &quiet.project,
+                                    &quiet.task,
+                                    &quiet.generation,
+                                )
+                                .await
+                                .ok();
+                        }
+                        done.push(Act::Wake { quiet, nudged });
+                    } else {
+                        self.plan.wake_failed(&quiet);
+                    }
                 }
             }
         }
         done
     }
 
-    async fn wake(&self, q: &Quiet, nudged: Option<Duration>, screen: Option<&str>) {
-        let Some(c) = &self.coordinator else {
-            tracing::warn!(project = %q.project, task = %q.task, "a worker is stuck and no coordinator runs to tell");
-            return;
-        };
+    fn background_woken_recently(&self, q: &Quiet, now: Instant) -> bool {
+        self.background_woken
+            .lock()
+            .unwrap()
+            .get(&(q.project.clone(), q.task.clone()))
+            .is_some_and(|at| now.saturating_duration_since(*at) < WAKE_EVERY)
+    }
+
+    /// Whether a wake about a provably running background command
+    /// past the limit went through. Only reached when a command is
+    /// provably running; "cannot tell" is nudged and woken at the
+    /// usual times instead.
+    async fn wake_background(&self, q: &Quiet) -> bool {
+        let note = format!(
+            "this worker reported `working` after its last done, then its turn ended, and \
+             it has been quiet for {} minutes with a background command still running. \
+             Look at it and unblock it: steer it, relaunch or cancel it, or ask the user.",
+            q.idle.as_secs() / 60
+        );
+        deliver(
+            &self.coordinator,
+            q,
+            &note,
+            "a background command past the limit",
+        )
+        .await
+    }
+
+    async fn wake_stopped_mid(
+        &self,
+        q: &Quiet,
+        nudged: Option<Duration>,
+        screen: Option<&str>,
+        uncommitted: Option<bool>,
+    ) -> bool {
+        let note = stopped_mid_wake_note(q, nudged, screen, uncommitted);
+        deliver(
+            &self.coordinator,
+            q,
+            &note,
+            "a worker that stopped before reporting done",
+        )
+        .await
+    }
+
+    async fn wake(&self, q: &Quiet, nudged: Option<Duration>, screen: Option<&str>) -> bool {
         let note = wake_note(q, nudged, screen);
-        match c.request(&q.project, Some(q.task.clone()), &note, BY).await {
-            Ok(_) => {
-                tracing::info!(project = %q.project, task = %q.task, "woke the coordinator about a stuck worker")
-            }
-            Err(e) => {
-                tracing::warn!(project = %q.project, task = %q.task, error = %e, "could not wake the coordinator about a stuck worker")
-            }
-        }
+        deliver(&self.coordinator, q, &note, "a stuck worker").await
     }
 
     /// Check every `every` until the task is aborted.
@@ -290,6 +525,8 @@ mod tests {
             task: TaskId::from(task),
             generation: generation.into(),
             idle: Duration::from_secs(mins * 60),
+            stopped_mid: false,
+            last_report: None,
         }
     }
 
@@ -334,6 +571,17 @@ mod tests {
             kinds(&plan.decide(&[quiet("t", "g", 150)], AFTER, t0 + mins(150))),
             ["wake"]
         );
+    }
+
+    #[test]
+    fn a_stopped_mid_worker_is_nudged_then_the_coordinator_is_woken() {
+        let plan = Plan::default();
+        let t0 = Instant::now();
+        let mut q = quiet("t", "g", 16);
+        q.stopped_mid = true;
+        assert_eq!(kinds(&plan.decide(&[q.clone()], AFTER, t0)), ["nudge"]);
+        assert!(plan.decide(&[q.clone()], AFTER, t0 + mins(5)).is_empty());
+        assert_eq!(kinds(&plan.decide(&[q], AFTER, t0 + mins(20))), ["wake"]);
     }
 
     #[test]
@@ -401,6 +649,130 @@ mod tests {
         assert!(plan.dialog(&q, t0));
         assert!(!plan.dialog(&q, t0 + mins(30)));
         assert!(plan.dialog(&q, t0 + WAKE_EVERY));
+    }
+
+    #[test]
+    fn a_stopped_mid_wake_names_the_last_report_and_uncommitted_work() {
+        let mut q = quiet("t", "g", 20);
+        q.stopped_mid = true;
+        q.last_report = Some(quark_supervisor::LastReport {
+            generation: "g".into(),
+            state: "working".into(),
+            note: "fixing the review comment".into(),
+            at: SystemTime::now() - Duration::from_secs(18 * 60),
+            done_before: true,
+        });
+        let note = stopped_mid_wake_note(&q, Some(mins(10)), None, Some(true));
+        assert!(note.contains("stopped in the middle of a new round"));
+        assert!(note.contains("last report, 18 minutes ago"));
+        assert!(note.contains("fixing the review comment"));
+        assert!(note.contains("uncommitted changes"));
+        assert!(note.contains("not waiting"));
+        assert!(
+            !stopped_mid_wake_note(&q, Some(mins(10)), None, Some(false))
+                .contains("has uncommitted changes.")
+        );
+    }
+
+    #[test]
+    fn a_failed_wake_is_tried_again_on_the_next_sweep() {
+        let plan = Plan::default();
+        let t0 = Instant::now();
+        let q = quiet("t", "g", 16);
+        assert_eq!(
+            kinds(&plan.decide(std::slice::from_ref(&q), AFTER, t0)),
+            ["nudge"]
+        );
+        assert_eq!(
+            kinds(&plan.decide(std::slice::from_ref(&q), AFTER, t0 + mins(20))),
+            ["wake"]
+        );
+        // The request failed: forget the wake, so it is not held
+        // back for WAKE_EVERY by a wake nobody received.
+        plan.wake_failed(&q);
+        assert_eq!(
+            kinds(&plan.decide(std::slice::from_ref(&q), AFTER, t0 + mins(25))),
+            ["wake"]
+        );
+    }
+
+    /// An event log whose appends always fail, so a coordinator's
+    /// `request` errors.
+    #[derive(Clone)]
+    struct FailingEventLog {
+        /// Appends succeed until this is set, so `Coordinator::open`
+        /// (which appends) can run first.
+        fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    #[async_trait::async_trait]
+    impl quark_core::EventLog for FailingEventLog {
+        async fn append(&self, event: quark_core::NewEvent) -> quark_core::Result<quark_core::Seq> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(quark_core::CoreError::Backend("test log is down".into()));
+            }
+            // Delegate to an in-memory log kept beside the flag.
+            static MEM: std::sync::OnceLock<quark_core::fake::MemoryEventLog> =
+                std::sync::OnceLock::new();
+            MEM.get_or_init(quark_core::fake::MemoryEventLog::new)
+                .append(event)
+                .await
+        }
+        async fn read(
+            &self,
+            _after: quark_core::Seq,
+            _limit: usize,
+        ) -> quark_core::Result<Vec<quark_core::Event>> {
+            Ok(Vec::new())
+        }
+        async fn head(&self) -> quark_core::Result<quark_core::Seq> {
+            Ok(quark_core::Seq::ZERO)
+        }
+        async fn subscribe(
+            &self,
+            _after: quark_core::Seq,
+        ) -> quark_core::Result<Box<dyn quark_core::Subscription>> {
+            Ok(Box::new(ClosedSubscription))
+        }
+    }
+
+    struct ClosedSubscription;
+    #[async_trait::async_trait]
+    impl quark_core::Subscription for ClosedSubscription {
+        async fn next(&mut self) -> Option<quark_core::Result<quark_core::Event>> {
+            None
+        }
+    }
+
+    async fn coordinator(log: Arc<dyn quark_core::EventLog>) -> Arc<Coordinator> {
+        Arc::new(
+            Coordinator::open(
+                log,
+                quark_core::HostId::from("h"),
+                quark_coordinator::Config::default(),
+                Arc::new(quark_coordinator::NoBrain),
+                Arc::new(quark_coordinator::NoHands),
+            )
+            .await
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn deliver_reports_whether_the_request_went_through() {
+        let q = quiet("t", "g", 16);
+        // No coordinator: nobody can ever be told, so this counts
+        // as delivered for the gate (parking may proceed).
+        assert!(deliver(&None, &q, "note", "a stuck worker").await);
+        // A coordinator whose log is down: not delivered.
+        let log = FailingEventLog {
+            fail: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let failing = coordinator(Arc::new(log.clone())).await;
+        log.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!deliver(&Some(failing), &q, "note", "a stuck worker").await);
+        // A coordinator that accepts: delivered.
+        let good = coordinator(Arc::new(quark_core::fake::MemoryEventLog::new())).await;
+        assert!(deliver(&Some(good), &q, "note", "a stuck worker").await);
     }
 
     #[test]

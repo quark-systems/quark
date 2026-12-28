@@ -225,7 +225,7 @@ impl TaskFold {
     /// to (if any) follows it in the log.
     fn message(&mut self, m: &WorkerMessage) {
         let note = match m {
-            WorkerMessage::Report { note, .. } => note,
+            WorkerMessage::Report { note, .. } | WorkerMessage::PullRequest { note, .. } => note,
             WorkerMessage::Ask { question, .. } => question,
             WorkerMessage::Done { summary, .. } => summary,
             WorkerMessage::Learned { .. }

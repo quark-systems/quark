@@ -45,7 +45,9 @@ pub fn message_transitions(
             _ => {}
         }
     }
-    if let WorkerMessage::Report { pull_requests, .. } = message {
+    if let WorkerMessage::Report { pull_requests, .. }
+    | WorkerMessage::PullRequest { pull_requests, .. } = message
+    {
         for url in pull_requests {
             if !known.contains(url) && !removed.contains(url) {
                 events.push(TaskEvent::PullRequest { url: url.clone() });
@@ -53,7 +55,7 @@ pub fn message_transitions(
         }
     }
     match message {
-        WorkerMessage::Report { .. } => {}
+        WorkerMessage::Report { .. } | WorkerMessage::PullRequest { .. } => {}
         WorkerMessage::Ask { key, question } => {
             if !open_decisions.contains(key) {
                 if paused {

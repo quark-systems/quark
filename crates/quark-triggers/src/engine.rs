@@ -835,6 +835,7 @@ pub fn occasion(e: &Event) -> Option<(Occasion, String)> {
                     },
                 )),
                 WorkerMessage::Learned { .. }
+                | WorkerMessage::PullRequest { .. }
                 | WorkerMessage::Artifact { .. }
                 | WorkerMessage::Review { .. }
                 | WorkerMessage::Signal { .. }

@@ -78,6 +78,16 @@ pub enum WorkerMessage {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pull_requests: Vec<String>,
     },
+    /// A pull request named while still working (`pr: <link>`, or the
+    /// `pull_request` tool): recorded on the task at once, but not a
+    /// progress report, so it never starts a round. It also only
+    /// marks a steer as read, not answered: the steer still holds a
+    /// merge until a turn ends or the worker reports. Only a real
+    /// progress report (`working`, `blocked`, …) starts a round.
+    PullRequest {
+        pull_requests: Vec<String>,
+        note: String,
+    },
     /// A question. `key` stays the same if the worker asks again.
     Ask { key: String, question: String },
     /// Something worth keeping in Project memory.
@@ -163,7 +173,8 @@ impl WorkerMessage {
     /// then a report's, in order, each once.
     pub fn mentioned_pull_requests(&self) -> Vec<String> {
         match self {
-            WorkerMessage::Report { pull_requests, .. } => {
+            WorkerMessage::Report { pull_requests, .. }
+            | WorkerMessage::PullRequest { pull_requests, .. } => {
                 let mut out: Vec<String> = Vec::new();
                 for pr in pull_requests {
                     if !out.contains(pr) {

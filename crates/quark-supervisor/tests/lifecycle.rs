@@ -2742,6 +2742,74 @@ async fn an_in_review_worker_whose_screen_keeps_changing_is_not_quiet() {
     assert!(quiet[0].idle >= std::time::Duration::from_millis(800));
 }
 
+/// With parking off, a stopped-mid worker's changing screen still
+/// refreshes `active_at`: the fleet check does not nudge it while
+/// its background command prints, and nudges as before once the
+/// screen stands still.
+#[tokio::test]
+async fn a_stopped_mid_worker_whose_screen_keeps_changing_is_not_quiet_with_parking_off() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.stale_after = std::time::Duration::from_millis(800);
+    config.park_after = None;
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor_with(pty.clone(), config).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "resume the review").await.unwrap();
+    eventually("both steers read", async || {
+        let got = received(&env, "t1", &g.id);
+        got.contains(&"ship it".to_string()) && got.contains(&"resume the review".to_string())
+    })
+    .await;
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: quark_core::worker::Transport::Hook,
+            message: quark_core::worker::WorkerMessage::Signal {
+                signal: "turn_end".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    assert!(sup.task(&p, &t).unwrap().1.stopped_mid());
+    // The screen keeps changing for longer than stale_after: the
+    // worker is not quiet, however long the turn has ended.
+    for i in 0..3 {
+        pty.input(&g.session, format!("activity {i}\r").as_bytes())
+            .await
+            .unwrap();
+        eventually("the screen", async || {
+            sup.screen(&p, &t)
+                .await
+                .unwrap()
+                .contains(&format!("activity {i}"))
+        })
+        .await;
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let quiet = sup.quiet_workers();
+        assert_eq!(quiet.len(), 1, "{quiet:?}");
+        assert!(quiet[0].stopped_mid, "{quiet:?}");
+        assert!(
+            quiet[0].idle < std::time::Duration::from_millis(800),
+            "after activity {i}: idle {:?}",
+            quiet[0].idle
+        );
+    }
+    // The screen stands still for longer than stale_after: quiet,
+    // as before, so the fleet check nudges it.
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    let quiet = sup.quiet_workers();
+    assert_eq!(quiet.len(), 1, "{quiet:?}");
+    assert!(quiet[0].idle >= std::time::Duration::from_millis(800));
+}
+
 #[tokio::test]
 async fn a_steer_the_worker_ignores_stays_delivered() {
     let env = Env::new();
@@ -3453,6 +3521,25 @@ impl quark_supervisor::HostPlace for HereAsThere {
             SessionState::Present
         } else {
             SessionState::Absent
+        }))
+    }
+
+    /// The host's background jobs, as marker files: `jobs-old` is a
+    /// relay too old to know the question, `jobs-running` has a
+    /// command still running; otherwise nothing runs.
+    async fn opencode_running_jobs(
+        &self,
+        _session: &str,
+        _since_ms: i64,
+    ) -> quark_core::Result<Option<quark_harness::opencode::BackgroundJobs>> {
+        use quark_harness::opencode::BackgroundJobs;
+        if self.root.join("jobs-old").exists() {
+            return Ok(None);
+        }
+        Ok(Some(if self.root.join("jobs-running").exists() {
+            BackgroundJobs::Running
+        } else {
+            BackgroundJobs::None
         }))
     }
 
@@ -4256,6 +4343,269 @@ async fn a_session_id_worker_is_parked_then_woken_on_the_same_id() {
         })
     })
     .await;
+}
+
+/// A worker in review that reported `working` after its `done`, then
+/// its turn ended, is not parked while a background command of its
+/// generation still runs in OpenCode's database. Once the command is
+/// gone it still waits for the fleet check's wake; only then is it
+/// parked, marked as stopped before reporting done. A `running` row
+/// from before the generation does not count.
+#[tokio::test]
+async fn a_stopped_mid_worker_is_not_parked_while_a_background_command_runs() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    config.background_cache = std::time::Duration::ZERO;
+    let db = env.dir.path().join("opencode.db");
+    config.opencode_db = Some(db.clone());
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "oc".into();
+    req.assignment.effort = None;
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    let session = g.agent_session.clone().unwrap();
+    known.keep(&session);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "resume the review").await.unwrap();
+    eventually("both steers read", async || {
+        let got = received(&env, "t1", &g.id);
+        got.contains(&"ship it".to_string()) && got.contains(&"resume the review".to_string())
+    })
+    .await;
+    // The turn ended without a new report: stopped in the middle.
+    let envelope = quark_core::worker::WorkerEnvelope {
+        task: t.clone(),
+        generation: g.id.clone(),
+        via: quark_core::worker::Transport::Hook,
+        message: quark_core::worker::WorkerMessage::Signal {
+            signal: "turn_end".into(),
+        },
+        file: None,
+    };
+    sup.recorder().receive(envelope).await.unwrap();
+    sup.tick().await.unwrap();
+    let (record, w) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::InReview);
+    assert!(
+        w.stopped_mid(),
+        "last report working after done, turn ended"
+    );
+    assert_eq!(w.parked_since(), None);
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let write_jobs = |rows: &[(&str, i64)]| {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch("DROP TABLE IF EXISTS job; CREATE TABLE job (notification_id TEXT PRIMARY KEY, id TEXT, session_id TEXT, child_session_id TEXT, kind TEXT, title TEXT, status TEXT, output TEXT, error TEXT, recovery TEXT, time_created INTEGER, time_updated INTEGER);").unwrap();
+        for (id, created) in rows {
+            con.execute(
+                "INSERT INTO job VALUES (?1, 'j', ?2, NULL, 'shell', 't', 'running', NULL, NULL, NULL, ?3, ?3)",
+                rusqlite::params![id, session, created],
+            )
+            .unwrap();
+        }
+    };
+    // A leftover row from before this generation proves nothing.
+    write_jobs(&[("old", 1)]);
+    assert_eq!(
+        sup.background_state(&p, &t).await,
+        quark_supervisor::BackgroundState::None
+    );
+    // This generation's command still runs: never parked.
+    write_jobs(&[("live", now_ms)]);
+    for _ in 0..3 {
+        assert_eq!(sup.tick().await.unwrap().parked, 0);
+    }
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_none());
+    // The command ends: still not parked until the fleet check woke.
+    write_jobs(&[]);
+    for _ in 0..3 {
+        assert_eq!(sup.tick().await.unwrap().parked, 0);
+    }
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_none());
+    // The fleet check's wake opens the gate.
+    sup.record_mid_round_woken(&p, &t, &g.id).await.unwrap();
+    eventually("parked after the wake", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    let parked = sup.task(&p, &t).unwrap().1.parked.clone().unwrap();
+    assert!(parked.stopped_mid, "parked for stopping, not waiting");
+}
+
+/// On a worker host, a background command the relay reports keeps a
+/// stopped-mid worker from parking; an older relay cannot tell, and
+/// with no command the fleet wake opens the gate.
+#[tokio::test]
+async fn a_stopped_mid_worker_on_a_host_waits_for_its_background_command() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::from_secs(2));
+    config.background_cache = std::time::Duration::ZERO;
+    config.background_limit = std::time::Duration::from_millis(200);
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+            reads: Arc::default(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "oc".into();
+    req.assignment.effort = None;
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    let session = g.agent_session.clone().unwrap();
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("opencode-sessions"), format!("{session}\n")).unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "resume the review").await.unwrap();
+    eventually("both steers read", async || {
+        let got: Vec<String> = std::fs::read_to_string(g.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        got.contains(&"ship it".to_string()) && got.contains(&"resume the review".to_string())
+    })
+    .await;
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: quark_core::worker::Transport::Hook,
+            message: quark_core::worker::WorkerMessage::Signal {
+                signal: "turn_end".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    assert!(sup.task(&p, &t).unwrap().1.stopped_mid());
+    // Older relay: cannot tell, never "nothing runs".
+    std::fs::write(there.join("jobs-old"), "").unwrap();
+    assert_eq!(
+        sup.background_state(&p, &t).await,
+        quark_supervisor::BackgroundState::Unknown
+    );
+    assert_eq!(sup.tick().await.unwrap().parked, 0);
+    std::fs::remove_file(there.join("jobs-old")).unwrap();
+    // A command is running: not parked, even after the wake gate.
+    std::fs::write(there.join("jobs-running"), "").unwrap();
+    assert_eq!(
+        sup.background_state(&p, &t).await,
+        quark_supervisor::BackgroundState::Running
+    );
+    sup.record_mid_round_woken(&p, &t, &g.id).await.unwrap();
+    // Past the limit but not past limit + park_after: still held.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(sup.tick().await.unwrap().parked, 0);
+    // No command: once the idle time is over, the gate opens parking.
+    std::fs::remove_file(there.join("jobs-running")).unwrap();
+    assert_eq!(
+        sup.background_state(&p, &t).await,
+        quark_supervisor::BackgroundState::None
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(sup.tick().await.unwrap().parked, 1);
+    assert!(
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .parked
+            .clone()
+            .unwrap()
+            .stopped_mid
+    );
+}
+
+/// A second stop in the same round is woken about again: a report
+/// after the first wake closes the gate, so parking waits for a
+/// second wake instead of going ahead on the first.
+#[tokio::test]
+async fn a_second_stop_in_the_same_round_is_not_parked_on_the_first_wake() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    config.background_limit = std::time::Duration::ZERO;
+    config.background_cache = std::time::Duration::ZERO;
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(Logged));
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "resume the review").await.unwrap();
+    eventually("both steers read", async || {
+        let got = received(&env, "t1", &g.id);
+        got.contains(&"ship it".to_string()) && got.contains(&"resume the review".to_string())
+    })
+    .await;
+    let signal = |message: quark_core::worker::WorkerMessage| {
+        let sup = &sup;
+        let t = t.clone();
+        let g = g.clone();
+        async move {
+            sup.recorder()
+                .receive(quark_core::worker::WorkerEnvelope {
+                    task: t,
+                    generation: g.id,
+                    via: quark_core::worker::Transport::Hook,
+                    message,
+                    file: None,
+                })
+                .await
+                .unwrap();
+        }
+    };
+    signal(quark_core::worker::WorkerMessage::Signal {
+        signal: "turn_end".into(),
+    })
+    .await;
+    sup.tick().await.unwrap();
+    assert!(sup.task(&p, &t).unwrap().1.stopped_mid());
+    sup.record_mid_round_woken(&p, &t, &g.id).await.unwrap();
+    // Stops again: reports working, turn ends. The first wake no
+    // longer covers it.
+    signal(quark_core::worker::WorkerMessage::Report {
+        pull_requests: Vec::new(),
+        state: "working".into(),
+        note: "again".into(),
+        key: None,
+    })
+    .await;
+    signal(quark_core::worker::WorkerMessage::Signal {
+        signal: "turn_end".into(),
+    })
+    .await;
+    sup.tick().await.unwrap();
+    assert!(sup.task(&p, &t).unwrap().1.stopped_mid());
+    assert_eq!(sup.tick().await.unwrap().parked, 0);
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_none());
+    sup.record_mid_round_woken(&p, &t, &g.id).await.unwrap();
+    assert_eq!(sup.tick().await.unwrap().parked, 1);
+    assert!(
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .parked
+            .clone()
+            .unwrap()
+            .stopped_mid
+    );
 }
 
 /// Waking a parked worker whose session check cannot tell waits and

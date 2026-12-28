@@ -184,6 +184,10 @@ fn engine_error(e: CoreError) -> EngineError {
 /// waited, and what starts it again.
 pub const PARKED_NOTE: &str =
     "Parked while it waits. A message, failed checks or an answer wakes it.";
+/// What a worker parked after stopping before reporting done says:
+/// it did not wait, it stopped mid-round and the coordinator was told.
+pub const PARKED_STOPPED_MID_NOTE: &str =
+    "Parked after it stopped before reporting done. A message wakes it.";
 
 /// Native tasks have no scout kind yet: all but the review loop's deliver a
 /// change.
@@ -217,7 +221,15 @@ fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>)
         state_note: worker
             .health()
             .map(|u| u.reason.clone())
-            .or_else(|| worker.parked_since().map(|_| PARKED_NOTE.to_string()))
+            .or_else(|| {
+                worker.parked.as_ref().map(|p| {
+                    if p.stopped_mid {
+                        PARKED_STOPPED_MID_NOTE.to_string()
+                    } else {
+                        PARKED_NOTE.to_string()
+                    }
+                })
+            })
             .or_else(|| working.map(|_| "Working on a new message.".to_string()))
             .or_else(|| last.map(|e| e.note.clone()).filter(|n| !n.is_empty())),
         state_source: Some(SOURCE.to_string()),
@@ -416,6 +428,19 @@ impl EngineAdapter for NativeEngine {
         };
         let state = self.supervisor.task_state(&project, &wanted);
         Ok(can_answer(state, w.is_released()))
+    }
+
+    async fn worker_working_after_done(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+    ) -> Result<bool, EngineError> {
+        self.catch_up().await?;
+        let Some(w) = self.supervisor.fleet().get(&project(ws), &task_id(task)?) else {
+            return Ok(false);
+        };
+        Ok(w.last_report()
+            .is_some_and(|r| r.state == "working" && r.done_before))
     }
 
     async fn messages(
@@ -1205,6 +1230,7 @@ pub fn status_entry(message: &WorkerMessage) -> Option<StatusEntry> {
         WorkerMessage::Report {
             state, note, key, ..
         } => (state.clone(), key.clone(), note.clone()),
+        WorkerMessage::PullRequest { note, .. } => ("pr".into(), None, note.clone()),
         WorkerMessage::Ask { key, question } => {
             ("needs-decision".into(), Some(key.clone()), question.clone())
         }

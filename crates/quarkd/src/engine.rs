@@ -479,6 +479,20 @@ pub trait EngineAdapter: Send + Sync {
         Ok(true)
     }
 
+    /// Whether the task's worker's newest report is `working` after a
+    /// `done` since its last spawn: a new round it started but has
+    /// not reported done on again (kept across wakes and relaunches).
+    /// A merge must wait for that round, even though `working` marked
+    /// the steering message that started it as answered. `Ok(false)`
+    /// for engines that do not track reports.
+    async fn worker_working_after_done(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+    ) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+
     /// The steering messages sent to a task's worker, oldest first, with
     /// whether the worker acknowledged each. Empty when the engine does not
     /// track them.
@@ -1354,6 +1368,9 @@ pub struct StubEngine {
     steers: Mutex<HashMap<String, Vec<TaskMessage>>>,
     /// Engine task ids whose worker cannot answer a steering message.
     cannot_answer: Mutex<HashSet<String>>,
+    /// Engine task ids whose worker's newest report is `working`
+    /// after a `done`.
+    working_after_done: Mutex<HashSet<String>>,
     /// Local work past the head, per engine task id.
     local_work: Mutex<HashMap<String, LocalWork>>,
     /// Local work by `(engine task id, head sha)`, for follow-ups.
@@ -1397,6 +1414,17 @@ impl StubEngine {
             cannot.remove(task_id);
         } else {
             cannot.insert(task_id.into());
+        }
+    }
+
+    /// Whether `task_id`'s worker's newest report is `working`
+    /// after a `done`.
+    pub fn set_worker_working_after_done(&self, task_id: &str, working: bool) {
+        let mut set = self.working_after_done.lock().unwrap();
+        if working {
+            set.insert(task_id.into());
+        } else {
+            set.remove(task_id);
         }
     }
 
@@ -2085,6 +2113,14 @@ impl EngineAdapter for StubEngine {
         task_id: &str,
     ) -> Result<bool, EngineError> {
         Ok(!self.cannot_answer.lock().unwrap().contains(task_id))
+    }
+
+    async fn worker_working_after_done(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+    ) -> Result<bool, EngineError> {
+        Ok(self.working_after_done.lock().unwrap().contains(task_id))
     }
 
     async fn messages(

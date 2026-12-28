@@ -42,6 +42,21 @@ use quarkd::sessions::{pty, Sessions};
 use quarkd::store::{Store, TranscriptSource};
 use quarkd::switch::Switches;
 
+/// Every worktree has a conversation, so a worker parks and resumes.
+struct Logged;
+
+impl quark_supervisor::Conversations for Logged {
+    fn exists(
+        &self,
+        _: &quark_core::harness::HarnessManifest,
+        _: &std::path::Path,
+        _: &std::collections::BTreeMap<String, String>,
+        _: Option<std::time::SystemTime>,
+    ) -> bool {
+        true
+    }
+}
+
 fn ws(env: &Env) -> WorkspaceRef {
     WorkspaceRef {
         project_id: "p".into(),
@@ -2065,6 +2080,431 @@ async fn a_nudged_in_review_worker_that_carries_on_is_not_reported() {
     assert!(check.check().await.is_empty());
 }
 
+/// The whole stopped-mid chain through a real supervisor and a real
+/// fleet check, restarting quarkd between the nudge and the wake and
+/// again between the wake and the parking: stopped, nudged, turn
+/// ended again without a report, coordinator woken, parked with the
+/// stopped-mid note.
+#[tokio::test]
+async fn a_stopped_mid_worker_is_nudged_woken_and_parked_across_restarts() {
+    use quark_core::worker::Transport;
+    use quark_core::{WorkerMessage, WorkerProtocol};
+    use quarkd::fleet_check::{Act, FleetCheck};
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let mut config = env.config();
+    config.stale_after = std::time::Duration::from_millis(800);
+    config.park_after = Some(std::time::Duration::from_secs(2));
+    config.background_limit = std::time::Duration::from_millis(1200);
+    config.background_cache = std::time::Duration::ZERO;
+    let sup = Arc::new(
+        env.supervisor_with(pty.clone(), config.clone())
+            .await
+            .with_conversations(Arc::new(Logged)),
+    );
+    let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    let turn_end = |sup: &Arc<quark_supervisor::Supervisor>| {
+        let sup = sup.clone();
+        let t = t.clone();
+        let g = g.clone();
+        async move {
+            sup.recorder()
+                .receive(quark_core::worker::WorkerEnvelope {
+                    task: t,
+                    generation: g.id,
+                    via: Transport::Hook,
+                    message: WorkerMessage::Signal {
+                        signal: "turn_end".into(),
+                    },
+                    file: None,
+                })
+                .await
+                .unwrap();
+        }
+    };
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.steer(&p, &t, "resume the review").await.unwrap();
+    eventually("the steer", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id).contains(&"resume the review".to_string())
+    })
+    .await;
+    turn_end(&sup).await;
+    sup.tick().await.unwrap();
+    assert!(sup.task(&p, &t).unwrap().1.stopped_mid());
+    let check = FleetCheck::new(sup.clone(), None);
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    let acts = check.check().await;
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Act::Nudge(_)), "{acts:?}");
+    // Restart between nudge and wake: the watch is rebuilt, the
+    // fleet check's memory is fresh, but the round survives.
+    drop(sup);
+    drop(check);
+    let sup = Arc::new(
+        env.supervisor_with(pty.clone(), config.clone())
+            .await
+            .with_conversations(Arc::new(Logged)),
+    );
+    assert_eq!(sup.recover().await.unwrap(), 0);
+    sup.tick().await.unwrap();
+    turn_end(&sup).await;
+    sup.tick().await.unwrap();
+    assert!(sup.task(&p, &t).unwrap().1.stopped_mid());
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    let check = FleetCheck::new(sup.clone(), None);
+    // Fresh fleet-check memory after the restart: one more nudge,
+    // then the wake on the next pass.
+    let acts = check.check().await;
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Act::Nudge(_)), "{acts:?}");
+    turn_end(&sup).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    // The tick above recorded the nudge on screen; wait a fresh
+    // stale_after before the wake is due.
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    let acts = check.check().await;
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Act::Wake { .. }), "{acts:?}");
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.mid_round_woken.as_deref(),
+        Some(g.id.as_str())
+    );
+    // Restart between wake and parking: the gate is in the log.
+    drop(sup);
+    drop(check);
+    let sup = Arc::new(
+        env.supervisor_with(pty.clone(), config)
+            .await
+            .with_conversations(Arc::new(Logged)),
+    );
+    assert_eq!(sup.recover().await.unwrap(), 0);
+    sup.tick().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    sup.tick().await.unwrap();
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
+    let parked = sup.task(&p, &t).unwrap().1.parked.clone().unwrap();
+    assert!(parked.stopped_mid, "parked for stopping, not waiting");
+}
+
+/// A stopped-mid worker's round is still unfinished while it is
+/// parked, so the merge hold stays until the next `done` — tested
+/// through the native engine on real events, not the stub.
+#[tokio::test]
+async fn a_parked_stopped_mid_worker_still_holds_the_merge_until_done() {
+    use quark_core::worker::Transport;
+    use quark_core::{WorkerMessage, WorkerProtocol};
+    use quarkd::engine::EngineAdapter;
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::from_secs(2));
+    config.background_limit = std::time::Duration::ZERO;
+    config.background_cache = std::time::Duration::ZERO;
+    let sup = Arc::new(
+        env.supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await
+            .with_conversations(Arc::new(Logged)),
+    );
+    let engine = NativeEngine::new(env.log(), sup.clone());
+    let ws = ws(&env);
+    let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.steer(&p, &t, "resume the review").await.unwrap();
+    eventually("the steer", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id).contains(&"resume the review".to_string())
+    })
+    .await;
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "turn_end".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    assert!(engine.worker_working_after_done(&ws, "t1").await.unwrap());
+    // Parked: still held, and still answerable.
+    sup.record_mid_round_woken(&p, &t, &g.id).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    sup.tick().await.unwrap();
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
+    assert!(engine.worker_working_after_done(&ws, "t1").await.unwrap());
+    assert!(engine.worker_can_answer(&ws, "t1").await.unwrap());
+    // Woken by a message (new generation, round kept): held.
+    sup.steer(&p, &t, "carry on").await.unwrap();
+    eventually("woken", async || {
+        sup.task(&p, &t).unwrap().1.parked_since().is_none()
+    })
+    .await;
+    assert!(engine.worker_working_after_done(&ws, "t1").await.unwrap());
+    // The next done frees it.
+    let new_gen = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: new_gen.id,
+            via: Transport::Hook,
+            message: WorkerMessage::Done {
+                summary: "done again".into(),
+                pull_request: None,
+                more_pull_requests: Vec::new(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    assert!(!engine.worker_working_after_done(&ws, "t1").await.unwrap());
+}
+
+/// A relaunch goes on with the same task, worktree and pull request,
+/// so a round in progress survives it: `done`, `working`, relaunch,
+/// and the merge is still held until a `done` from the new worker.
+#[tokio::test]
+async fn a_relaunch_keeps_the_merge_held_until_the_new_worker_reports_done() {
+    use quark_core::worker::Transport;
+    use quark_core::{WorkerMessage, WorkerProtocol};
+    use quarkd::engine::EngineAdapter;
+    let env = Env::new();
+    let sup = Arc::new(
+        env.supervisor_with(Arc::new(PtySupervisor::new()), env.config())
+            .await
+            .with_conversations(Arc::new(Logged)),
+    );
+    let engine = NativeEngine::new(env.log(), sup.clone());
+    let ws = ws(&env);
+    let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.steer(&p, &t, "resume the review").await.unwrap();
+    eventually("the steer", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id).contains(&"resume the review".to_string())
+    })
+    .await;
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "turn_end".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    assert!(engine.worker_working_after_done(&ws, "t1").await.unwrap());
+    sup.relaunch(&p, &t, quark_supervisor::Relaunch::default())
+        .await
+        .unwrap();
+    eventually("relaunched", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|c| c.id != g.id)
+    })
+    .await;
+    assert!(
+        engine.worker_working_after_done(&ws, "t1").await.unwrap(),
+        "a relaunch must not forget the round"
+    );
+    let new_gen = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: new_gen.id,
+            via: Transport::Hook,
+            message: WorkerMessage::Done {
+                summary: "done again".into(),
+                pull_request: None,
+                more_pull_requests: Vec::new(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    assert!(!engine.worker_working_after_done(&ws, "t1").await.unwrap());
+}
+
+/// A relaunch hands an unanswered steer to the new worker (fresh
+/// delivery, read/answered reset) while the round survives: a
+/// `working` from the new worker still holds the merge until its
+/// `done`.
+#[tokio::test]
+async fn a_relaunch_hands_over_the_steer_and_keeps_the_round_until_done() {
+    use quark_core::worker::Transport;
+    use quark_core::{WorkerMessage, WorkerProtocol};
+    use quark_systems::TaskMessageStatus;
+    use quarkd::engine::EngineAdapter;
+    let env = Env::new();
+    let sup = Arc::new(
+        env.supervisor_with(Arc::new(PtySupervisor::new()), env.config())
+            .await
+            .with_conversations(Arc::new(Logged)),
+    );
+    let engine = NativeEngine::new(env.log(), sup.clone());
+    let ws = ws(&env);
+    let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.steer(&p, &t, "look at the cart again").await.unwrap();
+    eventually("the steer", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id).contains(&"look at the cart again".to_string())
+    })
+    .await;
+    sup.relaunch(&p, &t, quark_supervisor::Relaunch::default())
+        .await
+        .unwrap();
+    eventually("relaunched", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|c| c.id != g.id)
+    })
+    .await;
+    // Handed over: delivered to the new generation, unanswered.
+    let messages = engine.messages(&ws, "t1").await.unwrap();
+    let resume = messages
+        .iter()
+        .find(|m| m.text == "look at the cart again")
+        .unwrap();
+    assert_eq!(resume.status, TaskMessageStatus::Delivered);
+    let new_gen = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: new_gen.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Report {
+                pull_requests: Vec::new(),
+                state: "working".into(),
+                note: "fixing".into(),
+                key: None,
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    // The report answers the handed-over steer, but the round
+    // (working after the done) still holds the merge.
+    let messages = engine.messages(&ws, "t1").await.unwrap();
+    let resume = messages
+        .iter()
+        .find(|m| m.text == "look at the cart again")
+        .unwrap();
+    assert_eq!(resume.status, TaskMessageStatus::Answered);
+    assert!(engine.worker_working_after_done(&ws, "t1").await.unwrap());
+    // The new worker's done ends the round and frees the merge.
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: new_gen.id,
+            via: Transport::Hook,
+            message: WorkerMessage::Done {
+                summary: "done again".into(),
+                pull_request: None,
+                more_pull_requests: Vec::new(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    assert!(!engine.worker_working_after_done(&ws, "t1").await.unwrap());
+}
+
+/// Once the task is cancelled, a stopped-mid worker cannot answer,
+/// so the round no longer holds a merge by itself (the merge hold
+/// puts it in `unanswerable`, as for unanswered messages).
+#[tokio::test]
+async fn a_cancelled_stopped_mid_worker_cannot_answer() {
+    use quark_core::worker::Transport;
+    use quark_core::{WorkerMessage, WorkerProtocol};
+    use quarkd::engine::EngineAdapter;
+    use quarkd::engine::TaskControl;
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let engine = NativeEngine::new(env.log(), sup.clone());
+    let ws = ws(&env);
+    let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.steer(&p, &t, "resume the review").await.unwrap();
+    eventually("the steer", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id).contains(&"resume the review".to_string())
+    })
+    .await;
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "turn_end".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    assert!(engine.worker_working_after_done(&ws, "t1").await.unwrap());
+    assert!(engine.worker_can_answer(&ws, "t1").await.unwrap());
+    engine
+        .control(&ws, "t1", &TaskControl::Cancel)
+        .await
+        .unwrap();
+    assert!(!engine.worker_can_answer(&ws, "t1").await.unwrap());
+}
+
 #[tokio::test]
 async fn an_in_review_worker_on_a_steer_says_it_is_working_on_a_new_message() {
     use quark_core::worker::{Transport, WorkerEnvelope};
@@ -2135,6 +2575,78 @@ async fn an_in_review_worker_on_a_steer_says_it_is_working_on_a_new_message() {
     assert_eq!(t.unanswered_since, None);
     let messages = engine.messages(&ws, "t1").await.unwrap();
     assert_eq!(messages.last().unwrap().status, TaskMessageStatus::Answered);
+}
+
+/// Naming a pull request after a steer is read, not answered: the
+/// unanswered steer still holds a merge (and starts no round), until
+/// the worker reports done.
+#[tokio::test]
+async fn naming_a_pull_request_after_a_steer_still_holds_the_merge() {
+    use quark_core::worker::{Transport, WorkerEnvelope};
+    use quark_core::WorkerProtocol;
+    use quark_systems::TaskMessageStatus;
+    use quarkd::engine::EngineAdapter;
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let engine = NativeEngine::new(env.log(), sup.clone());
+    let ws = ws(&env);
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+
+    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    eventually("review", async || {
+        state(&engine, &ws, "t1").await == TaskState::InReview
+    })
+    .await;
+    engine
+        .send_message(&ws, "t1", "fix the review comment")
+        .await
+        .unwrap();
+    eventually("the steer", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "fix the review comment")
+    })
+    .await;
+    // The worker names its pull request while still working on it.
+    sup.recorder()
+        .receive(WorkerEnvelope {
+            task: TaskId::from("t1"),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: quark_core::WorkerMessage::PullRequest {
+                pull_requests: vec!["https://github.com/o/r/pull/7".into()],
+                note: "https://github.com/o/r/pull/7".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    let messages = engine.messages(&ws, "t1").await.unwrap();
+    assert_eq!(messages.last().unwrap().status, TaskMessageStatus::Read);
+    // No round was started, but the steer is unanswered, so the
+    // merge hold on unanswered messages still stands.
+    assert!(!engine.worker_working_after_done(&ws, "t1").await.unwrap());
+    assert!(engine.worker_can_answer(&ws, "t1").await.unwrap());
+    // Reporting done answers the steer and frees the merge.
+    sup.recorder()
+        .receive(WorkerEnvelope {
+            task: TaskId::from("t1"),
+            generation: g.id,
+            via: Transport::Hook,
+            message: quark_core::WorkerMessage::Done {
+                summary: "fixed".into(),
+                pull_request: Some("https://github.com/o/r/pull/7".into()),
+                more_pull_requests: Vec::new(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    let messages = engine.messages(&ws, "t1").await.unwrap();
+    assert_eq!(messages.last().unwrap().status, TaskMessageStatus::Answered);
+    assert!(!engine.worker_working_after_done(&ws, "t1").await.unwrap());
 }
 
 /// A number in a message is looked up on the forge (quark#687): one from the
