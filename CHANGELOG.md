@@ -6,12 +6,7 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
-## Unreleased
-
-### Changed
-
-- The desktop app and its build tools are on newer versions of the libraries they already use, with no change to how Quark works.
-- Updated the main Rust dependencies to newer versions that had been out for at least a week, keeping the same set as Dependabot's grouped update but holding back two packages that were too new. The minimum Rust version needed is now 1.89.
+## 0.5.0-beta.5
 
 ### Added
 
@@ -20,12 +15,17 @@ page lists every merged pull request.
 - On a Quark Cluster, worker hosts can keep their files on disks of their own (`worker_host_disk_gib`), so clones, builds and
   conversations outlive a crash. A host from before is replaced once it is idle with nothing on it that is only there.
 
+### Changed
+
+- The desktop app and its build tools are on newer versions of the libraries they already use, with no change to how Quark works.
+- Updated the main Rust dependencies to newer versions that had been out for at least a week, keeping the same set as Dependabot's grouped update but holding back two packages that were too new. The minimum Rust version needed is now 1.89.
+
 ### Fixed
 
+- A Codex coordinator's conversation no longer follows one-off Codex runs that Quark starts itself, such as the memory curator's. Their instructions, tool output and JSON showed up in the transcript, and the coordinator's own replies stopped appearing. An affected conversation repairs itself the first time this version reads it; the replies it had missed are added at the end, so one can sit below a later message.
 - When the terminal's code fails to load once, Quark now tries again by itself in browsers built on WebKit too, instead of waiting for you to press Retry. This was checked in WebKit on Linux, not in Safari itself.
 - HTML comments in Markdown are recognised more simply; text between two comments now shows.
 - quarkd no longer bundles the `rsa` crate: sign-in tokens are now checked with AWS-LC, a C library quarkd now compiles for itself (it previously used the `ring` library for its encrypted connections). The accepted token types are unchanged, but sign-in tokens signed with RSA keys smaller than 2048 bits, or larger than 8192 bits, are no longer accepted.
-- A merge cooldown no longer holds on a resolved review thread past the first page of threads, reads thread resolution from the pull request's own host, keeps the stored reactions when a reactions read cannot be parsed, and does not re-read every comment list on each refresh after a failed reactions read.
 - A pull request that merged while its worker host cannot be reached is reported to the coordinator once instead of about every pass, also when its task was cancelled, and its task finishes. If the host comes back with commits that were never pushed, its worktree is kept.
 - quarkd no longer logs "reading status file … No such file" every few seconds for each worker on a connected worker host that never wrote a status file.
 - Workers start again on a worker host that is still on an older release than the rest of the runtime, as when its upgrade failed. Every start there failed with "unknown field `fatal_patterns`". OpenCode workers still need the host upgraded.
@@ -34,9 +34,9 @@ page lists every merged pull request.
 - A pull request waiting on automatic merge now says GitHub is limiting requests even when that limit stopped its last read.
 - An OpenCode worker on a worker host whose configuration variables clash now says to fix them on that host.
 - A worker's report after its status file is cut short counts again instead of being ignored.
-
 - A finished, cancelled or relaunched OpenCode worker no longer starts working again when someone opens OpenCode on the host: Quark now settles the worker's session, so OpenCode does not resume it on its own. This covers built-in providers too, by switching the settle run to a dummy provider and back.
 - The same settling now happens for OpenCode workers on a separate worker host: its relay settles the session in that host's own OpenCode database, so opening OpenCode there no longer resumes finished workers. Quark tries again when a host is offline. A host with an older relay is left as it was until its relay is updated.
+- On EKS, `eks.py deploy` refuses a commit that would replace Substrate's workers under running worker hosts, and points to `eks.py up`, which upgrades Substrate in order.
 
 ## 0.5.0-beta.4
 
