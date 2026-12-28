@@ -627,7 +627,7 @@ async fn deleting_a_project_through_the_route_records_one_row_per_secret() {
         204
     );
     let rows = store.audit_log_rows_for_tests().unwrap();
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 5);
     assert_eq!(
         rows.iter()
             .map(|r| (r.kind.as_str(), r.action.as_str()))
@@ -636,6 +636,7 @@ async fn deleting_a_project_through_the_route_records_one_row_per_secret() {
             ("project_secret", "secret.create"),
             ("project_credential", "credential.create"),
             ("project_secret", "secret.delete"),
+            ("project", "project.delete"),
             ("project_credential", "credential.delete"),
         ]
     );
@@ -1156,6 +1157,11 @@ async fn a_refused_project_deletion_records_delete_failed() {
                 store.audit_log_rows_for_tests().unwrap()[0]
                     .target_id
                     .clone(),
+            ),
+            (
+                "project".into(),
+                "project.delete".into(),
+                project.id.clone()
             ),
             (
                 "project_credential".into(),
@@ -1739,12 +1745,16 @@ async fn deleting_a_project_with_no_cloud_drops_an_edge_secret() {
     assert!(store.get_project(&project.id).is_err());
     assert!(store.project_secrets(&project.id).unwrap().is_empty());
     let rows = store.audit_log_rows_for_tests().unwrap();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].kind, "project_secret");
     assert_eq!(rows[0].action, "secret.delete");
     assert_eq!(rows[0].result, "failed");
     assert_eq!(rows[0].target_id, "sec_edge001");
     assert_eq!(rows[0].project_id.as_deref(), Some(project.id.as_str()));
+    assert_eq!(rows[1].kind, "project");
+    assert_eq!(rows[1].action, "project.delete");
+    assert_eq!(rows[1].result, "done");
+    assert_eq!(rows[1].target_id, project.id);
     assert!(!format!("{rows:?}").contains("FAKE-VALUE-9f3"));
 }
 
@@ -1802,12 +1812,16 @@ async fn deleting_a_project_keeps_value_mode_behaviour_without_a_cloud() {
         quark_supervisor::Lookup::Absent
     ));
     let rows = store.audit_log_rows_for_tests().unwrap();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].kind, "project_secret");
     assert_eq!(rows[0].action, "secret.delete");
     assert_eq!(rows[0].result, "done");
     assert_eq!(rows[0].target_id, "sec_value001");
     assert_eq!(rows[0].project_id.as_deref(), Some(project.id.as_str()));
+    assert_eq!(rows[1].kind, "project");
+    assert_eq!(rows[1].action, "project.delete");
+    assert_eq!(rows[1].result, "done");
+    assert_eq!(rows[1].target_id, project.id);
     assert!(!format!("{rows:?}").contains("FAKE-VALUE-9f3"));
 }
 #[test]
@@ -1914,8 +1928,9 @@ async fn deleting_an_owned_project_without_a_person_names_the_owner() {
         204
     );
     let rows = store.audit_log_rows_for_tests().unwrap();
-    // The owner.change from setting the owner, plus create and delete.
-    assert_eq!(rows.len(), 3);
+    // The owner.change from setting the owner, plus create, secret
+    // delete and the Project deletion itself.
+    assert_eq!(rows.len(), 4);
     for row in rows.iter().filter(|r| r.action != "owner.change") {
         assert_eq!(row.accountable_source, "owner");
         assert_eq!(row.accountable_subject.as_deref(), Some("usr_owner"));

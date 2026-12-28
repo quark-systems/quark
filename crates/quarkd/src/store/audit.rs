@@ -59,9 +59,10 @@ impl AuditPerson {
     }
 }
 
-/// Who a target was tied to, for the `owner.change` before/after
-/// columns: issuer, subject and proof only, no name or email. An
-/// empty issuer or proof becomes null, never a guess.
+/// Who a target was tied to, for the `owner.change` and
+/// `project.delete` before/after columns: issuer, subject and proof
+/// only, no name or email. An empty issuer or proof becomes null,
+/// never a guess.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TiePerson {
     pub issuer: Option<String>,
@@ -196,9 +197,11 @@ pub struct AuditEntry {
     pub actor_device_id: Option<String>,
     pub actor_id: Option<String>,
     pub accountable: Option<Accountable>,
-    /// For `owner.change` only: who the target was tied to before and
-    /// after (each `None` when there was no such owner). Null for
-    /// every other action.
+    /// For `owner.change` and `project.delete`: who the target was
+    /// tied to before and after (each `None` when there was no such
+    /// owner). `project.delete` sets only the before side: the owner
+    /// the Project had, with the after side empty. Null for every
+    /// other action.
     pub owner_change: Option<(Option<TiePerson>, Option<TiePerson>)>,
     /// How many attempts one refusal entry stands for; `None` for every
     /// other entry. See migration 0095.

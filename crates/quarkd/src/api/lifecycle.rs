@@ -139,20 +139,41 @@ pub async fn delete_project(
         // Before its clones go: their pool slots would point at nothing.
         crate::native_worktrees::retire_workspace(&ws.root).await;
     }
-    remove_project_secrets_for_deletion(
-        &state,
-        &audit,
-        &project.id,
-        owner.clone(),
-        crate::project_secrets::cloud(),
-    )
-    .await?;
-    remove_files(&state, &project).await?;
-    // Terminals are optional; without them there is nothing to forget.
-    let _ = state.sessions.sync(&project.id, Vec::new()).await;
-    let _ = state.sessions.set_coordinator(&project.id, None).await;
-    let pid = id.clone();
-    db(&state, move |s| s.delete_project(&pid)).await?;
+    // The three stops below all leave the Project archived with
+    // part of its removal done: secrets gone, then files, then the
+    // row itself. Any of them records `project.delete` as `failed`
+    // (best effort, with the owner read at the start, so a failed
+    // record never hides the real error), then returns that error
+    // for the caller to retry.
+    let removal = async {
+        remove_project_secrets_for_deletion(
+            &state,
+            &audit,
+            &project.id,
+            owner.clone(),
+            crate::project_secrets::cloud(),
+        )
+        .await?;
+        remove_files(&state, &project).await?;
+        // Terminals are optional; without them there is nothing to forget.
+        let _ = state.sessions.sync(&project.id, Vec::new()).await;
+        let _ = state.sessions.set_coordinator(&project.id, None).await;
+        let pid = id.clone();
+        let audit = audit.clone();
+        db(&state, move |s| {
+            s.delete_project_audited(&pid.clone(), move |owner| {
+                audit.project_delete(pid.clone(), crate::store::AuditResult::Done, owner)
+            })
+        })
+        .await?;
+        Ok::<(), ApiError>(())
+    };
+    if let Err(e) = removal.await {
+        audit
+            .record_failed_project(&state, project.id.clone(), owner.clone())
+            .await;
+        return Err(e);
+    }
     let credential_outcomes = state
         .accounts
         .credentials()

@@ -909,6 +909,129 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_audit_write_rolls_the_project_deletion_back() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "RollbackProject".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        {
+            let conn = s.conn.lock().unwrap();
+            conn.execute("DROP TABLE audit_log", []).unwrap();
+        }
+        let result = s.delete_project_audited(&p.id, |_owner| {
+            crate::store::AuditEntry::new("project.delete", "project", &p.id).with_project(&p.id)
+        });
+        assert!(result.is_err());
+        assert!(s.get_project(&p.id).is_ok());
+    }
+
+    #[test]
+    fn delete_project_audited_names_the_owner_read_inside_the_transaction() {
+        // The owner changes after the caller last looked: the entry
+        // must name the last owner, not the former one.
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let first =
+            ProjectOwner::from_github("https://cp.example", "usr_1", Some("Ada"), "42", "ada");
+        let second =
+            ProjectOwner::from_github("https://cp.example", "usr_2", Some("Bo"), "43", "bo");
+        s.set_project_owner(&p.id, &first).unwrap();
+        s.set_project_owner(&p.id, &second).unwrap();
+        s.delete_project_audited(&p.id, |owner| {
+            let mut entry = crate::store::AuditEntry::new("project.delete", "project", &p.id)
+                .with_project(&p.id);
+            entry.accountable = Some(crate::store::Accountable {
+                person: match owner {
+                    Some(o) => crate::store::AuditPerson::from_owner(o),
+                    None => crate::store::AuditPerson::default(),
+                },
+                source: match owner {
+                    Some(_) => crate::store::AccountableSource::Owner,
+                    None => crate::store::AccountableSource::NotKnown,
+                },
+            });
+            entry.owner_change = Some((owner.map(crate::store::TiePerson::of), None));
+            entry
+        })
+        .unwrap();
+        let rows = s.audit_log_rows_for_tests().unwrap();
+        let deletion = rows.iter().find(|r| r.action == "project.delete").unwrap();
+        assert_eq!(deletion.before_subject.as_deref(), Some("usr_2"));
+        assert_eq!(deletion.accountable_subject.as_deref(), Some("usr_2"));
+        assert_eq!(deletion.accountable_source, "owner");
+        assert_eq!(deletion.after_subject, None);
+    }
+
+    #[test]
+    fn a_row_deletion_that_fails_keeps_the_project_and_the_real_error() {
+        // A trigger stands in for whatever stops the row deletion:
+        // the transaction rolls back, the caller sees the real
+        // error, and a `failed` entry can still be written after.
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        s.set_project_owner(
+            &p.id,
+            &ProjectOwner::from_github("https://cp.example", "usr_1", Some("Ada"), "42", "ada"),
+        )
+        .unwrap();
+        {
+            let conn = s.conn.lock().unwrap();
+            conn.execute(
+                "CREATE TRIGGER stop_delete BEFORE DELETE ON projects \
+                 BEGIN SELECT RAISE(ABORT, 'row deletion stopped'); END",
+                [],
+            )
+            .unwrap();
+        }
+        let result = s.delete_project_audited(&p.id, |_owner| {
+            crate::store::AuditEntry::new("project.delete", "project", &p.id).with_project(&p.id)
+        });
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains("row deletion stopped"),
+            "the caller must see the real error: {err}"
+        );
+        assert!(s.get_project(&p.id).is_ok());
+        assert!(
+            s.audit_log_rows_for_tests()
+                .unwrap()
+                .iter()
+                .all(|r| r.action != "project.delete"),
+            "no entry for a deletion that did not happen"
+        );
+        // The audit table is intact, so the handler's best-effort
+        // `failed` entry still goes in.
+        let audit = crate::api::audit::AuditCall {
+            person: None,
+            access: None,
+        };
+        let owner = s.project_owner(&p.id).unwrap();
+        s.record_audit(&audit.project_delete(
+            p.id.clone(),
+            crate::store::AuditResult::Failed,
+            owner.as_ref(),
+        ))
+        .unwrap();
+        let rows = s.audit_log_rows_for_tests().unwrap();
+        let failed = rows.iter().find(|r| r.action == "project.delete").unwrap();
+        assert_eq!(failed.result, "failed");
+        assert_eq!(failed.before_subject.as_deref(), Some("usr_1"));
+    }
+
+    #[test]
     fn owner_change_is_recorded_and_runs_work_resets() {
         let s = Store::open_in_memory().unwrap();
         let p = s
