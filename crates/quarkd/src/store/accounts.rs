@@ -483,18 +483,30 @@ impl Store {
 }
 
 impl Store {
-    /// Every owned account's owner, by account id.
+    /// Every owned account's owner, by account id. A mixed row (an
+    /// older quarkd changed `user_id` but left the issuer of the
+    /// former owner) or a rollback row (empty `issuer_subject`) is a
+    /// legacy Quark Cloud owner, read with an empty issuer.
     pub fn account_owners(
         &self,
     ) -> Result<std::collections::HashMap<String, quark_systems::AccountOwner>> {
         self.read(|c| {
-            let mut st = c.prepare("SELECT account_id, user_id, name FROM account_owners")?;
+            let mut st = c.prepare(
+                "SELECT account_id, user_id, name, issuer, issuer_subject FROM account_owners",
+            )?;
             let rows = st.query_map([], |r| {
+                let user_id: String = r.get(1)?;
+                let vouched: String = r.get(4)?;
                 Ok((
                     r.get::<_, String>(0)?,
                     quark_systems::AccountOwner {
-                        user_id: r.get(1)?,
+                        user_id: user_id.clone(),
                         name: r.get(2)?,
+                        issuer: if vouched.is_empty() || vouched != user_id {
+                            String::new()
+                        } else {
+                            r.get(3)?
+                        },
                     },
                 ))
             })?;
@@ -502,32 +514,78 @@ impl Store {
         })
     }
 
-    /// The Quark Cloud user who owns the Project a task's worker or a
-    /// coordinator works in; `None` for a Project with no owner.
+    /// The owner whose sign-ins run the work in a Project a task's worker
+    /// or a coordinator works in: only when the owner also runs the
+    /// work. `None` for a Project with no owner, and for one whose owner
+    /// only accounts for it, which behaves as one with no owner.
     pub fn work_owner(
         &self,
         project_id: Option<&str>,
         task_id: Option<&str>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<super::owners::WorkOwner>> {
         self.read(|c| {
-            Ok(match (project_id, task_id) {
+            use super::owners::WorkOwner;
+            // A mixed or rollback row runs the work as a legacy
+            // Quark Cloud owner, whatever its stale columns say;
+            // any other row only when it runs the work.
+            let effective = |(subject, issuer, proof, runs_work, vouched): (
+                String,
+                String,
+                String,
+                i64,
+                String,
+            )| {
+                if vouched.is_empty() || vouched != subject || proof.is_empty() {
+                    Some(WorkOwner {
+                        subject,
+                        issuer: String::new(),
+                        proof: String::new(),
+                    })
+                } else if runs_work != 0 {
+                    Some(WorkOwner { subject, issuer, proof })
+                } else {
+                    None
+                }
+            };
+            let row = match (project_id, task_id) {
                 (Some(p), _) => c
                     .query_row(
-                        "SELECT user_id FROM project_owners WHERE project_id = ?1",
+                        "SELECT user_id, issuer, proof, runs_work, issuer_subject FROM project_owners
+                         WHERE project_id = ?1",
                         [p],
-                        |r| r.get(0),
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                            ))
+                        },
                     )
-                    .optional()?,
+                    .optional()?
+                    .and_then(effective),
                 (None, Some(t)) => c
                     .query_row(
-                        "SELECT po.user_id FROM tasks t JOIN project_owners po ON po.project_id = t.project_id
+                        "SELECT po.user_id, po.issuer, po.proof, po.runs_work, po.issuer_subject FROM tasks t
+                         JOIN project_owners po ON po.project_id = t.project_id
                          WHERE t.id = ?1",
                         [t],
-                        |r| r.get(0),
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                            ))
+                        },
                     )
-                    .optional()?,
+                    .optional()?
+                    .and_then(effective),
                 (None, None) => None,
-            })
+            };
+            Ok(row)
         })
     }
 
@@ -539,9 +597,9 @@ impl Store {
     ) -> Result<()> {
         self.write(|tx, _events| {
             tx.execute(
-                "INSERT INTO account_owners (account_id, user_id, name) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(account_id) DO UPDATE SET user_id = ?2, name = ?3",
-                params![account_id, owner.user_id, owner.name],
+                "INSERT INTO account_owners (account_id, user_id, name, issuer, issuer_subject) VALUES (?1, ?2, ?3, ?4, ?2)
+                 ON CONFLICT(account_id) DO UPDATE SET user_id = ?2, name = ?3, issuer = ?4, issuer_subject = ?2",
+                params![account_id, owner.user_id, owner.name, owner.issuer],
             )?;
             Ok(())
         })

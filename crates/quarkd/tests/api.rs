@@ -1192,6 +1192,148 @@ async fn committed_openapi_matches() {
     assert_eq!(served, serde_json::from_str::<Value>(&committed).unwrap());
 }
 
+fn node_claims() -> quark_auth::Claims {
+    serde_json::from_value(serde_json::json!({
+        "iss": "cp", "sub": "node_1", "aud": "dp", "iat": 0, "nbf": 0, "exp": 1,
+        "jti": "j", "kind": "node", "org": "org_1", "role": "member",
+    }))
+    .unwrap()
+}
+
+async fn call_as(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    claims: Option<quark_auth::Claims>,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+        .unwrap();
+    if let Some(c) = claims {
+        req.extensions_mut().insert(c);
+    }
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, value)
+}
+
+#[tokio::test]
+async fn a_token_without_a_person_sees_only_ownerless_accounts() {
+    let h = harness().await;
+    let dir = h
+        ._home
+        .path()
+        .join("ada-config")
+        .to_string_lossy()
+        .into_owned();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(std::path::Path::new(&dir).join(".credentials.json"), "{}").unwrap();
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        "/v1/accounts",
+        Some(json!({"harness": "claude-code", "config_dir": dir, "label": "ada"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    h.store
+        .set_account_owner(
+            &id,
+            &quark_systems::AccountOwner {
+                user_id: "usr_ada".into(),
+                name: "ada".into(),
+                issuer: "cp".into(),
+            },
+        )
+        .unwrap();
+    // No token: everything is visible, as on a personal computer.
+    let (status, listed) = call_as(&h.app, "GET", "/v1/accounts", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(listed.as_array().unwrap().iter().any(|a| a["id"] == id));
+    // A node token stands for no person: the owned account is not
+    // listed, and get/change answer 404, as on main.
+    let (status, listed) = call_as(&h.app, "GET", "/v1/accounts", None, Some(node_claims())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !listed.as_array().unwrap().iter().any(|a| a["id"] == id),
+        "node token must not see owned accounts"
+    );
+    let (status, _) = call_as(
+        &h.app,
+        "GET",
+        &format!("/v1/accounts/{id}"),
+        None,
+        Some(node_claims()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call_as(
+        &h.app,
+        "PATCH",
+        &format!("/v1/accounts/{id}"),
+        Some(json!({"label": "renamed"})),
+        Some(node_claims()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_token_without_a_person_creates_nothing() {
+    let h = harness().await;
+    let dir = h
+        ._home
+        .path()
+        .join("node-config")
+        .to_string_lossy()
+        .into_owned();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(std::path::Path::new(&dir).join(".credentials.json"), "{}").unwrap();
+    let (status, body) = call_as(
+        &h.app,
+        "POST",
+        "/v1/accounts",
+        Some(json!({"harness": "claude-code", "config_dir": dir, "label": "node"})),
+        Some(node_claims()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "no_person");
+    // Nothing was created: the account is not listed.
+    let (_, listed) = call(&h.app, "GET", "/v1/accounts", None).await;
+    assert!(
+        !listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["config_dir"].as_str() == Some(dir.as_str())),
+        "a refused account is not created"
+    );
+    // The same for a Project.
+    let (status, body) = call_as(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({"name": "node-project"})),
+        Some(node_claims()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "no_person");
+    assert_eq!(h.store.list_projects().unwrap().len(), 0);
+}
+
 #[tokio::test]
 async fn terminal_routes_without_tmux() {
     let h = harness().await;

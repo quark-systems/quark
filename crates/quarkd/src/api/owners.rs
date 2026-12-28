@@ -12,19 +12,23 @@ use quark_systems::ErrorBody;
 use super::{db, ApiError, AppState};
 use crate::store::ProjectOwner;
 
-/// The owner a signed-in caller would be: `None` without a token or
-/// without a GitHub account in it.
+/// The owner a signed-in caller would be: `None` without a token
+/// that stands for a person (a node or core token never becomes an
+/// owner).
 pub(super) fn caller_as_owner(claims: Option<&Claims>) -> Option<ProjectOwner> {
     let c = claims?;
+    let person = crate::person::Person::from_claims(c)?;
     let Some((id, login)) = c.github_account() else {
         return Some(ProjectOwner::without_github(
-            &c.sub,
-            c.name.as_deref().unwrap_or(&c.sub),
+            &person.issuer,
+            &person.subject,
+            person.name.as_deref().unwrap_or(&person.subject),
         ));
     };
     Some(ProjectOwner::from_github(
-        &c.sub,
-        c.name.as_deref(),
+        &person.issuer,
+        &person.subject,
+        person.name.as_deref(),
         id,
         login,
     ))
@@ -75,9 +79,12 @@ pub async fn put(
         ));
     };
     let o = owner.clone();
+    let changed_by = claims
+        .as_deref()
+        .and_then(crate::person::Person::from_claims);
     db(&state, move |s| {
         s.get_project(&id)?;
-        s.set_project_owner(&id, &o)
+        s.set_project_owner_by(&id, &o, changed_by.as_ref())
     })
     .await?;
     Ok(Json(owner))
@@ -96,9 +103,13 @@ mod tests {
     use super::*;
 
     fn claims(github: Option<&str>, name: Option<&str>) -> Claims {
+        claims_of_kind("user", github, name)
+    }
+
+    fn claims_of_kind(kind: &str, github: Option<&str>, name: Option<&str>) -> Claims {
         serde_json::from_value(serde_json::json!({
             "iss": "cp", "sub": "usr_1", "aud": "dp", "iat": 0, "nbf": 0, "exp": 1,
-            "jti": "j", "kind": "user", "org": "org_1", "role": "admin",
+            "jti": "j", "kind": kind, "org": "org_1", "role": "admin",
             "name": name, "github": github,
         }))
         .unwrap()
@@ -118,5 +129,15 @@ mod tests {
         assert_eq!((o.user_id.as_str(), o.email.as_str()), ("usr_1", ""));
         // No token (a Mac): no owner.
         assert!(caller_as_owner(None).is_none());
+    }
+
+    #[test]
+    fn node_and_core_tokens_never_become_an_owner() {
+        for kind in ["node", "core"] {
+            let c = claims_of_kind(kind, Some("42:ada"), Some("Ada L"));
+            assert!(caller_as_owner(Some(&c)).is_none(), "{kind} token");
+        }
+        // A user token still does, as before.
+        assert!(caller_as_owner(Some(&claims(Some("42:ada"), Some("Ada L")))).is_some());
     }
 }

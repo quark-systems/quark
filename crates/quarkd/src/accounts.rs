@@ -657,13 +657,18 @@ impl Accounts {
         Ok(out)
     }
 
+    /// This Quark's own Quark Cloud issuer, when set at start.
+    pub fn own_issuer(&self) -> Option<String> {
+        self.store.own_issuer()
+    }
+
     /// Who owns the Project that work in `project`, or `task`'s Project, is
     /// for ([`usable`]).
     async fn work_owner(
         &self,
         project: Option<&str>,
         task: Option<&str>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<crate::store::WorkOwner>> {
         let (store, p, t) = (
             self.store.clone(),
             project.map(str::to_string),
@@ -1151,7 +1156,9 @@ impl Accounts {
             .list()
             .await?
             .into_iter()
-            .filter(|a| a.harness == h.id() && usable(a, owner.as_deref()))
+            .filter(|a| {
+                a.harness == h.id() && usable(a, owner.as_ref(), self.store.own_issuer().as_deref())
+            })
             .collect();
         let pool = config.pool.as_deref();
         let in_pool = |a: &Account| pool.is_none_or(|p| a.pools.iter().any(|x| x == p));
@@ -1175,15 +1182,13 @@ impl Accounts {
         let own = least_busy(
             accounts
                 .iter()
-                .filter(|a| owns(a, owner.as_deref()) && ready(a))
+                .filter(|a| owns(a, owner.as_ref(), self.store.own_issuer().as_deref()) && ready(a))
                 .filter(with_account),
         )
         .or_else(|| {
-            least_busy(
-                accounts
-                    .iter()
-                    .filter(|a| owns(a, owner.as_deref()) && ready(a)),
-            )
+            least_busy(accounts.iter().filter(|a| {
+                owns(a, owner.as_ref(), self.store.own_issuer().as_deref()) && ready(a)
+            }))
         });
         let chosen = match (sticky, pool) {
             (Some(a), _) => a.id.clone(),
@@ -1356,9 +1361,11 @@ impl Accounts {
             .list()
             .await?
             .into_iter()
-            .filter(|a| a.harness == h.id() && usable(a, owner.as_deref()))
+            .filter(|a| {
+                a.harness == h.id() && usable(a, owner.as_ref(), self.store.own_issuer().as_deref())
+            })
             .map(|a| quark_dispatch::PoolAccount {
-                own: owns(&a, owner.as_deref()),
+                own: owns(&a, owner.as_ref(), self.store.own_issuer().as_deref()),
                 ready: ready(&a),
                 disabled: !a.enabled,
                 env: env_of(h.as_ref(), &a).into_iter().collect(),
@@ -1411,7 +1418,9 @@ impl Accounts {
             .list()
             .await?
             .into_iter()
-            .filter(|a| a.harness == h.id() && usable(a, owner.as_deref()))
+            .filter(|a| {
+                a.harness == h.id() && usable(a, owner.as_ref(), self.store.own_issuer().as_deref())
+            })
             .collect();
         let (store, id) = (self.store.clone(), task_id.to_string());
         let current = blocking(move || store.task_account(&id))
@@ -1829,20 +1838,36 @@ fn standing(
     (s.enabled, availability, s.removing)
 }
 
-/// The account with the fewest running tasks, then the most quota left, then
-/// the first listed.
+/// The stored record of an account's owner: they were recorded from a
+/// Quark Cloud sign-in.
+fn account_owner_record(w: &quark_systems::AccountOwner) -> crate::person::StoredPerson {
+    crate::person::StoredPerson {
+        issuer: w.issuer.clone(),
+        subject: w.user_id.clone(),
+        proof: "quark_cloud".into(),
+    }
+}
+
+fn owns(a: &Account, owner: Option<&crate::store::WorkOwner>, own_issuer: Option<&str>) -> bool {
+    owner.is_some_and(|o| {
+        a.owner.as_ref().is_some_and(|w| {
+            crate::person::records_match(&account_owner_record(w), &o.record(), own_issuer)
+        })
+    })
+}
+
 /// Whether work in a Project owned by `owner` may run under `a`: an account
 /// with no owner is for every Project, a person's own only for theirs.
-fn owns(a: &Account, owner: Option<&str>) -> bool {
-    owner.is_some_and(|o| a.owner.as_ref().is_some_and(|w| w.user_id == o))
+fn usable(a: &Account, owner: Option<&crate::store::WorkOwner>, own_issuer: Option<&str>) -> bool {
+    a.owner.as_ref().is_none_or(|w| {
+        owner.is_some_and(|o| {
+            crate::person::records_match(&account_owner_record(w), &o.record(), own_issuer)
+        })
+    })
 }
 
-fn usable(a: &Account, owner: Option<&str>) -> bool {
-    a.owner
-        .as_ref()
-        .is_none_or(|o| owner == Some(o.user_id.as_str()))
-}
-
+/// The account with the fewest running tasks, then the most quota left, then
+/// the first listed.
 fn least_busy<'a>(accounts: impl Iterator<Item = &'a Account>) -> Option<&'a Account> {
     accounts
         .enumerate()

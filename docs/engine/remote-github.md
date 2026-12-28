@@ -23,7 +23,8 @@ A data plane's agents clone, push and open pull requests with tokens from the **
 Each Project has an accountable owner, and its agents' commits carry that person as author and committer.
 
 - **Signing in:** a person's data-plane token carries their GitHub account (`github`: `<numeric id>:<login>`) when they signed in to Quark Cloud with GitHub.
-- **Who the owner is:** whoever creates the Project. Anyone allowed to can take it over with `PUT /v1/projects/{id}/owner`; `GET` on the same path reads it.
+- **Who the owner is:** whoever creates the Project. Anyone allowed to can take it over with `PUT /v1/projects/{id}/owner`; `GET` on the same path reads it. The owner is kept by issuer and subject, not by id alone, with how they were verified; an empty issuer means this Quark's own Quark Cloud and is filled in at start from the configured control plane. The owner API does not return their contact email, which is kept apart from the GitHub commit address.
+- **Also runs the work:** a Quark Cloud owner who creates or takes over a Project also runs its work, so their sign-ins run it and its commits carry them. An accountable-only owner (a declared or OIDC person, or anyone filled in automatically) does not: the Project then behaves as one with no owner for sign-ins, commits and the "On behalf of" line, and a declared or OIDC owner's name never reaches an issue tracker. A change of owner sets this again for the new person. Every change is recorded as an `owner.change` entry in `audit_log` that nothing reads yet; the event log holds nothing about the people.
 - **What commits carry:** the owner's name, and GitHub's noreply address for them (`<id>+<login>@users.noreply.github.com`), so GitHub links the commits to their account.
   - Coordinators and workers start with `GIT_AUTHOR_*` and `GIT_COMMITTER_*` set to that identity. A new owner applies from the next start.
   - A Project with no owner commits as the App's bot.

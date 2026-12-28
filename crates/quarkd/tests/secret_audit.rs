@@ -1680,8 +1680,28 @@ fn rows_taken_over_from_secret_audit_keep_their_person_and_become_not_recorded()
             [],
         )
         .unwrap();
-        conn.execute_batch("DROP TABLE audit_log; PRAGMA user_version = 92;")
-            .unwrap();
+        // 0094 also adds columns to the owner tables: recreate
+        // them in their old shape so the upgrade runs again.
+        conn.execute_batch(
+            "DROP TABLE audit_log;
+             DROP TABLE project_owners;
+             CREATE TABLE project_owners (
+                 project_id  TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+                 user_id     TEXT NOT NULL,
+                 name        TEXT NOT NULL,
+                 email       TEXT NOT NULL,
+                 github      TEXT NOT NULL,
+                 updated_at  TEXT NOT NULL
+             );
+             DROP TABLE account_owners;
+             CREATE TABLE account_owners (
+                 account_id  TEXT PRIMARY KEY,
+                 user_id     TEXT NOT NULL,
+                 name        TEXT NOT NULL
+             );
+             PRAGMA user_version = 92;",
+        )
+        .unwrap();
     }
     // Reopening runs migrations; the row must survive, as a plain
     // verb with a failed result and a not_recorded accountable source.
@@ -1712,12 +1732,13 @@ async fn deleting_an_owned_project_without_a_person_names_the_owner() {
     store
         .set_project_owner(
             &project.id,
-            &quarkd::store::ProjectOwner {
-                user_id: "usr_owner".into(),
-                name: "Owner Ada".into(),
-                email: "owner@example.com".into(),
-                github: "ownerada".into(),
-            },
+            &quarkd::store::ProjectOwner::from_github(
+                "https://cp.example",
+                "usr_owner",
+                Some("Owner Ada"),
+                "42",
+                "ownerada",
+            ),
         )
         .unwrap();
     // No Person extension: the creation falls back to the owner, and
@@ -1744,10 +1765,14 @@ async fn deleting_an_owned_project_without_a_person_names_the_owner() {
         204
     );
     let rows = store.audit_log_rows_for_tests().unwrap();
-    assert_eq!(rows.len(), 2);
-    for row in &rows {
+    // The owner.change from setting the owner, plus create and delete.
+    assert_eq!(rows.len(), 3);
+    for row in rows.iter().filter(|r| r.action != "owner.change") {
         assert_eq!(row.accountable_source, "owner");
         assert_eq!(row.accountable_subject.as_deref(), Some("usr_owner"));
-        assert_eq!(row.accountable_issuer, None);
+        assert_eq!(
+            row.accountable_issuer.as_deref(),
+            Some("https://cp.example")
+        );
     }
 }

@@ -14680,13 +14680,17 @@
           "name"
         ],
         "properties": {
+          "issuer": {
+            "type": "string",
+            "description": "The issuer that vouched for them (the control plane's address, no\ntrailing slash). Empty for rows written before issuers were kept:\nthat means this Quark's own Quark Cloud and nothing else."
+          },
           "name": {
             "type": "string",
             "description": "Their name or login, for display."
           },
           "user_id": {
             "type": "string",
-            "description": "Their Quark Cloud user id."
+            "description": "Their Quark Cloud user id (the issuer's subject)."
           }
         }
       },
@@ -24254,19 +24258,31 @@
         "properties": {
           "email": {
             "type": "string",
-            "description": "GitHub's noreply address for them, so GitHub links the commits to\ntheir account."
+            "description": "GitHub's noreply address for them, so GitHub links the commits to\ntheir account. Empty for people who are not from GitHub; never\nthe contact email."
           },
           "github": {
             "type": "string",
             "description": "Their GitHub login."
           },
+          "issuer": {
+            "type": "string",
+            "description": "The issuer that vouched for them (the control plane's address, no\ntrailing slash). Empty means this Quark's own Quark Cloud."
+          },
           "name": {
             "type": "string",
             "description": "The name commits carry."
           },
+          "proof": {
+            "type": "string",
+            "description": "How they were verified: `quark_cloud`, `oidc`, `gateway` or\n`declared`. Empty marks a row an older quarkd wrote."
+          },
+          "runs_work": {
+            "type": "boolean",
+            "description": "Whether the owner also runs the work: their agent sign-ins run it\nand its commits carry them. False for declared and OIDC owners,\nfor anyone filled in automatically, and for a Project whose\nowner only accounts for it."
+          },
           "user_id": {
             "type": "string",
-            "description": "Their Quark Cloud user id."
+            "description": "Their Quark Cloud user id: the issuer's subject for them."
           }
         }
       },

@@ -224,6 +224,7 @@ async fn run(
     let projects = q.projects.unwrap_or(1);
     let size = receive(body, &bundle, room.as_mut().map(|r| (r, projects))).await?;
     let owner = super::owners::caller_as_owner(claims);
+    let changed_by = claims.and_then(crate::person::Person::from_claims);
     Ok(super::long_answer::answer(async move {
         let _one = IMPORTING.lock().await;
         if let Some(room) = &mut room {
@@ -241,6 +242,7 @@ async fn run(
             room,
             work.path(),
             &bundle,
+            changed_by,
         )
         .await
     })
@@ -262,6 +264,7 @@ pub(crate) async fn import_bundle(
     mut room: Option<Claim>,
     work: &FsPath,
     bundle: &FsPath,
+    changed_by: Option<crate::person::Person>,
 ) -> Result<ProjectImportReport, ApiError> {
     let bundle = bundle.to_path_buf();
     let root = work.join("unpacked");
@@ -312,7 +315,20 @@ pub(crate) async fn import_bundle(
         let loaded = project_import::load(&root, t)?;
         let id = target_id(&manifest, t);
         ids.insert(t.dir.clone(), id.clone());
-        targets.push(target(state, q, owner, t, &loaded, id, wait, refresh).await?);
+        targets.push(
+            target(
+                state,
+                q,
+                owner,
+                t,
+                &loaded,
+                id,
+                wait,
+                refresh,
+                changed_by.clone(),
+            )
+            .await?,
+        );
     }
     if refresh || (q.moved && !q.dry_run) {
         drop_links(state, &manifest, &ids).await?;
@@ -564,6 +580,7 @@ async fn target(
     id: String,
     wait: Duration,
     refresh: bool,
+    changed_by: Option<crate::person::Person>,
 ) -> Result<ImportedTarget, ApiError> {
     let c = &t.counts;
     let mut out = ImportedTarget {
@@ -592,7 +609,10 @@ async fn target(
     };
     if let Some((_, Some(have))) = &existing {
         // Importing into someone else's Project would add to their work.
-        if owner.as_ref().is_some_and(|o| o.user_id != have.user_id) {
+        if owner
+            .as_ref()
+            .is_some_and(|o| !belongs_to(o, have, state.store.own_issuer().as_deref()))
+        {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "project_exists",
@@ -683,6 +703,7 @@ async fn target(
             Some(id.clone()),
             input,
             owner.clone(),
+            changed_by,
         )
         .await
         {
@@ -802,6 +823,17 @@ async fn target(
             .watch_project(state.store.clone(), state.layout.home.clone(), &id);
     }
     Ok(out)
+}
+
+/// Whether importing as `o` may take over a Project owned by `have`:
+/// the same person by issuer and subject. An OIDC (or declared) person
+/// whose subject equals a Quark Cloud owner's id may not.
+fn belongs_to(
+    o: &crate::store::ProjectOwner,
+    have: &crate::store::ProjectOwner,
+    own_issuer: Option<&str>,
+) -> bool {
+    crate::person::records_match(&have.record(), &o.record(), own_issuer)
 }
 
 fn count(n: usize) -> ImportCount {
@@ -1089,4 +1121,52 @@ pub(super) async fn beads_ready(
 
 fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::internal(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_oidc_or_declared_importer_cannot_take_over_a_cloud_owners_project() {
+        let have = crate::store::ProjectOwner::from_github(
+            "https://cp.example",
+            "usr_1",
+            Some("Ada"),
+            "1",
+            "ada",
+        );
+        let cloud = crate::store::ProjectOwner::from_github(
+            "https://cp.example",
+            "usr_1",
+            Some("Ada"),
+            "1",
+            "ada",
+        );
+        assert!(belongs_to(&cloud, &have, Some("https://cp.example")));
+        let oidc = crate::person::Person::from_oidc(
+            "https://id.example".into(),
+            "usr_1".into(),
+            Some("Ada".into()),
+            None,
+        )
+        .unwrap();
+        assert!(!belongs_to(
+            &crate::store::ProjectOwner::from_person(&oidc),
+            &have,
+            Some("https://cp.example")
+        ));
+        let declared = crate::person::Person {
+            issuer: "urn:quark:instance:x".into(),
+            subject: "usr_1".into(),
+            name: Some("Ada".into()),
+            email: None,
+            proof: crate::person::Proof::Declared,
+        };
+        assert!(!belongs_to(
+            &crate::store::ProjectOwner::from_person(&declared),
+            &have,
+            Some("https://cp.example")
+        ));
+    }
 }

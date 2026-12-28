@@ -139,6 +139,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0091_merge_cooldown", additive),
     migration!("0092_secret_audit", additive),
     migration!("0093_audit_log", additive),
+    migration!("0094_owner_issuers", additive),
 ];
 
 /// The schema version a fully migrated database has.
@@ -438,6 +439,75 @@ mod tests {
             })
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn owner_issuers_migration_upgrades_from_93_and_keeps_existing_runners() {
+        const BEFORE: usize = 93;
+        let mut conn = Connection::open_in_memory().unwrap();
+        for (i, m) in MIGRATIONS.iter().take(BEFORE).enumerate() {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(m.sql).unwrap();
+            tx.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        conn.execute(
+            "INSERT INTO projects (id, name, created_at, updated_at) VALUES ('p', 'P', 't', 't')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO project_owners (project_id, user_id, name, email, github, updated_at)
+             VALUES ('p', 'usr_1', 'Ada', '42+ada@users.noreply.github.com', 'ada', 't')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO account_owners (account_id, user_id, name) VALUES ('a1', 'usr_1', 'Ada')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO audit_log (format_version, id, ts, action, result, target_kind, target_id, \
+             actor_kind, accountable_source) VALUES (1, 'entry_1', 't', 'secret.create', 'done', \
+             'project_secret', 'sec_1', 'person', 'not_known')",
+            [],
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        // Rows already in audit_log survive, with the new columns null.
+        let kept: (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT action, before_subject, after_subject FROM audit_log WHERE id = 'entry_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, ("secret.create".to_string(), None, None));
+        let (issuer, proof, runs_work, vouched): (String, String, i64, String) = conn
+            .query_row(
+                "SELECT issuer, proof, runs_work, issuer_subject FROM project_owners WHERE project_id = 'p'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(issuer, "", "issuer stays empty until start fills it");
+        assert_eq!(
+            proof, "quark_cloud",
+            "existing owners are Quark Cloud owners"
+        );
+        assert_eq!(runs_work, 1, "existing owners ran their work");
+        assert_eq!(vouched, "usr_1", "migration vouches for the existing owner");
+        let (issuer, vouched): (String, String) = conn
+            .query_row(
+                "SELECT issuer, issuer_subject FROM account_owners WHERE account_id = 'a1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(issuer, "");
+        assert_eq!(vouched, "usr_1");
     }
 
     #[test]

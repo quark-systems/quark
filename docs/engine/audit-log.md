@@ -20,7 +20,9 @@ Project or account. No token or secret value is ever stored.
 
 - `format_version` — per row, `1` at first. Additive columns only; a
   later version is read for its common fields and flagged, never guessed
-  at. A writer never writes an older version.
+  at. A writer never writes an older version. Adding nullable columns
+  (migration `0094_owner_issuers` adds the six `before_*` / `after_*`
+  columns below) does not raise it.
 - `id` — UUIDv7 for new rows, unique. Stable identity for an outside
   copy to de-duplicate on. Rows copied from `secret_audit` carry the
   id `backfill-<n>` instead (see [Taking over](#taking-over-secret_audit)).
@@ -38,9 +40,9 @@ Project or account. No token or secret value is ever stored.
 **Actor and accountable person use one shape**: `issuer`, `subject`,
 `name`, `email`, `proof` — the snapshot a verified (or declared) person
 carries, without any token. A person with `proof = declared` is written
-as such and is never shown as proven. A Project owner's `issuer` is null
-until the owner record carries one (quark-sb3); it is never guessed, and
-an owner's `proof` is null. `accountable_source` is `asked` (the person
+as such and is never shown as proven. A Project owner's `issuer` and
+`proof` are carried from the owner record and are null when it has
+none; they are never guessed. `accountable_source` is `asked` (the person
 who asked), `owner` (the Project's owner, the fallback), `not_known`,
 or `not_recorded` (rows taken over from `secret_audit`, whose
 accountable person was never recorded).
@@ -72,11 +74,28 @@ verbs under `credential.`, `account_key.`, `account_host_token.`,
 `classifier_key.`
 
 Reserved for the Engine, names only: `agent.start`, `agent.stop`,
-`decision.answer`, `approval.give`, `pr.merge`, `owner.change`. Engine
-writes through the same writer, with the accountable person passed
-explicitly (the person who asked for a task a worker runs) — the
-writer falls back to the Project's owner only when the caller gives
-none.
+`decision.answer`, `approval.give`, `pr.merge`. Engine writes through
+the same writer, with the accountable person passed explicitly (the
+person who asked for a task a worker runs) — the writer falls back to
+the Project's owner only when the caller gives none.
+
+`owner.change` is used now: `Store::set_project_owner_by` writes it in
+the same transaction as the owner change, only when the new owner is
+not the same person as before (by issuer and subject, so filling in a
+legacy owner's issuer is not a change). `target_kind` is `project`;
+`target_id` and `project_id` are the Project's id. The entry carries
+six nullable columns, filled only for `owner.change`: `before_issuer`,
+`before_subject`, `before_proof`, `after_issuer`, `after_subject`,
+`after_proof` — who the target was tied to before and after, no names
+and no emails. No owner before means all `before_*` are null; an owner
+whose issuer is not known keeps `before_subject` (or `after_subject`)
+set with a null issuer, never a guess; a removal leaves all `after_*`
+null. The accountable person is always passed explicitly: the proven
+person who made the change (`asked`), else the owner before the
+change (`owner`), else `not_known`. The writer's fallback is not used
+here, because after the update it would name the new owner. The
+repair at start writes no entry: it corrects the record, the owner
+stays the same. Nothing else keeps the former owner's id.
 
 ## The writer
 

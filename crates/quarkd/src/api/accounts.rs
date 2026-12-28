@@ -20,16 +20,20 @@ use crate::{classifier, crew_dispatch, project_repo};
 use quark_auth::Claims;
 
 /// The person a signed-in caller is, as an account's owner.
-fn owner_of(c: &Claims) -> quark_systems::AccountOwner {
+/// Built through [`crate::person::Person::from_claims`]: a node or
+/// core token stands for no person and never becomes an owner.
+fn owner_of(c: &Claims) -> Option<quark_systems::AccountOwner> {
+    let person = crate::person::Person::from_claims(c)?;
     let name = c
         .github_account()
         .map(|(_, login)| login.to_string())
-        .or_else(|| c.name.clone())
-        .unwrap_or_else(|| c.sub.clone());
-    quark_systems::AccountOwner {
-        user_id: c.sub.clone(),
+        .or_else(|| person.name.clone())
+        .unwrap_or_else(|| person.subject.clone());
+    Some(quark_systems::AccountOwner {
+        user_id: person.subject,
         name,
-    }
+        issuer: person.issuer,
+    })
 }
 
 /// On a Quark Cluster an agent sign-in is only ever its owner's: they
@@ -45,10 +49,17 @@ async fn ensure_may_change(
 ) -> Result<(), ApiError> {
     let Some(c) = claims else { return Ok(()) };
     let account = state.accounts.get(id).await?;
-    if may_change(&account, c) {
+    let caller = Caller::from_claims(Some(c));
+    let own = state.store.own_issuer();
+    if may_change(
+        &account,
+        &caller,
+        own.as_deref(),
+        c.role == Some(quark_auth::Role::Admin),
+    ) {
         return Ok(());
     }
-    if !visible_to(&account, Some(c)) {
+    if !visible_to(&account, &caller, own.as_deref()) {
         return Err(ApiError::not_found());
     }
     Err(ApiError::new(
@@ -58,10 +69,47 @@ async fn ensure_may_change(
     ))
 }
 
-fn may_change(a: &Account, c: &Claims) -> bool {
-    match &a.owner {
-        Some(o) => o.user_id == c.sub,
-        None => c.role == Some(quark_auth::Role::Admin),
+fn account_owner_is(a: &Account, person: &crate::person::Person, own_issuer: Option<&str>) -> bool {
+    a.owner.as_ref().is_some_and(|o| {
+        crate::person::person_match(
+            &crate::person::StoredPerson {
+                issuer: o.issuer.clone(),
+                subject: o.user_id.clone(),
+                proof: "quark_cloud".into(),
+            },
+            person,
+            own_issuer,
+        )
+    })
+}
+
+/// Who a request came from, for visibility and change checks. Keep
+/// "no token" (the person's own computer) apart from "a token that
+/// stands for no person" (a node or core token): the first sees
+/// everything, the second only accounts without an owner.
+enum Caller {
+    Anonymous,
+    NoPerson,
+    Person(crate::person::Person),
+}
+
+impl Caller {
+    fn from_claims(claims: Option<&Claims>) -> Self {
+        match claims {
+            None => Self::Anonymous,
+            Some(c) => match crate::person::Person::from_claims(c) {
+                Some(p) => Self::Person(p),
+                None => Self::NoPerson,
+            },
+        }
+    }
+}
+
+fn may_change(a: &Account, caller: &Caller, own_issuer: Option<&str>, is_admin: bool) -> bool {
+    match (caller, &a.owner) {
+        (Caller::Person(p), Some(_)) => account_owner_is(a, p, own_issuer),
+        (_, None) => is_admin,
+        _ => false,
     }
 }
 
@@ -136,7 +184,9 @@ pub async fn list(
         state.accounts.refresh_quota(None).await?;
     }
     let mut accounts = state.accounts.list().await?;
-    accounts.retain(|a| visible_to(a, claims.as_deref()));
+    let caller = Caller::from_claims(claims.as_deref());
+    let own = state.store.own_issuer();
+    accounts.retain(|a| visible_to(a, &caller, own.as_deref()));
     if let Some(h) = q.harness {
         accounts.retain(|a| a.harness == h);
     }
@@ -146,10 +196,11 @@ pub async fn list(
 /// Sign-ins are each person's own: on a Quark Cluster someone sees only
 /// theirs, and the Cluster's own ones that nobody added (its harnesses'
 /// built-in logins). Admins included. Off a Cluster (no token), all.
-fn visible_to(a: &Account, claims: Option<&Claims>) -> bool {
-    match (claims, &a.owner) {
-        (None, _) | (_, None) => true,
-        (Some(c), Some(o)) => o.user_id == c.sub,
+fn visible_to(a: &Account, caller: &Caller, own_issuer: Option<&str>) -> bool {
+    match (caller, &a.owner) {
+        (Caller::Anonymous, _) | (_, None) => true,
+        (Caller::Person(p), Some(_)) => account_owner_is(a, p, own_issuer),
+        (Caller::NoPerson, Some(_)) => false,
     }
 }
 
@@ -167,7 +218,8 @@ pub async fn get(
     Path(id): Path<String>,
 ) -> Result<Json<Account>, ApiError> {
     let a = state.accounts.get(&id).await?;
-    if !visible_to(&a, claims.as_deref()) {
+    let caller = Caller::from_claims(claims.as_deref());
+    if !visible_to(&a, &caller, state.store.own_issuer().as_deref()) {
         return Err(ApiError::not_found());
     }
     Ok(Json(a))
@@ -194,6 +246,18 @@ pub async fn create(
     access: Option<Extension<crate::pairing::Access>>,
     Json(input): Json<CreateAccount>,
 ) -> Result<(StatusCode, Json<Account>), ApiError> {
+    // A token that stands for no person adds no owner, so refuse
+    // before anything is created.
+    if claims
+        .as_deref()
+        .is_some_and(|c| crate::person::Person::from_claims(c).is_none())
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "no_person",
+            "adding a sign-in takes a signed-in person",
+        ));
+    }
     let keyed = input
         .api_key
         .as_deref()
@@ -218,8 +282,8 @@ pub async fn create(
     let mut account = state.accounts.create(input).await?;
     // On a Quark Cluster the sign-in is the caller's own: only their
     // Projects' work runs under it.
-    if let Some(c) = claims.as_deref() {
-        account = state.accounts.set_owner(&account.id, owner_of(c)).await?;
+    if let Some(owner) = claims.as_deref().and_then(owner_of) {
+        account = state.accounts.set_owner(&account.id, owner).await?;
     }
     if keyed {
         audit
@@ -986,14 +1050,6 @@ mod tests {
     use super::*;
     use quark_systems::AccountOwner;
 
-    fn claims(sub: &str, role: &str) -> Claims {
-        serde_json::from_value(serde_json::json!({
-            "iss": "cp", "sub": sub, "aud": "dp", "iat": 0, "nbf": 0, "exp": 1,
-            "jti": "j", "kind": "user", "org": "org_1", "role": role,
-        }))
-        .unwrap()
-    }
-
     fn account(owner: Option<&str>) -> Account {
         Account {
             id: "acc_1".into(),
@@ -1023,30 +1079,129 @@ mod tests {
             owner: owner.map(|u| AccountOwner {
                 user_id: u.into(),
                 name: u.into(),
+                issuer: String::new(),
             }),
         }
     }
 
+    fn person(sub: &str, issuer: &str, proof: crate::person::Proof) -> crate::person::Person {
+        crate::person::Person {
+            issuer: issuer.into(),
+            subject: sub.into(),
+            name: None,
+            email: None,
+            proof,
+        }
+    }
+
+    #[test]
+    fn owner_of_builds_from_a_person_and_never_from_a_node_or_core() {
+        let claims_of_kind = |kind: &str, github: Option<&str>| {
+            serde_json::from_value(serde_json::json!({
+                "iss": "https://cp.example/", "sub": "usr_1", "aud": "dp", "iat": 0,
+                "nbf": 0, "exp": 1, "jti": "j", "kind": kind, "org": "org_1",
+                "role": "admin", "name": "Ada L", "github": github,
+            }))
+            .unwrap()
+        };
+        let o = owner_of(&claims_of_kind("user", Some("42:ada"))).unwrap();
+        assert_eq!(
+            (o.user_id.as_str(), o.name.as_str(), o.issuer.as_str()),
+            ("usr_1", "ada", "https://cp.example")
+        );
+        let o = owner_of(&claims_of_kind("user", None)).unwrap();
+        assert_eq!(o.name, "Ada L");
+        assert!(owner_of(&claims_of_kind("node", Some("42:ada"))).is_none());
+        assert!(owner_of(&claims_of_kind("core", Some("42:ada"))).is_none());
+    }
+
     #[test]
     fn someone_sees_only_their_own_sign_ins_admins_included() {
-        let dana = claims("usr_dana", "member");
-        let admin = claims("usr_admin", "admin");
-        assert!(visible_to(&account(Some("usr_dana")), Some(&dana)));
-        assert!(!visible_to(&account(Some("usr_dana")), Some(&admin)));
+        let own = Some("cp");
+        let dana = person("usr_dana", "cp", crate::person::Proof::QuarkCloud);
+        let admin = person("usr_admin", "cp", crate::person::Proof::QuarkCloud);
+        assert!(visible_to(
+            &account(Some("usr_dana")),
+            &Caller::Person(dana.clone()),
+            own
+        ));
+        assert!(!visible_to(
+            &account(Some("usr_dana")),
+            &Caller::Person(admin.clone()),
+            own
+        ));
         // The Cluster's own logins, which nobody added, and any on a Mac.
-        assert!(visible_to(&account(None), Some(&dana)));
-        assert!(visible_to(&account(Some("usr_dana")), None));
+        assert!(visible_to(
+            &account(None),
+            &Caller::Person(dana.clone()),
+            own
+        ));
+        assert!(visible_to(
+            &account(Some("usr_dana")),
+            &Caller::Anonymous,
+            own
+        ));
+        // An OIDC person with the same subject is not the owner.
+        let oidc = person("usr_dana", "https://id.example", crate::person::Proof::Oidc);
+        assert!(!visible_to(
+            &account(Some("usr_dana")),
+            &Caller::Person(oidc),
+            own
+        ));
+        // A declared person passes no check that needs a sign-in.
+        let declared = person("usr_dana", "cp", crate::person::Proof::Declared);
+        assert!(!visible_to(
+            &account(Some("usr_dana")),
+            &Caller::Person(declared),
+            own
+        ));
+        // A token that stands for no person sees only ownerless
+        // accounts, like on main; no token sees everything.
+        assert!(!visible_to(
+            &account(Some("usr_dana")),
+            &Caller::NoPerson,
+            own
+        ));
+        assert!(visible_to(&account(None), &Caller::NoPerson, own));
     }
 
     #[test]
     fn the_clusters_own_sign_ins_are_its_admins_to_look_after() {
-        let dana = claims("usr_dana", "member");
-        let admin = claims("usr_admin", "admin");
+        let own = Some("cp");
+        let dana = person("usr_dana", "cp", crate::person::Proof::QuarkCloud);
+        let admin = person("usr_admin", "cp", crate::person::Proof::QuarkCloud);
         // Someone's own: only them, admins included.
-        assert!(may_change(&account(Some("usr_dana")), &dana));
-        assert!(!may_change(&account(Some("usr_dana")), &admin));
+        assert!(may_change(
+            &account(Some("usr_dana")),
+            &Caller::Person(dana.clone()),
+            own,
+            false
+        ));
+        assert!(!may_change(
+            &account(Some("usr_dana")),
+            &Caller::Person(admin.clone()),
+            own,
+            true
+        ));
         // No one's (built in, or from before owners): its admins.
-        assert!(may_change(&account(None), &admin));
-        assert!(!may_change(&account(None), &dana));
+        assert!(may_change(
+            &account(None),
+            &Caller::Person(admin.clone()),
+            own,
+            true
+        ));
+        assert!(!may_change(
+            &account(None),
+            &Caller::Person(dana.clone()),
+            own,
+            false
+        ));
+        // No person (a node or core token) changes nobody's sign-in.
+        assert!(!may_change(
+            &account(Some("usr_dana")),
+            &Caller::NoPerson,
+            own,
+            false
+        ));
     }
 }

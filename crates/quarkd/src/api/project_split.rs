@@ -279,13 +279,17 @@ impl Drop for Working {
 pub async fn apply_split(
     State(state): State<AppState>,
     axum::Extension(rt): axum::Extension<Arc<DaemonRuntime>>,
+    claims: Option<axum::Extension<Claims>>,
     Path(id): Path<String>,
     Json(input): Json<ApplySplit>,
 ) -> Result<Json<SplitReport>, ApiError> {
+    let changed_by = claims
+        .as_deref()
+        .and_then(crate::person::Person::from_claims);
     // On its own task, so it finishes when the caller goes away.
     tokio::spawn(async move {
         let _one = Working::on(&id)?;
-        apply(&state, &rt, &id, &input).await
+        apply(&state, &rt, &id, &input, changed_by).await
     })
     .await
     .map_err(internal)?
@@ -354,6 +358,7 @@ async fn apply(
     rt: &DaemonRuntime,
     id: &str,
     input: &ApplySplit,
+    changed_by: Option<crate::person::Person>,
 ) -> Result<SplitReport, ApiError> {
     let split = plan(state, id).await?;
     if split.revision != input.revision {
@@ -380,7 +385,7 @@ async fn apply(
     if proposed {
         start(state, &project, &split).await?;
     }
-    let import = make_teams(state, &project, input.wait_secs, room).await?;
+    let import = make_teams(state, &project, input.wait_secs, room, changed_by).await?;
     let made = import
         .targets
         .iter()
@@ -484,6 +489,7 @@ async fn make_teams(
     project: &Project,
     wait_secs: Option<u64>,
     room: Option<Claim>,
+    changed_by: Option<crate::person::Person>,
 ) -> Result<ProjectImportReport, ApiError> {
     let work = tempfile::tempdir().map_err(internal)?;
     // The import consumes the file it is given.
@@ -498,7 +504,18 @@ async fn make_teams(
         in_place: true,
         ..Default::default()
     };
-    import_bundle(state, &owner, &q, None, false, room, work.path(), &bundle).await
+    import_bundle(
+        state,
+        &owner,
+        &q,
+        None,
+        false,
+        room,
+        work.path(),
+        &bundle,
+        changed_by,
+    )
+    .await
 }
 
 /// Makes the teams this Project's, and takes out of it what they took.

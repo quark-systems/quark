@@ -738,6 +738,7 @@ async fn bring_back(
         room,
         work.path(),
         &bundle,
+        None,
     )
     .await
     .map_err(|e| {

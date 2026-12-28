@@ -112,7 +112,9 @@ pub fn set_core_git_identity(identity: Option<(String, String)>) {
 /// git config applies.
 pub fn git_identity(store: &Store, project: &str) -> Option<(String, String)> {
     match store.project_owner(project) {
-        Ok(Some(o)) if !o.email.is_empty() => Some((o.name, o.email)),
+        // Only an owner who also runs the work carries commits; an
+        // accountable-only owner behaves as no owner.
+        Ok(Some(o)) if o.runs_work && !o.email.is_empty() => Some((o.name, o.email)),
         Ok(_) => core_git_identity(),
         Err(e) => {
             tracing::warn!(%project, error = %e, "reading the Project's owner; committing as the App");
