@@ -96,6 +96,8 @@ The supervision pass only reports a quiet worker. quarkd's fleet check (`crates/
 
 A new generation starts over. The check's memory is in-process, so after a restart quiet time counts from zero again.
 
+A wake is recorded (`supervisor.mid_round_woken`, and the 2-hour throttle) only after the coordinator's request went through. If the request errors, nothing is recorded and the next sweep tries again, so a worker is never parked silently for a wake nobody received. If no coordinator runs at all, there is nobody to tell and no later sweep will find one, so the gate is recorded anyway (and logged) and parking may proceed after `park_after` instead of leaving the worker running for ever.
+
 ## Worker health
 
 A worker whose agent's sign-in is refused (an expired login, a revoked key) sits at its prompt, and steering it only fails again. The transcript tap reads that from the agent's session log: Claude Code's `{"isApiErrorMessage":true,"error":"authentication_failed"}` turn and Codex's `error` event with `codex_error_info` `unauthorized`, when the log ends there. quarkd then calls `Supervisor::mark_unhealthy`, which records `supervisor.unhealthy` for the current generation and blocks a running, paused or asking task with the reason (which wakes the coordinator). The task's note says the agent needs signing in again. An error written before the current generation started belongs to an earlier worker and is ignored.
