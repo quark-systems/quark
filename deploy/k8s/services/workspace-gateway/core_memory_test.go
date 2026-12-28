@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -216,5 +217,60 @@ func TestCoreMemoryStore(t *testing.T) {
 		if err := d.SetCoreMemory(context.Background(), "dp_abc", c.gib, c.wake); err != nil || *f.in.UpdateExpression != c.want || str(f.in.Key, "pk") != "CLUSTER#dp_abc" {
 			t.Errorf("%d: %v %s", c.gib, err, *f.in.UpdateExpression)
 		}
+	}
+}
+
+func TestStartMovedWithoutAnEntryAndMarked(t *testing.T) {
+	f, actors, _ := newWorkerFixture(t)
+	actors.actors[clusterRef("dp_abc")] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	wk := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	f.c.g.waker = wk
+	f.c.memory = &fakeCoreMemory{}
+	f.keys.keys["dp_abc"] = make([]byte, 32) // a key for pushSettings, but no entry
+	f.keys.seen["dp_abc"] = false
+	_ = f.c.startMoved(context.Background(), "dp_abc", clusterRef("dp_abc"), nil)
+	if _, resumes := wk.counts(); resumes != 1 {
+		t.Fatalf("no entry: %d resumes, want 1", resumes)
+	}
+	f2, _, _ := newWorkerFixture(t)
+	wk2 := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	f2.c.g.waker = wk2
+	f2.c.memory = &fakeCoreMemory{}
+	if err := f2.keys.MarkDeleting(context.Background(), "dp_abc"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f2.c.startMoved(context.Background(), "dp_abc", clusterRef("dp_abc"), nil); !errors.Is(err, errClusterDeleting) {
+		t.Fatalf("marked: %v, want errClusterDeleting", err)
+	}
+	if _, resumes := wk2.counts(); resumes != 0 {
+		t.Fatalf("marked: %d resumes, want none", resumes)
+	}
+}
+
+func TestSetMemoryWithoutAnEntryAndMarked(t *testing.T) {
+	// Without an entry (a Cluster made by older code): goes on to SetCoreMemory.
+	f, actors, _ := newWorkerFixture(t)
+	actors.actors[clusterRef("dp_abc")] = ateapi.ActorState_ACTOR_STATE_CRASHED
+	up, mem, wk := &fakeSized{sizes: make(chan int64, 4)}, &fakeCoreMemory{}, newFakeWaker(ateapi.ActorState_ACTOR_STATE_CRASHED)
+	f.c.g.upgrader, f.c.g.waker, f.c.memory, f.c.maxGiB = up, wk, mem, 64
+	f.keys.seen["dp_abc"] = false
+	if w := f.do("PUT", "/_clusters/dp_abc/memory", "svc-token", `{"gib": 32}`); w.Code != 202 {
+		t.Fatalf("no entry: %d %s", w.Code, w.Body)
+	}
+	if got := <-up.sizes; got != 32 {
+		t.Fatalf("moved to %d GiB", got)
+	}
+	// Marked: refused, and nothing is written.
+	f2, _, _ := newWorkerFixture(t)
+	mem2 := &fakeCoreMemory{}
+	f2.c.g.upgrader, f2.c.g.waker, f2.c.memory, f2.c.maxGiB = &fakeSized{sizes: make(chan int64, 4)}, newFakeWaker(ateapi.ActorState_ACTOR_STATE_CRASHED), mem2, 64
+	if err := f2.keys.MarkDeleting(context.Background(), "dp_abc"); err != nil {
+		t.Fatal(err)
+	}
+	if w := f2.do("PUT", "/_clusters/dp_abc/memory", "svc-token", `{"gib": 32}`); w.Code != http.StatusConflict {
+		t.Fatalf("marked: %d %s", w.Code, w.Body)
+	}
+	if mem2.gib != 0 {
+		t.Fatalf("marked: memory written to %d", mem2.gib)
 	}
 }

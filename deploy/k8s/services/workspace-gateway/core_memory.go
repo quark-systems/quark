@@ -126,10 +126,10 @@ func (c *clusters) setMemory(w http.ResponseWriter, r *http.Request, dp string) 
 		return
 	}
 	ref := clusterRef(dp)
-	if gone, err := c.gone(r.Context(), dp); err != nil {
+	if marked, err := c.marked(r.Context(), dp); err != nil {
 		clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
 		return
-	} else if gone {
+	} else if marked {
 		clusterError(w, http.StatusConflict, "deleting", errClusterDeleting.Error())
 		return
 	}
@@ -181,11 +181,11 @@ func (c *clusters) setMemory(w http.ResponseWriter, r *http.Request, dp string) 
 func (c *clusters) startMoved(ctx context.Context, dp string, ref actorRef, moveErr error) error {
 	err := moveErr
 	if err == nil {
-		if gone, gerr := c.gone(ctx, dp); gerr != nil {
+		if marked, gerr := c.marked(ctx, dp); gerr != nil {
 			// A failed read is not a failed resume: fall through as one, so
 			// WakeSoon below keeps the idle controller trying.
 			err = gerr
-		} else if gone {
+		} else if marked {
 			return errClusterDeleting
 		} else {
 			err = c.g.waker.Resume(ctx, ref)

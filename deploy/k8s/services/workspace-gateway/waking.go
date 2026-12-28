@@ -81,6 +81,20 @@ func (g *gateway) check(ctx context.Context, ref actorRef, mayWake bool) (ok, as
 		slog.Warn("actor state; proxying", "actor", ref.atespace+"/"+ref.name, "err", err)
 		return true, false, wake{}
 	}
+	// A Cluster's crashed core only: read its entry before taking g.mu, so a
+	// slow read stops this request, not every request. The dialer would
+	// revert and resume it, which is not for a Cluster being deleted.
+	var gone bool
+	var goneErr error
+	deletingRead := false
+	if state == ateapi.ActorState_ACTOR_STATE_CRASHED && mayWake {
+		if dp, ok := dataPlaneOf(ref); ok && g.deleting != nil {
+			deletingRead = true
+			dctx, dcancel := context.WithTimeout(ctx, stateWait)
+			gone, goneErr = g.deleting(dctx, dp)
+			dcancel()
+		}
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	switch state {
@@ -90,12 +104,10 @@ func (g *gateway) check(ctx context.Context, ref actorRef, mayWake bool) (ok, as
 		return true, false, wake{}
 	case ateapi.ActorState_ACTOR_STATE_CRASHED:
 		if mayWake {
-			if dp, ok := dataPlaneOf(ref); ok && g.deleting != nil {
-				// The dialer would revert and resume it: not for a Cluster
-				// being deleted. A failed read waits, as a failed wake.
-				if gone, err := g.deleting(ctx, dp); err != nil {
+			if deletingRead {
+				if goneErr != nil { // a failed read waits, as a failed wake
 					w := g.wakes[ref]
-					w.started, w.ended, w.err = now, now, err
+					w.started, w.ended, w.err = now, now, goneErr
 					g.wakes[ref] = w
 					return false, false, w
 				} else if gone {

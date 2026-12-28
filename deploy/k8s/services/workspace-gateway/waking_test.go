@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -306,46 +307,95 @@ func TestACoreWithoutRoomKeepsWaking(t *testing.T) {
 	}
 }
 
-func TestMarkedClusterIsNotWoken(t *testing.T) {
+func TestMarkedClusterAsleepIsNotWoken(t *testing.T) {
+	f := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	g := wakingGateway(f)
+	g.deleting = func(context.Context, string) (bool, error) { return true, nil }
 	core := clusterRef("dp_abc")
-	for _, state := range []ateapi.ActorState{
-		ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_CRASHED,
-	} {
-		f := newFakeWaker(state)
-		g := wakingGateway(f)
-		g.deleting = func(context.Context, string) (bool, error) { return true, nil }
-		ok, _, w := g.check(context.Background(), core, true)
-		if ok {
-			t.Fatalf("%v: proxied, want held", state)
-		}
-		if state == ateapi.ActorState_ACTOR_STATE_SUSPENDED {
-			// The gate runs in resume, apart from this check: wait for it.
-			deadline := time.Now().Add(5 * time.Second)
-			for {
-				g.mu.Lock()
-				w = g.wakes[core]
-				g.mu.Unlock()
-				if w.deleting || time.Now().After(deadline) {
-					break
-				}
-				time.Sleep(time.Millisecond)
-			}
-		}
-		if !w.deleting {
-			t.Fatalf("%v: %+v, want a deleting wake", state, w)
-		}
-		if _, resumes := f.counts(); resumes != 0 {
-			t.Fatalf("%v: %d resumes, want none", state, resumes)
-		}
-		// A second look starts no resume either.
-		if ok, _, w = g.check(context.Background(), core, true); ok || !w.deleting {
-			t.Fatalf("%v second: ok=%v %+v", state, ok, w)
-		}
-		if _, resumes := f.counts(); resumes != 0 {
-			t.Fatalf("%v second: %d resumes, want none", state, resumes)
-		}
+	if ok, _, _ := g.check(context.Background(), core, true); ok {
+		t.Fatal("a marked, asleep Cluster was proxied")
 	}
-	// A personal workspace is not touched by the gate.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		g.mu.Lock()
+		w := g.wakes[core]
+		g.mu.Unlock()
+		if w.deleting || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	g.mu.Lock()
+	deleting := g.wakes[core].deleting
+	g.mu.Unlock()
+	if !deleting {
+		t.Fatal("no deleting wake recorded")
+	}
+	if _, resumes := f.counts(); resumes != 0 {
+		t.Fatalf("%d resumes, want none", resumes)
+	}
+}
+
+func TestMarkedClusterCrashedIsNotWoken(t *testing.T) {
+	f := newFakeWaker(ateapi.ActorState_ACTOR_STATE_CRASHED)
+	g := wakingGateway(f)
+	g.deleting = func(context.Context, string) (bool, error) { return true, nil }
+	ok, _, w := g.check(context.Background(), clusterRef("dp_abc"), true)
+	if ok || !w.deleting {
+		t.Fatalf("ok=%v %+v, want a deleting wake", ok, w)
+	}
+	if _, resumes := f.counts(); resumes != 0 {
+		t.Fatalf("%d resumes, want none", resumes)
+	}
+}
+
+func TestMarkedClusterFailedReadTriedAgainAfterBackoff(t *testing.T) {
+	f := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	g := wakingGateway(f)
+	var reads atomic.Int32
+	g.deleting = func(context.Context, string) (bool, error) {
+		reads.Add(1)
+		return false, errors.New("entry read failed")
+	}
+	core := clusterRef("dp_abc")
+	g.resume(core)
+	if _, resumes := f.counts(); resumes != 0 {
+		t.Fatalf("%d resumes, want none", resumes)
+	}
+	g.mu.Lock()
+	w := g.wakes[core]
+	g.mu.Unlock()
+	if w.ended.IsZero() || w.err == nil {
+		t.Fatalf("no failed wake recorded: %+v", w)
+	}
+	// Before wakeBackoff, check starts no new wake; after it, it tries again.
+	if ok, _ := g.awake(context.Background(), core); ok {
+		t.Fatal("a failed wake was proxied")
+	}
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("entry read %d times before backoff, want 1", n)
+	}
+	g.mu.Lock()
+	w = g.wakes[core]
+	w.ended = time.Now().Add(-wakeBackoff)
+	g.wakes[core] = w
+	g.mu.Unlock()
+	if ok, _ := g.awake(context.Background(), core); ok {
+		t.Fatal("a retried wake was proxied")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for reads.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if n := reads.Load(); n != 2 {
+		t.Fatalf("entry read %d times after backoff, want 2", n)
+	}
+	if _, resumes := f.counts(); resumes != 0 {
+		t.Fatalf("%d resumes, want none", resumes)
+	}
+}
+
+func TestPersonalWorkspaceIsNotGated(t *testing.T) {
 	f := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
 	g := wakingGateway(f)
 	g.deleting = func(context.Context, string) (bool, error) { return true, nil }
@@ -354,7 +404,7 @@ func TestMarkedClusterIsNotWoken(t *testing.T) {
 	}
 	<-f.done
 	if _, resumes := f.counts(); resumes != 1 {
-		t.Fatalf("personal workspace: %d resumes, want 1", resumes)
+		t.Fatalf("%d resumes, want 1", resumes)
 	}
 }
 
@@ -374,9 +424,9 @@ func TestUnmarkedClusterWakesAsBefore(t *testing.T) {
 func TestResumeReadFailureIsAFailedWake(t *testing.T) {
 	f := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
 	g := wakingGateway(f)
-	reads := 0
+	var reads atomic.Int32
 	g.deleting = func(context.Context, string) (bool, error) {
-		reads++
+		reads.Add(1)
 		return false, errors.New("entry read failed")
 	}
 	g.resume(clusterRef("dp_abc"))
@@ -389,7 +439,221 @@ func TestResumeReadFailureIsAFailedWake(t *testing.T) {
 	if w.ended.IsZero() || w.err == nil {
 		t.Fatalf("no failed wake recorded: %+v", w)
 	}
-	if reads != 1 {
-		t.Fatalf("entry read %d times, want one per wake", reads)
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("entry read %d times, want one per wake", n)
+	}
+}
+
+// entryReadWaker answers CRASHED for a Cluster's core and RUNNING for any
+// other actor, so a held entry read can be timed against another workspace.
+type entryReadWaker struct {
+	mu      sync.Mutex
+	resumes int
+}
+
+func (f *entryReadWaker) ActorState(_ context.Context, ref actorRef) (ateapi.ActorState, error) {
+	if _, ok := dataPlaneOf(ref); ok {
+		return ateapi.ActorState_ACTOR_STATE_CRASHED, nil
+	}
+	return ateapi.ActorState_ACTOR_STATE_RUNNING, nil
+}
+
+func (f *entryReadWaker) Resume(_ context.Context, _ actorRef) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resumes++
+	return nil
+}
+
+func TestCheckDoesNotHoldLockDuringEntryRead(t *testing.T) {
+	f := &entryReadWaker{}
+	g := wakingGateway(f)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	g.deleting = func(context.Context, string) (bool, error) {
+		once.Do(func() { close(entered) })
+		<-release
+		return true, nil
+	}
+	core := clusterRef("dp_abc")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ok, _, w := g.check(context.Background(), core, true)
+		if ok || !w.deleting {
+			t.Errorf("core: ok=%v %+v, want a deleting wake", ok, w)
+		}
+	}()
+	<-entered // the entry read is held, as a slow database would hold it
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		<-done
+	}()
+	other := make(chan struct{})
+	go func() {
+		defer close(other)
+		if ok, _ := g.awake(context.Background(), testRef); !ok {
+			t.Error("another workspace was not answered")
+		}
+	}()
+	select {
+	case <-other:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a running workspace waited on the entry read: g.mu was held")
+	}
+}
+
+func TestMarkedFunctionUsesEntry(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	f.keys.seen["dp_abc"] = false // no entry: a Cluster made by older code
+	if marked, err := f.c.marked(context.Background(), "dp_abc"); err != nil || marked {
+		t.Fatalf("no entry: marked=%v err=%v, want false", marked, err)
+	}
+	if err := f.keys.MarkDeleting(context.Background(), "dp_abc"); err != nil {
+		t.Fatal(err)
+	}
+	if marked, err := f.c.marked(context.Background(), "dp_abc"); err != nil || !marked {
+		t.Fatalf("marked: marked=%v err=%v, want true", marked, err)
+	}
+	if err := f.keys.Tombstone(context.Background(), "dp_abc"); err != nil {
+		t.Fatal(err)
+	}
+	if marked, err := f.c.marked(context.Background(), "dp_abc"); err != nil || !marked {
+		t.Fatalf("tombstone: marked=%v err=%v, want true", marked, err)
+	}
+}
+
+func TestMarkedFunctionGatesWakes(t *testing.T) {
+	for _, state := range []ateapi.ActorState{
+		ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_CRASHED,
+	} {
+		f := newClusterFixture(t, 200)
+		w := newFakeWaker(state)
+		f.c.g.waker = w
+		f.c.g.deleting = f.c.marked
+		f.keys.seen["dp_abc"] = false // no entry: a Cluster made by older code
+		// No entry: a Cluster made by older code still wakes (a crashed one
+		// is proxied, and the dialer reverts it; an asleep one resumes).
+		if ok, _ := f.c.g.awake(context.Background(), clusterRef("dp_abc")); ok && state == ateapi.ActorState_ACTOR_STATE_SUSPENDED {
+			t.Fatalf("%v without an entry: proxied without a wake", state)
+		}
+		if state == ateapi.ActorState_ACTOR_STATE_SUSPENDED {
+			<-w.done
+			if _, resumes := w.counts(); resumes != 1 {
+				t.Fatalf("%v without an entry: %d resumes, want 1", state, resumes)
+			}
+		} else if _, resumes := w.counts(); resumes != 0 {
+			t.Fatalf("%v without an entry: %d resumes, want none (the dialer reverts it)", state, resumes)
+		}
+		// Marked: nothing is resumed. Wait for the first resume to finish
+		// clearing its wake before resetting the maps.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			f.c.g.mu.Lock()
+			_, pending := f.c.g.wakes[clusterRef("dp_abc")]
+			f.c.g.mu.Unlock()
+			if !pending || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		w.mu.Lock()
+		w.state = state
+		w.mu.Unlock()
+		f.c.g.wakes = map[actorRef]wake{}
+		f.c.g.running = map[actorRef]time.Time{}
+		if err := f.keys.MarkDeleting(context.Background(), "dp_abc"); err != nil {
+			t.Fatal(err)
+		}
+		ok, _, wk := f.c.g.check(context.Background(), clusterRef("dp_abc"), true)
+		if ok {
+			t.Fatalf("%v marked: proxied, want held", state)
+		}
+		if state == ateapi.ActorState_ACTOR_STATE_SUSPENDED {
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				f.c.g.mu.Lock()
+				wk = f.c.g.wakes[clusterRef("dp_abc")]
+				f.c.g.mu.Unlock()
+				if wk.deleting || time.Now().After(deadline) {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+		if !wk.deleting {
+			t.Fatalf("%v marked: %+v, want a deleting wake", state, wk)
+		}
+		want := 0
+		if state == ateapi.ActorState_ACTOR_STATE_SUSPENDED {
+			want = 1
+		}
+		if _, resumes := w.counts(); resumes != want {
+			t.Fatalf("%v marked: %d resumes, want still %d", state, resumes, want)
+		}
+	}
+}
+
+func TestWaitAwakeReturnsAtOnceWhenDeleting(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	w := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	f.c.g.waker = w
+	f.c.g.deleting = func(context.Context, string) (bool, error) { return true, nil }
+	start := time.Now()
+	wk, ok := f.c.waitAwake(context.Background(), "dp_abc", clusterRef("dp_abc"), 30*time.Second, wake{})
+	if ok || !wk.deleting {
+		t.Fatalf("ok=%v %+v, want a deleting wake", ok, wk)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("waitAwake took %v, want well before the 30s limit", elapsed)
+	}
+}
+
+func TestCrashedCoreEntryReadFailureIsNotProxied(t *testing.T) {
+	f := newFakeWaker(ateapi.ActorState_ACTOR_STATE_CRASHED)
+	g := wakingGateway(f)
+	g.deleting = func(context.Context, string) (bool, error) { return false, errors.New("entry read failed") }
+	ok, _, w := g.check(context.Background(), clusterRef("dp_abc"), true)
+	if ok || w.err == nil {
+		t.Fatalf("ok=%v %+v, want a failed wake, not a proxy", ok, w)
+	}
+	if _, resumes := f.counts(); resumes != 0 {
+		t.Fatalf("%d resumes, want none", resumes)
+	}
+}
+
+func TestWakeRequestWithoutAnEntryAndMarked(t *testing.T) {
+	// Without an entry (a Cluster made by older code): 202 and one resume.
+	f := newClusterFixture(t, 200)
+	w := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	f.c.g.waker = w
+	f.c.g.deleting = f.c.marked
+	f.keys.seen["dp_abc"] = false
+	if r := f.do("POST", "/_clusters/dp_abc/wake", "svc-token", ""); r.Code != http.StatusAccepted {
+		t.Fatalf("no entry: %d %s", r.Code, r.Body)
+	}
+	<-w.done
+	if _, resumes := w.counts(); resumes != 1 {
+		t.Fatalf("no entry: %d resumes, want 1", resumes)
+	}
+	// Marked: 409 deleting and no resume.
+	f2 := newClusterFixture(t, 200)
+	w2 := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	f2.c.g.waker = w2
+	f2.c.g.deleting = f2.c.marked
+	if err := f2.keys.MarkDeleting(context.Background(), "dp_abc"); err != nil {
+		t.Fatal(err)
+	}
+	if r := f2.do("POST", "/_clusters/dp_abc/wake", "svc-token", ""); r.Code != http.StatusConflict ||
+		!strings.Contains(r.Body.String(), `"code":"deleting"`) {
+		t.Fatalf("marked: %d %s", r.Code, r.Body)
+	}
+	if _, resumes := w2.counts(); resumes != 0 {
+		t.Fatalf("marked: %d resumes, want none", resumes)
 	}
 }

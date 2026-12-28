@@ -140,13 +140,16 @@ type stateLeases interface {
 
 // stateCopy is what this replica knows of one Cluster's copy.
 type stateCopy struct {
-	busy   sync.Mutex // one copy or restore of it at a time here; the core allows one too
-	known  bool       // last, first and later are what the bucket has
-	last   *statePart // nil: there is no copy
-	first  int64      // size of the generation's first part
-	later  int64      // of the others together
-	next   time.Time
-	failed int // restores the core refused in a row
+	busy  sync.Mutex // one copy or restore of it at a time here; the core allows one too
+	known bool       // last, first and later are what the bucket has
+	// noEntryLogged: the missing-entry note for this Cluster was already
+	// written, so every part after the first stays quiet.
+	noEntryLogged bool
+	last          *statePart // nil: there is no copy
+	first         int64      // size of the generation's first part
+	later         int64      // of the others together
+	next          time.Time
+	failed        int // restores the core refused in a row
 	// unasked: since when a core that wants its settings could not be asked whether it is behind.
 	unasked time.Time
 
@@ -447,9 +450,9 @@ func (s *stateCopies) prune(ctx context.Context, dp string, generation uint64) e
 
 // restore sends the core the last generation. c is locked.
 func (s *stateCopies) restore(ctx context.Context, dp string, ref actorRef, c *stateCopy) error {
-	if gone, err := s.gone(ctx, dp); err != nil {
+	if marked, err := s.marked(ctx, dp); err != nil {
 		return err
-	} else if gone {
+	} else if marked {
 		return errClusterDeleting
 	}
 	parts, err := s.latest(ctx, dp)
@@ -493,9 +496,9 @@ func (s *stateCopies) restore(ctx context.Context, dp string, ref actorRef, c *s
 // BringBack makes sure that a core about to get its settings, with which Quark starts there, has the state it should:
 // nil when it does. errStateRestoring: it is getting it, and its settings after that.
 func (s *stateCopies) BringBack(ctx context.Context, dp string, ref actorRef) error {
-	if gone, err := s.gone(ctx, dp); err != nil {
+	if marked, err := s.marked(ctx, dp); err != nil {
 		return err
-	} else if gone {
+	} else if marked {
 		return errClusterDeleting
 	}
 	c := s.cluster(dp)
@@ -572,31 +575,35 @@ func (s *stateCopies) forgetCopy(ctx context.Context, dp string, c *stateCopy) e
 	return s.store.Delete(ctx, keys)
 }
 
-// afterPut re-reads the Cluster's entry after a Put landed: marked or gone
+// afterPut re-reads the Cluster's entry after a Put landed: only a mark
 // means a deletion on another replica has passed its list, so this copy
-// removes itself again. A failed read removes nothing and is logged.
+// removes itself again. A missing entry is a live Cluster made or changed
+// by older code: the copy is kept, logged once per Cluster. A failed read
+// removes nothing and is logged.
 func (s *stateCopies) afterPut(ctx context.Context, dp string, c *stateCopy) (bool, error) {
 	exists, marked, err := s.leases.Entry(ctx, dp)
 	if err != nil {
 		slog.Warn("state copy: reading its entry after storing a part", "dp", dp, "err", err)
 		return false, nil
 	}
-	if marked || !exists {
+	if marked {
 		if err := s.forgetCopy(ctx, dp, c); err != nil {
 			return false, err
 		}
 		return true, nil
 	}
+	if !exists && !c.noEntryLogged {
+		c.noEntryLogged = true
+		slog.Warn("state copy: no entry for a Cluster, keeping its copy", "dp", dp)
+	}
 	return false, nil
 }
 
-// gone stops giving a copy back: marked, or gone after a step.
-func (s *stateCopies) gone(ctx context.Context, dp string) (bool, error) {
-	exists, marked, err := s.leases.Entry(ctx, dp)
-	if err != nil {
-		return false, err
-	}
-	return marked || !exists, nil
+// marked stops giving a copy back: only the mark. A missing entry is a
+// live Cluster made or changed by older code, and its copy is kept.
+func (s *stateCopies) marked(ctx context.Context, dp string) (bool, error) {
+	_, marked, err := s.leases.Entry(ctx, dp)
+	return marked, err
 }
 
 // read is the parts one after the other, some of them opened ahead: a generation can have many small ones.

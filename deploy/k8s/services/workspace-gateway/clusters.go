@@ -86,8 +86,9 @@ type clusterKeyStore interface {
 	Key(ctx context.Context, dp string) ([]byte, error) // nil, nil: none yet
 	SaveKey(ctx context.Context, dp string, key []byte) error
 	// Entry reads the Cluster's own CLUSTER#<dp> entry: exists, and marked
-	// (deleting_at set, or a tombstone with no key). A missing entry counts as
-	// deleted for every read after a step; only a first provision may find none.
+	// (deleting_at set, or a tombstone with no key). A missing entry is not
+	// proof of a deletion: a live Cluster made or changed by older code has
+	// none. Only provision's post-make check treats a missing entry as gone.
 	Entry(ctx context.Context, dp string) (exists, marked bool, err error)
 	// MarkDeleting sets deleting_at on the entry, making a bare entry when
 	// there is none: a PUT racing this DELETE must find the mark, not a key.
@@ -98,17 +99,27 @@ type clusterKeyStore interface {
 	Tombstone(ctx context.Context, dp string) error
 }
 
-// errClusterDeleting: the Cluster is being deleted (marked, or gone after a step).
+// errClusterDeleting: the Cluster is marked deleting.
 var errClusterDeleting = errors.New("this Cluster is being deleted")
 
 // gone reads the Cluster's entry after a step that may have raced a deletion:
-// marked or missing means gone. A failed read removes nothing.
+// marked or missing means gone. Only provision uses it, after ensureKey has
+// just read or made the entry in the same request, so a missing entry there
+// means an older replica removed it. Everywhere else a missing entry is a
+// live Cluster made or changed by older code: marked is what counts.
 func (c *clusters) gone(ctx context.Context, dp string) (bool, error) {
 	exists, marked, err := c.keys.Entry(ctx, dp)
 	if err != nil {
 		return false, err
 	}
 	return marked || !exists, nil
+}
+
+// marked reads only the mark, for a wake: a missing entry is a live Cluster
+// made or changed by older code, and a finished tombstone counts as marked.
+func (c *clusters) marked(ctx context.Context, dp string) (bool, error) {
+	_, marked, err := c.keys.Entry(ctx, dp)
+	return marked, err
 }
 
 // corePusher hands a core its settings over workspace-pairing (ateProvisioner.post).
@@ -516,10 +527,10 @@ func (c *clusters) suspend(w http.ResponseWriter, r *http.Request, dp string) {
 // wake starts waking a Cluster's core and answers at once: 202, or 409 no_room while the Quark Cluster has no room
 // for it (its last wake, within the last minute, failed for that; it keeps trying on its own).
 func (c *clusters) wake(w http.ResponseWriter, r *http.Request, dp string) {
-	if gone, err := c.gone(r.Context(), dp); err != nil {
+	if marked, err := c.marked(r.Context(), dp); err != nil {
 		clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
 		return
-	} else if gone {
+	} else if marked {
 		clusterError(w, http.StatusConflict, "deleting", errClusterDeleting.Error())
 		return
 	}
@@ -572,10 +583,10 @@ func (c *clusters) upgrade(w http.ResponseWriter, r *http.Request, dp string) {
 		clusterError(w, http.StatusNotImplemented, "not_supported", "this Quark Cluster can't upgrade Clusters")
 		return
 	}
-	if gone, err := c.gone(r.Context(), dp); err != nil {
+	if marked, err := c.marked(r.Context(), dp); err != nil {
 		clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
 		return
-	} else if gone {
+	} else if marked {
 		clusterError(w, http.StatusConflict, "deleting", errClusterDeleting.Error())
 		return
 	}
@@ -602,7 +613,7 @@ func (c *clusters) upgrade(w http.ResponseWriter, r *http.Request, dp string) {
 			// Re-read before each further actor: a deletion on the other
 			// replica stops the rest. An upgrade makes no actor, so there is
 			// nothing to take back; it may leave an egress policy or a template.
-			if gone, err := c.gone(base, dp); err != nil || gone {
+			if marked, err := c.marked(base, dp); err != nil || marked {
 				if err != nil {
 					slog.Warn("cluster upgrade: reading its entry", "dp", dp, "err", err)
 				}
@@ -680,13 +691,13 @@ func (c *clusters) syncEgress(dp string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if gone, err := c.gone(ctx, dp); err != nil {
+		if marked, err := c.marked(ctx, dp); err != nil {
 			slog.Warn("cluster egress policy: reading its entry", "dp", dp, "err", err)
 			c.mu.Lock()
 			delete(c.egressSynced, dp)
 			c.mu.Unlock()
 			return
-		} else if gone {
+		} else if marked {
 			return
 		}
 		opts, err := c.coreEgress(ctx, dp)
@@ -739,7 +750,10 @@ func (c *clusters) provision(ctx context.Context, dp, code, org, owner string) e
 		return err
 	}
 	// A deletion may have marked the entry while the actor was being made: it
-	// goes again, and the provision is refused.
+	// goes again, and the provision is refused. gone, not marked, here:
+	// ensureKey has just read or made the entry in this same request, so a
+	// missing entry means an older replica removed it while the core was
+	// being made.
 	if gone, err := c.gone(ctx, dp); err != nil {
 		slog.Warn("cluster provision: reading its entry after making it", "dp", dp, "err", err)
 		return fmt.Errorf("reading the Cluster's entry: %w", err)
@@ -769,9 +783,9 @@ func (c *clusters) ensureKey(ctx context.Context, dp string) ([]byte, error) {
 }
 
 func (c *clusters) pushSettings(ctx context.Context, dp, code string) error {
-	if gone, err := c.gone(ctx, dp); err != nil {
+	if marked, err := c.marked(ctx, dp); err != nil {
 		return fmt.Errorf("reading the Cluster's entry: %w", err)
-	} else if gone {
+	} else if marked {
 		return errClusterDeleting
 	}
 	key, err := c.keys.Key(ctx, dp)
@@ -1096,7 +1110,9 @@ func (c *clusters) waitAwake(ctx context.Context, dp string, ref actorRef, wait 
 			continue // the keeper resumes it
 		}
 		var ok bool
-		if ok, wk = c.g.awake(ctx, ref); ok && c.answers(ctx, dp, ref) {
+		if ok, wk = c.g.awake(ctx, ref); wk.deleting {
+			return wk, false // being deleted: the caller answers at once, not at the wait's end
+		} else if ok && c.answers(ctx, dp, ref) {
 			return wk, true
 		}
 	}

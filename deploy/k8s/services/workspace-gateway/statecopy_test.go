@@ -418,3 +418,44 @@ func TestStateCopyBringsNothingBackToAMarkedCluster(t *testing.T) {
 		t.Fatalf("BringBack: %v", err)
 	}
 }
+
+func TestStateCopyKeepsCopyWithoutAnEntry(t *testing.T) {
+	r := newStateRig()
+	r.entryExists = false // a live Cluster made by older code: no entry
+	r.look("all")
+	if got := r.store.keys(); got != "1.0" {
+		t.Fatalf("parts without an entry: %s, want 1.0", got)
+	}
+	r.look("more")
+	if got := r.store.keys(); got != "1.0 1.1" {
+		t.Fatalf("parts without an entry: %s, want 1.0 1.1", got)
+	}
+}
+
+func TestBringBackGoesOnWithoutAnEntry(t *testing.T) {
+	r := newStateRig()
+	r.entryExists = false
+	if err := r.BringBack(context.Background(), "dp_a", clusterRef("dp_a")); errors.Is(err, errClusterDeleting) {
+		t.Fatalf("BringBack refused a Cluster without an entry: %v", err)
+	}
+}
+
+func TestRestoreGoesOnWithoutAnEntry(t *testing.T) {
+	r := newStateRig()
+	r.entryExists = false // a live Cluster made by older code: no entry
+	r.look("all")
+	r.core.at = statePart{} // behind: gets its copy back
+	r.look("")
+	if len(r.core.restored) != 1 {
+		t.Fatalf("restored %q, want the copy given back", r.core.restored)
+	}
+	// Marked: nothing is given back.
+	r2 := newStateRig()
+	r2.entryMarked = true
+	r2.look("all")
+	r2.core.at = statePart{}
+	r2.look("")
+	if len(r2.core.restored) != 0 {
+		t.Fatalf("restored %q to a marked Cluster", r2.core.restored)
+	}
+}

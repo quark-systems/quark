@@ -66,8 +66,8 @@ func (m *memClusterKeys) SaveKey(_ context.Context, dp string, key []byte) error
 func (m *memClusterKeys) Entry(_ context.Context, dp string) (bool, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, hasKey := m.keys[dp]
-	return hasKey || m.seen[dp] || m.marked[dp] || m.tomb[dp], m.marked[dp] || m.tomb[dp], nil
+	// The entry, not the key: a test may hold a key without an entry.
+	return m.seen[dp] || m.marked[dp] || m.tomb[dp], m.marked[dp] || m.tomb[dp], nil
 }
 func (m *memClusterKeys) MarkDeleting(_ context.Context, dp string) error {
 	m.mu.Lock()
@@ -1235,5 +1235,126 @@ func TestProvisionHeldAtSaveKeyByAMark(t *testing.T) {
 	}
 	if len(f.prov.provision) != 0 || keyOf(t, f, "dp_abc") != nil {
 		t.Fatal("a key or core was made over a mark")
+	}
+}
+
+func TestSyncEgressWithoutAnEntryAndMarked(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	f.c.g.waker = newFakeWaker(ateapi.ActorState_ACTOR_STATE_RUNNING)
+	f.keys.seen["dp_abc"] = false // no entry: a Cluster made by older code
+	f.c.syncEgress("dp_abc")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f.prov.mu.Lock()
+		n := len(f.prov.egress)
+		f.prov.mu.Unlock()
+		if n > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	f.prov.mu.Lock()
+	egress := len(f.prov.egress)
+	f.prov.mu.Unlock()
+	if egress != 1 {
+		t.Fatalf("no entry: %d egress puts, want one", egress)
+	}
+	f2 := newClusterFixture(t, 200)
+	f2.c.g.waker = newFakeWaker(ateapi.ActorState_ACTOR_STATE_RUNNING)
+	if err := f2.keys.MarkDeleting(context.Background(), "dp_abc"); err != nil {
+		t.Fatal(err)
+	}
+	f2.c.syncEgress("dp_abc")
+	time.Sleep(50 * time.Millisecond)
+	f2.prov.mu.Lock()
+	egress2 := len(f2.prov.egress)
+	f2.prov.mu.Unlock()
+	if egress2 != 0 {
+		t.Fatalf("marked: %d egress puts, want none", egress2)
+	}
+}
+
+func TestWorkerHostPutWithoutAnEntryAndMarked(t *testing.T) {
+	f, actors, _ := newWorkerFixture(t)
+	actors.actors[clusterRef("dp_abc")] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	actors.actors[actorRef{"dp-abc", "w-w1"}] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	f.keys.seen["dp_abc"] = false
+	if w := f.do("PUT", "/_clusters/dp_abc/machines/w1", "svc-token", ""); w.Code != 200 {
+		t.Fatalf("no entry: %d %s", w.Code, w.Body)
+	}
+	if len(f.prov.provision) != 1 {
+		t.Fatalf("no entry: provisioned %v, want the host", f.prov.provision)
+	}
+	f2, _, _ := newWorkerFixture(t)
+	if err := f2.keys.MarkDeleting(context.Background(), "dp_abc"); err != nil {
+		t.Fatal(err)
+	}
+	if w := f2.do("PUT", "/_clusters/dp_abc/machines/w1", "svc-token", ""); w.Code != http.StatusConflict {
+		t.Fatalf("marked: %d %s", w.Code, w.Body)
+	}
+	if len(f2.prov.provision) != 0 {
+		t.Fatalf("marked: provisioned %v, want none", f2.prov.provision)
+	}
+}
+
+func TestUpgradeWithoutAnEntryAndMarked(t *testing.T) {
+	f, actors, _ := newWorkerFixture(t)
+	actors.actors[clusterRef("dp_abc")] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	actors.actors[actorRef{"dp-abc", "w-p1"}] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	up := &fakeUpgrader{done: make(chan struct{}, 4)}
+	f.c.g.upgrader = up
+	f.keys.seen["dp_abc"] = false
+	if w := f.do("POST", "/_clusters/dp_abc/upgrade", "svc-token", ""); w.Code != 202 {
+		t.Fatalf("no entry: %d %s", w.Code, w.Body)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for f.c.isUpgrading("dp_abc") && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(up.calls) == 0 {
+		t.Fatal("no entry: nothing was moved")
+	}
+	f2, _, _ := newWorkerFixture(t)
+	up2 := &fakeUpgrader{done: make(chan struct{}, 4)}
+	f2.c.g.upgrader = up2
+	if err := f2.keys.MarkDeleting(context.Background(), "dp_abc"); err != nil {
+		t.Fatal(err)
+	}
+	if w := f2.do("POST", "/_clusters/dp_abc/upgrade", "svc-token", ""); w.Code != http.StatusConflict {
+		t.Fatalf("marked: %d %s", w.Code, w.Body)
+	}
+	if len(up2.calls) != 0 {
+		t.Fatalf("marked: moved %v, want nothing", up2.calls)
+	}
+}
+
+func TestPushSettingsWithoutAnEntryAndMarked(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	f.keys.seen["dp_abc"] = false // no entry, and no key
+	err := f.c.pushSettings(context.Background(), "dp_abc", "")
+	if err == nil || !strings.Contains(err.Error(), "no secrets key for this Cluster") || errors.Is(err, errClusterDeleting) {
+		t.Fatalf("no entry: %v, want no secrets key", err)
+	}
+	if err := f.keys.SaveKey(context.Background(), "dp_abc", make([]byte, 32)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.pushSettings(context.Background(), "dp_abc", ""); err != nil {
+		t.Fatalf("with a key: %v", err)
+	}
+	if f.push.count() != 1 {
+		t.Fatalf("settings pushed %d times, want once", f.push.count())
+	}
+	f2 := newClusterFixture(t, 200)
+	if err := f2.keys.SaveKey(context.Background(), "dp_abc", make([]byte, 32)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f2.keys.MarkDeleting(context.Background(), "dp_abc"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f2.c.pushSettings(context.Background(), "dp_abc", ""); !errors.Is(err, errClusterDeleting) {
+		t.Fatalf("marked: %v, want errClusterDeleting", err)
+	}
+	if f2.push.count() != 0 {
+		t.Fatal("settings were sent to a marked Cluster")
 	}
 }
