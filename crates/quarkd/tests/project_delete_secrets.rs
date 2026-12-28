@@ -458,6 +458,210 @@ async fn unlanded_work_refuses_before_any_secret_is_removed() {
     let kept = store.get_project(&project.id).unwrap();
     assert!(kept.archived_at.is_some());
     assert!(audit_actions(&store).is_empty());
+    assert!(
+        store
+            .audit_log_rows_for_tests()
+            .unwrap()
+            .iter()
+            .all(|r| r.action != "project.delete"),
+        "unlanded work is refused, not a deletion"
+    );
+}
+
+#[tokio::test]
+async fn a_delete_that_stops_part_way_records_failed_then_done_with_the_owner() {
+    let _guard = TEST_LOCK.lock().await;
+    let cloud = cloud();
+    cloud.reset();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _engine, _state, app) = setup(dir.path());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "FailThenDone".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .set_project_owner(
+            &project.id,
+            &quarkd::store::ProjectOwner::from_github(
+                "https://cp.example",
+                "usr_owner",
+                Some("Owner Ada"),
+                "42",
+                "ownerada",
+            ),
+        )
+        .unwrap();
+    store
+        .put_project_secret(&row("sec_edge001", &project.id, "HF_TOKEN", "edge"))
+        .unwrap();
+    cloud.fail.lock().unwrap().insert("sec_edge001".into());
+    let (status, _body) = call_body(
+        &app,
+        "DELETE",
+        &format!("/v1/projects/{}", project.id),
+        Some(json!({"confirm_name": "FailThenDone"})),
+    )
+    .await;
+    assert_eq!(status, 502);
+    // The Project is still there, and the deletion is recorded as
+    // failed, with the owner it had.
+    assert!(store.get_project(&project.id).is_ok());
+    let deletes: Vec<_> = store
+        .audit_log_rows_for_tests()
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.action == "project.delete")
+        .collect();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].result, "failed");
+    assert_eq!(deletes[0].kind, "project");
+    assert_eq!(deletes[0].target_id, project.id);
+    assert_eq!(deletes[0].project_id.as_deref(), Some(project.id.as_str()));
+    assert_eq!(deletes[0].accountable_source, "owner");
+    assert_eq!(deletes[0].accountable_subject.as_deref(), Some("usr_owner"));
+    assert_eq!(deletes[0].before_subject.as_deref(), Some("usr_owner"));
+    assert_eq!(deletes[0].after_subject, None);
+    // Finishing the delete records `done`, again with the owner.
+    cloud.fail.lock().unwrap().remove("sec_edge001");
+    let (status, _body) = call_body(
+        &app,
+        "DELETE",
+        &format!("/v1/projects/{}", project.id),
+        Some(json!({"confirm_name": "FailThenDone"})),
+    )
+    .await;
+    assert_eq!(status, 204);
+    assert!(store.get_project(&project.id).is_err());
+    let deletes: Vec<_> = store
+        .audit_log_rows_for_tests()
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.action == "project.delete")
+        .collect();
+    assert_eq!(deletes.len(), 2);
+    assert_eq!(deletes[1].result, "done");
+    assert_eq!(deletes[1].before_subject.as_deref(), Some("usr_owner"));
+    assert_eq!(deletes[1].accountable_source, "owner");
+    // The Project's name appears in no audit column.
+    for row in &deletes {
+        assert!(!format!("{row:?}").contains("FailThenDone"));
+    }
+}
+
+#[tokio::test]
+async fn a_delete_that_stops_at_the_files_records_failed_then_done() {
+    let _guard = TEST_LOCK.lock().await;
+    let cloud = cloud();
+    cloud.reset();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _engine, _state, app) = setup(dir.path());
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "FilesFail".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .set_project_owner(
+            &project.id,
+            &quarkd::store::ProjectOwner::from_github(
+                "https://cp.example",
+                "usr_owner",
+                Some("Owner Ada"),
+                "42",
+                "ownerada",
+            ),
+        )
+        .unwrap();
+    // A read-only workspace under this test's own home: removing
+    // its contents is refused, so the delete stops at the files.
+    #[cfg(not(unix))]
+    {
+        println!("skipping: the read-only fixture needs Unix file permissions");
+        return;
+    }
+    #[cfg(unix)]
+    let workspace = {
+        use std::os::unix::fs::PermissionsExt;
+        let workspace = dir
+            .path()
+            .join("quark-home")
+            .join("workspaces")
+            .join(&project.id);
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("keep"), "x").unwrap();
+        std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Mode 0500 stops nothing for root: probe whether the
+        // permissions actually hold here before relying on them.
+        if std::fs::write(workspace.join("probe"), "x").is_ok() {
+            let _ = std::fs::remove_file(workspace.join("probe"));
+            std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o755)).unwrap();
+            println!(
+                "skipping: permissions do not hold here (a mode-0500 directory \
+                 is still writable, e.g. when running as root)"
+            );
+            return;
+        }
+        workspace
+    };
+    #[cfg(unix)]
+    let _writable = WritableGuard(workspace.clone());
+    let (status, _body) = call_body(
+        &app,
+        "DELETE",
+        &format!("/v1/projects/{}", project.id),
+        Some(json!({"confirm_name": "FilesFail"})),
+    )
+    .await;
+    assert_eq!(status, 500);
+    assert!(store.get_project(&project.id).is_ok());
+    let deletes: Vec<_> = store
+        .audit_log_rows_for_tests()
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.action == "project.delete")
+        .collect();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].result, "failed");
+    assert_eq!(deletes[0].before_subject.as_deref(), Some("usr_owner"));
+    assert_eq!(deletes[0].accountable_source, "owner");
+    // Writable again: the delete finishes and records `done`.
+    #[cfg(unix)]
+    drop(_writable);
+    let (status, _body) = call_body(
+        &app,
+        "DELETE",
+        &format!("/v1/projects/{}", project.id),
+        Some(json!({"confirm_name": "FilesFail"})),
+    )
+    .await;
+    assert_eq!(status, 204);
+    assert!(store.get_project(&project.id).is_err());
+    let deletes: Vec<_> = store
+        .audit_log_rows_for_tests()
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.action == "project.delete")
+        .collect();
+    assert_eq!(deletes.len(), 2);
+    assert_eq!(deletes[1].result, "done");
+    assert_eq!(deletes[1].before_subject.as_deref(), Some("usr_owner"));
+}
+
+/// Restores write permission to a directory on drop, so a failed
+/// assertion in the files-stop test cannot leave a read-only
+/// folder behind for the temporary directory to fail cleaning up.
+#[cfg(unix)]
+struct WritableGuard(PathBuf);
+
+#[cfg(unix)]
+impl Drop for WritableGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
 }
 
 fn sweep(state: quarkd::api::AppState) -> quarkd::orphan_secrets::OrphanSecrets {

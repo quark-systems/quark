@@ -17,6 +17,7 @@ use crate::store::{AuditEntry, AuditResult};
 /// The person and provenance a handler reads from the request
 /// extensions. Absence of a [`Person`] means Quark does not know who
 /// the change was made by.
+#[derive(Clone)]
 pub(crate) struct AuditCall {
     pub person: Option<Person>,
     pub access: Option<crate::pairing::Access>,
@@ -92,6 +93,75 @@ impl AuditCall {
             }
         }
         entry
+    }
+
+    /// The `project.delete` entry for `project_id`, with the given
+    /// result. The actor is whoever deleted it; the accountable
+    /// person is explicit: the proven person who asked, else the
+    /// owner, else nobody known (a declared person is an actor but
+    /// not proven, so does not make themselves accountable). The
+    /// `before_*` columns hold the owner, the `after_*` columns stay
+    /// empty, and only ids are written: never the Project's name or
+    /// a claimed identity. For `done` the owner is the one read
+    /// inside the deletion transaction; for `failed` it may be the
+    /// one read at the start of the request.
+    pub fn project_delete(
+        &self,
+        project_id: String,
+        result: AuditResult,
+        owner: Option<&crate::store::ProjectOwner>,
+    ) -> AuditEntry {
+        let mut entry = AuditEntry::new("project.delete", "project", project_id.clone())
+            .with_project(project_id)
+            .with_result(result);
+        match &self.person {
+            Some(person) => {
+                let device = self.access.as_ref().map(|a| a.device.clone());
+                entry = entry.by_person(person.clone(), device);
+                if person.is_proven() {
+                    entry = entry.asked_by(person.clone());
+                }
+            }
+            None => match &self.access {
+                Some(a) => {
+                    entry = entry.by_device(a.device.clone());
+                }
+                None => {
+                    entry.actor_kind = crate::store::AuditActorKind::Unknown;
+                }
+            },
+        }
+        if entry.accountable.is_none() {
+            entry.accountable = Some(match &owner {
+                Some(owner) => crate::store::Accountable {
+                    person: crate::store::AuditPerson::from_owner(owner),
+                    source: crate::store::AccountableSource::Owner,
+                },
+                None => crate::store::Accountable {
+                    person: crate::store::AuditPerson::default(),
+                    source: crate::store::AccountableSource::NotKnown,
+                },
+            });
+        }
+        entry.owner_change = Some((owner.map(crate::store::TiePerson::of), None));
+        entry
+    }
+
+    /// Records a Project deletion that stopped part way, then the
+    /// caller returns the real error. Like [`AuditCall::record_after`]
+    /// the write is best effort: a failure here is logged and never
+    /// hides the error that stopped the deletion.
+    pub async fn record_failed_project(
+        &self,
+        state: &AppState,
+        project_id: String,
+        owner: Option<crate::store::ProjectOwner>,
+    ) {
+        self.record_after(
+            state,
+            self.project_delete(project_id, AuditResult::Failed, owner.as_ref()),
+        )
+        .await;
     }
 
     /// Records a removal that was asked for and did not happen, then
@@ -177,5 +247,163 @@ fn map_result(action: &str) -> AuditResult {
         "delete_failed" => AuditResult::Failed,
         "delete_requested" => AuditResult::Requested,
         _ => AuditResult::Done,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{ProjectOwner, Store};
+
+    fn store_with_project(name: &str) -> (Store, String) {
+        let store = Store::open_in_memory().unwrap();
+        let project = store
+            .create_project(quark_systems::CreateProject {
+                name: name.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        (store, project.id)
+    }
+
+    fn owner() -> ProjectOwner {
+        ProjectOwner::from_github(
+            "https://cp.example",
+            "usr_owner",
+            Some("Owner Ada"),
+            "42",
+            "ownerada",
+        )
+    }
+
+    fn proven_person() -> Person {
+        Person::from_oidc(
+            "https://id.example".into(),
+            "sub_deleter".into(),
+            Some("Deleter Dan".into()),
+            Some("dan@example.com".into()),
+        )
+        .unwrap()
+    }
+
+    fn delete_audited(store: &Store, audit: &AuditCall, id: &str) {
+        let audit = audit.clone();
+        let id = id.to_string();
+        store
+            .delete_project_audited(&id.clone(), move |owner| {
+                audit.project_delete(id.clone(), AuditResult::Done, owner)
+            })
+            .unwrap();
+    }
+
+    fn project_delete_rows(store: &Store) -> Vec<crate::store::AuditLogRow> {
+        store
+            .audit_log_rows_for_tests()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.action == "project.delete")
+            .collect()
+    }
+
+    #[test]
+    fn a_proven_person_deleting_a_project_is_recorded_with_the_owner() {
+        let (store, id) = store_with_project("DistinctiveProjectName");
+        store.set_project_owner(&id, &owner()).unwrap();
+        let audit = AuditCall {
+            person: Some(proven_person()),
+            access: None,
+        };
+        delete_audited(&store, &audit, &id);
+        assert!(store.get_project(&id).is_err());
+        let rows = project_delete_rows(&store);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.result, "done");
+        assert_eq!(row.kind, "project");
+        assert_eq!(row.target_id, id);
+        assert_eq!(row.project_id.as_deref(), Some(id.as_str()));
+        assert_eq!(row.actor_kind, "person");
+        assert_eq!(row.subject.as_deref(), Some("sub_deleter"));
+        assert_eq!(row.accountable_source, "asked");
+        assert_eq!(row.accountable_subject.as_deref(), Some("sub_deleter"));
+        assert_eq!(row.before_issuer.as_deref(), Some("https://cp.example"));
+        assert_eq!(row.before_subject.as_deref(), Some("usr_owner"));
+        assert_eq!(row.before_proof.as_deref(), Some("quark_cloud"));
+        assert_eq!(row.after_subject, None);
+        assert_eq!(row.after_issuer, None);
+        assert_eq!(row.after_proof, None);
+    }
+
+    #[test]
+    fn nobody_known_deleting_a_project_falls_back_to_the_owner() {
+        let (store, id) = store_with_project("OwnedProject");
+        store.set_project_owner(&id, &owner()).unwrap();
+        let audit = AuditCall {
+            person: None,
+            access: None,
+        };
+        delete_audited(&store, &audit, &id);
+        let rows = project_delete_rows(&store);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].actor_kind, "unknown");
+        assert!(!rows[0].actor_known);
+        assert_eq!(rows[0].accountable_source, "owner");
+        assert_eq!(rows[0].accountable_subject.as_deref(), Some("usr_owner"));
+        assert_eq!(rows[0].before_subject.as_deref(), Some("usr_owner"));
+    }
+
+    #[test]
+    fn a_project_without_an_owner_records_nobody_known() {
+        let (store, id) = store_with_project("UnownedProject");
+        let audit = AuditCall {
+            person: None,
+            access: None,
+        };
+        delete_audited(&store, &audit, &id);
+        let rows = project_delete_rows(&store);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].accountable_source, "not_known");
+        assert_eq!(rows[0].accountable_subject, None);
+        assert_eq!(rows[0].before_subject, None);
+        assert_eq!(rows[0].before_issuer, None);
+        assert_eq!(rows[0].before_proof, None);
+    }
+
+    #[test]
+    fn a_declared_person_is_an_actor_but_never_the_accountable_one() {
+        let (store, id) = store_with_project("ClaimedProjectName");
+        store.set_project_owner(&id, &owner()).unwrap();
+        let declared = Person {
+            issuer: "urn:quark:instance:x".into(),
+            subject: "rand_1".into(),
+            name: Some("Claimed Carol".into()),
+            email: Some("carol@claimed.example".into()),
+            proof: crate::person::Proof::Declared,
+        };
+        let audit = AuditCall {
+            person: Some(declared),
+            access: None,
+        };
+        delete_audited(&store, &audit, &id);
+        let rows = project_delete_rows(&store);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.actor_kind, "person");
+        assert_eq!(row.proof.as_deref(), Some("declared"));
+        // The accountable person is the owner, not the merely
+        // claimed one.
+        assert_eq!(row.accountable_source, "owner");
+        assert_eq!(row.accountable_subject.as_deref(), Some("usr_owner"));
+        assert_eq!(row.accountable_name.as_deref(), Some("Owner Ada"));
+        // The accountable person is the owner, never the claimed
+        // address; no column holds the Project's name, and the
+        // before/after columns hold only issuer, subject and proof.
+        assert_ne!(
+            row.accountable_email.as_deref(),
+            Some("carol@claimed.example")
+        );
+        assert!(!format!("{row:?}").contains("ClaimedProjectName"));
+        assert_eq!(row.before_subject.as_deref(), Some("usr_owner"));
+        assert_eq!(row.after_subject, None);
     }
 }

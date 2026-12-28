@@ -511,27 +511,40 @@ impl Store {
     /// Removes the Project and every row Quark keeps for it: tasks and their
     /// activity, decisions, rules, pull requests, memory proposals, drafts,
     /// dispatch records and adapter calls. The event history stays, ending
-    /// with `project.deleted`.
+    /// with `project.deleted`. Writes no audit entry: this is the plain
+    /// row removal, for internal cleanup with no actor to record (and
+    /// for tests). The user-facing delete goes through
+    /// [`Store::delete_project_audited`].
     pub fn delete_project(&self, id: &str) -> Result<()> {
         self.write(|tx, events| {
-            let project = get_project(tx, id)?;
-            tx.execute("DELETE FROM dispatch_records WHERE project_id = ?1", [id])?;
-            tx.execute("DELETE FROM adapter_calls WHERE project_id = ?1", [id])?;
-            tx.execute("DELETE FROM projects WHERE id = ?1", [id])?;
-            tx.execute(
-                "UPDATE projects SET parent_id = NULL WHERE parent_id = ?1",
-                [id],
-            )?;
-            append_event(
-                tx,
-                events,
-                Some(id),
-                EventType::ProjectDeleted,
-                serde_json::to_value(ProjectDeleted {
-                    id: project.id,
-                    name: project.name,
-                })?,
-            )?;
+            delete_project_tx(tx, events, id, None)?;
+            Ok(())
+        })
+    }
+
+    /// [`Store::delete_project`], writing a `project.delete` entry in
+    /// the same transaction: if the entry cannot be written the
+    /// Project is not deleted either. The owner is read again inside
+    /// this transaction, before the row goes, and passed to
+    /// `build_entry` — an owner set or changed while the caller was
+    /// stopping agents, removing secrets and files is the one named,
+    /// not the one read at the start of the request. A proven person
+    /// who asked stays accountable regardless; the owner only fills
+    /// in when no proven person asked.
+    pub fn delete_project_audited<F>(&self, id: &str, build_entry: F) -> Result<()>
+    where
+        F: FnOnce(Option<&ProjectOwner>) -> AuditEntry,
+    {
+        self.write(|tx, events| {
+            let owner: Option<ProjectOwner> = tx
+                .query_row(
+                    &format!("{} WHERE project_id = ?1", owners::OWNER_SELECT),
+                    [id],
+                    ProjectOwner::from_row,
+                )
+                .optional()?;
+            let entry = build_entry(owner.as_ref());
+            delete_project_tx(tx, events, id, Some(&entry))?;
             Ok(())
         })
     }
@@ -2636,6 +2649,40 @@ fn project_from_row(r: &Row) -> rusqlite::Result<Project> {
         icon_color: r.get(14)?,
         parent_id: r.get(15)?,
     })
+}
+
+/// The row removal behind [`Store::delete_project`] and
+/// [`Store::delete_project_audited`]. When `entry` is given it is
+/// written with [`Store::record_audit_in_tx`] in this transaction,
+/// so a failed audit write rolls the deletion back with it.
+fn delete_project_tx(
+    tx: &Transaction,
+    events: &mut Vec<Event>,
+    id: &str,
+    entry: Option<&AuditEntry>,
+) -> Result<()> {
+    let project = get_project(tx, id)?;
+    tx.execute("DELETE FROM dispatch_records WHERE project_id = ?1", [id])?;
+    tx.execute("DELETE FROM adapter_calls WHERE project_id = ?1", [id])?;
+    tx.execute("DELETE FROM projects WHERE id = ?1", [id])?;
+    tx.execute(
+        "UPDATE projects SET parent_id = NULL WHERE parent_id = ?1",
+        [id],
+    )?;
+    append_event(
+        tx,
+        events,
+        Some(id),
+        EventType::ProjectDeleted,
+        serde_json::to_value(ProjectDeleted {
+            id: project.id,
+            name: project.name,
+        })?,
+    )?;
+    if let Some(entry) = entry {
+        Store::record_audit_in_tx(tx, entry)?;
+    }
+    Ok(())
 }
 
 const TASK_COLUMNS: &str = "id, project_id, title, kind, state, state_note, harness, \

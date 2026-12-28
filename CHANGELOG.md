@@ -15,6 +15,7 @@ page lists every merged pull request.
 - Quark's private record of who changed a secret is now an audit log with one format, and it also names who is accountable for each change: the person who asked, or else the Project's owner. Older records are carried over. There is no way to view the log yet.
 - The audit log now also records when a person or a paired device first appears after 12 hours away, and refused sign-in attempts, at most once an hour per kind. No sign-in token is stored, and there is no way to view the log yet.
 - Behind a gateway that signs in people itself, Quark can now know who is behind a request from a short-lived signed note the gateway adds, instead of only trusting the gateway. It is off by default and needs the gateway and each workspace to be set up together; nothing changes until both are.
+- The audit log now also records when a Project is deleted, who deleted it and who owned it, so the removal of its secrets is no longer the only trace. There is no way to view the log yet.
 
 ### Changed
 

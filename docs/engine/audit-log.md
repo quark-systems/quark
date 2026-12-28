@@ -89,18 +89,42 @@ the same transaction as the owner change, only when the new owner is
 not the same person as before (by issuer and subject, so filling in a
 legacy owner's issuer is not a change). `target_kind` is `project`;
 `target_id` and `project_id` are the Project's id. The entry carries
-six nullable columns, filled only for `owner.change`: `before_issuer`,
-`before_subject`, `before_proof`, `after_issuer`, `after_subject`,
-`after_proof` — who the target was tied to before and after, no names
-and no emails. No owner before means all `before_*` are null; an owner
-whose issuer is not known keeps `before_subject` (or `after_subject`)
-set with a null issuer, never a guess; a removal leaves all `after_*`
-null. The accountable person is always passed explicitly: the proven
-person who made the change (`asked`), else the owner before the
-change (`owner`), else `not_known`. The writer's fallback is not used
-here, because after the update it would name the new owner. The
-repair at start writes no entry: it corrects the record, the owner
-stays the same. Nothing else keeps the former owner's id.
+six nullable columns, filled only for `owner.change` and
+`project.delete`: `before_issuer`, `before_subject`, `before_proof`,
+`after_issuer`, `after_subject`, `after_proof` — who the target was
+tied to before and after, no names and no emails. No owner before
+means all `before_*` are null; an owner whose issuer is not known
+keeps `before_subject` (or `after_subject`) set with a null issuer,
+never a guess; a removal leaves all `after_*` null. The accountable
+person is always passed explicitly: the proven person who made the
+change (`asked`), else the owner before the change (`owner`), else
+`not_known`. The writer's fallback is not used here, because after the
+update it would name the new owner. The repair at start writes no
+entry: it corrects the record, the owner stays the same. Nothing else
+keeps the former owner's id.
+
+`project.delete` is used now: the handler builds it through
+`AuditCall::project_delete`, and `Store::delete_project_audited`
+reads the owner again inside the same transaction as the Project's
+row goes — an owner changed while agents were stopped, secrets and
+files removed is the one named — and writes the entry there, so a
+failed write keeps the Project. `target_kind` is `project`;
+`target_id` and `project_id` are the Project's id, ids only, never
+its name. The `before_*` columns hold the owner it had; the
+`after_*` columns stay empty, because a deleted Project has no
+owner after. The accountable person is passed explicitly as above:
+the proven person who asked, else the owner, else `not_known` (a
+declared person is an actor but not proven, so does not make
+themselves accountable). When deleting stops part way — Quark
+Cloud does not remove a secret, the files cannot be removed, or
+the row deletion itself fails — the handler records
+`project.delete` with result `failed` through
+`AuditCall::record_after`, best effort and with the owner read at
+the start of the request, and returns the real error; a later
+delete that finishes writes `done`. Stops before any removal (a
+wrong name, unlanded work, the engine refusing) write no entry, as
+do the plain `Store::delete_project` row removals used for
+internal cleanup with no actor to record.
 
 ## The writer
 
