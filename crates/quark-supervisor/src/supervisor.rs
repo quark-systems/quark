@@ -1337,10 +1337,6 @@ impl Supervisor {
     /// it until the job is used or dropped, so no settle starts in
     /// between. A finished failure is restarted only when its growing
     /// wait has passed.
-    fn start_resume_job(&self, host: Option<&HostId>, session: &str) {
-        self.start_resume_job_attempts(host, session, None)
-    }
-
     fn start_resume_job_attempts(
         &self,
         host: Option<&HostId>,

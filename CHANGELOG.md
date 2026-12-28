@@ -17,6 +17,7 @@ page lists every merged pull request.
 
 - The locked `pin-project-lite` and `async-executor` versions are no longer ones their authors withdrew over memory-safety bugs.
 - A task in review whose worker has started work on a new steer now stays in review, with its note saying the worker is working on a new message, instead of looking stuck with the steer unanswered; the coordinator is told the same, with how long it has been. A worker that hangs on the message is found by the fleet check, a steer the worker never reacts to is still flagged, and merging still waits for the steer to be answered.
+- Resuming an OpenCode worker no longer waits up to a minute for a session settle to stop before other tasks are looked at: stopping the settle (and restoring a session left on the dummy model) runs as a background job, and a pass that finds it still running puts that worker's start off to the next pass while other tasks carry on. A worker's start still never runs beside a settle of its session.
 
 ## 0.5.0-beta.5
 
@@ -46,7 +47,6 @@ page lists every merged pull request.
 - A pull request waiting on automatic merge now says GitHub is limiting requests even when that limit stopped its last read.
 - An OpenCode worker on a worker host whose configuration variables clash now says to fix them on that host.
 - A worker's report after its status file is cut short counts again instead of being ignored.
-- Resuming an OpenCode worker no longer waits up to a minute for a session settle to stop before other tasks are looked at: if the settle is still stopping, that worker's start is put off to the next pass and the other tasks carry on.
 - A finished, cancelled or relaunched OpenCode worker no longer starts working again when someone opens OpenCode on the host: Quark now settles the worker's session, so OpenCode does not resume it on its own. This covers built-in providers too, by switching the settle run to a dummy provider and back.
 - The same settling now happens for OpenCode workers on a separate worker host: its relay settles the session in that host's own OpenCode database, so opening OpenCode there no longer resumes finished workers. Quark tries again when a host is offline. A host with an older relay is left as it was until its relay is updated.
 - On EKS, `eks.py deploy` refuses a commit that would replace Substrate's workers under running worker hosts, and points to `eks.py up`, which upgrades Substrate in order.
