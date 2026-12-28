@@ -574,7 +574,14 @@ mod tests {
         };
         // Some runners refuse user namespaces outright; skip, say so.
         if !std::process::Command::new(&unshare)
-            .args(["--user", "--map-root-user", "--pid", "--fork", "--mount-proc", "true"])
+            .args([
+                "--user",
+                "--map-root-user",
+                "--pid",
+                "--fork",
+                "--mount-proc",
+                "true",
+            ])
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
