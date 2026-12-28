@@ -203,271 +203,508 @@ pub(crate) fn process_only_probe_args(exe: &Path, host_ns: &str) -> Vec<String> 
 /// knows only one-digit descriptors, so fds 3 to 9.
 pub const MAX_SSH_BINDS: usize = 7;
 
-/// ssh client configuration files to re-present inside the wrapper
-/// (as paths, checked just before the launch). In the user
-/// namespace root-owned files appear owned by `nobody`, and ssh
-/// refuses a configuration file it does not find owned by the user
-/// or root. Only the files ssh *includes* need the fix:
-/// `/etc/ssh/ssh_config` itself is accepted as-is (tried: binding
-/// only the included file makes `ssh -G` work).
-///
-/// Every `Include` line in `/etc/ssh/ssh_config` is followed —
-/// including lines after `Host` and `Match` lines (ssh opens
-/// Includes after `Host` even when it does not match, and inside a
-/// `Match` block only when it applies; following all of them is
-/// harmless, stopping at the first `Match` would leave a file out)
-/// — through absolute and relative paths (relative paths are
-/// relative to `/etc/ssh`, per ssh_config(5), also inside an
-/// included file), globs and symlinks, to [`SSH_INCLUDE_DEPTH`].
-/// The keyword is case-insensitive and may be followed by `=`;
-/// arguments may be quoted.
-///
-/// A path is handed in only if ssh would accept it outside: a
-/// regular file owned by root or by the user, not writable by
-/// group or others. The file's type is looked at before opening
-/// it (opening a pipe would hang). A path that fails stays as it
-/// is, so ssh still refuses it — never weaken ssh's checks.
-/// Never a key, never `sshd_config*`, never `~/.ssh`.
 #[cfg(target_os = "linux")]
-pub fn ssh_config_paths() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut seen: Vec<PathBuf> = Vec::new();
-    collect_ssh_includes(Path::new("/etc/ssh/ssh_config"), 0, &mut seen, &mut out);
-    out
+mod ssh {
+    use std::path::{Path, PathBuf};
+
+    /// ssh client configuration files to re-present inside the wrapper
+    /// (as paths, checked just before the launch). In the user
+    /// namespace root-owned files appear owned by `nobody`, and ssh
+    /// refuses a configuration file it does not find owned by the user
+    /// or root. Only the files ssh *includes* need the fix:
+    /// `/etc/ssh/ssh_config` itself is accepted as-is (tried: binding
+    /// only the included file makes `ssh -G` work).
+    ///
+    /// Every `Include` line in `/etc/ssh/ssh_config` is followed —
+    /// including lines after `Host` and `Match` lines (ssh opens
+    /// Includes after `Host` even when it does not match, and inside a
+    /// `Match` block only when it applies; following all of them is
+    /// harmless, stopping at the first `Match` would leave a file out)
+    /// — through absolute and relative paths (relative paths are
+    /// relative to `/etc/ssh`, per ssh_config(5), also inside an
+    /// included file), globs and symlinks, to [`SSH_INCLUDE_DEPTH`].
+    /// The keyword is case-insensitive and may be followed by `=`;
+    /// arguments may be quoted.
+    ///
+    /// A path is handed in only if ssh would accept it outside: a
+    /// regular file owned by root or by the user, not writable by
+    /// group or others. The file's type is looked at before opening
+    /// it (opening a pipe would hang). A path that fails stays as it
+    /// is, so ssh still refuses it — never weaken ssh's checks.
+    /// Never a key, never `sshd_config*`, never `~/.ssh`.
+    pub(crate) fn ssh_config_paths() -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut seen: Vec<PathBuf> = Vec::new();
+        collect_ssh_includes(Path::new("/etc/ssh/ssh_config"), 0, &mut seen, &mut out);
+        out
+    }
+
+    const SSH_INCLUDE_DEPTH: usize = 3;
+    const SSH_MAX_FILE: u64 = 1_048_576;
+
+    fn collect_ssh_includes(
+        path: &Path,
+        depth: usize,
+        seen: &mut Vec<PathBuf>,
+        out: &mut Vec<PathBuf>,
+    ) {
+        if depth >= SSH_INCLUDE_DEPTH {
+            return;
+        }
+        // Only regular files are opened; type first, so a pipe or a
+        // device is never opened and blocks the check.
+        let Some(text) = read_regular_file(path) else {
+            return;
+        };
+        for line in text.lines() {
+            let Some(rest) = include_rest(line) else {
+                continue;
+            };
+            for pattern in split_arguments(rest) {
+                for candidate in expand_include(&pattern) {
+                    let Ok(canon) = std::fs::canonicalize(&candidate) else {
+                        continue;
+                    };
+                    if seen.contains(&canon) {
+                        continue;
+                    }
+                    seen.push(canon.clone());
+                    // Hand in the resolved path: an absolute symlink
+                    // as the destination makes bwrap fail ("Can't
+                    // create file at ..."), and ssh reaches the file
+                    // through the link either way.
+                    if ssh_acceptable(&canon) {
+                        out.push(canon.clone());
+                    }
+                    collect_ssh_includes(&canon, depth + 1, seen, out);
+                }
+            }
+        }
+    }
+
+    /// The arguments after an `Include` keyword, or `None`. The
+    /// keyword is case-insensitive and may be followed by whitespace,
+    /// `=`, or both.
+    fn include_rest(line: &str) -> Option<&str> {
+        let line = line.trim_start();
+        if line.is_empty() || line.starts_with('#') {
+            return None;
+        }
+        if !line
+            .get(..7)
+            .is_some_and(|k| k.eq_ignore_ascii_case("include"))
+        {
+            return None;
+        }
+        let rest = &line[7..];
+        match rest.chars().next()? {
+            ' ' | '\t' | '=' => Some(rest.trim_start_matches([' ', '\t', '='])),
+            _ => None,
+        }
+    }
+
+    /// Whitespace-separated arguments, double-quoted arguments kept
+    /// whole (`\"` and `\\` inside quotes unescape).
+    fn split_arguments(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => {
+                    while let Some(c) = chars.next() {
+                        if c == '\\' && matches!(chars.peek(), Some('\\' | '"')) {
+                            cur.push(chars.next().unwrap());
+                        } else if c == '"' {
+                            break;
+                        } else {
+                            cur.push(c);
+                        }
+                    }
+                }
+                ' ' | '\t' => {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(c),
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
+
+    fn expand_include(pattern: &str) -> Vec<PathBuf> {
+        let p = Path::new(pattern);
+        let p = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            Path::new("/etc/ssh").join(p)
+        };
+        expand_components(&p)
+    }
+
+    /// Expand wildcards in every path component, not just the last
+    /// (`/etc/ssh/vendors/*/client.conf` is a real shape).
+    fn expand_components(path: &Path) -> Vec<PathBuf> {
+        let mut comps: Vec<_> = path.components().collect();
+        let prefix = match comps.first() {
+            Some(std::path::Component::RootDir) => {
+                comps.remove(0);
+                PathBuf::from("/")
+            }
+            _ => PathBuf::new(),
+        };
+        expand_rest(prefix, comps)
+    }
+
+    fn expand_rest(mut prefix: PathBuf, comps: Vec<std::path::Component<'_>>) -> Vec<PathBuf> {
+        let Some((first, rest)) = comps.split_first() else {
+            return vec![prefix];
+        };
+        let Some(name) = first.as_os_str().to_str() else {
+            return Vec::new();
+        };
+        if !name.contains(['*', '?']) {
+            prefix.push(name);
+            return expand_rest(prefix, rest.to_vec());
+        }
+        let Ok(entries) = std::fs::read_dir(if prefix.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            &prefix
+        }) else {
+            return Vec::new();
+        };
+        let mut hits: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| glob_match(name, n))
+            })
+            .collect();
+        hits.sort();
+        hits.into_iter()
+            .flat_map(|hit| expand_rest(hit, rest.to_vec()))
+            .collect()
+    }
+
+    fn glob_match(pattern: &str, name: &str) -> bool {
+        // A name starting with `.` is matched only by a pattern
+        // starting with `.`.
+        if name.starts_with('.') && !pattern.starts_with('.') {
+            return false;
+        }
+        let (p, n) = (pattern.as_bytes(), name.as_bytes());
+        let (mut pi, mut ni) = (0usize, 0usize);
+        let (mut star, mut mark) = (usize::MAX, 0usize);
+        while ni < n.len() {
+            if pi < p.len() {
+                match p[pi] {
+                    b'*' => {
+                        star = pi;
+                        mark = ni;
+                        pi += 1;
+                        continue;
+                    }
+                    b'?' => {
+                        pi += 1;
+                        ni += 1;
+                        continue;
+                    }
+                    b'\\' if pi + 1 < p.len() => {
+                        if p[pi + 1] == n[ni] {
+                            pi += 2;
+                            ni += 1;
+                            continue;
+                        }
+                    }
+                    b'[' => {
+                        if let Some((matched, next)) = bracket_match(&p[pi..], n[ni]) {
+                            if matched {
+                                pi += next;
+                                ni += 1;
+                                continue;
+                            }
+                        }
+                        // Unclosed or unmatched `[` is a plain character.
+                        if p[pi] == n[ni] {
+                            pi += 1;
+                            ni += 1;
+                            continue;
+                        }
+                    }
+                    c if c == n[ni] => {
+                        pi += 1;
+                        ni += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if star != usize::MAX {
+                pi = star + 1;
+                mark += 1;
+                ni = mark;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == b'*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+
+    /// Match one byte against a `[...]` class starting at `p[0]`.
+    /// Returns whether it matched and the index just past `]`.
+    /// Supports `[abc]`, `[a-z]`, `[!a]`/`[^a]`, and `\` escapes.
+    /// `None` when the class is unclosed or empty.
+    fn bracket_match(p: &[u8], c: u8) -> Option<(bool, usize)> {
+        debug_assert_eq!(p.first(), Some(&b'['));
+        let mut i = 1;
+        let negated = matches!(p.get(i), Some(b'!') | Some(b'^'));
+        if negated {
+            i += 1;
+        }
+        let mut matched = false;
+        let mut first = true;
+        while i < p.len() && (p[i] != b']' || first) {
+            first = false;
+            let lo = if p[i] == b'\\' && i + 1 < p.len() {
+                i += 1;
+                p[i]
+            } else {
+                p[i]
+            };
+            i += 1;
+            if p.get(i) == Some(&b'-') && p.get(i + 1).is_some_and(|&hi| hi != b']') {
+                i += 1;
+                let hi = if p[i] == b'\\' && i + 1 < p.len() {
+                    i += 1;
+                    p[i]
+                } else {
+                    p[i]
+                };
+                i += 1;
+                matched |= lo <= c && c <= hi;
+            } else {
+                matched |= lo == c;
+            }
+        }
+        if p.get(i) == Some(&b']') {
+            Some((matched != negated, i + 1))
+        } else {
+            None
+        }
+    }
+
+    /// Read a regular file, following symlinks, without ever opening
+    /// anything else.
+    fn read_regular_file(path: &Path) -> Option<String> {
+        if !is_regular_file(path) {
+            return None;
+        }
+        std::fs::read_to_string(path).ok()
+    }
+
+    /// Whether `path` is a regular file, following symlinks.
+    fn is_regular_file(path: &Path) -> bool {
+        let Ok(md) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if md.file_type().is_symlink() {
+            return std::fs::metadata(path)
+                .map(|m| m.is_file())
+                .unwrap_or(false);
+        }
+        md.is_file()
+    }
+
+    /// Whether ssh would accept this file as a configuration file:
+    /// regular, owned by root or by the user, not writable by group
+    /// or others, and not huge. Checked just before the launch, by
+    /// path; only root or the user can change such a file, so the
+    /// check cannot be raced by another worker.
+    fn ssh_acceptable(path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(md) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !md.is_file() || md.size() > SSH_MAX_FILE || md.mode() & 0o022 != 0 {
+            return false;
+        }
+        let uid = rustix::process::getuid().as_raw();
+        md.uid() == 0 || md.uid() == uid
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn ssh_includes_are_followed_after_match_and_writable_files_skipped() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("ssh_config");
+            let good = dir.path().join("good.conf");
+            let bad = dir.path().join("bad.conf");
+            std::fs::write(&good, "Host *\n").unwrap();
+            std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::write(&bad, "Host *\n").unwrap();
+            std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o666)).unwrap();
+            std::fs::write(
+                &root,
+                format!(
+                    "Match user nobody\n  Include {}\nInclude {}\n",
+                    good.display(),
+                    bad.display()
+                ),
+            )
+            .unwrap();
+            let mut seen = Vec::new();
+            let mut out = Vec::new();
+            collect_ssh_includes(&root, 0, &mut seen, &mut out);
+            assert_eq!(out, vec![good], "only the acceptable file is handed in");
+        }
+
+        #[test]
+        fn include_rest_tolerates_multibyte_lines() {
+            assert_eq!(include_rest("Host aé"), None);
+            assert_eq!(include_rest("Include /a.conf"), Some("/a.conf"));
+        }
+
+        #[test]
+        fn ssh_includes_resolve_symlinks_to_their_target() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().join("real.conf");
+            std::fs::write(&real, "Host *\n").unwrap();
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let abs_link = dir.path().join("abs.conf");
+            std::os::unix::fs::symlink(&real, &abs_link).unwrap();
+            let rel_link = dir.path().join("rel.conf");
+            std::os::unix::fs::symlink("real.conf", &rel_link).unwrap();
+            let root = dir.path().join("ssh_config");
+            std::fs::write(
+                &root,
+                format!(
+                    "Include {}\nInclude {}\n",
+                    abs_link.display(),
+                    rel_link.display()
+                ),
+            )
+            .unwrap();
+            let mut seen = Vec::new();
+            let mut out = Vec::new();
+            collect_ssh_includes(&root, 0, &mut seen, &mut out);
+            let target = std::fs::canonicalize(&real).unwrap();
+            assert_eq!(out, vec![target], "both links resolve to the target once");
+        }
+
+        #[test]
+        fn include_rest_accepts_case_equals_and_whitespace() {
+            assert_eq!(include_rest("Include /a.conf"), Some("/a.conf"));
+            assert_eq!(include_rest("INCLUDE=/a.conf"), Some("/a.conf"));
+            assert_eq!(include_rest("  include  =  /a.conf"), Some("/a.conf"));
+            assert_eq!(include_rest("Include"), None);
+            assert_eq!(include_rest("IncludeX /a.conf"), None);
+            assert_eq!(include_rest("# Include /a.conf"), None);
+            assert_eq!(include_rest("Host *"), None);
+        }
+
+        #[test]
+        fn split_arguments_keeps_quoted_paths_whole() {
+            assert_eq!(
+                split_arguments(r#"/a.conf "/b c.conf" d.conf"#),
+                ["/a.conf", "/b c.conf", "d.conf"]
+            );
+            assert_eq!(split_arguments(""), Vec::<String>::new());
+        }
+
+        #[test]
+        fn wildcards_expand_in_directory_components() {
+            let dir = tempfile::tempdir().unwrap();
+            for vendor in ["a", "b"] {
+                let d = dir.path().join("vendors").join(vendor);
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(d.join("client.conf"), "Host *\n").unwrap();
+            }
+            let pattern = format!("{}/vendors/*/client.conf", dir.path().display());
+            assert_eq!(
+                expand_include(&pattern),
+                vec![
+                    dir.path().join("vendors/a/client.conf"),
+                    dir.path().join("vendors/b/client.conf"),
+                ]
+            );
+        }
+
+        #[test]
+        fn relative_includes_resolve_under_etc_ssh() {
+            assert_eq!(
+                expand_include("rel.conf"),
+                vec![PathBuf::from("/etc/ssh/rel.conf")]
+            );
+            assert_eq!(
+                expand_include("sub/*.conf"),
+                expand_include("/etc/ssh/sub/*.conf")
+            );
+        }
+
+        #[test]
+        fn glob_match_star_and_question() {
+            assert!(glob_match("*.conf", "50-rex.conf"));
+            assert!(!glob_match("*.conf", "50-rex.txt"));
+            assert!(glob_match("50-?.conf", "50-a.conf"));
+            assert!(!glob_match("50-?.conf", "50-ab.conf"));
+            assert!(glob_match("*", "anything"));
+        }
+
+        #[test]
+        fn glob_match_brackets_ranges_negation_and_escapes() {
+            assert!(glob_match("[0-9][0-9].conf", "50.conf"));
+            assert!(!glob_match("[0-9][0-9].conf", "5a.conf"));
+            assert!(glob_match("[abc].conf", "b.conf"));
+            assert!(!glob_match("[abc].conf", "d.conf"));
+            assert!(glob_match("[!a].conf", "b.conf"));
+            assert!(!glob_match("[!a].conf", "a.conf"));
+            assert!(glob_match("[^a].conf", "b.conf"));
+            assert!(!glob_match("[^a].conf", "a.conf"));
+            assert!(glob_match(r"\*.conf", "*.conf"));
+            assert!(!glob_match(r"\*.conf", "a.conf"));
+            assert!(glob_match(r"\[a\].conf", "[a].conf"));
+            // Mixed with * and ?
+            assert!(glob_match("*[0-9].conf", "ab5.conf"));
+            assert!(!glob_match("*[0-9].conf", "abx.conf"));
+            assert!(glob_match("?.[0-9]", "a.5"));
+            assert!(!glob_match("?.[0-9]", "ab.5"));
+        }
+
+        #[test]
+        fn glob_match_dotfiles_and_unclosed_bracket() {
+            assert!(!glob_match("*", ".hidden"));
+            assert!(!glob_match("*.conf", ".hidden.conf"));
+            assert!(glob_match(".*", ".hidden"));
+            assert!(glob_match(".hidden", ".hidden"));
+            // An unclosed [ is a plain character.
+            assert!(glob_match("[abc", "[abc"));
+            assert!(!glob_match("[abc", "a"));
+            assert!(glob_match("a[", "a["));
+        }
+    }
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) use ssh::ssh_config_paths;
 
 #[cfg(not(target_os = "linux"))]
 pub fn ssh_config_paths() -> Vec<PathBuf> {
     Vec::new()
-}
-
-#[cfg(target_os = "linux")]
-const SSH_INCLUDE_DEPTH: usize = 3;
-#[cfg(target_os = "linux")]
-const SSH_MAX_FILE: u64 = 1_048_576;
-
-#[cfg(target_os = "linux")]
-fn collect_ssh_includes(
-    path: &Path,
-    depth: usize,
-    seen: &mut Vec<PathBuf>,
-    out: &mut Vec<PathBuf>,
-) {
-    if depth >= SSH_INCLUDE_DEPTH {
-        return;
-    }
-    // Only regular files are opened; type first, so a pipe or a
-    // device is never opened and blocks the check.
-    let Some(text) = read_regular_file(path) else {
-        return;
-    };
-    for line in text.lines() {
-        let Some(rest) = include_rest(line) else {
-            continue;
-        };
-        for pattern in split_arguments(rest) {
-            for candidate in expand_include(&pattern) {
-                let Ok(canon) = std::fs::canonicalize(&candidate) else {
-                    continue;
-                };
-                if seen.contains(&canon) {
-                    continue;
-                }
-                seen.push(canon.clone());
-                // Hand in the resolved path: an absolute symlink
-                // as the destination makes bwrap fail ("Can't
-                // create file at ..."), and ssh reaches the file
-                // through the link either way.
-                if ssh_acceptable(&canon) {
-                    out.push(canon.clone());
-                }
-                collect_ssh_includes(&canon, depth + 1, seen, out);
-            }
-        }
-    }
-}
-
-/// The arguments after an `Include` keyword, or `None`. The
-/// keyword is case-insensitive and may be followed by whitespace,
-/// `=`, or both.
-#[cfg(target_os = "linux")]
-fn include_rest(line: &str) -> Option<&str> {
-    let line = line.trim_start();
-    if line.is_empty() || line.starts_with('#') {
-        return None;
-    }
-    if !line
-        .get(..7)
-        .is_some_and(|k| k.eq_ignore_ascii_case("include"))
-    {
-        return None;
-    }
-    let rest = &line[7..];
-    match rest.chars().next()? {
-        ' ' | '\t' | '=' => Some(rest.trim_start_matches([' ', '\t', '='])),
-        _ => None,
-    }
-}
-
-/// Whitespace-separated arguments, double-quoted arguments kept
-/// whole (`\"` and `\\` inside quotes unescape).
-#[cfg(target_os = "linux")]
-fn split_arguments(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                while let Some(c) = chars.next() {
-                    if c == '\\' && matches!(chars.peek(), Some('\\' | '"')) {
-                        cur.push(chars.next().unwrap());
-                    } else if c == '"' {
-                        break;
-                    } else {
-                        cur.push(c);
-                    }
-                }
-            }
-            ' ' | '\t' => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            _ => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-#[cfg(target_os = "linux")]
-fn expand_include(pattern: &str) -> Vec<PathBuf> {
-    let p = Path::new(pattern);
-    let p = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        Path::new("/etc/ssh").join(p)
-    };
-    expand_components(&p)
-}
-
-/// Expand wildcards in every path component, not just the last
-/// (`/etc/ssh/vendors/*/client.conf` is a real shape).
-fn expand_components(path: &Path) -> Vec<PathBuf> {
-    let mut comps: Vec<_> = path.components().collect();
-    let prefix = match comps.first() {
-        Some(std::path::Component::RootDir) => {
-            comps.remove(0);
-            PathBuf::from("/")
-        }
-        _ => PathBuf::new(),
-    };
-    expand_rest(prefix, comps)
-}
-
-fn expand_rest(mut prefix: PathBuf, comps: Vec<std::path::Component<'_>>) -> Vec<PathBuf> {
-    let Some((first, rest)) = comps.split_first() else {
-        return vec![prefix];
-    };
-    let Some(name) = first.as_os_str().to_str() else {
-        return Vec::new();
-    };
-    if !name.contains(['*', '?']) {
-        prefix.push(name);
-        return expand_rest(prefix, rest.to_vec());
-    }
-    let Ok(entries) = std::fs::read_dir(if prefix.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        &prefix
-    }) else {
-        return Vec::new();
-    };
-    let mut hits: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| glob_match(name, n))
-        })
-        .collect();
-    hits.sort();
-    hits.into_iter()
-        .flat_map(|hit| expand_rest(hit, rest.to_vec()))
-        .collect()
-}
-
-#[cfg(target_os = "linux")]
-fn glob_match(pattern: &str, name: &str) -> bool {
-    let (p, n) = (pattern.as_bytes(), name.as_bytes());
-    let (mut pi, mut ni) = (0usize, 0usize);
-    let (mut star, mut mark) = (usize::MAX, 0usize);
-    while ni < n.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == n[ni]) {
-            pi += 1;
-            ni += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star = pi;
-            mark = ni;
-            pi += 1;
-        } else if star != usize::MAX {
-            pi = star + 1;
-            mark += 1;
-            ni = mark;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-/// Read a regular file, following symlinks, without ever opening
-/// anything else.
-#[cfg(target_os = "linux")]
-fn read_regular_file(path: &Path) -> Option<String> {
-    if !is_regular_file(path) {
-        return None;
-    }
-    std::fs::read_to_string(path).ok()
-}
-
-/// Whether `path` is a regular file, following symlinks.
-#[cfg(target_os = "linux")]
-fn is_regular_file(path: &Path) -> bool {
-    let Ok(md) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if md.file_type().is_symlink() {
-        return std::fs::metadata(path)
-            .map(|m| m.is_file())
-            .unwrap_or(false);
-    }
-    md.is_file()
-}
-
-/// Whether ssh would accept this file as a configuration file:
-/// regular, owned by root or by the user, not writable by group
-/// or others, and not huge. Checked just before the launch, by
-/// path; only root or the user can change such a file, so the
-/// check cannot be raced by another worker.
-#[cfg(target_os = "linux")]
-fn ssh_acceptable(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(md) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !md.is_file() || md.size() > SSH_MAX_FILE || md.mode() & 0o022 != 0 {
-        return false;
-    }
-    let uid = rustix::process::getuid().as_raw();
-    md.uid() == 0 || md.uid() == uid
 }
 
 fn bind(a: &mut Vec<String>, flag: &str, p: &Path) {
@@ -561,116 +798,6 @@ mod tests {
         assert!(joined.contains("/proc/1/ns/pid"));
         assert!(joined.ends_with("pid:[4026531836]"));
         assert!(!joined.contains("--die-with-parent"));
-    }
-
-    #[test]
-    fn include_rest_tolerates_multibyte_lines() {
-        assert_eq!(include_rest("Host aé"), None);
-        assert_eq!(include_rest("Include /a.conf"), Some("/a.conf"));
-    }
-
-    #[test]
-    fn ssh_includes_resolve_symlinks_to_their_target() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("real.conf");
-        std::fs::write(&real, "Host *\n").unwrap();
-        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let abs_link = dir.path().join("abs.conf");
-        std::os::unix::fs::symlink(&real, &abs_link).unwrap();
-        let rel_link = dir.path().join("rel.conf");
-        std::os::unix::fs::symlink("real.conf", &rel_link).unwrap();
-        let root = dir.path().join("ssh_config");
-        std::fs::write(
-            &root,
-            format!(
-                "Include {}\nInclude {}\n",
-                abs_link.display(),
-                rel_link.display()
-            ),
-        )
-        .unwrap();
-        let mut seen = Vec::new();
-        let mut out = Vec::new();
-        collect_ssh_includes(&root, 0, &mut seen, &mut out);
-        let target = std::fs::canonicalize(&real).unwrap();
-        assert_eq!(out, vec![target], "both links resolve to the target once");
-    }
-
-    #[test]
-    fn include_rest_accepts_case_equals_and_whitespace() {
-        assert_eq!(include_rest("Include /a.conf"), Some("/a.conf"));
-        assert_eq!(include_rest("INCLUDE=/a.conf"), Some("/a.conf"));
-        assert_eq!(include_rest("  include  =  /a.conf"), Some("/a.conf"));
-        assert_eq!(include_rest("Include"), None);
-        assert_eq!(include_rest("IncludeX /a.conf"), None);
-        assert_eq!(include_rest("# Include /a.conf"), None);
-        assert_eq!(include_rest("Host *"), None);
-    }
-
-    #[test]
-    fn split_arguments_keeps_quoted_paths_whole() {
-        assert_eq!(
-            split_arguments(r#"/a.conf "/b c.conf" d.conf"#),
-            ["/a.conf", "/b c.conf", "d.conf"]
-        );
-        assert_eq!(split_arguments(""), Vec::<String>::new());
-    }
-
-    #[test]
-    fn wildcards_expand_in_directory_components() {
-        let dir = tempfile::tempdir().unwrap();
-        for vendor in ["a", "b"] {
-            let d = dir.path().join("vendors").join(vendor);
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join("client.conf"), "Host *\n").unwrap();
-        }
-        let pattern = format!("{}/vendors/*/client.conf", dir.path().display());
-        assert_eq!(
-            expand_include(&pattern),
-            vec![
-                dir.path().join("vendors/a/client.conf"),
-                dir.path().join("vendors/b/client.conf"),
-            ]
-        );
-    }
-
-    #[test]
-    fn relative_includes_resolve_under_etc_ssh() {
-        assert_eq!(
-            expand_include("rel.conf"),
-            vec![PathBuf::from("/etc/ssh/rel.conf")]
-        );
-        assert_eq!(
-            expand_include("sub/*.conf"),
-            expand_include("/etc/ssh/sub/*.conf")
-        );
-    }
-
-    #[test]
-    fn ssh_includes_are_followed_after_match_and_writable_files_skipped() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("ssh_config");
-        let good = dir.path().join("good.conf");
-        let bad = dir.path().join("bad.conf");
-        std::fs::write(&good, "Host *\n").unwrap();
-        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::fs::write(&bad, "Host *\n").unwrap();
-        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o666)).unwrap();
-        std::fs::write(
-            &root,
-            format!(
-                "Match user nobody\n  Include {}\nInclude {}\n",
-                good.display(),
-                bad.display()
-            ),
-        )
-        .unwrap();
-        let mut seen = Vec::new();
-        let mut out = Vec::new();
-        collect_ssh_includes(&root, 0, &mut seen, &mut out);
-        assert_eq!(out, vec![good], "only the acceptable file is handed in");
     }
 
     #[test]
@@ -773,15 +900,6 @@ mod tests {
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout), "|");
         assert!(!not_a_file.exists());
-    }
-
-    #[test]
-    fn glob_match_star_and_question() {
-        assert!(glob_match("*.conf", "50-rex.conf"));
-        assert!(!glob_match("*.conf", "50-rex.txt"));
-        assert!(glob_match("50-?.conf", "50-a.conf"));
-        assert!(!glob_match("50-?.conf", "50-ab.conf"));
-        assert!(glob_match("*", "anything"));
     }
 
     #[test]

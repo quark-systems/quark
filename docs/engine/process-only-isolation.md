@@ -87,7 +87,10 @@ user or root. Only the files ssh *includes* need the fix:
 lines — ssh opens Includes after `Host` even when it does not
 match, and following all of them is harmless), through absolute and
 relative paths (relative to `/etc/ssh`, per ssh_config(5)),
-globs and symlinks, to a fixed depth of 3. A file is handed in
+globs (`*`, `?`, `[...]`, `\`) and symlinks, to a fixed depth of
+3. That is the end of what pattern matching is our job: what else
+ssh can do in a pattern is not our job, because the check runs
+`ssh -G` inside and reports it honestly. A file is handed in
 only if ssh would accept it outside — a regular file owned by
 root or by the user, not writable by group or others, checked by
 path just before the launch (only root or the user can change
