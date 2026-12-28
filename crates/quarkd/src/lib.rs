@@ -118,6 +118,8 @@ pub mod switch;
 pub mod system_health;
 pub mod task_brief;
 pub mod task_cost;
+#[cfg(test)]
+pub(crate) mod test_logs;
 pub mod transcripts;
 mod transfer_brief;
 pub mod triage;
