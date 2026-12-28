@@ -1582,29 +1582,52 @@ async fn a_warm_up_turn_end_does_not_answer_a_handed_over_message() {
     })
     .await;
     let g = generation().unwrap();
-    sup.recorder()
-        .receive(quark_core::worker::WorkerEnvelope {
-            task: t.clone(),
-            generation: g.clone(),
-            via: quark_core::worker::Transport::Hook,
-            message: WorkerMessage::Signal {
-                signal: "turn_end".into(),
-            },
-            file: None,
-        })
-        .await
-        .unwrap();
+    // As Antigravity's hooks do: `busy` on the warm-up turn, then its
+    // `turn_end`.
+    for signal in ["busy", "turn_end"] {
+        sup.recorder()
+            .receive(quark_core::worker::WorkerEnvelope {
+                task: t.clone(),
+                generation: g.clone(),
+                via: quark_core::worker::Transport::Hook,
+                message: WorkerMessage::Signal {
+                    signal: signal.into(),
+                },
+                file: None,
+            })
+            .await
+            .unwrap();
+    }
     eventually("the brief", async || {
         received(&env, "t1", &g).iter().any(|l| l == "- fix it")
     })
     .await;
     relaunched.await.unwrap().unwrap();
-    // Apply the warm-up's `turn_end` to the fleet before looking.
+    // Apply the warm-up's signals to the fleet before looking.
     sup.tick().await.unwrap();
     let w = sup.task(&p, &t).unwrap().1;
     let steer = w.steers.iter().find(|s| s.text == "fix it").unwrap();
     assert_eq!(steer.delivered_to.as_deref(), Some(g.as_str()));
     assert_eq!(steer.status(), SteerStatus::Delivered);
+    // A turn on the brief answers it as usual.
+    for signal in ["busy", "turn_end"] {
+        sup.recorder()
+            .receive(quark_core::worker::WorkerEnvelope {
+                task: t.clone(),
+                generation: g.clone(),
+                via: quark_core::worker::Transport::Hook,
+                message: WorkerMessage::Signal {
+                    signal: signal.into(),
+                },
+                file: None,
+            })
+            .await
+            .unwrap();
+    }
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    let steer = w.steers.iter().find(|s| s.text == "fix it").unwrap();
+    assert_eq!(steer.status(), SteerStatus::Answered);
 }
 
 #[tokio::test]

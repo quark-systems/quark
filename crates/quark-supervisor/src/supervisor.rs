@@ -2605,22 +2605,26 @@ impl Supervisor {
         if let Some(guard) = &mut held_guard {
             guard.armed = false;
         }
-        // Missed and handed-over steering go into the brief, so record
-        // them delivered now, before the brief is typed or the agent
-        // can answer it: a worker that reports or finishes as soon as
-        // it starts must answer them, not have its answer undone by a
-        // delivery recorded after it. A warm-up turn's `turn_end` does
-        // not answer them: it ends before any `busy` starts a turn on
-        // the brief. If typing then fails, nothing is lost: a message
-        // delivered but not answered is handed over to the next
-        // generation.
+        // Missed and handed-over steering go into the brief. Without a
+        // warm-up turn, record them delivered now, before the brief is
+        // typed or the agent can answer it: a worker that reports or
+        // finishes as soon as it starts must answer them, not have its
+        // answer undone by a delivery recorded after it. With a
+        // warm-up turn, `type_brief` records them after the warm-up's
+        // `turn_end` and before the paste, so that turn cannot answer
+        // them before the worker has seen the brief. If typing then
+        // fails, nothing is lost: queued messages stay queued and a
+        // message delivered but not answered is handed over to the
+        // next generation.
         let deliveries: Vec<String> = steers
             .into_iter()
             .chain(handed_over)
             .map(|s| s.id)
             .collect();
-        self.record_deliveries(project, task, &generation, &deliveries)
-            .await?;
+        if !(plan.type_brief && manifest.launch.warm_up.is_some()) {
+            self.record_deliveries(project, task, &generation, &deliveries)
+                .await?;
+        }
         for (reason, kind) in warnings {
             self.record(
                 project,
@@ -2651,12 +2655,14 @@ impl Supervisor {
         }
         if plan.type_brief {
             self.type_brief(
+                project,
                 task,
                 &generation,
                 &info.id,
                 &manifest,
                 &plan.brief,
                 hooks_live.then_some(before_launch),
+                &deliveries,
             )
             .await?;
         } else if watch_ready {
@@ -2698,14 +2704,6 @@ impl Supervisor {
             .ok_or_else(|| CoreError::Backend("launched generation not recorded".into()))?)
     }
 
-    /// Type the brief into a `paste`/`stdin` harness once it is ready. A
-    /// harness that reports `busy` through hooks is watched for it: a brief
-    /// pasted while the agent's input was not yet live is lost without a
-    /// trace, so without the signal Enter is pressed (a paste left in the
-    /// composer) and then the brief is pasted once more. Only when its hooks
-    /// reach quarkd (`hooks_since`, the log head before the agent started):
-    /// without them no signal ever comes, and
-    /// the second paste lands in an agent already working on the first.
     /// Record `deliveries` as delivered to `generation`: in the brief
     /// of a new generation, its status file starts empty with it, so
     /// there is no earlier file state to guard against.
@@ -2731,14 +2729,25 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Type the brief into a `paste`/`stdin` harness once it is ready. A
+    /// harness that reports `busy` through hooks is watched for it: a brief
+    /// pasted while the agent's input was not yet live is lost without a
+    /// trace, so without the signal Enter is pressed (a paste left in the
+    /// composer) and then the brief is pasted once more. Only when its hooks
+    /// reach quarkd (`hooks_since`, the log head before the agent started):
+    /// without them no signal ever comes, and
+    /// the second paste lands in an agent already working on the first.
+    #[allow(clippy::too_many_arguments)]
     async fn type_brief(
         &self,
+        project: &ProjectId,
         task: &TaskId,
         generation: &str,
         session: &SessionId,
         manifest: &HarnessManifest,
         brief: &str,
         hooks_since: Option<Seq>,
+        deliveries: &[String],
     ) -> Result<()> {
         let hooked = hooks_since.is_some() && self.config.worker_urls.is_some();
         let confirm = manifest.turn_signals.busy == "hooks" && hooked;
@@ -2770,6 +2779,15 @@ impl Supervisor {
                     tracing::warn!(%task, %generation, harness = %manifest.id, "the warm-up turn did not end; going by the agent's screen");
                 }
             }
+        }
+        // With a warm-up turn, record the brief's deliveries now: the
+        // warm-up has ended, so its `turn_end` (which sends `busy`
+        // first, like Antigravity's hooks) cannot answer them, and a
+        // report from the paste answers them. Without a warm-up they
+        // were recorded at launch.
+        if manifest.launch.warm_up.is_some() {
+            self.record_deliveries(project, task, generation, deliveries)
+                .await?;
         }
         let mut after = if confirm {
             self.log.head().await?

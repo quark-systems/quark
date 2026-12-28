@@ -155,15 +155,6 @@ impl Steer {
             WorkerMessage::Signal { signal } if signal == "busy" => {
                 self.read_at.get_or_insert(at);
             }
-            // A turn ending answers a message only once the worker has
-            // started a turn on it. A turn that ended before any `busy`
-            // (a warm-up turn, over before the brief was typed) says
-            // nothing about a message delivered to this generation.
-            WorkerMessage::Signal { signal } if signal == "turn_end" => {
-                if self.read_at.is_some() {
-                    self.answered_at = Some(at);
-                }
-            }
             _ => {
                 self.read_at.get_or_insert(at);
                 self.answered_at = Some(at);
@@ -1800,6 +1791,48 @@ mod tests {
         let w = worker();
         assert!(w.steers.iter().all(|s| s.answered_at.is_some()));
         assert_eq!(w.unanswered(), None);
+    }
+
+    #[tokio::test]
+    async fn a_turn_end_without_a_busy_still_answers_a_delivered_steer() {
+        // Harnesses whose `busy` comes from the pane (Codex, Grok,
+        // Kimi) send `turn_end` through a hook but never `busy`; the
+        // turn ending is still their answer to a delivered message.
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        for ev in [
+            steer_delivered(3, "s1", sys_ts(110)),
+            supervisor_event(
+                4,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet.apply(&ev).await.unwrap();
+        }
+        fleet
+            .apply(&worker_event(
+                5,
+                "t1",
+                "g1",
+                sys_ts(120),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert_eq!(w.steers[0].status(), SteerStatus::Answered);
     }
 
     #[tokio::test]
