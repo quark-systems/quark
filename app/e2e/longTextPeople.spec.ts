@@ -58,9 +58,23 @@ async function renamePeople(page: Page) {
   (page as any).__peopleInFlight = state;
   await page.route("**/v1/**", async (route) => {
     if (route.request().method() !== "GET") return route.fallback();
+    // Forward only the demo daemon. Any other address (the seeded 7380, a
+    // 7393 with nothing on it, ...) is answered as unreachable here, never
+    // fetched: a Node fetch to a real Quark on 7380 would leave the test.
+    // Specific routes a test registers later (7394, 7395) run first.
+    if (new URL(route.request().url()).origin !== DAEMON) {
+      try { return await route.abort("connectionrefused"); } catch { return; }
+    }
     state.inFlight++;
     try {
-      const res = await fetch(route.request().url(), { method: "GET", headers: { accept: "application/json" } });
+      let res;
+      try {
+        res = await fetch(route.request().url(), { method: "GET", headers: { accept: "application/json" } });
+      } catch {
+        // The daemon did not answer (or the test just ended): answer the
+        // same way, and do no harm if the route is already gone.
+        try { return await route.abort("connectionrefused"); } catch { return; }
+      }
       const type = res.headers.get("content-type") ?? "";
       const raw = await res.text();
       if (!type.includes("json")) return route.fulfill({ status: res.status, headers: { "content-type": type }, body: raw });
