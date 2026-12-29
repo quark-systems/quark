@@ -102,7 +102,7 @@ test("terminal drawer: a shell whose code didn't load says so and opens with Ret
   await page.route(XTERM, (r) => r.fulfill({ status: 404 }));
   await update(page);
   await open(page, "#/p/website");
-  await expect(page.getByTestId("connection")).toContainText("connected");
+  await expect(page.getByTestId("connection")).toHaveText("connected");
   await page.keyboard.press("Control+Backquote");
   const failed = page.getByTestId("shell-drawer").getByTestId("terminal-failed");
   await expect(failed).toContainText("Quark was updated after this page was opened");

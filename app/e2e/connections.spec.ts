@@ -50,7 +50,7 @@ const local = { id: "local", kind: "local", name: "This Mac", address: "http://1
 
 const open = async (page: Page, hash = "#/") => {
   await page.goto(`/?daemon=${HERE}${hash}`);
-  await expect(page.getByTestId("connection")).toContainText("connected");
+  await expect(page.getByTestId("connection")).toHaveText("connected");
 };
 const calls = (page: Page, cmd: string) => page.evaluate((c) => (window as any).calls.filter((x: any) => x[0] === c).map((x: any) => x[1]), cmd);
 
