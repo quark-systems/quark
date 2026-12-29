@@ -182,6 +182,10 @@ pub enum ToolCall {
     /// one that does not exist, or that a worker only mentioned. Nothing
     /// changes on the forge.
     RemovePullRequest { url: String, reason: String },
+    /// Release a new head of a pull request Quark saw as a draft, so
+    /// standing approval may merge it by itself again. `head` names
+    /// the head that was looked at; a further push is held again.
+    ReleaseMerge { url: String, head: String },
     /// Raise a decision only the user can make. Everything but `key` and
     /// `question` is the decision's brief ([`ToolCall::brief`]), the same
     /// record firstmate's coordinator attaches to a captain hold.
@@ -441,6 +445,7 @@ impl ToolCall {
             ToolCall::Cancel { .. } => "cancel",
             ToolCall::Clear { .. } => "clear",
             ToolCall::RemovePullRequest { .. } => "remove_pull_request",
+            ToolCall::ReleaseMerge { .. } => "release_merge",
             ToolCall::AskUser { .. } => "ask_user",
             ToolCall::WithdrawDecision { .. } => "withdraw_decision",
             ToolCall::TellUser { .. } => "tell_user",
@@ -688,6 +693,10 @@ impl ToolCall {
             ToolCall::RemovePullRequest { url, reason } => {
                 blank("url", url)?;
                 blank("reason", reason)
+            }
+            ToolCall::ReleaseMerge { url, head } => {
+                blank("url", url)?;
+                blank("head", head)
             }
             ToolCall::WithdrawMemory { id, reason } => {
                 blank("id", id)?;
@@ -1141,6 +1150,14 @@ pub fn catalog() -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
+            name: "release_merge",
+            description: "Release a new head of a pull request Quark saw as a draft, so standing approval may merge it by itself again. Use it only after looking at that head yourself: give the pull request's full URL and the head (commit) it is on now, exactly as the hold names it. It releases only that head; a further push is held again. A pull request the user merges by hand needs no release.",
+            input_schema: object(
+                json!({"url": text("The pull request's full URL, as the Project lists it."), "head": text("The head commit the release is for, as the hold names it.")}),
+                &["url", "head"],
+            ),
+        },
+        ToolSpec {
             name: "ask_user",
             description: "Ask the user something. Every question for the user goes through this tool, one call per question: a design choice, a clarification, a go-ahead, anything destructive, irreversible or security-sensitive, a credential. It files a decision the user answers in the app with one tap. Never ask in your reply text instead. Required: the question standing alone in plain words (never a worker's shorthand or code names), `context`, at least two `options` each with its consequence, `recommended` (one option's label) and `recommended_why`; the app adds \"Something else\" for a written answer. To put a worker's question to the user, set `answers` to its task and key: the decision replaces the worker's question and the user's answer goes straight to the worker. Asking again with the same key, or the same `answers`, rewrites the open decision in place. Without `answers` the answer wakes you. For a permission question (OpenCode asking before an action), each option must keep an original choice's name at the start of its label — `Allow once`, `Allow always` (only when the original offered it), or `Reject`, always present — so the user's pick is never read as a different choice.",
             input_schema: object(
@@ -1562,6 +1579,9 @@ mod tests {
             "clear" => json!({"task": "t1", "reason": "r", "discard": true}),
             "remove_pull_request" => {
                 json!({"url": "https://github.com/o/r/pull/226", "reason": "another repo's"})
+            }
+            "release_merge" => {
+                json!({"url": "https://github.com/o/r/pull/226", "head": "abc123"})
             }
             "ask_user" => json!({
                 "key": "k", "question": "q", "context": "c",

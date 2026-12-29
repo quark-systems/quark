@@ -1571,6 +1571,41 @@ impl Hands for EngineHands {
                     "Removed {at} from the Project's pull requests and its tasks. A task in review whose other pull requests all landed is done within a minute."
                 ))
             }
+            ToolCall::ReleaseMerge { url, head } => {
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let at = url.trim().to_string();
+                let head = head.trim().to_string();
+                let lookup = store.clone();
+                let pr = blocking_refused(format!("this Project tracks no pull request {at}"), {
+                    let at = at.clone();
+                    move || lookup.pull_request_by_url(&pid, &at)
+                })
+                .await?;
+                if pr.head_sha.as_deref() != Some(head.as_str()) {
+                    return Err(CoreError::Refused(format!(
+                        "{at} is on {}, not {head}: release the head it is on now, or the head the hold names",
+                        pr.head_sha.as_deref().unwrap_or("(no head)")
+                    )));
+                }
+                let store = store.clone();
+                let released = blocking_refused(
+                    format!("{at} was never a draft Quark saw, so it needs no release"),
+                    {
+                        let id = pr.id.clone();
+                        let head = head.clone();
+                        move || store.release_approved_head(&id, &head)
+                    },
+                )
+                .await?;
+                if !released {
+                    return Err(CoreError::Refused(format!(
+                        "{at} was never a draft Quark saw, so it needs no release"
+                    )));
+                }
+                Ok(format!(
+                    "Released {head} of {at}: standing approval may merge it by itself again. A further push is held again."
+                ))
+            }
             ToolCall::WithdrawMemory { id, reason } => {
                 let reason = reason.trim();
                 if reason.len() > 1000 || reason.contains('\n') {

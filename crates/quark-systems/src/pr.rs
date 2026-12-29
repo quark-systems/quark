@@ -339,6 +339,21 @@ pub enum MergeWaitKind {
     /// new push, no reply in its threads and no answered message.
     /// Nothing happens at a time, so this wait carries no `until`.
     ReviewUnanswered,
+    /// A pull request Quark saw as a draft was marked ready at one
+    /// head and a different head was pushed afterwards, with a
+    /// different change. Nothing happens at a time: it merges once
+    /// the coordinator releases the new head (or the worker pushes
+    /// the approved change back), or you can merge by hand.
+    ApprovedHeadChanged,
+    /// A pull request Quark saw as a draft was marked ready, but the
+    /// head that was approved could not be compared with the head
+    /// that is there now (GitHub did not answer, the diff was too
+    /// large, or a push landed between the marking and Quark's
+    /// first look at the ready pull request). Nothing happens at a
+    /// time: Quark checks again, and it merges once the heads can
+    /// be compared and are the same change, or once the coordinator
+    /// releases the head, or you can merge by hand.
+    ApprovedHeadUnknown,
 }
 
 /// Why automatic merging waits on a pull request, and since when.

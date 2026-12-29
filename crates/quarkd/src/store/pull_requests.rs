@@ -68,6 +68,28 @@ pub struct MergeCooldown {
     pub since: String,
 }
 
+/// What the store knows about a pull request's approved head, from
+/// [`Store::approved_head`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedHead {
+    /// The head the pull request was marked ready at (or the last
+    /// head the coordinator released). While `unknown`, the head
+    /// at Quark's first look at the ready pull request.
+    pub head_sha: Option<String>,
+    /// The approved head's content id, once read.
+    pub patch_id: Option<String>,
+    /// Quark has seen the pull request as a draft.
+    pub seen_draft: bool,
+    /// The approved head could not be told: a push landed between
+    /// the marking and Quark's first look at the ready pull request.
+    pub unknown: bool,
+    /// The held head the coordinator was told of, if any.
+    pub told_head_sha: Option<String>,
+    /// A head already judged a different change from the approved
+    /// head, as `(approved head, judged head)`.
+    pub judged: Option<(String, String)>,
+}
+
 /// What the store knows about telling the engine of a merge, from
 /// [`Store::merge_tell_state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,6 +428,39 @@ impl Store {
                 ],
             )?;
 
+            // A pull request Quark has seen as a draft remembers the
+            // head it was marked ready at. Back in draft it has none
+            // again; merged drops the row, closed keeps it, so a
+            // reopened pull request is still held. A marking on a
+            // head different from the one stored as draft is
+            // unknown first: only a later answer, applied while
+            // the row is still in that state, may call it approved.
+            if pr.state == PullRequestState::Merged {
+                tx.execute(
+                    "DELETE FROM pr_approved_heads WHERE pull_request_id = ?1",
+                    [id],
+                )?;
+            } else if pr.state == PullRequestState::Draft {
+                tx.execute(
+                    "INSERT INTO pr_approved_heads (pull_request_id, head_sha, patch_id, seen_draft, unknown, told_head_sha, judged_approved_sha, judged_head_sha)
+                     VALUES (?1, NULL, NULL, 1, 0, NULL, NULL, NULL)
+                     ON CONFLICT (pull_request_id) DO UPDATE SET head_sha = NULL, patch_id = NULL,
+                         seen_draft = 1, unknown = 0, told_head_sha = NULL,
+                         judged_approved_sha = NULL, judged_head_sha = NULL",
+                    [id],
+                )?;
+            } else if old.state == PullRequestState::Draft {
+                let unknown = pr.head_sha != old.head_sha;
+                tx.execute(
+                    "INSERT INTO pr_approved_heads (pull_request_id, head_sha, patch_id, seen_draft, unknown, told_head_sha, judged_approved_sha, judged_head_sha)
+                     VALUES (?1, ?2, NULL, 1, ?3, NULL, NULL, NULL)
+                     ON CONFLICT (pull_request_id) DO UPDATE SET head_sha = excluded.head_sha,
+                         patch_id = NULL, seen_draft = 1, unknown = excluded.unknown,
+                         told_head_sha = NULL, judged_approved_sha = NULL, judged_head_sha = NULL",
+                    params![id, pr.head_sha, unknown as i64],
+                )?;
+            }
+
             // Checks belong to the current head: ones that no longer report
             // are dropped.
             let names: Vec<&str> = pr.checks.iter().map(|c| c.name.as_str()).collect();
@@ -625,6 +680,137 @@ impl Store {
                     },
                 )
                 .optional()?)
+        })
+    }
+
+    /// The head a pull request Quark saw as a draft was marked ready
+    /// at, if it has one; `patch_id` is the approved head's
+    /// content id once Quark has read its diff.
+    pub fn approved_head(&self, id: &str) -> Result<Option<ApprovedHead>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT head_sha, patch_id, seen_draft, unknown, told_head_sha,
+                        judged_approved_sha, judged_head_sha
+                 FROM pr_approved_heads WHERE pull_request_id = ?1",
+                [id],
+                |r| {
+                    let judged: Option<(String, String)> = match (r.get(5)?, r.get(6)?) {
+                        (Some(a), Some(h)) => Some((a, h)),
+                        _ => None,
+                    };
+                    Ok(ApprovedHead {
+                        head_sha: r.get(0)?,
+                        patch_id: r.get(1)?,
+                        seen_draft: r.get::<_, i64>(2)? != 0,
+                        unknown: r.get::<_, i64>(3)? != 0,
+                        told_head_sha: r.get(4)?,
+                        judged,
+                    })
+                },
+            )
+            .optional()?)
+        })
+    }
+
+    /// Records the content id of `id`'s approved head, read while
+    /// the pull request still sits on it. Applies only while the
+    /// row still names `head` as approved and has no id yet.
+    pub fn set_approved_patch_id(&self, id: &str, head: &str, patch_id: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "UPDATE pr_approved_heads SET patch_id = ?3
+                 WHERE pull_request_id = ?1 AND head_sha = ?2 AND patch_id IS NULL AND unknown = 0",
+                params![id, head, patch_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Turns an unknown approval (written by the forge read that
+    /// first saw the ready pull request) into an approval of
+    /// `approved`. Applies only while the row is still unknown
+    /// for the first-look `seen_head`: a new draft or a further
+    /// push in between must not be overwritten by the answer.
+    pub fn resolve_approved_unknown(
+        &self,
+        id: &str,
+        seen_head: &str,
+        approved: &str,
+        patch_id: Option<&str>,
+    ) -> Result<bool> {
+        self.write(|tx, _| {
+            let changed = tx.execute(
+                "UPDATE pr_approved_heads SET head_sha = ?3, patch_id = ?4, unknown = 0,
+                        told_head_sha = NULL, judged_approved_sha = NULL, judged_head_sha = NULL
+                 WHERE pull_request_id = ?1 AND unknown = 1 AND head_sha = ?2",
+                params![id, seen_head, approved, patch_id],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Records that the coordinator was told of a hold on `head`.
+    pub fn set_approved_told(&self, id: &str, head: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "UPDATE pr_approved_heads SET told_head_sha = ?2 WHERE pull_request_id = ?1",
+                params![id, head],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Remembers that `head` was judged a different change from
+    /// the approved `approved` head, so a held pass asks GitHub
+    /// nothing again until one of them changes.
+    pub fn record_approved_judged(&self, id: &str, approved: &str, head: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "UPDATE pr_approved_heads SET judged_approved_sha = ?2, judged_head_sha = ?3
+                 WHERE pull_request_id = ?1 AND head_sha = ?2 AND unknown = 0",
+                params![id, approved, head],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Releases `head` of `id`: it becomes the approved head, so
+    /// a rebase Quark does from it merges, and a further push is
+    /// held again. Clears any approved-head wait on it.
+    pub fn release_approved_head(&self, id: &str, head: &str) -> Result<bool> {
+        self.write(|tx, events| {
+            let changed = tx.execute(
+                "UPDATE pr_approved_heads SET head_sha = ?2, patch_id = NULL, unknown = 0,
+                        told_head_sha = NULL, judged_approved_sha = NULL, judged_head_sha = NULL
+                 WHERE pull_request_id = ?1 AND seen_draft = 1",
+                params![id, head],
+            )?;
+            if changed > 0 {
+                tx.execute(
+                    "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1
+                     AND kind IN ('approved_head_changed', 'approved_head_unknown')",
+                    [id],
+                )?;
+                emit_pr(tx, events, id)?;
+            }
+            Ok(changed > 0)
+        })
+    }
+
+    /// Clears only the approved-head waits on `id`, leaving any
+    /// other hold (unanswered message, unpushed commits) with its
+    /// start, so its report time still passes.
+    pub fn clear_approved_waits(&self, id: &str) -> Result<bool> {
+        self.write(|tx, events| {
+            let changed = tx.execute(
+                "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1
+                 AND kind IN ('approved_head_changed', 'approved_head_unknown')",
+                [id],
+            )?;
+            if changed > 0 {
+                emit_pr(tx, events, id)?;
+            }
+            Ok(changed > 0)
         })
     }
 
@@ -1010,7 +1196,8 @@ impl Store {
         self.write(|tx, events| {
             let changed = tx.execute(
                 "DELETE FROM pr_merge_waits WHERE pull_request_id = ?1 AND kind IN
-                    ('unanswered_message', 'unpushed_commits', 'check_unknown', 'host_unasked')",
+                    ('unanswered_message', 'unpushed_commits', 'check_unknown', 'host_unasked',
+                     'approved_head_changed', 'approved_head_unknown')",
                 [id],
             )?;
             if changed > 0 {
@@ -2512,7 +2699,12 @@ fn enum_str<T: Serialize>(v: &T) -> Result<String> {
 fn is_hold_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "unanswered_message" | "unpushed_commits" | "check_unknown" | "host_unasked"
+        "unanswered_message"
+            | "unpushed_commits"
+            | "check_unknown"
+            | "host_unasked"
+            | "approved_head_changed"
+            | "approved_head_unknown"
     )
 }
 

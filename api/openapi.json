@@ -22854,7 +22854,9 @@
           "refused",
           "rate_limited",
           "cooldown",
-          "review_unanswered"
+          "review_unanswered",
+          "approved_head_changed",
+          "approved_head_unknown"
         ]
       },
       "Mergeability": {
