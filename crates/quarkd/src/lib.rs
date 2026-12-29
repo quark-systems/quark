@@ -47,6 +47,7 @@ pub mod fleet_check;
 pub mod fleet_report;
 pub mod forge;
 pub mod gates;
+pub mod generation_recorder;
 pub mod group_brief;
 pub mod guard;
 pub mod harness;
@@ -854,6 +855,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             audit_signin::flush_all_registered();
         }
     });
+    crate::generation_recorder::spawn(state.store.clone(), log.clone());
     let decision_beads_task = api::spawn_decision_beads(state.clone());
     let task_issues_task = api::spawn_task_issues(state.clone());
     let issue_poller_task = api::spawn_issue_poller(state.clone());

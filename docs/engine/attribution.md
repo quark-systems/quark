@@ -1,16 +1,17 @@
 # Who started it, who is accountable
 
-Projects and tasks record what started them and who is accountable
-for them (quark-oh2, part 1, migration `0097_attribution`). Agent
-generations arrive in part 2. The records are snapshots in
-`quark.db`: a later change of owner or of a person's name does not
-rewrite them. Nothing personal goes to the event log, log lines or
-telemetry — stored event payloads have their attribution stripped
-when they are written, and no token or gateway note is stored
-anywhere. Project deletion cascades the copies away with the
-Project. Pre-change rows read as not known and are never filled in.
-No email is asked for or kept in a column of its own, though with
-some providers the stored subject can be an email address.
+Projects, tasks and agent generations record what started them and
+who is accountable for them (quark-oh2, part 1, migration
+`0097_attribution`; part 2, migration `0099_agent_generations`).
+The records are snapshots in `quark.db`: a later change of owner
+or of a person's name does not rewrite them. Nothing personal goes
+to the event log, log lines or telemetry — stored event payloads
+have their attribution stripped when they are written, and no
+token or gateway note is stored anywhere. Project deletion
+cascades the copies away with the Project. Pre-change rows read
+as not known and are never filled in. No email is asked for or
+kept in a column of its own, though with some providers the
+stored subject can be an email address.
 
 ## The two fields
 
@@ -79,11 +80,68 @@ needs a sign-in (`records_match` refuses it). A later sign-in is
 a new person, never a silent merge. A start recorded after its
 task row reaches connected clients with their next refresh.
 
+## Agent generations
+
+Every agent generation — a coordinator start, and each worker,
+reviewer or verifier generation — gets one row in
+`agent_generations`, taken at the launch. The starter is tied
+to the launch itself: the caller records a start under an
+opaque random id before calling the engine, and the
+supervisor carries only that id into the `Launched` event
+(the same id goes on the `Steer` event, so a wake takes the
+oldest undelivered message's id). A `Spawn` copies the task's
+`started_by` (the coordinator, or Quark for a review or
+verification start); a recovery after a crash is Quark's (cause
+`recover`, resumed or not), a switch is a `relaunch` naming who
+asked for it, or not known when no start was recorded; a
+launch carrying no id is "not known", never a guess. A
+relaunch, wake or rate-limit move made by a person, or by the
+coordinator's own start, names that person (or the
+coordinator) from the recorded start; Quark's own messages
+name Quark with a short ref. Reviewers and verifiers are
+written at the launch from the task's `started_by` ref,
+`review` or `verification`. Each entry also carries the
+harness and model the launch named, when it named them
+(absent when not known), kept when the launch is held.
+Accountable is a copy taken at
+the launch: for a worker, the task's own copy, then the
+person who asked, then the Project's owner, then the
+declared person, else not known; for a coordinator, the
+Project's owner, then its recorded accountable person,
+then the person who asked, then the declared person, else
+not known.
+
+The generation recorder reads the supervisor's `Launched`
+events and remembers how far it has read in a cursor row,
+writing the position after a launch and every 1000 events, so
+a restart resumes where it left off and a launch during a
+restart is recorded once. The first run after the update
+starts at the end of the log: generations before it get no
+row, and are not listed. Launches from before this process
+started take nothing from today: only the task's own copy
+or a recorded start carried by the launch counts. A launch
+whose task row has not landed yet is held and flushed when
+the row arrives; held
+launches older than a day are resolved from their task row
+when one exists and dropped when it does not. A recorded
+start is kept up to 30 days, for each message sent, launch
+or not. A failed
+record is retried with a growing wait and the position does
+not move past it; it never stops an agent from starting.
+Deleting a Project deletes its generation rows with it.
+
+`GET /v1/projects/{id}/agents` lists generations newest
+first, with `limit` and `before` (the id of the oldest
+generation of the previous page) and a `task_id` filter for
+one task. The same rights and person shape apply as for a
+task's `started_by` and `accountable`: only the opaque person
+`id`, name and proof leave the store.
+
 ## Reading it
 
 `started_by` and `accountable` are on the `Task` and `Project` API
-schemas; agent generations (with their own migration) are read from
-`GET /v1/projects/{id}/agents` (part 2). The API person holds
+schemas; agent generations are read from
+`GET /v1/projects/{id}/agents`. The API person holds
 `id`, `name` and `proof` only. The `id` is an HMAC over the
 stored issuer and subject under a random key made once and kept
 in the `attribution_key` table; it is computed when a start is
@@ -95,7 +153,8 @@ them carry a name, issuer or subject.
 ## Older quarkd
 
 Migration 0097 is additive (tasks/projects columns, pending starts,
-declared person and `attribution_key`; `agent_generations` is part
-2's migration): an older quarkd opens the newer database and
-writes starts without attribution, read as not known. Going
-forward again records new starts and leaves old rows untouched.
+declared person and `attribution_key`), and 0099 is additive
+(`agent_generations`, held starts and the recorder cursor): an
+older quarkd opens the newer database and writes starts without
+attribution, read as not known. Going forward again records new
+starts and leaves old rows untouched.

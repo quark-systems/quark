@@ -341,7 +341,7 @@ async fn slow_setup(
         req.assignment.effort = None;
     }
     sup.spawn(req).await.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("host worker parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -365,7 +365,9 @@ async fn slow_step_does_not_hold_up_the_pass(step: SlowStep, harness: &str) {
     let (p, t) = ids("t1");
     let (p2, t2) = ids("t2");
     let t2_session = sup.task(&p2, &t2).unwrap().1.current.unwrap().session;
-    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     let started = std::time::Instant::now();
     let _ = sup.tick().await.unwrap();
     assert!(
@@ -430,7 +432,9 @@ async fn cancelling_during_a_wake_job_leaves_no_worker() {
     let env = Env::new();
     let (sup, _pty, _step) = slow_setup(&env, SlowStep::Prepare, None, "fake").await;
     let (p, t) = ids("t1");
-    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     sup.tick().await.unwrap();
     sup.cancel(&p, &t).await.unwrap();
     assert_eq!(
@@ -482,7 +486,7 @@ async fn all_crashed_workers_come_back(max_before: Option<usize>, lower_after: b
         let mut req = env.request(task);
         req.assignment.host = Some(HostId::from("m1"));
         sup.spawn(req).await.unwrap();
-        sup.steer(&p, &t, "ship it").await.unwrap();
+        sup.steer(&p, &t, "ship it", None).await.unwrap();
         sessions.push(sup.task(&p, &t).unwrap().1.current.unwrap().session);
     }
     if lower_after {
@@ -506,8 +510,8 @@ async fn all_crashed_workers_come_back(max_before: Option<usize>, lower_after: b
     let (p1, t1) = ids("t1");
     let (p2, t2) = ids("t2");
     let (a, b) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(5), sup.steer(&p1, &t1, "again")),
-        tokio::time::timeout(Duration::from_secs(5), sup.steer(&p2, &t2, "again")),
+        tokio::time::timeout(Duration::from_secs(5), sup.steer(&p1, &t1, "again", None)),
+        tokio::time::timeout(Duration::from_secs(5), sup.steer(&p2, &t2, "again", None)),
     );
     assert!(a.is_ok() && b.is_ok());
     assert!(
@@ -581,7 +585,7 @@ async fn a_job_in_another_project_takes_no_room() {
     req.project = qp.clone();
     req.assignment.host = Some(HostId::from("m1"));
     sup.spawn(req).await.unwrap();
-    sup.steer(&qp, &qt, "ship it").await.unwrap();
+    sup.steer(&qp, &qt, "ship it", None).await.unwrap();
     eventually("host worker parked", async || {
         sup.tick().await.unwrap();
         sup.task(&qp, &qt).unwrap().1.parked_since().is_some()
@@ -592,13 +596,13 @@ async fn a_job_in_another_project_takes_no_room() {
     sup.spawn(env.request("t2")).await.unwrap();
     sup.complete(&p, &t).await.unwrap();
     *step.lock().unwrap() = Some(SlowStep::Prepare);
-    sup.steer(&qp, &qt, "wake it").await.unwrap();
+    sup.steer(&qp, &qt, "wake it", None).await.unwrap();
     // The wake job is still running on the slow step; restarting the
     // finished task must not count it against this Project's limit.
     // No tick in between: a pass would give the finished task's
     // worktree back.
     let started = std::time::Instant::now();
-    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.steer(&p, &t, "carry on", None).await.unwrap();
     assert!(started.elapsed() < Duration::from_secs(1));
     eventually("finished task restarted", async || {
         sup.task(&p, &t)
@@ -642,14 +646,14 @@ async fn a_panicking_wake_job_is_retried_not_left_running() {
     let mut req = env.request("t1");
     req.assignment.host = Some(HostId::from("m1"));
     sup.spawn(req).await.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
     })
     .await;
     *panic_prepare.lock().unwrap() = true;
-    sup.steer(&p, &t, "wake it").await.unwrap();
+    sup.steer(&p, &t, "wake it", None).await.unwrap();
     sup.tick().await.unwrap();
     // Let the attempt panic, then stop panicking so the retry can run.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -758,7 +762,7 @@ async fn reopen_after_runtime_shutdown(after_create: bool) {
                     },
                 };
                 let first_id = sup.spawn(req).await.unwrap().current.unwrap().id.clone();
-                sup.steer(&p, &t, "ship it").await.unwrap();
+                sup.steer(&p, &t, "ship it", None).await.unwrap();
                 eventually("host worker parked", async || {
                     sup.tick().await.unwrap();
                     sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -769,7 +773,9 @@ async fn reopen_after_runtime_shutdown(after_create: bool) {
                 } else {
                     SlowStep::Prepare
                 });
-                sup.steer(&p, &t, "fix the failing check").await.unwrap();
+                sup.steer(&p, &t, "fix the failing check", None)
+                    .await
+                    .unwrap();
                 sup.tick().await.unwrap();
                 // Let the job reach the slow step, then stop the
                 // runtime: the job is aborted mid-flight.
@@ -941,7 +947,7 @@ async fn a_parked_worker_nobody_needs_starts_no_job() {
     let mut req = env.request("t1");
     req.assignment.host = Some(HostId::from("m1"));
     sup.spawn(req).await.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -956,7 +962,7 @@ async fn a_parked_worker_nobody_needs_starts_no_job() {
     sup.complete(&p2, &t2).await.unwrap();
     // No tick between complete and steer: a pass would give the
     // finished task's worktree back.
-    sup.steer(&p2, &t2, "carry on").await.unwrap();
+    sup.steer(&p2, &t2, "carry on", None).await.unwrap();
     assert!(
         sup.task(&p, &t).unwrap().1.parked_since().is_some(),
         "the unneeded parked worker woke"
@@ -1007,7 +1013,7 @@ async fn wake_now_wakes_after_a_job_that_found_no_need() {
     req.assignment.model = Some("genesis/glimmer".into());
     req.assignment.effort = None;
     sup.spawn(req).await.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -1017,11 +1023,11 @@ async fn wake_now_wakes_after_a_job_that_found_no_need() {
     // session check and finds no need. The opening, made while
     // the job is in flight, must still wake it.
     *unknown_session.lock().unwrap() = true;
-    sup.steer(&p, &t, "fix it").await.unwrap();
+    sup.steer(&p, &t, "fix it", None).await.unwrap();
     let wake = tokio::spawn({
         let sup = sup.clone();
         let (p, t) = (p.clone(), t.clone());
-        async move { sup.wake_now(&p, &t).await }
+        async move { sup.wake_now(&p, &t, None).await }
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
     *unknown_session.lock().unwrap() = false;
@@ -1064,19 +1070,19 @@ async fn a_steer_during_the_retry_wait_wakes_at_once() {
     let mut req = env.request("t1");
     req.assignment.host = Some(HostId::from("m1"));
     sup.spawn(req).await.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
     })
     .await;
     *fail_ready_once.lock().unwrap() = true;
-    sup.steer(&p, &t, "fix it").await.unwrap();
+    sup.steer(&p, &t, "fix it", None).await.unwrap();
     // The attempt fails once; the entry waits a minute. A new
     // message must clear that wait.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let started = std::time::Instant::now();
-    sup.steer(&p, &t, "please now").await.unwrap();
+    sup.steer(&p, &t, "please now", None).await.unwrap();
     eventually("woken by the second message", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_none()
@@ -1118,14 +1124,14 @@ async fn a_host_coming_back_does_not_wait_out_the_retry_wait() {
     let mut req = env.request("t1");
     req.assignment.host = Some(HostId::from("m1"));
     sup.spawn(req).await.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
     })
     .await;
     *fail_ready_once.lock().unwrap() = true;
-    sup.steer(&p, &t, "fix it").await.unwrap();
+    sup.steer(&p, &t, "fix it", None).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     *connected.lock().unwrap() = false;
     sup.tick().await.unwrap();
@@ -1184,7 +1190,7 @@ async fn a_connected_host_that_keeps_failing_waits_longer_each_time() {
     let mut req = env.request("t1");
     req.assignment.host = Some(HostId::from("m1"));
     sup.spawn(req).await.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -1192,7 +1198,7 @@ async fn a_connected_host_that_keeps_failing_waits_longer_each_time() {
     .await;
     *ready_attempts.lock().unwrap() = 0;
     *fail_ready_always.lock().unwrap() = true;
-    sup.steer(&p, &t, "fix it").await.unwrap();
+    sup.steer(&p, &t, "fix it", None).await.unwrap();
     // Two and a half seconds of passes: with a 300 ms base and
     // doubling, at most four attempts fit. Clearing the wait on
     // every pass (the host is connected) would try on every tick.
@@ -1485,7 +1491,7 @@ async fn a_message_to_a_finished_task_starts_a_worker() {
     let (p, t) = ids("t1");
     let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
     sup.complete(&p, &t).await.unwrap();
-    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.steer(&p, &t, "carry on", None).await.unwrap();
     eventually("worker restarted by the message", async || {
         sup.task(&p, &t)
             .unwrap()
@@ -1562,7 +1568,7 @@ async fn another_tasks_report_does_not_stop_a_failing_wake() {
     let mut req = env.request("t1");
     req.assignment.host = Some(HostId::from("m1"));
     sup.spawn(req).await.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -1572,9 +1578,9 @@ async fn another_tasks_report_does_not_stop_a_failing_wake() {
     sup.spawn(env.request("t2")).await.unwrap();
     *step.lock().unwrap() = Some(SlowStep::Prepare);
     *fail_prepare_once.lock().unwrap() = true;
-    sup.steer(&p, &t, "fix it").await.unwrap();
+    sup.steer(&p, &t, "fix it", None).await.unwrap();
     // Another task's worker reports while the wake's prepare runs.
-    sup.steer(&p2, &t2, "ship it").await.unwrap();
+    sup.steer(&p2, &t2, "ship it", None).await.unwrap();
     eventually("other task reported", async || {
         sup.tick().await.unwrap();
         sup.task(&p2, &t2).unwrap().0.state == quark_systems::TaskState::InReview
@@ -1640,7 +1646,7 @@ async fn a_late_done_during_a_failing_wake_stays_in_review() {
     let mut req = env.request("t1");
     req.assignment.host = Some(HostId::from("m1"));
     sup.spawn(req).await.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -1650,7 +1656,7 @@ async fn a_late_done_during_a_failing_wake_stays_in_review() {
     *ready_attempts.lock().unwrap() = 0;
     *step.lock().unwrap() = Some(SlowStep::Prepare);
     *fail_prepare_once.lock().unwrap() = true;
-    sup.steer(&p, &t, "fix it").await.unwrap();
+    sup.steer(&p, &t, "fix it", None).await.unwrap();
     // Wait until the wake has reached the host (its position is
     // captured before that), so the report lands during it.
     eventually("wake reached the host", async || {

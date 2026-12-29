@@ -10,6 +10,7 @@
 
 mod account;
 mod activity;
+mod agent;
 mod artifact;
 mod attribution;
 mod automation;
@@ -44,6 +45,7 @@ mod transcript;
 
 pub use account::*;
 pub use activity::*;
+pub use agent::*;
 pub use artifact::*;
 pub use attribution::*;
 pub use automation::*;

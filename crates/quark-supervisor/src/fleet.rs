@@ -29,6 +29,9 @@ use crate::events::{Assignment, Cause, SupervisorEvent, PREFIX};
 pub struct Steer {
     pub id: String,
     pub text: String,
+    /// Opaque id of the start record naming who sent this message.
+    #[serde(default)]
+    pub start_id: Option<String>,
     /// The generation it reached, once delivered.
     pub delivered_to: Option<String>,
     /// When it was recorded.
@@ -103,6 +106,7 @@ impl Steer {
         Self {
             id: id.into(),
             text: text.into(),
+            start_id: None,
             delivered_to: None,
             sent_at: None,
             delivered_at: None,
@@ -221,6 +225,9 @@ pub struct Parked {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingResume {
     pub generation: String,
+    /// Start record id carried by an opening, if any.
+    #[serde(default)]
+    pub start_id: Option<String>,
     /// When the first "cannot tell" was seen.
     pub first_at: SystemTime,
     /// When it was last asked again.
@@ -618,6 +625,7 @@ impl Worker {
                 effort,
                 agent_session,
                 token_hash,
+                ..
             } => {
                 self.unhealthy = None;
                 self.parked = None;
@@ -682,9 +690,10 @@ impl Worker {
                     last_turn_at: Some(at),
                 });
             }
-            SupervisorEvent::Steer { id, text } => {
+            SupervisorEvent::Steer { id, text, start_id } => {
                 if !self.steers.iter().any(|s| s.id == id) {
                     let mut s = Steer::new(id, text);
+                    s.start_id = start_id;
                     s.sent_at = Some(at);
                     self.steers.push(s);
                 }
@@ -806,7 +815,11 @@ impl Worker {
                     self.round_limit_told = Some(generation);
                 }
             }
-            SupervisorEvent::ResumeCheck { generation, opened } => {
+            SupervisorEvent::ResumeCheck {
+                generation,
+                opened,
+                start_id,
+            } => {
                 if self.current.as_ref().is_some_and(|g| g.id == generation) {
                     match self
                         .resume_pending
@@ -817,6 +830,9 @@ impl Worker {
                             p.last_at = at;
                             p.checks += 1;
                             p.opened |= opened;
+                            if start_id.is_some() {
+                                p.start_id = start_id;
+                            }
                         }
                         None => {
                             self.resume_pending = Some(PendingResume {
@@ -826,6 +842,7 @@ impl Worker {
                                 checks: 1,
                                 noted: false,
                                 opened,
+                                start_id,
                             });
                         }
                     }
@@ -1319,6 +1336,7 @@ mod tests {
                     effort: None,
                     agent_session: None,
                     token_hash: None,
+                    start_id: None,
                 },
             ),
         ]
@@ -1520,6 +1538,7 @@ mod tests {
                     effort: None,
                     agent_session: None,
                     token_hash: None,
+                    start_id: None,
                 },
             )
         };
@@ -1625,6 +1644,7 @@ mod tests {
                 SupervisorEvent::Steer {
                     id: "s1".into(),
                     text: "one more thing".into(),
+                    start_id: None,
                 },
             ),
             (
@@ -1682,6 +1702,7 @@ mod tests {
                 SupervisorEvent::Steer {
                     id: "s1".into(),
                     text: "one more thing".into(),
+                    start_id: None,
                 },
             ));
             evs.push(supervisor_event(
@@ -1784,6 +1805,7 @@ mod tests {
                 SupervisorEvent::Steer {
                     id: "s1".into(),
                     text: "one more thing".into(),
+                    start_id: None,
                 },
             ));
             evs.push(supervisor_event(
@@ -1923,6 +1945,7 @@ mod tests {
                 SupervisorEvent::Steer {
                     id: "n1".into(),
                     text: format!("{FLEET_CHECK_NUDGE_PREFIX} quiet"),
+                    start_id: None,
                 },
             ),
             (
@@ -1975,6 +1998,7 @@ mod tests {
                 SupervisorEvent::Steer {
                     id: "s1".into(),
                     text: "fix it".into(),
+                    start_id: None,
                 },
             ),
             (
@@ -2025,6 +2049,7 @@ mod tests {
                     effort: None,
                     agent_session: None,
                     token_hash: None,
+                    start_id: None,
                 },
             ))
             .await
@@ -2194,6 +2219,7 @@ mod tests {
                     effort: None,
                     agent_session: None,
                     token_hash: None,
+                    start_id: None,
                 },
             ))
             .await
@@ -2250,6 +2276,7 @@ mod tests {
                     effort: None,
                     agent_session: None,
                     token_hash: None,
+                    start_id: None,
                 },
             ))
             .await
@@ -2464,6 +2491,7 @@ mod tests {
                 SupervisorEvent::Steer {
                     id: "s1".into(),
                     text: "older".into(),
+                    start_id: None,
                 },
             ),
             supervisor_event(
@@ -2483,6 +2511,7 @@ mod tests {
                 SupervisorEvent::Steer {
                     id: "s2".into(),
                     text: "newer".into(),
+                    start_id: None,
                 },
             ),
             supervisor_event(
@@ -2560,6 +2589,7 @@ mod tests {
                 SupervisorEvent::Steer {
                     id: "s1".into(),
                     text: "one more thing".into(),
+                    start_id: None,
                 },
             ),
             supervisor_event(
@@ -2744,6 +2774,7 @@ mod tests {
                 effort: None,
                 agent_session: None,
                 token_hash: None,
+                start_id: None,
             },
         )
     }
@@ -2756,6 +2787,7 @@ mod tests {
             SupervisorEvent::Steer {
                 id: id.into(),
                 text: format!("do {id}"),
+                start_id: None,
             },
         )
     }
@@ -2945,6 +2977,7 @@ mod tests {
                     text: format!(
                         "{FLEET_CHECK_NUDGE_PREFIX} nothing has happened in your session for 6 minutes."
                     ),
+                    start_id: None,
                 },
             ),
             supervisor_event(

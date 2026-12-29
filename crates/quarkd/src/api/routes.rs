@@ -455,6 +455,108 @@ pub async fn get_project(
     Ok(Json(db(&state, move |s| s.get_project(&id)).await?))
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct AgentGenerationQuery {
+    /// Only generations of this task; absent lists the whole Project.
+    pub task_id: Option<String>,
+    /// At most this many entries (default 200, max 1000).
+    pub limit: Option<u32>,
+    /// The id of the oldest generation of the previous page;
+    /// only generations older than it are listed.
+    pub before: Option<String>,
+}
+
+/// Agent generations for a Project, newest first: what started
+/// each one and who is accountable, as recorded at its launch.
+/// Generations before the recording landed read as absent, never
+/// back-filled.
+#[utoipa::path(
+    get,
+    path = "/v1/projects/{id}/agents",
+    tag = "projects",
+    params(("id" = String, Path, description = "Project id"), AgentGenerationQuery),
+    responses(
+        (status = 200, body = Vec<quark_systems::AgentGeneration>),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn list_agent_generations(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<AgentGenerationQuery>,
+) -> Result<Json<Vec<quark_systems::AgentGeneration>>, ApiError> {
+    let limit = q.limit.unwrap_or(200).clamp(1, 1000) as usize;
+    let task_id = q.task_id;
+    let before = q.before;
+    let gens = db(&state, move |s| {
+        s.get_project(&id)?;
+        s.list_agent_generations(&id, limit, before.as_deref(), task_id.as_deref())
+    })
+    .await?;
+    Ok(Json(gens))
+}
+
+/// Records a start for a launch the caller is about to make
+/// and returns its id, to carry into the launch. The starter
+/// is the person on the request, else this Quark's declared
+/// person, else not known. A failed record returns `None`:
+/// the launch proceeds and reads as not known.
+pub(crate) async fn note_generation_start(
+    state: &AppState,
+    project_id: &str,
+    engine_id: &str,
+    cause: quark_systems::GenerationCause,
+    person: Option<axum::Extension<crate::person::Person>>,
+    declared_fallback: bool,
+) -> Option<String> {
+    let person = person.map(|p| p.0);
+    let (project_id, engine_id) = (project_id.to_owned(), engine_id.to_owned());
+    let res = db(state, move |s| {
+        s.record_generation_start_by_person(
+            &project_id,
+            &engine_id,
+            cause,
+            person.as_ref(),
+            declared_fallback,
+        )
+    })
+    .await;
+    match res {
+        Ok(id) => Some(id),
+        Err(e) => {
+            tracing::warn!(?e, "recording a generation start failed");
+            None
+        }
+    }
+}
+
+/// Records a coordinator start (a switch or a restart) and
+/// returns its id. Accountable is the Project's owner, then
+/// its recorded person, then the person who asked, then the
+/// declared person. A failed record returns `None`.
+pub(crate) async fn note_coordinator_generation_start(
+    state: &AppState,
+    project_id: &str,
+    cause: quark_systems::GenerationCause,
+    person: Option<axum::Extension<crate::person::Person>>,
+    declared_fallback: bool,
+) -> Option<String> {
+    let person = person.map(|p| p.0);
+    let project_id = project_id.to_owned();
+    let res = db(state, move |s| {
+        s.record_coordinator_start_by_person(&project_id, cause, person.as_ref(), declared_fallback)
+    })
+    .await;
+    match res {
+        Ok(id) => Some(id),
+        Err(e) => {
+            tracing::warn!(?e, "recording a coordinator generation start failed");
+            None
+        }
+    }
+}
+
 /// Configure a Project. Absent fields are left unchanged.
 #[utoipa::path(
     patch,
@@ -641,6 +743,7 @@ pub async fn send_task_message(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<crate::runtime::DaemonRuntime>>,
     Path(id): Path<String>,
+    person: Option<axum::Extension<crate::person::Person>>,
     Json(input): Json<SendTaskMessage>,
 ) -> Result<StatusCode, ApiError> {
     if input.text.trim().is_empty() {
@@ -648,13 +751,25 @@ pub async fn send_task_message(
     }
     rt.activity.record_activity();
     let (ws, task) = engine_target(&state, id).await?;
+    let start_id = note_generation_start(
+        &state,
+        &ws.project_id,
+        &task,
+        quark_systems::GenerationCause::Wake,
+        person,
+        true,
+    )
+    .await;
     if input.interrupt {
         state
             .engine
-            .send_message_now(&ws, &task, &input.text)
+            .send_message_now(&ws, &task, &input.text, start_id)
             .await?;
     } else {
-        state.engine.send_message(&ws, &task, &input.text).await?;
+        state
+            .engine
+            .send_message(&ws, &task, &input.text, start_id)
+            .await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -715,6 +830,7 @@ pub async fn withdraw_task_message(
 pub async fn task_action(
     state: State<AppState>,
     Path(target): Path<String>,
+    person: Option<axum::Extension<crate::person::Person>>,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
     let Some((id, action)) = target.rsplit_once(':') else {
@@ -728,7 +844,7 @@ pub async fn task_action(
     match action {
         "cancel" => cancel_task(state, id).await,
         "interrupt" => interrupt_task(state, id).await,
-        "wake" => wake_task(state, id).await,
+        "wake" => wake_task(state, id, person).await,
         "clear" => {
             let input = if body.iter().all(u8::is_ascii_whitespace) {
                 None
@@ -749,7 +865,7 @@ pub async fn task_action(
                     ApiError::invalid(format!("invalid relaunch body: {e}"))
                 })?))
             };
-            relaunch_task(state, id, input).await
+            relaunch_task(state, id, person, input).await
         }
         _ => Err(ApiError::not_found()),
     }
@@ -840,9 +956,22 @@ pub async fn interrupt_task(
 pub async fn wake_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    person: Option<axum::Extension<crate::person::Person>>,
 ) -> Result<StatusCode, ApiError> {
     let (ws, task) = engine_target(&state, id).await?;
-    state.engine.control(&ws, &task, &TaskControl::Wake).await?;
+    let start_id = note_generation_start(
+        &state,
+        &ws.project_id,
+        &task,
+        quark_systems::GenerationCause::Wake,
+        person,
+        true,
+    )
+    .await;
+    state
+        .engine
+        .control(&ws, &task, &TaskControl::Wake { start_id })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -864,6 +993,7 @@ pub async fn wake_task(
 pub async fn relaunch_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    person: Option<axum::Extension<crate::person::Person>>,
     input: Option<Json<RelaunchTask>>,
 ) -> Result<StatusCode, ApiError> {
     let input = input.map(|Json(i)| i).unwrap_or_default();
@@ -875,6 +1005,15 @@ pub async fn relaunch_task(
         return Err(e.into());
     }
     let account_env = relaunch_account(&state, &id, &input).await?;
+    let start_id = note_generation_start(
+        &state,
+        &ws.project_id,
+        &task,
+        quark_systems::GenerationCause::Relaunch,
+        person,
+        true,
+    )
+    .await;
     let note = input
         .note
         .filter(|n| !n.trim().is_empty())
@@ -885,6 +1024,7 @@ pub async fn relaunch_task(
         effort: input.effort,
         note,
         account_env,
+        start_id,
     };
     state.engine.control(&ws, &task, &action).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -1170,6 +1310,7 @@ pub async fn list_decisions(
 pub async fn decision_action(
     state: State<AppState>,
     Path(target): Path<String>,
+    person: Option<axum::Extension<crate::person::Person>>,
     body: Bytes,
 ) -> Result<Json<Decision>, ApiError> {
     let Some((id, action)) = target.rsplit_once(':') else {
@@ -1183,7 +1324,7 @@ pub async fn decision_action(
         "answer" => {
             let input = serde_json::from_slice(&body)
                 .map_err(|e| ApiError::invalid(format!("invalid answer body: {e}")))?;
-            answer_decision(state, Path(id.to_string()), Json(input)).await
+            answer_decision(state, Path(id.to_string()), person, Json(input)).await
         }
         "act" => {
             let input = serde_json::from_slice(&body)
@@ -1225,6 +1366,7 @@ pub(super) const MAX_ANSWERED_BY_BYTES: usize = 128;
 pub async fn answer_decision(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    caller: Option<axum::Extension<crate::person::Person>>,
     Json(input): Json<AnswerDecision>,
 ) -> Result<Json<Decision>, ApiError> {
     if input.answer.trim().is_empty() {
@@ -1256,7 +1398,7 @@ pub async fn answer_decision(
         return Err(ApiError::invalid("via must be app, phone or chat"));
     }
     let text = input.answer.clone();
-    answer(&state, id.clone(), input, via)
+    answer(&state, id.clone(), input, via, caller, true)
         .await
         .map(Json)
         .inspect_err(|e| {
@@ -1273,6 +1415,8 @@ pub(crate) async fn answer(
     id: String,
     input: AnswerDecision,
     via: String,
+    caller: Option<axum::Extension<crate::person::Person>>,
+    declared_fallback: bool,
 ) -> Result<Decision, ApiError> {
     if input.answer.trim().is_empty() {
         return Err(ApiError::invalid("answer is empty"));
@@ -1437,9 +1581,31 @@ pub(crate) async fn answer(
         } else {
             worker_answer(&decision, input.answer.trim(), why.as_deref())
         };
+        // The engine id is `task:key` for a worker's question;
+        // the start is recorded against the task, while the
+        // whole id goes to the engine.
+        let task_id = target
+            .engine_id
+            .split_once(':')
+            .map_or(target.engine_id.as_str(), |(task, _)| task);
+        let start_id = note_generation_start(
+            state,
+            &ws.project_id,
+            task_id,
+            quark_systems::GenerationCause::Wake,
+            caller,
+            declared_fallback,
+        )
+        .await;
         state
             .engine
-            .answer(&ws, &target.engine_id, &engine_answer, &answered_by)
+            .answer(
+                &ws,
+                &target.engine_id,
+                &engine_answer,
+                &answered_by,
+                start_id,
+            )
             .await?;
         tell_coordinator = true;
     }
@@ -2113,6 +2279,7 @@ pub async fn coordinator_message_action(
 pub async fn run_coordinator_command(
     State(state): State<AppState>,
     Path(target): Path<String>,
+    person: Option<axum::Extension<crate::person::Person>>,
     body: Bytes,
 ) -> Result<axum::response::Response, ApiError> {
     let id = match target.rsplit_once(':') {
@@ -2128,7 +2295,7 @@ pub async fn run_coordinator_command(
                 .map(IntoResponse::into_response)
         }
         Some((id, "restart")) => {
-            return restart_coordinator(State(state), Path(id.to_string()))
+            return restart_coordinator(State(state), Path(id.to_string()), person)
                 .await
                 .map(IntoResponse::into_response)
         }
@@ -2230,6 +2397,7 @@ pub(super) async fn check_coordinator_agent(
 pub async fn switch_coordinator_agent(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    person: Option<axum::Extension<crate::person::Person>>,
     Json(mut to): Json<quark_systems::AgentConfig>,
 ) -> Result<(StatusCode, Json<quark_systems::CoordinatorSwitch>), ApiError> {
     use crate::coordinator_http::{Wiring, COORDINATOR_HARNESSES};
@@ -2277,7 +2445,18 @@ pub async fn switch_coordinator_agent(
     } else {
         quark_systems::SwitchKind::Handoff
     };
-    let switch = db(&state, move |s| s.start_switch(&id, &to, kind)).await?;
+    let start_id = note_coordinator_generation_start(
+        &state,
+        &id,
+        quark_systems::GenerationCause::Relaunch,
+        person,
+        true,
+    )
+    .await;
+    let switch = db(&state, move |s| {
+        s.start_switch(&id, &to, kind, start_id.as_deref())
+    })
+    .await?;
     Ok((StatusCode::ACCEPTED, Json(switch)))
 }
 
@@ -2302,6 +2481,7 @@ pub async fn switch_coordinator_agent(
 pub async fn restart_coordinator(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    person: Option<axum::Extension<crate::person::Person>>,
 ) -> Result<(StatusCode, Json<quark_systems::CoordinatorSwitch>), ApiError> {
     if !state.engine.switches_coordinators() {
         return Err(ApiError::new(
@@ -2319,7 +2499,15 @@ pub async fn restart_coordinator(
             "the Project has no running coordinator to restart",
         ));
     }
-    let switch = db(&state, move |s| s.restart_switch(&id)).await?;
+    let start_id = note_coordinator_generation_start(
+        &state,
+        &id,
+        quark_systems::GenerationCause::Relaunch,
+        person,
+        true,
+    )
+    .await;
+    let switch = db(&state, move |s| s.restart_switch(&id, start_id.as_deref())).await?;
     Ok((StatusCode::ACCEPTED, Json(switch)))
 }
 
@@ -2515,6 +2703,7 @@ async fn run_command(
         update_project,
         provision_project,
         list_tasks,
+        list_agent_generations,
         get_task,
         send_task_message,
         list_task_messages,
@@ -2585,6 +2774,7 @@ pub(super) fn router() -> axum::Router<AppState> {
                 .delete(super::lifecycle::delete_project),
         )
         .route("/v1/projects/{id}/tasks", get(list_tasks))
+        .route("/v1/projects/{id}/agents", get(list_agent_generations))
         // POST serves the custom methods `/v1/tasks/{id}:cancel`,
         // `:relaunch` and `:clear`; the router allows one parameter per
         // segment.

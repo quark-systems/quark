@@ -247,6 +247,12 @@ impl Switches {
         project: &Project,
         ws: &WorkspaceRef,
     ) -> Result<(), String> {
+        let switch_id = s.id.clone();
+        let start_id = self
+            .blocking(move |st| st.take_switch_start(&switch_id))
+            .await
+            .ok()
+            .flatten();
         let agent = &s.to;
         self.sessions
             .ensure_server()
@@ -271,7 +277,20 @@ impl Switches {
                 .start_coordinator(&self.command, ws, agent, &env, true)
                 .await
             {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    crate::generation_recorder::record_coordinator(
+                        self.store.clone(),
+                        project.id.clone(),
+                        quark_systems::GenerationCause::Relaunch,
+                        start_id.clone(),
+                        false,
+                        false,
+                        Some(agent.harness.clone()),
+                        agent.model.clone(),
+                    )
+                    .await;
+                    return Ok(());
+                }
                 Err(e) => {
                     tracing::warn!(switch = %s.id, error = %e, "the coordinator could not resume with its new agent; starting it fresh");
                     self.write_handoff(s, ws).await?;
@@ -281,7 +300,19 @@ impl Switches {
         self.engine
             .start_coordinator(&self.command, ws, agent, &env, false)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        crate::generation_recorder::record_coordinator(
+            self.store.clone(),
+            project.id.clone(),
+            quark_systems::GenerationCause::Relaunch,
+            start_id,
+            false,
+            false,
+            Some(agent.harness.clone()),
+            agent.model.clone(),
+        )
+        .await;
+        Ok(())
     }
 
     /// Write `.quark/handoff.md`: the brief and the engine's own facts.

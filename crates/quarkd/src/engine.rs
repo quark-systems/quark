@@ -232,7 +232,10 @@ pub enum TaskControl {
     Interrupt,
     /// Start a parked agent again now (a person opened its terminal), to
     /// wait for their message. Nothing changes when it is not parked.
-    Wake,
+    Wake {
+        /// Opaque id of the start record naming who opened it.
+        start_id: Option<String>,
+    },
     /// Replace the agent in the same worktree, optionally on another harness,
     /// model or effort. `note` tells the new agent where things stand.
     Relaunch {
@@ -243,6 +246,9 @@ pub enum TaskControl {
         /// The account to run under, as the harness's account variable and
         /// its config directory; empty keeps the ambient account.
         account_env: Vec<(String, String)>,
+        /// Opaque id of the start record naming who asked for the
+        /// relaunch, when the caller recorded one.
+        start_id: Option<String>,
     },
 }
 
@@ -458,6 +464,7 @@ pub trait EngineAdapter: Send + Sync {
         ws: &WorkspaceRef,
         task_id: &str,
         text: &str,
+        start_id: Option<String>,
     ) -> Result<(), EngineError>;
 
     /// Interrupt the worker's current turn, then deliver `text` as its next
@@ -468,8 +475,9 @@ pub trait EngineAdapter: Send + Sync {
         ws: &WorkspaceRef,
         task_id: &str,
         text: &str,
+        start_id: Option<String>,
     ) -> Result<(), EngineError> {
-        self.send_message(ws, task_id, text).await
+        self.send_message(ws, task_id, text, start_id).await
     }
 
     /// Whether `task_id`'s worker can still answer a steering message:
@@ -602,6 +610,7 @@ pub trait EngineAdapter: Send + Sync {
         hold_id: &str,
         answer: &str,
         answered_by: &str,
+        start_id: Option<String>,
     ) -> Result<(), EngineError>;
 
     /// The refusal for an operation that needs a worker on a task still
@@ -1829,6 +1838,7 @@ impl EngineAdapter for StubEngine {
         ws: &WorkspaceRef,
         task_id: &str,
         text: &str,
+        _start_id: Option<String>,
     ) -> Result<(), EngineError> {
         if let Some(e) = self.queued_refusal(ws, task_id).await? {
             return Err(e);
@@ -1846,6 +1856,7 @@ impl EngineAdapter for StubEngine {
         hold_id: &str,
         answer: &str,
         answered_by: &str,
+        _start_id: Option<String>,
     ) -> Result<(), EngineError> {
         if !self.holds.lock().unwrap().iter().any(|h| h.id == hold_id) {
             return Err(EngineError::Invalid(format!(

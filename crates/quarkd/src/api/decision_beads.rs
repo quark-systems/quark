@@ -193,7 +193,7 @@ async fn answer_from_beads(state: &AppState, d: &Decision, answer: String) {
         answered_by: Some(BEADS_ANSWERER.into()),
         ..Default::default()
     };
-    match routes::answer(state, d.id.clone(), input, "beads".into()).await {
+    match routes::answer(state, d.id.clone(), input, "beads".into(), None, false).await {
         Ok(_) => tracing::info!(decision = %d.id, "decision answered in Beads"),
         // Answered in Quark meanwhile; the next pass closes the bead.
         Err(e) if e.code() == "already_answered" => {}

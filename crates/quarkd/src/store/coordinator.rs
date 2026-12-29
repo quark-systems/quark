@@ -707,7 +707,7 @@ mod tests {
             pool: None,
         };
         let s = store
-            .start_switch(&p, &kiro, quark_systems::SwitchKind::Handoff)
+            .start_switch(&p, &kiro, quark_systems::SwitchKind::Handoff, None)
             .unwrap();
         assert_eq!(
             store.last_coordinator_compaction(&p).unwrap().unwrap().text,

@@ -462,6 +462,34 @@ impl EngineHands {
         self
     }
 
+    /// Records a start by the coordinator for a launch about to
+    /// happen, returning its id (None when the record failed:
+    /// the launch proceeds and reads as not known).
+    async fn generation_start(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+        cause: quark_systems::GenerationCause,
+    ) -> Option<String> {
+        let (store, pid, task) = (self.store.clone(), ws.project_id.clone(), task.to_owned());
+        match blocking(move || {
+            store.record_generation_start_by_actor(
+                &pid,
+                &task,
+                cause,
+                crate::store::attribution::GenerationActor::Coordinator,
+            )
+        })
+        .await
+        {
+            Ok(id) => Some(id),
+            Err(e) => {
+                tracing::warn!(error = %e, "recording a generation start failed");
+                None
+            }
+        }
+    }
+
     /// The Project's health when it is not ok, as a line to add to a
     /// result.
     async fn health_note(&self, project: &str) -> Option<String> {
@@ -570,13 +598,14 @@ fn one_line(text: &str) -> String {
     }
 }
 
-fn relaunch(agent: Option<&Agent>, note: &str) -> TaskControl {
+fn relaunch(agent: Option<&Agent>, note: &str, start_id: Option<String>) -> TaskControl {
     TaskControl::Relaunch {
         harness: agent.map(|a| a.harness.clone()),
         model: agent.and_then(|a| a.model.clone()),
         effort: agent.and_then(|a| a.effort.clone()),
         note: note.to_string(),
         account_env: Vec::new(),
+        start_id,
     }
 }
 
@@ -1298,23 +1327,29 @@ impl Hands for EngineHands {
                 text,
                 interrupt,
             } => {
+                let start_id = self
+                    .generation_start(&ws, task.as_str(), quark_systems::GenerationCause::Wake)
+                    .await;
                 if *interrupt {
                     self.engine
-                        .send_message_now(&ws, task.as_str(), text)
+                        .send_message_now(&ws, task.as_str(), text, start_id)
                         .await
                         .map_err(core)?;
                     return Ok(format!("Sent to {task}."));
                 }
                 self.engine
-                    .send_message(&ws, task.as_str(), text)
+                    .send_message(&ws, task.as_str(), text, start_id)
                     .await
                     .map_err(core)?;
                 Ok(format!("Sent to {task}."))
             }
             ToolCall::Answer { task, key, answer } => {
                 let hold = format!("{task}:{key}");
+                let start_id = self
+                    .generation_start(&ws, task.as_str(), quark_systems::GenerationCause::Wake)
+                    .await;
                 self.engine
-                    .answer(&ws, &hold, answer, ANSWERED_BY)
+                    .answer(&ws, &hold, answer, ANSWERED_BY, start_id)
                     .await
                     .map_err(core)?;
                 let (store, pid, text) =
@@ -1331,8 +1366,19 @@ impl Hands for EngineHands {
                 })
             }
             ToolCall::Relaunch { task, note, agent } => {
+                let start_id = self
+                    .generation_start(
+                        &ws,
+                        task.as_str(),
+                        quark_systems::GenerationCause::Relaunch,
+                    )
+                    .await;
                 self.engine
-                    .control(&ws, task.as_str(), &relaunch(agent.as_ref(), note))
+                    .control(
+                        &ws,
+                        task.as_str(),
+                        &relaunch(agent.as_ref(), note, start_id),
+                    )
                     .await
                     .map_err(core)?;
                 Ok(format!("Relaunched {task}."))

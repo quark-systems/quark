@@ -2055,6 +2055,15 @@ mod tests {
     #[test]
     fn reads_are_views_and_unknown_changes_are_admin() {
         assert_eq!(action_for(&Method::GET, "/v1/accounts"), Action::View);
+        // The agents list is a read, like the task list: View, not Admin.
+        assert_eq!(
+            action_for(&Method::GET, "/v1/projects/prj_1/agents"),
+            Action::View
+        );
+        assert_eq!(
+            action_for(&Method::GET, "/v1/projects/prj_1/tasks"),
+            Action::View
+        );
         assert_eq!(action_for(&Method::GET, "/v1/events"), Action::View);
         assert_eq!(action_for(&Method::POST, "/v1/brand-new"), Action::Admin);
         assert_eq!(action_for(&Method::DELETE, "/v1/whatever/x"), Action::Admin);

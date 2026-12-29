@@ -951,6 +951,9 @@ pub struct Relaunch {
     /// Replaces the assignment's extra environment, such as another
     /// account; `None` keeps it.
     pub env: Option<BTreeMap<String, String>>,
+    /// Opaque id of the start record naming who asked for this
+    /// relaunch, when the caller recorded one.
+    pub start_id: Option<String>,
 }
 
 /// What the last [`Supervisor::tick`] did, for logs and tests.
@@ -2689,7 +2692,7 @@ impl Supervisor {
         .await?;
         self.record(&project, &task, SupervisorEvent::Assigned { assignment })
             .await?;
-        self.start(&project, &task).await?;
+        self.start(&project, &task, None).await?;
         // A successful spawn supersedes any retry wait left behind.
         self.clear_restart_job(&key);
         self.worker(&project, &task)
@@ -2736,7 +2739,12 @@ impl Supervisor {
 
     /// Take the worktree if the task has none yet, then launch its first
     /// worker. Also finishes a spawn a crash interrupted.
-    async fn start(&self, project: &ProjectId, task: &TaskId) -> Result<()> {
+    async fn start(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        start_id: Option<&str>,
+    ) -> Result<()> {
         let w = self.worker(project, task)?;
         let result = async {
             if w.worktree.is_none() {
@@ -2846,6 +2854,7 @@ impl Supervisor {
                 None,
                 false,
                 SettleWait::Short,
+                start_id,
             )
             .await
             .map_err(LaunchError::into_core)
@@ -2974,6 +2983,7 @@ impl Supervisor {
         over: Option<&Relaunch>,
         resume: bool,
         settle_wait: SettleWait,
+        start_id: Option<&str>,
     ) -> std::result::Result<Generation, LaunchError> {
         self.forget_host_local_work(project, task);
         let w = self.worker(project, task)?;
@@ -3417,6 +3427,10 @@ impl Supervisor {
             }
             return Err(LaunchError::NotNeeded);
         }
+        let start_id = start_id.map(str::to_owned).or_else(|| match cause {
+            Cause::Wake => w.undelivered().next().and_then(|s| s.start_id.clone()),
+            _ => None,
+        });
         self.record(
             project,
             task,
@@ -3431,6 +3445,7 @@ impl Supervisor {
                 effort,
                 agent_session,
                 token_hash: Some(token_hash),
+                start_id,
             },
         )
         .await?;
@@ -3767,7 +3782,13 @@ impl Supervisor {
     /// fresh with its brief otherwise); a finished task that cannot be
     /// started is refused at once, so a caller never sees "sent" for a
     /// message no worker will read. Returns the message id.
-    pub async fn steer(&self, project: &ProjectId, task: &TaskId, text: &str) -> Result<String> {
+    pub async fn steer(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        text: &str,
+        start_id: Option<&str>,
+    ) -> Result<String> {
         if text.trim().is_empty() {
             return Err(CoreError::Invalid("message is empty".into()));
         }
@@ -3783,7 +3804,7 @@ impl Supervisor {
         if self.state(project, task).is_finished()
             && w.current.as_ref().is_none_or(|g| g.exited.is_some())
         {
-            return self.steer_finished(project, task, text).await;
+            return self.steer_finished(project, task, text, start_id).await;
         }
         let id = uuid::Uuid::new_v4().simple().to_string();
         self.record(
@@ -3792,6 +3813,7 @@ impl Supervisor {
             SupervisorEvent::Steer {
                 id: id.clone(),
                 text: text.to_string(),
+                start_id: start_id.map(str::to_owned),
             },
         )
         .await?;
@@ -3821,6 +3843,7 @@ impl Supervisor {
         project: &ProjectId,
         task: &TaskId,
         text: &str,
+        start_id: Option<&str>,
     ) -> Result<String> {
         let state = self.state(project, task);
         let record = self.ledger.states().get(project, task);
@@ -3845,10 +3868,14 @@ impl Supervisor {
             SupervisorEvent::Steer {
                 id: id.clone(),
                 text: text.to_string(),
+                start_id: start_id.map(str::to_owned),
             },
         )
         .await?;
-        if let Err(e) = self.restart_finished(project, task, &w, None).await {
+        if let Err(e) = self
+            .restart_finished(project, task, &w, None, start_id)
+            .await
+        {
             // The restart failed before a new generation took the
             // message: take it back, as a withdrawal does, so the
             // caller is not told a failed message was sent and a
@@ -3939,6 +3966,7 @@ impl Supervisor {
         task: &TaskId,
         w: &Worker,
         over: Option<&Relaunch>,
+        start_id: Option<&str>,
     ) -> Result<Generation> {
         if let Some(h) = &w.assignment.host {
             self.host_ready(h).await?;
@@ -3992,6 +4020,7 @@ impl Supervisor {
             over,
             resume,
             SettleWait::Full,
+            start_id,
         )
         .await
         .map_err(LaunchError::into_core)
@@ -4042,6 +4071,7 @@ impl Supervisor {
         project: &ProjectId,
         task: &TaskId,
         text: &str,
+        start_id: Option<&str>,
     ) -> Result<String> {
         if text.trim().is_empty() {
             return Err(CoreError::Invalid("message is empty".into()));
@@ -4107,7 +4137,7 @@ impl Supervisor {
             tokio::time::sleep(Duration::from_millis(300)).await;
             self.wait_ready(&session, manifest, STEER_NOW_WAIT).await;
         }
-        self.steer(project, task, text).await
+        self.steer(project, task, text, start_id).await
     }
 
     /// Answer the task's open decision `key` and tell the worker.
@@ -4118,6 +4148,7 @@ impl Supervisor {
         key: &str,
         answer: &str,
         answered_by: &str,
+        start_id: Option<&str>,
     ) -> Result<String> {
         if prompt::is_prompt_key(key) {
             return self.answer_prompt(project, task, key, answer).await;
@@ -4151,8 +4182,13 @@ impl Supervisor {
         for e in events {
             self.transition(project, task, e).await?;
         }
-        self.steer(project, task, &format!("{ANSWER_PREFIX}{key}]: {answer}"))
-            .await
+        self.steer(
+            project,
+            task,
+            &format!("{ANSWER_PREFIX}{key}]: {answer}"),
+            start_id,
+        )
+        .await
     }
 
     /// Paste every undelivered message into the live session. The caller
@@ -4681,7 +4717,13 @@ impl Supervisor {
             }
             self.check_restartable(project, task, &w).await?;
             return self
-                .restart_finished(project, task, &w, Some(&relaunch))
+                .restart_finished(
+                    project,
+                    task,
+                    &w,
+                    Some(&relaunch),
+                    relaunch.start_id.as_deref(),
+                )
                 .await;
         }
         // Refused here, not in the launch: by then the worker is stopped and
@@ -4702,7 +4744,7 @@ impl Supervisor {
         }
         if w.worktree.is_none() {
             return self
-                .start(project, task)
+                .start(project, task, relaunch.start_id.as_deref())
                 .await
                 .and_then(|()| self.live(project, task));
         }
@@ -4721,6 +4763,7 @@ impl Supervisor {
             Some(&relaunch),
             false,
             SettleWait::Short,
+            relaunch.start_id.as_deref(),
         )
         .await
         .map_err(LaunchError::into_core)
@@ -5836,7 +5879,7 @@ impl Supervisor {
         if dialog || ready::shows_menu(&screen) {
             return Ok(Nudge::Dialog(screen));
         }
-        self.steer(project, task, text).await.map(Nudge::Sent)
+        self.steer(project, task, text, None).await.map(Nudge::Sent)
     }
 
     // ---- health --------------------------------------------------------
@@ -7103,6 +7146,7 @@ impl Supervisor {
                                                  investigation with nothing to push) and report done again.",
                                                 if n == 1 { "" } else { "s" }
                                             ),
+                                            start_id: None,
                                         },
                                     )
                                     .await;
@@ -8376,7 +8420,7 @@ impl Supervisor {
             on_host = self.retake_host_worktree(project, task, w).await?;
             self.bring_back_conversation(w).await;
         }
-        let Some(decision) = self.resume_decision(project, task, w, false).await? else {
+        let Some(decision) = self.resume_decision(project, task, w, false, None).await? else {
             return Ok(());
         };
         if waiting {
@@ -8416,6 +8460,7 @@ impl Supervisor {
                 None,
                 resume,
                 SettleWait::Short,
+                None,
             )
             .await
         {
@@ -8701,7 +8746,12 @@ impl Supervisor {
     /// terminal: told to wait for their message rather than to carry on.
     /// Returns whether it woke; a worker that is not parked, or whose task
     /// finished, is left as it is.
-    pub async fn wake_now(&self, project: &ProjectId, task: &TaskId) -> Result<bool> {
+    pub async fn wake_now(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        start_id: Option<&str>,
+    ) -> Result<bool> {
         let key = (project.clone(), task.clone());
         self.refresh().await?;
         let was_parked = self
@@ -8725,7 +8775,7 @@ impl Supervisor {
         self.clear_restart_job(&key);
         let _guard = self.lock(&key).await;
         self.refresh().await?;
-        if self.wake_parked(project, task, true).await? {
+        if self.wake_parked(project, task, true, start_id).await? {
             return Ok(true);
         }
         // The job that was waited on may have woken it.
@@ -8783,8 +8833,17 @@ impl Supervisor {
     /// continues its conversation when it can, else starts fresh in the
     /// same worktree with what it missed. A finished task's worker stays
     /// stopped.
-    async fn wake_parked(&self, project: &ProjectId, task: &TaskId, opened: bool) -> Result<bool> {
+    async fn wake_parked(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        opened: bool,
+        start_id: Option<&str>,
+    ) -> Result<bool> {
         let w = self.worker(project, task)?;
+        // A deferred opening remembered its id on the pending check.
+        let pending_start_id = w.resume_pending().and_then(|p| p.start_id.clone());
+        let start_id = start_id.or(pending_start_id.as_deref());
         if w.parked_since().is_none() || w.is_released() {
             return Ok(false);
         }
@@ -8809,6 +8868,7 @@ impl Supervisor {
                 SupervisorEvent::ResumeCheck {
                     generation,
                     opened: true,
+                    start_id: start_id.map(str::to_owned),
                 },
             )
             .await?;
@@ -8831,7 +8891,10 @@ impl Supervisor {
             on_host = self.retake_host_worktree(project, task, &w).await?;
             self.bring_back_conversation(&w).await;
         }
-        let Some(decision) = self.resume_decision(project, task, &w, opened).await? else {
+        let Some(decision) = self
+            .resume_decision(project, task, &w, opened, start_id)
+            .await?
+        else {
             return Ok(false);
         };
         if retrying {
@@ -8877,6 +8940,7 @@ impl Supervisor {
                 // below and the next pass wakes the worker, so
                 // opening a terminal never waits on a settle.
                 SettleWait::Short,
+                start_id,
             )
             .await
         {
@@ -8910,6 +8974,7 @@ impl Supervisor {
                                 SupervisorEvent::ResumeCheck {
                                     generation,
                                     opened: true,
+                                    start_id: start_id.map(str::to_owned),
                                 },
                             )
                             .await?;
@@ -9101,6 +9166,7 @@ impl Supervisor {
         task: &TaskId,
         w: &Worker,
         opened: bool,
+        start_id: Option<&str>,
     ) -> Result<Option<ResumeDecision>> {
         let was_opened = w.resume_pending().is_some_and(|p| p.opened);
         let opened = opened || was_opened;
@@ -9121,11 +9187,18 @@ impl Supervisor {
                 match w.resume_pending() {
                     Some(p) if since(p.last_at) > self.config.session_check_window => {
                         // A long break: start the window again, fresh.
+                        // The passed start id wins, else the pending
+                        // check's survives, as in the last branch.
+                        let start_id = start_id.map(str::to_owned).or_else(|| p.start_id.clone());
                         self.drop_resume_check(project, task, w).await?;
                         self.record(
                             project,
                             task,
-                            SupervisorEvent::ResumeCheck { generation, opened },
+                            SupervisorEvent::ResumeCheck {
+                                generation,
+                                opened,
+                                start_id,
+                            },
                         )
                         .await?;
                         Ok(None)
@@ -9146,10 +9219,18 @@ impl Supervisor {
                     }
                     Some(p) if since(p.last_at) < self.config.session_check_interval => Ok(None),
                     _ => {
+                        // The first "cannot tell" records the
+                        // opening's start id; later passes keep
+                        // the pending check's.
+                        let pending_start_id = w.resume_pending().and_then(|p| p.start_id.clone());
                         self.record(
                             project,
                             task,
-                            SupervisorEvent::ResumeCheck { generation, opened },
+                            SupervisorEvent::ResumeCheck {
+                                generation,
+                                opened,
+                                start_id: start_id.map(str::to_owned).or(pending_start_id),
+                            },
                         )
                         .await?;
                         Ok(None)
@@ -9499,6 +9580,7 @@ impl Supervisor {
                     SupervisorEvent::Steer {
                         id: uuid::Uuid::new_v4().simple().to_string(),
                         text: cause.message(),
+                        start_id: None,
                     },
                 )
                 .await?;
@@ -9927,12 +10009,12 @@ async fn run_restart_job(sup: Supervisor, key: Key, kind: RestartJobKind) {
                 }
             }
             RestartJobKind::Wake { opened } => {
-                if sup.wake_parked(project, task, opened).await? {
+                if sup.wake_parked(project, task, opened, None).await? {
                     sup.pending_counts.lock().unwrap().1 += 1;
                 }
             }
             RestartJobKind::Start => {
-                sup.start(project, task).await?;
+                sup.start(project, task, None).await?;
             }
         }
         Ok(())
@@ -10714,6 +10796,7 @@ mod tests {
                         effort: None,
                         agent_session: None,
                         token_hash: None,
+                        start_id: None,
                     },
                 ))
                 .await

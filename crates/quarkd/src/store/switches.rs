@@ -107,16 +107,21 @@ impl Store {
         project_id: &str,
         to: &AgentConfig,
         kind: SwitchKind,
+        start_id: Option<&str>,
     ) -> Result<CoordinatorSwitch> {
-        self.insert_switch(project_id, Some(to), kind)
+        self.insert_switch(project_id, Some(to), kind, start_id)
     }
 
     /// Record a restart of the Project's coordinator: a `resume` switch to
     /// the agent it already runs, which closes its session and starts it
     /// again in the same conversation. For a session that stopped taking
     /// input. Refused while another switch is open.
-    pub fn restart_switch(&self, project_id: &str) -> Result<CoordinatorSwitch> {
-        self.insert_switch(project_id, None, SwitchKind::Resume)
+    pub fn restart_switch(
+        &self,
+        project_id: &str,
+        start_id: Option<&str>,
+    ) -> Result<CoordinatorSwitch> {
+        self.insert_switch(project_id, None, SwitchKind::Resume, start_id)
     }
 
     /// `to` of `None` is the agent the coordinator runs: a restart.
@@ -125,6 +130,7 @@ impl Store {
         project_id: &str,
         to: Option<&AgentConfig>,
         kind: SwitchKind,
+        start_id: Option<&str>,
     ) -> Result<CoordinatorSwitch> {
         self.write(|tx, _| {
             let project = get_project(tx, project_id)?;
@@ -174,6 +180,12 @@ impl Store {
                     now
                 ],
             )?;
+            if let Some(start_id) = start_id {
+                tx.execute(
+                    "INSERT INTO coordinator_switch_starts (switch_id, start_id) VALUES (?1, ?2)",
+                    params![id, start_id],
+                )?;
+            }
             Ok(get(tx, &id)?.switch)
         })
     }
@@ -214,6 +226,26 @@ impl Store {
             )?;
             let rows = stmt.query_map([], |r| r.get(0))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Takes the start id recorded for a switch, deleting it.
+    pub fn take_switch_start(&self, switch_id: &str) -> Result<Option<String>> {
+        self.write(|tx, _| {
+            let row: Option<String> = tx
+                .query_row(
+                    "SELECT start_id FROM coordinator_switch_starts WHERE switch_id = ?1",
+                    [switch_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if row.is_some() {
+                tx.execute(
+                    "DELETE FROM coordinator_switch_starts WHERE switch_id = ?1",
+                    [switch_id],
+                )?;
+            }
+            Ok(row)
         })
     }
 
@@ -344,16 +376,16 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let p = project(&store);
         assert!(matches!(
-            store.start_switch(&p, &agent("sonnet"), SwitchKind::Resume),
+            store.start_switch(&p, &agent("sonnet"), SwitchKind::Resume, None),
             Err(StoreError::Invalid(_))
         ));
         let s = store
-            .start_switch(&p, &agent("opus"), SwitchKind::Resume)
+            .start_switch(&p, &agent("opus"), SwitchKind::Resume, None)
             .unwrap();
         assert_eq!(s.state, SwitchState::Requested);
         assert_eq!(s.from, Some(agent("sonnet")));
         assert!(matches!(
-            store.start_switch(&p, &agent("haiku"), SwitchKind::Resume),
+            store.start_switch(&p, &agent("haiku"), SwitchKind::Resume, None),
             Err(StoreError::Conflict(_))
         ));
         assert_eq!(store.switching_projects().unwrap(), vec![p.clone()]);
@@ -399,7 +431,7 @@ mod tests {
             .apply_transcript(&p, &source, "/log", 1, &[said("before")])
             .unwrap();
         let s = store
-            .start_switch(&p, &agent("opus"), SwitchKind::Handoff)
+            .start_switch(&p, &agent("opus"), SwitchKind::Handoff, None)
             .unwrap();
         let row = || store.open_switches().unwrap().remove(0);
         assert!(store
@@ -432,12 +464,12 @@ mod tests {
     fn a_restart_resumes_the_agent_it_runs() {
         let store = Store::open_in_memory().unwrap();
         let p = project(&store);
-        let s = store.restart_switch(&p).unwrap();
+        let s = store.restart_switch(&p, None).unwrap();
         assert_eq!(s.kind, SwitchKind::Resume);
         assert_eq!(s.from, Some(agent("sonnet")));
         assert_eq!(s.to, agent("sonnet"));
         assert!(matches!(
-            store.restart_switch(&p),
+            store.restart_switch(&p, None),
             Err(StoreError::Conflict(_))
         ));
     }

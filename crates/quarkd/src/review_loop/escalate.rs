@@ -258,7 +258,17 @@ impl ReviewLoop {
             true => text.push('.'),
             false => text.push_str(&format!(":\n\n{}", guidance.join("\n\n"))),
         }
-        self.engine.send_message(&ws, &task, &text).await?;
+        let start_id = crate::generation_recorder::note_quark_start(
+            self.store.clone(),
+            ws.project_id.clone(),
+            task.to_string(),
+            "review",
+            quark_systems::GenerationCause::Wake,
+        )
+        .await;
+        self.engine
+            .send_message(&ws, &task, &text, start_id)
+            .await?;
         Ok(())
     }
 }

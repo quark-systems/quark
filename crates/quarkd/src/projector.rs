@@ -735,9 +735,17 @@ impl Projector {
             .nudges
             .take_due(&ws.project_id, std::time::Instant::now())
         {
+            let start_id = crate::generation_recorder::note_quark_start(
+                self.store.clone(),
+                ws.project_id.clone(),
+                due.engine_id.clone(),
+                "nudge",
+                quark_systems::GenerationCause::Wake,
+            )
+            .await;
             match self
                 .engine
-                .send_message(ws, &due.engine_id, crate::nudge::MESSAGE)
+                .send_message(ws, &due.engine_id, crate::nudge::MESSAGE, start_id)
                 .await
             {
                 Ok(()) => {
@@ -929,7 +937,19 @@ impl Projector {
             if r.line.state.is_finished() {
                 continue;
             }
-            if let Err(e) = self.engine.send_message(ws, task, &r.message()).await {
+            let start_id = crate::generation_recorder::note_quark_start(
+                self.store.clone(),
+                ws.project_id.clone(),
+                task.to_string(),
+                "artifact",
+                quark_systems::GenerationCause::Wake,
+            )
+            .await;
+            if let Err(e) = self
+                .engine
+                .send_message(ws, task, &r.message(), start_id)
+                .await
+            {
                 tracing::warn!(%task, error = %e, "could not tell the worker its artifact was not published");
             }
         }

@@ -766,7 +766,19 @@ impl PrCenter {
                 continue;
             };
             let message = retarget_message(&pr.url, &r.base, &r.default_branch);
-            match self.engine.send_message(&ws, &task, &message).await {
+            let start_id = crate::generation_recorder::note_quark_start(
+                self.store.clone(),
+                ws.project_id.clone(),
+                task.clone(),
+                "pr_center",
+                quark_systems::GenerationCause::Wake,
+            )
+            .await;
+            match self
+                .engine
+                .send_message(&ws, &task, &message, start_id)
+                .await
+            {
                 Ok(()) => {
                     tracing::info!(pr = %pr.url, "told the worker to retarget");
                     self.flagged.lock().unwrap().insert(key);
@@ -971,7 +983,19 @@ impl PrCenter {
                 let Ok((ws, task)) = owner_target(&owner) else {
                     continue;
                 };
-                match self.engine.send_message(&ws, &task, &message).await {
+                let start_id = crate::generation_recorder::note_quark_start(
+                    self.store.clone(),
+                    ws.project_id.clone(),
+                    task.clone(),
+                    "pr_center",
+                    quark_systems::GenerationCause::Wake,
+                )
+                .await;
+                match self
+                    .engine
+                    .send_message(&ws, &task, &message, start_id)
+                    .await
+                {
                     Ok(()) => {
                         tracing::info!(pr = %pr.url, problem, "told the worker");
                         self.flagged.lock().unwrap().insert(key);

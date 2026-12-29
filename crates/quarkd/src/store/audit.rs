@@ -328,6 +328,7 @@ impl AuditEntry {
                 ),
                 None => (None, None, None, None, None, None),
             };
+        // Plain INSERT only: INSERT OR IGNORE / ON CONFLICT can consume a number for a skipped row, which the audit page shows as a missing entry.
         tx.execute(
             "INSERT INTO audit_log \
              (format_version, id, ts, project_id, action, result, target_kind, target_id, \

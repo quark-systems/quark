@@ -446,7 +446,19 @@ impl ReviewLoop {
             return;
         }
         let message = report::worker_message(pr, &round, &settings.review);
-        if let Err(e) = self.engine.send_message(&ws, &task, &message).await {
+        let start_id = crate::generation_recorder::note_quark_start(
+            self.store.clone(),
+            ws.project_id.clone(),
+            task.to_string(),
+            "review",
+            quark_systems::GenerationCause::Wake,
+        )
+        .await;
+        if let Err(e) = self
+            .engine
+            .send_message(&ws, &task, &message, start_id)
+            .await
+        {
             tracing::warn!(pr = %pr.url, error = %e, "worker not told of a failed round");
         }
     }
