@@ -18,6 +18,9 @@ pub enum TaskEvent {
     DecisionNeeded { key: String, question: String },
     /// A person answered an open decision.
     DecisionAnswered { key: String },
+    /// An open decision closed without an answer: cancelled by the
+    /// person, or its generation ended. Not an answer.
+    DecisionCancelled { key: String },
     /// Firstmate-style `blocked`: the coordinator must act.
     Blocked { reason: String },
     /// A bounded external wait expected to clear on its own.
@@ -61,8 +64,11 @@ pub trait TaskMachine: Send + Sync {
 /// | `Unknown` | `Queued` | `Queued` |
 /// | `Queued`, `Running`, `Blocked`, `Paused`, `Failed`, `Cancelled`, `InReview` | `Started` | `Running` |
 /// | `Running` | `DecisionNeeded` | `NeedsDecision` |
+/// | `NeedsDecision` | `DecisionNeeded` | `NeedsDecision` (a second question while one is open: the record keeps every open key, so answering one leaves the other open) |
+/// | `InReview` | `DecisionNeeded` | `InReview` (a question in review: the coordinator is woken, the task stays in review) |
 /// | `NeedsDecision` | `DecisionAnswered` | `Running` |
-/// | any other | `DecisionAnswered` | unchanged (the worker moved on) |
+/// | `NeedsDecision` | `DecisionCancelled` | `Running` |
+/// | any other | `DecisionAnswered` / `DecisionCancelled` | unchanged (the worker moved on) |
 /// | `Running`, `NeedsDecision` | `Blocked` / `Paused` | `Blocked` / `Paused` |
 /// | `Blocked`, `Paused` | `Resumed` | `Running` |
 /// | `Running`, `NeedsDecision`, `InReview` | `InReview` | `InReview` (a later pull request) |
@@ -100,10 +106,19 @@ impl TaskMachine for ReferenceMachine {
                 TaskEvent::Started { .. },
             ) => Some(S::Running),
             (S::Running, TaskEvent::DecisionNeeded { .. }) => Some(S::NeedsDecision),
+            // A second question while one is open: stay waiting. The
+            // record's `open_decisions` keeps both keys, so answering
+            // (or cancelling) one still leaves the other answerable.
+            (S::NeedsDecision, TaskEvent::DecisionNeeded { .. }) => Some(S::NeedsDecision),
+            // A form in review is asked in place: the task stays in
+            // review, and answering or cancelling it keeps it there.
+            (S::InReview, TaskEvent::DecisionNeeded { .. }) => Some(S::InReview),
             (S::NeedsDecision, TaskEvent::DecisionAnswered { .. }) => Some(S::Running),
+            (S::NeedsDecision, TaskEvent::DecisionCancelled { .. }) => Some(S::Running),
             // A question the worker asked before it blocked, paused or
             // finished is still answered: it closes, the state stays.
             (s, TaskEvent::DecisionAnswered { .. }) => Some(s),
+            (s, TaskEvent::DecisionCancelled { .. }) => Some(s),
             (S::Running | S::NeedsDecision, TaskEvent::Blocked { .. }) => Some(S::Blocked),
             (S::Running | S::NeedsDecision, TaskEvent::Paused { .. }) => Some(S::Paused),
             (S::Blocked | S::Paused, TaskEvent::Resumed) => Some(S::Running),
@@ -319,6 +334,81 @@ mod tests {
         // Done stays done.
         let twice = run(&[&started[..], &[TaskEvent::Completed, TaskEvent::Completed]].concat());
         assert!(twice.is_err());
+    }
+
+    #[test]
+    fn a_question_in_review_stays_in_review_and_closes_without_moving() {
+        let asked = run(&[
+            TaskEvent::Queued { title: "t".into() },
+            TaskEvent::Started {
+                generation: "1".into(),
+            },
+            TaskEvent::InReview { pull_request: None },
+            TaskEvent::DecisionNeeded {
+                key: "k".into(),
+                question: "q".into(),
+            },
+        ]);
+        assert_eq!(asked, Ok(TaskState::InReview));
+        for close in [
+            TaskEvent::DecisionAnswered { key: "k".into() },
+            TaskEvent::DecisionCancelled { key: "k".into() },
+        ] {
+            assert_eq!(
+                ReferenceMachine.apply(TaskState::InReview, &close),
+                Ok(TaskState::InReview)
+            );
+        }
+        assert_eq!(
+            ReferenceMachine.apply(
+                TaskState::NeedsDecision,
+                &TaskEvent::DecisionCancelled { key: "k".into() }
+            ),
+            Ok(TaskState::Running)
+        );
+    }
+
+    #[test]
+    fn a_second_question_keeps_needs_decision_and_answering_one_leaves_the_other() {
+        let asked = [
+            TaskEvent::Queued { title: "t".into() },
+            TaskEvent::Started {
+                generation: "1".into(),
+            },
+            TaskEvent::DecisionNeeded {
+                key: "form:a".into(),
+                question: "a?".into(),
+            },
+            TaskEvent::DecisionNeeded {
+                key: "form:b".into(),
+                question: "b?".into(),
+            },
+        ];
+        assert_eq!(run(&asked), Ok(TaskState::NeedsDecision));
+        // Answering one moves to Running as before; the record still
+        // holds the other key, so its answer (or cancel) is accepted
+        // from Running by the unchanged catch-all rows.
+        let one_answered = [
+            &asked[..],
+            &[TaskEvent::DecisionAnswered {
+                key: "form:a".into(),
+            }],
+        ]
+        .concat();
+        assert_eq!(run(&one_answered), Ok(TaskState::Running));
+        for close in [
+            TaskEvent::DecisionAnswered {
+                key: "form:b".into(),
+            },
+            TaskEvent::DecisionCancelled {
+                key: "form:b".into(),
+            },
+        ] {
+            assert_eq!(
+                run(&[&one_answered[..], std::slice::from_ref(&close)].concat()),
+                Ok(TaskState::Running)
+            );
+        }
     }
 
     #[test]

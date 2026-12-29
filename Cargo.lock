@@ -2206,6 +2206,7 @@ name = "quark-supervisor"
 version = "0.5.0-beta.5"
 dependencies = [
  "async-trait",
+ "axum",
  "quark-core",
  "quark-eventlog",
  "quark-harness",
@@ -2214,6 +2215,7 @@ dependencies = [
  "quark-systems",
  "quark-worker",
  "quark-worktree",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

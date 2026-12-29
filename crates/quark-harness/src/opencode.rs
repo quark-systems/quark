@@ -443,10 +443,16 @@ pub fn wire(
     };
     let mut files = vec![(dir.join(PLUGIN_FILE), PLUGIN.to_string())];
     let (name, value) = if !taken(CONTENT_ENV) {
-        (CONTENT_ENV, config(dir, CONTENT_ENV))
+        (
+            CONTENT_ENV,
+            config(dir, CONTENT_ENV, cfg!(feature = "allow-question-test")),
+        )
     } else if !taken(FILE_ENV) {
         let file = dir.join(CONFIG_FILE);
-        files.push((file.clone(), config(dir, FILE_ENV)));
+        files.push((
+            file.clone(),
+            config(dir, FILE_ENV, cfg!(feature = "allow-question-test")),
+        ));
         (FILE_ENV, file.to_string_lossy().into_owned())
     } else {
         // The variables live where the worker starts: on a worker host,
@@ -467,8 +473,12 @@ pub fn wire(
     }))
 }
 
-/// Quark's configuration, carried by `variable`.
-fn config(dir: &Path, variable: &str) -> String {
+/// Quark's configuration, carried by `variable`. `allow_question`
+/// leaves the question tool allowed; only `wire()` decides it, from
+/// the `allow-question-test` feature (a dev-dependency of the
+/// supervisor's tests, never on in a production build), so the unit
+/// tests can check both values whatever features are on.
+fn config(dir: &Path, variable: &str, allow_question: bool) -> String {
     let allow: Vec<_> = WORKER_TOOLS
         .iter()
         .map(|t| json!({"action": format!("quark_{t}"), "resource": "*", "effect": "allow"}))
@@ -485,11 +495,36 @@ fn config(dir: &Path, variable: &str) -> String {
         .filter(|t| **t != "recall")
         .map(|t| json!({"action": format!("quark_{t}"), "resource": "*", "effect": "deny"}))
         .collect();
+    let question_deny = json!({"action": "question", "resource": "*", "effect": "deny"});
     let agents = serde_json::Map::from_iter(
         ["explore", "general"]
             .into_iter()
-            .map(|id| (id.to_string(), json!({"permissions": deny.clone()}))),
+            .map(|id| {
+                (
+                    id.to_string(),
+                    json!({"permissions": deny.iter().cloned().chain(if allow_question { Vec::new() } else { vec![question_deny.clone()] }).collect::<Vec<_>>() }),
+                )
+            })
+            .chain(if allow_question {
+                Vec::new()
+            } else {
+                // The primary agents allow `question` themselves, and an
+                // agent's rules load last, so the global deny below does
+                // not reach them: deny it there too.
+                ["build", "plan"]
+                    .into_iter()
+                    .map(|id| (id.to_string(), json!({"permissions": [question_deny.clone()]})))
+                    .collect::<Vec<_>>()
+            }),
     );
+    // The `question` tool (OpenCode's menu) is denied for every worker
+    // agent: a worker asks through Quark's `ask` instead. This config
+    // loads after the person's and the project's, so its rule wins for
+    // workers only; nothing is written to the person's files.
+    let mut permissions = allow;
+    if !allow_question {
+        permissions.push(json!({"action": "question", "resource": "*", "effect": "deny"}));
+    }
     json!({
         "mcp": {"servers": {"quark": {
             "type": "remote",
@@ -499,7 +534,7 @@ fn config(dir: &Path, variable: &str) -> String {
             // Tools of their own for the model, not functions for a script.
             "codemode": false,
         }}},
-        "permissions": allow,
+        "permissions": permissions,
         "agents": agents,
         "plugins": [{"package": dir, "options": {"variable": variable}}],
     })
@@ -530,7 +565,7 @@ mod tests {
         wire(m, Path::new(DIR), &env.collect(), &inherited, on_host).expect("OpenCode is wired")
     }
 
-    fn check_config(text: &str) {
+    fn check_config(text: &str, allow_question: bool) {
         let c: Value = serde_json::from_str(text).unwrap();
         // Only these keys: nothing here sets a model, a provider or an agent
         // (the `agents` entry only denies Quark's tools for the two built-in
@@ -538,15 +573,39 @@ mod tests {
         let keys: Vec<&String> = c.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["agents", "mcp", "permissions", "plugins"]);
         let agents = c["agents"].as_object().unwrap();
-        assert_eq!(agents.keys().collect::<Vec<_>>(), ["explore", "general"]);
-        for agent in agents.values() {
-            let rules = agent["permissions"].as_array().unwrap();
-            assert_eq!(rules.len(), WORKER_TOOLS.len() - 1);
+        // Allowed only when asked for: the primary agents carry no
+        // deny then, and neither do the built-in subagents.
+        if allow_question {
+            assert_eq!(agents.keys().collect::<Vec<_>>(), ["explore", "general"]);
+        } else {
+            assert_eq!(
+                agents.keys().collect::<Vec<_>>(),
+                ["build", "explore", "general", "plan"]
+            );
+            for id in ["build", "plan"] {
+                let rules = agents[id]["permissions"].as_array().unwrap();
+                assert_eq!(rules.len(), 1);
+                assert_eq!(rules[0]["action"], "question");
+                assert_eq!(rules[0]["effect"], "deny");
+            }
+        }
+        for id in ["explore", "general"] {
+            let rules = agents[id]["permissions"].as_array().unwrap();
+            // Every Quark tool but `recall`, plus the question deny
+            // unless the test feature leaves the tool allowed.
+            assert_eq!(
+                rules.len(),
+                WORKER_TOOLS.len() - 1 + (!allow_question) as usize
+            );
             for rule in rules {
                 assert_eq!(rule["effect"], "deny");
                 assert_ne!(rule["action"], "quark_recall");
             }
             assert!(rules.iter().any(|r| r["action"] == "quark_done"));
+            assert_eq!(
+                rules.iter().any(|r| r["action"] == "question"),
+                !allow_question
+            );
         }
         let servers = c["mcp"]["servers"].as_object().unwrap();
         assert_eq!(servers.len(), 1);
@@ -556,7 +615,13 @@ mod tests {
         // Each rule allows one of Quark's tools by its whole name, so a
         // person's server called `quark_x` gains nothing.
         let rules = c["permissions"].as_array().unwrap();
-        assert_eq!(rules.len(), WORKER_TOOLS.len());
+        if allow_question {
+            assert_eq!(rules.len(), WORKER_TOOLS.len());
+        } else {
+            assert_eq!(rules.len(), WORKER_TOOLS.len() + 1);
+            assert_eq!(rules.last().unwrap()["action"], "question");
+            assert_eq!(rules.last().unwrap()["effect"], "deny");
+        }
         for (rule, tool) in rules.iter().zip(WORKER_TOOLS) {
             assert_eq!(rule["action"], format!("quark_{tool}"));
             assert_eq!(rule["effect"], "allow");
@@ -564,10 +629,20 @@ mod tests {
     }
 
     #[test]
+    fn the_question_tool_is_denied_unless_allowed() {
+        // Both values, whatever features this build has on: production
+        // denies `question` globally and for every worker agent, and
+        // only an explicit allow leaves it open.
+        for allow in [false, true] {
+            check_config(&config(Path::new(DIR), CONTENT_ENV, allow), allow);
+        }
+    }
+
+    #[test]
     fn a_launch_gets_a_configuration_of_its_own() {
         let w = wired(&[("QUARK_MCP_URL", "http://q/mcp/t1/secret")], &[]).unwrap();
         assert_eq!(w.env.keys().collect::<Vec<_>>(), [CONTENT_ENV]);
-        check_config(&w.env[CONTENT_ENV]);
+        check_config(&w.env[CONTENT_ENV], cfg!(feature = "allow-question-test"));
         assert_eq!(w.files.len(), 1);
         assert_eq!(w.files[0].0, Path::new(DIR).join("server.ts"));
         assert!(w.files[0].1.contains("QUARK_HOOK_URL"));
@@ -590,7 +665,10 @@ mod tests {
                 .files
                 .iter()
                 .find(|(p, _)| w.env[FILE_ENV] == *p.to_string_lossy());
-            check_config(&file.expect("the file is written").1);
+            check_config(
+                &file.expect("the file is written").1,
+                cfg!(feature = "allow-question-test"),
+            );
         }
         // Using only the file variable does not get in the way.
         let w = wired(&[(FILE_ENV, "/home/u/oc.json")], &[]).unwrap();

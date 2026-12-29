@@ -148,6 +148,111 @@ pub enum WorkerMessage {
         session_id: String,
         reply: String,
     },
+    /// A form a harness opened for a question (OpenCode's
+    /// `form.created`, from its `question` tool or another form),
+    /// raised by the supervisor as the worker's question. Field titles,
+    /// descriptions and option labels are the harness's words,
+    /// untrusted: shown truncated, never acted on. `nested` is whether
+    /// the session is a subagent's.
+    FormAsked {
+        form_id: String,
+        session_id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fields: Vec<FormField>,
+        /// Keys (or, when a field had no key, a placeholder) of fields
+        /// the plugin left out because they did not parse, so the
+        /// question can say what is missing instead of hiding it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dropped: Vec<String>,
+        #[serde(default)]
+        nested: bool,
+    },
+    /// The answer to a [`FormAsked`](Self::FormAsked), given through
+    /// the harness's API by the plugin or at its terminal.
+    FormReplied {
+        form_id: String,
+        session_id: String,
+        answer: serde_json::Value,
+    },
+    /// A [`FormAsked`](Self::FormAsked) closed without an answer
+    /// (OpenCode's `form.cancelled`): cancelled is not answered.
+    FormCancelled { form_id: String, session_id: String },
+    /// The plugin's reply to a form through the API was refused:
+    /// the answer is dropped (the coordinator can answer again) and
+    /// the form stays open.
+    FormReplyFailed {
+        form_id: String,
+        session_id: String,
+        error: String,
+        /// Id of the answer or cancel OpenCode refused, when known:
+        /// only that one is dropped, a newer one is kept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer_id: Option<String>,
+    },
+}
+
+/// One field of a harness form (OpenCode's `form.created` fields).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormField {
+    pub key: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// OpenCode's field type: `string`, `number`, `integer`,
+    /// `boolean`, `multiselect` or `external` (a URL a person opens).
+    #[serde(rename = "type")]
+    pub field_type: String,
+    /// Bounds for `number`/`integer` fields, when OpenCode gives them
+    /// (OpenCode names them `minimum`/`maximum`).
+    #[serde(rename = "minimum", default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<serde_json::Number>,
+    #[serde(rename = "maximum", default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<serde_json::Number>,
+    /// Length bounds for `string` fields, in characters.
+    #[serde(rename = "minLength", default, skip_serializing_if = "Option::is_none")]
+    pub min_length: Option<usize>,
+    #[serde(rename = "maxLength", default, skip_serializing_if = "Option::is_none")]
+    pub max_length: Option<usize>,
+    /// Pattern a `string` answer must match, when OpenCode gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// Item bounds for `multiselect` fields.
+    #[serde(rename = "minItems", default, skip_serializing_if = "Option::is_none")]
+    pub min_items: Option<usize>,
+    #[serde(rename = "maxItems", default, skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<usize>,
+    /// The link an `external` field asks a person to open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<FormOption>,
+    #[serde(default)]
+    pub required: bool,
+    /// Free text is allowed beside the options.
+    #[serde(default)]
+    pub custom: bool,
+}
+
+/// One choice of a [`FormField`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormOption {
+    pub value: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+impl FormOption {
+    pub fn display(&self) -> &str {
+        if self.label.is_empty() {
+            &self.value
+        } else {
+            &self.label
+        }
+    }
 }
 
 impl WorkerMessage {

@@ -1,6 +1,7 @@
 //! Records worker messages in the event log.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,6 +12,11 @@ use quark_core::{CoreError, EventId, EventLog, HostId, NewEvent, ProjectId, Resu
 
 use crate::artifacts::{ArtifactRequest, ArtifactSink};
 use crate::memory::ProjectMemory;
+
+/// Counter making every pending form answer and cancel id unique
+/// within its generation's clock value, so a refused one can be
+/// dropped by id without dropping a newer one for the same form.
+static NEXT_ANSWER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// SHA-256 hex of a worker access token. Only the hash is ever stored;
 /// the token itself travels only in the worker's environment.
@@ -149,6 +155,17 @@ pub struct Recorder {
     /// permission prompt: `(task, generation, request id)` to `once`,
     /// `always` or `reject`. One entry answers one request.
     pending_permission_answers: Mutex<HashMap<(TaskId, String, String), String>>,
+    /// Form answers waiting for the plugin to reply through the harness
+    /// API, keyed by `(task, generation, form id)`: each carries its own
+    /// id, so a refused one is dropped by id and a later one for the
+    /// same form is tried afresh.
+    #[allow(clippy::type_complexity)]
+    pending_form_answers: Mutex<HashMap<(TaskId, String, String), (String, serde_json::Value)>>,
+    /// Form cancels waiting for the plugin to cancel through the
+    /// harness API, keyed by `(task, generation, form id)`: each
+    /// carries its own id, so a refused one is dropped by id and a
+    /// later one for the same form is tried afresh.
+    pending_form_cancels: Mutex<HashMap<(TaskId, String, String), String>>,
 }
 
 impl Recorder {
@@ -160,6 +177,8 @@ impl Recorder {
             memory: None,
             artifacts: None,
             pending_permission_answers: Mutex::new(HashMap::new()),
+            pending_form_answers: Mutex::new(HashMap::new()),
+            pending_form_cancels: Mutex::new(HashMap::new()),
         }
     }
 
@@ -202,6 +221,121 @@ impl Recorder {
             generation.to_string(),
             request_id.to_string(),
         ));
+    }
+
+    /// Stash `answer` for the plugin of `generation` to reply to form
+    /// `form_id` with, replacing any earlier answer for that form.
+    pub fn set_form_answer(
+        &self,
+        task: &TaskId,
+        generation: &str,
+        form_id: &str,
+        answer: serde_json::Value,
+    ) -> String {
+        let id = format!(
+            "{}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            NEXT_ANSWER_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        self.pending_form_answers.lock().unwrap().insert(
+            (task.clone(), generation.to_string(), form_id.to_string()),
+            (id.clone(), answer),
+        );
+        id
+    }
+
+    pub fn form_answer(
+        &self,
+        task: &TaskId,
+        generation: &str,
+        form_id: &str,
+    ) -> Option<(String, serde_json::Value)> {
+        self.pending_form_answers
+            .lock()
+            .unwrap()
+            .get(&(task.clone(), generation.to_string(), form_id.to_string()))
+            .cloned()
+    }
+
+    pub fn clear_form_answer(&self, task: &TaskId, generation: &str, form_id: &str) {
+        self.pending_form_answers.lock().unwrap().remove(&(
+            task.clone(),
+            generation.to_string(),
+            form_id.to_string(),
+        ));
+    }
+
+    /// Ask the plugin to cancel form `form_id` through the harness API.
+    pub fn set_form_cancel(&self, task: &TaskId, generation: &str, form_id: &str) -> String {
+        let id = format!(
+            "{}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            NEXT_ANSWER_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        self.pending_form_cancels.lock().unwrap().insert(
+            (task.clone(), generation.to_string(), form_id.to_string()),
+            id.clone(),
+        );
+        id
+    }
+
+    pub fn form_cancel_requested(
+        &self,
+        task: &TaskId,
+        generation: &str,
+        form_id: &str,
+    ) -> Option<String> {
+        self.pending_form_cancels
+            .lock()
+            .unwrap()
+            .get(&(task.clone(), generation.to_string(), form_id.to_string()))
+            .cloned()
+    }
+
+    pub fn clear_form_cancel(&self, task: &TaskId, generation: &str, form_id: &str) {
+        self.pending_form_cancels.lock().unwrap().remove(&(
+            task.clone(),
+            generation.to_string(),
+            form_id.to_string(),
+        ));
+    }
+
+    /// Drop a pending answer by its id only: a stale failure for an
+    /// older answer must not drop a newer one.
+    pub fn clear_form_answer_by_id(
+        &self,
+        task: &TaskId,
+        generation: &str,
+        form_id: &str,
+        answer_id: &str,
+    ) {
+        let mut m = self.pending_form_answers.lock().unwrap();
+        if m.get(&(task.clone(), generation.to_string(), form_id.to_string()))
+            .is_some_and(|(id, _)| id == answer_id)
+        {
+            m.remove(&(task.clone(), generation.to_string(), form_id.to_string()));
+        }
+    }
+
+    pub fn clear_form_cancel_by_id(
+        &self,
+        task: &TaskId,
+        generation: &str,
+        form_id: &str,
+        cancel_id: &str,
+    ) {
+        let mut m = self.pending_form_cancels.lock().unwrap();
+        if m.get(&(task.clone(), generation.to_string(), form_id.to_string()))
+            .is_some_and(|id| id == cancel_id)
+        {
+            m.remove(&(task.clone(), generation.to_string(), form_id.to_string()));
+        }
     }
 
     /// Where the MCP `artifact` tool publishes.
@@ -464,6 +598,39 @@ fn validate(message: &WorkerMessage) -> Result<()> {
             findings
                 .iter()
                 .try_for_each(|f| empty("message", &f.message))
+        }
+        WorkerMessage::FormAsked {
+            form_id,
+            session_id,
+            ..
+        } => {
+            empty("form_id", form_id)?;
+            empty("session_id", session_id)
+        }
+        WorkerMessage::FormReplied {
+            form_id,
+            session_id,
+            ..
+        } => {
+            empty("form_id", form_id)?;
+            empty("session_id", session_id)
+        }
+        WorkerMessage::FormCancelled {
+            form_id,
+            session_id,
+        } => {
+            empty("form_id", form_id)?;
+            empty("session_id", session_id)
+        }
+        WorkerMessage::FormReplyFailed {
+            form_id,
+            session_id,
+            error,
+            ..
+        } => {
+            empty("form_id", form_id)?;
+            empty("session_id", session_id)?;
+            empty("error", error)
         }
     }
 }

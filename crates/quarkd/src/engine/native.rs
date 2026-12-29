@@ -430,6 +430,18 @@ impl EngineAdapter for NativeEngine {
         Ok(can_answer(state, w.is_released()))
     }
 
+    async fn open_decisions(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+    ) -> Result<Vec<String>, EngineError> {
+        self.catch_up().await?;
+        let Some((record, _)) = self.supervisor.task(&project(ws), &task_id(task)?) else {
+            return Ok(Vec::new());
+        };
+        Ok(record.open_decisions.iter().cloned().collect())
+    }
+
     async fn worker_working_after_done(
         &self,
         ws: &WorkspaceRef,
@@ -1273,7 +1285,11 @@ pub fn status_entry(message: &WorkerMessage) -> Option<StatusEntry> {
         WorkerMessage::Review { summary, .. } => ("review".into(), None, summary.clone()),
         WorkerMessage::Signal { .. }
         | WorkerMessage::PermissionAsked { .. }
-        | WorkerMessage::PermissionReplied { .. } => return None,
+        | WorkerMessage::PermissionReplied { .. }
+        | WorkerMessage::FormAsked { .. }
+        | WorkerMessage::FormReplied { .. }
+        | WorkerMessage::FormCancelled { .. }
+        | WorkerMessage::FormReplyFailed { .. } => return None,
     };
     let raw = match &key {
         Some(k) => format!("{kind}: [{k}] {note}"),

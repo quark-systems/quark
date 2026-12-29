@@ -289,6 +289,57 @@ pub fn judgment(e: &Event, away: &AwayState) -> Option<WakeItem> {
             by_event(),
         ));
     }
+    // A message held back by a menu or an unreadable screen: the
+    // coordinator has not been asked about this (a form or
+    // permission asks its own decision), so it is woken with the
+    // reason and the screen. Form and permission blocks record no
+    // event at all.
+    if kind == "supervisor.message_held_back" {
+        let reason = e
+            .payload
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("a message is held back");
+        let generation = e
+            .payload
+            .get("generation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return Some(item(
+            Need::Blocked,
+            format!("{task_prefix}a message waits and cannot be typed yet: {reason}"),
+            format!("held_back:{generation}"),
+        ));
+    }
+    // OpenCode refused a form answer or cancel by id: the form
+    // stays open and the coordinator can answer again.
+    if kind == "supervisor.form_refused" {
+        let form_id = e
+            .payload
+            .get("form_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let error = e
+            .payload
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("refused");
+        // The plugin marks a refused cancel in the error itself
+        // ("cancel refused: ..."); anything else is a refused answer.
+        let what = if error.starts_with("cancel refused:") {
+            "the cancel"
+        } else {
+            "the answer"
+        };
+        return Some(item(
+            Need::Blocked,
+            format!(
+                "{task_prefix}OpenCode refused {what} for form:{form_id}: {error}. \
+                 The question is still open; answer it again."
+            ),
+            format!("form_refused:{form_id}"),
+        ));
+    }
     if e.kind.prefix() == PREFIX {
         return match e.decode::<CoordinatorEvent>() {
             Ok(CoordinatorEvent::Requested { note, by }) => Some(item(
@@ -679,6 +730,71 @@ mod tests {
         assert_eq!(
             m.summary,
             "merged: https://x/pr/4. Start any work that was waiting on it."
+        );
+    }
+
+    #[test]
+    fn a_held_back_message_and_a_refused_form_answer_wake_the_coordinator() {
+        let away = AwayState::default();
+        let held = judgment(
+            &ev(
+                20,
+                Some("t1"),
+                "supervisor.message_held_back",
+                json!({"type": "message_held_back", "generation": "g1", "reason": "a menu is on the worker's screen, so messages wait; screen:\n❯ 1. Yes"}),
+            ),
+            &away,
+        )
+        .unwrap();
+        assert_eq!(held.need, Need::Blocked);
+        assert_eq!(held.key, "held_back:g1");
+        assert!(
+            held.summary.contains("a menu is on the worker's screen"),
+            "{}",
+            held.summary
+        );
+        assert!(held.summary.contains("❯ 1. Yes"), "{}", held.summary);
+        let refused = judgment(
+            &ev(
+                21,
+                Some("t1"),
+                "supervisor.form_refused",
+                json!({"type": "form_refused", "generation": "g1", "form_id": "frm_1", "error": "form is closed"}),
+            ),
+            &away,
+        )
+        .unwrap();
+        assert_eq!(refused.need, Need::Blocked);
+        assert_eq!(refused.key, "form_refused:frm_1");
+        assert!(
+            refused.summary.contains("form:frm_1"),
+            "{}",
+            refused.summary
+        );
+        assert!(
+            refused.summary.contains("form is closed"),
+            "{}",
+            refused.summary
+        );
+        assert!(
+            refused.summary.contains("refused the answer"),
+            "{}",
+            refused.summary
+        );
+        let refused_cancel = judgment(
+            &ev(
+                22,
+                Some("t1"),
+                "supervisor.form_refused",
+                json!({"type": "form_refused", "generation": "g1", "form_id": "frm_2", "error": "cancel refused: form is closed"}),
+            ),
+            &away,
+        )
+        .unwrap();
+        assert!(
+            refused_cancel.summary.contains("refused the cancel"),
+            "{}",
+            refused_cancel.summary
         );
     }
 

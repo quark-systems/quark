@@ -1043,6 +1043,30 @@ struct PermissionState {
     prompt: prompt::PermissionPrompt,
 }
 
+/// Why typing into a session is held back, if it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TypingBlock {
+    /// An open harness form, by decision key.
+    Form(String),
+    Permission,
+    /// A menu or prompt on the worker's screen.
+    Screen,
+    /// The screen could not be read: never type blindly.
+    Unknown,
+}
+
+/// A harness form asked as a decision, as the plugin reported it.
+#[derive(Clone)]
+#[allow(dead_code)]
+struct FormState {
+    form_id: String,
+    session_id: String,
+    generation: String,
+    title: String,
+    fields: Vec<quark_core::worker::FormField>,
+    nested: bool,
+}
+
 /// A prompt gone from the screen this long has been answered there (a
 /// redraw can hide it for a pass).
 const PROMPT_GONE: Duration = Duration::from_secs(4);
@@ -1103,6 +1127,15 @@ pub struct Supervisor {
     /// recorded yet: a reply in the same pass as the request must not
     /// leave the question open behind it.
     answered_permissions: Arc<Mutex<HashSet<(ProjectId, TaskId, String)>>>,
+    /// Harness forms asked as decisions, by task and form id: what the
+    /// plugin reported, so an answer can be sent back for that form.
+    forms: Arc<Mutex<HashMap<(ProjectId, TaskId, String), FormState>>>,
+    /// Form ids already answered, whose `Ask` has not been recorded yet.
+    answered_forms: Arc<Mutex<HashSet<(ProjectId, TaskId, String)>>>,
+    /// When typing was first held back by a screen/unknown block per
+    /// task and generation, and whether the coordinator has been told.
+    blocked_since: Arc<Mutex<HashMap<(Key, String), Instant>>>,
+    blocked_told: Arc<Mutex<HashSet<(Key, String)>>>,
     watches: Arc<Mutex<HashMap<Key, Watch>>>,
     clock: Arc<Mutex<Clock>>,
     /// When a done task's worktree was last offered back to the pool, so
@@ -1246,6 +1279,10 @@ impl Supervisor {
             transition_locks: Arc::default(),
             permissions: Arc::default(),
             answered_permissions: Arc::default(),
+            forms: Arc::default(),
+            answered_forms: Arc::default(),
+            blocked_since: Arc::default(),
+            blocked_told: Arc::default(),
             watches: Arc::default(),
             clock: Arc::default(),
             give_backs: Arc::default(),
@@ -2553,8 +2590,14 @@ impl Supervisor {
         }
 
         if let Some(model) = model.as_deref() {
-            match quark_harness::catalog::check(&manifest, model, quark_harness::catalog::TIMEOUT)
-                .await
+            let catalog_env = catalog_env_for(&a.host, &env);
+            match quark_harness::catalog::check(
+                &manifest,
+                model,
+                quark_harness::catalog::TIMEOUT,
+                &catalog_env,
+            )
+            .await
             {
                 quark_harness::catalog::Listing::Listed => {}
                 quark_harness::catalog::Listing::Unlisted(ids) => {
@@ -3185,13 +3228,19 @@ impl Supervisor {
             return Ok(());
         }
         tracing::warn!(%task, %generation, harness = %manifest.id, "no busy signal after the brief; pressing Enter");
-        self.sessions.input(session, b"\r").await?;
+        if !self.screen_blocked(session).await {
+            self.sessions.input(session, b"\r").await?;
+        }
         if self.heard_from(task, generation, &mut after, wait).await? {
             return Ok(());
         }
         tracing::warn!(%task, %generation, harness = %manifest.id, "brief looks lost; typing it again");
         self.wait_ready(session, manifest, self.config.ready_timeout)
             .await;
+        if self.screen_blocked(session).await {
+            tracing::warn!(%task, %generation, "a question is on the screen; the brief is not typed again");
+            return Ok(());
+        }
         self.sessions.input(session, &launch::paste(brief)).await?;
         if !self.heard_from(task, generation, &mut after, wait).await? {
             tracing::warn!(%task, %generation, harness = %manifest.id, "still no busy signal after typing the brief again");
@@ -3323,8 +3372,19 @@ impl Supervisor {
             },
         )
         .await?;
-        self.deliver(project, task).await?;
+        let delivered = self.deliver(project, task).await?;
         self.wake(project, task).await?;
+        if delivered == 0 {
+            // Waiting on a form, not lost: say which question holds it.
+            // Other waits keep the plain id, as before.
+            if let Some(k) = self.worker(project, task).ok().and_then(|w| {
+                w.current
+                    .as_ref()
+                    .and_then(|g| self.open_form_key(project, task, &g.id))
+            }) {
+                return Ok(format!("{id} (waiting on {k})"));
+            }
+        }
         Ok(id)
     }
 
@@ -3564,6 +3624,39 @@ impl Supervisor {
             return Err(CoreError::Invalid("message is empty".into()));
         }
         let key = (project.clone(), task.clone());
+        // Forms are open: cancel each by id through the harness API
+        // (recorded as cancelled, never answered), then wait for
+        // every one to close. A form that opens while waiting is
+        // asked too, once per form, within the same 10 seconds.
+        // If any is still open then, do not type.
+        if let Ok(g) = self.live(project, task) {
+            let mut asked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let open = self.open_form_keys(project, task, &g.id);
+                for key in &open {
+                    let form_id = key.trim_start_matches(prompt::FORM_KEY_PREFIX).to_string();
+                    if asked.insert(form_id.clone()) {
+                        self.recorder.set_form_cancel(task, &g.id, &form_id);
+                    }
+                }
+                if open.is_empty() || Instant::now() >= deadline {
+                    if !open.is_empty() {
+                        let names: Vec<String> = open
+                            .iter()
+                            .map(|k| k.trim_start_matches(prompt::FORM_KEY_PREFIX).to_string())
+                            .collect();
+                        return Err(CoreError::Refused(format!(
+                            "form{} {} still open after cancel requests; nothing was typed",
+                            if names.len() == 1 { "" } else { "s" },
+                            names.join(", ")
+                        )));
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
         let ready = {
             let _guard = self.lock(&key).await;
             self.refresh().await?;
@@ -3611,6 +3704,9 @@ impl Supervisor {
                 .answer_permission(project, task, key, answer, answered_by)
                 .await;
         }
+        if prompt::is_form_key(key) {
+            return self.answer_form(project, task, key, answer).await;
+        }
         self.refresh().await?;
         let record = self.ledger.states().get(project, task);
         if let Some(state) = record.as_ref().map(|r| r.state).filter(|s| s.is_finished()) {
@@ -3643,15 +3739,82 @@ impl Supervisor {
         let Some(g) = w.current.clone().filter(|g| g.exited.is_none()) else {
             return Ok(0);
         };
+        let key = (project.clone(), task.clone());
         if w.undelivered().next().is_none() {
+            // No message waits: a stale block must not make the next
+            // one count as overdue at once.
+            self.blocked_since
+                .lock()
+                .unwrap()
+                .remove(&(key.clone(), g.id.clone()));
+            self.blocked_told
+                .lock()
+                .unwrap()
+                .remove(&(key.clone(), g.id.clone()));
             return Ok(0);
         }
-        if self.prompt_on_screen(&(project.clone(), task.clone()), &g.id)
-            || self.has_open_permission(project, task)
-        {
-            // Pasted text would answer the prompt; the message waits for it
-            // to be answered.
-            return Ok(0);
+        // Pasted text would answer the prompt; the message waits for it
+        // to be answered. Any block (form, permission, screen menu or
+        // an unreadable screen) waits across passes (never a sleep
+        // while holding the task's lock). A form or permission already
+        // wakes the coordinator as its own decision, so only a menu
+        // on screen or an unreadable screen is recorded (and wakes
+        // it), once per generation, after ready_timeout — without
+        // changing the task's state, so review stays review.
+        match self.typing_block(&key, &g).await {
+            Some(TypingBlock::Form(_) | TypingBlock::Permission) => return Ok(0),
+            Some(block) => {
+                let bkey = (key.clone(), g.id.clone());
+                let first = *self
+                    .blocked_since
+                    .lock()
+                    .unwrap()
+                    .entry(bkey.clone())
+                    .or_insert_with(Instant::now);
+                if first.elapsed() >= self.config.ready_timeout
+                    && !self.blocked_told.lock().unwrap().contains(&bkey)
+                {
+                    self.blocked_told.lock().unwrap().insert(bkey.clone());
+                    let screen = self
+                        .sessions
+                        .snapshot(&g.session)
+                        .await
+                        .map(|s| ready::viewport(&s))
+                        .unwrap_or_default();
+                    let why = match block {
+                        TypingBlock::Screen => {
+                            "a menu is on the worker's screen, so messages wait".to_string()
+                        }
+                        _ => "the worker's screen could not be read, so messages wait".to_string(),
+                    };
+                    let reason = format!(
+                        "{why}; screen:\n{}",
+                        screen.lines().take(15).collect::<Vec<_>>().join("\n")
+                    );
+                    tracing::warn!(%task, %reason, "telling the coordinator a message is held back");
+                    let _ = self
+                        .record(
+                            project,
+                            task,
+                            SupervisorEvent::MessageHeldBack {
+                                generation: g.id.clone(),
+                                reason,
+                            },
+                        )
+                        .await;
+                }
+                return Ok(0);
+            }
+            None => {
+                self.blocked_since
+                    .lock()
+                    .unwrap()
+                    .remove(&(key.clone(), g.id.clone()));
+                self.blocked_told
+                    .lock()
+                    .unwrap()
+                    .remove(&(key.clone(), g.id.clone()));
+            }
         }
         // Record anything this worker wrote before this delivery first: a
         // status-file line is sequenced when it is polled, not when it is
@@ -3669,13 +3832,18 @@ impl Supervisor {
         for s in w.undelivered() {
             // The message is already recorded; a session that just died
             // gets it through the next generation's brief instead.
-            if let Err(e) = self
-                .sessions
-                .input(&g.session, &launch::paste(&s.text))
+            // Re-check right before typing: a form may have opened
+            // since the gate above.
+            match self
+                .type_into_session(&key, &g, &launch::paste(&s.text), false)
                 .await
             {
-                tracing::info!(%task, error = %e, "steering message waits for the next worker");
-                break;
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    tracing::info!(%task, error = %e, "steering message waits for the next worker");
+                    break;
+                }
             }
             // The mark is taken after typing, before the record: a line
             // already in the file then was there before the record, and
@@ -3714,10 +3882,19 @@ impl Supervisor {
                 .resolve(&g.harness)
                 .and_then(|m| m.launch.enter_again_ms);
             if let Some(ms) = again {
-                let sessions = self.sessions.clone();
+                let sup = self.clone();
+                let g2 = g.clone();
+                let key2 = (project.clone(), task.clone());
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(ms)).await;
-                    if let Err(e) = sessions.input(&g.session, b"\r").await {
+                    // Same gate as every other typing path: a form the
+                    // plugin reported, a permission, a menu on screen,
+                    // or an unreadable screen all hold the Enter.
+                    if sup.typing_block(&key2, &g2).await.is_some() {
+                        tracing::info!("second Enter held back: a question is open");
+                        return;
+                    }
+                    if let Err(e) = sup.sessions.input(&g2.session, b"\r").await {
                         tracing::info!(error = %e, "second Enter after steering not sent");
                     }
                 });
@@ -3899,7 +4076,11 @@ impl Supervisor {
         if let Some(m) = self.manifests.resolve(&g.harness) {
             let mut bytes = m.keys.exit.clone().into_bytes();
             bytes.push(b'\r');
-            if self.sessions.input(&g.session, &bytes).await.is_ok() {
+            // Do not answer an open form with the exit text: kill
+            // below ends the session instead.
+            if self.open_form_key(project, task, &g.id).is_some() {
+                tracing::info!(%task, "skipping exit text: a form is open");
+            } else if self.sessions.input(&g.session, &bytes).await.is_ok() {
                 let deadline = Instant::now() + self.config.exit_grace;
                 while Instant::now() < deadline {
                     if !self.alive(&g.session).await {
@@ -3936,6 +4117,10 @@ impl Supervisor {
             },
         )
         .await?;
+        // The generation's forms end with it: a relaunch must not
+        // inherit an open form decision, and a waiting message must
+        // reach the new worker instead of waiting on a dead form.
+        let _ = self.close_forms(project, task).await;
         // The exit above may have left an OpenCode session marked
         // suspended. Queue it for settling in the background (the
         // settle decides by the mark itself, so an unmarked session
@@ -4775,6 +4960,18 @@ impl Supervisor {
     /// for it, so the caller gets the screen instead.
     pub async fn nudge(&self, project: &ProjectId, task: &TaskId, text: &str) -> Result<Nudge> {
         let g = self.live(project, task)?;
+        let key = (project.clone(), task.clone());
+        // A nudge is skipped, not waited on, when a question is open
+        // or the screen cannot be read.
+        if self.typing_block(&key, &g).await.is_some() {
+            let screen = self
+                .sessions
+                .snapshot(&g.session)
+                .await
+                .map(|s| ready::viewport(&s))
+                .unwrap_or_default();
+            return Ok(Nudge::Dialog(screen));
+        }
         let snap = self.sessions.snapshot(&g.session).await?;
         let screen = ready::viewport(&snap);
         let dialog = self.manifests.resolve(&g.harness).is_some_and(|m| {
@@ -5186,6 +5383,389 @@ impl Supervisor {
         message
     }
 
+    /// Whether typing into `g`'s session would land in a question. The
+    /// screen is read fresh, so a form the hook has not reported yet
+    /// still blocks when its menu is on screen. An unreadable screen
+    /// blocks too; callers decide how long to wait on that.
+    async fn typing_block(&self, key: &Key, g: &Generation) -> Option<TypingBlock> {
+        if let Some(k) = self.open_form_key(&key.0, &key.1, &g.id) {
+            return Some(TypingBlock::Form(k));
+        }
+        if self.has_open_permission(&key.0, &key.1) {
+            return Some(TypingBlock::Permission);
+        }
+        if self.prompt_on_screen(key, &g.id) {
+            return Some(TypingBlock::Screen);
+        }
+        let Ok(snap) = self.sessions.snapshot(&g.session).await else {
+            return Some(TypingBlock::Unknown);
+        };
+        let screen = ready::viewport(&snap);
+        if ready::shows_menu(&screen) || prompt::detect(&screen).is_some() {
+            return Some(TypingBlock::Screen);
+        }
+        None
+    }
+
+    /// Whether a menu or prompt is on `session`'s screen right now.
+    /// An unreadable screen counts as blocked.
+    async fn screen_blocked(&self, session: &SessionId) -> bool {
+        match self.sessions.snapshot(session).await {
+            Ok(snap) => {
+                let screen = ready::viewport(&snap);
+                ready::shows_menu(&screen) || prompt::detect(&screen).is_some()
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// The one place typing into a live session goes: check the gate
+    /// right before the bytes, and type nothing while a question is
+    /// open. Returns whether the bytes were typed. The first brief to a
+    /// new worker is not gated: it opens the session, it does not
+    /// answer anything.
+    async fn type_into_session(
+        &self,
+        key: &Key,
+        g: &Generation,
+        bytes: &[u8],
+        first_brief: bool,
+    ) -> Result<bool> {
+        if !first_brief {
+            if let Some(block) = self.typing_block(key, g).await {
+                tracing::info!(task = %key.1, ?block, "typing waits: a question is open");
+                return Ok(false);
+            }
+        }
+        self.sessions.input(&g.session, bytes).await?;
+        Ok(true)
+    }
+
+    /// The open form decision key for the current generation, if any.
+    /// An in-memory form blocks even before its decision is recorded;
+    /// after a restart the decision stays open in the ledger.
+    fn open_form_key(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        generation: &str,
+    ) -> Option<String> {
+        self.open_form_keys(project, task, generation)
+            .into_iter()
+            .next()
+    }
+
+    /// Every open form decision key for the current generation: the
+    /// in-memory forms, plus any decision the ledger still holds
+    /// after a restart. A second form beside the first is included.
+    fn open_form_keys(&self, project: &ProjectId, task: &TaskId, generation: &str) -> Vec<String> {
+        let mut keys: std::collections::BTreeSet<String> = self
+            .forms
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|f| f.generation == generation)
+            .map(|f| prompt::form_key(&f.form_id))
+            .collect();
+        if let Some(r) = self.ledger.states().get(project, task) {
+            keys.extend(
+                r.open_decisions
+                    .iter()
+                    .filter(|k| prompt::is_form_key(k))
+                    .cloned(),
+            );
+        }
+        keys.into_iter().collect()
+    }
+
+    /// A harness form: ask it as the worker's question, in every
+    /// non-finished state. The harness's words are shown truncated,
+    /// never acted on.
+    async fn form_asked(&self, project: &ProjectId, env: &WorkerEnvelope) -> usize {
+        let WorkerMessage::FormAsked {
+            form_id,
+            session_id,
+            title,
+            fields,
+            dropped,
+            nested,
+        } = &env.message
+        else {
+            return 0;
+        };
+        let Some(record) = self.ledger.states().get(project, &env.task) else {
+            return 0;
+        };
+        if record.state.is_finished() {
+            return 0;
+        }
+        if self.answered_forms.lock().unwrap().remove(&(
+            project.clone(),
+            env.task.clone(),
+            form_id.clone(),
+        )) {
+            return 0;
+        }
+        let map_key = (project.clone(), env.task.clone(), form_id.clone());
+        let first = {
+            let mut forms = self.forms.lock().unwrap();
+            match forms.entry(map_key) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(FormState {
+                        form_id: form_id.clone(),
+                        session_id: session_id.clone(),
+                        generation: env.generation.clone(),
+                        title: title.clone(),
+                        fields: fields.clone(),
+                        nested: *nested,
+                    });
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(_) => false,
+            }
+        };
+        let key = prompt::form_key(form_id);
+        if !first || record.open_decisions.contains(&key) {
+            return 0;
+        }
+        let envelope = WorkerIdentity::new(env.task.clone(), env.generation.clone())
+            .via_file()
+            .envelope(
+                Transport::Hook,
+                WorkerMessage::Ask {
+                    key: key.clone(),
+                    question: prompt::form_question_with_dropped(title, fields, *nested, dropped),
+                },
+            );
+        use quark_core::worker::WorkerProtocol as _;
+        match self.recorder.receive(envelope).await {
+            Ok(_) => 1,
+            Err(e) => {
+                tracing::warn!(task = %env.task, error = %e, "a harness form could not be asked");
+                0
+            }
+        }
+    }
+
+    async fn form_replied(&self, project: &ProjectId, env: &WorkerEnvelope) -> usize {
+        let WorkerMessage::FormReplied { form_id, .. } = &env.message else {
+            return 0;
+        };
+        let key = prompt::form_key(form_id);
+        let had_answer = self
+            .recorder
+            .form_answer(&env.task, &env.generation, form_id)
+            .is_some();
+        self.recorder
+            .clear_form_answer(&env.task, &env.generation, form_id);
+        self.forms
+            .lock()
+            .unwrap()
+            .remove(&(project.clone(), env.task.clone(), form_id.clone()));
+        let open = self
+            .ledger
+            .states()
+            .get(project, &env.task)
+            .is_some_and(|r| r.open_decisions.contains(&key));
+        if !open {
+            self.answered_forms.lock().unwrap().insert((
+                project.clone(),
+                env.task.clone(),
+                form_id.clone(),
+            ));
+            return 0;
+        }
+        if !had_answer {
+            tracing::info!(task = %env.task, %form_id, "a form was answered on the screen");
+        }
+        match self
+            .transition(project, &env.task, TaskEvent::DecisionAnswered { key })
+            .await
+        {
+            Ok(()) => 1,
+            Err(e) => {
+                tracing::info!(task = %env.task, error = %e, "a form reply changes nothing");
+                0
+            }
+        }
+    }
+
+    async fn form_cancelled(&self, project: &ProjectId, env: &WorkerEnvelope) -> usize {
+        let WorkerMessage::FormCancelled { form_id, .. } = &env.message else {
+            return 0;
+        };
+        let key = prompt::form_key(form_id);
+        self.recorder
+            .clear_form_answer(&env.task, &env.generation, form_id);
+        self.recorder
+            .clear_form_cancel(&env.task, &env.generation, form_id);
+        self.forms
+            .lock()
+            .unwrap()
+            .remove(&(project.clone(), env.task.clone(), form_id.clone()));
+        let open = self
+            .ledger
+            .states()
+            .get(project, &env.task)
+            .is_some_and(|r| r.open_decisions.contains(&key));
+        if !open {
+            self.answered_forms.lock().unwrap().insert((
+                project.clone(),
+                env.task.clone(),
+                form_id.clone(),
+            ));
+            return 0;
+        }
+        // Cancelled is not answered: a distinct event, not a log line.
+        tracing::info!(task = %env.task, %form_id, "a form was cancelled, not answered");
+        match self
+            .transition(project, &env.task, TaskEvent::DecisionCancelled { key })
+            .await
+        {
+            Ok(()) => 1,
+            Err(e) => {
+                tracing::info!(task = %env.task, error = %e, "a form cancel changes nothing");
+                0
+            }
+        }
+    }
+
+    /// Close every open form decision on the task: the worker ended,
+    /// was replaced or cancelled, so its forms end with it.
+    async fn close_forms(&self, project: &ProjectId, task: &TaskId) -> usize {
+        let Some(keys): Option<Vec<String>> = self.ledger.states().get(project, task).map(|r| {
+            r.open_decisions
+                .iter()
+                .filter(|k| prompt::is_form_key(k))
+                .cloned()
+                .collect()
+        }) else {
+            return 0;
+        };
+        {
+            let mut forms = self.forms.lock().unwrap();
+            let mut answered = self.answered_forms.lock().unwrap();
+            for k in forms
+                .keys()
+                .filter(|(p, t, _)| p == project && t == task)
+                .cloned()
+                .collect::<Vec<_>>()
+            {
+                answered.insert(k.clone());
+                forms.remove(&k);
+            }
+        }
+        let mut n = 0;
+        for k in keys {
+            match self
+                .transition(project, task, TaskEvent::DecisionCancelled { key: k })
+                .await
+            {
+                Ok(()) => n += 1,
+                Err(e) => {
+                    tracing::info!(task = %task, error = %e, "a closed form changes nothing")
+                }
+            }
+        }
+        n
+    }
+
+    /// The recorded fields of a form, from memory or the event log
+    /// (after a restart). `None` when the form is not known.
+    async fn form_record(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        generation: &str,
+        form_id: &str,
+    ) -> Option<FormState> {
+        if let Some(s) = self
+            .forms
+            .lock()
+            .unwrap()
+            .get(&(project.clone(), task.clone(), form_id.to_string()))
+            .filter(|s| s.generation == generation)
+            .cloned()
+        {
+            return Some(s);
+        }
+        let mut after = Seq::ZERO;
+        loop {
+            let Ok(events) = self.log.read(after, BATCH).await else {
+                return None;
+            };
+            let last = events.last().map(|e| e.seq)?;
+            for e in &events {
+                if e.task.as_ref().map(|t| t.as_str()) != Some(task.as_str()) {
+                    continue;
+                }
+                let Ok(env) = e.decode::<WorkerEnvelope>() else {
+                    continue;
+                };
+                if env.generation == generation
+                    && matches!(&env.message, WorkerMessage::FormAsked { form_id: id, .. } if id == form_id)
+                {
+                    if let WorkerMessage::FormAsked {
+                        form_id,
+                        session_id,
+                        title,
+                        fields,
+                        nested,
+                        ..
+                    } = &env.message
+                    {
+                        return Some(FormState {
+                            form_id: form_id.clone(),
+                            session_id: session_id.clone(),
+                            generation: generation.to_string(),
+                            title: title.clone(),
+                            fields: fields.clone(),
+                            nested: *nested,
+                        });
+                    }
+                }
+            }
+            after = last;
+        }
+    }
+
+    /// Answer a harness form: check the answer against the recorded
+    /// fields and stash it for the plugin to reply through the harness
+    /// API. The decision closes when the reply comes back, not here.
+    async fn answer_form(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        key: &str,
+        answer: &str,
+    ) -> Result<String> {
+        let form_id = key.trim_start_matches(prompt::FORM_KEY_PREFIX).to_string();
+        let lock_key = (project.clone(), task.clone());
+        let _guard = self.lock(&lock_key).await;
+        self.refresh().await?;
+        let open = self
+            .ledger
+            .states()
+            .get(project, task)
+            .is_some_and(|r| r.open_decisions.contains(key));
+        if !open {
+            return Err(CoreError::NotFound(format!(
+                "open decision {key} on {task}; the form is gone"
+            )));
+        }
+        let g = self.live(project, task)?;
+        let Some(state) = self.form_record(project, task, &g.id, &form_id).await else {
+            return Err(CoreError::NotFound(format!(
+                "open decision {key} on {task}; the form's fields are not known"
+            )));
+        };
+        let built = prompt::build_form_answer(&state.fields, answer).map_err(CoreError::Invalid)?;
+        self.recorder.set_form_answer(task, &g.id, &form_id, built);
+        Ok(format!(
+            "sent to OpenCode for form {form_id}; the question closes when OpenCode replies"
+        ))
+    }
+
     /// A harness permission request: ask it as the worker's question, in
     /// the shape the app shows as buttons. The harness's words are shown
     /// truncated and never acted on.
@@ -5473,9 +6053,9 @@ impl Supervisor {
             watch.active_at = Instant::now();
             watch.stale_reported = false;
         }
-        // A permission request answered before its `Ask` was handled
-        // (its reply beat the synthetic message in the same pass) is
-        // not asked at all.
+        // A permission request or form answered before its synthetic
+        // `Ask` was handled (its reply beat the synthetic message in
+        // the same pass) is not asked at all.
         if let WorkerMessage::Ask { key, .. } = &env.message {
             if prompt::is_permission_key(key)
                 && self.answered_permissions.lock().unwrap().remove(&(
@@ -5483,6 +6063,15 @@ impl Supervisor {
                     env.task.clone(),
                     key.trim_start_matches(prompt::PERMISSION_KEY_PREFIX)
                         .to_string(),
+                ))
+            {
+                return 0;
+            }
+            if prompt::is_form_key(key)
+                && self.answered_forms.lock().unwrap().remove(&(
+                    project.clone(),
+                    env.task.clone(),
+                    key.trim_start_matches(prompt::FORM_KEY_PREFIX).to_string(),
                 ))
             {
                 return 0;
@@ -5497,6 +6086,59 @@ impl Supervisor {
             }
             WorkerMessage::PermissionReplied { .. } => {
                 return self.permission_replied(project, env).await;
+            }
+            WorkerMessage::FormAsked { .. } => {
+                return self.form_asked(project, env).await;
+            }
+            WorkerMessage::FormReplied { .. } => {
+                return self.form_replied(project, env).await;
+            }
+            WorkerMessage::FormCancelled { .. } => {
+                return self.form_cancelled(project, env).await;
+            }
+            WorkerMessage::FormReplyFailed {
+                form_id,
+                error,
+                answer_id,
+                ..
+            } => {
+                // OpenCode refused this answer or cancel: drop only
+                // that one (by id, so a newer answer is kept), keep
+                // the form open, and record the refusal so the
+                // coordinator hears it and can answer again.
+                match answer_id {
+                    Some(id) => {
+                        self.recorder.clear_form_answer_by_id(
+                            &env.task,
+                            &env.generation,
+                            form_id,
+                            id,
+                        );
+                        self.recorder.clear_form_cancel_by_id(
+                            &env.task,
+                            &env.generation,
+                            form_id,
+                            id,
+                        );
+                    }
+                    None => {
+                        self.recorder
+                            .clear_form_answer(&env.task, &env.generation, form_id);
+                    }
+                }
+                let _ = self
+                    .record(
+                        project,
+                        &env.task,
+                        SupervisorEvent::FormRefused {
+                            generation: env.generation.clone(),
+                            form_id: form_id.clone(),
+                            error: error.clone(),
+                        },
+                    )
+                    .await;
+                tracing::warn!(task = %env.task, %form_id, error = %error, "OpenCode refused a form answer; the question stays open");
+                return 1;
             }
             _ if is_signal(&env.message, "turn_end") => {
                 return self.close_permissions(project, &env.task).await;
@@ -5822,6 +6464,7 @@ impl Supervisor {
                 // The worker ended while it was asking: its question
                 // closes, it does not wait for a new generation.
                 let _ = self.close_permissions(project, task).await;
+                let _ = self.close_forms(project, task).await;
                 if active {
                     self.start_restart_job(
                         key,
@@ -5846,7 +6489,10 @@ impl Supervisor {
             }
             let snap = self.sessions.snapshot(&g.session).await.ok();
             if let Some(snap) = &snap {
-                if matches!(state, TaskState::Running | TaskState::NeedsDecision) {
+                if matches!(
+                    state,
+                    TaskState::Running | TaskState::NeedsDecision | TaskState::InReview
+                ) {
                     t.prompts += self.check_prompt(key, &g, snap).await?;
                 }
             }
@@ -6757,6 +7403,12 @@ impl Supervisor {
     /// closes. The caller holds the task's lock. Returns how many questions
     /// were asked or closed.
     async fn check_prompt(&self, key: &Key, g: &Generation, snap: &Snapshot) -> Result<usize> {
+        // The same menu seen by the hook (`form:<id>`) and by the screen
+        // is asked once, as the form. A screen prompt is not asked
+        // beside an open form for this generation.
+        if self.open_form_key(&key.0, &key.1, &g.id).is_some() {
+            return Ok(0);
+        }
         let screen = ready::viewport(snap);
         let found = prompt::detect(&screen).map(|mut p| {
             // A one-time agreement is asked as itself, the line a person reads first.
@@ -6860,6 +7512,13 @@ impl Supervisor {
         key: &str,
         answer: &str,
     ) -> Result<String> {
+        // Forms are answered only through the harness API by id, never
+        // by pressing keys into a menu.
+        if prompt::is_form_key(key) {
+            return Err(CoreError::Invalid(
+                "this question is answered through the harness API, not on the screen".into(),
+            ));
+        }
         let lock_key = (project.clone(), task.clone());
         let _guard = self.lock(&lock_key).await;
         self.refresh().await?;
@@ -7847,6 +8506,18 @@ fn io(path: &Path, e: std::io::Error) -> CoreError {
     CoreError::Backend(format!("{}: {e}", path.display()))
 }
 
+/// The environment for a launch's model catalog check. The
+/// assignment's environment only names this machine's home for a
+/// local worker; on a worker host the catalog command still runs
+/// here, where those paths belong to the host, so it runs in this
+/// machine's environment, as before.
+fn catalog_env_for(host: &Option<HostId>, env: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    match host {
+        None => env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Some(_) => Vec::new(),
+    }
+}
+
 /// Whether the worker of `generation` sends a message `wanted` accepts
 /// within `wait`, reading `log` from `after` on.
 async fn heard(
@@ -7971,6 +8642,19 @@ async fn answer_dialogs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_env_is_the_assignments_only_for_a_local_worker() {
+        let env = BTreeMap::from([("HOME".to_string(), "/tmp/worker-home".to_string())]);
+        assert_eq!(
+            catalog_env_for(&None, &env),
+            vec![("HOME".to_string(), "/tmp/worker-home".to_string())]
+        );
+        assert_eq!(
+            catalog_env_for(&Some(HostId::from("h")), &env),
+            Vec::<(String, String)>::new()
+        );
+    }
 
     #[test]
     fn restart_retry_wait_doubles_and_caps_at_two_minutes() {

@@ -479,6 +479,18 @@ pub trait EngineAdapter: Send + Sync {
         Ok(true)
     }
 
+    /// Decision keys the task is waiting on, open now. A merge must
+    /// wait for them: the worker cannot answer a question it has not
+    /// been given, and merging could land work the question would
+    /// have changed. Empty when the engine does not track decisions.
+    async fn open_decisions(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+    ) -> Result<Vec<String>, EngineError> {
+        Ok(Vec::new())
+    }
+
     /// Whether the task's worker's newest report is `working` after a
     /// `done` since its last spawn: a new round it started but has
     /// not reported done on again (kept across wakes and relaunches).
@@ -1368,6 +1380,8 @@ pub struct StubEngine {
     steers: Mutex<HashMap<String, Vec<TaskMessage>>>,
     /// Engine task ids whose worker cannot answer a steering message.
     cannot_answer: Mutex<HashSet<String>>,
+    /// Open decision keys per engine task id, for `open_decisions`.
+    decisions: Mutex<HashMap<String, Vec<String>>>,
     /// Engine task ids whose worker's newest report is `working`
     /// after a `done`.
     working_after_done: Mutex<HashSet<String>>,
@@ -1426,6 +1440,14 @@ impl StubEngine {
         } else {
             set.remove(task_id);
         }
+    }
+
+    /// Open decision keys `open_decisions` reports for `task_id`.
+    pub fn set_open_decisions(&self, task_id: &str, decisions: Vec<String>) {
+        self.decisions
+            .lock()
+            .unwrap()
+            .insert(task_id.into(), decisions);
     }
 
     /// Steering messages `messages` reports for `task_id`.
@@ -2121,6 +2143,20 @@ impl EngineAdapter for StubEngine {
         task_id: &str,
     ) -> Result<bool, EngineError> {
         Ok(self.working_after_done.lock().unwrap().contains(task_id))
+    }
+
+    async fn open_decisions(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+    ) -> Result<Vec<String>, EngineError> {
+        Ok(self
+            .decisions
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn messages(

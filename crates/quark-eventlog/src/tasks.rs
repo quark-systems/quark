@@ -77,7 +77,7 @@ impl TaskRecord {
             TaskEvent::DecisionNeeded { key, .. } => {
                 self.open_decisions.insert(key.clone());
             }
-            TaskEvent::DecisionAnswered { key } => {
+            TaskEvent::DecisionAnswered { key } | TaskEvent::DecisionCancelled { key } => {
                 self.open_decisions.remove(key);
             }
             TaskEvent::InReview {
@@ -352,6 +352,65 @@ mod tests {
         assert_eq!(r.generation.as_deref(), Some("g1"));
         assert!(r.open_decisions.contains("k"));
         assert_eq!(r.seq, Seq(3));
+    }
+
+    #[tokio::test]
+    async fn a_second_decision_stays_open_when_the_first_is_answered() {
+        let log = Arc::new(MemoryEventLog::new());
+        let (p, t) = ids();
+        let ledger = TaskLedger::open(log, HostId::from("h")).await.unwrap();
+        for e in [
+            TaskEvent::Queued { title: "x".into() },
+            TaskEvent::Started {
+                generation: "g1".into(),
+            },
+            TaskEvent::DecisionNeeded {
+                key: "form:a".into(),
+                question: "?".into(),
+            },
+            TaskEvent::DecisionNeeded {
+                key: "form:b".into(),
+                question: "?".into(),
+            },
+        ] {
+            ledger.record(p.clone(), t.clone(), e).await.unwrap();
+        }
+        let r = ledger.states().get(&p, &t).unwrap();
+        assert_eq!(r.state, TaskState::NeedsDecision);
+        assert_eq!(r.open_decisions.len(), 2);
+        let (_, s) = ledger
+            .record(
+                p.clone(),
+                t.clone(),
+                TaskEvent::DecisionAnswered {
+                    key: "form:a".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(s, TaskState::Running);
+        let r = ledger.states().get(&p, &t).unwrap();
+        assert_eq!(
+            r.open_decisions,
+            ["form:b".to_string()].into_iter().collect::<BTreeSet<_>>()
+        );
+        // The other key is still answerable from Running.
+        ledger
+            .record(
+                p.clone(),
+                t.clone(),
+                TaskEvent::DecisionAnswered {
+                    key: "form:b".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(ledger
+            .states()
+            .get(&p, &t)
+            .unwrap()
+            .open_decisions
+            .is_empty());
     }
 
     #[tokio::test]

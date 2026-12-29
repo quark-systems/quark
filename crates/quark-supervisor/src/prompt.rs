@@ -143,6 +143,393 @@ pub fn permission_key(request_id: &str) -> String {
     format!("{PERMISSION_KEY_PREFIX}{request_id}")
 }
 
+/// Key prefix of a decision raised for a harness form (OpenCode's
+/// `form.created`), after the form's id (`form:<id>`).
+pub const FORM_KEY_PREFIX: &str = "form:";
+
+/// Whether a decision key is a harness form's.
+pub fn is_form_key(key: &str) -> bool {
+    key.starts_with(FORM_KEY_PREFIX)
+}
+
+/// The decision key for a harness form.
+pub fn form_key(form_id: &str) -> String {
+    format!("{FORM_KEY_PREFIX}{form_id}")
+}
+
+/// The question a harness form is recorded as. Field titles, descriptions
+/// and option labels are the harness's words: shown truncated, never acted
+/// on. The answer names a choice per field (see [`build_form_answer`]).
+pub fn form_question(
+    title: &str,
+    fields: &[quark_core::worker::FormField],
+    nested: bool,
+) -> String {
+    form_question_with_dropped(title, fields, nested, &[])
+}
+
+pub fn form_question_with_dropped(
+    title: &str,
+    fields: &[quark_core::worker::FormField],
+    nested: bool,
+    dropped: &[String],
+) -> String {
+    let mut q = String::from(
+        "My terminal shows a question waiting for an answer, so I cannot go on until it is answered.",
+    );
+    if nested {
+        q.push_str(" It comes from a subagent.");
+    }
+    if !title.trim().is_empty() {
+        q.push_str("\n\n");
+        q.push_str(&truncate(title.trim(), 300));
+    }
+    for f in fields {
+        q.push_str("\n\n");
+        q.push_str(&format!("{} ({})", truncate(&f.title, 200), f.key));
+        if !f.description.trim().is_empty() {
+            q.push('\n');
+            q.push_str(&truncate(&f.description, 300));
+        }
+        if f.field_type == "external" {
+            q.push_str(
+                "\nThis field is a link: a person has to open it; it cannot be answered here.",
+            );
+            if let Some(url) = &f.url {
+                q.push_str(&format!("\n{}", truncate(url, 500)));
+            }
+        } else if !f.options.is_empty() {
+            q.push_str("\nChoices:");
+            for o in &f.options {
+                q.push_str("\n- ");
+                q.push_str(&truncate(o.display(), 200));
+                if !o.description.trim().is_empty() {
+                    q.push_str(" — ");
+                    q.push_str(&truncate(&o.description, 200));
+                }
+            }
+            if f.custom {
+                q.push_str("\n- (free text)");
+            }
+        } else if matches!(f.field_type.as_str(), "number" | "integer") {
+            q.push_str(&format!(
+                "\n{}",
+                match (f.min.clone(), f.max.clone()) {
+                    (Some(lo), Some(hi)) => format!("A number from {lo} to {hi}."),
+                    (Some(lo), None) => format!("A number of at least {lo}."),
+                    (None, Some(hi)) => format!("A number of at most {hi}."),
+                    (None, None) => "A number.".into(),
+                }
+            ));
+        } else if f.field_type == "boolean" {
+            q.push_str("\nYes or no (true or false).");
+        } else if f.field_type == "multiselect" {
+            match (f.min_items, f.max_items) {
+                (Some(lo), Some(hi)) => q.push_str(&format!("\nChoose from {lo} to {hi} items.")),
+                (Some(lo), None) => q.push_str(&format!("\nChoose at least {lo} items.")),
+                (None, Some(hi)) => q.push_str(&format!("\nChoose at most {hi} items.")),
+                (None, None) => {}
+            }
+        } else if f.field_type == "string" {
+            match (f.min_length, f.max_length) {
+                (Some(lo), Some(hi)) => {
+                    q.push_str(&format!("\nText from {lo} to {hi} characters."));
+                }
+                (Some(lo), None) => q.push_str(&format!("\nText of at least {lo} characters.")),
+                (None, Some(hi)) => q.push_str(&format!("\nText of at most {hi} characters.")),
+                (None, None) => {}
+            }
+            if let Some(pattern) = &f.pattern {
+                q.push_str(&format!("\nMust match: {}", truncate(pattern, 200)));
+            }
+            if f.custom {
+                q.push_str("\nFree text.");
+            }
+        } else if f.custom {
+            q.push_str("\nFree text.");
+        }
+    }
+    if !dropped.is_empty() {
+        q.push_str(&format!(
+            "\n\nSome fields could not be read and were left out: {}. Answer only the fields shown above.",
+            dropped
+                .iter()
+                .map(|d| truncate(d, 100))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !fields.is_empty() {
+        let keys = fields
+            .iter()
+            .map(|f| format!("\"{}\": <choice>", f.key))
+            .collect::<Vec<_>>()
+            .join(", ");
+        q.push_str(&format!(
+            "\n\nAnswer as a JSON object naming each key, for example {{{keys}}}. \
+             A form with one field also takes its choice alone."
+        ));
+    }
+    q
+}
+
+/// Validate a coordinator's answer to a form against its recorded fields
+/// and build the answer object the harness expects: field key to option
+/// value (a list for `multiselect`). A single-field form also takes the
+/// option's label or value alone. Anything that does not fit is refused
+/// with what is allowed; nothing is guessed and nothing defaults to the
+/// first choice.
+pub fn build_form_answer(
+    fields: &[quark_core::worker::FormField],
+    answer: &str,
+) -> Result<serde_json::Value, String> {
+    let parsed: Option<serde_json::Value> = serde_json::from_str(answer.trim()).ok();
+    if let Some(serde_json::Value::Object(map)) = parsed.clone() {
+        return build_from_object(fields, &map);
+    }
+    if fields.len() == 1 {
+        let f = &fields[0];
+        if let Some(v) = parsed {
+            if let Some(one) = single_value(f, &v) {
+                let mut out = serde_json::Map::new();
+                out.insert(f.key.clone(), one);
+                return Ok(serde_json::Value::Object(out));
+            }
+        }
+        if let Some(one) = single_value(f, &serde_json::Value::String(answer.trim().to_string())) {
+            let mut out = serde_json::Map::new();
+            out.insert(f.key.clone(), one);
+            return Ok(serde_json::Value::Object(out));
+        }
+    }
+    Err(format!(
+        "answer must name a choice for each field{}: {}",
+        if fields.len() == 1 { "" } else { "s" },
+        fields
+            .iter()
+            .map(|f| format!("{} ({} allowed)", f.key, allowed(f)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+fn allowed(f: &quark_core::worker::FormField) -> String {
+    if f.field_type == "external" {
+        return "a person opening the link".into();
+    }
+    if matches!(f.field_type.as_str(), "number" | "integer") {
+        return match (f.min.as_ref(), f.max.as_ref()) {
+            (Some(lo), Some(hi)) => format!("a number from {lo} to {hi}"),
+            (Some(lo), None) => format!("a number of at least {lo}"),
+            (None, Some(hi)) => format!("a number of at most {hi}"),
+            (None, None) => "a number".into(),
+        };
+    }
+    if f.field_type == "boolean" {
+        return "true or false".into();
+    }
+    if f.field_type == "multiselect" {
+        let items = match (f.min_items, f.max_items) {
+            (Some(lo), Some(hi)) => format!(" from {lo} to {hi} items"),
+            (Some(lo), None) => format!(" of at least {lo} items"),
+            (None, Some(hi)) => format!(" of at most {hi} items"),
+            (None, None) => String::new(),
+        };
+        return if f.options.is_empty() {
+            format!("a list of choices{items}")
+        } else {
+            format!(
+                "a list{items} of {}",
+                f.options
+                    .iter()
+                    .map(|o| o.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            )
+        };
+    }
+    if f.options.is_empty() {
+        let mut text = "free text".to_string();
+        if let Some(lo) = f.min_length {
+            text.push_str(&format!(" of at least {lo} characters"));
+        }
+        if let Some(hi) = f.max_length {
+            text.push_str(&format!(" of at most {hi} characters"));
+        }
+        if let Some(pattern) = &f.pattern {
+            text.push_str(&format!(" matching {pattern}"));
+        }
+        return text;
+    }
+    f.options
+        .iter()
+        .map(|o| o.display().to_string())
+        .collect::<Vec<_>>()
+        .join(" or ")
+        + if f.custom { " or free text" } else { "" }
+}
+
+fn build_from_object(
+    fields: &[quark_core::worker::FormField],
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let mut out = serde_json::Map::new();
+    for (k, _) in map {
+        if !fields.iter().any(|f| &f.key == k) {
+            return Err(format!("no field {k:?} in this form"));
+        }
+    }
+    for f in fields {
+        match map.get(&f.key) {
+            Some(v) => {
+                out.insert(
+                    f.key.clone(),
+                    single_value(f, v)
+                        .ok_or_else(|| format!("{}: allowed: {}", f.key, allowed(f)))?,
+                );
+            }
+            None if f.required => {
+                return Err(format!("{} is required: allowed: {}", f.key, allowed(f)));
+            }
+            None => {}
+        }
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+fn single_value(
+    f: &quark_core::worker::FormField,
+    v: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    // A link a person opens: never answered from here.
+    if f.field_type == "external" {
+        return None;
+    }
+    if f.field_type == "number" || f.field_type == "integer" {
+        let n = v
+            .as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))?;
+        if !n.is_finite() {
+            return None;
+        }
+        if f.field_type == "integer" && n.fract() != 0.0 {
+            return None;
+        }
+        if f.min
+            .as_ref()
+            .and_then(|lo| lo.as_f64())
+            .is_some_and(|lo| n < lo)
+            || f.max
+                .as_ref()
+                .and_then(|hi| hi.as_f64())
+                .is_some_and(|hi| n > hi)
+        {
+            return None;
+        }
+        return Some(if f.field_type == "integer" {
+            serde_json::json!(n as i64)
+        } else {
+            serde_json::json!(n)
+        });
+    }
+    if f.field_type == "boolean" {
+        return match v {
+            serde_json::Value::Bool(b) => Some(serde_json::Value::Bool(*b)),
+            serde_json::Value::String(s) if s.trim().eq_ignore_ascii_case("true") => {
+                Some(serde_json::Value::Bool(true))
+            }
+            serde_json::Value::String(s) if s.trim().eq_ignore_ascii_case("false") => {
+                Some(serde_json::Value::Bool(false))
+            }
+            _ => None,
+        };
+    }
+    if f.field_type == "multiselect" {
+        let arr = v.as_array().cloned().or_else(|| {
+            v.as_str().map(|s| {
+                s.split(',')
+                    .map(|p| serde_json::Value::String(p.trim().to_string()))
+                    .collect()
+            })
+        })?;
+        if arr.is_empty() && f.required {
+            return None;
+        }
+        if f.min_items.is_some_and(|lo| arr.len() < lo)
+            || f.max_items.is_some_and(|hi| arr.len() > hi)
+        {
+            return None;
+        }
+        let mut picks = Vec::new();
+        for item in arr {
+            picks.push(match item {
+                serde_json::Value::String(s) if s.trim().is_empty() => return None,
+                serde_json::Value::String(s) => match option_value(f, &s) {
+                    Some(val) => serde_json::Value::String(val),
+                    None if f.custom => serde_json::Value::String(s),
+                    None => return None,
+                },
+                _ => return None,
+            });
+        }
+        return Some(serde_json::Value::Array(picks));
+    }
+    match v {
+        serde_json::Value::String(s) => {
+            if s.trim().is_empty() {
+                return None;
+            }
+            if f.field_type == "string" && f.options.is_empty() {
+                // Free text: length and pattern bound it.
+                let len = s.chars().count();
+                if f.min_length.is_some_and(|lo| len < lo)
+                    || f.max_length.is_some_and(|hi| len > hi)
+                {
+                    return None;
+                }
+                if let Some(pattern) = &f.pattern {
+                    // `pattern` is a JavaScript expression; one Rust's
+                    // regex cannot compile (a lookahead) is left to
+                    // OpenCode instead of refusing every answer.
+                    if let Ok(re) = regex::Regex::new(pattern) {
+                        if !re.is_match(s) {
+                            return None;
+                        }
+                    }
+                }
+            }
+            if let Some(val) = option_value(f, s) {
+                Some(serde_json::Value::String(val))
+            } else if f.custom || f.options.is_empty() {
+                Some(serde_json::Value::String(s.clone()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The option value for an answer naming it by value or label. Two
+/// options sharing a label cannot be told apart by it: refuse, so the
+/// caller asks for the value instead.
+fn option_value(f: &quark_core::worker::FormField, s: &str) -> Option<String> {
+    let by_value: Vec<_> = f.options.iter().filter(|o| o.value == s).collect();
+    if !by_value.is_empty() {
+        return by_value.first().map(|o| o.value.clone());
+    }
+    let by_label: Vec<_> = f
+        .options
+        .iter()
+        .filter(|o| o.display() == s || (!o.label.is_empty() && o.label == s))
+        .collect();
+    if by_label.len() == 1 {
+        by_label.first().map(|o| o.value.clone())
+    } else {
+        None
+    }
+}
+
 /// A harness permission request, as the worker is asked it. The harness's
 /// words (`action`, `resources`) are untrusted: shown truncated, never
 /// acted on. `has_save` is whether the harness would let `always` approve
@@ -1278,5 +1665,141 @@ Antigravity CLI requires permission to read, edit, and execute files here.
         let q = detect(BOB).unwrap().question();
         assert!(q.contains("Allow execution of: 'python3'?"));
         assert!(q.contains("\n1. Yes, allow once\n2. Yes, allow always ..."));
+    }
+
+    fn field(
+        key: &str,
+        ty: &str,
+        options: &[(&str, &str)],
+        custom: bool,
+    ) -> quark_core::worker::FormField {
+        quark_core::worker::FormField {
+            key: key.into(),
+            title: key.into(),
+            description: String::new(),
+            field_type: ty.into(),
+            options: options
+                .iter()
+                .map(|(value, label)| quark_core::worker::FormOption {
+                    value: value.to_string(),
+                    label: label.to_string(),
+                    description: String::new(),
+                })
+                .collect(),
+            required: true,
+            custom,
+            min: None,
+            max: None,
+            min_length: None,
+            max_length: None,
+            pattern: None,
+            min_items: None,
+            max_items: None,
+            url: None,
+        }
+    }
+
+    #[test]
+    fn form_answers_are_checked_against_the_fields() {
+        let fields = vec![
+            field("q0", "string", &[("a", "Approve"), ("r", "Reject")], false),
+            field("q1", "multiselect", &[("x", "X"), ("y", "Y")], false),
+            field("q2", "string", &[], true),
+        ];
+        let ok =
+            build_form_answer(&fields, r#"{"q0":"Approve","q1":["X","Y"],"q2":"free"}"#).unwrap();
+        assert_eq!(ok["q0"], "a");
+        assert_eq!(ok["q1"], serde_json::json!(["x", "y"]));
+        // A choice the form did not offer is refused, not guessed.
+        assert!(build_form_answer(&fields, r#"{"q0":"Maybe","q1":["X"],"q2":"f"}"#).is_err());
+        // Free text only where custom allows it.
+        assert!(
+            build_form_answer(&fields, r#"{"q0":"Approve","q1":["X"],"q2":"f","q3":"x"}"#).is_err()
+        );
+        // Missing a required field is refused.
+        assert!(build_form_answer(&fields, r#"{"q0":"Approve","q1":["X"]}"#).is_err());
+        // A single-field form takes the label alone.
+        let one = vec![field("q0", "string", &[("a", "Approve")], false)];
+        assert_eq!(build_form_answer(&one, "Approve").unwrap()["q0"], "a");
+        assert!(build_form_answer(&one, "second").is_err());
+        // Numbers and booleans take their own types, within min/max.
+        let mut n = field("n", "integer", &[], false);
+        n.min = Some(serde_json::json!(1).as_number().unwrap().clone());
+        n.max = Some(serde_json::json!(10).as_number().unwrap().clone());
+        assert_eq!(build_form_answer(&[n.clone()], "5").unwrap()["n"], 5);
+        assert!(build_form_answer(&[n.clone()], "0").is_err());
+        assert!(build_form_answer(&[n], "2.5").is_err());
+        let b = field("b", "boolean", &[], false);
+        assert_eq!(build_form_answer(&[b], "true").unwrap()["b"], true);
+        // Empty text for a required field is refused.
+        assert!(build_form_answer(&one, r#"{"q0": ""}"#).is_err());
+        // Two options with one label cannot be told apart by it.
+        let dup = vec![field("q0", "string", &[("1", "Yes"), ("2", "Yes")], false)];
+        assert!(build_form_answer(&dup, "Yes").is_err());
+        assert_eq!(build_form_answer(&dup, "2").unwrap()["q0"], "2");
+    }
+
+    #[test]
+    fn form_answers_use_open_code_field_names_and_bounds() {
+        // minimum/maximum are OpenCode's names; the plugin now sends
+        // them, and build_form_answer honours them.
+        let mut n = field("n", "number", &[], false);
+        n.min = Some(serde_json::json!(1).as_number().unwrap().clone());
+        n.max = Some(serde_json::json!(10).as_number().unwrap().clone());
+        assert!(build_form_answer(&[n.clone()], "inf").is_err());
+        assert!(build_form_answer(&[n.clone()], "11").is_err());
+        assert_eq!(
+            build_form_answer(&[n], "5").unwrap()["n"],
+            serde_json::json!(5.0)
+        );
+        // String length and pattern.
+        let mut s = field("s", "string", &[], true);
+        s.min_length = Some(2);
+        s.max_length = Some(4);
+        s.pattern = Some("^a+$".into());
+        assert!(build_form_answer(&[s.clone()], "b").is_err());
+        assert!(build_form_answer(&[s.clone()], "aaaaa").is_err());
+        assert_eq!(build_form_answer(&[s], "aa").unwrap()["s"], "aa");
+        // Multiselect item bounds and no empty items.
+        let mut m = field("m", "multiselect", &[("x", "X"), ("y", "Y")], false);
+        m.min_items = Some(2);
+        m.max_items = Some(2);
+        assert!(build_form_answer(&[m.clone()], r#"["x"]"#).is_err());
+        assert!(build_form_answer(&[m.clone()], r#"["x",""]"#).is_err());
+        assert_eq!(
+            build_form_answer(&[m], r#"["x","y"]"#).unwrap()["m"],
+            serde_json::json!(["x", "y"])
+        );
+        // A JavaScript lookahead Rust's regex cannot compile is
+        // left to OpenCode, not a refusal of every answer.
+        let mut js = field("j", "string", &[], true);
+        js.pattern = Some(r"^a(?=b)$".into());
+        assert_eq!(build_form_answer(&[js], "a").unwrap()["j"], "a");
+        // A refusal names the limits.
+        let mut bounded = field("b", "number", &[], false);
+        bounded.min = Some(serde_json::json!(1).as_number().unwrap().clone());
+        bounded.max = Some(serde_json::json!(10).as_number().unwrap().clone());
+        let err = build_form_answer(&[bounded], "99").unwrap_err();
+        assert!(err.contains("from 1 to 10"), "{err}");
+        // External: the URL is shown, the field cannot be answered.
+        let mut e = field("e", "external", &[], false);
+        e.url = Some("https://example.test/approve".into());
+        let q = form_question_with_dropped("T", &[e.clone()], false, &["gone".into()]);
+        assert!(q.contains("https://example.test/approve"), "{q}");
+        assert!(q.contains("left out"), "{q}");
+        assert!(build_form_answer(&[e], "yes").is_err());
+    }
+
+    #[test]
+    fn a_form_question_shows_each_key_and_how_to_answer() {
+        let fields = vec![
+            field("q0", "string", &[("a", "Approve")], false),
+            field("q1", "string", &[("x", "X")], false),
+        ];
+        let q = form_question("Title?", &fields, false);
+        assert!(q.contains("q0"));
+        assert!(q.contains("q1"));
+        assert!(q.contains("JSON"));
+        assert!(!q.contains("```"));
     }
 }

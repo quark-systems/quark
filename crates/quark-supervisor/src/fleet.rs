@@ -782,6 +782,10 @@ impl Worker {
                     kind,
                 });
             }
+            // Notifications for the coordinator's log: they change no
+            // fleet state; the message or form itself is tracked by
+            // its own event.
+            SupervisorEvent::MessageHeldBack { .. } | SupervisorEvent::FormRefused { .. } => {}
         }
     }
 }
