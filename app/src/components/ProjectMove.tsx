@@ -170,7 +170,7 @@ function MoveOffer({ project, onMoved }: { project: Project; onMoved: (m: Projec
   return (
     <div className="flex flex-col gap-3" data-testid="move-wizard">
       {targets.length > 1 && (
-        <Select value={to} onValueChange={setTo} aria-label="Move to" testid="move-target">
+        <Select value={to} onValueChange={setTo} aria-label="Move to" testid="move-target" person>
           {targets.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
         </Select>
       )}
@@ -220,7 +220,7 @@ function MoveOffer({ project, onMoved }: { project: Project; onMoved: (m: Projec
       )}
       {note && <Banner tone="neutral" title="Not moved yet">{note}</Banner>}
       <div className="set-row">
-        <Button disabled={!preview || blocked || busyWorkers || !target || go.busy} onClick={() => void run()} data-testid="move-confirm">
+        <Button disabled={!preview || blocked || busyWorkers || !target || go.busy} onClick={() => void run()} data-testid="move-confirm" data-person-text="1">
           {go.busy ? `Moving to ${target?.name ?? "your Cluster"}…` : preview && several ? `Move ${plural(preview.targets.length, "project")} to ${target?.name ?? "your Cluster"}` : `Move to ${target?.name ?? "your Cluster"}`}
         </Button>
         <Button kind="quiet" disabled={go.busy} onClick={() => { setOpen(false); setPreview(null); setNote(null); }}>Cancel</Button>

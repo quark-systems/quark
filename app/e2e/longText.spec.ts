@@ -3,6 +3,7 @@
 // screen that shows them is checked for text spilling over an edge or cut mid-letter.
 import { expect, test, type Page } from "@playwright/test";
 import { findOverflows } from "./overflow";
+import { SCREENS } from "./screens";
 
 const DAEMON = "http://127.0.0.1:7392";
 const open = (page: Page, hash: string) => page.goto(`/?daemon=${DAEMON}` + hash);
@@ -14,34 +15,6 @@ test.beforeAll(async () => {
   expect(a.ok).toBe(true);
 });
 
-const SCREENS: [string, string, string][] = [
-  ["all projects", "#/", "[data-testid=project-card], main"],
-  ["agents tab with an inline decision", "#/p/longtext", "[data-testid=decision-card]"],
-  ["side chat with cited sources", "#/p/longtext/s/sc-long", "[data-testid=answer-sources]"],
-  ["work board", "#/p/longtext/work", "main"],
-  ["decisions log", "#/p/longtext/decisions/d-long", "[data-testid=decision-detail]"],
-  ["decisions inbox", "#/inbox/d-long", "[data-testid=decision-detail]"],
-  ["pull requests", "#/p/longtext/prs", "main"],
-  ["one pull request", "#/pr/pr-long", "main"],
-  ["issues", "#/p/longtext/issues/lt-1", "main"],
-  ["memory", "#/p/longtext/memory", "main"],
-  ["library", "#/p/longtext/library", "main"],
-  ["overview", "#/p/longtext/overview", "main"],
-  ["settings", "#/p/longtext/settings", "main"],
-  ["attribution settings", "#/p/attribution/settings", "[data-testid=setting-started]"],
-  ["attribution worker view", "#/t/attr-long-name", "[data-testid=attribution]"],
-  ["dispatch rules", "#/p/longtext/settings/dispatch", "[data-testid=dispatch-candidate]"],
-  ["split plan", "#/p/longtext/split", "[data-testid=split-items]"],
-  ["hand-over plan", "#/p/longtext/transfer", "[data-testid=transfer-items]"],
-  ["inbox", "#/inbox", "[data-testid=inbox-card]"],
-  ["PR center", "#/prs", "main"],
-  ["privacy", "#/privacy", "[data-testid=privacy]"],
-  ["audit log", "#/audit-log", "[data-testid=audit-list]"],
-  ["about", "#/about", "[data-testid=about]"],
-  ["not found", "#/no-such-page", "[data-testid=not-found]"],
-  ["connections", "#/connections", "[data-testid=connections]"],
-  ["all projects library", "#/library", "main"],
-];
 
 // The default window and a narrow one, where panes and header bars are tightest.
 for (const width of [1400, 1024]) for (const [name, hash, ready] of SCREENS) {

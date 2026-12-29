@@ -12,7 +12,9 @@ export interface MenuAction { label: string; icon?: React.ReactNode; onSelect: (
   /** Whether this is the one in use, among actions that switch between things: shown with a tick, and read out. */
   current?: boolean;
   /** A second thing to do with the same row, as an icon button at its end (open it in a new window). */
-  aside?: { icon: React.ReactNode; label: string; onSelect: () => void; testid?: string } }
+  aside?: { icon: React.ReactNode; label: string; onSelect: () => void; testid?: string }
+  /** The label names a person, so picking it sends no element text. */
+  person?: boolean }
 /** A switch that stays in the menu: checked shows a tick, and picking it does not close the menu. */
 export interface MenuCheckbox { label: string; checked: boolean; onCheckedChange: (checked: boolean) => void; icon?: React.ReactNode; detail?: React.ReactNode; testid?: string }
 /** One group of the menu: a choice from a set (shown with a check), a switch with any actions under it, several switches, or a list of actions. */
@@ -56,6 +58,7 @@ function item(a: MenuAction) {
   const main = (
     <DropdownMenu.Item key={key} className={cx(ITEM, a.aside && "flex-1 min-w-0", a.muted && "text-dim", a.danger && "text-danger-fg", "data-[disabled]:cursor-default data-[disabled]:text-faint")}
       onSelect={a.onSelect} disabled={a.disabled} data-testid={a.testid} data-muted={a.muted ? "true" : undefined}
+      {...(a.person ? { "data-person-text": "1" } : undefined)}
       {...(a.current === undefined ? {} : { role: "menuitemradio", "aria-checked": a.current })}>
       <span className={cx(ICON, a.danger && "text-danger-fg")}>{a.icon}</span>
       {text(a.label, a.description)}

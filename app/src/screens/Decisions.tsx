@@ -92,7 +92,7 @@ export function Decisions({ project: pid, id }: { project?: string; id?: string 
             {list.map((d) => (
               <a key={d.id} ref={(el) => { if (el) rowRefs.current.set(d.id, el); else rowRefs.current.delete(d.id); }}
                 className={"dl-row" + (d.id === selected ? " on" : "")} href={href(at(d.id))}
-                data-testid="decision-log-row" aria-current={d.id === selected ? "true" : undefined}>
+                data-testid="decision-log-row" aria-current={d.id === selected ? "true" : undefined} data-person-text="1">
                 <span className="dl-num">{decisionLabel(d)}</span>
                 <span className="dl-text">
                   <span className="dl-q" onMouseEnter={showFullTextWhenCut}><BeadText text={d.question} project={d.project_id} /></span>

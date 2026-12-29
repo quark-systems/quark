@@ -81,7 +81,7 @@ export function Connections({ id }: { id?: string }) {
         {open && <Details key={open.c.id} x={open} onClose={close} onRemove={() => setRemoving(open)} />}
       </div>
       {removing && (
-        <Dialog open onOpenChange={(o) => { if (!o) setRemoving(null); }} danger testid="remove-connection"
+        <Dialog open onOpenChange={(o) => { if (!o) setRemoving(null); }} danger testid="remove-connection" person
           title={`Remove ${removing.c.name} from this computer?`} keep="Keep it" action="Remove from this computer" running="Removing…"
           onAction={async () => { await remove(removing.c, removing.current); if (open?.c.id === removing.c.id) close(); }}>
           Its projects stay where they are, and you can add it again.
@@ -96,7 +96,7 @@ export function Connections({ id }: { id?: string }) {
 function ConnectionRow({ x: { c, status, current }, open, narrow, onRemove }: { x: ShownConnection; open: boolean; narrow: boolean; onRemove: () => void }) {
   return (
     <div className={cx("flex min-w-0 items-center gap-2 pr-3", open && "bg-selection")} data-testid={`connections-row-${c.id}`}>
-      <a href={href({ name: "connections", id: c.id })} aria-current={open || undefined}
+      <a href={href({ name: "connections", id: c.id })} aria-current={open || undefined} data-person-text="1"
         className="flex min-h-15 min-w-0 flex-1 items-center gap-3 rounded-m px-4 py-2 text-fg no-underline hover:bg-selection focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent">
         <span className="text-dim"><Icon name={connectionIcon(c)} /></span>
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -196,7 +196,7 @@ function EditForm({ c, current }: { c: Connection; current: boolean }) {
     }
   };
   return (
-    <form className="m-0 flex min-w-0 flex-col gap-4" onSubmit={save}>
+    <form className="m-0 flex min-w-0 flex-col gap-4" onSubmit={save} data-person-text="1">
       {c.id !== "local" && (
         <Field label="Name">
           <TextInput value={name} onChange={(e) => setName(e.target.value)} placeholder={c.own_name || host(address)} data-testid="connection-name" />
@@ -332,7 +332,7 @@ function GitHubLink({ control, org }: { control: string; org: RemoteDataPlane["o
               : admin ? "not linked" : "not linked yet; an admin of this org links it"}</span>
       {g?.ready && !g.installation && admin && (
         <div className="flex flex-wrap gap-2">
-          {g.linkable.map((i) => <Button key={i.id} onClick={() => void link(i.id)}>{`Link ${i.account}`}</Button>)}
+          {g.linkable.map((i) => <Button key={i.id} onClick={() => void link(i.id)} data-person-text="1">{`Link ${i.account}`}</Button>)}
           {g.install_url && <Button kind="quiet" onClick={() => void openExternal(g.install_url!)}>Install the Quark app on GitHub</Button>}
           <Button kind="quiet" onClick={() => void load()}>Check again</Button>
         </div>
@@ -351,7 +351,7 @@ function ApproveDevice({ control, initial, onClose }: { control: string; initial
   const lookup = async () => setAsking((await deviceLookup(control, code)).device);
   useEffect(() => { if (initial) lookup().catch((e) => setError(errText(e))); }, [initial]);
   return (
-    <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} form={!asking && !done} testid="approve-device"
+    <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} form={!asking && !done} testid="approve-device" person
       title={done ? `Signed in ${done}` : asking ? `Sign in ${asking} as you?` : "Sign in another device"}
       keep={done ? undefined : "Cancel"} action={done ? "Done" : asking ? "Approve" : "Continue"} running={asking ? "Approving…" : "Looking it up…"}
       canAct={!!done || !!asking || code.replace(/[^a-z0-9]/gi, "").length === 8}
@@ -450,7 +450,7 @@ function AddDialog({ open, onClose, showing }: { open: boolean; onClose: () => v
 
   const names = added?.map((c) => c.name).join(", ");
   return (
-    <Dialog open={open} onOpenChange={(o) => { if (!o) close(); }} form testid="add-connection"
+    <Dialog open={open} onOpenChange={(o) => { if (!o) close(); }} form testid="add-connection" person
       title={added ? `${names}: ${added[0].kind === "cloud" ? "signed in and added" : "added"}` : "Add connection"}
       keep={!added ? "Cancel" : added.length === 1 ? "Stay here" : undefined}
       action={added ? (added.length === 1 ? "Switch now" : "Done") : kind === "cloud" ? "Sign in" : asks ? "Sign in and add" : "Check and add"}
@@ -491,7 +491,7 @@ function LaunchChoice({ list }: { list: ShownConnection[] }) {
     <SettingGroup title="Starting Quark">
       <SettingRow title="When Quark starts, open" help="Windows you open on a connection keep their own." testid="connections-launch"
         control={
-          <Select value={value} onValueChange={(v) => setLaunchChoice(v || null)} aria-label="When Quark starts, open" className="w-[220px]">
+          <Select value={value} onValueChange={(v) => setLaunchChoice(v || null)} aria-label="When Quark starts, open" className="w-[220px]" person>
             <option value="">The last one used</option>
             {list.map((x) => <option key={x.c.id} value={x.c.id}>{x.c.name}</option>)}
           </Select>

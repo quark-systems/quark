@@ -38,7 +38,7 @@ export function SignedInDevices() {
         </ul>
       )}
       {ending && (
-        <Dialog open onOpenChange={(o) => { if (!o) setEnding(null); }} danger testid="end-device" title={`Sign out ${ending.name}?`}
+        <Dialog open onOpenChange={(o) => { if (!o) setEnding(null); }} danger testid="end-device" person title={`Sign out ${ending.name}?`}
           keep="Keep it signed in" action="Sign out" running="Signing out…"
           onAction={async () => { await api.endPairedDevice(ending.id); await load(); }}>
           {ending.current ? "This is the device you are using. It needs a new code to come back." : "It stops at once, and needs a new code to come back."}
@@ -72,7 +72,7 @@ function DeviceCodeDialog({ known, onClose }: { known: PairedDevice[]; onClose: 
     return () => clearInterval(t);
   }, [code, joined]);
   return (
-    <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} form testid="device-code" title={joined ? `${joined.name} is signed in` : "Sign in a device"}
+    <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} form testid="device-code" person title={joined ? `${joined.name} is signed in` : "Sign in a device"}
       action="Done" onAction={() => {}}>
       {joined ? <p className={LINE}>It has a sign-in of its own, which you can end here.</p>
         : error ? <FieldError>{error}</FieldError>

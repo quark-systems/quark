@@ -93,7 +93,7 @@ function Quota() {
   const name = a.default ? [harnessMark(a.harness).name, a.identity].filter(Boolean).join(" · ") : a.label;
   const tone = percent <= QUOTA_OUT ? "bad" : percent <= QUOTA_LOW ? "warn" : "";
   return (
-    <a className={"link sb-item sb-name " + tone} href={href({ name: "accounts" })} data-testid="statusbar-quota"
+    <a className={"link sb-item sb-name " + tone} href={href({ name: "accounts" })} data-testid="statusbar-quota" data-person-text="1"
       title={`${name}: ${percent}% of its quota left, the least of any account. Open Accounts.`}>
       <HarnessLogo harness={a.harness} size={12} />
       <Fit>{name}</Fit><span className="shrink-0">{percent}% left</span>

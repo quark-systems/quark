@@ -250,6 +250,49 @@ describe("sanitizeEvent", () => {
       expect(e.properties.$survey_response).toBe("answered https://self-hosted/v1/projects/:id");
     }
   });
+  it("sends no element text from the console, at either level", () => {
+    const el = { tag_name: "button", $el_text: "Ada Lovelace", nth_child: 1, nth_of_type: 1, attr__type: "button", attr__role: "button" };
+    for (const level of ["usage", "content"] as const) {
+      const e = sanitizeEvent({ properties: { $elements: [el], $el_text: "Ada Lovelace", token: "k", distinct_id: "d" } }, level, "console");
+      expect(JSON.stringify(e)).not.toContain("Ada Lovelace");
+      expect(e.properties.$elements[0]).toMatchObject({ tag_name: "button", attr__type: "button", attr__role: "button" });
+      expect((e.properties as any).$elements_chain).not.toContain("text=");
+      const chainOnly = sanitizeEvent({ properties: { $elements_chain: getElementsChainString([el]) } }, level, "console");
+      expect(JSON.stringify(chainOnly)).not.toContain("Ada Lovelace");
+      expect(analyticsConfig(level, "console").mask_all_text).toBe(true);
+    }
+    // The app at content still sends ordinary element text.
+    const app = sanitizeEvent({ properties: { $elements: [el] } }, "content", "app");
+    expect(app.properties.$elements[0].$el_text).toBe("Ada Lovelace");
+    expect(analyticsConfig("content", "app").mask_all_text).toBe(false);
+  });
+  it("drops element text for a click on marked person text, keeping the click", () => {
+    const marked = { tag_name: "span", $el_text: "Ada Lovelace", nth_child: 1, nth_of_type: 1, "attr__data-person-text": "1" };
+    const around = { tag_name: "div", $el_text: "Accountable: Ada Lovelace", nth_child: 1, nth_of_type: 1 };
+    const e = sanitizeEvent({ properties: { $elements: [marked, around], $el_text: "Ada Lovelace", token: "k", distinct_id: "d" } }, "content");
+    expect(JSON.stringify(e)).not.toContain("Ada Lovelace");
+    expect(e.properties.$elements).toHaveLength(2);
+    expect(e.properties.$elements[0]).not.toHaveProperty("attr__data-person-text");
+    expect((e.properties as any).$elements_chain).not.toContain("text=");
+    const chainOnly = sanitizeEvent({ properties: { $elements_chain: getElementsChainString([marked, around]) } }, "content");
+    expect(JSON.stringify(chainOnly)).not.toContain("Ada Lovelace");
+    expect(chainOnly.properties.$elements_chain).toContain("span:");
+    // An unmarked click at content keeps its text.
+    const plain = sanitizeEvent({ properties: { $elements: [{ tag_name: "button", $el_text: "Save", nth_child: 1, nth_of_type: 1, attr__type: "button" }] } }, "content");
+    expect(plain.properties.$elements[0].$el_text).toBe("Save");
+  });
+  it("sends no $el_text when the chain cannot be read, or no elements were read", () => {
+    // A value ending in a backslash does not parse: nobody knows whether the
+    // element was marked, so the chain and the text both go.
+    const unreadable = sanitizeEvent({ properties: { $elements_chain: 'button:attr__type="button"nth-child="1"nth-of-type="1"text="path\\"', $el_text: "Ada Lovelace" } }, "content");
+    expect(unreadable.properties.$elements_chain).toBe("");
+    expect(unreadable.properties).not.toHaveProperty("$el_text");
+    const noElements = sanitizeEvent({ properties: { $el_text: "Ada Lovelace" } }, "content");
+    expect(noElements.properties).not.toHaveProperty("$el_text");
+    // A chain that reads, unmarked, still sends its text.
+    const read = sanitizeEvent({ properties: { $elements_chain: 'button:attr__type="button"nth-child="1"nth-of-type="1"text="Save"', $el_text: "Save" } }, "content");
+    expect(read.properties.$el_text).toBe("Save");
+  });
   it("holds element attributes back where posthog-js builds elements, at both levels", () => {
     for (const level of ["usage", "content"] as const) {
       const config = analyticsConfig(level);
