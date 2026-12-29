@@ -2074,9 +2074,10 @@ async fn a_nudged_in_review_worker_that_carries_on_is_not_reported() {
         .await
         .unwrap();
     sup.tick().await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-    sup.tick().await.unwrap();
-    assert!(sup.quiet_workers().is_empty());
+    // Carrying on: the report just now is activity, so the
+    // worker is not quiet for `stale_after` and nothing is
+    // reported. (An in-turn worker that then sits quiet is
+    // covered by `fleet_check_nudges_then_wakes_an_in_turn_working_worker`.)
     assert!(check.check().await.is_empty());
 }
 
@@ -2944,4 +2945,369 @@ async fn queue_limits_over_http_keep_absent_and_clear_on_null() {
     )
     .await;
     assert!(q["projects"][0]["max_workers"].is_null());
+}
+
+#[tokio::test]
+async fn fleet_check_nudges_then_wakes_an_in_turn_working_worker() {
+    use quark_core::worker::Transport;
+    use quark_core::{WorkerMessage, WorkerProtocol};
+    use quarkd::fleet_check::{Act, FleetCheck};
+    let env = Env::new();
+    let mut config = env.config();
+    config.stale_after = std::time::Duration::from_millis(800);
+    config.park_after = None;
+    let sup = Arc::new(
+        env.supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await,
+    );
+    let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.steer(&p, &t, "resume the review work").await.unwrap();
+    eventually("working after done", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.working_after_done()
+    })
+    .await;
+    // In a turn, last word `working`: quiet once stale, nudged
+    // once, then the coordinator is woken.
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "busy".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    let check = FleetCheck::new(sup.clone(), None);
+    sup.tick().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    let acts = check.check().await;
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Act::Nudge(_)), "{acts:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    let acts = check.check().await;
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Act::Wake { .. }), "{acts:?}");
+}
+
+#[tokio::test]
+async fn fleet_check_nudges_then_wakes_a_worker_with_an_unread_steer() {
+    use quarkd::fleet_check::{Act, FleetCheck};
+    let env = Env::new();
+    let mut config = env.config();
+    config.stale_after = std::time::Duration::from_millis(800);
+    config.park_after = None;
+    let sup = Arc::new(
+        env.supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await,
+    );
+    let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.steer(&p, &t, "fix the comment").await.unwrap();
+    eventually("the steer delivered", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "fix the comment")
+    })
+    .await;
+    // Delivered and never read: quiet from the delivery, nudged
+    // once, then the coordinator is woken.
+    let check = FleetCheck::new(sup.clone(), None);
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    let acts = check.check().await;
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Act::Nudge(_)), "{acts:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    let acts = check.check().await;
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Act::Wake { .. }), "{acts:?}");
+}
+
+#[tokio::test]
+async fn fleet_check_leaves_an_in_review_worker_with_nothing_to_do_alone() {
+    use quarkd::fleet_check::FleetCheck;
+    let env = Env::new();
+    let mut config = env.config();
+    config.stale_after = std::time::Duration::from_millis(800);
+    config.park_after = None;
+    let sup = Arc::new(
+        env.supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await,
+    );
+    let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    let check = FleetCheck::new(sup.clone(), None);
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    assert!(check.check().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_in_turn_working_worker_is_not_parked_before_the_fleet_check_wakes_the_coordinator() {
+    use quark_core::worker::Transport;
+    use quark_core::{WorkerMessage, WorkerProtocol};
+    use quarkd::fleet_check::{Act, FleetCheck};
+    let env = Env::new();
+    let mut config = env.config();
+    config.stale_after = std::time::Duration::from_millis(800);
+    config.park_after = Some(std::time::Duration::from_millis(800));
+    // The fake harness cannot say whether a background command
+    // runs, so parking waits for the background limit: zero here.
+    config.background_limit = std::time::Duration::ZERO;
+    let sup = Arc::new(
+        env.supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await
+            .with_conversations(Arc::new(Logged)),
+    );
+    let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.steer(&p, &t, "resume the review work").await.unwrap();
+    eventually("working after done", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.working_after_done()
+    })
+    .await;
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "busy".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    let check = FleetCheck::new(sup.clone(), None);
+    sup.tick().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    // Quiet past park_after, but nobody was told: not parked.
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_none());
+    let acts = check.check().await;
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Act::Nudge(_)), "{acts:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    let acts = check.check().await;
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Act::Wake { .. }), "{acts:?}");
+    // Now that the coordinator was woken, parking goes ahead,
+    // stopped-mid, once: and it is not woken again by itself.
+    eventually("parked stopped-mid", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .parked
+            .as_ref()
+            .is_some_and(|parked| parked.stopped_mid)
+    })
+    .await;
+    for _ in 0..3 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_eq!(w.current.as_ref().unwrap().id, g.id);
+    assert!(w.parked_since().is_some());
+}
+
+#[tokio::test]
+async fn an_unanswered_automatic_message_does_not_hold_the_merge() {
+    use quarkd::engine::EngineAdapter;
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let engine = NativeEngine::new(env.log(), sup.clone());
+    let ws = ws(&env);
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    eventually("review", async || {
+        state(&engine, &ws, "t1").await == TaskState::InReview
+    })
+    .await;
+    // Quark's own automatic message, unanswered: no round is
+    // started by it, so it does not hold the merge as a round
+    // (merge_holds excludes automatic messages on its own).
+    engine
+        .send_message(
+            &ws,
+            "t1",
+            "Your pull request https://github.com/o/r/pull/7 has merge conflicts",
+        )
+        .await
+        .unwrap();
+    eventually("the automatic message delivered", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l.contains("has merge conflicts"))
+    })
+    .await;
+    assert!(!engine.worker_working_after_done(&ws, "t1").await.unwrap());
+    assert!(engine.worker_can_answer(&ws, "t1").await.unwrap());
+}
+
+#[tokio::test]
+async fn fleet_check_nudges_wakes_and_parks_a_resumed_worker_with_a_read_unanswered_steer() {
+    use quark_core::session::SessionBackend;
+    use quark_core::worker::Transport;
+    use quark_core::{WorkerMessage, WorkerProtocol};
+    use quarkd::fleet_check::{Act, FleetCheck};
+    let env = Env::new();
+    let mut config = env.config();
+    config.stale_after = std::time::Duration::from_millis(800);
+    config.park_after = Some(std::time::Duration::from_millis(800));
+    config.background_limit = std::time::Duration::ZERO;
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = Arc::new(
+        env.supervisor_with(pty.clone(), config)
+            .await
+            .with_conversations(Arc::new(Logged)),
+    );
+    let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
+    let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.steer(&p, &t, "resume the review work").await.unwrap();
+    eventually("working after done", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.working_after_done()
+    })
+    .await;
+    sup.steer(&p, &t, "fix the comment").await.unwrap();
+    eventually("the steer delivered", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &first.id)
+            .iter()
+            .any(|l| l == "fix the comment")
+    })
+    .await;
+    // Read, then lost: the resume keeps the steer (already read)
+    // and the round stays open when its turn ends with no report.
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: first.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "busy".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    pty.kill(&first.session).await.unwrap();
+    let new_id = Arc::new(std::sync::Mutex::new(String::new()));
+    eventually("a new generation", async || {
+        sup.tick().await.unwrap();
+        match sup
+            .task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .map(|g| g.id.clone())
+        {
+            Some(id) if id != first.id => {
+                *new_id.lock().unwrap() = id;
+                true
+            }
+            _ => false,
+        }
+    })
+    .await;
+    let new_id = new_id.lock().unwrap().clone();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.unwrap().cause,
+        quark_supervisor::Cause::Recover
+    );
+    // Wait for the recovery launch to finish (it removes the
+    // watch at the end) before the turn ends.
+    eventually("the recovery brief", async || {
+        received(&env, "t1", &new_id)
+            .iter()
+            .any(|l| l.contains("Your previous session ended"))
+    })
+    .await;
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: new_id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "turn_end".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    assert!(sup.task(&p, &t).unwrap().1.round_open());
+    let check = FleetCheck::new(sup.clone(), None);
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    let acts = check.check().await;
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Act::Nudge(_)), "{acts:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    let acts = check.check().await;
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Act::Wake { .. }), "{acts:?}");
+    eventually("parked stopped-mid", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .parked
+            .as_ref()
+            .is_some_and(|parked| parked.stopped_mid)
+    })
+    .await;
+    for _ in 0..3 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(sup.task(&p, &t).unwrap().1.current.unwrap().id, new_id);
 }

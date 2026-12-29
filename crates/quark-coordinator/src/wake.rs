@@ -62,6 +62,10 @@ pub enum Need {
     /// A finished OpenCode worker's session ran again in a server
     /// Quark did not start.
     OpencodeWoken,
+    /// A worker in review with a round open could not be started
+    /// again at its restart limit, so it was parked for the
+    /// coordinator to steer, relaunch or cancel.
+    RoundLimit,
     /// An occasion a Project's away policy routes to the coordinator
     /// although the default does not (progress, paused, stale, a rule that
     /// fired).
@@ -102,6 +106,7 @@ impl Need {
             Need::BaseClosed => "base closed",
             Need::MergeHeld => "merge held",
             Need::OpencodeWoken => "session woke again",
+            Need::RoundLimit => "round restart limit",
             Need::Policy => "policy",
         }
     }
@@ -344,6 +349,29 @@ pub fn judgment(e: &Event, away: &AwayState) -> Option<WakeItem> {
             format!("form_refused:{form_id}"),
         ));
     }
+    // `supervisor.round_limit_told`: a worker in review with a round
+    // open could not be started again at its restart limit; it was
+    // parked, and the coordinator decides what happens next.
+    if kind == "supervisor.round_limit_told" {
+        let reason = e
+            .payload
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("it could not be started again");
+        let generation = e
+            .payload
+            .get("generation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return Some(item(
+            Need::RoundLimit,
+            format!(
+                "{task_prefix}its worker could not be started again while a round was open: \
+                 {reason}, so it stays in review, parked. Steer it, relaunch it or cancel it."
+            ),
+            format!("round_limit:{generation}"),
+        ));
+    }
     // `supervisor.opencode_woken`: a finished worker's session ran
     // again in a server Quark did not start. Facts only; nothing was
     // stopped.
@@ -493,6 +521,28 @@ mod tests {
         assert!(m.summary.contains("ses_parent"));
         assert!(m.summary.contains("/w/wt-1"));
         assert!(m.summary.contains("Nothing was stopped"));
+    }
+
+    #[test]
+    fn a_review_round_restart_limit_wakes_the_coordinator() {
+        let away = AwayState::default();
+        let m = judgment(
+            &ev(
+                1,
+                Some("t1"),
+                "supervisor.round_limit_told",
+                json!({"generation": "g1", "reason": "its restart limit was reached while a round was open"}),
+            ),
+            &away,
+        )
+        .unwrap();
+        assert_eq!(m.need, Need::RoundLimit);
+        assert_eq!(m.key, "round_limit:g1");
+        assert!(m
+            .summary
+            .contains("could not be started again while a round was open"));
+        assert!(m.summary.contains("its restart limit was reached"));
+        assert!(m.summary.contains("stays in review, parked"));
     }
 
     #[test]

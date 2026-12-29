@@ -324,7 +324,10 @@ impl FleetCheck {
         let mut eligible = Vec::new();
         let mut over_limit = Vec::new();
         for q in self.supervisor.quiet_workers() {
-            if !q.stopped_mid {
+            // In a turn with `working` after a `done` (`round_open`):
+            // a background command may still be running, so the same
+            // background gate as a stopped-mid worker applies.
+            if !q.stopped_mid && !q.round_open {
                 eligible.push(q);
                 continue;
             }
@@ -417,7 +420,7 @@ impl FleetCheck {
                     };
                     if woken {
                         stalled(&quiet, "coordinator_woken");
-                        if quiet.stopped_mid {
+                        if quiet.stopped_mid || quiet.round_open {
                             // Parking waits for this: record the wake
                             // only now that it went through, so the
                             // supervisor parks only after it.
@@ -526,6 +529,7 @@ mod tests {
             generation: generation.into(),
             idle: Duration::from_secs(mins * 60),
             stopped_mid: false,
+            round_open: false,
             last_report: None,
         }
     }
