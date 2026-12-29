@@ -2,27 +2,26 @@
 //! chosen, devices sign in with a code. These spawn the binary on a
 //! temporary home and free ports only.
 
-use std::net::TcpListener;
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use serde_json::json;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// A quarkd started on port 0, with its stdout lines forwarded so the
+/// test learns the port quarkd actually bound. Taking a free port first
+/// and handing the number over races: another process can claim it in
+/// between, and the bind fails with "Address already in use".
+struct Spawned {
+    child: Child,
+    lines: Receiver<String>,
+    stderr: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
-fn spawn(home: &std::path::Path, args: &[&str]) -> std::process::Child {
-    spawn_at(home, free_port(), args)
-}
-
-fn spawn_at(home: &std::path::Path, port: u16, args: &[&str]) -> std::process::Child {
+fn spawn(home: &std::path::Path, args: &[&str]) -> Spawned {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_quarkd"));
     for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("QUARK")) {
         cmd.env_remove(k);
@@ -34,12 +33,76 @@ fn spawn_at(home: &std::path::Path, port: u16, args: &[&str]) -> std::process::C
         )
         .arg("--home")
         .arg(home)
-        .args(["--engine", "stub", "--listen", &format!("127.0.0.1:{port}")])
+        .args(["--engine", "stub", "--listen", "127.0.0.1:0"])
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
-    cmd.spawn().unwrap()
+    let mut child = cmd.spawn().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match out.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    if tx.send(line.clone()).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    let stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let err_sink = stderr.clone();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match err.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => err_sink.lock().unwrap().push(line.clone()),
+            }
+        }
+    });
+    Spawned {
+        child,
+        lines: rx,
+        stderr,
+    }
+}
+
+/// Waits for the log line `marker` and returns the port in its `addr=`.
+/// The line is logged only after the listener is bound.
+fn bound_port(spawned: &mut Spawned, marker: &str) -> u16 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "quarkd did not log {marker:?} in 90 s; stderr:\n{}",
+            spawned.stderr.lock().unwrap().join("")
+        );
+        if let Some(status) = spawned.child.try_wait().unwrap() {
+            panic!(
+                "quarkd exited with {status} before logging {marker:?}; stderr:\n{}",
+                spawned.stderr.lock().unwrap().join("")
+            );
+        }
+        match spawned.lines.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) if line.contains(marker) => {
+                let addr = line
+                    .split(|c: char| c.is_whitespace())
+                    .find_map(|field| field.strip_prefix("addr="))
+                    .unwrap_or_else(|| panic!("no addr= in log line: {line}"));
+                return addr.rsplit(':').next().unwrap().parse().unwrap();
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
 }
 
 async fn waits_for_health(port: u16) -> bool {
@@ -75,15 +138,20 @@ async fn start(extra: &[&str]) -> Running {
     let web = dir.path().join("web");
     std::fs::create_dir_all(&web).unwrap();
     std::fs::write(web.join("index.html"), "<html><head></head></html>").unwrap();
-    let (local, hosted) = (free_port(), free_port());
-    let at = format!("127.0.0.1:{hosted}");
-    let mut args = vec!["--hosted-listen", &at, "--web-dir", web.to_str().unwrap()];
+    let mut args = vec![
+        "--hosted-listen",
+        "127.0.0.1:0",
+        "--web-dir",
+        web.to_str().unwrap(),
+    ];
     args.extend(extra);
-    let child = spawn_at(&dir.path().join("quark"), local, &args);
+    let mut spawned = spawn(&dir.path().join("quark"), &args);
+    let local = bound_port(&mut spawned, "quarkd listening");
+    let hosted = bound_port(&mut spawned, "quarkd hosted listener ready");
     let r = Running {
-        child,
+        child: spawned.child,
         loopback: format!("http://127.0.0.1:{local}"),
-        hosted: format!("http://{at}"),
+        hosted: format!("http://127.0.0.1:{hosted}"),
         _dir: dir,
     };
     assert!(waits_for_health(local).await, "quarkd did not start");
@@ -317,18 +385,17 @@ async fn override_trust_gateway_and_oidc_start() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("quark");
-        let port = free_port();
-        let hosted = format!("127.0.0.1:{port}");
-        let mut args: Vec<&str> = vec!["--hosted-listen", &hosted];
+        let mut args: Vec<&str> = vec!["--hosted-listen", "127.0.0.1:0"];
         args.extend(extra.iter().map(String::as_str));
-        let mut child = spawn(&home, &args);
+        let mut spawned = spawn(&home, &args);
+        let port = bound_port(&mut spawned, "quarkd hosted listener ready");
         let ok = waits_for_health(port).await;
-        let _ = child.kill();
-        let out = child.wait_with_output().unwrap();
+        let _ = spawned.child.kill();
+        let _ = spawned.child.wait();
         assert!(
             ok,
             "did not start with {extra:?}\n{}",
-            String::from_utf8_lossy(&out.stderr)
+            spawned.stderr.lock().unwrap().join("")
         );
     }
 }

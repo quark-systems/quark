@@ -175,7 +175,9 @@ jobs:
           echo "bc059c6dbbcf6b11a741e92aed1d845d5b4a96f1d9c5e6f78c1aa2502669962d  $RUNNER_TEMP/treehouse.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/treehouse.tgz" -C "$RUNNER_TEMP" treehouse
           echo "TREEHOUSE_BIN=$RUNNER_TEMP/treehouse" >> "$GITHUB_ENV"
-      - run: cargo test --workspace
+      # --no-fail-fast: a red run still runs the remaining test targets, so
+      # one failure does not hide the others. A green run is unaffected.
+      - run: cargo test --workspace --no-fail-fast
       - name: Upgrade from the last release, and roll back
         env:
           GH_TOKEN: ${{ github.token }}
