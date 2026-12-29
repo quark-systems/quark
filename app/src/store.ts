@@ -2,7 +2,7 @@
 // `applyEvent`, a pure function, so replays after a reconnect are idempotent.
 import { useMemo, useSyncExternalStore } from "react";
 import {
-  Account, AccountQuotaChanged, api, ApiError, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, Capabilities, ConnectionKind, connectionKind, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, needsCode, NotAvailable, Notice, Preferences, Project, PullRequest,
+  Account, AccountQuotaChanged, api, ApiError, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, Capabilities, ConnectionKind, connectionId, connectionKind, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, needsCode, NotAvailable, Notice, Preferences, Project, PullRequest,
   COMMENT_THREAD_ANCHOR, ISSUE_DRAFT_ANCHOR, OutboxMessage, ReviewUpdated, setAuthExpiredHandler, setSavingHandler, setWorkspaceAsleepHandler, SideChat, socketTo, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, WorkspaceAsleepError,
 } from "./api";
 
@@ -480,14 +480,36 @@ export async function clearWorkers(pid: string, state: "done" | "failed" | "canc
   return { note: `${cleared} Kept ${r.kept.map((k) => `${k.title}: ${k.reason}`).join("; ")}.`, unlanded };
 }
 
+/**
+ * Panels that show a conversation or a transcript register their own load while they are on
+ * screen, so `start()` can bring them back after it resets the state (a restore, a switch of
+ * connection, a sign-in). The load is the panel's own, so its failures show in the panel, not
+ * as the app-wide error. `known` says whether the fresh snapshot still holds the id: a
+ * conversation of another connection, or a worker the new snapshot no longer lists, is not asked for.
+ */
+interface OpenLoad { connection: string; load: () => Promise<unknown>; known?: (s: AppState) => boolean }
+const openLoads = new Map<string, OpenLoad>();
+export function registerOpenLoad(key: string, load: () => Promise<unknown>, known?: (s: AppState) => boolean): () => void {
+  const entry: OpenLoad = { connection: connectionId(), load, known };
+  openLoads.set(key, entry);
+  return () => { if (openLoads.get(key) === entry) openLoads.delete(key); };
+}
+
+/** Whether a load that began under `epoch`/`conn` may still write: a reset since, or another connection, says no. */
+function staleLoad(epoch: number, conn: string): boolean {
+  return epoch !== resetEpoch || connectionId() !== conn;
+}
+
 /** Loads a coordinator's chat; later `coordinator.message` events append to it. */
 export async function loadChat(cid: string): Promise<"ok" | "unavailable"> {
+  const epoch = resetEpoch, conn = connectionId();
   try {
     const [msgs, outbox] = await Promise.all([
       api.chat(cid),
       // Daemons before the outbox don't serve it; the chat works without it.
       api.outbox(cid).catch(() => [] as OutboxMessage[]),
     ]);
+    if (staleLoad(epoch, conn)) return "ok";
     const merged = new Map((state.chat[cid] ?? []).map((m) => [m.id, m]));
     for (const m of msgs) merged.set(m.id, m);
     const sent = { ...state.outbox[cid] };
@@ -510,8 +532,10 @@ export function noteOutbox(m: OutboxMessage) {
 
 /** Loads a worker transcript; later `worker.transcript` events append to it. */
 export async function loadTranscript(taskId: string): Promise<"ok" | "unavailable"> {
+  const epoch = resetEpoch, conn = connectionId();
   try {
     const entries = await api.transcript(taskId);
+    if (staleLoad(epoch, conn)) return "ok";
     const merged = new Map((state.transcripts[taskId] ?? []).map((m) => [m.id, m]));
     for (const m of entries) merged.set(m.id, m);
     set({ transcripts: { ...state.transcripts, [taskId]: [...merged.values()] } });
@@ -527,6 +551,7 @@ export async function loadTranscript(taskId: string): Promise<"ok" | "unavailabl
  * whose transcript is read back rather than followed.
  */
 export async function loadFullTranscript(taskId: string): Promise<"ok" | "unavailable"> {
+  const epoch = resetEpoch, conn = connectionId();
   try {
     const all: TranscriptItem[] = [];
     for (let after = 0; ;) {
@@ -537,6 +562,7 @@ export async function loadFullTranscript(taskId: string): Promise<"ok" | "unavai
       if (next <= after) break;
       after = next;
     }
+    if (staleLoad(epoch, conn)) return "ok";
     const merged = new Map((state.transcripts[taskId] ?? []).map((m) => [m.id, m]));
     for (const m of all) merged.set(m.id, m);
     set({ transcripts: { ...state.transcripts, [taskId]: [...merged.values()] } });
@@ -744,6 +770,9 @@ let checking: WebSocket | null = null;
 let missedChecks = 0;
 let backoff = 250;
 let generation = 0;
+/** Raised only when start() resets the state. A load in flight across a sleep and wake (which
+ *  raise `generation` but reset nothing) is still right, so staleness must compare this, not `generation`. */
+let resetEpoch = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
 function clearReconnectTimer() {
@@ -995,6 +1024,7 @@ export async function resumeWorkspace(): Promise<void> {
 export async function start() {
   generation++;
   const gen = generation;
+  const conn = connectionId();
   clearReconnectTimer();
   backoff = 250;
   missedChecks = 0;
@@ -1002,6 +1032,7 @@ export async function start() {
   const prev = ws;
   ws = null;
   prev?.close();
+  resetEpoch++;
   state = { ...initialState, authEpoch: state.authEpoch + 1 };
   set({});
   backlog.clear();
@@ -1022,6 +1053,14 @@ export async function start() {
     if (gen !== generation || state.asleep || state.authExpired) return;
     set({ error: String((e as Error).message ?? e) });
   }
+  if (gen !== generation || state.asleep || state.authExpired) return;
+  // Bring back the conversations and transcripts on screen, for this connection only and
+  // only ids the fresh snapshot still knows. Each load is the panel's own, with a time
+  // limit, so one that hangs or fails does not keep the stream from connecting, and a
+  // late answer is dropped by the load itself. The registry, not the reset state, is the
+  // record, so a second start() before this one finished still finds them.
+  const toRun = [...openLoads.values()].filter((e) => e.connection === conn && (!e.known || e.known(state)));
+  await Promise.allSettled(toRun.map((e) => within(e.load(), STREAM_WAIT_MS, "Reloading an open panel")));
   if (gen !== generation || state.asleep || state.authExpired) return;
   connect(cursor);
 }

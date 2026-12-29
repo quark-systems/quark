@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AppState, applyEvent, checkStream, effectiveCapabilities, getState, handleEvent, initialState,
-  isPaused, NOTICES_KEPT, onOutput, resumeWorkspace, start, STREAM_CHECK_MS, STREAM_GRACE_MS, STREAM_WAIT_MS,
+  isPaused, loadChat, loadFullTranscript, loadTranscript, markAsleep, NOTICES_KEPT, onOutput, registerOpenLoad, resumeWorkspace, start, STREAM_CHECK_MS, STREAM_GRACE_MS, STREAM_WAIT_MS,
   taskOf,
 } from "./store";
-import { api, ASLEEP_HEADER, type DaemonEvent, type Health, SAVING_HEADER, type Task, WAKE_HEADER } from "./api";
+import { api, ASLEEP_HEADER, DEFAULT_DAEMON, type DaemonEvent, type Health, SAVING_HEADER, setDaemonUrl, type Task, WAKE_HEADER } from "./api";
 import { liveStatus } from "./shell/connectionStatus";
 
 const task = (over: Partial<Task> = {}): Task => ({
@@ -444,6 +444,229 @@ describe("capabilities, session pause, wake, and instance_id", () => {
     expect(getState().tasks).toEqual({});
     expect(getState().lastSeq).toBe(1);
     expect(FakeWebSocket.instances[FakeWebSocket.instances.length - 1].url).toMatch(/\/v1\/events\?cursor=1$/);
+  });
+
+  const entry = (id: number, text: string) => ({ id, role: "assistant", text, is_error: false, truncated: false, ts: null });
+  const projectStub = (restored: () => boolean, extra?: (path: string) => Response | Promise<Response> | undefined) => (path: string) => {
+    if (path === "/v1/health") return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: restored() ? 9 : 5, instance_id: "inst-1" });
+    if (path.startsWith("/v1/projects?include_archived=true")) return jsonResponse([{ id: "p1", name: "Proj 1", created_at: "t", updated_at: "t" }]);
+    if (path === "/v1/projects/p1/tasks") return jsonResponse([{ id: "t1", project_id: "p1", title: "Fix it", state: "running", created_at: "t", updated_at: "t" }]);
+    const r = extra?.(path);
+    if (r) return r;
+    return jsonResponse([]);
+  };
+
+  it("reloads an open chat when starting over after a restore, so an event past the cursor is not lost", async () => {
+    vi.useFakeTimers();
+    let restored = false;
+    stubDaemon(projectStub(() => restored, (path) =>
+      path === "/v1/coordinators/p1/messages?limit=1000"
+        ? jsonResponse(restored ? [entry(6, "before"), entry(10, "echo after-the-restore")] : [entry(6, "before")]) : undefined));
+    const unregister = registerOpenLoad("chat:p1", () => loadChat("p1"), (s) => "p1" in s.projects);
+    try {
+      await start();
+      await socketOpened();
+      FakeWebSocket.instances[0].emitOpen();
+      await loadChat("p1");
+      handleEvent(ev(12, "notice.posted", { project_id: "p1", kind: "now", text: "n12" }));
+      expect(getState().lastSeq).toBe(12);
+
+      // The Cluster goes back: the stream closes and its head is behind what was seen.
+      restored = true;
+      FakeWebSocket.instances[0].emitClose();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await socketOpened();
+
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      expect(FakeWebSocket.instances[1].url).toMatch(/\/v1\/events\?cursor=9$/);
+      expect(getState().chat["p1"].map((m) => m.text)).toContain("echo after-the-restore");
+      expect(getState().error).toBeNull();
+    } finally { unregister(); }
+  });
+
+  it("reloads an open transcript when starting over after a restore", async () => {
+    vi.useFakeTimers();
+    let restored = false;
+    stubDaemon(projectStub(() => restored, (path) =>
+      path === "/v1/tasks/t1/transcript?limit=1000"
+        ? jsonResponse(restored ? [entry(6, "before"), entry(10, "after the restore")] : [entry(6, "before")]) : undefined));
+    const unregister = registerOpenLoad("transcript:t1", () => loadTranscript("t1"), (s) => "t1" in s.tasks);
+    try {
+      await start();
+      await socketOpened();
+      FakeWebSocket.instances[0].emitOpen();
+      await loadTranscript("t1");
+      handleEvent(ev(12, "notice.posted", { project_id: "p1", kind: "now", text: "n12" }));
+      restored = true;
+      FakeWebSocket.instances[0].emitClose();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await socketOpened();
+      expect(FakeWebSocket.instances[1].url).toMatch(/\/v1\/events\?cursor=9$/);
+      expect(getState().transcripts["t1"].map((m) => m.text)).toContain("after the restore");
+    } finally { unregister(); }
+  });
+
+  it("reloads a cleared worker's whole transcript after a restore, though the snapshot lists no such task", async () => {
+    vi.useFakeTimers();
+    let restored = false;
+    stubDaemon((path) => {
+      if (path === "/v1/health") return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: restored ? 9 : 5, instance_id: "inst-1" });
+      if (path.startsWith("/v1/projects?include_archived=true")) return jsonResponse([{ id: "p1", name: "Proj 1", created_at: "t", updated_at: "t" }]);
+      if (path.startsWith("/v1/tasks/t9/transcript?after=0")) return jsonResponse(restored ? [entry(10, "after the restore")] : [entry(6, "before")]);
+      if (path.startsWith("/v1/tasks/t9/transcript?after=")) return jsonResponse([]);
+      return jsonResponse([]);
+    });
+    const unregister = registerOpenLoad("transcript:t9", () => loadFullTranscript("t9"), () => true);
+    try {
+      await start();
+      await socketOpened();
+      FakeWebSocket.instances[0].emitOpen();
+      await loadFullTranscript("t9");
+      handleEvent(ev(12, "notice.posted", { project_id: "p1", kind: "now", text: "n12" }));
+      restored = true;
+      FakeWebSocket.instances[0].emitClose();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await socketOpened();
+      expect(getState().transcripts["t9"].map((m) => m.text)).toContain("after the restore");
+    } finally { unregister(); }
+  });
+
+  it("asks for nothing of the old connection when start() runs for another one, and shows no error", async () => {
+    vi.useFakeTimers();
+    let messagesCalls = 0;
+    stubDaemon(projectStub(() => false, (path) => {
+      if (path === "/v1/coordinators/p1/messages?limit=1000") { messagesCalls++; return jsonResponse([entry(6, "before")]); }
+      return undefined;
+    }));
+    const unregister = registerOpenLoad("chat:p1", () => loadChat("p1"), (s) => "p1" in s.projects);
+    try {
+      await start();
+      await socketOpened();
+      FakeWebSocket.instances[0].emitOpen();
+      await loadChat("p1");
+      const before = messagesCalls;
+      expect(before).toBeGreaterThan(0);
+      setDaemonUrl("http://127.0.0.1:9999");
+      await start();
+      await socketOpened();
+      expect(messagesCalls).toBe(before);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      expect(getState().error).toBeNull();
+    } finally { unregister(); setDaemonUrl(DEFAULT_DAEMON); }
+  });
+
+  it("still brings the conversation back when health fails once after a restore and then answers", async () => {
+    vi.useFakeTimers();
+    let healthFails = false;
+    stubDaemon((path) => {
+      if (path === "/v1/health") {
+        if (healthFails) return jsonResponse({ error: { message: "down" } }, 503);
+        return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: 9, instance_id: "inst-1" });
+      }
+      if (path.startsWith("/v1/projects?include_archived=true")) return jsonResponse([{ id: "p1", name: "Proj 1", created_at: "t", updated_at: "t" }]);
+      if (path === "/v1/coordinators/p1/messages?limit=1000") return jsonResponse([entry(10, "echo after-the-restore")]);
+      return jsonResponse([]);
+    });
+    const unregister = registerOpenLoad("chat:p1", () => loadChat("p1"), (s) => "p1" in s.projects);
+    try {
+      await start();
+      await socketOpened();
+      FakeWebSocket.instances[0].emitOpen();
+      await loadChat("p1");
+      healthFails = true;
+      await start(); // resets, then health does not answer: nothing is remembered from the state
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      healthFails = false;
+      await start();
+      await socketOpened();
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      expect(getState().chat["p1"].map((m) => m.text)).toContain("echo after-the-restore");
+    } finally { unregister(); }
+  });
+
+  it("connects the stream even when a registered load never answers", async () => {
+    vi.useFakeTimers();
+    stubDaemon(projectStub(() => false));
+    let unregister: () => void = () => {};
+    try {
+      await start();
+      await socketOpened();
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      unregister = registerOpenLoad("chat:p1", () => new Promise<never>(() => {}), (s) => "p1" in s.projects);
+      const again = start();
+      await vi.advanceTimersByTimeAsync(STREAM_WAIT_MS);
+      await again;
+      await socketOpened();
+      expect(FakeWebSocket.instances).toHaveLength(2);
+    } finally { unregister(); }
+  });
+
+  it("does not ask for a panel that was closed", async () => {
+    vi.useFakeTimers();
+    let messagesCalls = 0;
+    stubDaemon(projectStub(() => false, (path) => {
+      if (path === "/v1/coordinators/p1/messages?limit=1000") { messagesCalls++; return jsonResponse([entry(6, "before")]); }
+      return undefined;
+    }));
+    const unregister = registerOpenLoad("chat:p1", () => loadChat("p1"), (s) => "p1" in s.projects);
+    unregister();
+    await start();
+    await socketOpened();
+    expect(messagesCalls).toBe(0);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
+  it("drops an answer from a load that began before another start()", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    let giveLate!: (r: Response) => void;
+    stubDaemon(projectStub(() => false, (path) => {
+      if (path === "/v1/coordinators/p1/messages?limit=1000") {
+        calls++;
+        if (calls === 1) return new Promise<Response>((r) => { giveLate = r; });
+        return jsonResponse([entry(6, "before")]);
+      }
+      return undefined;
+    }));
+    let unregister: () => void = () => {};
+    try {
+      await start();
+      await socketOpened();
+      FakeWebSocket.instances[0].emitOpen();
+      unregister = registerOpenLoad("chat:p1", () => loadChat("p1"), (s) => "p1" in s.projects);
+      const late = loadChat("p1"); // began under the first start()
+      await start(); // a second start() reloads the chat itself
+      await socketOpened();
+      expect(getState().chat["p1"].map((m) => m.text)).toEqual(["before"]);
+      giveLate(jsonResponse([entry(99, "late")]));
+      await late;
+      expect(getState().chat["p1"].map((m) => m.text)).toEqual(["before"]);
+    } finally { unregister(); }
+  });
+
+  it("writes a chat answer that was under way when the Cluster slept and woke without a restart", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    let giveLate!: (r: Response) => void;
+    stubDaemon(projectStub(() => false, (path) => {
+      if (path === "/v1/coordinators/p1/messages?limit=1000") {
+        calls++;
+        if (calls === 1) return new Promise<Response>((r) => { giveLate = r; });
+        return jsonResponse([entry(6, "before")]);
+      }
+      return undefined;
+    }));
+    await start();
+    await socketOpened();
+    FakeWebSocket.instances[0].emitOpen();
+    const late = loadChat("p1"); // under way when the Cluster goes to sleep
+    markAsleep();
+    await resumeWorkspace(); // wakes from lastSeq, without start(): nothing is reset
+    await socketOpened();
+    expect(getState().asleep).toBe(false);
+    giveLate(jsonResponse([entry(6, "before"), entry(10, "arrived while asleep")]));
+    await late;
+    expect(getState().chat["p1"].map((m) => m.text)).toContain("arrived while asleep");
   });
 
   describe("a stream that dies without a close event", () => {

@@ -8,7 +8,7 @@ import { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode, useCallbac
 import { api, ApiError, Decision, NotAvailable, Task, TaskChanges, TranscriptAvailability, TranscriptItem } from "../api";
 import { href } from "../nav";
 import { externalLink } from "../links";
-import { loadFullTranscript, loadTranscript, refreshTask, useStore, taskOf } from "../store";
+import { loadFullTranscript, loadTranscript, refreshTask, registerOpenLoad, useStore, taskOf } from "../store";
 import { attach, getTerm, resetTerm, setTyping, TermHandle } from "../terminal";
 import { ago, errText, isActive, stateMeta } from "../util";
 import { useSteering } from "../steering";
@@ -573,7 +573,10 @@ function TranscriptPanel({ task, cleared = false, onTerminal }: { task: Task; cl
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
-    (cleared ? loadFullTranscript : loadTranscript)(taskId).then(setStatus).catch((e) => { setStatus("error"); setErr(errText(e)); });
+    const load = () => (cleared ? loadFullTranscript : loadTranscript)(taskId).then(setStatus).catch((e) => { setStatus("error"); setErr(errText(e)); });
+    const unregister = registerOpenLoad(`transcript:${taskId}`, load, (s) => taskId in s.tasks || cleared);
+    void load();
+    return unregister;
   }, [taskId, cleared]);
 
   if (status === "unavailable") return <Unavailable what="The transcript" endpoint={`GET /v1/tasks/${taskId}/transcript`} />;
