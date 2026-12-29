@@ -4,7 +4,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { api, type HealthCheck, type SystemHealth } from "./api";
 import { href, type Route } from "./nav";
-import { useStore } from "./store";
+import { onNewSignin, signinEpochNow, useStore } from "./store";
 
 export const POLL_MS = 30_000;
 
@@ -55,20 +55,24 @@ const listeners = new Set<() => void>();
 let timer: ReturnType<typeof setInterval> | null = null;
 let inflight = false;
 
+onNewSignin(() => { snap = { health: null, fresh: [], error: null }; inflight = false; listeners.forEach((l) => l()); });
+
 function emit(next: Snapshot) { snap = next; listeners.forEach((l) => l()); }
 
 /** Read it now; `fresh` runs this machine's setup checks again too. */
 export async function refreshSystemHealth(fresh = false): Promise<void> {
   if (inflight && !fresh) return;
   inflight = true;
+  const epoch = signinEpochNow();
+  const current = () => signinEpochNow() === epoch;
   try {
     const h = await api.systemHealth({ fresh });
-    emit({ health: h, fresh: newTrouble(snap.health, h), error: null });
+    if (current()) emit({ health: h, fresh: newTrouble(snap.health, h), error: null });
   } catch (e) {
     // An older quarkd has no such route, or the connection dropped: the status bar says so already.
-    emit({ ...snap, error: String((e as Error)?.message ?? e) });
+    if (current()) emit({ ...snap, error: String((e as Error)?.message ?? e) });
   } finally {
-    inflight = false;
+    if (current()) inflight = false;
   }
 }
 

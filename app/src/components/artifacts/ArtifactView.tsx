@@ -2,7 +2,7 @@
 // content shown by kind, and its versions. It opens beside the coordinator as a project panel tab,
 // or at full width from the Library (Expand).
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { api, artifactContentUrl, daemonFetch, pageUrl, type Artifact, type ArtifactVersion } from "../../api";
+import { api, artifactContentUrl, currentSignin, daemonFetch, pageUrl, signinMovedSince, type Artifact, type ArtifactVersion } from "../../api";
 import { href } from "../../nav";
 import { loadArtifactComments, putArtifact, useStore } from "../../store";
 import { ago, errText } from "../../util";
@@ -256,11 +256,14 @@ function useFetched(url: string | null, as: "text" | "blob", type?: string): { v
     setState((s) => (as === "text" && url ? { value: s.value, error: null } : { value: null, error: null }));
     if (!url) return;
     let live = true, made: string | null = null;
+    const askedSignin = currentSignin();
     daemonFetch(url).then(async (r) => {
+      if (signinMovedSince(askedSignin)) return;
       if (!r.ok) throw new Error(`Could not read it (${r.status}).`);
       const v = as === "text" ? await r.text() : (made = URL.createObjectURL(new Blob([await r.blob()], type ? { type } : {})));
+      if (signinMovedSince(askedSignin)) return;
       if (live) setState({ value: v, error: null });
-    }).catch((e) => { if (live) setState({ value: null, error: errText(e) }); });
+    }).catch((e) => { if (live && !signinMovedSince(askedSignin)) setState({ value: null, error: errText(e) }); });
     return () => { live = false; if (made) URL.revokeObjectURL(made); };
   }, [url, as, type]);
   return state;

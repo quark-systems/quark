@@ -5,7 +5,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Account, api, DeliveryPolicy, DispatchPreset, HarnessInfo, NotAvailable, ValidationIssue } from "../api";
 import { poolsFor } from "../accounts";
 import { href } from "../nav";
-import { addProject, useCapabilities } from "../store";
+import { addProject, onNewSignin, useCapabilities } from "../store";
 import { PickedRepo, RepoPicker, repoName } from "../components/RepoPicker";
 import { Button, ButtonLink, ControlRow, Disclosure, Field, FolderPicker, Form, FormActions, FormError, OptionCards, Select, TextArea, TextInput } from "../ui";
 import { errText } from "../util";
@@ -37,6 +37,7 @@ export function agentReady(h: HarnessInfo, accounts: Account[]): boolean {
 }
 
 let seeded: PickedRepo[] = [];
+onNewSignin(() => { seeded = []; });
 /** Opens New project with these repositories already chosen (the Cluster welcome's Next). */
 export function seedNewProject(repos: PickedRepo[]) { seeded = repos; }
 function takeSeed(): PickedRepo[] { const s = seeded; seeded = []; return s; }

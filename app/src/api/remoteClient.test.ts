@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, connectionId, ConnectionMovedError, type DataPlaneToken, daemonFetch, daemonUrl, DEFAULT_DAEMON, localDaemonUrl, needsCode, req, setAuthExpiredHandler, setDaemonUrl, setDeviceTokenSource, setRemoteConnection, setTokenSource, socketTo } from "./client";
+import { ApiError, beginSignin, connectionId, ConnectionMovedError, daemonFetch, daemonUrl, DEFAULT_DAEMON, deviceToken, forgetDeviceToken, localDaemonUrl, localReq, needsCode, req, SAVING_HEADER, setAuthExpiredHandler, setDaemonUrl, setDeviceTokenSource, setRemoteConnection, setTokenSource, SigninMovedError, socketTo, type DataPlaneToken } from "./client";
 
 const conn = { control: "https://cp.example.com", dataPlane: "dp_1", name: "pilot" };
 
@@ -147,6 +147,95 @@ describe("remote data plane requests", () => {
   });
 });
 
+describe("requests belong to the sign-in they were made under", () => {
+  const saving = () => new Response("{}", { status: 503, headers: { [SAVING_HEADER]: "1" } });
+
+  it("does not send typed keys held by a saving snapshot under a new sign-in", async () => {
+    const f = vi.fn(async () => saving());
+    vi.stubGlobal("fetch", f);
+    const held = daemonFetch(daemonUrl() + "/v1/terminals/t1/input", { method: "POST" }).catch((x) => x);
+    await vi.waitFor(() => expect(f).toHaveBeenCalledTimes(1));
+    beginSignin();
+    await new Promise((r) => setTimeout(r, 1100));
+    expect(await held).toBeInstanceOf(SigninMovedError);
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not send a write held by a saving snapshot under a new sign-in", async () => {
+    const f = vi.fn(async () => saving());
+    vi.stubGlobal("fetch", f);
+    const held = req("POST", "/v1/pull-requests/pr1:merge").catch((x) => x);
+    await vi.waitFor(() => expect(f).toHaveBeenCalledTimes(1));
+    beginSignin();
+    await new Promise((r) => setTimeout(r, 1100));
+    expect(await held).toBeInstanceOf(SigninMovedError);
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends a write held by a saving snapshot when the sign-in is the same one", async () => {
+    let n = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => (++n === 1 ? saving() : new Response("{}", { status: 200, headers: { "content-type": "application/json" } }))));
+    const held = req("POST", "/v1/pull-requests/pr1:merge");
+    await new Promise((r) => setTimeout(r, 1200));
+    await expect(held).resolves.toEqual({});
+  });
+
+  it("does not retry a write refused with 401 once the sign-in has changed", async () => {
+    setTokenSource(async (_c, fresh) => ({ token: fresh ? "t-new" : "t-old", address: "https://dp.example.com", role: null, expires_in: 900 }));
+    setRemoteConnection(conn, "https://dp.example.com");
+    let giveFresh!: (t: DataPlaneToken) => void;
+    setTokenSource((_c, fresh) => fresh
+      ? new Promise<DataPlaneToken>((give) => { giveFresh = give; })
+      : Promise.resolve({ token: "t-old", address: "https://dp.example.com", role: null, expires_in: 900 }));
+    const f = vi.fn(async () => new Response("{}", { status: 401 }));
+    vi.stubGlobal("fetch", f);
+    const held = daemonFetch(daemonUrl() + "/v1/pull-requests/pr1:merge", { method: "POST" }).catch((x) => x);
+    await vi.waitFor(() => expect(f).toHaveBeenCalledTimes(1));
+    beginSignin();
+    giveFresh({ token: "t-new", address: "https://dp.example.com", role: null, expires_in: 900 });
+    expect(await held).toBeInstanceOf(SigninMovedError);
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not mark the new sign-in as ended for a late 401", async () => {
+    let expired = 0;
+    setAuthExpiredHandler(() => { expired++; });
+    let answer!: (r: Response) => void;
+    const f = vi.fn(() => new Promise<Response>((r) => { answer = r; }));
+    vi.stubGlobal("fetch", f);
+    const held = req("GET", "/v1/projects").catch((x) => x);
+    await vi.waitFor(() => expect(f).toHaveBeenCalledTimes(1));
+    beginSignin();
+    answer(new Response(JSON.stringify({ error: { code: "device_signed_out" } }), { status: 401, headers: { "content-type": "application/json" } }));
+    expect(await held).toBeInstanceOf(SigninMovedError);
+    expect(expired).toBe(0);
+  });
+
+  it("does not act on a token refusal that arrives after the sign-in changed", async () => {
+    let expired = 0;
+    setAuthExpiredHandler(() => { expired++; });
+    let refuse!: (e: unknown) => void;
+    setTokenSource(() => new Promise((_g, r) => { refuse = r; }));
+    setRemoteConnection(conn, "https://dp.example.com");
+    const held = daemonFetch(daemonUrl() + "/v1/health").catch((x) => x);
+    beginSignin();
+    refuse("not signed in");
+    expect(await held).toBeInstanceOf(SigninMovedError);
+    expect(expired).toBe(0);
+  });
+
+  it("lets a request to this computer go on while a remote connection is shown", async () => {
+    setTokenSource(async () => ({ token: "t", address: "https://dp.example.com", role: null, expires_in: 900 }));
+    setRemoteConnection(conn, "https://dp.example.com");
+    let answer!: (r: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((r) => { answer = r; })));
+    const held = localReq("GET", "/v1/update");
+    beginSignin();
+    answer(new Response(JSON.stringify({ state: "idle" }), { status: 200, headers: { "content-type": "application/json" } }));
+    await expect(held).resolves.toEqual({ state: "idle" });
+  });
+});
+
 describe("a Quark at its own address", () => {
   const at = "https://box.tail1.ts.net";
   const refusal = (code: string) => new Response(JSON.stringify({ error: { code, message: "no" } }), { status: 401 });
@@ -183,6 +272,21 @@ describe("a Quark at its own address", () => {
     kept = "qkd_b";
     await req("GET", "/v1/projects");
     expect(codes).toHaveLength(1);
+  });
+
+  it("does not keep a token read that began before the address was forgotten", async () => {
+    setDaemonUrl(at);
+    let give!: (t: string | null) => void;
+    let calls = 0;
+    setDeviceTokenSource(() => { calls++; return calls === 1 ? new Promise<string | null>((r) => { give = r; }) : Promise.resolve("qkd_fresh"); });
+    const held = deviceToken(at);
+    await vi.waitFor(() => expect(give).toBeDefined());
+    forgetDeviceToken(at);
+    give("qkd_stale");
+    expect(await held).toBe("qkd_stale");
+    // The stale answer was not kept: the next read asks the source again.
+    expect(await deviceToken(at)).toBe("qkd_fresh");
+    expect(calls).toBe(2);
   });
 
   it("never sends one to this computer's own quarkd", async () => {

@@ -5,13 +5,14 @@ import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore }
 import { api, NotAvailable, Terminal } from "../api";
 import { TerminalFailed } from "../components/TerminalFailed";
 import { useRoute } from "../nav";
-import { isPaused, useStore, taskOf } from "../store";
+import { isPaused, onNewSignin, useStore, taskOf } from "../store";
 import { mountTerminal, resetTerm, TermHandle, TermStatus } from "../terminal";
 import { Button, Icon, IconButton } from "../ui";
 import { errText } from "../util";
 
 let drawerOpen = false;
 const drawerListeners = new Set<() => void>();
+onNewSignin(() => setDrawerOpen(false));
 
 function setDrawerOpen(next: boolean) {
   if (drawerOpen === next) return;

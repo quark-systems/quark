@@ -2,6 +2,7 @@
 // Read from the task's changes endpoint, cached per task and refetched only when the task updates.
 import { useEffect, useState } from "react";
 import { api, Task, TaskChanges, TaskState } from "../../api";
+import { onNewSignin } from "../../store";
 
 export interface DiffStat { files: number; adds: number; dels: number }
 
@@ -15,6 +16,8 @@ export function statOf(c: TaskChanges): DiffStat {
 }
 
 const cache = new Map<string, { key: string; stat: Promise<DiffStat | null> }>();
+
+onNewSignin(() => cache.clear());
 
 function load(task: Task): Promise<DiffStat | null> {
   const key = task.state + ":" + task.updated_at;

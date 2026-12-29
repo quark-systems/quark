@@ -238,6 +238,25 @@ export class ConnectionMovedError extends Error {
   }
 }
 
+/**
+ * Requests belong to the sign-in they were made under. `start()` raises this
+ * counter when a new sign-in begins here, before anything is asked again, so a
+ * request that was waiting (held by a saving snapshot, or waiting on a token)
+ * can tell its answer came back under a different sign-in and stop quietly.
+ */
+let clientSignin = 0;
+export function beginSignin() { clientSignin++; }
+export function currentSignin() { return clientSignin; }
+export function signinMovedSince(since: number) { return clientSignin !== since; }
+
+/** Thrown to a call whose sign-in changed while it waited; it says nothing about the new one. */
+export class SigninMovedError extends Error {
+  constructor() {
+    super("The sign-in changed");
+    this.name = "SigninMovedError";
+  }
+}
+
 type ConnectionListener = (prev: string, next: string) => void;
 const connectionListeners = new Set<ConnectionListener>();
 /** Called after the window moves to another connection, with the old and new ids. */
@@ -292,10 +311,12 @@ export async function remoteToken(fresh = false): Promise<string | null> {
   // A token or a refusal that arrives after the window switched belongs to the connection it
   // left: acting on it would pull the new one to the old address, or mark it signed out.
   const asked = connectionId();
+  const askedSignin = currentSignin();
   let t: DataPlaneToken;
   try {
     t = await tokenSource(remote, fresh);
   } catch (e) {
+    if (signinMovedSince(askedSignin)) throw new SigninMovedError();
     if (connectionId() !== asked) throw new ConnectionMovedError();
     // Quark Cloud refused the sign-in (revoked or expired refresh token): the connection's
     // credential is gone, not the app's. Anything else (Quark Cloud unreachable) is passed on.
@@ -303,6 +324,7 @@ export async function remoteToken(fresh = false): Promise<string | null> {
     if (SIGNED_OUT.test(msg)) throw signedOut(msg);
     throw e;
   }
+  if (signinMovedSince(askedSignin)) throw new SigninMovedError();
   if (connectionId() !== asked) throw new ConnectionMovedError();
   if (t.address && t.address.replace(/\/$/, "") !== daemon) setDaemonUrl(t.address);
   return t.token;
@@ -316,19 +338,24 @@ type DeviceTokenSource = (address: string) => Promise<string | null>;
 let deviceTokenSource: DeviceTokenSource | null = null;
 const deviceTokens = new Map<string, string | null>();
 /** Where sign-ins with a code are kept (the desktop shell's `pairing_token`; tests pass their own). */
-export function setDeviceTokenSource(f: DeviceTokenSource | null) { deviceTokenSource = f; deviceTokens.clear(); }
+export function setDeviceTokenSource(f: DeviceTokenSource | null) { deviceTokenSource = f; deviceTokens.clear(); deviceTokenGens.clear(); }
 
+/** A read's generation per address: an answer from before a forget or a source change is not kept. */
+const deviceTokenGens = new Map<string, number>();
 /** This computer's token for the Quark at `address`, or null when it hasn't signed in there. */
 export async function deviceToken(address: string, fresh = false): Promise<string | null> {
   if (!deviceTokenSource || address === DEFAULT_DAEMON || isHostedPage()) return null;
   const known = deviceTokens.get(address);
   if (known !== undefined && !fresh) return known;
-  const t = (await deviceTokenSource(address)) || null;
-  deviceTokens.set(address, t);
+  const gen = (deviceTokenGens.get(address) ?? 0) + 1;
+  deviceTokenGens.set(address, gen);
+  const source = deviceTokenSource;
+  const t = (await source(address)) || null;
+  if (deviceTokenGens.get(address) === gen && deviceTokenSource === source) deviceTokens.set(address, t);
   return t;
 }
 /** Forgets what was read of `address`'s sign-in, after it began or ended. */
-export function forgetDeviceToken(address: string) { deviceTokens.delete(address); }
+export function forgetDeviceToken(address: string) { deviceTokens.delete(address); deviceTokenGens.set(address, (deviceTokenGens.get(address) ?? 0) + 1); }
 
 /**
  * `fetch` for the daemon's own URLs: carries the data plane's token when remote, or this
@@ -340,15 +367,20 @@ export function forgetDeviceToken(address: string) { deviceTokens.delete(address
 export async function daemonFetch(url: string, init: RequestInit = {}): Promise<Response> {
   // The token goes only to the data plane itself, never to another host.
   const asked = connectionId();
+  const askedSignin = currentSignin();
   const own = url === daemon || url.startsWith(daemon + "/");
   const at = daemon;
+  const moved = () => own && signinMovedSince(askedSignin);
+  const guard = () => { if (moved()) throw new SigninMovedError(); };
   let sent: string | null = null;
   const send = async (fresh: boolean) => {
     const token = !own ? null : remote ? await remoteToken(fresh) : await deviceToken(at);
+    guard();
     sent = token;
     const headers = new Headers(init.headers);
     if (token) headers.set("authorization", `Bearer ${token}`);
     const r = await fetch(url, { ...init, headers });
+    guard();
     if (token) noteSocketAuth(url, r);
     return r;
   };
@@ -360,10 +392,12 @@ export async function daemonFetch(url: string, init: RequestInit = {}): Promise<
       if (remote || (await deviceToken(at, true)) !== sent) r = await send(true);
     }
     if (r.status !== 503 || r.headers.get(SAVING_HEADER) !== "1" || connectionId() !== asked) return r;
+    guard();
     onSaving?.();
     if (url === daemonUrl() + "/v1/health" || Date.now() >= until) return r;
     await new Promise((done) => setTimeout(done, SAVING_EVERY_MS));
     if (init.signal?.aborted || connectionId() !== asked) return r;
+    guard();
   }
 }
 
@@ -449,6 +483,11 @@ async function reqAt<T>(
   options?: ReqOptions,
 ): Promise<T> {
   const asked = connectionId();
+  const askedSignin = currentSignin();
+  // Only requests to the shown daemon belong to its sign-in; a request to this
+  // computer while a remote connection is shown is not made under that sign-in.
+  const own = base === daemonUrl();
+  const guard = () => { if (own && signinMovedSince(askedSignin)) throw new SigninMovedError(); };
   const raw = body instanceof Blob;
   const r = await daemonFetch(base + path, {
     method,
@@ -460,6 +499,7 @@ async function reqAt<T>(
     },
     body: raw ? body : body !== undefined ? JSON.stringify(body) : undefined,
   });
+  guard();
   if (!options?.quiet) actionObserver?.(method, path, r.ok);
   const here = connectionId() === asked;
   if (r.status === 401 && here) {
@@ -475,6 +515,7 @@ async function reqAt<T>(
   if (r.status === 404 || r.status === 405 || r.status === 501) {
     // A 404 with a daemon error body naming a missing entity is a real "not found", not a missing route.
     const err = await r.json().catch(() => null);
+    guard();
     if (r.status === 501 && options?.keep501Code) {
       throw new ApiError(501, typeof err?.error?.code === "string" ? err.error.code : null,
         typeof err?.error?.message === "string" ? err.error.message : `Request failed (501)`);
@@ -486,6 +527,7 @@ async function reqAt<T>(
   }
   if (!r.ok) {
     const text = await r.text().catch(() => "");
+    guard();
     let code: string | null = null, message = text || r.statusText;
     try {
       const j = JSON.parse(text);
@@ -496,12 +538,13 @@ async function reqAt<T>(
   }
   if (r.status === 202 && accepted) {
     const text = await r.text().catch(() => "");
+    guard();
     try { return (text ? JSON.parse(text) : undefined) as T; } catch { return undefined as T; }
   }
   if (r.status === 202 || r.status === 204) return undefined as T;
   const ct = r.headers.get("content-type") ?? "";
-  if (ct.includes("json")) return (await r.json()) as T;
-  return (await r.text()) as unknown as T;
+  if (ct.includes("json")) { const v = await r.json(); guard(); return v as T; }
+  const text = await r.text(); guard(); return text as unknown as T;
 }
 
 const te = new TextEncoder();

@@ -4,7 +4,7 @@
 import React, { useEffect } from "react";
 import { canOpenWindows, checkConnection, type Connection, openInNewWindow, switchTo } from "../connections";
 import { go, parseRoute } from "../nav";
-import { start } from "../store";
+import { onNewSignin, start } from "../store";
 import { errText } from "../util";
 import { Fit, Icon, Kbd, Menu, type IconName, type MenuGroup } from "../ui";
 import { type ShownConnection, statusLine, useConnections } from "./connectionStatus";
@@ -72,6 +72,7 @@ function Line({ c, status }: Pick<ShownConnection, "c" | "status">) {
 /** How long a connection's last check stands before opening the menu asks again. */
 const FRESH_MS = 30_000;
 const checked = new Map<string, number>();
+onNewSignin(() => checked.clear());
 
 /** Asks the connections this window isn't showing how they are, so the menu doesn't say what was true yesterday. */
 function refresh(list: ShownConnection[]) {

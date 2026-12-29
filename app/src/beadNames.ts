@@ -3,7 +3,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { api } from "./api";
 import type { BeadNames } from "./beadRefs";
-import { loadBeads, useStore } from "./store";
+import { loadBeads, onNewSignin, signinEpochNow, useStore } from "./store";
 
 const names = new Map<string, BeadNames>();
 /** The `beads.changed` count each Project's titles were last fetched at. */
@@ -15,17 +15,22 @@ const EMPTY: BeadNames = {};
 
 function subscribe(l: () => void) { listeners.add(l); return () => { listeners.delete(l); }; }
 
+onNewSignin(() => { names.clear(); fetchedAt.clear(); asked.clear(); for (const l of listeners) l(); });
+
 function fetchNames(pid: string, activity: number) {
   if (fetchedAt.get(pid) === activity) return;
   fetchedAt.set(pid, activity);
+  const epoch = signinEpochNow();
   api.issues(pid, "all").then((list) => {
+    if (signinEpochNow() !== epoch) return; // an answer for the last sign-in
     names.set(pid, Object.fromEntries(list.map((i) => [i.id, { id: i.id, title: i.title, status: i.status, issue_type: i.issue_type }])));
     for (const l of listeners) l();
-  }).catch(() => { fetchedAt.delete(pid); });
+  }).catch(() => { if (signinEpochNow() === epoch) fetchedAt.delete(pid); });
 }
 
 /** Records titles a screen already fetched (the Issues tab), so others need not fetch them again. */
-export function rememberBeadNames(pid: string, list: { id: string; title: string; status?: string; issue_type?: string }[]) {
+export function rememberBeadNames(pid: string, list: { id: string; title: string; status?: string; issue_type?: string }[], epoch = signinEpochNow()) {
+  if (signinEpochNow() !== epoch) return;
   names.set(pid, Object.fromEntries(list.map((i) => [i.id, { id: i.id, title: i.title, status: i.status, issue_type: i.issue_type }])));
   for (const l of listeners) l();
 }

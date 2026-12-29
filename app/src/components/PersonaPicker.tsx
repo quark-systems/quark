@@ -4,6 +4,7 @@ import { api, NotAvailable, PersonaList } from "../api";
 import { errText } from "../util";
 import { Select } from "../ui";
 import { personaChanged, useProjectPersona } from "../persona";
+import { signinEpochNow } from "../store";
 
 const DEFAULT = "";
 
@@ -23,7 +24,8 @@ export function PersonaPicker({ projectId }: { projectId: string }) {
   const defaultName = list.packs.find((p) => p.id === list.default)?.name ?? list.default;
   const pick = async (value: string) => {
     setBusy(true); setErr(null);
-    try { personaChanged(await api.setProjectPersona(projectId, value === DEFAULT ? null : value)); }
+    const epoch = signinEpochNow();
+    try { personaChanged(await api.setProjectPersona(projectId, value === DEFAULT ? null : value), epoch); }
     catch (e) { setErr(errText(e)); }
     finally { setBusy(false); }
   };

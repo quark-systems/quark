@@ -5,7 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import { externalLink } from "../../links";
 import { ImagePreview, PreviewImage } from "../../ui";
 import { DiffFile, imageSides } from "./model";
-import { daemonFetch } from "../../api";
+import { currentSignin, daemonFetch, signinMovedSince } from "../../api";
 
 /** Where each version of a file is served, and where to open one that is too large to show. */
 export interface FileSource {
@@ -54,18 +54,23 @@ function Side({ label, path, side, source, onLoaded, onOpen }: {
     let objectUrl: string | null = null;
     setImg({ state: "loading" });
     (async () => {
+      const askedSignin = currentSignin();
       try {
         const res = await daemonFetch(url);
+        if (signinMovedSince(askedSignin)) return;
         if (!res.ok) {
           const body = await res.json().catch(() => null);
+          if (signinMovedSince(askedSignin)) return;
           const message = body?.error?.message ?? `The daemon answered ${res.status}`;
           if (live) setImg(res.status === 413 ? { state: "too_large", message } : { state: "error", message });
           return;
         }
         const blob = await res.blob();
+        if (signinMovedSince(askedSignin)) return;
         objectUrl = URL.createObjectURL(blob);
         if (live) setImg({ state: "ok", src: objectUrl, size: blob.size });
       } catch (e) {
+        if (signinMovedSince(askedSignin)) return;
         if (live) setImg({ state: "error", message: String(e) });
       }
     })();

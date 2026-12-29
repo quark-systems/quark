@@ -5,7 +5,7 @@ import React, { useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { Dialog as RDialog } from "radix-ui";
 import { api, type SideChatAnchor } from "../api";
 import { useDraft } from "../drafts";
-import { putSideChat } from "../store";
+import { onNewSignin, putSideChat } from "../store";
 import { errText } from "../util";
 import { useLabels } from "../persona";
 import { Composer } from "../components/Composer";
@@ -18,8 +18,10 @@ import { useAskContext } from "./askContext";
 type Shown = { chat?: { project: string; id: string } } | null;
 let shown: Shown = null;
 const listeners = new Set<() => void>();
+onNewSignin(() => show(null));
 function show(s: Shown) { shown = s; for (const l of listeners) l(); }
 
+export const isQuickAskOpen = () => shown !== null;
 export const closeQuickAsk = () => { if (shown) show(null); };
 export const toggleQuickAsk = () => show(shown ? null : {});
 

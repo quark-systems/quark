@@ -11,8 +11,8 @@
 // A Project's plain shell (the terminal drawer) is different: its output is never in the event
 // log. It opens its own WebSocket (`/v1/shells/{id}/stream`), which starts with a repaint, then
 // carries output one way and keys and sizes the other.
-import { api, ApiError, b64ToBytes, NotAvailable, ShellFrame, shellStreamPath, socketTo, Terminal, TerminalOutput, utf8ToB64 } from "./api";
-import { getState, onOutput } from "./store";
+import { api, ApiError, b64ToBytes, NotAvailable, ShellFrame, shellStreamPath, SigninMovedError, socketTo, Terminal, TerminalOutput, utf8ToB64 } from "./api";
+import { getState, onNewSignin, onOutput } from "./store";
 import { loadPart } from "./parts";
 import { keepScrollback } from "./term/repaint";
 import { AdapterOptions, TermAdapter, TERM_FONT, withSpinnerFont } from "./term/types";
@@ -273,6 +273,7 @@ async function open(h: TermHandle) {
 
 /** Keys that did not reach the agent say so on the terminal, instead of looking taken. */
 function inputFailed(h: TermHandle, e: unknown) {
+  if (e instanceof SigninMovedError) return; // belonged to a previous sign-in
   console.warn("terminal input failed", e);
   if (e instanceof ApiError && e.status === 404) {
     // The terminal is gone: leave Take over, so further keys are not swallowed
@@ -288,6 +289,15 @@ function whenAttached(el: HTMLElement): Promise<void> {
     const t = setInterval(() => { if (el.isConnected) { clearInterval(t); resolve(); } }, 30);
   });
 }
+
+// A new sign-in drops every live terminal on this side, so a remounted view opens
+// afresh instead of getting the last sign-in's terminal back from getTerm. A shell
+// keeps running where it runs: ending it here would stop work for the next sign-in
+// on this window, and a switch of connection would send the end to the new one.
+onNewSignin(() => {
+  for (const id of [...terms.keys()]) resetTerm(id);
+  api.clearInputQueues();
+});
 
 /** Drops a terminal so the next view opens it afresh (e.g. after an error). */
 export function resetTerm(id: string) {

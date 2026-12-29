@@ -106,9 +106,13 @@ function AuditLogKeyed() {
   return <AuditLogRoute key={`${conn}#${epoch}`} />;
 }
 
-/** Renders the current route's screen. */
+/** Renders the current route's screen. A new sign-in (or a connection move) remounts it, so
+ *  each sign-in starts from a fresh screen; a same-sign-in start (a wake, a restore, a retry)
+ *  leaves it in place. */
 export function RouteView() {
   const route = useRoute();
+  const conn = useSyncExternalStore(onConnectionChange, connectionId, () => "local");
+  const epoch = useStore((s) => s.signinEpoch);
   const render = SCREENS[route.name] as (r: Route) => React.ReactNode;
-  return <>{render(route)}</>;
+  return <React.Fragment key={`${conn}#${epoch}`}>{render(route)}</React.Fragment>;
 }
