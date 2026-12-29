@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { accountableWords, actionWords, actorWords, countWords, entryWhatWords, isConfirmed, isValidRetention, listPersonDisplay, personDisplay, personLine, proofLine, prunedNote, retentionCutoff, retentionShort, retentionWords, resultWords, targetKindWords, targetWords } from "./auditWords";
+import { accountableWords, actionWords, actorWords, countWords, entryWhatWords, isConfirmed, isValidRetention, listPersonDisplay, missingEntryNotes, personDisplay, personLine, proofLine, prunedNote, retentionCutoff, retentionShort, retentionWords, resultWords, targetKindWords, targetWords } from "./auditWords";
 import { auditSearchBody } from "./api/audit";
 
 const person = (over: object = {}) => ({ issuer: "iss", subject: "sub", name: "Ada Lovelace", email: "ada@example.test", proof: "oidc", proven: true, ...over });
@@ -114,6 +114,93 @@ describe("retention", () => {
     const n = prunedNote({ max_deleted_seq: 10, latest_deleted_ts: "2026-01-01T00:00:00Z", total_deleted: 10, pruned_at: "2026-01-02T00:00:00Z" });
     expect(n).toContain("deleted by age");
     expect(n).toContain("10 in all");
+  });
+});
+
+describe("missing entry notes", () => {
+  const pruned = (max_deleted_seq: number) => ({ max_deleted_seq, latest_deleted_ts: "2026-01-01T00:00:00Z", total_deleted: max_deleted_seq, pruned_at: "2026-01-02T00:00:00Z" });
+  const seqs = (...ss: number[]) => ss.map((seq) => ({ seq }));
+  it("no hole, no note", () => {
+    expect(missingEntryNotes(seqs(49, 48, 47), pruned(40), false)).toEqual([]);
+    expect(missingEntryNotes(seqs(47, 48, 49), pruned(40), false)).toEqual([]);
+    expect(missingEntryNotes(seqs(49), pruned(40), false)).toEqual([]);
+    expect(missingEntryNotes([], pruned(40), false)).toEqual([]);
+  });
+  it("one missing, singular", () => {
+    expect(missingEntryNotes(seqs(49, 47, 46), pruned(40), false))
+      .toEqual([{ index: 0, count: 1, text: "1 entry is missing here. It was not deleted by age." }]);
+  });
+  it("several missing, plural, in either order", () => {
+    expect(missingEntryNotes(seqs(49, 45), pruned(40), false)[0].count).toBe(3);
+    expect(missingEntryNotes(seqs(45, 49), pruned(40), false)[0].text)
+      .toBe("3 entries are missing here. They were not deleted by age.");
+    expect(missingEntryNotes(seqs(49, 47, 44), pruned(40), false).map((n) => n.index)).toEqual([0, 1]);
+  });
+  it("a hole partly below max_deleted_seq counts only numbers above it", () => {
+    // 41..44 below/at 44 are age deletions; 45, 46 above are not.
+    expect(missingEntryNotes(seqs(47, 40), pruned(44), false))
+      .toEqual([{ index: 0, count: 2, text: "2 entries are missing here. They were not deleted by age." }]);
+    expect(missingEntryNotes(seqs(44, 40), pruned(44), false)).toEqual([]);
+    expect(missingEntryNotes(seqs(45, 43), pruned(44), false)).toEqual([]);
+  });
+  it("a hole across a page boundary is found in the joined list", () => {
+    // First page 49, 48, 47; second page 45, 44 — 46 lies between pages.
+    expect(missingEntryNotes(seqs(49, 48, 47, 45, 44), pruned(40), false))
+      .toEqual([{ index: 2, count: 1, text: "1 entry is missing here. It was not deleted by age." }]);
+  });
+  it("nothing while a filter is on", () => {
+    expect(missingEntryNotes(seqs(49, 47), pruned(40), true)).toEqual([]);
+  });
+  it("pruned null (nothing ever deleted by age) counts every hole in full", () => {
+    expect(missingEntryNotes(seqs(49, 47), null, false))
+      .toEqual([{ index: 0, count: 1, text: "1 entry is missing here. It was not deleted by age." }]);
+    expect(missingEntryNotes(seqs(49, 45), null, false)[0].count).toBe(3);
+  });
+  it("nothing when the pruned field is absent, without seq, or out of order", () => {
+    expect(missingEntryNotes(seqs(49, 47), undefined, false)).toEqual([]);
+    expect(missingEntryNotes([{ seq: 49 }, {} as { seq: number }], pruned(40), false)).toEqual([]);
+    expect(missingEntryNotes([{ seq: 49 }, { seq: 47.5 }], pruned(40), false)).toEqual([]);
+    expect(missingEntryNotes(seqs(49, 47, 48), pruned(40), false)).toEqual([]);
+    expect(missingEntryNotes(seqs(47, 47), pruned(40), false)).toEqual([]);
+  });
+});
+
+describe("missing entry notes at the start of the log", () => {
+  const pruned = (max_deleted_seq: number) => ({ max_deleted_seq, latest_deleted_ts: "2026-01-01T00:00:00Z", total_deleted: max_deleted_seq, pruned_at: "2026-01-02T00:00:00Z" });
+  const seqs = (...ss: number[]) => ss.map((seq) => ({ seq }));
+  it("newest first, all pages loaded: after the last entry", () => {
+    expect(missingEntryNotes(seqs(10, 9, 8), pruned(5), false, { order: "newest", hasMore: false }))
+      .toEqual([{ index: 2, count: 2, text: "2 entries are missing here. They were not deleted by age." }]);
+  });
+  it("newest first, more pages to load: nothing yet", () => {
+    expect(missingEntryNotes(seqs(10, 9, 8), pruned(5), false, { order: "newest", hasMore: true })).toEqual([]);
+  });
+  it("oldest first: before the first entry, even with more pages", () => {
+    expect(missingEntryNotes(seqs(8, 9, 10), pruned(5), false, { order: "oldest", hasMore: true }))
+      .toEqual([{ index: -1, count: 2, text: "2 entries are missing here. They were not deleted by age." }]);
+  });
+  it("pruned null counts from 1", () => {
+    expect(missingEntryNotes(seqs(3, 2), null, false, { order: "newest", hasMore: false })[0].count).toBe(1);
+    expect(missingEntryNotes(seqs(2, 3), null, false, { order: "oldest", hasMore: false })[0].index).toBe(-1);
+  });
+  it("oldest entry below the mark, or exactly mark + 1: nothing", () => {
+    expect(missingEntryNotes(seqs(6, 5, 4), pruned(5), false, { order: "newest", hasMore: false })).toEqual([]);
+    expect(missingEntryNotes(seqs(4, 5, 6), pruned(5), false, { order: "oldest", hasMore: false })).toEqual([]);
+    expect(missingEntryNotes(seqs(7, 6), pruned(5), false, { order: "newest", hasMore: false })).toEqual([]);
+    expect(missingEntryNotes(seqs(6, 7), pruned(5), false, { order: "oldest", hasMore: false })).toEqual([]);
+  });
+  it("one entry only, and an empty list", () => {
+    expect(missingEntryNotes(seqs(10), pruned(5), false, { order: "newest", hasMore: false }))
+      .toEqual([{ index: 0, count: 4, text: "4 entries are missing here. They were not deleted by age." }]);
+    expect(missingEntryNotes(seqs(10), pruned(5), false, { order: "oldest", hasMore: false })[0].index).toBe(-1);
+    expect(missingEntryNotes(seqs(10), pruned(5), false, { order: "newest", hasMore: true })).toEqual([]);
+    expect(missingEntryNotes([], pruned(5), false, { order: "newest", hasMore: false })).toEqual([]);
+  });
+  it("nothing with a filter, an absent pruned, or numbers out of order", () => {
+    expect(missingEntryNotes(seqs(10, 9), pruned(5), true, { order: "newest", hasMore: false })).toEqual([]);
+    expect(missingEntryNotes(seqs(10, 9), undefined, false, { order: "newest", hasMore: false })).toEqual([]);
+    expect(missingEntryNotes(seqs(9, 10), pruned(5), false, { order: "newest", hasMore: false })).toEqual([]);
+    expect(missingEntryNotes(seqs(10, 8, 9), pruned(5), false, { order: "newest", hasMore: false })).toEqual([]);
   });
 });
 

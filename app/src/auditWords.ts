@@ -288,3 +288,80 @@ export function prunedNote(pruned: AuditPrune | null | undefined): string | null
   const when = timeWords(pruned.latest_deleted_ts).text;
   return `Entries up to ${when} were deleted by age (${pruned.total_deleted} in all).`;
 }
+
+/** A hole above `pruned.max_deleted_seq`, between the entries at `index` and `index + 1`,
+ * or at the start of the log (`index: -1`, before the first entry). */
+export interface MissingEntryNote {
+  /** Index of the entry the note follows in the displayed list, or -1 for the start. */
+  index: number;
+  /** How many entry numbers above `max_deleted_seq` are missing there. */
+  count: number;
+  text: string;
+}
+
+/** Which end of the log the shown entries reach, as loaded. */
+export interface MissingStart {
+  /** The order the shown entries came from, not the select's current value. */
+  order: "newest" | "oldest";
+  /** Whether more pages are still to load beyond the shown entries. */
+  hasMore: boolean;
+}
+
+function missingEntryText(count: number): string {
+  return count === 1
+    ? "1 entry is missing here. It was not deleted by age."
+    : `${count} entries are missing here. They were not deleted by age.`;
+}
+
+/**
+ * Holes in `seq` between neighbouring entries of an unfiltered list.
+ * A hole at or below `pruned.max_deleted_seq` may be deletion by age, so
+ * only numbers above it are counted. `pruned: null` means deletion by
+ * age never removed anything, so every hole counts in full; only an
+ * absent `pruned` field (undefined) says nothing. Also nothing when any
+ * filter narrows the list (a filtered list has holes anyway), a `seq`
+ * is missing or not a whole number, or the numbers are not in one
+ * strict order: say less rather than something wrong.
+ *
+ * With `start`, a hole before the oldest loaded number is also told,
+ * as numbers begin at 1: `oldest - 1 - max_deleted_seq`, never expecting
+ * the oldest entry to be `max_deleted_seq + 1` (deletion goes by date,
+ * so the oldest left can sit below the mark, and then nothing shows).
+ * Newest first that needs every page loaded; oldest first the first
+ * page already holds the oldest entry. A single entry can still carry
+ * a start hole; an empty list shows nothing.
+ */
+export function missingEntryNotes(
+  entries: readonly { seq?: number | null }[] | null | undefined,
+  pruned: AuditPrune | null | undefined,
+  filtered: boolean,
+  start?: MissingStart,
+): MissingEntryNote[] {
+  if (filtered || pruned === undefined || !entries || entries.length === 0) return [];
+  const maxDeleted = pruned === null ? 0 : pruned.max_deleted_seq;
+  if (!Number.isInteger(maxDeleted)) return [];
+  const seqs: number[] = [];
+  for (const e of entries) {
+    if (!e || !Number.isInteger(e.seq)) return [];
+    seqs.push(e.seq!);
+  }
+  const descending = seqs.every((s, i) => i === 0 || s < seqs[i - 1]);
+  const ascending = seqs.every((s, i) => i === 0 || s > seqs[i - 1]);
+  if (!descending && !ascending) return [];
+  if (start && seqs.length > 1 && (start.order === "newest") !== descending) return []; // One entry fits either order.
+  const notes: MissingEntryNote[] = [];
+  if (start && (start.order === "oldest" || !start.hasMore)) {
+    const count = Math.max(0, Math.min(...seqs) - 1 - maxDeleted);
+    if (count > 0) {
+      notes.push({ index: start.order === "oldest" ? -1 : seqs.length - 1, count, text: missingEntryText(count) });
+    }
+  }
+  for (let i = 0; i < seqs.length - 1; i++) {
+    const lower = Math.min(seqs[i], seqs[i + 1]);
+    const higher = Math.max(seqs[i], seqs[i + 1]);
+    // Numbers strictly between the neighbours, above max_deleted_seq.
+    const count = Math.max(0, higher - 1 - Math.max(maxDeleted, lower));
+    if (count > 0) notes.push({ index: i, count, text: missingEntryText(count) });
+  }
+  return notes;
+}

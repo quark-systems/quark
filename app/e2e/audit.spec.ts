@@ -717,6 +717,117 @@ test("a retention save answered after a connection switch sends no old target fi
   } finally { child.kill("SIGTERM"); }
 });
 
+test("a hole above the pruned checkpoint shows a missing line, and a filter hides it", async ({ page }) => {
+  await setMode(page, { audit_missing: [48] });
+  await open(page);
+  await expect(page.getByTestId("audit-entry")).toHaveCount(8);
+  const missing = page.getByTestId("audit-missing");
+  await expect(missing).toHaveCount(1);
+  await expect(missing).toContainText("1 entry is missing here. It was not deleted by age.");
+  // The line sits between seq 49 and seq 47, inside the list:
+  // header row, entry 49, the line, entry 47.
+  const rows = page.getByTestId("audit-list").locator("li");
+  await expect(rows.nth(2)).toHaveAttribute("data-testid", "audit-missing");
+  expect(await rows.nth(1).getByTestId("audit-entry").getAttribute("data-seq")).toBe("49");
+  expect(await rows.nth(3).getByTestId("audit-entry").getAttribute("data-seq")).toBe("47");
+  // A filtered list has holes of its own: no line.
+  await page.getByTestId("audit-filter-action").click();
+  await page.getByRole("option", { name: "Secret actions" }).click();
+  await expect(page.getByTestId("audit-missing")).toHaveCount(0);
+});
+
+test("pruned null still shows the missing line, counted in full", async ({ page }) => {
+  await setMode(page, { audit_missing: [48], audit_pruned_mode: "null" });
+  await open(page);
+  await expect(page.getByTestId("audit-entry")).toHaveCount(8);
+  // Nothing was ever deleted by age, so the 40 numbers below the oldest
+  // entry (41) are missing too, plus the one between 49 and 47.
+  await expect(page.getByTestId("audit-missing")).toHaveCount(2);
+  await expect(page.getByTestId("audit-missing").first()).toContainText("1 entry is missing here. It was not deleted by age.");
+  await expect(page.getByTestId("audit-missing").last()).toContainText("40 entries are missing here. They were not deleted by age.");
+  await expect(page.getByTestId("audit-pruned-note")).toHaveCount(0);
+});
+
+test("a missing start shows after the last entry, once every page is loaded", async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 500 });
+  // Demo oldest is 41; a mark of 38 leaves 39 and 40 unexplained.
+  await setMode(page, { audit_limit_cap: 3, audit_pruned_max_deleted_seq: 38 });
+  await open(page);
+  await expect(page.getByTestId("audit-entry")).toHaveCount(3);
+  await expect(page.getByTestId("audit-missing")).toHaveCount(0);
+  await page.getByTestId("audit-load-more").click();
+  await expect(page.getByTestId("audit-entry")).toHaveCount(6);
+  await expect(page.getByTestId("audit-missing")).toHaveCount(0);
+  await page.getByTestId("audit-load-more").click();
+  await expect(page.getByTestId("audit-entry")).toHaveCount(9);
+  await expect(page.getByTestId("audit-load-more")).toHaveCount(0);
+  const missing = page.getByTestId("audit-missing");
+  await expect(missing).toHaveCount(1);
+  await expect(missing).toContainText("2 entries are missing here. They were not deleted by age.");
+  // After the last entry (seq 41).
+  const rows = page.getByTestId("audit-list").locator("li");
+  await expect(rows.last()).toHaveAttribute("data-testid", "audit-missing");
+});
+
+test("a missing start shows before the first entry, oldest first", async ({ page }) => {
+  await setMode(page, { audit_pruned_max_deleted_seq: 38 });
+  await open(page);
+  await expect(page.getByTestId("audit-missing")).toHaveCount(0);
+  await page.getByTestId("audit-order").click();
+  await page.getByRole("option", { name: "Oldest first" }).click();
+  await expect(page.getByTestId("audit-entry").first()).toHaveAttribute("data-seq", "41");
+  const missing = page.getByTestId("audit-missing");
+  await expect(missing).toHaveCount(1);
+  await expect(missing).toContainText("2 entries are missing here. They were not deleted by age.");
+  // Below the header row, before the first entry.
+  const rows = page.getByTestId("audit-list").locator("li");
+  await expect(rows.nth(1)).toHaveAttribute("data-testid", "audit-missing");
+  expect(await rows.nth(2).getByTestId("audit-entry").getAttribute("data-seq")).toBe("41");
+});
+
+test("a missing start shows nothing with a filter", async ({ page }) => {
+  await setMode(page, { audit_pruned_max_deleted_seq: 38 });
+  await open(page);
+  await expect(page.getByTestId("audit-missing")).toHaveCount(0);
+  await page.getByTestId("audit-filter-action").click();
+  await page.getByRole("option", { name: "Secret actions" }).click();
+  await expect(page.getByTestId("audit-entry")).toHaveCount(3);
+  await expect(page.getByTestId("audit-missing")).toHaveCount(0);
+});
+
+test("an absent pruned field shows no missing line", async ({ page }) => {
+  await setMode(page, { audit_missing: [48], audit_pruned_mode: "absent" });
+  await open(page);
+  await expect(page.getByTestId("audit-entry")).toHaveCount(8);
+  await expect(page.getByTestId("audit-missing")).toHaveCount(0);
+  await expect(page.getByTestId("audit-pruned-note")).toHaveCount(0);
+});
+
+test("a hole across a page boundary shows once the older page loads", async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 500 });
+  await setMode(page, { audit_limit_cap: 3, audit_missing: [46] });
+  await open(page);
+  await expect(page.getByTestId("audit-entry")).toHaveCount(3);
+  await expect(page.getByTestId("audit-missing")).toHaveCount(0);
+  await page.getByTestId("audit-load-more").click();
+  await expect(page.getByTestId("audit-entry")).toHaveCount(6);
+  const missing = page.getByTestId("audit-missing");
+  await expect(missing).toHaveCount(1);
+  await expect(missing).toContainText("1 entry is missing here. It was not deleted by age.");
+  const seqs = await page.getByTestId("audit-entry").evaluateAll((els) => els.map((e) => e.getAttribute("data-seq")));
+  expect(seqs).toEqual(["49", "48", "47", "45", "44", "43"]);
+});
+
+test("a hole partly below the pruned checkpoint counts only numbers above it", async ({ page }) => {
+  // 44 and 45 are at or below the checkpoint, so only 46 is counted.
+  await setMode(page, { audit_missing: [44, 45, 46], audit_pruned_max_deleted_seq: 45 });
+  await open(page);
+  await expect(page.getByTestId("audit-entry")).toHaveCount(6);
+  const missing = page.getByTestId("audit-missing");
+  await expect(missing).toHaveCount(1);
+  await expect(missing).toContainText("1 entry is missing here. It was not deleted by age.");
+});
+
 test("long person and target chips keep their remove button in view at 1024px", async ({ page }) => {
   const { findOverflows } = await import("./overflow");
   await page.setViewportSize({ width: 1024, height: 900 });

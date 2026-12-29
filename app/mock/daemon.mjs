@@ -1888,6 +1888,11 @@ let auditMode = "ok";
 let auditRetention = 365;
 let auditLimitCap = null;
 let auditDelayMs = 0;
+let auditMissing = [];
+let auditPrunedMaxDeletedSeq = null;
+// "default": the AUDIT_PRUNED checkpoint; "null": pruned: null (nothing
+// ever deleted by age); "absent": no pruned field in the answer at all.
+let auditPrunedMode = "default";
 const AUDIT_PRUNED = { max_deleted_seq: 40, latest_deleted_ts: "2026-11-20T09:00:00Z", total_deleted: 40, pruned_at: "2026-11-21T04:00:00Z" };
 const auditPerson = (over = {}) => ({ issuer: "https://id.example.test", subject: "user-ada", name: "Ada Lovelace", email: "ada@example.test", proof: "oidc", proven: true, ...over });
 const AUDIT_ENTRIES = [
@@ -2325,9 +2330,12 @@ const server = http.createServer(async (req, res) => {
     if (["ok", "forbidden", "disabled", "missing", "fail", "unauthorized"].includes(b?.mode)) auditMode = b.mode;
     if (b?.audit_limit_cap === null || (Number.isInteger(b?.audit_limit_cap) && b.audit_limit_cap > 0)) auditLimitCap = b.audit_limit_cap;
     if (Number.isInteger(b?.audit_delay_ms) && b.audit_delay_ms >= 0) auditDelayMs = b.audit_delay_ms;
+    if (Array.isArray(b?.audit_missing) && b.audit_missing.every(Number.isInteger)) auditMissing = b.audit_missing;
+    if (b?.audit_pruned_max_deleted_seq === null || Number.isInteger(b?.audit_pruned_max_deleted_seq)) auditPrunedMaxDeletedSeq = b.audit_pruned_max_deleted_seq;
+    if (["default", "null", "absent"].includes(b?.audit_pruned_mode)) auditPrunedMode = b.audit_pruned_mode;
     return send(res, 200, { mode: auditMode });
   }
-  if (p === "/mock/audit-reset" && req.method === "POST") { auditMode = "ok"; auditRetention = 365; auditLimitCap = null; auditDelayMs = 0; telemetryHost = null; telemetryKey = null; telemetryLevel = "off"; return send(res, 200, { mode: auditMode, retention_days: auditRetention }); }
+  if (p === "/mock/audit-reset" && req.method === "POST") { auditMode = "ok"; auditRetention = 365; auditLimitCap = null; auditDelayMs = 0; auditMissing = []; auditPrunedMaxDeletedSeq = null; auditPrunedMode = "default"; telemetryHost = null; telemetryKey = null; telemetryLevel = "off"; return send(res, 200, { mode: auditMode, retention_days: auditRetention }); }
   if (p === "/v1/audit-log/settings" && (req.method === "GET" || req.method === "PUT")) {
     if (auditDelayMs) await new Promise((r) => setTimeout(r, auditDelayMs));
     if (auditMode === "unauthorized") return send(res, 401, { error: { code: "not_signed_in", message: "sign in again" } });
@@ -2388,10 +2396,15 @@ const server = http.createServer(async (req, res) => {
     rows.sort((a, b2) => b.order === "oldest" ? a.seq - b2.seq : b2.seq - a.seq);
     if (b.before !== undefined) rows = rows.filter((e) => e.seq < b.before);
     if (b.after !== undefined) rows = rows.filter((e) => e.seq > b.after);
+    if (auditMissing.length) rows = rows.filter((e) => !auditMissing.includes(e.seq));
     const limit = Math.min(auditLimitCap ?? 200, Math.max(1, b.limit ?? 50));
     const page = rows.slice(0, limit);
-    return send(res, 200, { entries: page, has_more: rows.length > limit, next_cursor: rows.length > limit && page.length ? page[page.length - 1].seq : null,
-      retention_days: auditRetention, pruned: AUDIT_PRUNED });
+    const body = { entries: page, has_more: rows.length > limit, next_cursor: rows.length > limit && page.length ? page[page.length - 1].seq : null,
+      retention_days: auditRetention };
+    if (auditPrunedMode === "null") body.pruned = null;
+    else if (auditPrunedMode === "default") body.pruned = auditPrunedMaxDeletedSeq === null ? AUDIT_PRUNED : { ...AUDIT_PRUNED, max_deleted_seq: auditPrunedMaxDeletedSeq };
+    // "absent": leave the pruned field out of the answer entirely.
+    return send(res, 200, body);
   }
   if (url.pathname === "/v1/hosts" && req.method === "GET") {
     return send(res, 200, hostsOf(Math.min(48, Math.max(1, Number(url.searchParams.get("hours")) || 6))));
