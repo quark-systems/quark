@@ -11,6 +11,7 @@ page lists every merged pull request.
 ### Added
 
 - On Linux, a worker can run in a wrapper that gives it its own process list (its own PID namespace and fresh `/proc`) while files and network stay as they are. Nothing uses it yet; it stops accidents between workers, not a worker that means harm.
+- A worker's view and a Project's Settings now say who is accountable and what started the work, as it was when it first started. Settings say "Not known" for older Projects, and tasks show nothing then.
 - A pull request that adds or changes a lockfile version published less than seven days ago, or a yanked one, now fails a check, including indirect packages Dependabot's cooldown does not cover. An urgent security fix can pass by naming the exact package and version in `.github/lockfile-age-exceptions.txt`, where a reviewer sees it; a security update is proposed at once but fails this check until that line is added.
 - Quark now keeps a private record of who changed a secret — a Project secret, a Project credential, an account key or host token, or the classifier key — when it knows the person from a verified sign-in. No sign-in token is stored.
 - Quark's private record of who changed a secret is now an audit log with one format, and it also names who is accountable for each change: the person who asked, or else the Project's owner. Older records are carried over.

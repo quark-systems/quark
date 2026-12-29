@@ -8,7 +8,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api, NotAvailable, ProjectAutomation, ProjectCloudAccount, ProjectSettings } from "../../api";
 import { go, href } from "../../nav";
 import { useProjectPersona } from "../../persona";
-import { useStore } from "../../store";
+import { addProject, useStore } from "../../store";
 import { errText } from "../../util";
 import { Unavailable } from "../../components/Unavailable";
 import { Badge, Button, FilterChip, FormError, Highlight, Icon, SearchBox, SearchSuggestion, SectionNav, SettingGroup } from "../../ui";
@@ -39,6 +39,18 @@ export function SettingsPage({ project: pid, group: groupParam, setting }: { pro
   const [cloud, setCloud] = useState<ProjectCloudAccount | null>(null);
   const reloadCloud = () => api.projectCloudAccount(pid).then((c) => setCloud(hasCloudChoice(c) ? c : null)).catch(() => setCloud(null));
   useEffect(() => { void reload(); void reloadAutomation(); void reloadCloud(); }, [pid, connected]);
+
+  // Events carry no started_by/accountable, so a Project first learned of
+  // through one has neither until asked. Once per opening, ask for this one;
+  // show loading (not "Not known") until the answer is there.
+  const [attributionAsking, setAttributionAsking] = useState(false);
+  const askedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!project || project.started_by !== undefined || project.accountable !== undefined || askedRef.current === pid) return;
+    askedRef.current = pid;
+    setAttributionAsking(true);
+    api.project(pid).then(addProject).catch(() => undefined).finally(() => setAttributionAsking(false));
+  }, [pid, project]);
 
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
@@ -71,7 +83,7 @@ export function SettingsPage({ project: pid, group: groupParam, setting }: { pro
   const count = (f: Filter) => matching.filter((d) => passes(d, states[d.id], f)).length;
 
   const ctx: SettingsCtx = {
-    pid, project, settings, setSettings, reload, automation, setAutomation, reloadAutomation, cloud, setCloud, inGroup: !results,
+    pid, project, settings, setSettings, reload, automation, setAutomation, reloadAutomation, cloud, setCloud, inGroup: !results, attributionAsking,
   };
   const clear = () => { setQuery(""); setFilter("all"); };
   const jump = (g: GroupId, s?: string) => { clear(); go({ name: "settings", project: pid, group: g, ...(s ? { setting: s } : {}) }); };

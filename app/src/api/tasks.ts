@@ -1,6 +1,7 @@
 // Tasks: state, steering, failovers and the changes a worker made.
 
 import type { Issue } from "./beads";
+import type { Accountable, StartedBy } from "./attribution";
 import { enc, req } from "./client";
 
 export type TaskState =
@@ -25,6 +26,10 @@ export interface Task {
   parked_at?: string | null;
   /** Non-fatal launch warnings for the current worker, such as a harness that may stop to ask before work outside its worktree, a prepare being retried, or OpenCode without Quark's tools. */
   warnings?: { reason: string; kind?: "launch" | "retry" | "opencode_config" | null }[];
+  /** What started this task, as a snapshot from its first start; absent when not known. */
+  started_by?: StartedBy | null;
+  /** Who is accountable for this task, as a snapshot from its first start; absent when not known. */
+  accountable?: Accountable | null;
 }
 
 /** What clearing a project's finished workers did (`POST /v1/projects/{id}/tasks:clear`). */

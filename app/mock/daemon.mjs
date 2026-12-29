@@ -55,6 +55,10 @@ const setupChecks = [
 const setupReport = () => ({ ready: setupChecks.every((c) => !c.required || c.status !== "missing"), checks: setupChecks });
 
 const projects = new Map();
+// Ids whose list answers omit started_by/accountable, as an event first learned
+// of them would: the single GET still returns them.
+const strippedIds = new Set();
+const stripAttribution = (x) => { const { started_by: _s, accountable: _a, ...rest } = x; return rest; };
 /** Custom secrets per project id (src/secrets.ts); values are never kept, only the last 4 characters. */
 const projectSecrets = new Map();
 const demoSecrets = () => [
@@ -144,6 +148,8 @@ function addProject(p) {
     agent_config: p.agent_config ?? null, dispatch_preset: p.dispatch_preset ?? "defaults", delivery: p.delivery ?? "gated",
     status: p.status ?? "ready", status_detail: p.status_detail ?? null, standing_approval: p.standing_approval ?? false,
     archived_at: p.archived_at ?? null, icon: p.icon ?? null, icon_color: p.icon_color ?? null,
+    ...(p.started_by ? { started_by: p.started_by } : {}),
+    ...(p.accountable ? { accountable: p.accountable } : {}),
   };
   projects.set(proj.id, proj);
   chats.set(proj.id, []);
@@ -223,6 +229,8 @@ function addTask(projectId, t, { silent = false } = {}) {
     failovers: t.failovers ?? [], model: t.model ?? null, branch: t.branch ?? null,
     ...(t.parked_at ? { parked_at: t.parked_at } : {}),
     ...(t.warnings ? { warnings: t.warnings } : t.warning ? { warnings: [{ reason: t.warning, kind: "launch" }] } : {}),
+    ...(t.started_by ? { started_by: t.started_by } : {}),
+    ...(t.accountable ? { accountable: t.accountable } : {}),
   };
   tasks.set(task.id, task);
   transcripts.set(task.id, []);
@@ -1640,6 +1648,57 @@ const splits = new Map();
 // Its plan to hand work over, the same way.
 const transfers = new Map();
 const long = (lead) => `${lead}: ${LONG_SENTENCE} (${LONG_PATH})`;
+// POST /mock/attribution: one Project and several running tasks, each showing a different
+// started_by / accountable snapshot (signed-in asker, owner fallback, declared, coordinator,
+// rule-started, not known), plus two Projects for the settings row, for the Attribution
+// part and its browser tests.
+// POST /mock/attribution-event-first: a Project and a task whose list answers
+// omit started_by/accountable (as an event would), while the single GETs have them.
+function seedEventFirst() {
+  if (projects.has("attribution-event")) return projects.get("attribution-event");
+  const ada = { id: "per_ada", name: "Ada Lovelace", proof: "quark_cloud" };
+  const proj = addProject({ id: "attribution-event", name: "Event first", agent_config: { harness: "claude-code" },
+    started_by: { kind: "coordinator" }, accountable: { source: "asked", person: ada } });
+  const task = addTask(proj.id, { id: "attr-event-first", title: "Event first task", state: "running", harness: "claude-code",
+    started_by: { kind: "person", person: ada }, accountable: { source: "asked", person: ada } }, { silent: true });
+  strippedIds.add(proj.id);
+  strippedIds.add(task.id);
+  return proj;
+}
+function seedAttribution() {
+  if (projects.has("attribution")) return projects.get("attribution");
+  const ada = { id: "per_ada", name: "Ada Lovelace", proof: "quark_cloud" };
+  const grace = { id: "per_grace", name: "Grace Hopper", proof: "oidc" };
+  const declared = { id: "per_local", name: null, proof: "declared" };
+  const longName = { id: "per_long", name: "An extraordinarily long name that a person wrote without a thought for the width of any box it lands in", proof: "quark_cloud" };
+  const proj = addProject({
+    id: "attribution", name: "Attribution demo", goal: "Who started work, and who is accountable.",
+    agent_config: { harness: "claude-code" }, created_at: minutesAgo(60), updated_at: minutesAgo(1),
+    started_by: { kind: "person", person: ada },
+    accountable: { source: "asked", person: ada },
+  });
+  const T = (title, extra) => addTask(proj.id, { id: `attr-${title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`, title, state: "running", harness: "claude-code", ...extra }, { silent: true });
+  T("Signed-in asker", { started_by: { kind: "person", person: ada }, accountable: { source: "asked", person: ada } });
+  T("Owner fallback", { started_by: { kind: "coordinator" }, accountable: { source: "owner", person: grace } });
+  T("Declared person", { started_by: { kind: "person", person: declared }, accountable: { source: "declared", person: declared } });
+  T("Coordinator started", { started_by: { kind: "coordinator" }, accountable: { source: "owner", person: grace } });
+  T("Coordinator declared", { started_by: { kind: "coordinator" }, accountable: { source: "declared", person: declared } });
+  T("Rule started", { started_by: { kind: "automatic_rule", ref: "rule-42" }, accountable: { source: "owner", person: grace } });
+  T("Tracker started", { started_by: { kind: "issue_tracker", ref: "GitHub" }, accountable: { source: "not_known" } });
+  T("Long name", { started_by: { kind: "person", person: longName }, accountable: { source: "asked", person: longName } });
+  T("Long name unknown proof", { started_by: { kind: "person", person: { ...longName, proof: "new-proof" } },
+    accountable: { source: "asked", person: { ...longName, proof: "new-proof" } } });
+  const noName = { id: "per_noname", name: null, proof: "quark_cloud" };
+  T("No name", { started_by: { kind: "coordinator" }, accountable: { source: "asked", person: noName } });
+  T("Not known", {});
+  addProject({ id: "attribution-declared", name: "Declared at creation", agent_config: { harness: "claude-code" },
+    started_by: { kind: "person", person: declared }, accountable: { source: "declared", person: declared } });
+  addProject({ id: "attribution-notknown", name: "Nothing recorded", agent_config: { harness: "claude-code" },
+    started_by: { kind: "unknown" }, accountable: { source: "not_known" } });
+  addProject({ id: "attribution-started-only", name: "Started, no accountable", agent_config: { harness: "claude-code" },
+    started_by: { kind: "coordinator" } });
+  return proj;
+}
 function seedLongText() {
   if (projects.has("longtext")) return projects.get("longtext");
   const proj = addProject({
@@ -2046,7 +2105,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && p === "/v1/health") return send(res, 200, { status: "ok", version: "0.5.0-beta.2", build: "0.5.0-beta.2+51.gdefcd16d17d2", commit: "defcd16d17d2", engine: "mock", last_seq: seq });
   if (p === "/v1/projects" && req.method === "GET") {
     const all = url.searchParams.get("include_archived") === "true";
-    return send(res, 200, [...projects.values()].filter((x) => all || !x.archived_at));
+    return send(res, 200, [...projects.values()].filter((x) => all || !x.archived_at).map((x) => (strippedIds.has(x.id) ? stripAttribution(x) : x)));
   }
   // A Project's plain shells, as quarkd runs them in quark-ptyd. Output streams on the shell's own socket.
   if ((r = m(/^\/v1\/projects\/([^/]+)\/shells$/))) {
@@ -2427,7 +2486,7 @@ const server = http.createServer(async (req, res) => {
     const id = decodeURIComponent(r[1]);
     if (!projects.has(id)) return notFound(res);
     const all = url.searchParams.get("include_cleared") === "true";
-    return send(res, 200, [...tasks.values()].filter((t) => t.project_id === id && t.kind !== "review" && (all || !t.cleared_at)));
+    return send(res, 200, [...tasks.values()].filter((t) => t.project_id === id && t.kind !== "review" && (all || !t.cleared_at)).map((t) => (strippedIds.has(t.id) ? stripAttribution(t) : t)));
   }
   // Like quarkd: clear each finished worker; one whose title mentions "unpushed" keeps its worktree.
   if ((r = m(/^\/v1\/projects\/([^/]+)\/tasks:clear$/)) && req.method === "POST") {
@@ -3646,6 +3705,8 @@ const server = http.createServer(async (req, res) => {
     }
   }
   if (p === "/mock/long-text" && req.method === "POST") return send(res, 201, seedLongText());
+  if (p === "/mock/attribution" && req.method === "POST") return send(res, 201, seedAttribution());
+  if (p === "/mock/attribution-event-first" && req.method === "POST") return send(res, 201, seedEventFirst());
   if (p === "/mock/pull-requests/stray" && req.method === "POST") {
     // An entry for a number its repo has no PR under.
     const { evidence: _e, ...base } = pulls.get("pr-1");

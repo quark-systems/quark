@@ -56,6 +56,13 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: task (in copy), crewmate, job, run, session.
 - **Harness**: the agent program a worker or coordinator runs (Claude Code, Codex, ...).
   _Avoid_: runtime, CLI, adapter, backend.
+- **Accountable**: the one person a task or Project is answerable to, as a snapshot from its first start: the person who **asked** for the work ("asked for this task" / "asked for this Project"), the Project's **owner** when nobody else did (when the task started / when the Project was created), or **This computer** when Quark has no sign-in and no owner. On a Project it says who was accountable when it was created, not who owns it now. Shown only where it is looked up (a worker's view, Settings › General); never in task lists or cards.
+  _Avoid_: owner (that is the live owner, a different thing), responsible party, assignee.
+- **This computer**: what a declared person is called, with no sign-in proof, on a Quark used on its own computer. It does not say that a person at the computer did anything: nobody checked, so every local call counts as declared, including one an agent made. Always paired with "not confirmed by a sign-in" — never worded as confirmed, and never shown as if they confirmed anything.
+  _Avoid_: the user (when no sign-in proved who), anonymous, local user, you (for a declared person).
+- **Started by**: what set work going at its first start — a person, the **coordinator**, an **automatic rule**, an **issue tracker** (named, e.g. GitHub), or **Quark** itself ("Quark · relaunched" and the like, in reader words). A snapshot: a relaunch does not rewrite it. "Not known" covers work from before Quark recorded this, and shows the same way as no record at all. When the same person asked for the work and started it, one line says both.
+  _Avoid_: created by (for work), triggered by, source (in copy).
+- **Confirmed by sign-in** / **Not confirmed by a sign-in** / **Not known how the person was confirmed**: whether a person shown as accountable or as having started work was confirmed by a sign-in (Quark Cloud, OIDC or a gateway), only declared, or the proof is not one Quark knows. An unknown proof claims neither way.
 
 ## Work
 
