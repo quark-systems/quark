@@ -48,6 +48,7 @@ jobs:
       run-rust: ${{ steps.gate.outputs.run-rust }}
       run-tauri: ${{ steps.gate.outputs.run-tauri }}
       run-desktop: ${{ steps.gate.outputs.run-desktop }}
+      run-go-services: ${{ steps.gate.outputs.run-go-services }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,11 +66,13 @@ jobs:
                 echo "run-rust=false" >> "$GITHUB_OUTPUT"
                 echo "run-tauri=false" >> "$GITHUB_OUTPUT"
                 echo "run-desktop=false" >> "$GITHUB_OUTPUT"
+                echo "run-go-services=false" >> "$GITHUB_OUTPUT"
                 ;;
               *)
                 echo "run-rust=true" >> "$GITHUB_OUTPUT"
                 echo "run-tauri=true" >> "$GITHUB_OUTPUT"
                 echo "run-desktop=true" >> "$GITHUB_OUTPUT"
+                echo "run-go-services=true" >> "$GITHUB_OUTPUT"
                 ;;
             esac
             exit 0
@@ -79,6 +82,7 @@ jobs:
             echo "run-rust=true" >> "$GITHUB_OUTPUT"
             echo "run-tauri=true" >> "$GITHUB_OUTPUT"
             echo "run-desktop=true" >> "$GITHUB_OUTPUT"
+            echo "run-go-services=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # Diff the merge commit against its first parent, not the
@@ -89,15 +93,26 @@ jobs:
             echo "run-rust=true" >> "$GITHUB_OUTPUT"
             echo "run-tauri=true" >> "$GITHUB_OUTPUT"
             echo "run-desktop=true" >> "$GITHUB_OUTPUT"
+            echo "run-go-services=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           run_rust=false
           run_tauri=false
+          run_go_services=false
           while IFS= read -r file; do
             [ -n "$file" ] || continue
             case "$file" in
               app/src-tauri/*|crates/quark-client/*) run_tauri=true ;;
+              deploy/k8s/services/*) run_go_services=true ;;
             esac
+            # Files outside deploy/k8s/services/ that the Go tests read.
+            # Searched the three modules' tests for reads reaching outside
+            # their own directory; add a new read here.
+            # BEGIN go-reads-outside-services
+            case "$file" in
+              deploy/k8s/k8s/workspaces/template-*.yaml|deploy/k8s/k8s/workspaces/egress-policy*.yaml|deploy/k8s/k8s/workspaces/egress-rules-*.yaml|deploy/k8s/k8s/workspaces/changelog.yaml|deploy/k8s/k8s/workspaces/image-versions.yaml|deploy/k8s/k8s/platform/workspace-gateway/deployment.yaml|deploy/k8s/k8s/platform/oauth2-proxy/values.yaml) run_go_services=true ;;
+            esac
+            # END go-reads-outside-services
             # Files outside crates/ that the rust job reads. Searched
             # crates/ for include_str!, CARGO_MANIFEST_DIR joins and
             # read("...") reaching outside crates/; add a new read here.
@@ -122,6 +137,7 @@ jobs:
           echo "run-rust=$run_rust" >> "$GITHUB_OUTPUT"
           echo "run-tauri=$run_tauri" >> "$GITHUB_OUTPUT"
           echo "run-desktop=true" >> "$GITHUB_OUTPUT"
+          echo "run-go-services=$run_go_services" >> "$GITHUB_OUTPUT"
 
   rust:
     needs: changes
@@ -219,3 +235,34 @@ jobs:
         if: needs.changes.outputs.run-tauri == 'true'
       - run: cargo test --manifest-path src-tauri/Cargo.toml
         if: needs.changes.outputs.run-tauri == 'true'
+
+  go-services:
+    needs: changes
+    if: needs.changes.outputs.run-go-services == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          # All three modules declare the same Go version in go.mod.
+          go-version-file: deploy/k8s/services/workspace-gateway/go.mod
+          cache-dependency-path: |
+            deploy/k8s/services/bedrock-finops-proxy/go.sum
+            deploy/k8s/services/github-credential-provider/go.sum
+            deploy/k8s/services/workspace-gateway/go.sum
+      # One module after another, so a failure in one does not hide the
+      # others; the job still fails if any module fails.
+      - run: |
+          failed=0
+          for module in bedrock-finops-proxy github-credential-provider workspace-gateway; do
+            echo "::group::$module"
+            if ! (cd "deploy/k8s/services/$module" \
+              && test -z "$(gofmt -l .)" \
+              && go vet ./... \
+              && go test -race -count=1 ./...); then
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$failed"
