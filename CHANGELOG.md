@@ -54,6 +54,7 @@ page lists every merged pull request.
 - When a finished task's issue still has open child issues, Quark now waits for them and closes it after the last one closes, instead of trying a close that Beads refuses every few minutes.
 - The iPhone and iPad app no longer shows its sign-in screen, with every connection gone, after a notification started it while the device was locked. Signing in there also replaced the other connections.
 - Pages start afresh after you sign in again in the app; typed drafts are kept.
+- Reading the stored events now skips types this version does not know and keeps going. So going back to a Quark with this change after a newer one stored an event of a new type no longer breaks the event stream.
 - A worker in review that was lost while still working on a message is now started again by itself, with its conversation and the unanswered message, instead of being left parked with nobody to wake it.
 - Cancelling a task that is still waiting in the queue now works: it leaves the queue, never starts, and shows as cancelled, instead of answering "not found". Steering or relaunching a queued task now says it has not started yet and what to do instead.
 - A worker's terminal that printed a flood of output now keeps starting from a full screen instead of raw output when the flood ends right after a prune, so reopening it replays from the screen.

@@ -45,10 +45,22 @@ async fn harness() -> Harness {
 
 /// [`harness`], on a host with Claude Code set up when `agent`, else none.
 async fn harness_on(agent: bool) -> Harness {
+    let home = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open_in_memory().unwrap());
+    harness_with_store(store, agent, home).await
+}
+
+/// A harness whose store is a file, so a test can insert stored rows
+/// directly with SQL (for example, a type this build does not know).
+async fn file_harness() -> Harness {
+    let home = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&home.path().join("quark.db")).unwrap());
+    harness_with_store(store, true, home).await
+}
+
+async fn harness_with_store(store: Arc<Store>, agent: bool, home: tempfile::TempDir) -> Harness {
     let engine = Arc::new(StubEngine::new());
     let chat = Arc::new(RecordingInput::new());
-    let home = tempfile::tempdir().unwrap();
     let forge = Arc::new(quarkd::forge::StubForge::new());
     let harnesses = Arc::new(HarnessRegistry::new(
         quarkd::harness::builtin(),
@@ -2939,4 +2951,47 @@ async fn agents_list_is_newest_first_paged_filtered_and_404s() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn events_stream_skips_unknown_types_and_catches_up_after_a_gap() {
+    let h = file_harness().await;
+    // Known, unknown, known, then an unknown at the end of the store.
+    let insert = |ty: &str| -> i64 {
+        let conn = rusqlite::Connection::open(h._home.path().join("quark.db")).unwrap();
+        conn.execute(
+            "INSERT INTO events (project_id, type, ts, payload) VALUES (NULL, ?1, '2026-01-01T00:00:00Z', '{}')",
+            rusqlite::params![ty],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    let known1 = insert("notice.posted");
+    insert("agent.generation_recorded");
+    let known2 = insert("notice.posted");
+    insert("agent.generation_recorded");
+
+    // A client reconnecting from before the unknown rows gets every
+    // known event once, and nothing else.
+    let mut ws = connect(h.addr, "?cursor=0").await;
+    assert_eq!(next_event(&mut ws).await.seq, known1);
+    assert_eq!(next_event(&mut ws).await.seq, known2);
+    assert_quiet(&mut ws).await;
+
+    // A live event after the trailing unknown row is a gap for the
+    // client (its position stops at known2): it must be caught up
+    // from the store exactly once, not lost or repeated, and the
+    // stream must then go quiet again.
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({"name": "Quark", "workspace_path": "/tmp/quark-ws"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let e = next_event(&mut ws).await;
+    assert_eq!(e.event_type, EventType::ProjectUpdated);
+    assert_eq!(e.seq, known2 + 2);
+    assert_quiet(&mut ws).await;
 }
