@@ -135,6 +135,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "033_deleting_clusters",
         include_str!("../migrations/033_deleting_clusters.sql"),
     ),
+    (
+        "034_deleting_since",
+        include_str!("../migrations/034_deleting_since.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -3002,7 +3006,7 @@ impl Db {
             .await?
             .execute(
                 "UPDATE data_planes SET status = 'deleting', registration_hash = NULL, jwks = NULL,
-                        delete_attempts = 0, last_delete_attempt_at = now(),
+                        delete_attempts = 0, last_delete_attempt_at = now(), deleting_since = now(),
                         delete_claimed_until = NULL
                   WHERE id = $1 AND status IN ('pending', 'active', 'failed')",
                 &[&id],
@@ -3045,7 +3049,8 @@ impl Db {
             .await?
             .execute(
                 "UPDATE data_planes SET delete_attempts = delete_attempts + 1,
-                        last_delete_attempt_at = now(), delete_claimed_until = NULL
+                        last_delete_attempt_at = now(), delete_claimed_until = NULL,
+                        deleting_since = COALESCE(deleting_since, now())
                   WHERE id = $1 AND status = 'deleting'",
                 &[&id],
             )
@@ -3062,7 +3067,8 @@ impl Db {
             .await?
             .execute(
                 "UPDATE data_planes SET last_delete_attempt_at = now(),
-                        delete_claimed_until = NULL
+                        delete_claimed_until = NULL,
+                        deleting_since = COALESCE(deleting_since, now())
                   WHERE id = $1 AND status = 'deleting'",
                 &[&id],
             )
@@ -3232,7 +3238,7 @@ impl Db {
             .await?
             .query(
                 "UPDATE data_planes d SET status = 'deleting', registration_hash = NULL, jwks = NULL,
-                        delete_attempts = 0, last_delete_attempt_at = now(),
+                        delete_attempts = 0, last_delete_attempt_at = now(), deleting_since = now(),
                         delete_claimed_until = NULL
                   FROM orgs o
                   WHERE o.id = d.org_id AND o.deleting_since IS NOT NULL
@@ -3503,7 +3509,7 @@ impl Db {
             .query(
                 &format!(
                     "SELECT d.id, d.org_id, d.status, d.delete_attempts, d.last_delete_attempt_at,
-                            d.version, d.last_seen, d.created_at,
+                            d.deleting_since, d.version, d.last_seen, d.created_at,
                             u.id, u.name, u.login, {}
                        FROM data_planes d LEFT JOIN users u ON u.id = d.created_by
                       WHERE d.status <> 'deleted'
@@ -3520,14 +3526,15 @@ impl Db {
                 status: r.get(2),
                 delete_attempts: r.get(3),
                 last_delete_attempt_at: r.get(4),
-                version: r.get(5),
-                last_seen: r.get(6),
-                created_at: r.get(7),
-                owner: r.get::<_, Option<String>>(8).map(|id| User {
+                deleting_since: r.get(5),
+                version: r.get(6),
+                last_seen: r.get(7),
+                created_at: r.get(8),
+                owner: r.get::<_, Option<String>>(9).map(|id| User {
                     id,
-                    name: r.get(9),
-                    login: r.get(10),
-                    avatar_url: r.get(11),
+                    name: r.get(10),
+                    login: r.get(11),
+                    avatar_url: r.get(12),
                 }),
             })
             .collect())
@@ -4086,6 +4093,11 @@ pub struct InstanceRuntime {
     pub delete_attempts: i32,
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_delete_attempt_at: Option<OffsetDateTime>,
+    /// When it first became `deleting`, for the deleting alarm. Set on
+    /// becoming `deleting` and never cleared, so this is only read for
+    /// rows the fleet still lists (never `deleted`).
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub deleting_since: Option<OffsetDateTime>,
     pub version: Option<String>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_seen: Option<OffsetDateTime>,

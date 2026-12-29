@@ -8310,8 +8310,10 @@ async fn the_round_finishes_a_hand_deployed_cluster_in_a_deleting_organisation_w
         .unwrap();
     // The round finished it (its row went with the org).
     assert!(app.db.data_plane(&dp.id).await.unwrap().is_none());
+    // Other tests' Clusters may be asked in the same round; this one
+    // must not be.
     assert!(
-        cluster.deletes.lock().unwrap().is_empty(),
+        !cluster.deletes.lock().unwrap().contains(&dp.id),
         "no gateway was asked for a Cluster deployed by hand"
     );
     assert_eq!(
@@ -8327,6 +8329,323 @@ async fn the_round_finishes_a_hand_deployed_cluster_in_a_deleting_organisation_w
         StatusCode::NOT_FOUND,
         "the round finished the organisation"
     );
+}
+
+#[tokio::test]
+async fn a_deleting_cluster_that_keeps_failing_alarms_the_instance_admin() {
+    let admin = person();
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), Some(&admin)).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let a = sign_in(&r, &admin).await;
+    let at = a["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "DeletingAlarm"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "stuck").await;
+    cluster.set(&dp, "unreachable");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/data-planes/{dp}"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::BAD_GATEWAY
+    );
+    let url = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").unwrap();
+    // An hour and five tries back: over both limits.
+    raw_sql(
+        &url,
+        "UPDATE data_planes SET deleting_since = now() - interval '2 hours', \
+         delete_attempts = 5, last_delete_attempt_at = now() - interval '2 hours' WHERE id = $1",
+        &[&dp],
+    )
+    .await;
+    let (s, fleet, _) = call(&r, "GET", "/v1/instance/fleet", Some(&at), None).await;
+    assert_eq!(s, StatusCode::OK, "{fleet}");
+    let alarm = fleet["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == format!("runtime-deleting:{dp}"))
+        .cloned()
+        .unwrap_or_else(|| panic!("no deleting alarm in {fleet}"));
+    assert_eq!(alarm["state"], "needs");
+    assert_eq!(alarm["title"], "A runtime can't be deleted");
+    assert_eq!(alarm["org"], org);
+    assert_eq!(alarm["runtime"], dp);
+    assert!(alarm["place"].is_string() && !alarm["place"].as_str().unwrap().is_empty());
+    assert!(alarm["told"].is_null());
+    assert_eq!(
+        alarm["note"],
+        "Quark has tried 5 times and keeps trying. Check the gateway in the cluster. If that Quark Cluster is gone for good, choose \"Remove from Quark Cloud anyway\" on the Fleet page."
+    );
+    assert!(alarm["link"].is_null());
+    assert!(!alarm["note"].as_str().unwrap().contains("no answer"));
+    // The fleet row carries the same start.
+    let row = fleet["orgs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|o| o["runtimes"].as_array().unwrap().iter())
+        .find(|r| r["id"] == dp)
+        .unwrap();
+    assert_eq!(alarm["since"], row["deleting_since"]);
+    // No other alarm for this runtime.
+    assert_eq!(
+        fleet["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["runtime"] == dp)
+            .count(),
+        1
+    );
+    // Snoozing works for this id too.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/instance/alarms/runtime-deleting:{dp}/snooze"),
+        Some(&at),
+        Some(json!({"hours": 1})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    // A retry does not move `since`, though it counts another try.
+    let dp_row = app.db.data_plane(&dp).await.unwrap().unwrap();
+    assert!(
+        quark_control::deletions::retry_if_due(&app, &dp_row, OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+    );
+    let (_, fleet, _) = call(&r, "GET", "/v1/instance/fleet", Some(&at), None).await;
+    let alarm = fleet["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == format!("runtime-deleting:{dp}"))
+        .unwrap();
+    assert_eq!(alarm["since"], row["deleting_since"]);
+    assert!(alarm["note"]
+        .as_str()
+        .unwrap()
+        .contains("Quark has tried 6 times"));
+    // Once the gateway confirms, the alarm is gone.
+    cluster.set(&dp, "ok");
+    raw_sql(
+        &url,
+        "UPDATE data_planes SET last_delete_attempt_at = now() - interval '40 minutes' WHERE id = $1",
+        &[&dp],
+    )
+    .await;
+    let dp_row = app.db.data_plane(&dp).await.unwrap().unwrap();
+    assert!(
+        quark_control::deletions::retry_if_due(&app, &dp_row, OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+    );
+    let (_, fleet, _) = call(&r, "GET", "/v1/instance/fleet", Some(&at), None).await;
+    assert!(
+        !fleet["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == format!("runtime-deleting:{dp}")),
+        "{fleet}"
+    );
+}
+
+#[tokio::test]
+async fn the_deleting_since_migration_backfills_rows_already_deleting() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "Backfill"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "stuck").await;
+    cluster.set(&dp, "unreachable");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/data-planes/{dp}"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::BAD_GATEWAY
+    );
+    let url = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").unwrap();
+    let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            eprintln!("raw connection error: {e}");
+        }
+    });
+    macro_rules! deleting_since {
+        () => {
+            client
+                .query_one(
+                    "SELECT deleting_since FROM data_planes WHERE id = $1",
+                    &[&dp],
+                )
+                .await
+                .unwrap()
+                .get::<_, Option<OffsetDateTime>>(0)
+        };
+    }
+    // As a pre-migration row: no start, a last try three hours ago.
+    client
+        .execute(
+            "UPDATE data_planes SET deleting_since = NULL, \
+             last_delete_attempt_at = now() - interval '3 hours' WHERE id = $1",
+            &[&dp],
+        )
+        .await
+        .unwrap();
+    client
+        .batch_execute(include_str!("../migrations/034_deleting_since.sql"))
+        .await
+        .unwrap();
+    let since = deleting_since!().expect("backfilled from the last try");
+    let ago = OffsetDateTime::now_utc() - since;
+    assert!(
+        ago >= time::Duration::hours(2) && ago <= time::Duration::hours(4),
+        "{ago:?}"
+    );
+    // With no last try either, it takes now().
+    client
+        .execute(
+            "UPDATE data_planes SET deleting_since = NULL, last_delete_attempt_at = NULL WHERE id = $1",
+            &[&dp],
+        )
+        .await
+        .unwrap();
+    client
+        .batch_execute(include_str!("../migrations/034_deleting_since.sql"))
+        .await
+        .unwrap();
+    let since = deleting_since!().expect("backfilled from now()");
+    assert!(
+        OffsetDateTime::now_utc() - since < time::Duration::minutes(1),
+        "{since}"
+    );
+    // Leave nothing due behind for another test's round to ask.
+    assert!(app.db.finish_deleting(&dp).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_deleting_row_without_a_start_gets_one_on_the_next_try() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "NoStart"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "stuck").await;
+    cluster.set(&dp, "unreachable");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/data-planes/{dp}"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::BAD_GATEWAY
+    );
+    let url = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").unwrap();
+    let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            eprintln!("raw connection error: {e}");
+        }
+    });
+    let since = || async {
+        client
+            .query_one(
+                "SELECT deleting_since FROM data_planes WHERE id = $1",
+                &[&dp],
+            )
+            .await
+            .unwrap()
+            .get::<_, Option<OffsetDateTime>>(0)
+    };
+    // As if an older Quark Cloud marked it deleting: no start recorded.
+    client
+        .execute(
+            "UPDATE data_planes SET deleting_since = NULL WHERE id = $1",
+            &[&dp],
+        )
+        .await
+        .unwrap();
+    assert!(since().await.is_none());
+    // The next failed try fills it in, at about now.
+    assert!(app.db.record_delete_attempt(&dp).await.unwrap());
+    let filled = since().await.expect("filled by the failed try");
+    assert!(
+        OffsetDateTime::now_utc() - filled < time::Duration::minutes(1),
+        "{filled}"
+    );
+    // A set start is never moved, by a busy answer or by another try.
+    client
+        .execute(
+            "UPDATE data_planes SET deleting_since = now() - interval '3 hours' WHERE id = $1",
+            &[&dp],
+        )
+        .await
+        .unwrap();
+    assert!(app.db.record_delete_busy(&dp).await.unwrap());
+    let kept = since().await.unwrap();
+    assert!(
+        OffsetDateTime::now_utc() - kept >= time::Duration::hours(2)
+            && OffsetDateTime::now_utc() - kept <= time::Duration::hours(4),
+        "{kept}"
+    );
+    assert!(app.db.record_delete_attempt(&dp).await.unwrap());
+    assert_eq!(since().await, Some(kept));
+    // Leave nothing due behind.
+    assert!(app.db.finish_deleting(&dp).await.unwrap());
 }
 
 /// A direct connection, for rows an older version would have written.

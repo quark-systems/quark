@@ -10,6 +10,7 @@ page lists every merged pull request.
 
 ### Added
 
+- Quark Cloud: administrators now see an alarm when a runtime can't be deleted.
 - Isolation tests now end their sandboxes even when a test fails or is interrupted, so no test sandbox is left running.
 - Quark Cloud: one Cluster that doesn't answer while it is being deleted no longer holds up the deletion of other Clusters and organisations.
 - System health now says when a worker host has less than 10 GiB of disk space left, before new workers stop starting there (5 GiB) and before builds and saves fail.
