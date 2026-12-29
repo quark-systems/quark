@@ -6783,6 +6783,9 @@ struct DeletingCluster {
     released: std::sync::Mutex<Vec<(String, Vec<String>)>>,
     /// A delete in "hang" waits here until the test lets it go.
     gate: tokio::sync::Notify,
+    /// Deletes running now, and the most that ever ran at once.
+    in_flight: AtomicU64,
+    max_in_flight: AtomicU64,
 }
 
 impl DeletingCluster {
@@ -6791,6 +6794,30 @@ impl DeletingCluster {
             .lock()
             .unwrap()
             .insert(dp.into(), behaviour.into());
+    }
+    async fn delete_inner(&self, data_plane: &str) -> anyhow::Result<()> {
+        self.deletes.lock().unwrap().push(data_plane.into());
+        let behaviour = self.behaviour.lock().unwrap().get(data_plane).cloned();
+        match behaviour.as_deref() {
+            Some("busy") => Err(anyhow::Error::new(
+                quark_control::clusters::DeleteError::Busy,
+            )),
+            Some("failed") => Err(anyhow::Error::new(
+                quark_control::clusters::DeleteError::Failed,
+            )),
+            Some("unreachable") => Err(anyhow::Error::new(
+                quark_control::clusters::DeleteError::Unreachable,
+            )),
+            Some("hang") => {
+                self.gate.notified().await;
+                Ok(())
+            }
+            Some("slow") => {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -6815,24 +6842,11 @@ impl quark_control::clusters::Clusters for DeletingCluster {
         Ok(())
     }
     async fn delete(&self, data_plane: &str) -> anyhow::Result<()> {
-        self.deletes.lock().unwrap().push(data_plane.into());
-        let behaviour = self.behaviour.lock().unwrap().get(data_plane).cloned();
-        match behaviour.as_deref() {
-            Some("busy") => Err(anyhow::Error::new(
-                quark_control::clusters::DeleteError::Busy,
-            )),
-            Some("failed") => Err(anyhow::Error::new(
-                quark_control::clusters::DeleteError::Failed,
-            )),
-            Some("unreachable") => Err(anyhow::Error::new(
-                quark_control::clusters::DeleteError::Unreachable,
-            )),
-            Some("hang") => {
-                self.gate.notified().await;
-                Ok(())
-            }
-            _ => Ok(()),
-        }
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+        let result = self.delete_inner(data_plane).await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        result
     }
     async fn act(
         &self,
@@ -7261,6 +7275,218 @@ async fn the_background_round_retries_deleting_clusters_after_its_wait() {
             .unwrap()
     );
     assert!(cluster_status(&r, &at, &org).await.is_empty());
+}
+
+async fn make_deleting_org(r: &axum::Router, at: &str, name: &str) -> String {
+    let (_, o, _) = call(r, "POST", "/v1/orgs", Some(at), Some(json!({"name": name}))).await;
+    o["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_hanging_ask_does_not_hold_up_the_rest_of_the_round() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    // One hanging Cluster, first so the old groups-of-four waited on it.
+    let hang_org = make_deleting_org(&r, &at, "HangOrg").await;
+    let (hang, _) = make_cluster(&r, &at, &hang_org, "hang").await;
+    cluster.set(&hang, "hang");
+    // More than four other Clusters, one per organisation (one
+    // runtime per person per organisation).
+    let mut others: Vec<(String, String)> = Vec::new();
+    for i in 0..6 {
+        let org = make_deleting_org(&r, &at, &format!("Other{i}Org")).await;
+        let (id, _) = make_cluster(&r, &at, &org, &format!("other{i}")).await;
+        others.push((org, id));
+    }
+    // An organisation whose last Cluster is among the round's others.
+    let last_org = make_deleting_org(&r, &at, "LastOrg").await;
+    let (last, _) = make_cluster(&r, &at, &last_org, "last").await;
+    // An organisation with no Clusters, waiting to be deleted.
+    let empty_org = make_deleting_org(&r, &at, "EmptyOrg").await;
+    app.db.mark_org_deleting(&empty_org).await.unwrap();
+    app.db.mark_org_deleting(&last_org).await.unwrap();
+    for id in std::iter::once(&hang)
+        .chain(others.iter().map(|(_, id)| id))
+        .chain(std::iter::once(&last))
+    {
+        app.db.begin_deleting(id).await.unwrap();
+    }
+    let url = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").unwrap();
+    for id in std::iter::once(&hang)
+        .chain(others.iter().map(|(_, id)| id))
+        .chain(std::iter::once(&last))
+    {
+        raw_sql(
+            &url,
+            "UPDATE data_planes SET last_delete_attempt_at = now() - interval '10 minutes' WHERE id = $1",
+            &[id],
+        )
+        .await;
+    }
+    let sweep_app = app.clone();
+    let sweep = tokio::spawn(async move {
+        quark_control::deletions::sweep(&sweep_app, OffsetDateTime::now_utc()).await
+    });
+    // While the hanging ask still holds, every other Cluster is
+    // deleted and both organisations are gone.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let mut others_gone = true;
+        for (org, _) in &others {
+            others_gone &= cluster_status(&r, &at, org).await.is_empty();
+        }
+        let last_gone = call(
+            &r,
+            "GET",
+            &format!("/v1/orgs/{last_org}/members"),
+            Some(&at),
+            None,
+        )
+        .await
+        .0 == StatusCode::NOT_FOUND;
+        let empty_gone = call(
+            &r,
+            "GET",
+            &format!("/v1/orgs/{empty_org}/members"),
+            Some(&at),
+            None,
+        )
+        .await
+        .0 == StatusCode::NOT_FOUND;
+        if others_gone && last_gone && empty_gone {
+            break;
+        }
+        assert!(
+            !sweep.is_finished(),
+            "the round ended while the hanging ask still held: others_gone={others_gone} last_gone={last_gone} empty_gone={empty_gone}"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the other Clusters and organisations were not finished while one ask hung"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(cluster_status(&r, &at, &hang_org).await.len(), 1);
+    cluster.gate.notify_one();
+    sweep.await.unwrap().unwrap();
+    assert!(cluster_status(&r, &at, &hang_org).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_hanging_cluster_marked_by_the_round_does_not_hold_up_a_due_cluster() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    // First source: the round itself marks this live Cluster, in an
+    // organisation being deleted, and asks it. It hangs.
+    let hang_org = make_deleting_org(&r, &at, "MarkedHangOrg").await;
+    let (hang, _) = make_cluster(&r, &at, &hang_org, "hang").await;
+    cluster.set(&hang, "hang");
+    app.db.mark_org_deleting(&hang_org).await.unwrap();
+    // Second source: a `deleting` Cluster whose wait has passed.
+    let other_org = make_deleting_org(&r, &at, "DueOtherOrg").await;
+    let (other, _) = make_cluster(&r, &at, &other_org, "other").await;
+    app.db.begin_deleting(&other).await.unwrap();
+    let url = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").unwrap();
+    raw_sql(
+        &url,
+        "UPDATE data_planes SET last_delete_attempt_at = now() - interval '10 minutes' WHERE id = $1",
+        &[&other],
+    )
+    .await;
+    let sweep_app = app.clone();
+    let sweep = tokio::spawn(async move {
+        quark_control::deletions::sweep(&sweep_app, OffsetDateTime::now_utc()).await
+    });
+    // The due Cluster is deleted while the first-source ask hangs,
+    // and the hanging Cluster was asked exactly once this round.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let other_gone = cluster_status(&r, &at, &other_org).await.is_empty();
+        let hang_asked_once = cluster
+            .deletes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|id| *id == &hang)
+            .count()
+            == 1;
+        if other_gone && hang_asked_once {
+            break;
+        }
+        assert!(
+            !sweep.is_finished(),
+            "the round ended while the marked Cluster's ask still hung: other_gone={other_gone} hang_asked_once={hang_asked_once}"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the due Cluster was not deleted while a Cluster marked by the round hung"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(cluster_status(&r, &at, &hang_org).await.len(), 1);
+    cluster.gate.notify_one();
+    sweep.await.unwrap().unwrap();
+    assert_eq!(
+        cluster
+            .deletes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|id| *id == &hang)
+            .count(),
+        1,
+        "the hanging Cluster was asked more than once in the round"
+    );
+    assert!(cluster_status(&r, &at, &hang_org).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_round_never_asks_more_than_four_clusters_at_once() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let mut orgs = Vec::new();
+    let mut ids = Vec::new();
+    for i in 0..9 {
+        let org = make_deleting_org(&r, &at, &format!("Cap{i}Org")).await;
+        let (id, _) = make_cluster(&r, &at, &org, &format!("slow{i}")).await;
+        cluster.set(&id, "slow");
+        app.db.begin_deleting(&id).await.unwrap();
+        orgs.push(org);
+        ids.push(id);
+    }
+    let url = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").unwrap();
+    for id in &ids {
+        raw_sql(
+            &url,
+            "UPDATE data_planes SET last_delete_attempt_at = now() - interval '10 minutes' WHERE id = $1",
+            &[id],
+        )
+        .await;
+    }
+    quark_control::deletions::sweep(&app, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    for org in &orgs {
+        assert!(cluster_status(&r, &at, org).await.is_empty());
+    }
+    let max = cluster.max_in_flight.load(Ordering::SeqCst);
+    assert!(max <= 4, "more than four asks ran at once: {max}");
+    assert!(max > 1, "asks did not run together: {max}");
 }
 
 #[tokio::test]
