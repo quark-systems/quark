@@ -5,7 +5,7 @@ const open = (page: import("@playwright/test").Page, hash: string) => page.goto(
 
 test("terminal drawer: Ctrl+` opens the Project's shell, keys reach it, and Cmd+` leaves it alone", async ({ page }) => {
   await open(page, "#/p/website");
-  await expect(page.getByTestId("connection")).toContainText("connected");
+  await expect(page.getByTestId("connection")).toHaveText("connected");
   const drawer = page.getByTestId("shell-drawer");
 
   await page.keyboard.press("Meta+Backquote");
@@ -44,7 +44,7 @@ test("terminal drawer: a shell whose stream is cut comes back, with the keys typ
     cut = () => void ws.close();
   });
   await open(page, "#/p/website");
-  await expect(page.getByTestId("connection")).toContainText("connected");
+  await expect(page.getByTestId("connection")).toHaveText("connected");
   await page.keyboard.press("Control+Backquote");
   const term = page.getByTestId("shell-drawer").locator('[data-testid^="shell-term-"]').first();
   await expect(term).toContainText("$");

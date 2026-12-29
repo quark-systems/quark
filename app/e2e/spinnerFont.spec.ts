@@ -21,7 +21,7 @@ const SPINNER_GLYPHS: [number, number[]][] = [
 
 test("OpenCode's spinner glyphs draw as quarter blocks, and ordinary text keeps its width", async ({ page }, testInfo) => {
   await open(page, "#/p/website");
-  await expect(page.getByTestId("connection")).toContainText("connected");
+  await expect(page.getByTestId("connection")).toHaveText("connected");
   await page.keyboard.press("Control+Backquote");
   const drawer = page.getByTestId("shell-drawer");
   const term = drawer.locator('[data-testid^="shell-term-"]').first();
@@ -87,7 +87,7 @@ test("OpenCode's spinner glyphs draw as quarter blocks, and ordinary text keeps 
 
 test("every BLOCK OCTANT spinner glyph draws its octants, one cell wide", async ({ page }, testInfo) => {
   await open(page, "#/p/website");
-  await expect(page.getByTestId("connection")).toContainText("connected");
+  await expect(page.getByTestId("connection")).toHaveText("connected");
   await page.keyboard.press("Control+Backquote");
   const drawer = page.getByTestId("shell-drawer");
   const term = drawer.locator('[data-testid^="shell-term-"]').first();

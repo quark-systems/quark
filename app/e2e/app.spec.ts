@@ -81,7 +81,7 @@ test("creates a project and lands on its board", async ({ page }) => {
 
 test("the board updates live when the coordinator queues a task", async ({ page }) => {
   await open(page, "#/p/quark");
-  await expect(page.getByTestId("connection")).toHaveText(/connected/);
+  await expect(page.getByTestId("connection")).toHaveText("connected");
   const chat = page.getByTestId("coordinator-chat");
   await expect(chat).toContainText("Dispatched two workers");
   await chat.getByLabel("Message the coordinator").fill("Add tests for the parser");
@@ -97,7 +97,7 @@ test("the board updates live when the coordinator queues a task", async ({ page 
 
 test("coordinator chat: a message sent while the coordinator works waits, editable, until the step ends", async ({ page }) => {
   await open(page, "#/p/website");
-  await expect(page.getByTestId("connection")).toHaveText(/connected/);
+  await expect(page.getByTestId("connection")).toHaveText("connected");
   const chat = page.getByTestId("coordinator-chat");
   const working = (on: boolean) => page.evaluate(async (on) => {
     await fetch("http://127.0.0.1:7392/mock/coordinators/website/working", { method: "POST", body: JSON.stringify({ working: on }) });

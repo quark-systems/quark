@@ -5,7 +5,7 @@ const open = (page: import("@playwright/test").Page, hash: string) => page.goto(
 
 test("catalogue: every shared part with when to use it, searchable, reached from the palette", async ({ page }) => {
   await open(page, "#/");
-  await expect(page.getByTestId("connection")).toContainText("connected");
+  await expect(page.getByTestId("connection")).toHaveText("connected");
   await page.keyboard.press("Control+p");
   await page.getByPlaceholder(/Jump to/).fill("component catalogue");
   await page.keyboard.press("Enter");
@@ -248,7 +248,7 @@ test("activity: the project's whole run as one timeline, with what waits on you 
   const note = "Run cargo fmt before every push; CI rejects unformatted Rust.";
   await page.request.post("http://127.0.0.1:7392/mock/projects/quark/memory/proposals", { data: { text: note } });
   await open(page, "#/p/quark");
-  await expect(page.getByTestId("connection")).toContainText("connected");
+  await expect(page.getByTestId("connection")).toHaveText("connected");
   await page.getByTestId("panel-tab-activity").click();
   const feed = page.getByTestId("activity-feed");
   const moments = feed.getByTestId("activity-moment");
