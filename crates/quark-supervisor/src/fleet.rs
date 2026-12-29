@@ -473,7 +473,14 @@ impl Worker {
             .iter()
             .filter(|s| {
                 s.delivered_to.is_some()
-                    && s.answered_at.is_none()
+                    // A message whose turn ended without a closing
+                    // report keeps its round open (`read_unanswered`)
+                    // even though the turn end set `answered_at`: a
+                    // fresh session has none of the history, so it
+                    // goes again. A resumed session already holds
+                    // a message it read, so the `read_at` exclusion
+                    // below still leaves it out.
+                    && (s.answered_at.is_none() || s.read_unanswered)
                     && !s.text.starts_with(FLEET_CHECK_NUDGE_PREFIX)
                     && !(resume && s.read_at.is_some())
             })
@@ -2849,6 +2856,96 @@ mod tests {
             .get(&ProjectId::from("p"), &TaskId::from("t1"))
             .unwrap()
             .round_open());
+    }
+
+    #[tokio::test]
+    async fn a_read_unanswered_message_is_handed_to_a_fresh_session_not_a_resume() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let get = |fleet: &Fleet| {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+        };
+        for (seq, e) in [
+            (
+                3,
+                SupervisorEvent::Steer {
+                    id: "s1".into(),
+                    text: "fix it".into(),
+                    start_id: None,
+                },
+            ),
+            (
+                4,
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet
+                .apply(&supervisor_event(seq, "t1", sys_ts(110), e))
+                .await
+                .unwrap();
+        }
+        fleet
+            .apply(&worker_event(
+                5,
+                "t1",
+                "g1",
+                sys_ts(120),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g1",
+                sys_ts(130),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let w = get(&fleet);
+        assert!(w.round_open());
+        assert_eq!(
+            w.handed_over(false)
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1"],
+            "a fresh session gets the unclosed request again"
+        );
+        assert!(
+            w.handed_over(true).is_empty(),
+            "a resumed session already holds it"
+        );
+        // A closing report ends it for both.
+        fleet
+            .apply(&worker_event(
+                7,
+                "t1",
+                "g1",
+                sys_ts(140),
+                WorkerMessage::Done {
+                    summary: "done".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(get(&fleet).handed_over(false).is_empty());
     }
 
     #[tokio::test]
