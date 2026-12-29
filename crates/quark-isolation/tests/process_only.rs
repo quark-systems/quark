@@ -45,7 +45,74 @@ fn spec(cwd: &Path, script: &str) -> ProcessSpec {
     }
 }
 
-fn spawn_wrap(iso: &HostIsolation, s: &ProcessSpec, setsid: bool) -> Child {
+/// An owned sandbox child. On drop, if the child was never waited
+/// for, it kills the process group it started (by the saved pid,
+/// which is the group id when the child made its own session) and
+/// waits, so a panic or failed assertion cannot leave bwrap and
+/// its agent running — including when the outer bwrap has already
+/// died but the process inside lives on. While the child has not
+/// been waited for, its id cannot be given to anybody else, so the
+/// group kill is sent first and the wait after; a failing kill (no
+/// such group) is ignored. If the child was already waited for,
+/// the pid may belong to somebody else by then, so nothing is
+/// signalled.
+struct SandboxChild {
+    child: Option<Child>,
+    group: bool,
+    waited: bool,
+}
+
+impl SandboxChild {
+    fn id(&self) -> u32 {
+        self.child.as_ref().unwrap().id()
+    }
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let status = self.child.as_mut().unwrap().try_wait()?;
+        if status.is_some() {
+            // try_wait took the exit status: the child has been
+            // waited for, and its id may be reused from here on.
+            self.waited = true;
+        }
+        Ok(status)
+    }
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.waited = true;
+        self.child.as_mut().unwrap().wait()
+    }
+    /// Signal the child's process group (its pid is the group id
+    /// when the child made its own session).
+    fn signal_group(&self, sig: i32) {
+        signal(-(self.id() as i32), sig);
+    }
+}
+
+impl Drop for SandboxChild {
+    fn drop(&mut self) {
+        if self.waited {
+            return;
+        }
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
+        // Kill the group FIRST, before waiting: while the child has
+        // not been waited for, its id cannot be reused, and the
+        // agent inside may still be running even if the outer
+        // bwrap has already died. A failing kill (no such group)
+        // is ignored.
+        if self.group {
+            let _ = unsafe { kill(-(child.id() as i32), 9) };
+        } else {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+}
+
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+fn spawn_wrap(iso: &HostIsolation, s: &ProcessSpec, setsid: bool) -> SandboxChild {
     let (argv, env) = iso
         .wrap_process_only(s, ProcessOnlyOptions::default())
         .unwrap();
@@ -66,8 +133,17 @@ fn spawn_wrap(iso: &HostIsolation, s: &ProcessSpec, setsid: bool) -> Child {
             });
         }
     }
-    cmd.spawn().unwrap()
+    SandboxChild {
+        child: Some(cmd.spawn().unwrap()),
+        group: setsid,
+        waited: false,
+    }
 }
+
+/// A loop that ends by itself after about 60 seconds, longer than
+/// any test needs, so a sandbox started by a test that is itself
+/// killed (SIGKILL, timeout) does not run forever.
+const LOOP_60: &str = "i=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done";
 
 fn run(iso: &HostIsolation, s: &ProcessSpec) -> std::process::Output {
     let (argv, env) = iso
@@ -97,14 +173,7 @@ fn alive(pid: u32) -> bool {
 }
 
 fn signal(pid: i32, sig: i32) {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
     assert_eq!(unsafe { kill(pid, sig) }, 0, "kill({pid}, {sig})");
-}
-
-fn setsid_child(child: &mut Child) -> i32 {
-    child.id() as i32
 }
 
 unsafe fn libc_setsid() -> i32 {
@@ -129,6 +198,31 @@ impl Helper {
     }
     fn pid(&self) -> u32 {
         self.0.id()
+    }
+}
+
+/// A helper process the test started itself, stopped only by its
+/// saved pid, on drop too (so a panic cannot leave it running).
+struct OwnedProcess(Child);
+
+impl OwnedProcess {
+    fn start(mut cmd: Command) -> Self {
+        Self(
+            cmd.stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.0.wait()
+    }
+}
+
+impl Drop for OwnedProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -214,7 +308,10 @@ async fn wrapper_survives_the_thread_that_started_it_without_die_with_parent() {
         return;
     };
     let exe = exe.clone();
-    let (tx, rx) = std::sync::mpsc::channel::<Child>();
+    // No --die-with-parent: this test proves the wrapper survives
+    // the thread that started it. The starting thread ends at once,
+    // so the guard must be sent with the child and dropped here.
+    let (tx, rx) = std::sync::mpsc::channel::<SandboxChild>();
     let dir = tempfile::tempdir().unwrap();
     let ready = dir.path().join("ready");
     let beat = dir.path().join("beat");
@@ -227,7 +324,7 @@ async fn wrapper_survives_the_thread_that_started_it_without_die_with_parent() {
             .arg("/bin/sh")
             .arg("-c")
             .arg(format!(
-                "touch {}; while :; do echo x >> {}; sleep 0.1; done",
+                "touch {}; i=0; while [ $i -lt 600 ]; do echo x >> {}; sleep 0.1; i=$((i + 1)); done",
                 ready_in.display(),
                 beat_in.display()
             ))
@@ -242,7 +339,11 @@ async fn wrapper_survives_the_thread_that_started_it_without_die_with_parent() {
                 Ok(())
             });
         }
-        tx.send(cmd.spawn().unwrap()).unwrap();
+        let _ = tx.send(SandboxChild {
+            child: Some(cmd.spawn().unwrap()),
+            group: true,
+            waited: false,
+        });
     });
     let mut child = rx.recv().unwrap();
     wait_for(&ready, "ready");
@@ -254,7 +355,7 @@ async fn wrapper_survives_the_thread_that_started_it_without_die_with_parent() {
     );
     // Kill the whole group: killing bwrap alone leaves the
     // process inside running (that is the point of the group).
-    signal(-(child.id() as i32), 9);
+    child.signal_group(9);
     assert_eq!(child.wait().unwrap().signal(), Some(9));
     // The process inside must be gone too.
     let before = std::fs::metadata(&beat).unwrap().len();
@@ -293,7 +394,8 @@ async fn only_processes_are_separated() {
              addr = libc.shmat(id, None, 0)\n\
              ctypes.memmove(addr, b'shared', 6)\n\
              open({ready:?}, 'w').close()\n\
-             while not os.path.exists({stop:?}):\n\
+             deadline = time.time() + 60\n\
+             while not os.path.exists({stop:?}) and time.time() < deadline:\n\
              \x20   time.sleep(0.05)\n\
              libc.shmctl(id, 0, None)\n",
             ready = ready.display().to_string(),
@@ -301,12 +403,9 @@ async fn only_processes_are_separated() {
         ),
     )
     .unwrap();
-    let mut outside = Command::new("python3")
-        .arg(&helper)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut helper_cmd = Command::new("python3");
+    helper_cmd.arg(&helper);
+    let mut outside = OwnedProcess::start(helper_cmd);
     wait_for(&ready, "shm ready");
     let inside_py = format!(
         "import ctypes; libc=ctypes.CDLL(None); \
@@ -317,6 +416,8 @@ async fn only_processes_are_separated() {
     );
     let out = run(&iso, &spec(wt.path(), &format!("python3 -c {inside_py:?}")));
     // Stop the helper so it removes the segment, then assert.
+    // (If the assertion above panics first, OwnedProcess's drop
+    // kills the helper by its saved pid.)
     std::fs::write(&stop, "").unwrap();
     let _ = outside.wait();
     assert!(
@@ -348,13 +449,13 @@ async fn group_signals_reach_the_agent_and_its_exit_code_passes() {
         let ready = wt.path().join("ready");
         let script = format!(
             "trap 'echo trapped > {mark}; sleep 1; exit {code}' {name}; \
-             echo ready > {ready}; while :; do sleep 0.1; done",
+             echo ready > {ready}; {LOOP_60}",
             mark = mark.display(),
             ready = ready.display(),
         );
         let mut child = spawn_wrap(&iso, &spec(wt.path(), &script), true);
         wait_for(&ready, "ready");
-        signal(-setsid_child(&mut child), sig);
+        child.signal_group(sig);
         let status = child.wait().unwrap();
         assert_eq!(status.code(), Some(code), "signal {name}");
         assert!(mark.exists(), "agent did not trap {name}");
@@ -390,7 +491,7 @@ async fn signal_to_outer_pid_only_does_not_reach_the_agent() {
     let ready = wt.path().join("ready");
     let script = format!(
         "trap 'echo trapped > {mark}; exit 42' HUP; \
-         echo ready > {ready}; while :; do sleep 0.1; done",
+         echo ready > {ready}; {LOOP_60}",
         mark = mark.display(),
         ready = ready.display(),
     );
@@ -401,7 +502,7 @@ async fn signal_to_outer_pid_only_does_not_reach_the_agent() {
     assert!(alive(child.id()), "wrapper died from outer-pid HUP");
     assert!(!mark.exists(), "agent saw an outer-pid-only HUP");
     // Clean up by group KILL, by the saved pid only.
-    signal(-setsid_child(&mut child), 9);
+    child.signal_group(9);
     assert_eq!(child.wait().unwrap().signal(), Some(9));
 }
 
@@ -414,15 +515,15 @@ async fn kill_to_group_leaves_nothing_behind() {
     // Agent ignores HUP and starts a child in its own session; the
     // child heartbeats to a file. KILL to the group must end both.
     let script = format!(
-        "trap '' HUP; setsid sh -c 'while :; do echo x >> {beat}; sleep 0.2; done' & \
-         echo ready > {ready}; while :; do sleep 0.1; done",
+        "trap '' HUP; setsid sh -c 'i=0; while [ $i -lt 300 ]; do echo x >> {beat}; sleep 0.2; i=$((i + 1)); done' & \
+         echo ready > {ready}; {LOOP_60}",
         beat = beat.display(),
         ready = ready.display(),
     );
     let mut child = spawn_wrap(&iso, &spec(wt.path(), &script), true);
     wait_for(&ready, "ready");
     wait_for(&beat, "beat");
-    signal(-setsid_child(&mut child), 9);
+    child.signal_group(9);
     assert_eq!(child.wait().unwrap().signal(), Some(9));
     let size_before = std::fs::metadata(&beat).unwrap().len();
     std::thread::sleep(Duration::from_millis(600));
@@ -483,7 +584,9 @@ else:
         os.write(fd, b"\x1a")
         time.sleep(0.5)
         os.kill(pid, 0)  # still alive: orphaned groups drop TSTP
-        os.kill(pid, 9)
+        # pty.fork makes the child leader of its own group, so a
+        # group KILL ends the process inside too, not only bwrap.
+        os.killpg(pid, 9)
         os.waitpid(pid, 0)
 "#,
     )
@@ -512,7 +615,7 @@ else:
         (
             "c",
             format!(
-                "trap 'echo trapped > {}; exit 44' INT; echo ready > {}; while :; do sleep 0.1; done",
+                "trap 'echo trapped > {}; exit 44' INT; echo ready > {}; {LOOP_60}",
                 wt.path().join("c").join("mark").display(),
                 wt.path().join("c").join("ready").display(),
             ),
@@ -569,6 +672,85 @@ async fn ssh_config_works_inside() {
         "ssh -G failed inside: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[tokio::test]
+async fn guard_kills_the_sandbox_when_the_closure_panics() {
+    let Some(iso) = host().await else { return };
+    let wt = scratch();
+    let ready = wt.path().join("ready");
+    let beat = wt.path().join("beat");
+    let script = format!(
+        "echo ready > {ready}; i=0; while [ $i -lt 600 ]; do echo x >> {beat}; sleep 0.1; i=$((i + 1)); done",
+        ready = ready.display(),
+        beat = beat.display(),
+    );
+    let guard = spawn_wrap(&iso, &spec(wt.path(), &script), true);
+    let pid = guard.id();
+    wait_for(&ready, "ready");
+    wait_for(&beat, "beat");
+    assert!(alive(pid));
+    // The guard is dropped by the unwind: without its Drop the
+    // sandbox would keep beating for the full 60 seconds.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        assert!(alive(guard.id()), "sandbox died before the panic");
+        // `guard` is dropped by this unwind, not explicitly.
+        panic!("guard test: unwinding with the sandbox still running");
+    }));
+    assert!(result.is_err());
+    assert!(
+        !alive(pid),
+        "guard did not kill sandbox pid {pid} on unwind"
+    );
+    let before = std::fs::metadata(&beat).unwrap().len();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        before,
+        std::fs::metadata(&beat).unwrap().len(),
+        "agent inside the sandbox survived the guard"
+    );
+}
+
+/// Killing only the outer bwrap (by its id, not the group) leaves
+/// the agent inside beating. Dropping the guard — without ever
+/// waiting for the child — must still end it, by killing the group
+/// first and waiting after.
+#[tokio::test]
+async fn guard_kills_the_agent_when_only_the_outer_bwrap_died() {
+    let Some(iso) = host().await else { return };
+    let wt = scratch();
+    let ready = wt.path().join("ready");
+    let beat = wt.path().join("beat");
+    let script = format!(
+        "echo ready > {ready}; i=0; while [ $i -lt 600 ]; do echo x >> {beat}; sleep 0.1; i=$((i + 1)); done",
+        ready = ready.display(),
+        beat = beat.display(),
+    );
+    let guard = spawn_wrap(&iso, &spec(wt.path(), &script), true);
+    let pid = guard.id();
+    wait_for(&ready, "ready");
+    wait_for(&beat, "beat");
+    assert!(alive(pid));
+    // Kill the outer pid only, by the saved id. Do not wait for
+    // the child: the guard must cope with the outer process
+    // already being dead (or a zombie) while the agent lives on.
+    signal(pid as i32, 9);
+    std::thread::sleep(Duration::from_millis(300));
+    let before = std::fs::metadata(&beat).unwrap().len();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        std::fs::metadata(&beat).unwrap().len() > before,
+        "agent inside stopped when only the outer bwrap was killed"
+    );
+    drop(guard);
+    let after_drop = std::fs::metadata(&beat).unwrap().len();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        after_drop,
+        std::fs::metadata(&beat).unwrap().len(),
+        "agent inside survived dropping the guard"
+    );
+    assert!(!alive(pid), "outer bwrap pid {pid} still present");
 }
 
 #[tokio::test]

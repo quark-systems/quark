@@ -10,6 +10,7 @@ page lists every merged pull request.
 
 ### Added
 
+- Isolation tests now end their sandboxes even when a test fails or is interrupted, so no test sandbox is left running.
 - System health now says when a worker host has less than 10 GiB of disk space left, before new workers stop starting there (5 GiB) and before builds and saves fail.
 - Quark Cloud now says publicly which sign-in parameters it supports, so apps can ask before they sign in.
 - A pull request that was a draft and then marked ready no longer merges by itself after a new push changes it: Quark holds the merge, tells the coordinator what changed, and merges again once the coordinator releases the new head or the worker pushes the approved change back. A rebase of the same change still merges as before.
