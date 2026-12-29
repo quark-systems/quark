@@ -39,6 +39,7 @@ export async function startFakePostHog(options?: { elementsChainAsString?: boole
     autocapture_opt_out: false, heatmaps: { captureMode: "all", urlAllowlistEnforced: true, urlAllowlist: [] }, captureDeadClicks: true,
     autocaptureExceptions: true, capturePerformance: { web_vitals: true, network_timing: true },
     featureFlags: {}, supportedCompression: ["gzip-js"],
+    conversations: true, logs: { captureConsoleLogs: true },
   });
   const server: Server = createServer((req, res) => {
     res.setHeader("access-control-allow-origin", "*");
