@@ -13,7 +13,7 @@ import { quarkHref, useOpenQuark } from "./runtime";
 
 type Filter = "all" | "yours" | "attention";
 
-export interface ProjectState { state: PillState; label: string; attention: boolean; problem?: string }
+export interface ProjectState { state: PillState; label: string; attention: boolean; problem?: string; deleting?: boolean }
 
 /**
  * A project's state in one word. What stops it from running comes first (its runtime can't wake or
@@ -22,6 +22,8 @@ export interface ProjectState { state: PillState; label: string; attention: bool
 export function projectState(p: { status: string; activity?: string | null; kept_until?: string | null }, rt: ClusterRow | undefined): ProjectState {
   // Its owner left the org: it is stopped and kept, whatever its runtime last said.
   if (p.kept_until) return { state: "idle", label: "Kept", attention: false };
+  // Its runtime is being deleted: calm, not an error, and it can't be opened.
+  if (rt?.deleting) return { state: "queued", label: "Deleting", attention: false, problem: rt.problem, deleting: true };
   if (rt?.filter === "attention") return { state: "failed", label: rt.stateLabel, attention: true, problem: rt.problem };
   if (p.status !== "ready") return { state: "queued", label: p.status.charAt(0).toUpperCase() + p.status.slice(1), attention: false };
   if (rt?.stateLabel === "Asleep") return { state: "idle", label: "Asleep", attention: false };
@@ -127,7 +129,7 @@ export function Projects({ org, user, usageHref }: { org: CloudOrg; user: CloudU
             <Td><StatePill state={r.st.state} label={r.st.label} /></Td>
             <Td className="tabular-nums text-dim">{r.p.repos}</Td>
             <Td className="text-dim">{lastActive(r.p.last_active ?? r.p.updated_at)}</Td>
-            <Td right>{r.mine && <ButtonLink href={openHref(r)} className="h-7 px-2.5 text-s" aria-label={`Open ${r.p.name}`}>Open</ButtonLink>}</Td>
+            <Td right>{r.mine && !r.st.deleting && <ButtonLink href={openHref(r)} className="h-7 px-2.5 text-s" aria-label={`Open ${r.p.name}`}>Open</ButtonLink>}</Td>
           </tr>
         ))}
       </Table>
@@ -139,10 +141,10 @@ export function Projects({ org, user, usageHref }: { org: CloudOrg; user: CloudU
       )}
 
       <Drawer open={!!sel} onOpenChange={(o) => { if (!o) show(null); }} kicker="Project" title={sel?.p.name ?? ""} testid="project-drawer"
-        footer={sel?.mine ? <><Button kind="danger" data-testid="project-delete" onClick={() => setDeleting(sel)}>Delete project…</Button><ButtonLink kind="primary" href={openHref(sel)}>Open in Quark</ButtonLink></> : undefined}>
+        footer={sel?.mine && !sel.st.deleting ? <><Button kind="danger" data-testid="project-delete" onClick={() => setDeleting(sel)}>Delete project…</Button><ButtonLink kind="primary" href={openHref(sel)}>Open in Quark</ButtonLink></> : undefined}>
         {sel && (
           <>
-            {sel.st.problem && <Banner tone="danger" title={`${sel.st.label}.`} action={admin ? <ButtonLink href={usageHref(sel.p.runtime)}>See usage</ButtonLink> : undefined}>{sel.st.problem}</Banner>}
+            {sel.st.problem && <Banner tone={sel.st.deleting ? "info" : "danger"} title={`${sel.st.label}.`} action={admin ? <ButtonLink href={usageHref(sel.p.runtime)}>See usage</ButtonLink> : undefined}>{sel.st.problem}</Banner>}
             {sel.p.kept_until && <Banner tone="info" title={`Kept until ${dayOf(sel.p.kept_until)}.`}>Its owner is no longer in {org.name}, so it is stopped and nobody can open it. Inviting them again brings it back.</Banner>}
             <Facts rows={[
               ["Owner", sel.owner ? <span key="o" className="flex items-center gap-2"><PersonMark name={sel.owner.name} login={sel.owner.login} avatarUrl={sel.owner.avatar_url} />{sel.owner.name}{sel.mine && <Badge>You</Badge>}</span> : "—"],

@@ -1,7 +1,8 @@
 // The instance admin's pages (Instance.tsx) in words: sizes, the health line, alarm sections, how long
 // something has lasted, and the fleet as rows of a tree. Pure, so each rule is tested on its own.
 import type { Tone } from "../ui";
-import type { AlarmCounts, InstanceAlarm, InstanceFleet, InstanceNode, InstanceOrg, InstanceRuntime } from "./api";
+import type { AlarmCounts, InstanceAlarm, InstanceFleet, InstanceNode, InstanceOrg, InstanceRuntime, RuntimeMap } from "./api";
+import { deletingText } from "./model";
 
 /** "384 GiB", "1.9 TiB", "512 MiB"; a dash when not known. */
 export function bytes(n: number | null | undefined): string {
@@ -79,8 +80,19 @@ export function runtimeName(r: Pick<InstanceRuntime, "owner" | "id">): string {
   return r.owner?.name || (r.owner?.login ? `@${r.owner.login}` : r.id);
 }
 
+/** A `deleting` runtime's tries in words, for the fleet. */
+export function deletingNote(r: Pick<InstanceRuntime, "delete_attempts" | "last_delete_attempt_at">, now = Date.now()): string {
+  return deletingText(r.delete_attempts, r.last_delete_attempt_at, now);
+}
+
+/** Only a Quark Cloud administrator may forget a `deleting` runtime, and only once a try has failed. */
+export function canRemoveAnyway(r: Pick<InstanceRuntime, "status" | "delete_attempts">): boolean {
+  return r.status === "deleting" && (r.delete_attempts ?? 0) >= 1;
+}
+
 /** A runtime's state in a word. */
-export function runtimeWord(r: Pick<InstanceRuntime, "status" | "state" | "wake_error">): { state: "busy" | "done" | "idle" | "needs" | "queued" | "failed"; word: string } {
+export function runtimeWord(r: Pick<InstanceRuntime | RuntimeMap, "status" | "state" | "wake_error">): { state: "busy" | "done" | "idle" | "needs" | "queued" | "failed"; word: string } {
+  if (r.status === "deleting") return { state: "queued", word: "Deleting" };
   if (r.status === "pending") return { state: "queued", word: "Starting" };
   if (r.status === "failed") return { state: "failed", word: "Couldn't start" };
   if (r.status === "stopped") return { state: "idle", word: "Stopped" };
@@ -137,6 +149,7 @@ export function orgGroups(orgs: Pick<InstanceOrg, "id">[]): Map<string, number> 
 
 /** "6 runtimes, 4 worker hosts". */
 export function holds(n: InstanceNode, f: InstanceFleet): string {
+  // A runtime being deleted may still run on the node and use its memory.
   const rts = f.orgs.flatMap((o) => o.runtimes).filter((r) => n.runtimes.includes(r.id));
   const awake = rts.length;
   if (!awake) return n.system_bytes ? "System only" : "Nothing yet";
@@ -150,6 +163,10 @@ export function troubled(f: InstanceFleet): { orgs: Set<string>; runtimes: Set<s
     if (!counted(a) || a.state === "done") continue;
     if (a.org) orgs.add(a.org);
     if (a.runtime) runtimes.add(a.runtime);
+  }
+  // A deletion that has failed at least once needs an administrator's eye; the first try still running does not.
+  for (const o of f.orgs) for (const r of o.runtimes) {
+    if (r.status === "deleting" && (r.delete_attempts ?? 0) >= 1) { orgs.add(o.id); runtimes.add(r.id); }
   }
   return { orgs, runtimes };
 }
@@ -195,7 +212,7 @@ export function checks(f: InstanceFleet): Check[] {
       ? { group: "cluster", name: "Metrics", state: "idle", word: "Not set up", detail: "No Prometheus on this Quark Cluster" }
       : { group: "cluster", name: "Metrics", state: "warn", word: "Missing", detail: f.metrics.problem || "Prometheus not answering" });
   out.push({ group: "cloud", name: "Database", state: "done", word: "Passing", detail: "Answering" });
-  const versions = f.orgs.flatMap((o) => o.runtimes).map((r) => r.version).filter((v): v is string => !!v);
+  const versions = f.orgs.flatMap((o) => o.runtimes).filter((r) => r.status !== "deleting").map((r) => r.version).filter((v): v is string => !!v);
   if (versions.length) {
     const counts = new Map<string, number>();
     for (const v of versions) counts.set(v, (counts.get(v) ?? 0) + 1);

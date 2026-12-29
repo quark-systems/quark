@@ -34,7 +34,9 @@ export function useOpenQuark(org: CloudOrg, me: { id: string; name: string }) {
         // Another tab may have started it since the list was read: that answer means "it exists", so wait for it.
         // Any other refusal ends the wait with Quark Cloud's message, instead of spinning.
         await api.createCluster(org.id, `${me.name}'s runtime`).catch((e) => {
-          if (!(e instanceof ApiError && e.code === "has_runtime")) throw e;
+          if (e instanceof ApiError && e.code === "has_runtime") return;
+          if (e instanceof ApiError && e.code === "org_deleting") throw new Error("This org is being deleted, so a new runtime can't be started.");
+          throw e;
         });
       }
       let retried = false;

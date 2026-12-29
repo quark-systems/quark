@@ -28,6 +28,11 @@ export interface CloudCluster {
   created_at: string;
   /** The user who made it, when known. */
   created_by?: string | null;
+  /** Its org is being deleted; no new runtime can be started meanwhile. */
+  org_deleting?: boolean;
+  /** Deletion tries so far; 0 while the first ask still runs. */
+  delete_attempts?: number;
+  last_delete_attempt_at?: string | null;
 }
 
 type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";

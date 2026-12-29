@@ -115,17 +115,35 @@ export function Updates({ org, user }: { org: CloudOrg; user: CloudUser }) {
   const [ask, setAsk] = useState<Row[] | null>(null);
   const [policy, setPolicy] = useState<UpdatePolicy | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (background = false) => {
     const quiet = <T,>(p: Promise<T>, d: T) => p.catch(() => d);
     try {
+      // A background refresh takes no defaults and leaves the policy alone:
+      // one failed request must not empty the table or take the section
+      // (and unsaved edits in it) away.
       const [r, list, members, fleet, p] = await Promise.all([
-        api.releases(), quiet(api.clusters(org.id), []), quiet(api.members(org.id), []), quiet(api.fleet(org.id), null),
-        quiet<UpdatePolicy | null>(api.updatePolicy(org.id), null),
+        api.releases(),
+        background ? api.clusters(org.id) : quiet(api.clusters(org.id), []),
+        background ? api.members(org.id) : quiet(api.members(org.id), []),
+        background ? api.fleet(org.id) : quiet(api.fleet(org.id), null),
+        background ? null : quiet<UpdatePolicy | null>(api.updatePolicy(org.id), null),
       ]);
-      setRel(r); setRuntimes({ list, members, fleet }); setPolicy(p); setErr(null);
-    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+      setRel(r); setRuntimes({ list, members, fleet }); setErr(null);
+      if (!background) setPolicy(p);
+    } catch (e) { if (!background) setErr(e instanceof Error ? e.message : String(e)); }
   }, [org.id]);
   useEffect(() => { void load(); }, [load]);
+  // While a runtime is being deleted, look again every 30 seconds so the
+  // row follows it to the end. Hidden pages ask nothing, and look once
+  // when they come back.
+  useEffect(() => {
+    if (!runtimes.list.some((c) => c.status === "deleting")) return;
+    const tick = () => { if (document.visibilityState !== "hidden") void load(true); };
+    const onVisible = () => { if (document.visibilityState === "visible") tick(); };
+    const t = setInterval(tick, 30_000);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", onVisible); };
+  }, [runtimes.list, load]);
 
   const rows = useMemo<Row[]>(() => !rel ? [] : runtimes.list
     .filter((c) => admin || c.created_by === user.id)
@@ -133,7 +151,7 @@ export function Updates({ org, user }: { org: CloudOrg; user: CloudUser }) {
       const release = releaseOf(c.version, rel.releases);
       return {
         c, owner: runtimes.members.find((m) => m.user.id === c.created_by)?.user ?? null, mine: c.created_by === user.id,
-        release, behind: releasesBehind(release, rel.releases), ready: runtimes.fleet?.clusters[c.id]?.current === false,
+        release, behind: releasesBehind(release, rel.releases), ready: c.status !== "deleting" && runtimes.fleet?.clusters[c.id]?.current === false,
       };
     })
     .sort((a, b) => Number(b.mine) - Number(a.mine) || (b.behind ?? 0) - (a.behind ?? 0)), [rel, runtimes, admin, user.id]);
@@ -181,7 +199,8 @@ export function Updates({ org, user }: { org: CloudOrg; user: CloudUser }) {
                 <span className="truncate">{r.mine ? "You" : r.owner?.name ?? r.c.name}</span>
               </span></Td>
               <Td><span title={r.c.version ?? undefined}>{r.release?.id ?? <span className="font-mono text-s">{r.c.version ?? "—"}</span>}</span></Td>
-              <Td>{r.ready ? <Badge tone="action">{r.behind ? `${r.behind} ${r.behind === 1 ? "release" : "releases"} behind` : "Upgrade ready"}</Badge>
+              <Td>{r.c.status === "deleting" ? <span className="text-dim">Deleting</span>
+                : r.ready ? <Badge tone="action">{r.behind ? `${r.behind} ${r.behind === 1 ? "release" : "releases"} behind` : "Upgrade ready"}</Badge>
                 : r.behind === 0 || (r.release && r.behind === null) ? <span className="text-dim">Up to date</span>
                 : r.behind ? <span className="text-dim">{`${r.behind} ${r.behind === 1 ? "release" : "releases"} behind`}</span>
                 : <span className="text-dim">—</span>}</Td>
