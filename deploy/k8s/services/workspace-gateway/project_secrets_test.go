@@ -19,6 +19,9 @@ import (
 
 // memProjectSecrets is projectSecretStore in memory; values are kept to check what was sealed.
 type memProjectSecrets struct {
+	// mu guards every field below: the sweep's tests call the methods
+	// from two goroutines at once.
+	mu     sync.Mutex
 	meta   map[string]map[string]projectSecretMeta // dp#project -> id -> meta
 	values map[string]string                       // dp#project#id -> value
 	pins   map[string]string                       // dp#machine -> project
@@ -31,7 +34,17 @@ func newMemProjectSecrets() *memProjectSecrets {
 	return &memProjectSecrets{meta: map[string]map[string]projectSecretMeta{}, values: map[string]string{}, pins: map[string]string{}}
 }
 
+// setForgetErrOnce arms ForgetCluster's one-shot error, under the same
+// lock as the methods, for tests that set it while a sweep may run.
+func (m *memProjectSecrets) setForgetErrOnce(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.forgetErrOnce = err
+}
+
 func (m *memProjectSecrets) SaveSecret(_ context.Context, dp, project string, meta projectSecretMeta, value *string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	k := dp + "#" + project
 	if value == nil {
 		if _, ok := m.values[k+"#"+meta.ID]; !ok {
@@ -47,11 +60,15 @@ func (m *memProjectSecrets) SaveSecret(_ context.Context, dp, project string, me
 	return nil
 }
 func (m *memProjectSecrets) DeleteSecret(_ context.Context, dp, project, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	delete(m.meta[dp+"#"+project], id)
 	delete(m.values, dp+"#"+project+"#"+id)
 	return nil
 }
 func (m *memProjectSecrets) Secrets(_ context.Context, dp, project string) ([]projectSecretMeta, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	var all []projectSecretMeta
 	for _, s := range m.meta[dp+"#"+project] {
 		all = append(all, s)
@@ -60,6 +77,8 @@ func (m *memProjectSecrets) Secrets(_ context.Context, dp, project string) ([]pr
 	return all, nil
 }
 func (m *memProjectSecrets) PinMachine(_ context.Context, dp, machine, project string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if project == "" {
 		delete(m.pins, dp+"#"+machine)
 	} else {
@@ -68,12 +87,16 @@ func (m *memProjectSecrets) PinMachine(_ context.Context, dp, machine, project s
 	return nil
 }
 func (m *memProjectSecrets) Policy(_ context.Context, dp string) (secretPolicy, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if p, ok := m.policy[dp]; ok {
 		return p, nil
 	}
 	return defaultSecretPolicy, nil
 }
 func (m *memProjectSecrets) SetPolicy(_ context.Context, dp string, p secretPolicy) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.policy == nil {
 		m.policy = map[string]secretPolicy{}
 	}
@@ -81,6 +104,8 @@ func (m *memProjectSecrets) SetPolicy(_ context.Context, dp string, p secretPoli
 	return nil
 }
 func (m *memProjectSecrets) ForgetCluster(_ context.Context, dp string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.forgetErrOnce != nil {
 		err := m.forgetErrOnce
 		m.forgetErrOnce = nil
@@ -100,6 +125,8 @@ func (m *memProjectSecrets) ForgetCluster(_ context.Context, dp string) error {
 	return nil
 }
 func (m *memProjectSecrets) MachineProject(_ context.Context, dp, machine string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.pins[dp+"#"+machine], nil
 }
 

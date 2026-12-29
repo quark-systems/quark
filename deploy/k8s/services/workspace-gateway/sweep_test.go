@@ -148,7 +148,7 @@ func TestSweepFinishesADeletionStoppedAtEachStep(t *testing.T) {
 			f.prov.deleteErr = errors.New("worker delete failed")
 		}},
 		{"project secrets", func(_ *clusterFixture, _ *stateRig, secrets *memProjectSecrets) {
-			secrets.forgetErrOnce = errors.New("secrets failed")
+			secrets.setForgetErrOnce(errors.New("secrets failed"))
 		}},
 		{"state copy", func(_ *clusterFixture, rig *stateRig, _ *memProjectSecrets) {
 			rig.store.deleteErrOnce = errors.New("state delete failed")
