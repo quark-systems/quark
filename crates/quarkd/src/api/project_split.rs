@@ -279,13 +279,14 @@ impl Drop for Working {
 pub async fn apply_split(
     State(state): State<AppState>,
     axum::Extension(rt): axum::Extension<Arc<DaemonRuntime>>,
-    claims: Option<axum::Extension<Claims>>,
+    person: Option<axum::Extension<crate::person::Person>>,
     Path(id): Path<String>,
     Json(input): Json<ApplySplit>,
 ) -> Result<Json<SplitReport>, ApiError> {
-    let changed_by = claims
-        .as_deref()
-        .and_then(crate::person::Person::from_claims);
+    // The request's Person travels through `apply` and `make_teams`
+    // to `import_bundle`, where each team's new Project takes it
+    // as its starter and accountable person.
+    let changed_by = person.as_deref().cloned();
     // On its own task, so it finishes when the caller goes away.
     tokio::spawn(async move {
         let _one = Working::on(&id)?;

@@ -158,6 +158,13 @@ pub fn now_rfc3339() -> String {
         .expect("RFC 3339 formatting never fails for UTC")
 }
 
+/// Records on the store whether a call without a person is the
+/// declared person, from the config's gates (see
+/// [`Config::local_calls_are_declared`]).
+pub fn record_local_calls_are_declared(store: &Store, instance_id: &str, config: &Config) {
+    store.set_local_calls_are_declared(instance_id, config.local_calls_are_declared());
+}
+
 /// Opens the store, builds the engine adapter, starts the projector and
 /// serves the API until shutdown.
 pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
@@ -244,6 +251,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     let db_path = config.db_path();
     let store =
         Arc::new(Store::open(&db_path).with_context(|| format!("opening {}", db_path.display()))?);
+    record_local_calls_are_declared(&store, &instance_id, &config);
     // Owner rows written before issuers were kept stand for this
     // Quark's own Quark Cloud: fill their issuer from the configured
     // control plane, and remember it for the empty-issuer rule.

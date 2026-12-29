@@ -15031,6 +15031,28 @@
           }
         }
       },
+      "Accountable": {
+        "type": "object",
+        "description": "The one accountable person for a task, agent generation or Project,\nas a snapshot taken at first start. `source` is `not_known` and\n`person` absent when Quark could not tell who is accountable.",
+        "required": [
+          "source"
+        ],
+        "properties": {
+          "person": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PersonSnapshot"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/AccountableSource"
+          }
+        }
+      },
       "AccountableDto": {
         "type": "object",
         "required": [
@@ -15075,6 +15097,16 @@
             ]
           }
         }
+      },
+      "AccountableSource": {
+        "type": "string",
+        "description": "Why a person is accountable: they asked for the work, they are the\nProject's owner (the fallback), they are this Quark's declared\nperson on a Quark without sign-in and no owner, or it is not known.",
+        "enum": [
+          "asked",
+          "owner",
+          "declared",
+          "not_known"
+        ]
       },
       "ActOnDecision": {
         "type": "object",
@@ -23634,6 +23666,30 @@
           }
         }
       },
+      "PersonSnapshot": {
+        "type": "object",
+        "description": "A person as they were when a start was recorded, for the API:\nan opaque `id`, a display name (null when empty, when it equals\nthe subject, or when it contains `@`), and how they were\nverified. No token is ever held here. The issuer and subject\nstay in the stored columns of 0097, never in the API or live\nevents: with some providers the stored subject can be an email\naddress, and every client and agent reads the task list. No\nemail is asked for or kept in a column of its own.",
+        "required": [
+          "id",
+          "proof"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Opaque id, the same for the same person on one Quark (see\n`docs/engine/attribution.md`)."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proof": {
+            "type": "string",
+            "description": "`quark_cloud`, `oidc`, `gateway` or `declared`."
+          }
+        }
+      },
       "Persona": {
         "type": "object",
         "description": "One persona pack, as the app needs it. Prompt fragments stay in the\ndaemon.",
@@ -24071,6 +24127,17 @@
           "updated_at"
         ],
         "properties": {
+          "accountable": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Accountable",
+                "description": "Who was accountable for this Project at creation; absent when\nnot known. A snapshot, not the live owner (see the owner API)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "agent_config": {
             "oneOf": [
               {
@@ -24195,6 +24262,17 @@
           "standing_approval": {
             "type": "boolean",
             "description": "Merge this Project's pull requests as soon as they are green, without\nasking. Maps to the engine's merge posture for the Project's repos."
+          },
+          "started_by": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StartedBy",
+                "description": "What started this Project (its coordinator's first generation);\nabsent when not known. A creation snapshot, never rewritten."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "status": {
             "$ref": "#/components/schemas/ProjectStatus"
@@ -27974,6 +28052,46 @@
           }
         }
       },
+      "StartedBy": {
+        "type": "object",
+        "description": "What started something, as far as Quark could tell. `person` is set\nonly when `kind` is `person`. `ref` holds, per kind: the rule id\nfor `automatic_rule`, the tracker name for `issue_tracker`, and\nthe `Cause` (`Spawn`/`Relaunch`/`Recover`/`Wake`) for `quark`;\nabsent for `person`, `unknown` and — for now — `coordinator`,\nwhose generation id is not at hand where a task is started.",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/StarterKind"
+          },
+          "person": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PersonSnapshot"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "StarterKind": {
+        "type": "string",
+        "description": "What started a Project, task or agent generation.",
+        "enum": [
+          "person",
+          "coordinator",
+          "automatic_rule",
+          "issue_tracker",
+          "quark",
+          "unknown"
+        ]
+      },
       "State": {
         "type": "string",
         "enum": [
@@ -28237,6 +28355,17 @@
             ],
             "description": "The account the task's worker was started under (an `Account.id`),\nwhen the harness has accounts."
           },
+          "accountable": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Accountable",
+                "description": "Who is accountable for this task, as a snapshot at first start;\nabsent when not known. Never rewritten by a relaunch, wake,\nrecovery or a change of owner."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "branch": {
             "type": [
               "string",
@@ -28308,6 +28437,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "started_by": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StartedBy",
+                "description": "What started this task, as far as Quark could tell; absent when\nnot known (including tasks recorded before attribution landed).\nSet once at first start and never rewritten."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "state": {

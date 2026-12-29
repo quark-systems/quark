@@ -11,6 +11,7 @@
 mod account;
 mod activity;
 mod artifact;
+mod attribution;
 mod automation;
 mod beads;
 mod collection;
@@ -44,6 +45,7 @@ mod transcript;
 pub use account::*;
 pub use activity::*;
 pub use artifact::*;
+pub use attribution::*;
 pub use automation::*;
 pub use beads::*;
 pub use collection::*;

@@ -225,8 +225,10 @@ impl Store {
     }
 
     /// Sets the Project's owner. A change of owner — the new person
-    /// is not the same person as before, by `records_match` — writes
-    /// an `owner.change` entry to `audit_log` in the same transaction;
+    /// is not the same record as before, by `same_record` (the audit's
+    /// own comparison, never the permission comparison
+    /// `records_match`) — writes an `owner.change` entry to
+    /// `audit_log` in the same transaction;
     /// setting the same person again (even with a filled-in issuer,
     /// a new name or a different `runs_work`) writes none. This is
     /// the only path that writes an owner row, so import, split and

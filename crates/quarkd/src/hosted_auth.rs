@@ -1993,6 +1993,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_gateway_note_through_the_gate_starts_a_project_as_asked() {
+        use tower::ServiceExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (checker, issuer) = gateway_checker(dir.path(), "ws_1");
+        let checker = Arc::new(checker);
+        let store = Arc::new(crate::store::Store::open_in_memory().unwrap());
+        store.set_local_calls_are_declared("inst_1", false);
+        let state = crate::api::AppState {
+            store: store.clone(),
+            engine: Arc::new(crate::engine::StubEngine::new()),
+            harnesses: Arc::new(crate::harness::HarnessRegistry::new(
+                crate::harness::builtin(),
+                agent_host(dir.path()),
+            )),
+            accounts: Arc::new(crate::accounts::Accounts::new(
+                store.clone(),
+                Arc::new(crate::harness::HarnessRegistry::new(
+                    crate::harness::builtin(),
+                    agent_host(dir.path()),
+                )),
+                Arc::new(crate::accounts::StubQuota::new()),
+                &["CLAUDE_CONFIG_DIR"],
+            )),
+            sessions: crate::sessions::Sessions::disabled("unused"),
+            layout: crate::provision::Layout::new(dir.path().join("quark-home")),
+            chat: Arc::new(crate::chat::RecordingInput::new()),
+            forge: Arc::new(crate::forge::StubForge::new()),
+            events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+            triggers: None,
+            compaction: Default::default(),
+            beads: Default::default(),
+            coordinator: None,
+            side_chats: None,
+            pushes: false,
+        };
+        let app = crate::api::router_with_runtime(
+            state,
+            Arc::new(crate::runtime::DaemonRuntime::default()),
+            &[],
+        )
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let checker = checker.clone();
+                async move { check_gateway(req, next, &checker).await }
+            },
+        ));
+        let token = issuer
+            .gateway(
+                "sub_9",
+                "ws_1",
+                Some("Ada"),
+                Some("ada@example.com"),
+                Duration::from_secs(60),
+                time::OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/projects")
+            .header("content-type", "application/json")
+            .header(GATEWAY_IDENTITY_HEADER, &token)
+            .body(axum::body::Body::from(
+                json!({"name": "Gateway", "workspace_path": dir.path().join("ws").to_string_lossy()}).to_string(),
+            ))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["started_by"]["kind"], "person");
+        assert_eq!(body["started_by"]["person"]["proof"], "gateway");
+        assert_eq!(body["accountable"]["source"], "asked");
+        assert_eq!(body["accountable"]["person"]["name"], "Ada");
+        assert!(!serde_json::to_string(&body).unwrap().contains("sub_9"));
+    }
+
+    #[tokio::test]
     async fn gateway_refuses_missing_duplicate_wrong_and_expired_notes() {
         use tower::ServiceExt as _;
         let dir = tempfile::tempdir().unwrap();
@@ -2816,5 +2897,107 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         tracker.wait_idle().await;
+    }
+
+    fn agent_host(dir: &std::path::Path) -> crate::harness::HostEnv {
+        let home = dir.join("agent");
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(home.join("home/.claude")).unwrap();
+        std::fs::write(home.join("home/.claude/.credentials.json"), "{}").unwrap();
+        let mut exe = std::fs::File::create(bin.join("claude")).unwrap();
+        use std::io::Write as _;
+        write!(exe, "#!/bin/sh\necho '2.1.200 (Claude Code)'\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        crate::harness::HostEnv {
+            path: Some(bin.into_os_string()),
+            home: Some(home.join("home")),
+            vars: std::collections::HashMap::new(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oidc_token_through_the_gate_starts_a_project_as_asked() {
+        use axum::http::StatusCode;
+        use tower::ServiceExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let rsa = rsa_key();
+        let (verifier, store) = store_verifier(test_config(), rsa.1.clone()).await;
+        let state = crate::api::AppState {
+            store: store.clone(),
+            engine: Arc::new(crate::engine::StubEngine::new()),
+            harnesses: Arc::new(crate::harness::HarnessRegistry::new(
+                crate::harness::builtin(),
+                agent_host(home.path()),
+            )),
+            accounts: Arc::new(crate::accounts::Accounts::new(
+                store.clone(),
+                Arc::new(crate::harness::HarnessRegistry::new(
+                    crate::harness::builtin(),
+                    agent_host(home.path()),
+                )),
+                Arc::new(crate::accounts::StubQuota::new()),
+                &["CLAUDE_CONFIG_DIR"],
+            )),
+            sessions: crate::sessions::Sessions::disabled("unused"),
+            layout: crate::provision::Layout::new(home.path().join("quark-home")),
+            chat: Arc::new(crate::chat::RecordingInput::new()),
+            forge: Arc::new(crate::forge::StubForge::new()),
+            events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+            triggers: None,
+            compaction: Default::default(),
+            beads: Default::default(),
+            coordinator: None,
+            side_chats: None,
+            pushes: false,
+        };
+        store.set_local_calls_are_declared("inst_1", false);
+        let app = crate::api::router_with_runtime(
+            state,
+            Arc::new(crate::runtime::DaemonRuntime::default()),
+            &[],
+        )
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let verifier = verifier.clone();
+                async move { check(req, next, &verifier).await }
+            },
+        ));
+        let token = sign(
+            Alg::RS256,
+            &rsa.0,
+            &claims(now() + 300).modify(|c| {
+                c["sub"] = json!("sub_oidc_1");
+                c["name"] = json!("Grace Hopper");
+            }),
+        );
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/projects")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::from(
+                json!({"name": "Oidc Gate", "workspace_path": home.path().join("ws").to_string_lossy()}).to_string(),
+            ))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["started_by"]["kind"], "person");
+        assert_eq!(body["started_by"]["person"]["proof"], "oidc");
+        assert_eq!(body["accountable"]["source"], "asked");
+        assert_eq!(body["accountable"]["person"]["name"], "Grace Hopper");
+        assert!(!serde_json::to_string(&body).unwrap().contains("sub_oidc_1"));
     }
 }

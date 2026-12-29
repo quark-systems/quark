@@ -19,6 +19,7 @@ page lists every merged pull request.
 - Behind a gateway that signs in people itself, Quark can now know who is behind a request from a short-lived signed note the gateway adds, instead of only trusting the gateway. It is off by default and needs the gateway and each workspace to be set up together; nothing changes until both are.
 - The audit log now also records when a Project is deleted, who deleted it and who owned it, so the removal of its secrets is no longer the only trace.
 - Administrators can now view the audit log, with filters and paging, and choose how long it is kept (one year by default, or everything); older entries are then deleted on their own.
+- Projects and tasks now say what started them and who is accountable for them: the person who asked, or else the Project's owner, kept as a snapshot so a later change of owner does not rewrite history. On a Quark without sign-in, a local start names its one declared person. No email is shown in the API.
 
 ### Changed
 

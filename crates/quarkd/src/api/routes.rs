@@ -120,12 +120,17 @@ pub async fn list_projects(
 )]
 pub async fn create_project(
     State(state): State<AppState>,
+    person: Option<axum::Extension<crate::person::Person>>,
     claims: Option<axum::Extension<quark_auth::Claims>>,
+    access: Option<axum::Extension<crate::pairing::Access>>,
     axum::Extension(rt): axum::Extension<std::sync::Arc<crate::runtime::DaemonRuntime>>,
     Json(input): Json<CreateProject>,
 ) -> Result<(StatusCode, Json<Project>), ApiError> {
     // A token that stands for no person would leave the Project
-    // without an owner; refuse before anything is created.
+    // without an owner; refuse before anything is created. The
+    // `Person` extension is what the hosted and remote gates put
+    // in; `Claims` alone is only what Quark Cloud's gate puts in,
+    // and it is used here only for what concerns GitHub.
     if claims
         .as_deref()
         .is_some_and(|c| crate::person::Person::from_claims(c).is_none())
@@ -141,12 +146,11 @@ pub async fn create_project(
     }
     // On a data plane its creator is accountable for its commits.
     let owner = super::owners::caller_as_owner(claims.as_deref());
-    let changed_by = claims
-        .as_deref()
-        .and_then(crate::person::Person::from_claims);
+    let changed_by = person.as_deref().cloned();
+    let device = access.as_deref().map(|a| a.device.clone());
     Ok((
         StatusCode::CREATED,
-        Json(create_and_provision(&state, input, owner, changed_by).await?),
+        Json(create_and_provision_as(&state, None, input, owner, changed_by, device).await?),
     ))
 }
 
@@ -158,7 +162,7 @@ pub(super) async fn create_and_provision(
     owner: Option<crate::store::ProjectOwner>,
     changed_by: Option<crate::person::Person>,
 ) -> Result<Project, ApiError> {
-    create_and_provision_as(state, None, input, owner, changed_by).await
+    create_and_provision_as(state, None, input, owner, changed_by, None).await
 }
 
 /// [`create_and_provision`] under `id` when given, as a Project import that
@@ -169,6 +173,7 @@ pub(super) async fn create_and_provision_as(
     input: CreateProject,
     owner: Option<crate::store::ProjectOwner>,
     changed_by: Option<crate::person::Person>,
+    device: Option<String>,
 ) -> Result<Project, ApiError> {
     let input = provision::normalize(input).map_err(ApiError::invalid)?;
     // A Project needs an agent to run its coordinator and workers.
@@ -192,9 +197,30 @@ pub(super) async fn create_and_provision_as(
         if let Some(o) = &owner {
             s.set_project_owner_by(&p.id, o, changed_by.as_ref())?;
         }
+        // What started the Project and who is accountable, as a
+        // creation snapshot; a later change of owner does not rewrite
+        // it. `changed_by` is the verified person, when the gate
+        // supplied one; on a Quark without sign-in a local call is
+        // the declared person; the owner is the accountable fallback.
+        let local = if changed_by.is_none() {
+            s.local_person()?
+        } else {
+            None
+        };
+        let starter = changed_by.as_ref().or(local.as_ref());
+        let accountable = crate::store::attribution::accountable_for(
+            changed_by.as_ref(),
+            owner.as_ref(),
+            local.as_ref(),
+        );
+        // A paired device is recorded beside the person, never as
+        // the subject.
+        s.set_project_attribution(&p.id, starter, &accountable, device.as_deref())?;
         Ok(p)
     })
     .await?;
+    // Re-read so the response carries the attribution just recorded.
+    let project = db(state, move |s| s.get_project(&project.id)).await?;
     if project.status == ProjectStatus::Provisioning {
         start_provisioning(state, &project.id);
     }
@@ -227,6 +253,7 @@ pub(super) fn start_provisioning(state: &AppState, project_id: &str) {
 /// `:return`, `:split`, `:unsplit` and `:transfer` take a JSON body.
 pub async fn project_action(
     state: State<AppState>,
+    person: Option<axum::Extension<crate::person::Person>>,
     claims: Option<axum::Extension<quark_auth::Claims>>,
     rt: axum::Extension<std::sync::Arc<crate::runtime::DaemonRuntime>>,
     Path(target): Path<String>,
@@ -268,7 +295,7 @@ pub async fn project_action(
         Some((id, "split")) => Ok(super::project_split::apply_split(
             state,
             rt,
-            claims,
+            person,
             Path(id.to_string()),
             Json(json(&body)?),
         )

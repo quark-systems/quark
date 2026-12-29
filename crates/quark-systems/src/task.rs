@@ -1,6 +1,6 @@
 //! Tasks, their activity log, changes and decisions.
 
-use crate::AccountFailover;
+use crate::{AccountFailover, Accountable, StartedBy};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -146,6 +146,16 @@ pub struct Task {
     /// launch can carry more than one. Empty while the launch had none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<TaskWarning>,
+    /// What started this task, as far as Quark could tell; absent when
+    /// not known (including tasks recorded before attribution landed).
+    /// Set once at first start and never rewritten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<StartedBy>,
+    /// Who is accountable for this task, as a snapshot at first start;
+    /// absent when not known. Never rewritten by a relaunch, wake,
+    /// recovery or a change of owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accountable: Option<Accountable>,
     pub created_at: String,
     pub updated_at: String,
 }
