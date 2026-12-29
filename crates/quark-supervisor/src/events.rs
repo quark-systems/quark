@@ -157,6 +157,12 @@ pub enum SupervisorEvent {
     /// about it: parking may now go ahead. Cleared by the next
     /// generation.
     MidRoundWoken { generation: String },
+    /// A worker in review with a round open could not be started
+    /// again (its restart limit was reached), and the coordinator
+    /// was told about it: parking may now go ahead. Recorded once
+    /// per generation, before the park, so a restart does not
+    /// tell twice. Cleared by the next generation.
+    RoundLimitTold { generation: String, reason: String },
     /// The session check for `generation` could not tell whether its
     /// conversation still exists, so waking or recovery waits and asks
     /// again on a later tick instead of starting fresh. Recorded again
@@ -264,6 +270,7 @@ impl SupervisorEvent {
             SupervisorEvent::Stalled { .. } => "stalled",
             SupervisorEvent::Parked { .. } => "parked",
             SupervisorEvent::MidRoundWoken { .. } => "mid_round_woken",
+            SupervisorEvent::RoundLimitTold { .. } => "round_limit_told",
             SupervisorEvent::ResumeCheck { .. } => "resume_check",
             SupervisorEvent::ResumeCheckDropped { .. } => "resume_check_dropped",
             SupervisorEvent::ResumeUnknown { .. } => "resume_unknown",

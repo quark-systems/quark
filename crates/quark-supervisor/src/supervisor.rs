@@ -1011,6 +1011,11 @@ pub struct Quiet {
     /// Its newest report is `working` after a `done` and its turn has
     /// ended: it stopped in the middle of a new round.
     pub stopped_mid: bool,
+    /// A round is open in review: in a turn with `working` after a
+    /// `done` as its newest report, or with a delivered message it
+    /// never reacted to. A background command may still be running,
+    /// so the fleet check's background gate applies.
+    pub round_open: bool,
     /// Its newest report, when it has one (for the wake note).
     pub last_report: Option<crate::fleet::LastReport>,
 }
@@ -2883,13 +2888,15 @@ impl Supervisor {
             return false;
         }
         match cause {
-            Cause::Recover => matches!(
-                self.state(project, task),
-                TaskState::Running
-                    | TaskState::NeedsDecision
-                    | TaskState::Blocked
-                    | TaskState::Paused
-            ),
+            Cause::Recover => {
+                matches!(
+                    self.state(project, task),
+                    TaskState::Running
+                        | TaskState::NeedsDecision
+                        | TaskState::Blocked
+                        | TaskState::Paused
+                ) || (self.state(project, task) == TaskState::InReview && w.round_open())
+            }
             Cause::Wake => !self.state(project, task).is_finished(),
             _ => true,
         }
@@ -3458,7 +3465,13 @@ impl Supervisor {
         // the new worker reads the answer when it is steered in. A parked
         // worker woken by a message keeps its task where it was, in review
         // or waiting, as a running one told the same would.
-        if cause != Cause::Wake && self.state(project, task) != TaskState::NeedsDecision {
+        // A recovery in review with a round open keeps the task in
+        // review, like a wake: the round continues, it does not
+        // start over as a running task.
+        if cause != Cause::Wake
+            && self.state(project, task) != TaskState::NeedsDecision
+            && !(cause == Cause::Recover && self.state(project, task) == TaskState::InReview)
+        {
             self.transition(
                 project,
                 task,
@@ -5594,32 +5607,70 @@ impl Supervisor {
                 // An in-review worker with nothing to do is waiting, not
                 // quiet. One working on a steer counts from its last
                 // activity, as a running worker does, but never from
-                // before the busy signal that started the turn.
-                let (idle, stopped_mid) = match record.state {
-                    TaskState::Running => {
-                        let watch = watches
-                            .get(&(w.project.clone(), w.task.clone()))
-                            .filter(|x| x.generation == g.id)?;
-                        (watch.active_at.elapsed(), false)
-                    }
+                // before the busy signal that started the turn. One in
+                // a turn whose newest report is `working` after a
+                // `done`, and one with a delivered message it never
+                // reacted to, also count: both have a round open.
+                // How long since `at`, when it can be told.
+                let since = |at: Option<SystemTime>| {
+                    at.and_then(|at| std::time::SystemTime::now().duration_since(at).ok())
+                };
+                let watch_idle = || {
+                    watches
+                        .get(&(w.project.clone(), w.task.clone()))
+                        .filter(|x| x.generation == g.id)
+                        .map(|x| x.active_at.elapsed())
+                };
+                let (idle, stopped_mid, round_open) = match record.state {
+                    TaskState::Running => (watch_idle()?, false, false),
                     TaskState::InReview | TaskState::NeedsDecision => {
                         if w.stopped_mid() {
                             // Stopped in the middle of a new round: quiet
                             // from its last activity, like a running one.
-                            let watch = watches
-                                .get(&(w.project.clone(), w.task.clone()))
-                                .filter(|x| x.generation == g.id)?;
-                            (watch.active_at.elapsed(), true)
-                        } else if record.state == TaskState::InReview {
+                            (watch_idle()?, true, false)
+                        } else if record.state == TaskState::InReview
+                            && g.in_turn
+                            && w.working_after_done()
+                        {
+                            // The watch is refreshed when a
+                            // message is handled, so a report
+                            // just now is already activity.
+                            (watch_idle()?, false, true)
+                        } else if record.state == TaskState::InReview
+                            && w.unanswered_unread().is_some()
+                        {
+                            // Count from the later of the last
+                            // activity and the delivery: a woken
+                            // worker sent a message it never
+                            // started a turn on is quiet from
+                            // the delivery. Through the
+                            // background gate like the other
+                            // open-round case.
+                            let mut idle = watch_idle()?;
+                            if let Some(since_delivery) =
+                                since(w.unanswered_unread().and_then(|steer| steer.delivered_at))
+                            {
+                                idle = idle.min(since_delivery);
+                            }
+                            (idle, false, true)
+                        } else if record.state == TaskState::InReview && w.working_steer().is_some()
+                        {
                             let steer = w.working_steer()?;
-                            let watch = watches
-                                .get(&(w.project.clone(), w.task.clone()))
-                                .filter(|x| x.generation == g.id)?;
-                            let since_active = watch.active_at.elapsed();
-                            let since_read = std::time::SystemTime::now()
-                                .duration_since(steer.read_at?)
-                                .unwrap_or_default();
-                            (since_active.min(since_read), false)
+                            let since_active = watch_idle()?;
+                            let since_read = since(steer.read_at)?;
+                            (since_active.min(since_read), false, false)
+                        } else if record.state == TaskState::InReview && w.round_open() {
+                            // Any open round in review no earlier
+                            // branch took: a message from an
+                            // earlier generation (a resumed
+                            // worker, which keeps a steer it
+                            // already read) whose turn ended or
+                            // never started, or any other
+                            // unanswered message. Without this
+                            // the check_park gate would hold it
+                            // for ever and nobody would be told.
+                            // Quiet from its last activity.
+                            (watch_idle()?, false, true)
                         } else {
                             return None;
                         }
@@ -5632,6 +5683,7 @@ impl Supervisor {
                     generation: g.id.clone(),
                     idle,
                     stopped_mid,
+                    round_open,
                     last_report: w.last_report().cloned(),
                 })
             })
@@ -7986,7 +8038,12 @@ impl Supervisor {
                 // closes, it does not wait for a new generation.
                 let _ = self.close_permissions(project, task).await;
                 let _ = self.close_forms(project, task).await;
-                if active {
+                if active || (state == TaskState::InReview && w.round_open()) {
+                    // An active task, or one in review with a round
+                    // open: start it again by itself, whatever the
+                    // exit code (recover_worker handles quick exits
+                    // and the limit), resuming its conversation and
+                    // handing the unanswered message over again.
                     self.start_restart_job(
                         key,
                         RestartJobKind::Recover {
@@ -8038,9 +8095,8 @@ impl Supervisor {
             // has already refreshed the watch and this is a no-op,
             // and with parking off the first look at a change still
             // refreshes `active_at` here instead of counting as idle.
-            if (state == TaskState::InReview && w.working_steer().is_some())
-                || (matches!(state, TaskState::InReview | TaskState::NeedsDecision)
-                    && w.stopped_mid())
+            if (state == TaskState::InReview && w.round_open())
+                || (state == TaskState::NeedsDecision && w.stopped_mid())
             {
                 if let Some(snap) = &snap {
                     self.note_working_screen(key, &g, snap);
@@ -8068,7 +8124,7 @@ impl Supervisor {
                 self.start_restart_job(key, RestartJobKind::Wake { opened: false })
                     .await;
             }
-        } else if active && !w.is_released() {
+        } else if !w.is_released() && (active || (state == TaskState::InReview && w.round_open())) {
             // Ended earlier and not yet replaced (a crash between noticing
             // and relaunching). The session is already gone, so there is no
             // screen left to compare; the fast-exit check still applies.
@@ -8100,6 +8156,14 @@ impl Supervisor {
         exit: ExitInfo,
         t: &mut Tick,
     ) -> Result<()> {
+        // In review with a round open, recovery must not fail the
+        // task when a limit is reached: it stays in review, parked
+        // with `stopped_mid`, and the coordinator is told once.
+        // `Recover` (not `Wake`) is used for the restart itself:
+        // the worker was lost, not parked on purpose, so it
+        // resumes its conversation like any other recovery and
+        // the unanswered message is handed over again.
+        let review_round = self.state(project, task) == TaskState::InReview && w.round_open();
         // Its session may be live in another server: decide again
         // from the database, every recovery, instead of trusting a
         // set that a restart would forget. A second worker in the
@@ -8240,6 +8304,9 @@ impl Supervisor {
             exit.screen.as_deref(),
             exit.previous_screen.as_deref(),
         ) {
+            if review_round {
+                return self.park_review_round_limit(project, task, w, reason).await;
+            }
             tracing::warn!(%project, %task, %reason, "a worker kept exiting before it got going; failing the task instead of recovering it");
             self.fail_if_still_needed(
                 project,
@@ -8272,6 +8339,9 @@ impl Supervisor {
             }),
         };
         if let Some(reason) = spent {
+            if review_round {
+                return self.park_review_round_limit(project, task, w, reason).await;
+            }
             self.fail_if_still_needed(
                 project,
                 task,
@@ -8372,6 +8442,9 @@ impl Supervisor {
                 let Some(reason) = e.prepare_failed().map(str::to_string) else {
                     return Err(e.into_core());
                 };
+                if review_round {
+                    return self.park_review_round_limit(project, task, w, reason).await;
+                }
                 self.fail_if_still_needed(
                     project,
                     task,
@@ -8428,6 +8501,46 @@ impl Supervisor {
                 generation: g.id.clone(),
                 idle_secs: 0,
                 stopped_mid: false,
+            },
+        )
+        .await
+    }
+
+    /// A worker in review with a round open could not be started
+    /// again (its restart limit was reached, or it kept exiting
+    /// before it got going): tell the coordinator once, then park
+    /// it with `stopped_mid`. The telling is a `supervisor`
+    /// event the coordinator wakes on, recorded before the park,
+    /// once per generation and kept across a restart; only then
+    /// may it be parked. Never fails the task for this.
+    async fn park_review_round_limit(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        w: &Worker,
+        reason: String,
+    ) -> Result<()> {
+        let Some(g) = w.current.as_ref() else {
+            return Ok(());
+        };
+        if w.round_limit_told.as_deref() != Some(g.id.as_str()) {
+            self.record(
+                project,
+                task,
+                SupervisorEvent::RoundLimitTold {
+                    generation: g.id.clone(),
+                    reason,
+                },
+            )
+            .await?;
+        }
+        self.record(
+            project,
+            task,
+            SupervisorEvent::Parked {
+                generation: g.id.clone(),
+                idle_secs: 0,
+                stopped_mid: true,
             },
         )
         .await
@@ -8496,7 +8609,13 @@ impl Supervisor {
         // come first, and the wake gate before any host question, so
         // a worker host is asked only when parking is otherwise
         // decided; the question itself is time-bounded.
-        let stopped_mid = w.stopped_mid();
+        // Every open round in review, not only a stopped-mid one:
+        // a worker still in a turn whose last word is `working`,
+        // or with a message it never reacted to, must not be
+        // parked before the fleet check has nudged it and the
+        // coordinator was woken, or it would be woken at once
+        // again by `wake_needed` and parked again, for ever.
+        let stopped_mid = w.stopped_mid() || (state == TaskState::InReview && w.round_open());
         if stopped_mid {
             if idle < after
                 || w.undelivered().next().is_some()
@@ -8645,6 +8764,15 @@ impl Supervisor {
             // needed on ticks, with no message waiting and the
             // task in review.
             || w.resume_pending().is_some_and(|p| p.opened)
+            // Parked wrongly with a round still open (parked with
+            // `stopped_mid: false` before the round was seen): wake
+            // it once. A `stopped_mid` park was decided after the
+            // coordinator was told, so it still waits for a message.
+            // In review only: a task waiting on a decision parks
+            // and wakes by message, as before.
+            || (state == TaskState::InReview
+                && w.round_open()
+                && !w.parked.as_ref().is_some_and(|p| p.stopped_mid))
             || matches!(
                 state,
                 TaskState::Running | TaskState::Blocked | TaskState::Paused
@@ -9764,13 +9892,13 @@ async fn run_restart_job(sup: Supervisor, key: Key, kind: RestartJobKind) {
                 w.current
                     .as_ref()
                     .is_some_and(|g| &g.id == generation && g.exited.is_some())
-                    && matches!(
+                    && (matches!(
                         sup.state(project, task),
                         TaskState::Running
                             | TaskState::NeedsDecision
                             | TaskState::Blocked
                             | TaskState::Paused
-                    )
+                    ) || (sup.state(project, task) == TaskState::InReview && w.round_open()))
             }
             RestartJobKind::Wake { .. } => {
                 w.parked_since().is_some()
@@ -10496,6 +10624,159 @@ mod tests {
             catalog_env_for(&Some(HostId::from("h")), &env),
             Vec::<(String, String)>::new()
         );
+    }
+
+    fn fleet_event(seq: u64, task: &str, at: SystemTime, ev: SupervisorEvent) -> quark_core::Event {
+        let mut e = NewEvent::typed(
+            HostId::from("h"),
+            ProjectId::from("p"),
+            Some(TaskId::from(task)),
+            ev.kind(),
+            &ev,
+        )
+        .unwrap()
+        .with_seq(Seq(seq));
+        e.ts = at.into();
+        e
+    }
+
+    fn fleet_worker_event(
+        seq: u64,
+        task: &str,
+        generation: &str,
+        at: SystemTime,
+        message: WorkerMessage,
+    ) -> quark_core::Event {
+        let env = WorkerEnvelope {
+            task: TaskId::from(task),
+            generation: generation.into(),
+            via: Transport::Hook,
+            message,
+            file: None,
+        };
+        let mut e = NewEvent::typed(
+            HostId::from("h"),
+            ProjectId::from("p"),
+            Some(TaskId::from(task)),
+            quark_core::event::kinds::WORKER,
+            &env,
+        )
+        .unwrap()
+        .with_seq(Seq(seq));
+        e.ts = at.into();
+        e
+    }
+
+    #[tokio::test]
+    async fn wake_needed_wakes_a_wrongly_parked_worker_in_review_only() {
+        use quark_core::isolation::{IsolationMode, Policy};
+        use quark_core::ReadModel as _;
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let build = |stopped_mid: bool, working: bool| async move {
+            let fleet = crate::fleet::Fleet::new(Arc::new(ManifestRegistry::default()));
+            fleet
+                .apply(&fleet_event(
+                    1,
+                    "t1",
+                    at,
+                    SupervisorEvent::Assigned {
+                        assignment: Assignment {
+                            title: "t1".into(),
+                            brief: "do it".into(),
+                            repo: PathBuf::from("/tmp/repo"),
+                            branch: "quark/t1".into(),
+                            base: None,
+                            harness: "codex".into(),
+                            model: None,
+                            effort: None,
+                            isolation: IsolationMode::Native,
+                            policy: Policy::default(),
+                            env: BTreeMap::new(),
+                            host: None,
+                        },
+                    },
+                ))
+                .await
+                .unwrap();
+            fleet
+                .apply(&fleet_event(
+                    2,
+                    "t1",
+                    at,
+                    SupervisorEvent::Launched {
+                        generation: "g1".into(),
+                        session: SessionId("s1".into()),
+                        backend: "tmux".into(),
+                        cause: Cause::Spawn,
+                        dir: PathBuf::from("/tmp/w"),
+                        harness: "codex".into(),
+                        model: None,
+                        effort: None,
+                        agent_session: None,
+                        token_hash: None,
+                    },
+                ))
+                .await
+                .unwrap();
+            fleet
+                .apply(&fleet_worker_event(
+                    3,
+                    "t1",
+                    "g1",
+                    at + Duration::from_secs(10),
+                    WorkerMessage::Done {
+                        summary: "done".into(),
+                        pull_request: None,
+                        more_pull_requests: Vec::new(),
+                    },
+                ))
+                .await
+                .unwrap();
+            if working {
+                fleet
+                    .apply(&fleet_worker_event(
+                        4,
+                        "t1",
+                        "g1",
+                        at + Duration::from_secs(20),
+                        WorkerMessage::Report {
+                            pull_requests: Vec::new(),
+                            state: "working".into(),
+                            note: "back at it".into(),
+                            key: None,
+                        },
+                    ))
+                    .await
+                    .unwrap();
+            }
+            fleet
+                .apply(&fleet_event(
+                    5,
+                    "t1",
+                    at + Duration::from_secs(30),
+                    SupervisorEvent::Parked {
+                        generation: "g1".into(),
+                        idle_secs: 0,
+                        stopped_mid,
+                    },
+                ))
+                .await
+                .unwrap();
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+        };
+        // Parked wrongly (stopped_mid: false) with a round open:
+        // woken once, in review only.
+        let w = build(false, true).await;
+        assert!(Supervisor::wake_needed(&w, TaskState::InReview));
+        assert!(!Supervisor::wake_needed(&w, TaskState::NeedsDecision));
+        // Parked stopped-mid was decided after telling: waits.
+        let w = build(true, true).await;
+        assert!(!Supervisor::wake_needed(&w, TaskState::InReview));
+        // Parked with no round open: waits for a message.
+        let w = build(false, false).await;
+        assert!(!Supervisor::wake_needed(&w, TaskState::InReview));
     }
 
     #[test]

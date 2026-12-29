@@ -451,8 +451,11 @@ impl EngineAdapter for NativeEngine {
         let Some(w) = self.supervisor.fleet().get(&project(ws), &task_id(task)?) else {
             return Ok(false);
         };
-        Ok(w.last_report()
-            .is_some_and(|r| r.state == "working" && r.done_before))
+        // Only a `working` report after a `done`: unanswered
+        // messages are counted by `merge_holds` itself, with its
+        // automatic-message and before-merge exclusions, which a
+        // broader round-open test would override.
+        Ok(w.working_after_done())
     }
 
     async fn messages(

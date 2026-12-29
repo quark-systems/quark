@@ -4800,3 +4800,123 @@ async fn a_relaunched_held_session_is_settled_on_the_old_session() {
         "the new session was settled"
     );
 }
+
+#[tokio::test]
+async fn a_worker_lost_in_review_with_a_round_open_is_held_when_live_elsewhere() {
+    use std::sync::Mutex as StdMutex;
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let (p, t) = ids("t1");
+    let first = {
+        let sup = env.supervisor(pty.clone()).await;
+        let first = sup
+            .spawn(oc_request(&env, "t1"))
+            .await
+            .unwrap()
+            .current
+            .unwrap();
+        sup.steer(&p, &t, "ship it").await.unwrap();
+        eventually("review", async || {
+            sup.tick().await.unwrap();
+            sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
+        })
+        .await;
+        sup.steer(&p, &t, "resume the review work").await.unwrap();
+        eventually("a round open", async || {
+            sup.tick().await.unwrap();
+            sup.task(&p, &t).unwrap().1.round_open()
+        })
+        .await;
+        sup.steer(&p, &t, "fix the last comment").await.unwrap();
+        eventually("the unread steer", async || {
+            sup.tick().await.unwrap();
+            common::received(&env, "t1", &first.id)
+                .iter()
+                .any(|l| l == "fix the last comment")
+        })
+        .await;
+        pty.kill(&first.session).await.unwrap();
+        first
+    };
+    let session = first.agent_session.clone().unwrap();
+    let db = env.dir.path().join("opencode.db");
+    let probe = Arc::new(StdMutex::new(quark_harness::opencode::ServerState::Present));
+    let (sup, gate) = gated_sup(&env, &pty, &probe, std::time::Duration::from_secs(5), None).await;
+    gate.gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    wait_exited(&sup, &p, &t).await;
+    // Another server claims the session after the exit: held,
+    // told once, not started.
+    seed_claim(&db, &session, now_ms() + 1000);
+    eventually("held live", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .health()
+            .is_some_and(|u| u.reason == quark_supervisor::Supervisor::LIVE_REASON)
+    })
+    .await;
+    for _ in 0..3 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+    // Told exactly once in the log, before the restart.
+    assert_eq!(live_unhealthy_events(&env).await, 1);
+    // A restart forgets nothing: several passes, still held,
+    // still told exactly once.
+    let (sup2, gate2) =
+        gated_sup(&env, &pty, &probe, std::time::Duration::from_secs(5), None).await;
+    gate2.gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..3 {
+        sup2.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        sup2.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+    assert_eq!(live_unhealthy_events(&env).await, 1);
+    // The mark clears: started again on the same conversation.
+    {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute(
+            "DELETE FROM session_v2 WHERE id = ?1",
+            rusqlite::params![session],
+        )
+        .unwrap();
+    }
+    eventually("recovered after the hold", async || {
+        sup2.tick().await.unwrap();
+        sup2.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.id != first.id)
+    })
+    .await;
+    assert_eq!(
+        sup2.task(&p, &t).unwrap().1.current.unwrap().cause,
+        quark_supervisor::Cause::Recover
+    );
+}
+
+/// How many `supervisor.unhealthy` events with the live-elsewhere
+/// reason are in the log.
+async fn live_unhealthy_events(env: &Env) -> usize {
+    env.log()
+        .read(quark_core::Seq::ZERO, 100_000)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            e.kind.as_str() == "supervisor.unhealthy"
+                && e.payload.get("reason").and_then(|v| v.as_str())
+                    == Some(quark_supervisor::Supervisor::LIVE_REASON)
+        })
+        .count()
+}
