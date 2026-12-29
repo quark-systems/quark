@@ -10,7 +10,9 @@ package main
 //	GET    /_clusters/<dp>  Bearer CLUSTER_API_TOKEN: {"state": "running" | "suspended" | ..., "current": bool,
 //	                         "wake_error": why its last wake failed, within the last minute}
 //	       current: whether the core runs its template's newest image (absent when that can't be told)
-//	DELETE /_clusters/<dp>  Bearer CLUSTER_API_TOKEN; its worker hosts go too
+//	DELETE /_clusters/<dp>  Bearer CLUSTER_API_TOKEN; its worker hosts go too.
+//	       It marks the entry first and tombstones it last; a deletion that
+//	       stops half-way is finished by the sweep (sweep.go).
 //	POST   /_clusters/<dp>/suspend  put its worker hosts and core to sleep; it wakes on its next use
 //	POST   /_clusters/<dp>/wake     start waking its core: 202, or 409 no_room when there's no room for it
 //	       (GET's wake_error_since: when its run of failed wakes began)
@@ -85,7 +87,41 @@ func dataPlaneOf(ref actorRef) (string, bool) {
 type clusterKeyStore interface {
 	Key(ctx context.Context, dp string) ([]byte, error) // nil, nil: none yet
 	SaveKey(ctx context.Context, dp string, key []byte) error
-	DeleteKey(ctx context.Context, dp string) error
+	// Entry reads the Cluster's own CLUSTER#<dp> entry: exists, and marked
+	// (deleting_at set, or a tombstone with no key). A missing entry is not
+	// proof of a deletion: a live Cluster made or changed by older code has
+	// none. Only provision's post-make check treats a missing entry as gone.
+	Entry(ctx context.Context, dp string) (exists, marked bool, err error)
+	// MarkDeleting sets deleting_at on the entry, making a bare entry when
+	// there is none: a PUT racing this DELETE must find the mark, not a key.
+	MarkDeleting(ctx context.Context, dp string) error
+	// Tombstone removes key_ct and every other attribute, keeping the entry with
+	// deleting_at and adding deleted_at: SaveKey refuses an existing entry, so a
+	// late provision cannot make a new key for a deleted Cluster.
+	Tombstone(ctx context.Context, dp string) error
+}
+
+// errClusterDeleting: the Cluster is marked deleting.
+var errClusterDeleting = errors.New("this Cluster is being deleted")
+
+// gone reads the Cluster's entry after a step that may have raced a deletion:
+// marked or missing means gone. Only provision uses it, after ensureKey has
+// just read or made the entry in the same request, so a missing entry there
+// means an older replica removed it. Everywhere else a missing entry is a
+// live Cluster made or changed by older code: marked is what counts.
+func (c *clusters) gone(ctx context.Context, dp string) (bool, error) {
+	exists, marked, err := c.keys.Entry(ctx, dp)
+	if err != nil {
+		return false, err
+	}
+	return marked || !exists, nil
+}
+
+// marked reads only the mark, for a wake: a missing entry is a live Cluster
+// made or changed by older code, and a finished tombstone counts as marked.
+func (c *clusters) marked(ctx context.Context, dp string) (bool, error) {
+	_, marked, err := c.keys.Entry(ctx, dp)
+	return marked, err
 }
 
 // corePusher hands a core its settings over workspace-pairing (ateProvisioner.post).
@@ -361,6 +397,10 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := c.provision(r.Context(), dp, body.RegistrationCode, body.Org, body.Owner); err != nil {
+			if errors.Is(err, errClusterDeleting) {
+				clusterError(w, http.StatusConflict, "deleting", err.Error())
+				return
+			}
 			slog.Error("cluster provision", "dp", dp, "err", err)
 			clusterError(w, http.StatusBadGateway, "provision_failed", err.Error())
 			return
@@ -407,26 +447,90 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(out)
 	case http.MethodDelete:
-		if err := c.deleteWorkers(r.Context(), dp); err != nil {
-			clusterError(w, http.StatusBadGateway, "delete_failed", "its worker hosts: "+err.Error())
+		// The mark first, on this Cluster's own entry, before the claim: an
+		// upgrade running on this replica then stops before its next actor,
+		// and every other replica sees the deletion at once. A marked entry
+		// with no entry at all is made, so a PUT racing this DELETE is refused
+		// rather than making a key and a core nobody knows of.
+		if err := c.keys.MarkDeleting(r.Context(), dp); err != nil {
+			clusterError(w, http.StatusBadGateway, "delete_failed", "its entry: "+err.Error())
 			return
 		}
-		if err := c.g.prov.Delete(r.Context(), ref); err != nil {
+		// The same claim as an upgrade or a memory change: while one runs on this
+		// replica, a deletion waits rather than taking its actors out from under it.
+		// Every step below is repeatable, so a second DELETE finishes the rest.
+		if !c.beginUpgrade(dp) {
+			clusterError(w, http.StatusConflict, "busy", "it is being upgraded, its memory is being changed, or it is being deleted; try again in a few minutes")
+			return
+		}
+		defer c.endUpgrade(dp)
+		if _, err := c.deleteCluster(r.Context(), dp); err != nil {
 			clusterError(w, http.StatusBadGateway, "delete_failed", err.Error())
 			return
-		}
-		if err := c.keys.DeleteKey(r.Context(), dp); err != nil {
-			slog.Warn("cluster key delete", "dp", dp, "err", err)
-		}
-		if c.state != nil {
-			if err := c.state.Forget(r.Context(), dp); err != nil {
-				slog.Error("state copy delete", "dp", dp, "err", err)
-			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		clusterError(w, http.StatusMethodNotAllowed, "method", "PUT, GET or DELETE")
 	}
+}
+
+// deleteStepTimeout bounds one step of deleteCluster.
+var deleteStepTimeout = 5 * time.Minute
+
+// deleteCluster runs the deletion's steps in order, for DELETE and for the sweep
+// (sweep.go): the core first (a running core can ask for a new worker host, so
+// the hosts are listed only once it is gone), then worker hosts, project
+// secrets, state copy, and the key last, as a tombstone: the entry stays,
+// marked, so a late provision cannot make a new key for a deleted Cluster.
+// Every step is repeatable. It returns the step that failed (core, worker
+// hosts, project secrets, state copy, entry), or "" on success; the error is
+// worded as DELETE answers it.
+func (c *clusters) deleteCluster(ctx context.Context, dp string) (string, error) {
+	step := func(name string, err error, prefix string) (string, error) {
+		if err == nil {
+			return "", nil
+		}
+		if prefix != "" {
+			err = errors.New(prefix + ": " + err.Error())
+		}
+		return name, err
+	}
+	ref := clusterRef(dp)
+	sctx, cancel := context.WithTimeout(ctx, deleteStepTimeout)
+	err := c.g.prov.Delete(sctx, ref)
+	cancel()
+	if s, e := step("core", err, ""); e != nil {
+		return s, e
+	}
+	sctx, cancel = context.WithTimeout(ctx, deleteStepTimeout)
+	err = c.deleteWorkers(sctx, dp)
+	cancel()
+	if s, e := step("worker hosts", err, "its worker hosts"); e != nil {
+		return s, e
+	}
+	if c.secrets != nil {
+		sctx, cancel = context.WithTimeout(ctx, deleteStepTimeout)
+		err = c.secrets.ForgetCluster(sctx, dp)
+		cancel()
+		if s, e := step("project secrets", err, "its project secrets"); e != nil {
+			return s, e
+		}
+	}
+	if c.state != nil {
+		sctx, cancel = context.WithTimeout(ctx, deleteStepTimeout)
+		err = c.state.Forget(sctx, dp)
+		cancel()
+		if s, e := step("state copy", err, "its state copy"); e != nil {
+			return s, e
+		}
+	}
+	sctx, cancel = context.WithTimeout(ctx, deleteStepTimeout)
+	err = c.keys.Tombstone(sctx, dp)
+	cancel()
+	if s, e := step("entry", err, "its key"); e != nil {
+		return s, e
+	}
+	return "", nil
 }
 
 // suspend puts a Cluster to sleep: its worker hosts, then its core. Asleep already is fine; it wakes on its next use.
@@ -458,6 +562,13 @@ func (c *clusters) suspend(w http.ResponseWriter, r *http.Request, dp string) {
 // wake starts waking a Cluster's core and answers at once: 202, or 409 no_room while the Quark Cluster has no room
 // for it (its last wake, within the last minute, failed for that; it keeps trying on its own).
 func (c *clusters) wake(w http.ResponseWriter, r *http.Request, dp string) {
+	if marked, err := c.marked(r.Context(), dp); err != nil {
+		clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
+		return
+	} else if marked {
+		clusterError(w, http.StatusConflict, "deleting", errClusterDeleting.Error())
+		return
+	}
 	ref := clusterRef(dp)
 	c.g.check(r.Context(), ref, true)
 	if _, _, noRoom := c.g.wakeFailureDetail(ref); noRoom {
@@ -507,6 +618,13 @@ func (c *clusters) upgrade(w http.ResponseWriter, r *http.Request, dp string) {
 		clusterError(w, http.StatusNotImplemented, "not_supported", "this Quark Cluster can't upgrade Clusters")
 		return
 	}
+	if marked, err := c.marked(r.Context(), dp); err != nil {
+		clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
+		return
+	} else if marked {
+		clusterError(w, http.StatusConflict, "deleting", errClusterDeleting.Error())
+		return
+	}
 	opts, err := c.coreEgress(r.Context(), dp)
 	if err != nil {
 		clusterError(w, http.StatusBadGateway, "upgrade_failed", "the org's agents: "+err.Error())
@@ -527,6 +645,15 @@ func (c *clusters) upgrade(w http.ResponseWriter, r *http.Request, dp string) {
 	go func() {
 		defer c.endUpgrade(dp)
 		for _, ref := range order {
+			// Re-read before each further actor: a deletion on the other
+			// replica stops the rest. An upgrade makes no actor, so there is
+			// nothing to take back; it may leave an egress policy or a template.
+			if marked, err := c.marked(base, dp); err != nil || marked {
+				if err != nil {
+					slog.Warn("cluster upgrade: reading its entry", "dp", dp, "err", err)
+				}
+				return
+			}
 			persona := workerTemplate
 			if ref == core {
 				persona = coreTemplate
@@ -599,6 +726,15 @@ func (c *clusters) syncEgress(dp string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
+		if marked, err := c.marked(ctx, dp); err != nil {
+			slog.Warn("cluster egress policy: reading its entry", "dp", dp, "err", err)
+			c.mu.Lock()
+			delete(c.egressSynced, dp)
+			c.mu.Unlock()
+			return
+		} else if marked {
+			return
+		}
 		opts, err := c.coreEgress(ctx, dp)
 		if err == nil {
 			err = c.g.prov.EgressPolicy(ctx, clusterRef(dp), coreTemplate, opts)
@@ -614,7 +750,19 @@ func (c *clusters) syncEgress(dp string) {
 
 // provision makes the Cluster's actor (or finds it), then hands it its settings with the registration code.
 func (c *clusters) provision(ctx context.Context, dp, code, org, owner string) error {
+	// Only a first read may find no entry: a marked one is being deleted, and a
+	// tombstone (which also has no key) is already gone.
+	if _, marked, err := c.keys.Entry(ctx, dp); err != nil {
+		return fmt.Errorf("reading the Cluster's entry: %w", err)
+	} else if marked {
+		return errClusterDeleting
+	}
 	if _, err := c.ensureKey(ctx, dp); err != nil {
+		// A mark landing between the Entry read above and SaveKey refuses it:
+		// the Cluster is being deleted, and no core is made.
+		if _, marked, merr := c.keys.Entry(ctx, dp); merr == nil && marked {
+			return errClusterDeleting
+		}
 		return fmt.Errorf("the Cluster's secrets key: %w", err)
 	}
 	// After the key: SaveKey makes the CLUSTER# item and refuses one that exists.
@@ -636,6 +784,24 @@ func (c *clusters) provision(ctx context.Context, dp, code, org, owner string) e
 	if err := c.g.prov.Provision(ctx, ref, coreTemplate, opts); err != nil {
 		return err
 	}
+	// A deletion may have marked the entry while the actor was being made: it
+	// goes again, and the provision is refused. gone, not marked, here:
+	// ensureKey has just read or made the entry in this same request, so a
+	// missing entry means an older replica removed it while the core was
+	// being made.
+	if gone, err := c.gone(ctx, dp); err != nil {
+		slog.Warn("cluster provision: reading its entry after making it", "dp", dp, "err", err)
+		return fmt.Errorf("reading the Cluster's entry: %w", err)
+	} else if gone {
+		// Taking it back outlives the caller: a caller that hangs up must not
+		// leave the core behind.
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+		defer cancel()
+		if err := c.g.prov.Delete(dctx, ref); err != nil {
+			slog.Error("cluster provision: taking back the core of a deleted Cluster", "dp", dp, "err", err)
+		}
+		return errClusterDeleting
+	}
 	return c.pushSettings(ctx, dp, code)
 }
 
@@ -652,6 +818,11 @@ func (c *clusters) ensureKey(ctx context.Context, dp string) ([]byte, error) {
 }
 
 func (c *clusters) pushSettings(ctx context.Context, dp, code string) error {
+	if marked, err := c.marked(ctx, dp); err != nil {
+		return fmt.Errorf("reading the Cluster's entry: %w", err)
+	} else if marked {
+		return errClusterDeleting
+	}
 	key, err := c.keys.Key(ctx, dp)
 	if err != nil {
 		return err
@@ -852,6 +1023,15 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
+		if wk.deleting {
+			w.Header().Set("Cache-Control", "no-store")
+			if page {
+				deletingPage(w)
+				return
+			}
+			clusterError(w, http.StatusConflict, "deleting", errClusterDeleting.Error())
+			return
+		}
 		w.Header().Set("Retry-After", wakeRetry)
 		w.Header().Set("Cache-Control", "no-store")
 		if page {
@@ -965,7 +1145,9 @@ func (c *clusters) waitAwake(ctx context.Context, dp string, ref actorRef, wait 
 			continue // the keeper resumes it
 		}
 		var ok bool
-		if ok, wk = c.g.awake(ctx, ref); ok && c.answers(ctx, dp, ref) {
+		if ok, wk = c.g.awake(ctx, ref); wk.deleting {
+			return wk, false // being deleted: the caller answers at once, not at the wait's end
+		} else if ok && c.answers(ctx, dp, ref) {
 			return wk, true
 		}
 	}
@@ -1074,6 +1256,10 @@ func (c *clusters) serveHook(w http.ResponseWriter, r *http.Request, dp, rest st
 		}
 		if asleep {
 			ok, wk = c.g.awake(ctx, ref)
+		}
+		if wk.deleting {
+			clusterError(w, http.StatusConflict, "deleting", errClusterDeleting.Error())
+			return
 		}
 		if ok {
 			break
@@ -1448,6 +1634,7 @@ func decodeSegment(seg string, into any) error {
 type clusterDDB interface {
 	GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error)
 	PutItem(context.Context, *dynamodb.PutItemInput, ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error)
+	UpdateItem(context.Context, *dynamodb.UpdateItemInput, ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error)
 	DeleteItem(context.Context, *dynamodb.DeleteItemInput, ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error)
 }
 
@@ -1501,7 +1688,112 @@ func (a *awsClusterKeys) SaveKey(ctx context.Context, dp string, key []byte) err
 	return err
 }
 
-func (a *awsClusterKeys) DeleteKey(ctx context.Context, dp string) error {
-	_, err := a.ddb.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &a.table, Key: a.pk(dp)})
+func (a *awsClusterKeys) Entry(ctx context.Context, dp string) (bool, bool, error) {
+	out, err := a.ddb.GetItem(ctx, &dynamodb.GetItemInput{TableName: &a.table, Key: a.pk(dp),
+		ProjectionExpression: aws.String("pk, deleting_at"), ConsistentRead: aws.Bool(true)})
+	if err != nil {
+		return false, false, err
+	}
+	_, exists := out.Item["pk"]
+	_, marked := out.Item["deleting_at"]
+	return exists, marked, nil
+}
+
+func (a *awsClusterKeys) MarkDeleting(ctx context.Context, dp string) error {
+	// No condition: UpdateItem makes a bare entry when there is none, so a
+	// PUT racing this DELETE is refused rather than making a key and a core.
+	_, err := a.ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &a.table, Key: a.pk(dp),
+		// Keep the first mark: the sweep reads its age from it.
+		UpdateExpression: aws.String("SET deleting_at = if_not_exists(deleting_at, :t)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":t": &types.AttributeValueMemberN{Value: strconv.FormatInt(time.Now().Unix(), 10)},
+		}})
 	return err
 }
+
+func (a *awsClusterKeys) Tombstone(ctx context.Context, dp string) error {
+	out, err := a.ddb.GetItem(ctx, &dynamodb.GetItemInput{TableName: &a.table, Key: a.pk(dp), ConsistentRead: aws.Bool(true)})
+	if err != nil {
+		return err
+	}
+	if len(out.Item) == 0 {
+		return nil
+	}
+	now := strconv.FormatInt(time.Now().Unix(), 10)
+	// Numbered placeholders: attribute names may hold '-' (machine_<name>),
+	// which DynamoDB refuses after '#'. deleted_at is never in REMOVE: it is
+	// set below, and a path may not appear in two clauses. Remove in bounded
+	// batches: pins accumulate one per host, and one expression over the
+	// 4 KB limit would stop every retry at the last step. key_ct goes in the
+	// first batch and deleted_at is set only in the last, so an entry that
+	// says finished never still holds its key.
+	var attrs []string
+	for attr := range out.Item {
+		if attr == "pk" || attr == "deleting_at" || attr == "deleted_at" {
+			continue
+		}
+		attrs = append(attrs, attr)
+	}
+	slices.Sort(attrs)
+	if i := slices.Index(attrs, "key_ct"); i > 0 {
+		attrs = append([]string{"key_ct"}, append(attrs[:i], attrs[i+1:]...)...)
+	}
+	for start := 0; ; start += tombstoneBatch {
+		end := min(len(attrs), start+tombstoneBatch)
+		last := end >= len(attrs)
+		names := map[string]string{}
+		var remove []string
+		for _, attr := range attrs[start:end] {
+			name := fmt.Sprintf("#a%d", len(remove))
+			names[name] = attr
+			remove = append(remove, name)
+		}
+		// Keep the first times: the sweep reads the real age from them.
+		expr := ""
+		if start == 0 {
+			expr = "SET deleting_at = if_not_exists(deleting_at, :t)"
+		}
+		if last {
+			if expr != "" {
+				expr += ", "
+			} else {
+				expr = "SET "
+			}
+			expr += "deleted_at = if_not_exists(deleted_at, :t)"
+		}
+		if len(remove) > 0 {
+			if expr != "" {
+				expr += " "
+			}
+			expr += "REMOVE " + strings.Join(remove, ", ")
+		}
+		if expr == "" {
+			return nil
+		}
+		in := &dynamodb.UpdateItemInput{TableName: &a.table, Key: a.pk(dp),
+			ConditionExpression: aws.String("attribute_exists(pk)"),
+			UpdateExpression:    aws.String(expr)}
+		if len(names) > 0 {
+			in.ExpressionAttributeNames = names
+		}
+		if start == 0 || last {
+			in.ExpressionAttributeValues = map[string]types.AttributeValue{
+				":t": &types.AttributeValueMemberN{Value: now},
+			}
+		}
+		_, err = a.ddb.UpdateItem(ctx, in)
+		var cond *types.ConditionalCheckFailedException
+		if errors.As(err, &cond) {
+			return nil // gone between the read and the write: nothing left to tombstone
+		}
+		if err != nil {
+			return err
+		}
+		if last {
+			return nil
+		}
+	}
+}
+
+// tombstoneBatch bounds one Tombstone update's REMOVE clause.
+const tombstoneBatch = 100

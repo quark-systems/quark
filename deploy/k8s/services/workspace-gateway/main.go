@@ -351,6 +351,7 @@ func main() {
 		ddb, kmsc := dynamodb.NewFromConfig(cfg), kms.NewFromConfig(cfg)
 		keys := &awsClusterKeys{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl := newClusters(g, g.proxy.Transport, tok, cloud, internal, keys, prov)
+		g.deleting = cl.marked
 		cl.agents = &awsOrgAgents{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl.people = &awsPersonAgents{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl.secrets = &awsProjectSecrets{ddb: ddb, kms: kmsc, table: users, keyID: k}
@@ -411,6 +412,15 @@ func main() {
 		}
 		keeperDone = make(chan struct{})
 		go func() { defer close(keeperDone); keep.run(ctx) }()
+		// The deletion sweep: finishes deletions DELETE left half done, under
+		// its own lease, whether or not state copies run. It runs on every
+		// replica; the lease picks one.
+		sweepStore := &ddbIdleStore{ddb: ddb, users: users, leaseKey: sweepLeaseKey, now: time.Now}
+		sw := newClusterSweep(cl, sweepStore, host)
+		if oc, ok := cl.secrets.(orphanCounter); ok {
+			sw.orphans = oc
+		}
+		go sw.run(ctx) // releases its lease on shutdown, as the controllers do
 		clusterSrv = &http.Server{Addr: env("CLUSTER_LISTEN_ADDR", ":8090"), Handler: cl, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 		go func() {
 			if err := clusterSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {

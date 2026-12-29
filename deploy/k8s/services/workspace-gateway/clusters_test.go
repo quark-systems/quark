@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -21,25 +22,136 @@ import (
 )
 
 type memClusterKeys struct {
-	mu   sync.Mutex
-	keys map[string][]byte
+	mu     sync.Mutex
+	keys   map[string][]byte
+	seen   map[string]bool // an entry was made (fixtures stand in for a provision)
+	marked map[string]bool // deleting_at set, key still present
+	tomb   map[string]bool // entry kept, key gone
+	// deletingAt, deletedAt and sweptAt are the entry's times, set from now.
+	deletingAt, deletedAt, sweptAt map[string]time.Time
+	now                            func() time.Time
+	entryErrOnce                   error
+	// markErrOnce and tombErrOnce are returned by the next MarkDeleting and
+	// Tombstone, then cleared.
+	markErrOnce error
+	tombErrOnce error
+	// saveKeyHold, when set, blocks SaveKey until it is closed; saveKeyEntered
+	// is closed once, when the hold is reached.
+	saveKeyHold    chan struct{}
+	saveKeyEntered chan struct{}
+	saveKeyOnce    sync.Once
 }
 
 func (m *memClusterKeys) Key(_ context.Context, dp string) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.tomb[dp] {
+		return nil, nil
+	}
 	return m.keys[dp], nil
 }
 func (m *memClusterKeys) SaveKey(_ context.Context, dp string, key []byte) error {
+	if m.saveKeyHold != nil {
+		m.saveKeyOnce.Do(func() { close(m.saveKeyEntered) })
+		<-m.saveKeyHold
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, ok := m.keys[dp]; ok || m.marked[dp] || m.tomb[dp] {
+		return errors.New("entry already exists")
+	}
+	if m.seen == nil {
+		m.seen = map[string]bool{}
+	}
+	m.seen[dp] = true
 	m.keys[dp] = key
 	return nil
 }
-func (m *memClusterKeys) DeleteKey(_ context.Context, dp string) error {
+func (m *memClusterKeys) Entry(_ context.Context, dp string) (bool, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.keys, dp)
+	if m.entryErrOnce != nil {
+		err := m.entryErrOnce
+		m.entryErrOnce = nil
+		return false, false, err
+	}
+	// The entry, not the key: a test may hold a key without an entry.
+	return m.seen[dp] || m.marked[dp] || m.tomb[dp], m.marked[dp] || m.tomb[dp], nil
+}
+
+func (m *memClusterKeys) clock() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
+}
+
+// SweepEntry reads the entry's times for the sweep.
+func (m *memClusterKeys) SweepEntry(_ context.Context, dp string) (sweepEntry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.entryErrOnce != nil {
+		err := m.entryErrOnce
+		m.entryErrOnce = nil
+		return sweepEntry{}, err
+	}
+	_, hasKey := m.keys[dp]
+	return sweepEntry{exists: hasKey || m.seen[dp] || m.tomb[dp],
+		marked: m.marked[dp] || m.tomb[dp], deletingAt: m.deletingAt[dp], deletedAt: m.deletedAt[dp], sweptAt: m.sweptAt[dp]}, nil
+}
+
+func (m *memClusterKeys) MarkSwept(_ context.Context, dp string, at time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.tomb[dp] {
+		return errors.New("not a tombstone")
+	}
+	if m.sweptAt == nil {
+		m.sweptAt = map[string]time.Time{}
+	}
+	if _, ok := m.sweptAt[dp]; !ok {
+		m.sweptAt[dp] = at
+	}
+	return nil
+}
+func (m *memClusterKeys) MarkDeleting(_ context.Context, dp string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.markErrOnce != nil {
+		err := m.markErrOnce
+		m.markErrOnce = nil
+		return err
+	}
+	// Upsert: a bare marked entry, so a racing provision is refused.
+	m.seen[dp] = true
+	m.marked[dp] = true
+	if m.deletingAt == nil {
+		m.deletingAt = map[string]time.Time{}
+	}
+	if _, ok := m.deletingAt[dp]; !ok {
+		m.deletingAt[dp] = m.clock()
+	}
+	return nil
+}
+func (m *memClusterKeys) Tombstone(_ context.Context, dp string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.tombErrOnce != nil {
+		err := m.tombErrOnce
+		m.tombErrOnce = nil
+		return err
+	}
+	if _, ok := m.keys[dp]; ok || m.seen[dp] || m.marked[dp] || m.tomb[dp] {
+		delete(m.keys, dp)
+		m.marked[dp] = true
+		m.tomb[dp] = true
+		if m.deletedAt == nil {
+			m.deletedAt = map[string]time.Time{}
+		}
+		if _, ok := m.deletedAt[dp]; !ok {
+			m.deletedAt[dp] = m.clock()
+		}
+	}
 	return nil
 }
 
@@ -84,7 +196,7 @@ func newClusterFixture(t *testing.T, coreStatus int) *clusterFixture {
 			{"kty": "OKP", "crv": "Ed25519", "kid": "k1", "x": base64.RawURLEncoding.EncodeToString(pub)}}})
 	}))
 	t.Cleanup(jwks.Close)
-	f := &clusterFixture{prov: &fakeProv{}, push: &recPusher{}, keys: &memClusterKeys{keys: map[string][]byte{}}, priv: priv,
+	f := &clusterFixture{prov: &fakeProv{}, push: &recPusher{}, keys: &memClusterKeys{keys: map[string][]byte{}, seen: map[string]bool{"dp_abc": true}, marked: map[string]bool{}, tomb: map[string]bool{}}, priv: priv,
 		seen: make(chan *http.Request, 4)}
 	f.core = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.seen <- r
@@ -386,7 +498,7 @@ func TestFrontDoorSendsOtherPathsToQuarkCloud(t *testing.T) {
 	}))
 	t.Cleanup(cloud.Close)
 	g := newGateway("X-Forwarded-Email", newMemRegistry(nil), &fakeProv{}, 8080, &routerDialer{})
-	c := newClusters(g, http.DefaultTransport, "svc-token", testCloud, cloud.URL, &memClusterKeys{keys: map[string][]byte{}}, &recPusher{})
+	c := newClusters(g, http.DefaultTransport, "svc-token", testCloud, cloud.URL, &memClusterKeys{keys: map[string][]byte{}, seen: map[string]bool{"dp_abc": true}, marked: map[string]bool{}, tomb: map[string]bool{}}, &recPusher{})
 	r := httptest.NewRequest("GET", "/auth/web/start", nil)
 	r.Host = "quark.localhost:8091"
 	w := httptest.NewRecorder()
@@ -884,5 +996,422 @@ func TestClusterAnswersTheDesktopAppsCORS(t *testing.T) {
 	<-f.seen
 	if w.Code != 200 || len(w.Header().Values("Access-Control-Allow-Origin")) != 0 {
 		t.Fatalf("proxied answer keeps only the core's CORS: %d %v", w.Code, w.Header())
+	}
+}
+
+func deleteFixture(t *testing.T) (*clusterFixture, *fakeWorkerActors, *stateRig, *memProjectSecrets) {
+	t.Helper()
+	f, actors, _ := newWorkerFixture(t)
+	actors.actors[actorRef{"dp-abc", "core"}] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	actors.actors[actorRef{"dp-abc", "w-p1"}] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	actors.actors[actorRef{"dp-other", "w-p1"}] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	secrets := newMemProjectSecrets()
+	for _, dp := range []string{"dp_abc", "dp_other"} {
+		for _, project := range []string{"prj_1"} {
+			v := "made-up-" + dp
+			_ = secrets.SaveSecret(context.Background(), dp, project,
+				projectSecretMeta{ID: "sec_hf0001", Hosts: []string{"huggingface.co"}, Header: "Authorization"}, &v)
+		}
+	}
+	f.c.secrets = secrets
+	rig := newStateRig()
+	rig.store.objs["state/dp_abc/0/0"] = "dp_abc state"
+	rig.store.objs["state/dp_other/0/0"] = "dp_other state"
+	f.c.state = rig.stateCopies
+	_ = f.keys.SaveKey(context.Background(), "dp_abc", []byte("abc-key-0123456789abcdef"))
+	_ = f.keys.SaveKey(context.Background(), "dp_other", []byte("other-key-0123456789abc"))
+	return f, actors, rig, secrets
+}
+
+func keyOf(t *testing.T, f *clusterFixture, dp string) []byte {
+	t.Helper()
+	k, err := f.keys.Key(context.Background(), dp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func TestClusterDeleteRemovesEverythingOfItsOwn(t *testing.T) {
+	f, _, rig, secrets := deleteFixture(t)
+	if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != 204 {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
+	}
+	if got := f.prov.deleted; len(got) != 2 || got[0] != (actorRef{"dp-abc", "core"}) || got[1] != (actorRef{"dp-abc", "w-p1"}) {
+		t.Fatalf("deleted %v", got)
+	}
+	if len(secrets.values) != 1 || secrets.values["dp_other#prj_1#sec_hf0001"] == "" {
+		t.Fatalf("secrets %v", secrets.values)
+	}
+	if len(rig.store.objs) != 1 || rig.store.objs["state/dp_other/0/0"] == "" {
+		t.Fatalf("state %v", rig.store.objs)
+	}
+	if keyOf(t, f, "dp_abc") != nil || keyOf(t, f, "dp_other") == nil {
+		t.Fatal("keys after delete")
+	}
+	// A second deletion passes every step already done.
+	if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != 204 {
+		t.Fatalf("second delete: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestClusterDeleteEachStepFailsOnce(t *testing.T) {
+	steps := []struct {
+		name string
+		fail func(f *clusterFixture, rig *stateRig, secrets *memProjectSecrets)
+	}{
+		{"core", func(f *clusterFixture, _ *stateRig, _ *memProjectSecrets) {
+			f.prov.deleteErrFor = actorRef{"dp-abc", "core"}
+			f.prov.deleteErr = errors.New("core delete failed")
+		}},
+		{"worker host", func(f *clusterFixture, _ *stateRig, _ *memProjectSecrets) {
+			f.prov.deleteErrFor = actorRef{"dp-abc", "w-p1"}
+			f.prov.deleteErr = errors.New("worker delete failed")
+		}},
+		{"project secrets", func(_ *clusterFixture, _ *stateRig, secrets *memProjectSecrets) {
+			secrets.forgetErrOnce = errors.New("secrets failed")
+		}},
+		{"state copy", func(_ *clusterFixture, rig *stateRig, _ *memProjectSecrets) {
+			rig.store.deleteErrOnce = errors.New("state delete failed")
+		}},
+		{"key", func(f *clusterFixture, _ *stateRig, _ *memProjectSecrets) {
+			f.keys.tombErrOnce = errors.New("key delete failed")
+		}},
+	}
+	for _, step := range steps {
+		t.Run(step.name, func(t *testing.T) {
+			f, _, rig, secrets := deleteFixture(t)
+			step.fail(f, rig, secrets)
+			if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != http.StatusBadGateway {
+				t.Fatalf("delete: %d, want 502", w.Code)
+			}
+			if keyOf(t, f, "dp_abc") == nil {
+				t.Fatal("key went before every step succeeded")
+			}
+			if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != 204 {
+				t.Fatalf("second delete: %d %s", w.Code, w.Body)
+			}
+			if keyOf(t, f, "dp_abc") != nil || len(secrets.values) != 1 || len(rig.store.objs) != 1 {
+				t.Fatal("second delete did not finish")
+			}
+		})
+	}
+}
+
+func TestClusterDeleteDuringAnUpgradeIsRefused(t *testing.T) {
+	f, actors, _, _ := deleteFixture(t)
+	actors.actors[clusterRef("dp_abc")] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	actors.actors[actorRef{"dp-abc", "w-p1"}] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	up := &fakeUpgrader{done: make(chan struct{}, 4)}
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	up.onCall = func(actorRef) {
+		close(inFlight)
+		<-release
+	}
+	f.c.g.upgrader = up
+	if w := f.do("POST", "/_clusters/dp_abc/upgrade", "svc-token", ""); w.Code != 202 {
+		t.Fatalf("upgrade: %d %s", w.Code, w.Body)
+	}
+	<-inFlight // the upgrade holds its claim, on its first actor
+	if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != http.StatusConflict ||
+		!strings.Contains(w.Body.String(), `"code":"busy"`) {
+		t.Fatalf("delete during upgrade: %d %s", w.Code, w.Body)
+	}
+	if _, marked, err := f.keys.Entry(context.Background(), "dp_abc"); err != nil || !marked {
+		t.Fatalf("the refused delete did not mark the Cluster: %v %v %v", marked, err, "")
+	}
+	if len(f.prov.deleted) != 0 || keyOf(t, f, "dp_abc") == nil {
+		t.Fatal("something was removed during an upgrade")
+	}
+	close(release)
+	deadline := time.Now().Add(5 * time.Second)
+	for f.c.isUpgrading("dp_abc") && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(up.calls) != 1 {
+		t.Fatalf("upgrade calls %v, want only the core", up.calls)
+	}
+	if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != 204 {
+		t.Fatalf("later delete: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestClusterDeleteWithoutOptionalStores(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	_ = f.keys.SaveKey(context.Background(), "dp_abc", []byte("abc-key-0123456789abcdef"))
+	if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != 204 {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
+	}
+	if keyOf(t, f, "dp_abc") != nil {
+		t.Fatal("key kept")
+	}
+}
+
+func TestClusterDeleteMarkFailureRemovesNothing(t *testing.T) {
+	f, _, rig, secrets := deleteFixture(t)
+	f.keys.markErrOnce = errors.New("mark failed")
+	if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != http.StatusBadGateway {
+		t.Fatalf("delete: %d, want 502", w.Code)
+	}
+	if len(f.prov.deleted) != 0 || keyOf(t, f, "dp_abc") == nil || len(secrets.values) != 2 || len(rig.store.objs) != 2 {
+		t.Fatal("a failed mark removed something")
+	}
+	if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != 204 {
+		t.Fatalf("second delete: %d %s", w.Code, w.Body)
+	}
+	if exists, marked, _ := f.keys.Entry(context.Background(), "dp_abc"); !exists || !marked || keyOf(t, f, "dp_abc") != nil {
+		t.Fatal("no tombstone after the second delete")
+	}
+}
+
+func TestClusterDeleteSecondOnTombstoneAnswers204(t *testing.T) {
+	f, _, _, _ := deleteFixture(t)
+	for range 2 {
+		if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != 204 {
+			t.Fatalf("delete: %d %s", w.Code, w.Body)
+		}
+	}
+	if exists, marked, _ := f.keys.Entry(context.Background(), "dp_abc"); !exists || !marked {
+		t.Fatal("tombstone gone after the second delete")
+	}
+}
+
+func TestHostPutHeldDuringDeleteIsTakenBack(t *testing.T) {
+	f, actors, _ := newWorkerFixture(t)
+	actors.actors[clusterRef("dp_abc")] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	f.prov.hold = make(chan struct{})
+	f.prov.entered = make(chan struct{})
+	putDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		putDone <- f.do("PUT", "/_clusters/dp_abc/machines/w9", "svc-token", "")
+	}()
+	<-f.prov.entered // the PUT is held inside Provision
+	// The deletion runs to its end.
+	if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != 204 {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
+	}
+	actors.actors[actorRef{"dp-abc", "w-w9"}] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	close(f.prov.hold)
+	w := <-putDone
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"deleting"`) {
+		t.Fatalf("held PUT: %d %s", w.Code, w.Body)
+	}
+	if !slices.Contains(f.prov.deleted, actorRef{"dp-abc", "w-w9"}) {
+		t.Fatalf("host not taken back: %v", f.prov.deleted)
+	}
+}
+
+func TestProvisionAfterFinishedDeletionMakesNothing(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	_ = f.keys.SaveKey(context.Background(), "dp_abc", make([]byte, 32))
+	if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != 204 {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
+	}
+	if w := f.do("PUT", "/_clusters/dp_abc", "svc-token", `{"registration_code":"reg_aaaaaaaaaaaaaaaaaaaa"}`); w.Code != http.StatusConflict {
+		t.Fatalf("provision after deletion: %d %s", w.Code, w.Body)
+	}
+	if len(f.prov.provision) != 0 || keyOf(t, f, "dp_abc") != nil {
+		t.Fatal("a provision made a key or a core after deletion")
+	}
+}
+
+func TestUpgradeStopsAtTheMark(t *testing.T) {
+	f, actors, _ := newWorkerFixture(t)
+	actors.actors[clusterRef("dp_abc")] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	actors.actors[actorRef{"dp-abc", "w-p1"}] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	up := &fakeUpgrader{done: make(chan struct{}, 4)}
+	up.onCall = func(actorRef) { _ = f.keys.MarkDeleting(context.Background(), "dp_abc") }
+	f.c.g.upgrader = up
+	if w := f.do("POST", "/_clusters/dp_abc/upgrade", "svc-token", ""); w.Code != 202 {
+		t.Fatalf("upgrade: %d %s", w.Code, w.Body)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for f.c.isUpgrading("dp_abc") && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if f.c.isUpgrading("dp_abc") {
+		t.Fatal("upgrade never ended")
+	}
+	if len(up.calls) != 1 {
+		t.Fatalf("upgrade calls %v, want only the core", up.calls)
+	}
+	// A marked Cluster is refused before starting.
+	if w := f.do("POST", "/_clusters/dp_abc/upgrade", "svc-token", ""); w.Code != http.StatusConflict {
+		t.Fatalf("upgrade on marked: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestNewClusterBesideATombstone(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	_ = f.keys.SaveKey(context.Background(), "dp_abc", make([]byte, 32))
+	if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != 204 {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
+	}
+	if w := f.do("PUT", "/_clusters/dp_new", "svc-token", `{"registration_code":"reg_aaaaaaaaaaaaaaaaaaaa"}`); w.Code != 200 {
+		t.Fatalf("provision beside a tombstone: %d %s", w.Code, w.Body)
+	}
+	if len(f.prov.provision) != 1 || f.prov.provision[0] != clusterRef("dp_new") {
+		t.Fatalf("provisioned %v", f.prov.provision)
+	}
+	if exists, marked, _ := f.keys.Entry(context.Background(), "dp_new"); !exists || marked || keyOf(t, f, "dp_new") == nil {
+		t.Fatal("the new Cluster has no live key")
+	}
+}
+
+func TestDeleteThenProvisionIsRefused(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != 204 {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
+	}
+	if w := f.do("PUT", "/_clusters/dp_abc", "svc-token", `{"registration_code":"reg_aaaaaaaaaaaaaaaaaaaa"}`); w.Code != http.StatusConflict ||
+		!strings.Contains(w.Body.String(), `"code":"deleting"`) {
+		t.Fatalf("provision after delete: %d %s", w.Code, w.Body)
+	}
+	if len(f.prov.provision) != 0 || keyOf(t, f, "dp_abc") != nil {
+		t.Fatal("a key or core was made after deletion")
+	}
+}
+
+func TestProvisionHeldAtSaveKeyByAMark(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	f.keys.saveKeyHold = make(chan struct{})
+	f.keys.saveKeyEntered = make(chan struct{})
+	putDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		putDone <- f.do("PUT", "/_clusters/dp_abc", "svc-token", `{"registration_code":"reg_aaaaaaaaaaaaaaaaaaaa"}`)
+	}()
+	<-f.keys.saveKeyEntered // the PUT passed its Entry read, held at SaveKey
+	if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != 204 {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
+	}
+	close(f.keys.saveKeyHold)
+	w := <-putDone
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"deleting"`) {
+		t.Fatalf("held PUT: %d %s", w.Code, w.Body)
+	}
+	if len(f.prov.provision) != 0 || keyOf(t, f, "dp_abc") != nil {
+		t.Fatal("a key or core was made over a mark")
+	}
+}
+
+func TestSyncEgressWithoutAnEntryAndMarked(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	f.c.g.waker = newFakeWaker(ateapi.ActorState_ACTOR_STATE_RUNNING)
+	f.keys.seen["dp_abc"] = false // no entry: a Cluster made by older code
+	f.c.syncEgress("dp_abc")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f.prov.mu.Lock()
+		n := len(f.prov.egress)
+		f.prov.mu.Unlock()
+		if n > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	f.prov.mu.Lock()
+	egress := len(f.prov.egress)
+	f.prov.mu.Unlock()
+	if egress != 1 {
+		t.Fatalf("no entry: %d egress puts, want one", egress)
+	}
+	f2 := newClusterFixture(t, 200)
+	f2.c.g.waker = newFakeWaker(ateapi.ActorState_ACTOR_STATE_RUNNING)
+	if err := f2.keys.MarkDeleting(context.Background(), "dp_abc"); err != nil {
+		t.Fatal(err)
+	}
+	f2.c.syncEgress("dp_abc")
+	time.Sleep(50 * time.Millisecond)
+	f2.prov.mu.Lock()
+	egress2 := len(f2.prov.egress)
+	f2.prov.mu.Unlock()
+	if egress2 != 0 {
+		t.Fatalf("marked: %d egress puts, want none", egress2)
+	}
+}
+
+func TestWorkerHostPutWithoutAnEntryAndMarked(t *testing.T) {
+	f, actors, _ := newWorkerFixture(t)
+	actors.actors[clusterRef("dp_abc")] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	actors.actors[actorRef{"dp-abc", "w-w1"}] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	f.keys.seen["dp_abc"] = false
+	if w := f.do("PUT", "/_clusters/dp_abc/machines/w1", "svc-token", ""); w.Code != 200 {
+		t.Fatalf("no entry: %d %s", w.Code, w.Body)
+	}
+	if len(f.prov.provision) != 1 {
+		t.Fatalf("no entry: provisioned %v, want the host", f.prov.provision)
+	}
+	f2, _, _ := newWorkerFixture(t)
+	if err := f2.keys.MarkDeleting(context.Background(), "dp_abc"); err != nil {
+		t.Fatal(err)
+	}
+	if w := f2.do("PUT", "/_clusters/dp_abc/machines/w1", "svc-token", ""); w.Code != http.StatusConflict {
+		t.Fatalf("marked: %d %s", w.Code, w.Body)
+	}
+	if len(f2.prov.provision) != 0 {
+		t.Fatalf("marked: provisioned %v, want none", f2.prov.provision)
+	}
+}
+
+func TestUpgradeWithoutAnEntryAndMarked(t *testing.T) {
+	f, actors, _ := newWorkerFixture(t)
+	actors.actors[clusterRef("dp_abc")] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	actors.actors[actorRef{"dp-abc", "w-p1"}] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	up := &fakeUpgrader{done: make(chan struct{}, 4)}
+	f.c.g.upgrader = up
+	f.keys.seen["dp_abc"] = false
+	if w := f.do("POST", "/_clusters/dp_abc/upgrade", "svc-token", ""); w.Code != 202 {
+		t.Fatalf("no entry: %d %s", w.Code, w.Body)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for f.c.isUpgrading("dp_abc") && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(up.calls) == 0 {
+		t.Fatal("no entry: nothing was moved")
+	}
+	f2, _, _ := newWorkerFixture(t)
+	up2 := &fakeUpgrader{done: make(chan struct{}, 4)}
+	f2.c.g.upgrader = up2
+	if err := f2.keys.MarkDeleting(context.Background(), "dp_abc"); err != nil {
+		t.Fatal(err)
+	}
+	if w := f2.do("POST", "/_clusters/dp_abc/upgrade", "svc-token", ""); w.Code != http.StatusConflict {
+		t.Fatalf("marked: %d %s", w.Code, w.Body)
+	}
+	if len(up2.calls) != 0 {
+		t.Fatalf("marked: moved %v, want nothing", up2.calls)
+	}
+}
+
+func TestPushSettingsWithoutAnEntryAndMarked(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	f.keys.seen["dp_abc"] = false // no entry, and no key
+	err := f.c.pushSettings(context.Background(), "dp_abc", "")
+	if err == nil || !strings.Contains(err.Error(), "no secrets key for this Cluster") || errors.Is(err, errClusterDeleting) {
+		t.Fatalf("no entry: %v, want no secrets key", err)
+	}
+	if err := f.keys.SaveKey(context.Background(), "dp_abc", make([]byte, 32)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.pushSettings(context.Background(), "dp_abc", ""); err != nil {
+		t.Fatalf("with a key: %v", err)
+	}
+	if f.push.count() != 1 {
+		t.Fatalf("settings pushed %d times, want once", f.push.count())
+	}
+	f2 := newClusterFixture(t, 200)
+	if err := f2.keys.SaveKey(context.Background(), "dp_abc", make([]byte, 32)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f2.keys.MarkDeleting(context.Background(), "dp_abc"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f2.c.pushSettings(context.Background(), "dp_abc", ""); !errors.Is(err, errClusterDeleting) {
+		t.Fatalf("marked: %v, want errClusterDeleting", err)
+	}
+	if f2.push.count() != 0 {
+		t.Fatal("settings were sent to a marked Cluster")
 	}
 }

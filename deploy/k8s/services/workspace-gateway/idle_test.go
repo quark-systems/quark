@@ -403,6 +403,27 @@ type fakeIdleDDB struct {
 	updates []*dynamodb.UpdateItemInput
 	puts    []*dynamodb.PutItemInput
 	batch   map[string]map[string]types.AttributeValue
+	// get returns the item for a GetItem by pk; nil: none.
+	get map[string]map[string]types.AttributeValue
+}
+
+func (f *fakeIdleDDB) GetItem(_ context.Context, in *dynamodb.GetItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	k, _ := in.Key["pk"].(*types.AttributeValueMemberS)
+	out := &dynamodb.GetItemOutput{Item: map[string]types.AttributeValue{}}
+	if it, ok := f.get[k.Value]; ok {
+		if in.ProjectionExpression != nil {
+			for _, attr := range strings.Split(aws.ToString(in.ProjectionExpression), ", ") {
+				if v, ok := it[attr]; ok {
+					out.Item[attr] = v
+				}
+			}
+		} else {
+			out.Item = it
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeIdleDDB) Scan(context.Context, *dynamodb.ScanInput, ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error) {
@@ -617,7 +638,7 @@ func TestDDBIdleStoreFindsQuarkClusters(t *testing.T) {
 	}
 	// A Cluster's item has no email: its writes are conditioned on the item existing instead.
 	_ = d.MarkAwake(context.Background(), "CLUSTER#dp_abc", idleNow)
-	if u := f.updates[len(f.updates)-1]; aws.ToString(u.ConditionExpression) != "attribute_exists(pk)" || str(u.Key, "pk") != "CLUSTER#dp_abc" {
+	if u := f.updates[len(f.updates)-1]; aws.ToString(u.ConditionExpression) != "attribute_exists(pk) AND attribute_not_exists(deleting_at)" || str(u.Key, "pk") != "CLUSTER#dp_abc" {
 		t.Fatalf("mark awake %+v", u)
 	}
 }
@@ -652,7 +673,85 @@ func TestDDBIdleStoreReadsAndWritesClusterUse(t *testing.T) {
 	}
 	u := f.updates[len(f.updates)-1]
 	if str(u.Key, "pk") != "CLUSTER#dp_abc" || aws.ToString(u.UpdateExpression) != "SET idle_seen = :t" ||
-		aws.ToString(u.ConditionExpression) != "attribute_exists(pk)" {
+		aws.ToString(u.ConditionExpression) != "attribute_exists(pk) AND attribute_not_exists(deleting_at)" {
 		t.Fatalf("seen %+v", u)
+	}
+}
+
+func TestDDBIdleStoreLeavesOutAMarkedCluster(t *testing.T) {
+	f := &fakeIdleDDB{scan: []map[string]types.AttributeValue{
+		{"pk": s("CLUSTER#dp_abc"), "key_ct": s("x"), "deleting_at": n(1)},
+		{"pk": s("CLUSTER#dp_def"), "key_ct": s("x")},
+		{"pk": s("CLUSTER#dp_gone"), "deleting_at": n(1), "deleted_at": n(2)},
+	}}
+	d := &ddbIdleStore{ddb: f, users: "users", now: func() time.Time { return idleNow }, clusterTimeout: 10 * time.Minute}
+	ws, err := d.Workspaces(context.Background())
+	if err != nil || len(ws) != 2 {
+		t.Fatalf("workspaces %+v %v", ws, err)
+	}
+	byUser := map[string]idleWorkspace{}
+	for _, w := range ws {
+		byUser[w.User] = w
+	}
+	if !byUser["dp_abc"].Deleting.Equal(time.Unix(1, 0)) {
+		t.Fatalf("marked cluster lost its Deleting time: %+v", byUser["dp_abc"])
+	}
+	if !byUser["dp_def"].Deleting.IsZero() {
+		t.Fatalf("unmarked cluster has a Deleting time: %+v", byUser["dp_def"])
+	}
+	f.get = map[string]map[string]types.AttributeValue{
+		"CLUSTER#dp_abc": {"pk": s("CLUSTER#dp_abc"), "deleting_at": n(1)},
+		"CLUSTER#dp_def": {"pk": s("CLUSTER#dp_def")},
+	}
+	if exists, marked, err := d.Entry(context.Background(), "dp_abc"); err != nil || !exists || !marked {
+		t.Fatalf("entry dp_abc: %v %v %v", exists, marked, err)
+	}
+	if exists, marked, err := d.Entry(context.Background(), "dp_def"); err != nil || !exists || marked {
+		t.Fatalf("entry dp_def: %v %v %v", exists, marked, err)
+	}
+}
+
+func markedCluster(w idleWorkspace, deleting time.Time) idleWorkspace {
+	w.Cluster, w.Key, w.User, w.Ref, w.Status = true, "CLUSTER#dp_abc", "dp_abc", clusterRef("dp_abc"), statusReady
+	w.Deleting = deleting
+	return w
+}
+
+func TestIdleMarkedCluster(t *testing.T) {
+	running := ateapi.ActorState_ACTOR_STATE_RUNNING
+	suspending := ateapi.ActorState_ACTOR_STATE_SUSPENDING
+	suspended := ateapi.ActorState_ACTOR_STATE_SUSPENDED
+	cases := []struct {
+		name     string
+		state    ateapi.ActorState
+		deleting time.Time
+		wake     time.Time
+		act      quarkActivity
+		want     []string
+	}{
+		{"fresh mark leaves it alone", running, ago(9 * time.Minute), time.Time{}, quarkActivity{Busy: true}, nil},
+		{"running past grace suspends, busy or not", running, ago(11 * time.Minute), time.Time{}, quarkActivity{Busy: true}, []string{"suspend"}},
+		{"suspending finishes", suspending, ago(11 * time.Minute), time.Time{}, quarkActivity{}, []string{"finish-suspend"}},
+		{"suspended never wakes", suspended, ago(11 * time.Minute), idleNow, quarkActivity{}, nil},
+		{"suspended ignores a due wake", suspended, ago(11 * time.Minute), ago(time.Hour), quarkActivity{}, nil},
+		{"running without awake-since suspends", running, ago(11 * time.Minute), time.Time{}, quarkActivity{}, []string{"suspend"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := markedCluster(idleWorkspace{Timeout: 30 * time.Minute, WakeAt: tc.wake}, tc.deleting)
+			c, ac, st, _ := idleSetup(w, tc.state, tc.act, nil)
+			c.check(context.Background(), w, bedrockActivity{}, idleNow)
+			if !slices.Equal(ac.calls, tc.want) || len(st.calls) != 0 {
+				t.Fatalf("actor calls %v, store calls %v, want %v and none", ac.calls, st.calls, tc.want)
+			}
+		})
+	}
+	// A busy marked core with an eviction signal ends asleep: no Resume, no wake time.
+	w := markedCluster(idleWorkspace{Timeout: 30 * time.Minute}, ago(11*time.Minute))
+	c, ac, st, _ := idleSetup(w, running, quarkActivity{Busy: true, LastActivity: idleNow.Unix()}, nil)
+	ac.sigterm = idleNow
+	c.check(context.Background(), w, bedrockActivity{}, idleNow)
+	if !slices.Equal(ac.calls, []string{"suspend"}) || len(st.calls) != 0 {
+		t.Fatalf("eviction: actor %v, store %v", ac.calls, st.calls)
 	}
 }

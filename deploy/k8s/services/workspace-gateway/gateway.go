@@ -59,7 +59,11 @@ type gateway struct {
 	templateDir  string
 	changes      *changelog // what's new per image version (changelog.go); nil: none
 	// retryWake (may be nil) has the idle controller wake a Cluster's core that found no room, with nobody's tab open.
-	retryWake   func(ctx context.Context, dp string, at time.Time) error
+	retryWake func(ctx context.Context, dp string, at time.Time) error
+	// deleting (may be nil) reads only a Cluster's mark: a missing entry is
+	// a live Cluster made or changed by older code. A wake for a marked
+	// Cluster starts nothing.
+	deleting    func(ctx context.Context, dp string) (bool, error)
 	upgrader    workspaceUpgrader // a user's own update from the dashboard (dashboard.go); nil: admins migrate
 	updateDrain time.Duration     // defaultUpdateDrain (dashboard.go); tests shorten it
 
