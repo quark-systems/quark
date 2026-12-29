@@ -123,11 +123,17 @@ impl Sessions {
         std::thread::Builder::new()
             .name("terminal-output".into())
             .spawn(move || {
-                write_output(rx, store, |terminal_id| {
-                    if let Some(shared) = weak.upgrade() {
-                        resnapshot(&shared, terminal_id);
-                    }
-                })
+                write_output(
+                    rx,
+                    store.clone(),
+                    |terminal_id| {
+                        if let Some(shared) = weak.upgrade() {
+                            resnapshot(&shared, terminal_id);
+                        }
+                    },
+                    |terminal_id, keep| store.prune_terminal_output(terminal_id, keep),
+                    Duration::from_secs(10),
+                )
             })
             .expect("spawn terminal output writer");
         Ok(Self {
@@ -157,11 +163,17 @@ impl Sessions {
         std::thread::Builder::new()
             .name("pty-terminal-output".into())
             .spawn(move || {
-                write_output(rx, store, |terminal_id| {
-                    if let Some(hub) = weak.upgrade() {
-                        hub.resnapshot(terminal_id);
-                    }
-                })
+                write_output(
+                    rx,
+                    store.clone(),
+                    |terminal_id| {
+                        if let Some(hub) = weak.upgrade() {
+                            hub.resnapshot(terminal_id);
+                        }
+                    },
+                    |terminal_id, keep| store.prune_terminal_output(terminal_id, keep),
+                    Duration::from_secs(10),
+                )
             })
             .expect("spawn PTY terminal output writer");
         self.pty = Some(hub);
@@ -899,8 +911,27 @@ fn write_output(
     rx: std::sync::mpsc::Receiver<Chunk>,
     store: Arc<Store>,
     resnapshot: impl Fn(&str),
+    prune: impl Fn(&str, u64) -> store::Result<usize>,
+    prune_retry_wait: Duration,
 ) {
     let mut since_prune: HashMap<String, u64> = HashMap::new();
+    // Earliest a prune may be tried again after one failed, per
+    // terminal: a prune that keeps failing (a damaged index, say)
+    // must not be retried on every chunk, nor ask for a snapshot
+    // each round. The terminal stays pending until one succeeds.
+    let mut next_prune_try: HashMap<String, std::time::Instant> = HashMap::new();
+    let prune_due = |next_prune_try: &HashMap<String, std::time::Instant>, id: &str| {
+        next_prune_try
+            .get(id)
+            .is_none_or(|at| std::time::Instant::now() >= *at)
+    };
+    // Terminals whose prune asked for a fresh snapshot that has not been
+    // recorded yet. The snapshot's arrival prunes again, deleting everything
+    // before it: a prune keeps up to `RETAIN_BYTES` of pre-snapshot output,
+    // so without that second prune a flood ending right after a prune would
+    // keep raw output as its first event and never prune again, since
+    // `since_prune` was already reset.
+    let mut pending_snapshot: std::collections::HashSet<String> = Default::default();
     // Secrets a worker prints never reach the stored or streamed screen.
     let mut masks: HashMap<String, quark_redact::TerminalMask> = HashMap::new();
     while let Ok(first) = rx.recv() {
@@ -963,30 +994,93 @@ fn write_output(
             if let Some(done) = chunk.done {
                 let _ = done.send(event);
             }
+            if chunk.kind == TerminalChunkKind::Snapshot
+                && pending_snapshot.contains(&chunk.terminal_id)
+            {
+                // The snapshot a prune asked for has landed: prune again so
+                // the retained output starts from it, even if the flood has
+                // ended and no further output will trigger a prune.
+                if prune_due(&next_prune_try, &chunk.terminal_id) {
+                    match prune(&chunk.terminal_id, RETAIN_BYTES) {
+                        Ok(_) => {
+                            pending_snapshot.remove(&chunk.terminal_id);
+                            next_prune_try.remove(&chunk.terminal_id);
+                            *since_prune.entry(chunk.terminal_id.clone()).or_default() = 0;
+                        }
+                        Err(e) => {
+                            // Stay pending and wait before trying again,
+                            // without asking for another snapshot: a
+                            // snapshot each round would loop forever
+                            // while the prune keeps failing. Do not
+                            // reset the counter either.
+                            tracing::warn!(error = %e, "pruning terminal output failed");
+                            next_prune_try.insert(
+                                chunk.terminal_id.clone(),
+                                std::time::Instant::now() + prune_retry_wait,
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
             let n = since_prune.entry(chunk.terminal_id.clone()).or_default();
             *n += chunk.data.len() as u64;
-            if *n >= RETAIN_BYTES / 4 {
-                *n = 0;
-                if let Err(e) = store.prune_terminal_output(&chunk.terminal_id, RETAIN_BYTES) {
-                    tracing::warn!(error = %e, "pruning terminal output failed");
+            if *n >= RETAIN_BYTES / 4 && prune_due(&next_prune_try, &chunk.terminal_id) {
+                match prune(&chunk.terminal_id, RETAIN_BYTES) {
+                    Ok(deleted) => {
+                        *n = 0;
+                        next_prune_try.remove(&chunk.terminal_id);
+                        // Only a prune that actually cut output needs a
+                        // second prune when its snapshot lands: one that
+                        // deleted nothing must not drop history that is
+                        // still well below the retained limit.
+                        if deleted > 0 {
+                            pending_snapshot.insert(chunk.terminal_id.clone());
+                        }
+                        resnapshot(&chunk.terminal_id);
+                    }
+                    Err(e) => {
+                        // Keep the counter at or above the threshold and
+                        // wait before trying again, so the next chunk
+                        // retries instead of losing the prune, without
+                        // a warning on every chunk.
+                        tracing::warn!(error = %e, "pruning terminal output failed");
+                        next_prune_try.insert(
+                            chunk.terminal_id.clone(),
+                            std::time::Instant::now() + prune_retry_wait,
+                        );
+                    }
                 }
-                resnapshot(&chunk.terminal_id);
             }
         }
     }
 }
 
-/// Requests a snapshot of a terminal from the writer thread.
+/// Requests a snapshot of a terminal from the writer thread. A prune that
+/// asks for one and then loses it would keep raw output forever if the
+/// flood ends, so re-resolve the pane and client and retry a few times
+/// instead of dropping the request on the first failure.
 fn resnapshot(shared: &Shared, terminal_id: &str) {
-    let hub = &shared.hub;
-    let Ok(pane) = hub.find(terminal_id) else {
-        return;
-    };
-    let Ok(client) = hub.client_for(&pane) else {
-        return;
-    };
+    let hub = shared.hub.clone();
+    let terminal_id = terminal_id.to_string();
     shared.runtime.spawn(async move {
-        let _ = request_snapshot(&client, &pane, None).await;
+        for attempt in 0..8 {
+            // A terminal the hub no longer knows has ended: that is
+            // normal, not a failure to retry.
+            let Ok(pane) = hub.find(&terminal_id) else {
+                return;
+            };
+            let sent = match hub.client_for(&pane) {
+                Ok(client) => request_snapshot(&client, &pane, None).await.is_ok(),
+                Err(_) => false,
+            };
+            if sent {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt + 1) as u64))
+                .await;
+        }
+        tracing::warn!(terminal = %terminal_id, "snapshot after prune failed; the next prune will ask again");
     });
 }
 
@@ -1019,7 +1113,13 @@ mod tests {
         ))
         .unwrap();
         drop(tx);
-        write_output(rx, store.clone(), |_| {});
+        write_output(
+            rx,
+            store.clone(),
+            |_| {},
+            |id, keep| store.prune_terminal_output(id, keep),
+            Duration::from_secs(10),
+        );
         let kept: String = store
             .events_after(0, 100)
             .unwrap()
@@ -1031,5 +1131,212 @@ mod tests {
             })
             .collect();
         assert_eq!(kept, format!("$ echo $MY_KEY\r\n{}\r\n", "*".repeat(21)));
+    }
+
+    #[test]
+    fn a_prune_at_the_end_of_a_flood_still_ends_on_a_snapshot() {
+        // More than RETAIN_BYTES of output, then the flood ends. The last
+        // prune keeps up to RETAIN_BYTES of pre-snapshot output; only the
+        // snapshot the prune asks for can make a replay start from a full
+        // screen, so the kept output must end up starting from it even
+        // though no further output arrives after it.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let block = vec![b'x'; 100_000];
+        for _ in 0..30 {
+            tx.send(chunk(TerminalChunkKind::Output, &block)).unwrap();
+        }
+        let pending = std::sync::Mutex::new(Some(tx.clone()));
+        drop(tx);
+        // The resnapshot the prune asks for: answer with a snapshot, then
+        // close the channel so write_output returns.
+        write_output(
+            rx,
+            store.clone(),
+            |_| {
+                if let Some(tx) = pending.lock().unwrap().take() {
+                    let _ = tx.send(chunk(TerminalChunkKind::Snapshot, b"screen"));
+                }
+            },
+            |id, keep| store.prune_terminal_output(id, keep),
+            Duration::from_secs(10),
+        );
+        let kept: Vec<_> = store
+            .events_after(0, 100_000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.payload["terminal_id"] == "t1")
+            .collect();
+        assert!(!kept.is_empty());
+        assert_eq!(
+            kept.first().unwrap().payload["kind"].as_str(),
+            Some("snapshot"),
+            "kept output must start from a snapshot"
+        );
+    }
+
+    #[test]
+    fn a_prune_that_cuts_nothing_keeps_history_below_the_limit() {
+        // 600 KiB: past the 512 KiB prune threshold, but far below
+        // RETAIN_BYTES, so the prune deletes nothing. The snapshot it
+        // asks for must not then prune everything before it away.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let block = vec![b'x'; 100_000];
+        for _ in 0..6 {
+            tx.send(chunk(TerminalChunkKind::Output, &block)).unwrap();
+        }
+        let pending = std::sync::Mutex::new(Some(tx.clone()));
+        drop(tx);
+        write_output(
+            rx,
+            store.clone(),
+            |_| {
+                if let Some(tx) = pending.lock().unwrap().take() {
+                    let _ = tx.send(chunk(TerminalChunkKind::Snapshot, b"screen"));
+                }
+            },
+            |id, keep| store.prune_terminal_output(id, keep),
+            Duration::from_secs(10),
+        );
+        let kept: Vec<_> = store
+            .events_after(0, 100_000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.payload["terminal_id"] == "t1")
+            .collect();
+        let bytes: usize = kept
+            .iter()
+            .map(|e| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(e.payload["data_b64"].as_str().unwrap())
+                    .unwrap()
+                    .len()
+            })
+            .sum();
+        assert_eq!(
+            kept.first().unwrap().payload["kind"].as_str(),
+            Some("output")
+        );
+        assert!(
+            bytes >= 600_000,
+            "history below the limit was dropped: {bytes} bytes"
+        );
+    }
+
+    #[test]
+    fn a_failing_prune_is_retried_after_a_wait_not_on_every_chunk() {
+        // Pruning fails from the first snapshot on: the second prune
+        // must not be retried on every chunk or snapshot, nor ask for
+        // a snapshot because of a failure. Once pruning works again,
+        // the retained output starts from the snapshot.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let failing = Arc::new(std::sync::Mutex::new(false));
+        let tries = Arc::new(std::sync::Mutex::new(0usize));
+        let requests = Arc::new(std::sync::Mutex::new(0usize));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (failing2, tries2, requests2) = (failing.clone(), tries.clone(), requests.clone());
+        let failing3 = failing.clone();
+        let tx2 = std::sync::Mutex::new(Some(tx.clone()));
+        let store2 = store.clone();
+        let handle = std::thread::spawn(move || {
+            write_output(
+                rx,
+                store2.clone(),
+                move |_| {
+                    *requests2.lock().unwrap() += 1;
+                    // From now on, pruning fails.
+                    *failing2.lock().unwrap() = true;
+                    // Answer with a snapshot, then drop this sender so
+                    // the channel closes when the test drops its own.
+                    if let Some(tx) = tx2.lock().unwrap().take() {
+                        let _ = tx.send(chunk(TerminalChunkKind::Snapshot, b"screen"));
+                    }
+                },
+                move |id, keep| {
+                    *tries2.lock().unwrap() += 1;
+                    if *failing3.lock().unwrap() {
+                        return Err(store::StoreError::Invalid("injected prune failure".into()));
+                    }
+                    store2.prune_terminal_output(id, keep)
+                },
+                Duration::from_millis(200),
+            );
+        });
+        let block = vec![b'x'; 100_000];
+        for _ in 0..30 {
+            tx.send(chunk(TerminalChunkKind::Output, &block)).unwrap();
+        }
+        // Wait for the snapshot request, then keep flooding.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while *requests.lock().unwrap() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no snapshot was requested"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Let the snapshot's prune fail, then take the baseline once
+        // the count has stopped moving: however many prunes ran
+        // before it (batching decides), none may run again while the
+        // wait lasts.
+        let mut baseline = *tries.lock().unwrap();
+        loop {
+            std::thread::sleep(Duration::from_millis(50));
+            let now = *tries.lock().unwrap();
+            if now == baseline {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "prune kept running");
+            baseline = now;
+        }
+        // Flood with small chunks sent one by one, so they do not
+        // land in one batch, and bound the retries by the time that
+        // really passed: at most one try per retry wait, plus one.
+        // Demanding "none" would fail on a slow runner, where the
+        // wait has already passed before the check runs. The old
+        // behaviour tried on every chunk past the limit (dozens
+        // here), so this still fails clearly without the wait.
+        let started = std::time::Instant::now();
+        let small = vec![b'x'; 20_000];
+        for _ in 0..50 {
+            tx.send(chunk(TerminalChunkKind::Output, &small)).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let extra = *tries.lock().unwrap() - baseline;
+        let elapsed = started.elapsed();
+        assert!(
+            extra <= (elapsed.as_millis() / 200) as usize + 1,
+            "prune retried too often: {extra} tries in {elapsed:?}"
+        );
+        assert!(extra < 50, "prune retried on every chunk: {extra} tries");
+        assert_eq!(*requests.lock().unwrap(), 1);
+        // Pruning works again, past the retry wait: the next chunk
+        // retries and the retained output starts from the snapshot.
+        *failing.lock().unwrap() = false;
+        std::thread::sleep(Duration::from_millis(250));
+        let baseline = *tries.lock().unwrap();
+        tx.send(chunk(TerminalChunkKind::Output, &block)).unwrap();
+        while *tries.lock().unwrap() <= baseline {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "prune was not retried"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(tx);
+        handle.join().unwrap();
+        let kept: Vec<_> = store
+            .events_after(0, 100_000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.payload["terminal_id"] == "t1")
+            .collect();
+        assert_eq!(
+            kept.first().unwrap().payload["kind"].as_str(),
+            Some("snapshot"),
+            "kept output must start from a snapshot once pruning works"
+        );
     }
 }

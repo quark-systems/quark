@@ -58,6 +58,13 @@ pub struct Steer {
     /// delivery.
     #[serde(default)]
     pub answered_at: Option<SystemTime>,
+    /// The generation that answered it, when it did. A hand-over resets
+    /// an answer from a previous generation, but not one from the new
+    /// generation itself: its early report may be applied before the
+    /// delivery that hands the message over, and the hand-over must not
+    /// undo it.
+    #[serde(default)]
+    pub answered_by: Option<String>,
 }
 
 /// The opening of a fleet-check nudge: a message about the old worker's
@@ -103,6 +110,7 @@ impl Steer {
             delivered_mark: None,
             read_at: None,
             answered_at: None,
+            answered_by: None,
         }
     }
 
@@ -167,6 +175,7 @@ impl Steer {
             _ => {
                 self.read_at.get_or_insert(at);
                 self.answered_at = Some(at);
+                self.answered_by = Some(generation.to_string());
             }
         }
     }
@@ -665,12 +674,20 @@ impl Worker {
                             g.in_turn = true;
                             g.last_turn_at = Some(at);
                         }
+                        // The new generation may already have answered it
+                        // (its report applied before this delivery): keep
+                        // that answer. An answer from a previous
+                        // generation is undone: the new worker has not
+                        // read or answered it yet.
+                        if s.answered_by.as_deref() != Some(generation.as_str()) {
+                            s.read_at = None;
+                            s.answered_at = None;
+                            s.answered_by = None;
+                        }
                         s.delivered_to = Some(generation);
                         s.delivered_at = Some(at);
                         s.delivered_seq = Some(seq);
                         s.delivered_mark = mark.clone();
-                        s.read_at = None;
-                        s.answered_at = None;
                     }
                 }
             }
@@ -950,6 +967,7 @@ impl ReadModel for Fleet {
                             {
                                 s.read_at.get_or_insert(at);
                                 s.answered_at = Some(at);
+                                s.answered_by = Some(env.generation.clone());
                             }
                         }
                     }

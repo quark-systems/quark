@@ -799,7 +799,19 @@ async fn a_dead_server_after_a_restart_is_recovered_without_a_hold() {
             "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, time_busy INTEGER, time_suspended INTEGER);",
         )
         .unwrap();
-        let now = std::time::SystemTime::now()
+        // Stamp the claim with the generation's own last turn, not the
+        // wall clock: a claim more than CLAIM_BUSY_TOLERANCE_MS after
+        // the last turn reads as "cannot tell", so writing it later
+        // than the turn (however slow this setup runs) would hold the
+        // session instead of recovering it.
+        let worker = sup.task(&p, &t).unwrap().1;
+        let last_turn = worker
+            .current
+            .as_ref()
+            .and_then(|g| g.last_turn_at)
+            .or_else(|| worker.steers.iter().filter_map(|s| s.read_at).max())
+            .expect("the steer was read");
+        let now = last_turn
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_millis() as i64;
@@ -2390,10 +2402,27 @@ async fn a_restart_in_the_middle_of_session_check_retries_keeps_the_check() {
     assert_eq!(sup2.task(&p, &t).unwrap().1.current.unwrap().id, first.id);
     known.cannot_tell(false);
     known.keep(&id);
-    new_generation(&sup2, &p, &t, &first.id).await;
-    let new = sup2.task(&p, &t).unwrap().1.current.unwrap();
+    // The recovery runs as a background job and is reported by the first
+    // pass after the job ends, which can come after the new generation
+    // is already visible: add up `recovered` over the ticks until the
+    // new generation is there and the one recovery has been reported,
+    // rather than expecting a single tick to carry it.
+    let mut total = 0;
+    let mut new = None;
+    // The same limit as `eventually`: 100 passes, 50 ms apart.
+    for _ in 0..100 {
+        total += sup2.tick().await.unwrap().recovered;
+        let current = sup2.task(&p, &t).unwrap().1.current.unwrap();
+        if current.id != first.id && total == 1 {
+            new = Some(current);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let new = new.expect("one new generation, reported once");
     assert_eq!(new.agent_session.as_deref(), Some(id.as_str()));
     assert_eq!(sup2.tick().await.unwrap().recovered, 0);
+    assert_eq!(sup2.task(&p, &t).unwrap().1.current.unwrap().id, new.id);
 }
 
 /// An explicit relaunch on another model keeps its current behaviour: a
