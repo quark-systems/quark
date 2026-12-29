@@ -8,6 +8,8 @@ page lists every merged pull request.
 
 ## Unreleased
 
+- Both edges write the same access log format, and request traces show the path without its query.
+
 ### Added
 
 - Isolation tests now end their sandboxes even when a test fails or is interrupted, so no test sandbox is left running.

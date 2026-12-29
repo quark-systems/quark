@@ -115,7 +115,7 @@ jobs:
             # their own directory; add a new read here.
             # BEGIN go-reads-outside-services
             case "$file" in
-              deploy/k8s/k8s/workspaces/template-*.yaml|deploy/k8s/k8s/workspaces/egress-policy*.yaml|deploy/k8s/k8s/workspaces/egress-rules-*.yaml|deploy/k8s/k8s/workspaces/changelog.yaml|deploy/k8s/k8s/workspaces/image-versions.yaml|deploy/k8s/k8s/platform/workspace-gateway/deployment.yaml|deploy/k8s/k8s/platform/oauth2-proxy/values.yaml) run_go_services=true ;;
+              deploy/k8s/k8s/workspaces/template-*.yaml|deploy/k8s/k8s/workspaces/egress-policy*.yaml|deploy/k8s/k8s/workspaces/egress-rules-*.yaml|deploy/k8s/k8s/workspaces/changelog.yaml|deploy/k8s/k8s/workspaces/image-versions.yaml|deploy/k8s/k8s/platform/workspace-gateway/deployment.yaml|deploy/k8s/k8s/platform/oauth2-proxy/values.yaml|deploy/k8s/k8s/eks/edge.yaml|deploy/k8s/k8s/platform/edge/gateway.yaml) run_go_services=true ;;
             esac
             # END go-reads-outside-services
             # Files outside crates/ that the rust job reads. Searched

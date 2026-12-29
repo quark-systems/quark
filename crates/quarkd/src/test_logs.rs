@@ -49,6 +49,7 @@ pub(crate) fn install() -> Arc<Mutex<String>> {
     INIT.call_once(|| {
         let _ = tracing_subscriber::fmt()
             .with_writer(MakeWriter(buffer.clone()))
+            .with_max_level(tracing::Level::DEBUG)
             .with_ansi(false)
             .try_init();
     });

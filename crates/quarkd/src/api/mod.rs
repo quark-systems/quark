@@ -378,6 +378,18 @@ pub fn core_router(
     build_router(state, runtime, extra_origins, false)
 }
 
+/// The span a request is traced under: method, version and the path
+/// without its query, as in [`quark_redact::trace_path`].
+fn request_span<B>(request: &axum::http::Request<B>) -> tracing::Span {
+    tracing::span!(
+        tracing::Level::DEBUG,
+        "request",
+        method = %request.method(),
+        version = ?request.version(),
+        path = %quark_redact::trace_path(&request.uri().to_string()),
+    )
+}
+
 fn build_router(
     state: AppState,
     runtime: Arc<crate::runtime::DaemonRuntime>,
@@ -398,7 +410,7 @@ fn build_router(
         ))
         .layer(axum::Extension(runtime))
         .layer(cors(extra_origins))
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(request_span))
         .with_state(state)
 }
 
@@ -460,4 +472,39 @@ where
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .map_err(ApiError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    #[tokio::test]
+    async fn request_trace_shows_path_without_query() {
+        // The made-up query value is this test's alone, so the shared
+        // log buffer can be searched for it in any order tests run in.
+        let buf = crate::test_logs::install();
+        let app = Router::new()
+            .route("/v1/trace-check", get(|()| async { "ok" }))
+            .layer(TraceLayer::new_for_http().make_span_with(request_span));
+        let res = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/trace-check?access_token=tracequery_made-up_12345")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+        let logs = buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            logs.contains("request") && logs.contains("/v1/trace-check"),
+            "path missing from trace: {logs}"
+        );
+        assert!(
+            !logs.contains("tracequery_made-up_12345"),
+            "query value reached the trace: {logs}"
+        );
+    }
 }
