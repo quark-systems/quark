@@ -337,11 +337,12 @@ jobs:
   python-workspace-tests:
     needs: changes
     if: needs.changes.outputs.run-python-workspace-tests == 'true'
-    runs-on: ubuntu-latest
+    # The image is built from Ubuntu 24.04, so the tests run with its Python (3.12), the version users get.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # ubuntu-latest ships Python 3.12 and jq; print both so a runner
+      # ubuntu-24.04 ships Python 3.12 and jq; print both so a runner
       # image change that drops one fails visibly here, not in a test.
       - run: |
           python3 --version

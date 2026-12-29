@@ -9,8 +9,8 @@
 #     (`<sha>^{tree}`), so the head was brought up to date before merging,
 #   - no cache-key file changed (see below), and
 #   - the CI run on that head finished successfully, with its rust,
-#     macos-check, desktop-app, go-services and python-workspace-tests jobs each successful
-#     or skipped by the changes rules, and
+#     macos-check, desktop-app, go-services and python-workspace-tests
+#     jobs each successful or skipped by the changes rules, and
 #   - the newest finished ci.yml run on the pushed commit's first parent
 #     did not end in failure: a skipped job on the pushed commit can mean
 #     only that the pull request skipped it too, not that main's check
@@ -93,9 +93,9 @@ run_id="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head_sha&p
   then .workflow_runs[0].id else empty end' 2>/dev/null)" || run
 [ -n "$run_id" ] || run
 
-# Its rust, macos-check, desktop-app, go-services and python-workspace-tests jobs must each have succeeded or
-# been skipped (a skip is the changes job's own decision, so main need
-# not redo it).
+# Its rust, macos-check, desktop-app, go-services and
+# python-workspace-tests jobs must each have succeeded or been skipped
+# (a skip is the changes job's own decision, so main need not redo it).
 jobs_ok="$(gh api "repos/$REPO/actions/runs/$run_id/jobs?per_page=100" --jq '
   if ([.jobs[] | select(.name == "rust")] | length) > 0
      and ([.jobs[] | select(.name == "macos-check")] | length) > 0
