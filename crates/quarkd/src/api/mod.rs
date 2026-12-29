@@ -386,7 +386,7 @@ fn request_span<B>(request: &axum::http::Request<B>) -> tracing::Span {
         "request",
         method = %request.method(),
         version = ?request.version(),
-        path = %quark_redact::trace_path(&request.uri().to_string()),
+        path = %quark_redact::trace_path(request.uri().path()),
     )
 }
 

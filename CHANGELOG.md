@@ -8,12 +8,11 @@ page lists every merged pull request.
 
 ## Unreleased
 
-- Both edges write the same access log format, and request traces show the path without its query.
-
 ### Added
 
 - Isolation tests now end their sandboxes even when a test fails or is interrupted, so no test sandbox is left running.
 - Quark Cloud: one Cluster that doesn't answer while it is being deleted no longer holds up the deletion of other Clusters and organisations.
+- Quark's servers and both of its edges now write request addresses to their logs without the part after the question mark.
 - System health now says when a worker host has less than 10 GiB of disk space left, before new workers stop starting there (5 GiB) and before builds and saves fail.
 - Quark Cloud now says publicly which sign-in parameters it supports, so apps can ask before they sign in.
 - A pull request that was a draft and then marked ready no longer merges by itself after a new push changes it: Quark holds the merge, tells the coordinator what changed, and merges again once the coordinator releases the new head or the worker pushes the approved change back. A rebase of the same change still merges as before.

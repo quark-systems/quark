@@ -87,7 +87,59 @@ func formatStrings(v interface{}, out *[]string) {
 	}
 }
 
-var accessLogOperator = regexp.MustCompile(`%([A-Z_]+)(?:\(([^)]*)\))?%`)
+var accessLogOperator = regexp.MustCompile(`(?i)%([A-Z_]+)(?:\(([^)]*)\))?(?::\d+)?%`)
+
+// Whether one format string uses a path operator that keeps the query:
+// the query can carry a sign-in token or callback code. Upper and lower
+// case are both read, and a length at the end (`%REQ(:PATH):50%`) does
+// not hide the operator.
+func formatKeepsQuery(format string) bool {
+	for _, m := range accessLogOperator.FindAllStringSubmatch(format, -1) {
+		op := strings.ToUpper(m[1])
+		arg := strings.ToUpper(m[2])
+		switch op {
+		case "QUERY_PARAM", "QUERY_PARAMS":
+			return true
+		case "PATH":
+			// Default is with the query (WQ); only NQ drops it.
+			if !strings.HasPrefix(arg, "NQ") {
+				return true
+			}
+		case "REQ", "REQUEST_HEADER":
+			// `:path` is the request line's path, query included, and
+			// X-ENVOY-ORIGINAL-PATH is the original path, query included.
+			if strings.Contains(arg, ":PATH") || strings.Contains(arg, "X-ENVOY-ORIGINAL-PATH") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestFormatKeepsQuery(t *testing.T) {
+	for _, format := range []string{
+		"%REQ(X-ENVOY-ORIGINAL-PATH)%",
+		"%REQ(:PATH):50%",
+		"%REQ(:PATH)%",
+		"%PATH(WQ)%",
+		"%QUERY_PARAM(x)%",
+		"%req(x-envoy-original-path)%",
+		"%Path(Wq)%",
+	} {
+		if !formatKeepsQuery(format) {
+			t.Errorf("format %q keeps the query but was not flagged", format)
+		}
+	}
+	for _, format := range []string{
+		"%REQ_WITHOUT_QUERY(X-ENVOY-ORIGINAL-PATH?:PATH)%",
+		"%PATH(NQ)%",
+		"%REQ(USER-AGENT)%",
+	} {
+		if formatKeepsQuery(format) {
+			t.Errorf("format %q drops the query but was flagged", format)
+		}
+	}
+}
 
 // No format string may use a path operator that keeps the query: the
 // query can carry a sign-in token or callback code.
@@ -100,21 +152,8 @@ func TestEdgeAccessLogFormatsDropQuery(t *testing.T) {
 			t.Fatalf("%s: no access log format strings found", path)
 		}
 		for _, format := range formats {
-			for _, m := range accessLogOperator.FindAllStringSubmatch(format, -1) {
-				op, arg := m[1], m[2]
-				switch op {
-				case "QUERY_PARAM", "QUERY_PARAMS":
-					t.Errorf("%s: format %q uses %%%s%%, which keeps the query", path, format, op)
-				case "PATH":
-					// Default is with the query (WQ); only NQ drops it.
-					if !strings.HasPrefix(arg, "NQ") {
-						t.Errorf("%s: format %q uses %%PATH(%s)%%, which keeps the query", path, format, arg)
-					}
-				case "REQ", "REQUEST_HEADER":
-					if strings.Contains(arg, ":PATH") || strings.Contains(arg, ":path") {
-						t.Errorf("%s: format %q uses %%%s(%s)%%, which keeps the query", path, format, op, arg)
-					}
-				}
+			if formatKeepsQuery(format) {
+				t.Errorf("%s: format %q keeps the query", path, format)
 			}
 		}
 	}

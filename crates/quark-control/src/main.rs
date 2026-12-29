@@ -440,7 +440,7 @@ fn request_span<B>(request: &axum::http::Request<B>) -> tracing::Span {
         "request",
         method = %request.method(),
         version = ?request.version(),
-        path = %quark_redact::trace_path(&request.uri().to_string()),
+        path = %quark_redact::trace_path(request.uri().path()),
     )
 }
 
@@ -511,9 +511,21 @@ mod tests {
                 .unwrap();
             assert_eq!(res.status(), axum::http::StatusCode::OK);
             let res = app
+                .clone()
                 .oneshot(
                     axum::http::Request::builder()
                         .uri("/invite/inv_made-up-code_12345?next=/home")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), axum::http::StatusCode::OK);
+            // The whole address in the request line, as a proxy may send it.
+            let res = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("http://quark.example/invite/inv_made-up-absolute_12345?next=/home")
                         .body(axum::body::Body::empty())
                         .unwrap(),
                 )
@@ -530,7 +542,10 @@ mod tests {
             "shortened paths missing from trace: {logs}"
         );
         assert!(
-            !logs.contains("tracequery_made-up_12345") && !logs.contains("inv_made-up-code_12345"),
+            !logs.contains("tracequery_made-up_12345")
+                && !logs.contains("inv_made-up-code_12345")
+                && !logs.contains("inv_made-up-absolute_12345")
+                && !logs.contains("quark.example"),
             "query value or invitation code reached the trace: {logs}"
         );
     }
