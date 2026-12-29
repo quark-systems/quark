@@ -38,6 +38,7 @@ page lists every merged pull request.
 ### Fixed
 
 - A worker in review that was lost while still working on a message is now started again by itself, with its conversation and the unanswered message, instead of being left parked with nobody to wake it.
+- Cancelling a task that is still waiting in the queue now works: it leaves the queue, never starts, and shows as cancelled, instead of answering "not found". Steering or relaunching a queued task now says it has not started yet and what to do instead.
 - A worker's terminal that printed a flood of output now keeps starting from a full screen instead of raw output when the flood ends right after a prune, so reopening it replays from the screen.
 - A message handed to a replacement worker that reports done at once now stays answered, instead of being left unanswered and holding its pull request's merge.
 - Usage analytics no longer send ids in page addresses at either level, or a person's name in a Copy button's label at `content`; values shown once (secrets, one-time links and sign-in codes) are left out at both levels, and session replay is off. Host names other than local ones are no longer sent either.
