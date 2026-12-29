@@ -694,6 +694,59 @@ impl EngineAdapter for NativeEngine {
             .await
     }
 
+    async fn merge_pull_request_with_recheck_expected(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+        url: &str,
+        method: Option<MergeMethod>,
+        recheck: quark_systems::MergeRecheck,
+        exempt: &[String],
+        expected_head: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let recheck = match recheck {
+            quark_systems::MergeRecheck::Always => quark_verify::MergeRecheck::Always,
+            quark_systems::MergeRecheck::SameFiles => quark_verify::MergeRecheck::SameFiles,
+        };
+        self.verify
+            .merge_with_recheck_expected(
+                &self.supervisor,
+                ws,
+                &task_id(task)?,
+                url,
+                method,
+                recheck,
+                exempt.to_vec(),
+                expected_head.map(str::to_string),
+            )
+            .await
+    }
+
+    async fn merge_untasked_pull_request_with_recheck_expected(
+        &self,
+        ws: &WorkspaceRef,
+        url: &str,
+        method: Option<MergeMethod>,
+        recheck: quark_systems::MergeRecheck,
+        exempt: &[String],
+        expected_head: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let recheck = match recheck {
+            quark_systems::MergeRecheck::Always => quark_verify::MergeRecheck::Always,
+            quark_systems::MergeRecheck::SameFiles => quark_verify::MergeRecheck::SameFiles,
+        };
+        self.verify
+            .merge_untasked_with_recheck_expected(
+                ws,
+                url,
+                method,
+                recheck,
+                exempt.to_vec(),
+                expected_head.map(str::to_string),
+            )
+            .await
+    }
+
     async fn merge_untasked_pull_request(
         &self,
         ws: &WorkspaceRef,

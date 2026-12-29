@@ -21,7 +21,7 @@
 mod claim;
 mod drivers;
 mod escalate;
-mod patch;
+pub(crate) mod patch;
 pub mod report;
 mod review;
 mod verify;

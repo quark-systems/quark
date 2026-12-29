@@ -358,6 +358,7 @@ pub async fn merge(
             state.forge.as_ref(),
             &owner,
             method,
+            true,
         )
         .await
     })

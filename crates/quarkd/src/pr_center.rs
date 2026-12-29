@@ -47,7 +47,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use quark_systems::{
-    ChecksState, MergeWaitKind, Mergeability, PullRequest, Review, ReviewState, TaskMessageStatus,
+    ChecksState, MergeWaitKind, Mergeability, PullRequest, PullRequestState, Review, ReviewState,
+    TaskMessageStatus,
 };
 
 use crate::engine::{EngineAdapter, EngineError, WorkspaceRef};
@@ -927,7 +928,35 @@ impl PrCenter {
                     .and_then(Result::ok)
                     .is_some_and(|p| p.merge_cooldown_minutes > 0)
             };
+            // A pull request Quark saw as a draft is approved at
+            // the head it was marked ready at: what the worker
+            // pushes now waits for the coordinator. Say so on a
+            // review message, so a real finding is still fixed
+            // quickly, knowing the push will not merge by itself.
+            let approved_at_head = {
+                let store = self.store.clone();
+                let id = pr.id.clone();
+                tokio::task::spawn_blocking(move || store.approved_head(&id))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten()
+                    .is_some_and(|rec| {
+                        rec.seen_draft
+                            && !rec.unknown
+                            && rec.head_sha.as_deref() == pr.head_sha.as_deref()
+                    })
+            };
             for (on, problem, message) in worker_problems(pr, &threaded, cooldown_on) {
+                let message = if problem == "review" && approved_at_head {
+                    format!(
+                        "{message}\n\nThis pull request is approved at the head it was marked \
+                         ready at. What you push now waits until the coordinator has looked \
+                         at it, so it will not merge by itself."
+                    )
+                } else {
+                    message
+                };
                 // The note goes at the end: `automatic_message` recognises
                 // Quark's own messages by how they start, and a note in
                 // front would make them look like a person's message.
@@ -1047,6 +1076,14 @@ impl PrCenter {
             if !self.cooldown_open(&owner).await {
                 continue;
             }
+            // A pull request Quark saw as a draft merges by itself
+            // only at the head it was marked ready at, at a head with
+            // the same change (a rebase), or at a head the
+            // coordinator released. A person's own merge click never
+            // goes through here, so it is not held.
+            if !self.approved_head_open(&owner).await {
+                continue;
+            }
             // An automatic merge waits while the worker still has a message
             // from the coordinator or a person unanswered, or local commits
             // past the head. A person's own Merge click never goes through
@@ -1158,6 +1195,7 @@ impl PrCenter {
                 self.forge.as_ref(),
                 &owner,
                 None,
+                false,
             )
             .await
             {
@@ -1336,6 +1374,17 @@ impl PrCenter {
         }
     }
 
+    /// Clears only the approved-head waits on `id`, so another
+    /// hold's `since` (and its report time) is untouched.
+    async fn clear_approved_wait(&self, id: &str) {
+        let store = self.store.clone();
+        let id = id.to_string();
+        let id_for_log = id.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || store.clear_approved_waits(&id)).await {
+            tracing::warn!(pr = %id_for_log, error = %e, "approved-head wait not cleared");
+        }
+    }
+
     /// Keep a last-try wait a hold is about to overwrite, whole, so it
     /// can be restored as it was when the hold clears. A wait already
     /// showing is left alone, so a kept reason is not replaced by the
@@ -1498,6 +1547,278 @@ impl PrCenter {
         )
         .await;
         false
+    }
+
+    /// Whether standing approval may merge `owner`'s current head:
+    /// the head it was marked ready at, a head with the same
+    /// change (a rebase, or a head Quark itself rebased from the
+    /// approved head), or a head the coordinator released (which
+    /// became the approved head). A pull request Quark never saw
+    /// as a draft is not held. A store read error holds, and is
+    /// tried again next pass: only a row that is really missing
+    /// means "never a draft". A different change, or a head that
+    /// cannot be compared, is held: the wait is recorded and the
+    /// coordinator is told once for that head, at once and across
+    /// restarts. The hold never lets go on its own.
+    async fn approved_head_open(&self, owner: &PrOwner) -> bool {
+        let pr = &owner.pull_request;
+        let Some(head) = pr.head_sha.as_deref() else {
+            return true;
+        };
+        let store = self.store.clone();
+        let id = pr.id.clone();
+        let rec = match tokio::task::spawn_blocking(move || store.approved_head(&id)).await {
+            Ok(Ok(rec)) => rec,
+            Ok(Err(e)) => {
+                tracing::warn!(pr = %pr.url, error = %e, "approved head not read; holding the merge");
+                return false;
+            }
+            Err(e) => {
+                tracing::warn!(pr = %pr.url, error = %e, "approved head read panicked; holding the merge");
+                return false;
+            }
+        };
+        let Some(rec) = rec else { return true };
+        if !rec.seen_draft {
+            return true;
+        }
+        let tell = rec.told_head_sha.as_deref() != Some(head);
+        if rec.unknown {
+            return self
+                .hold_approved(
+                    owner,
+                    MergeWaitKind::ApprovedHeadUnknown,
+                    "Quark could not tell which head this pull request was marked ready at, \
+                     so it will not merge a new head by itself. Ask the coordinator to \
+                     release the new head, or merge by hand."
+                        .to_string(),
+                    format!(
+                        "{} was marked ready at a head Quark could not tell (a push landed \
+                         between the marking and Quark's first look at the ready pull request), \
+                         and {head} is there now. The automatic merge is held until the \
+                         coordinator releases it with `release_merge` naming {head}, the pull \
+                         request goes back to draft and is marked ready again, or a person \
+                         merges by hand.",
+                        pr.url
+                    ),
+                    tell,
+                )
+                .await;
+        }
+        let Some(approved) = rec.head_sha.as_deref() else {
+            return self
+                .hold_approved(
+                    owner,
+                    MergeWaitKind::ApprovedHeadUnknown,
+                    "Quark could not tell which head this pull request was marked ready at, \
+                     so it will not merge a new head by itself. Ask the coordinator to \
+                     release the new head, or merge by hand."
+                        .to_string(),
+                    format!(
+                        "{} was marked ready at a head Quark could not tell, and {head} is \
+                         there now. The automatic merge is held until the coordinator \
+                         releases it with `release_merge` naming {head}, the pull request \
+                         goes back to draft and is marked ready again, or a person merges \
+                         by hand.",
+                        pr.url
+                    ),
+                    tell,
+                )
+                .await;
+        };
+        if approved == head {
+            if rec.patch_id.is_none() {
+                if let Some(patch) = self.patch_id_for(&pr.url, head).await {
+                    let store = self.store.clone();
+                    let id = pr.id.clone();
+                    let head = head.to_string();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        store.set_approved_patch_id(&id, &head, &patch)
+                    })
+                    .await;
+                }
+            }
+            return true;
+        }
+        // A head Quark itself rebased from the approved head is
+        // the same change, even when the content id differs
+        // because main changed lines next to it.
+        let store = self.store.clone();
+        let (url, head_owned) = (pr.url.clone(), head.to_string());
+        let chain =
+            tokio::task::spawn_blocking(move || store.rebased_from(&url, &head_owned)).await;
+        match chain {
+            Ok(Ok(chain)) if chain.iter().any(|from| from == approved) => {
+                self.clear_approved_wait(&pr.id).await;
+                return true;
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(pr = %pr.url, error = %e, "rebase chain not read; holding the merge");
+                return false;
+            }
+            Err(e) => {
+                tracing::warn!(pr = %pr.url, error = %e, "rebase chain read panicked; holding the merge");
+                return false;
+            }
+        }
+        // Judged a different change before: ask GitHub nothing
+        // again until the approved head or this head changes.
+        if rec.judged.as_ref().map(|(a, h)| (a.as_str(), h.as_str())) == Some((approved, head)) {
+            // A telling that failed once retries here, with the
+            // compare fetched again, so it carries the file list.
+            let compare = if tell {
+                self.forge
+                    .compare(&pr.url, approved, head)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            return self
+                .hold_approved(
+                    owner,
+                    MergeWaitKind::ApprovedHeadChanged,
+                    approved_head_changed_text(approved, head),
+                    approved_head_changed_reason(&pr.url, approved, head, compare.as_ref(), tell),
+                    tell,
+                )
+                .await;
+        }
+        let Some(approved_patch) = rec.patch_id.as_deref() else {
+            return self
+                .hold_approved(
+                    owner,
+                    MergeWaitKind::ApprovedHeadUnknown,
+                    format!(
+                        "Quark could not read the change at the head this pull request was \
+                         marked ready at ({}) to compare it with the head that is there \
+                         now ({}). Ask the coordinator to release the new head, or merge \
+                         by hand.",
+                        short_sha(approved),
+                        short_sha(head)
+                    ),
+                    format!(
+                        "{} was marked ready at {approved} and {head} is there now, but Quark \
+                         could not read the approved head's change to compare it. The \
+                         automatic merge is held until the coordinator releases it with \
+                         `release_merge` naming {head}, the pull request goes back to \
+                         draft and is marked ready again, or a person merges by hand.",
+                        pr.url
+                    ),
+                    tell,
+                )
+                .await;
+        };
+        let Some(current_patch) = self.patch_id_for(&pr.url, head).await else {
+            return self
+                .hold_approved(
+                    owner,
+                    MergeWaitKind::ApprovedHeadUnknown,
+                    format!(
+                        "Quark could not compare the head this pull request was marked ready at \
+                         ({}) with the head that is there now ({}): GitHub did not answer or \
+                         the diff was too large. Ask the coordinator to release the new \
+                         head, or merge by hand.",
+                        short_sha(approved),
+                        short_sha(head)
+                    ),
+                    format!(
+                        "{} was marked ready at {approved} and {head} is there now, but Quark \
+                         could not read the new head's change to compare it. The automatic \
+                         merge is held until the coordinator releases it with \
+                         `release_merge` naming {head}, the pull request goes back to \
+                         draft and is marked ready again, or a person merges by hand.",
+                        pr.url
+                    ),
+                    tell,
+                )
+                .await;
+        };
+        if current_patch == approved_patch {
+            // A rebase (or a re-check) of the approved change: the
+            // content is the same, so it merges as before.
+            self.clear_approved_wait(&pr.id).await;
+            return true;
+        }
+        {
+            let store = self.store.clone();
+            let id = pr.id.clone();
+            let (approved_owned, head_owned) = (approved.to_string(), head.to_string());
+            let _ = tokio::task::spawn_blocking(move || {
+                store.record_approved_judged(&id, &approved_owned, &head_owned)
+            })
+            .await;
+        }
+        // The compare is only for the telling: a head already
+        // told needs no file list again.
+        let compare = if tell {
+            self.forge
+                .compare(&pr.url, approved, head)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        self.hold_approved(
+            owner,
+            MergeWaitKind::ApprovedHeadChanged,
+            approved_head_changed_text(approved, head),
+            approved_head_changed_reason(&pr.url, approved, head, compare.as_ref(), tell),
+            tell,
+        )
+        .await
+    }
+
+    /// Records an approved-head hold and, when `tell`, tells the
+    /// coordinator once for this head: the store remembers the
+    /// telling by head apart from the other holds, so a later
+    /// pass (or a new quarkd) does not tell it again. Never lets
+    /// the merge go.
+    async fn hold_approved(
+        &self,
+        owner: &PrOwner,
+        kind: MergeWaitKind,
+        text: String,
+        reason: String,
+        tell: bool,
+    ) -> bool {
+        let pr = &owner.pull_request;
+        let Some((ws, task)) = owner_target(owner).ok() else {
+            return false;
+        };
+        let Some(_wait) = self
+            .set_wait(&pr.id, pr.head_sha.as_deref(), None, kind, &text, None)
+            .await
+        else {
+            return false;
+        };
+        if tell {
+            match self.engine.merge_held(&ws, &task, &pr.url, &reason).await {
+                Ok(()) => {
+                    let store = self.store.clone();
+                    let id = pr.id.clone();
+                    let head = pr.head_sha.clone().unwrap_or_default();
+                    let _ =
+                        tokio::task::spawn_blocking(move || store.set_approved_told(&id, &head))
+                            .await;
+                    tracing::info!(pr = %pr.url, "told the coordinator of a held automatic merge");
+                }
+                Err(e) => {
+                    tracing::warn!(pr = %pr.url, error = %e, "coordinator not told of a held merge");
+                }
+            }
+        }
+        false
+    }
+
+    /// What `head` changes, or `None` when the diff cannot be read
+    /// whole or is no longer that head's: the content id the
+    /// review rounds already compare (`review_loop::patch::id`).
+    async fn patch_id_for(&self, url: &str, head: &str) -> Option<String> {
+        patch_id_for(self.forge.as_ref(), url, head).await
     }
 
     /// Whether a review on the current head still asks for something
@@ -2622,6 +2943,9 @@ fn attempt_wait(e: &PrError) -> Option<(MergeWaitKind, String, Option<String>)> 
             "The base branch changed while Quark was checking. It will try again.".to_string(),
             None,
         )),
+        // The head moved: the next pass decides on the new head,
+        // so no wait is recorded for the old one.
+        RefusalCause::HeadMoved => None,
         RefusalCause::ForgeUnavailable => Some((
             MergeWaitKind::GithubUnavailable,
             "GitHub did not answer, so Quark could not try. It will try again."
@@ -2989,21 +3313,152 @@ pub async fn sync(
             }
         }
     }
+    // The state before this read, so a draft becoming ready is
+    // known to be a marking, and which head it was on.
+    let (old_state, old_head) = {
+        let pid = id.to_string();
+        let store1 = store.clone();
+        tokio::task::spawn_blocking(move || {
+            store1
+                .get_pull_request(&pid)
+                .ok()
+                .map(|p| (p.state, p.head_sha))
+                .unwrap_or((PullRequestState::Closed, None))
+        })
+        .await
+        .unwrap_or((PullRequestState::Closed, None))
+    };
     let store = store.clone();
     let id = id.to_string();
+    let apply_store = store.clone();
+    let apply_id = id.clone();
     let res = tokio::task::spawn_blocking(move || match read {
-        Ok(pr) => store.apply_forge_pr(&id, &pr).map_err(PrError::from),
+        Ok(pr) => apply_store
+            .apply_forge_pr(&apply_id, &pr)
+            .map_err(PrError::from),
         Err(e) => {
             match &e {
-                ForgeError::NotFound(_) => store.set_pr_missing(&id, &e.to_string())?,
-                _ => store.set_pr_sync_error(&id, &e.to_string())?,
+                ForgeError::NotFound(_) => apply_store.set_pr_missing(&apply_id, &e.to_string())?,
+                _ => apply_store.set_pr_sync_error(&apply_id, &e.to_string())?,
             }
             Err(PrError::from(e))
         }
     })
     .await
     .map_err(|e| PrError::Store(StoreError::Invalid(e.to_string())))?;
+    let transition = match &res {
+        Ok(new)
+            if old_state == PullRequestState::Draft
+                && new.state == PullRequestState::Open
+                && new.head_sha.is_some() =>
+        {
+            Some(new.head_sha.clone().unwrap())
+        }
+        _ => None,
+    };
+    if let Some(head) = transition {
+        if Some(head.as_str()) == old_head.as_deref() {
+            // Marked ready at the head Quark last saw: that
+            // head was approved. Read its content id now,
+            // while the pull request sits on it.
+            let store = store.clone();
+            let id = id.clone();
+            if let Some(patch) = patch_id_for(forge, url, &head).await {
+                let head = head.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    store.set_approved_patch_id(&id, &head, &patch)
+                })
+                .await;
+            }
+        } else {
+            // The head moved while it was a draft, or between
+            // the marking and this first look at the ready
+            // pull request. The store already wrote the row
+            // unknown; only an answer that this head was pushed
+            // before the marking turns it into an approval, and
+            // only while the row is still in that state for this
+            // head. Anything else — a push after the marking, no
+            // answer, an error — leaves it unknown and held.
+            if matches!(forge.ready_head_approved(url, &head).await, Ok(Some(true))) {
+                let patch = patch_id_for(forge, url, &head).await;
+                let store = store.clone();
+                let id = id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    store.resolve_approved_unknown(&id, &head, &head, patch.as_deref())
+                })
+                .await;
+            }
+        }
+    }
     res
+}
+
+/// The content id of `head`'s diff, or `None` when the diff cannot
+/// be read whole or is no longer that head's.
+async fn patch_id_for(forge: &dyn Forge, url: &str, head: &str) -> Option<String> {
+    let (diff, cut) = forge.diff(url).await.ok()?;
+    let now = forge.pull_request_head(url).await.ok()?;
+    (!cut && now.sha.as_deref() == Some(head)).then(|| crate::review_loop::patch::id(&diff))
+}
+
+/// A head id as a person reads it: eight characters.
+fn short_sha(head: &str) -> &str {
+    head.get(..8).unwrap_or(head)
+}
+
+/// The wait text for a head that differs from the approved head.
+fn approved_head_changed_text(approved: &str, head: &str) -> String {
+    format!(
+        "This pull request was marked ready at {} and a different change was pushed as {}. \
+         Quark will not merge it by itself: ask the coordinator to release it, or merge \
+         by hand.",
+        short_sha(approved),
+        short_sha(head)
+    )
+}
+
+/// The coordinator's reason for a changed head, with the full
+/// ids. `compare` is present only on the telling pass; when it
+/// was not fetched (already told) or could not be read, the
+/// reason says so instead of inventing a file list.
+fn approved_head_changed_reason(
+    url: &str,
+    approved: &str,
+    head: &str,
+    compare: Option<&crate::forge::Compare>,
+    tell: bool,
+) -> String {
+    let what = match (tell, compare) {
+        (true, Some(compare)) => {
+            let shown: Vec<String> = compare
+                .files
+                .iter()
+                .take(20)
+                .map(|f| format!("{} +{} -{}", f.filename, f.additions, f.deletions))
+                .collect();
+            let more = compare.files.len().saturating_sub(shown.len());
+            format!(
+                "{} commit{} between {approved} and {head}, from the common commit: \
+                 files changed in the new head since the common commit: {}{}",
+                compare.commits,
+                if compare.commits == 1 { "" } else { "s" },
+                shown.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            )
+        }
+        (true, None) => "the compare could not be read, so no file list follows".to_string(),
+        (false, _) => "already told of this head".to_string(),
+    };
+    format!(
+        "{url} was marked ready at {approved} and a different change was pushed as {head} \
+         ({what}). The automatic merge is held until the coordinator releases it with \
+         `release_merge` naming {head}, the pull request goes back to draft and is marked \
+         ready again, or a person merges by hand."
+    )
 }
 
 /// Takes a pull request out of the PR center and off every task that names
@@ -3078,12 +3533,16 @@ enum Target {
 }
 
 /// Merges through the engine, making a draft the review loop holds ready first, then reads the result back from the forge.
+/// A person's own merge (`by_hand`) records the decided head as
+/// approved before the guarded merge starts, so a head the merge
+/// rebases from it is not held again; standing approval does not.
 pub async fn merge(
     store: &Arc<Store>,
     engine: &dyn EngineAdapter,
     forge: &dyn Forge,
     owner: &PrOwner,
     method: Option<quark_systems::MergeMethod>,
+    by_hand: bool,
 ) -> Result<PullRequest, PrError> {
     let pr = &owner.pull_request;
     let target = match owner_target(owner) {
@@ -3170,6 +3629,12 @@ pub async fn merge(
             fresh.state, fresh.mergeable
         ))));
     }
+    // The decision was for `pr`'s head: pass it down as the
+    // expected head, so the guarded merge waits instead of
+    // verifying and merging a push that arrived since. (The
+    // fresh read above only confirms mergeability; it is the
+    // expected head that pins the merge to the decided head.)
+    let expected_head = pr.head_sha.clone();
     crate::review_loop::ready_to_merge(forge, pr).await?;
     // The Project's re-check setting, read fresh for each merge: two
     // finished pull requests in a row are each compared against main's
@@ -3185,27 +3650,79 @@ pub async fn merge(
             ),
         }
     };
-    match target {
+    // A person's merge is a release of the head it was decided
+    // on: record it before the guarded merge starts, so a head
+    // the merge rebases from it is approved too. Only when the
+    // fresh read still shows that head: a head that moved gets
+    // the 409 below, and is not released. A pull request with
+    // no approved-head row (never a draft) stays as it is.
+    if by_hand {
+        if let (Some(was), Some(now)) = (pr.head_sha.as_deref(), fresh.head_sha.as_deref()) {
+            if was == now {
+                let store = store.clone();
+                let id = pr.id.clone();
+                let was = was.to_string();
+                let _ = tokio::task::spawn_blocking(move || store.release_approved_head(&id, &was))
+                    .await;
+            }
+        }
+    }
+    let untasked = matches!(target, Target::Untasked(..));
+    let merged = match target {
         Target::Task(ws, task) => {
             engine
-                .merge_pull_request_with_recheck(&ws, &task, &pr.url, method, recheck, &exempt)
-                .await?
+                .merge_pull_request_with_recheck_expected(
+                    &ws,
+                    &task,
+                    &pr.url,
+                    method,
+                    recheck,
+                    &exempt,
+                    expected_head.as_deref(),
+                )
+                .await
         }
         Target::Untasked(ws) => {
             engine
-                .merge_untasked_pull_request_with_recheck(&ws, &pr.url, method, recheck, &exempt)
-                .await?;
-            // The merge is recorded with no task, which already wakes the
-            // coordinator: the PR center need not tell it again.
-            let store = store.clone();
-            let id = pr.id.clone();
-            if let Err(e) = tokio::task::spawn_blocking(move || store.mark_merge_told(&id))
+                .merge_untasked_pull_request_with_recheck_expected(
+                    &ws,
+                    &pr.url,
+                    method,
+                    recheck,
+                    &exempt,
+                    expected_head.as_deref(),
+                )
                 .await
-                .map_err(|e| StoreError::Invalid(e.to_string()))
-                .and_then(|r| r)
-            {
-                tracing::warn!(pr = %pr.url, error = %e, "merge not marked told");
-            }
+        }
+    };
+    if let Err(EngineError::MergeRefused {
+        cause: quark_verify::RefusalCause::HeadMoved,
+        ..
+    }) = &merged
+    {
+        // A new commit was pushed after the decision: read the
+        // pull request again so the app shows the new head, then
+        // refuse clearly. Standing approval re-decides next pass.
+        let _ = sync(store, forge, &pr.id, &pr.url).await;
+        return Err(EngineError::MergeRefused {
+            reason: "a new commit was pushed; look at it and merge again".to_string(),
+            retry: true,
+            cause: quark_verify::RefusalCause::HeadMoved,
+        }
+        .into());
+    }
+    merged?;
+    if untasked {
+        // The merge is recorded with no task, which already wakes the
+        // coordinator: the PR center need not tell it again.
+        let store = store.clone();
+        let id = pr.id.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || store.mark_merge_told(&id))
+            .await
+            .map_err(|e| StoreError::Invalid(e.to_string()))
+            .and_then(|r| r)
+        {
+            tracing::warn!(pr = %pr.url, error = %e, "merge not marked told");
         }
     }
     match sync(store, forge, &pr.id, &pr.url).await {
@@ -3252,6 +3769,36 @@ mod tests {
             submitted_at: None,
             commit: Some(commit.into()),
         }
+    }
+
+    #[test]
+    fn a_changed_head_telling_is_one_line_without_backslashes() {
+        let compare = crate::forge::Compare {
+            commits: 1,
+            files: vec![crate::forge::CompareFile {
+                filename: "a.rs".into(),
+                additions: 1,
+                deletions: 1,
+            }],
+        };
+        let reason = approved_head_changed_reason(
+            "https://github.com/o/r/pull/7",
+            "abc123",
+            "def456",
+            Some(&compare),
+            true,
+        );
+        assert_eq!(
+            reason,
+            "https://github.com/o/r/pull/7 was marked ready at abc123 and a different change \
+             was pushed as def456 (1 commit between abc123 and def456, from the common commit: \
+             files changed in the new head since the common commit: a.rs +1 -1). The automatic \
+             merge is held until the coordinator releases it with `release_merge` naming \
+             def456, the pull request goes back to draft and is marked ready again, or a \
+             person merges by hand."
+        );
+        assert!(!reason.contains("\\\\"), "{reason}");
+        assert!(!reason.contains('\n'), "{reason}");
     }
 
     #[test]

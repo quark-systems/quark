@@ -10,6 +10,8 @@ page lists every merged pull request.
 
 ### Added
 
+- A pull request that was a draft and then marked ready no longer merges by itself after a new push changes it: Quark holds the merge, tells the coordinator what changed, and merges again once the coordinator releases the new head or the worker pushes the approved change back. A rebase of the same change still merges as before.
+
 - On Linux, a worker can run in a wrapper that gives it its own process list (its own PID namespace and fresh `/proc`) while files and network stay as they are. Nothing uses it yet; it stops accidents between workers, not a worker that means harm.
 - A worker's view and a Project's Settings now say who is accountable and what started the work, as it was when it first started. Settings say "Not known" for older Projects, and tasks show nothing then.
 - A pull request that adds or changes a lockfile version published less than seven days ago, or a yanked one, now fails a check, including indirect packages Dependabot's cooldown does not cover. An urgent security fix can pass by naming the exact package and version in `.github/lockfile-age-exceptions.txt`, where a reviewer sees it; a security update is proposed at once but fails this check until that line is added.

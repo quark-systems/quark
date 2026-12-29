@@ -59,6 +59,44 @@ branch that is failing (tried again once it passes), or GitHub limiting
 requests. A refusal is not called a wait: it says Quark can't merge this
 by itself and won't try the same commits again.
 
+**The approved head.** A pull request Quark has seen as a draft
+remembers the head it was marked ready at. Standing approval
+merges that head, a head with the same change (a rebase, told
+apart by the same content id the review rounds compare, or a
+head Quark itself rebased from the approved head), or a head
+the coordinator releases with `release_merge` naming the
+head — a release makes that head the approved head itself, so
+a rebase Quark does from it merges too. It holds a different
+change pushed afterwards (`approved_head_changed`), or a head
+Quark cannot compare with the approved one
+(`approved_head_unknown`: GitHub did not answer, the diff was
+too large, or the approved head could not be told). The hold
+never lets go on its own: the wait is recorded, the
+coordinator is told once for that head, at once and across
+restarts, with the old and new heads, the commit count and
+the files with their line counts (from the common commit, so
+after an amended or rebased push they are the pull request's
+whole change since then, not only what is new), and the merge
+waits until the coordinator releases the new head, the pull
+request goes back to draft and is marked ready again, or a
+person merges by hand. A pull request never seen as a draft
+keeps today's behaviour, and going back to draft and ready
+again makes the head at the second marking the approved one.
+If Quark only sees the ready pull request after the marking
+(quarkd was down, or the poll was slow) and the head moved in
+between, the store writes the approval unknown first, and
+the push time of the head (from the branch's activity, not the
+commit's committer date) is compared with the last
+`ready_for_review` event: only a push strictly before the
+marking becomes an approval, while a later push, the same
+second, no answer or an error leaves it unknown and held —
+the limit of what GitHub can tell after the fact. The guarded
+merge refuses when the pull request is on a different head
+than the one the merge was decided on, and a head that moves
+between the decision and the merge is refused ("a new commit
+was pushed; look at it and merge again"), read again so the
+app shows the new head, and re-decided on the new head.
+
 The wait is carried by the API as an optional `merge_wait` on the pull
 request: a machine-readable `kind`, the plain-words `text`, and `since`
 (and `until` when GitHub is limiting requests). Older apps ignore it;

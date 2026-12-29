@@ -96,6 +96,10 @@ pub struct LandRequest {
     pub recheck: MergeRecheck,
     /// Files left out of the `same_files` file comparison.
     pub recheck_exempt: Vec<String>,
+    /// The head the caller decided to merge. When the pull request
+    /// is on a different head, the merge waits instead of
+    /// verifying and merging a head nobody decided on.
+    pub expected_head: Option<String>,
 }
 
 impl Default for LandRequest {
@@ -111,6 +115,7 @@ impl Default for LandRequest {
             scratch: PathBuf::new(),
             recheck: MergeRecheck::default(),
             recheck_exempt: default_recheck_exempt(),
+            expected_head: None,
         }
     }
 }
@@ -141,6 +146,9 @@ pub enum RefusalCause {
     ForgeUnavailable,
     /// The base branch moved while the gates ran.
     MainMoved,
+    /// The pull request moved to a different head than the one the
+    /// merge was decided on: wait, and re-decide on the new head.
+    HeadMoved,
     /// The head does not rebase cleanly onto the base branch.
     Conflict,
     /// The pull request's own checks failed. Carries their names.
@@ -407,6 +415,18 @@ impl GuardedMerge {
                     "it was closed without merging",
                     RefusalCause::Refused,
                 ))
+            }
+        }
+        if let Some(expected) = &req.expected_head {
+            if pull.sha != *expected {
+                return Ok(Landing::waiting(
+                    None,
+                    format!(
+                        "the head moved from {expected} to {}: re-decide on the new head",
+                        pull.sha
+                    ),
+                    RefusalCause::HeadMoved,
+                ));
             }
         }
         // Pick the method before rebasing, so a merge the repository would
@@ -1338,6 +1358,7 @@ mod tests {
                 scratch: self.dir.path().join("scratch"),
                 recheck: MergeRecheck::default(),
                 recheck_exempt: default_recheck_exempt(),
+                expected_head: None,
             }
         }
 
@@ -1484,6 +1505,32 @@ mod tests {
             (again.outcome, again.verdict),
             (Outcome::AlreadyMerged, None)
         );
+    }
+
+    #[tokio::test]
+    async fn a_head_moved_since_the_decision_waits_before_verifying() {
+        let r = Repo::new();
+        let head = r.origin_sha("b");
+        let mut req = r.request("test -f feature");
+        req.expected_head = Some("0".repeat(40));
+        let l = r.merge.land(&req).await.unwrap();
+        match l.outcome {
+            Outcome::Refused {
+                reason,
+                retry,
+                cause,
+            } => {
+                assert!(retry, "a moved head re-decides on the next pass");
+                assert_eq!(cause, RefusalCause::HeadMoved);
+                assert!(reason.contains(&head), "{reason}");
+            }
+            other => panic!("expected a head-moved wait, got {other:?}"),
+        }
+        assert!(r.forge.merges().is_empty(), "nothing merged");
+        // The same request at the real head merges.
+        req.expected_head = Some(head);
+        let l = r.merge.land(&req).await.unwrap();
+        assert!(matches!(l.outcome, Outcome::Merged { .. }));
     }
 
     #[tokio::test]

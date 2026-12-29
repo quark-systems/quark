@@ -648,6 +648,43 @@ pub trait EngineAdapter: Send + Sync {
         self.merge_untasked_pull_request(ws, url, method).await
     }
 
+    /// [`EngineAdapter::merge_pull_request_with_recheck`] for the head
+    /// the caller decided on: when the pull request is on a different
+    /// head, the merge waits instead of merging a head nobody
+    /// decided on. The default ignores the head, as the older
+    /// engines do.
+    #[allow(clippy::too_many_arguments)]
+    async fn merge_pull_request_with_recheck_expected(
+        &self,
+        ws: &WorkspaceRef,
+        task_id: &str,
+        url: &str,
+        method: Option<MergeMethod>,
+        recheck: quark_systems::MergeRecheck,
+        exempt: &[String],
+        _expected_head: Option<&str>,
+    ) -> Result<(), EngineError> {
+        self.merge_pull_request_with_recheck(ws, task_id, url, method, recheck, exempt)
+            .await
+    }
+
+    /// [`EngineAdapter::merge_untasked_pull_request_with_recheck`]
+    /// for the head the caller decided on; see
+    /// [`EngineAdapter::merge_pull_request_with_recheck_expected`].
+    #[allow(clippy::too_many_arguments)]
+    async fn merge_untasked_pull_request_with_recheck_expected(
+        &self,
+        ws: &WorkspaceRef,
+        url: &str,
+        method: Option<MergeMethod>,
+        recheck: quark_systems::MergeRecheck,
+        exempt: &[String],
+        _expected_head: Option<&str>,
+    ) -> Result<(), EngineError> {
+        self.merge_untasked_pull_request_with_recheck(ws, url, method, recheck, exempt)
+            .await
+    }
+
     /// Merge the pull request at `url`, one no task owns (the workspace's
     /// coordinator opened it itself), through the same guarded merge. `Ok`
     /// and errors as for [`EngineAdapter::merge_pull_request`].
@@ -1397,6 +1434,11 @@ pub struct StubEngine {
     local_work_queries: Mutex<Vec<(String, String, quark_worktree::checks::LocalWorkQuery)>>,
     /// Fail the next clean merge telling (empty leftovers) once.
     fail_next_clean_tell: Mutex<bool>,
+    /// The next expected-head merge sees a different head: the
+    /// guarded merge's head-moved wait, for tests.
+    merge_head_mismatch: Mutex<bool>,
+    /// The next `merge_held` telling fails once, for tests.
+    fail_next_merge_held: Mutex<bool>,
 }
 
 impl StubEngine {
@@ -1419,6 +1461,16 @@ impl StubEngine {
 
     pub fn set_holds(&self, holds: Vec<Hold>) {
         *self.holds.lock().unwrap() = holds;
+    }
+
+    /// The next expected-head merge sees a different head.
+    pub fn set_merge_head_mismatch(&self, mismatch: bool) {
+        *self.merge_head_mismatch.lock().unwrap() = mismatch;
+    }
+
+    /// The next `merge_held` telling fails once.
+    pub fn set_fail_next_merge_held(&self, fail: bool) {
+        *self.fail_next_merge_held.lock().unwrap() = fail;
     }
 
     /// Whether `task_id`'s worker can still answer a steering message.
@@ -2009,6 +2061,55 @@ impl EngineAdapter for StubEngine {
         })
     }
 
+    async fn merge_pull_request_with_recheck_expected(
+        &self,
+        ws: &WorkspaceRef,
+        task_id: &str,
+        url: &str,
+        method: Option<MergeMethod>,
+        recheck: quark_systems::MergeRecheck,
+        exempt: &[String],
+        expected_head: Option<&str>,
+    ) -> Result<(), EngineError> {
+        if *self.merge_head_mismatch.lock().unwrap() {
+            *self.merge_head_mismatch.lock().unwrap() = false;
+            return Err(EngineError::MergeRefused {
+                reason: format!(
+                    "the head moved from {}: re-decide on the new head",
+                    expected_head.unwrap_or("(no head)")
+                ),
+                retry: true,
+                cause: quark_verify::RefusalCause::HeadMoved,
+            });
+        }
+        self.merge_pull_request_with_recheck(ws, task_id, url, method, recheck, exempt)
+            .await
+    }
+
+    async fn merge_untasked_pull_request_with_recheck_expected(
+        &self,
+        ws: &WorkspaceRef,
+        url: &str,
+        method: Option<MergeMethod>,
+        recheck: quark_systems::MergeRecheck,
+        exempt: &[String],
+        expected_head: Option<&str>,
+    ) -> Result<(), EngineError> {
+        if *self.merge_head_mismatch.lock().unwrap() {
+            *self.merge_head_mismatch.lock().unwrap() = false;
+            return Err(EngineError::MergeRefused {
+                reason: format!(
+                    "the head moved from {}: re-decide on the new head",
+                    expected_head.unwrap_or("(no head)")
+                ),
+                retry: true,
+                cause: quark_verify::RefusalCause::HeadMoved,
+            });
+        }
+        self.merge_untasked_pull_request_with_recheck(ws, url, method, recheck, exempt)
+            .await
+    }
+
     async fn pull_request_merged(
         &self,
         _ws: &WorkspaceRef,
@@ -2122,6 +2223,10 @@ impl EngineAdapter for StubEngine {
         url: &str,
         reason: &str,
     ) -> Result<(), EngineError> {
+        if *self.fail_next_merge_held.lock().unwrap() {
+            *self.fail_next_merge_held.lock().unwrap() = false;
+            return Err(EngineError::Command("coordinator not reached".into()));
+        }
         self.accept(StubWrite::MergeHeld {
             task_id: task_id.into(),
             url: url.into(),

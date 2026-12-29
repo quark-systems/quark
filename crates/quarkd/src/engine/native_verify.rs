@@ -97,6 +97,25 @@ impl NativeVerify {
         recheck: MergeRecheck,
         exempt: Vec<String>,
     ) -> Result<(), EngineError> {
+        self.merge_with_recheck_expected(supervisor, ws, task, url, method, recheck, exempt, None)
+            .await
+    }
+
+    /// [`Self::merge_with_recheck`] for the head the caller decided
+    /// on: the guarded merge waits when the pull request is on a
+    /// different head.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn merge_with_recheck_expected(
+        &self,
+        supervisor: &Supervisor,
+        ws: &WorkspaceRef,
+        task: &TaskId,
+        url: &str,
+        method: Option<MergeMethod>,
+        recheck: MergeRecheck,
+        exempt: Vec<String>,
+        expected_head: Option<String>,
+    ) -> Result<(), EngineError> {
         let project = ProjectId::new(ws.project_id.clone());
         let (record, worker) = supervisor
             .tasks(&project)
@@ -125,6 +144,7 @@ impl NativeVerify {
                 method,
                 recheck,
                 exempt,
+                expected_head,
             )
             .await?;
         match outcome {
@@ -184,9 +204,33 @@ impl NativeVerify {
         recheck: MergeRecheck,
         exempt: Vec<String>,
     ) -> Result<(), EngineError> {
+        self.merge_untasked_with_recheck_expected(ws, url, method, recheck, exempt, None)
+            .await
+    }
+
+    /// [`Self::merge_untasked_with_recheck`] for the head the caller
+    /// decided on; see [`Self::merge_with_recheck_expected`].
+    pub async fn merge_untasked_with_recheck_expected(
+        &self,
+        ws: &WorkspaceRef,
+        url: &str,
+        method: Option<MergeMethod>,
+        recheck: MergeRecheck,
+        exempt: Vec<String>,
+        expected_head: Option<String>,
+    ) -> Result<(), EngineError> {
         let checkout = untasked_checkout(ws, url)?;
         match self
-            .land(ws, None, checkout.clone(), url, method, recheck, exempt)
+            .land(
+                ws,
+                None,
+                checkout.clone(),
+                url,
+                method,
+                recheck,
+                exempt,
+                expected_head,
+            )
             .await?
         {
             Outcome::Merged { .. } | Outcome::AlreadyMerged => {
@@ -218,6 +262,7 @@ impl NativeVerify {
         method: Option<MergeMethod>,
         recheck: MergeRecheck,
         recheck_exempt: Vec<String>,
+        expected_head: Option<String>,
     ) -> Result<Outcome, EngineError> {
         let project = ProjectId::new(ws.project_id.clone());
         let repo_name = checkout
@@ -259,6 +304,7 @@ impl NativeVerify {
                 scratch: dir.clone(),
                 recheck,
                 recheck_exempt,
+                expected_head,
             })
             .await
             .map_err(core)?;

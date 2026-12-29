@@ -2192,6 +2192,7 @@ DROP TABLE IF EXISTS attribution_key;",
              DROP TABLE pr_thread_resolved;
              DROP TABLE pr_merge_wait_reports;
              DROP TABLE pr_rebases;
+             DROP TABLE pr_approved_heads;
              DROP TABLE secret_audit;
              DROP TABLE audit_log;
              -- 0096 adds a column to preferences and a prune table:
@@ -5235,4 +5236,775 @@ async fn sync_picks_up_a_resolved_thread_without_updated_at_moving() {
         store.thread_resolved(&id).unwrap().get("RC_10"),
         Some(&true)
     );
+}
+
+const APPROVED_DIFF: &str = "diff --git a/a.rs b/a.rs\nindex 111..222 100644\n--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,3 @@ fn a()\n x\n-old\n+new\n y\n";
+
+fn rebased_diff() -> String {
+    APPROVED_DIFF
+        .replace("111..222", "333..444")
+        .replace("@@ -1,3 +1,3 @@ fn a()", "@@ -41,3 +41,3 @@ fn b()")
+}
+
+fn changed_diff() -> String {
+    APPROVED_DIFF.replace("+new", "+newer")
+}
+
+fn open_at(forge: &Arc<StubForge>, head: &str) {
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.head_sha = Some(head.into());
+    forge.set(URL, pr);
+}
+
+fn draft_at(forge: &Arc<StubForge>, head: &str) {
+    let mut pr = forge_pr(PullRequestState::Draft, CheckStatus::Success);
+    pr.head_sha = Some(head.into());
+    forge.set(URL, pr);
+}
+
+fn merge_count(h: &Harness) -> usize {
+    h.engine
+        .writes()
+        .into_iter()
+        .filter(|w| matches!(w, StubWrite::MergePullRequest { .. }))
+        .count()
+}
+
+async fn pr_id(h: &Harness) -> String {
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    list[0]["id"].as_str().unwrap().to_string()
+}
+
+/// A draft marked ready at `abc123` (its diff read), so standing
+/// approval has an approved head to hold later pushes against.
+async fn ready_at_approved(h: &Harness) {
+    draft_at(&h.forge, "abc123");
+    h.center.refresh().await;
+    h.forge.set_diff(URL, APPROVED_DIFF);
+    open_at(&h.forge, "abc123");
+    h.center.refresh().await;
+}
+
+#[tokio::test]
+async fn a_push_after_ready_is_held_and_the_coordinator_told_once() {
+    let h = approved().await;
+    ready_at_approved(&h).await;
+    assert_eq!(merge_count(&h), 1, "the approved head merges");
+    h.forge.set_compare(
+        URL,
+        "abc123",
+        "def456",
+        quarkd::forge::Compare {
+            commits: 1,
+            files: vec![quarkd::forge::CompareFile {
+                filename: "a.rs".into(),
+                additions: 1,
+                deletions: 1,
+            }],
+        },
+    );
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 1, "the new head must not merge");
+    let reasons = held_reasons(&h);
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(
+        reasons[0].contains("abc123") && reasons[0].contains("def456"),
+        "{reasons:?}"
+    );
+    assert!(reasons[0].contains("1 commit"), "{reasons:?}");
+    assert!(reasons[0].contains("a.rs +1 -1"), "{reasons:?}");
+    let id = pr_id(&h).await;
+    let wait = h.store.get_merge_wait(&id).unwrap().unwrap();
+    assert_eq!(wait.kind, quark_systems::MergeWaitKind::ApprovedHeadChanged);
+    assert!(
+        wait.text.contains("marked ready at abc123"),
+        "{}",
+        wait.text
+    );
+
+    // Told once: a later pass, and a restart of the centre, tell
+    // no more, and still merge nothing.
+    h.center.refresh().await;
+    let restarted = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    restarted.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    assert_eq!(merge_count(&h), 1);
+}
+
+#[tokio::test]
+async fn a_rebase_of_the_approved_change_merges() {
+    let h = approved().await;
+    ready_at_approved(&h).await;
+    h.forge.set_diff(URL, &rebased_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 2);
+    assert!(held_reasons(&h).is_empty());
+}
+
+#[tokio::test]
+async fn a_released_head_merges_and_a_further_push_is_held_again() {
+    let h = approved().await;
+    ready_at_approved(&h).await;
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 1);
+    let id = pr_id(&h).await;
+    assert!(h.store.release_approved_head(&id, "def456").unwrap());
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 2, "the released head merges");
+    h.forge
+        .set_diff(URL, &changed_diff().replace("+newer", "+newest"));
+    open_at(&h.forge, "ghi789");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 2, "a further push is held again");
+    assert_eq!(held_reasons(&h).len(), 2);
+}
+
+#[tokio::test]
+async fn a_held_head_merged_by_hand_goes_through() {
+    let h = approved().await;
+    ready_at_approved(&h).await;
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 1);
+    let id = pr_id(&h).await;
+    let (status, _body) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/pull-requests/{id}:merge"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(merge_count(&h), 2);
+}
+
+#[tokio::test]
+async fn a_pull_request_never_a_draft_merges_on_a_new_head() {
+    let h = approved().await;
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 1);
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 2);
+    assert!(held_reasons(&h).is_empty());
+}
+
+#[tokio::test]
+async fn back_to_draft_and_ready_again_makes_the_new_head_approved() {
+    let h = approved().await;
+    ready_at_approved(&h).await;
+    draft_at(&h.forge, "abc123");
+    h.center.refresh().await;
+    // Pushed before the second marking, so it is the approved head.
+    h.forge.set_ready_approved(URL, "def456", Some(true));
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 2, "the new ready head merges");
+    assert!(held_reasons(&h).is_empty());
+}
+
+#[tokio::test]
+async fn an_uncomparable_head_is_held_until_the_approved_change_is_back() {
+    let h = approved().await;
+    draft_at(&h.forge, "abc123");
+    h.center.refresh().await;
+    // Marked ready, but no diff is ever read for abc123.
+    open_at(&h.forge, "abc123");
+    h.center.refresh().await;
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 1, "only the approved head merged");
+    let id = pr_id(&h).await;
+    let wait = h.store.get_merge_wait(&id).unwrap().unwrap();
+    assert_eq!(wait.kind, quark_systems::MergeWaitKind::ApprovedHeadUnknown);
+    // The approved change pushed back: comparable, and the same.
+    // A fresh centre (as after a restart) tries the head again.
+    h.forge.set_diff(URL, APPROVED_DIFF);
+    open_at(&h.forge, "abc123");
+    let restarted = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    restarted.refresh().await;
+    assert_eq!(merge_count(&h), 2);
+}
+
+#[tokio::test]
+async fn a_head_moved_between_decision_and_merge_is_not_merged() {
+    // Standing approval off: the first refresh only records the head.
+    let h = harness().await;
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    let id = pr_id(&h).await;
+    let owner = h.store.pull_request_owner(&id).unwrap();
+    // A push lands between the decision (the stored head) and the
+    // guarded merge: the engine sees a different head.
+    open_at(&h.forge, "def456");
+    h.engine.set_merge_head_mismatch(true);
+    let err = quarkd::pr_center::merge(
+        &h.store,
+        h.engine.as_ref(),
+        h.forge.as_ref(),
+        &owner,
+        None,
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("a new commit was pushed; look at it and merge again"),
+        "{err}"
+    );
+    assert_eq!(merge_count(&h), 0);
+    // The stored pull request was read again, so it shows the new head.
+    assert_eq!(
+        h.store.get_pull_request(&id).unwrap().head_sha.as_deref(),
+        Some("def456")
+    );
+}
+
+/// Draft at `abc123`, then ready at `def456` with the given
+/// ready answer, and one pass: returns whether it merged.
+async fn first_look(answer: Option<Option<bool>>, error: bool) -> (Harness, usize) {
+    let h = approved().await;
+    draft_at(&h.forge, "abc123");
+    h.center.refresh().await;
+    if let Some(answer) = answer {
+        h.forge.set_ready_approved(URL, "def456", answer);
+    }
+    if error {
+        h.forge.set_ready_approved_error(true);
+    }
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    let merges = merge_count(&h);
+    (h, merges)
+}
+
+#[tokio::test]
+async fn first_look_approves_only_a_push_before_the_marking() {
+    let (h, merges) = first_look(Some(Some(true)), false).await;
+    assert_eq!(merges, 1, "pushed before the marking: approved");
+    assert!(held_reasons(&h).is_empty());
+    for (answer, error) in [
+        (Some(Some(false)), false),
+        (None, false),
+        (Some(Some(true)), true),
+    ] {
+        let (h, merges) = first_look(answer, error).await;
+        assert_eq!(merges, 0, "answer {answer:?} error {error}: held");
+        let id = pr_id(&h).await;
+        let wait = h.store.get_merge_wait(&id).unwrap().unwrap();
+        assert_eq!(wait.kind, quark_systems::MergeWaitKind::ApprovedHeadUnknown);
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_approved_head_is_held_told_once_then_released() {
+    let (h, merges) = first_look(Some(Some(false)), false).await;
+    assert_eq!(merges, 0);
+    assert_eq!(held_reasons(&h).len(), 1);
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1, "told once");
+    let id = pr_id(&h).await;
+    assert!(h.store.release_approved_head(&id, "def456").unwrap());
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 1, "the released head merges");
+}
+
+#[tokio::test]
+async fn a_head_quark_rebased_from_the_approved_head_merges() {
+    let h = approved().await;
+    ready_at_approved(&h).await;
+    // Main moved next to the change, so the content id differs;
+    // the rebase chain still names the approved head.
+    h.store.record_pr_rebase(URL, "abc123", "def456").unwrap();
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 2);
+    assert!(held_reasons(&h).is_empty());
+}
+
+#[tokio::test]
+async fn a_release_is_a_new_approval_for_quarks_own_rebase() {
+    let h = approved().await;
+    ready_at_approved(&h).await;
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 1);
+    let id = pr_id(&h).await;
+    assert!(h.store.release_approved_head(&id, "def456").unwrap());
+    // Quark rebases the released head onto main: same change,
+    // new head, merges without a second release.
+    h.store.record_pr_rebase(URL, "def456", "ghi789").unwrap();
+    h.forge
+        .set_diff(URL, &changed_diff().replace("+newer", "+newest"));
+    open_at(&h.forge, "ghi789");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 2);
+}
+
+#[tokio::test]
+async fn a_held_head_asks_github_nothing_again() {
+    let h = approved().await;
+    ready_at_approved(&h).await;
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    let reads = h.forge.diff_reads();
+    h.center.refresh().await;
+    assert_eq!(h.forge.diff_reads(), reads, "judged head: no diff read");
+    assert_eq!(held_reasons(&h).len(), 1);
+    assert_eq!(merge_count(&h), 1);
+}
+
+#[tokio::test]
+async fn the_changed_head_telling_lists_at_most_twenty_files() {
+    let h = approved().await;
+    ready_at_approved(&h).await;
+    h.forge.set_compare(
+        URL,
+        "abc123",
+        "def456",
+        quarkd::forge::Compare {
+            commits: 2,
+            files: (0..25)
+                .map(|i| quarkd::forge::CompareFile {
+                    filename: format!("f{i}.rs"),
+                    additions: 1,
+                    deletions: 1,
+                })
+                .collect(),
+        },
+    );
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    let reasons = held_reasons(&h);
+    assert_eq!(reasons.len(), 1);
+    assert!(reasons[0].contains("f19.rs"), "{}", reasons[0]);
+    assert!(!reasons[0].contains("f20.rs"), "{}", reasons[0]);
+    assert!(reasons[0].contains("and 5 more"), "{}", reasons[0]);
+    assert!(
+        reasons[0].contains("since the common commit"),
+        "{}",
+        reasons[0]
+    );
+}
+
+#[tokio::test]
+async fn a_held_head_survives_closed_and_reopened() {
+    let h = approved().await;
+    ready_at_approved(&h).await;
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    let id = pr_id(&h).await;
+    let mut closed = forge_pr(PullRequestState::Closed, CheckStatus::Success);
+    closed.head_sha = Some("def456".into());
+    h.forge.set(URL, closed);
+    // Refresh never re-reads a closed pull request, so apply the
+    // closing (and reopening) through sync, as the forge would.
+    quarkd::pr_center::sync(&h.store, h.forge.as_ref(), &id, URL)
+        .await
+        .unwrap();
+    assert!(
+        h.store
+            .approved_head(&id)
+            .unwrap()
+            .is_some_and(|r| r.seen_draft),
+        "closed keeps the approved head"
+    );
+    open_at(&h.forge, "def456");
+    quarkd::pr_center::sync(&h.store, h.forge.as_ref(), &id, URL)
+        .await
+        .unwrap();
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 1, "reopened on the same head: still held");
+    let wait = h.store.get_merge_wait(&id).unwrap().unwrap();
+    assert_eq!(wait.kind, quark_systems::MergeWaitKind::ApprovedHeadChanged);
+}
+
+#[tokio::test]
+async fn a_released_head_still_waits_for_a_host_that_cannot_be_asked() {
+    let h = approved().await;
+    ready_at_approved(&h).await;
+    // Before any warm answer for def456 is kept.
+    h.engine.set_local_work_unasked("ship-pr-center", "def456");
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1, "told of the changed head");
+    let id = pr_id(&h).await;
+    assert!(h.store.release_approved_head(&id, "def456").unwrap());
+    let patient = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::from_secs(3600));
+    patient.refresh().await;
+    assert_eq!(
+        merge_count(&h),
+        1,
+        "the host wait holds past the report time"
+    );
+    let wait = h.store.get_merge_wait(&id).unwrap().unwrap();
+    assert_eq!(wait.kind, quark_systems::MergeWaitKind::HostUnasked);
+    assert_eq!(held_reasons(&h).len(), 1, "no second telling");
+}
+
+#[tokio::test]
+async fn a_rebased_head_keeps_an_unanswered_messages_since() {
+    let h = approved().await;
+    ready_at_approved(&h).await;
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Your pull request lacks the essential fix for the empty cart.",
+            TaskMessageStatus::Delivered,
+        )],
+    );
+    h.forge.set_diff(URL, &rebased_diff());
+    open_at(&h.forge, "def456");
+    let patient = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::from_secs(3600));
+    patient.refresh().await;
+    let id = pr_id(&h).await;
+    let first = h.store.get_merge_wait(&id).unwrap().unwrap();
+    assert_eq!(first.kind, quark_systems::MergeWaitKind::UnansweredMessage);
+    patient.refresh().await;
+    let second = h.store.get_merge_wait(&id).unwrap().unwrap();
+    assert_eq!(second.since, first.since, "the hold was not restarted");
+    assert!(held_reasons(&h).is_empty(), "report time has not passed");
+    let told = PrCenter::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    told.refresh().await;
+    assert_eq!(
+        held_reasons(&h).len(),
+        1,
+        "told once the report time passes"
+    );
+}
+
+#[tokio::test]
+async fn a_store_error_holding_the_approved_head_holds_the_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("quark.db");
+    let store = Arc::new(Store::open(&path).unwrap());
+    let engine = Arc::new(StubEngine::new());
+    let forge = Arc::new(StubForge::new());
+    let project = store
+        .create_project(CreateProject {
+            name: "Quark".into(),
+            repos: vec![RepoSource {
+                url: "https://github.com/quark-systems/quark.git".into(),
+                name: Some("quark".into()),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    store
+        .set_project_status(
+            &project.id,
+            ProjectStatus::Ready,
+            None,
+            Some(ws.to_str().unwrap()),
+            None,
+        )
+        .unwrap();
+    store
+        .update_project(
+            &project.id,
+            quark_systems::UpdateProject {
+                standing_approval: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .apply_snapshot(
+            &project.id,
+            &FleetSnapshot {
+                tasks: vec![EngineTask {
+                    id: "ship-pr-center".into(),
+                    title: "PR center".into(),
+                    kind: Some(TaskKind::Ship),
+                    state: TaskState::InReview,
+                    state_note: None,
+                    state_source: None,
+                    harness: Some("claude".into()),
+                    pull_request_url: Some(URL.into()),
+                    pull_request_urls: Vec::new(),
+                    terminal: None,
+                    worktree: None,
+                    worktree_at: None,
+                    agent_session: None,
+                    host: None,
+                    unhealthy: None,
+                    unanswered_since: None,
+                    steer_working_since: None,
+                    parked_at: None,
+                    warnings: Vec::new(),
+                    session_ended: false,
+                }],
+            },
+        )
+        .unwrap();
+    let center = PrCenter::new(store.clone(), engine.clone(), forge.clone())
+        .retry_after(Duration::ZERO)
+        .hold_report_after(Duration::ZERO);
+    draft_at(&forge, "abc123");
+    center.refresh().await;
+    forge.set_diff(URL, APPROVED_DIFF);
+    open_at(&forge, "abc123");
+    center.refresh().await;
+    assert_eq!(merge_count_engine(&engine), 1);
+    // The approved-head table vanishes: the read errors, and the
+    // merge holds instead of going through on a guess.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("DROP TABLE pr_approved_heads", [])
+        .unwrap();
+    let mut moved = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    moved.head_sha = Some("def456".into());
+    forge.set(URL, moved);
+    center.refresh().await;
+    assert_eq!(merge_count_engine(&engine), 1, "held on a store error");
+}
+
+fn merge_count_engine(engine: &Arc<StubEngine>) -> usize {
+    engine
+        .writes()
+        .into_iter()
+        .filter(|w| matches!(w, StubWrite::MergePullRequest { .. }))
+        .count()
+}
+
+#[tokio::test]
+async fn release_merge_through_the_coordinators_hands() {
+    use quark_coordinator::{Hands, ToolCall};
+    use quark_core::ProjectId;
+
+    let h = approved().await;
+    ready_at_approved(&h).await;
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    let hands = quarkd::coordinator_hands::EngineHands::new(
+        h.store.clone(),
+        h.engine.clone() as Arc<dyn quarkd::engine::EngineAdapter>,
+    );
+    let project = ProjectId::new(h.project_id.clone());
+    // The wrong head is refused.
+    let err = hands
+        .run(
+            &project,
+            &ToolCall::ReleaseMerge {
+                url: URL.into(),
+                head: "abc123".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not abc123"), "{err}");
+    // The head it is on is released, and merges.
+    let ok = hands
+        .run(
+            &project,
+            &ToolCall::ReleaseMerge {
+                url: URL.into(),
+                head: "def456".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(ok.contains("Released def456"), "{ok}");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 2);
+    // A pull request never a draft needs no release.
+    let h2 = approved().await;
+    h2.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h2.center.refresh().await;
+    let hands2 = quarkd::coordinator_hands::EngineHands::new(
+        h2.store.clone(),
+        h2.engine.clone() as Arc<dyn quarkd::engine::EngineAdapter>,
+    );
+    assert!(hands2
+        .run(
+            &ProjectId::new(h2.project_id.clone()),
+            &ToolCall::ReleaseMerge {
+                url: URL.into(),
+                head: "abc123".into(),
+            },
+        )
+        .await
+        .is_err());
+    // Another Project's coordinator cannot release it.
+    let other = h
+        .store
+        .create_project(CreateProject {
+            name: "Other".into(),
+            repos: vec![],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(hands
+        .run(
+            &ProjectId::new(other.id),
+            &ToolCall::ReleaseMerge {
+                url: URL.into(),
+                head: "def456".into(),
+            },
+        )
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn a_failed_telling_retries_with_the_file_list() {
+    let h = approved().await;
+    ready_at_approved(&h).await;
+    h.forge.set_compare(
+        URL,
+        "abc123",
+        "def456",
+        quarkd::forge::Compare {
+            commits: 1,
+            files: vec![quarkd::forge::CompareFile {
+                filename: "a.rs".into(),
+                additions: 1,
+                deletions: 1,
+            }],
+        },
+    );
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.engine.set_fail_next_merge_held(true);
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 1, "held even though the telling failed");
+    assert!(
+        held_reasons(&h).is_empty(),
+        "the first telling went nowhere"
+    );
+    h.center.refresh().await;
+    let reasons = held_reasons(&h);
+    assert_eq!(reasons.len(), 1, "told on the retry");
+    assert!(reasons[0].contains("a.rs +1 -1"), "{}", reasons[0]);
+    assert!(
+        reasons[0].contains("since the common commit"),
+        "{}",
+        reasons[0]
+    );
+    assert!(
+        !reasons[0].contains("the compare could not be read"),
+        "{}",
+        reasons[0]
+    );
+    assert!(!reasons[0].contains("\\\\"), "{}", reasons[0]);
+    assert!(!reasons[0].contains('\n'), "{}", reasons[0]);
+}
+
+#[tokio::test]
+async fn a_hand_merge_releases_the_decided_head_for_the_rebase() {
+    let h = approved().await;
+    ready_at_approved(&h).await;
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    let id = pr_id(&h).await;
+    // The person's merge rebases def456 onto main as ghi789.
+    h.engine.refuse_merges_with_cause(Some((
+        "it was rebased and pushed as ghi789",
+        true,
+        quark_verify::RefusalCause::RebasedWaiting("ghi789".into()),
+    )));
+    let (status, _body) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/pull-requests/{id}:merge"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(merge_count(&h), 1, "the hand merge rebased, not merged");
+    h.engine.refuse_merges_with_cause(None);
+    // The release made def456 approved, so the rebased head is
+    // the same change and the background pass merges it, with
+    // nothing more told.
+    h.store.record_pr_rebase(URL, "def456", "ghi789").unwrap();
+    h.forge
+        .set_diff(URL, &changed_diff().replace("+newer", "+newest"));
+    open_at(&h.forge, "ghi789");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 2, "the rebased head merges by itself");
+    assert_eq!(held_reasons(&h).len(), 1, "nothing more was told");
+    // A different push after the hand merge is held again.
+    h.forge
+        .set_diff(URL, &changed_diff().replace("+newer", "+newestest"));
+    open_at(&h.forge, "jkl012");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 2);
+    assert_eq!(held_reasons(&h).len(), 2);
+}
+
+#[tokio::test]
+async fn a_hand_merge_with_a_moved_head_releases_nothing() {
+    let h = approved().await;
+    ready_at_approved(&h).await;
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert_eq!(held_reasons(&h).len(), 1);
+    let id = pr_id(&h).await;
+    // The head moved on the forge since the decision: ghi789
+    // is there now, so nothing may be released for it.
+    open_at(&h.forge, "ghi789");
+    h.engine.set_merge_head_mismatch(true);
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/pull-requests/{id}:merge"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("a new commit was pushed"),
+        "{body}"
+    );
+    // The moved head was not released: the approved head is
+    // still abc123, and ghi789 stays held against it.
+    let rec = h.store.approved_head(&id).unwrap().unwrap();
+    assert_eq!(rec.head_sha.as_deref(), Some("abc123"));
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 1);
+    let wait = h.store.get_merge_wait(&id).unwrap().unwrap();
+    assert_eq!(wait.head_sha.as_deref(), Some("ghi789"));
 }

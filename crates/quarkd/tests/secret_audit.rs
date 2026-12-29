@@ -1886,7 +1886,8 @@ fn rows_taken_over_from_secret_audit_keep_their_person_and_become_not_recorded()
         }
         drop_cols.push_str(
             "DROP TABLE IF EXISTS pending_task_attribution;\nDROP TABLE IF EXISTS declared_person;
-DROP TABLE IF EXISTS attribution_key;",
+DROP TABLE IF EXISTS attribution_key;
+DROP TABLE IF EXISTS pr_approved_heads;",
         );
         conn.execute_batch(&drop_cols).unwrap();
         conn.execute_batch(

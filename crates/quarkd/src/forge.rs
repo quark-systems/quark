@@ -80,6 +80,21 @@ pub struct ThreadResolved {
     pub resolved: bool,
 }
 
+/// What changed between two heads of a pull request: how many
+/// commits, and which files with their line counts. Never a diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Compare {
+    pub commits: usize,
+    pub files: Vec<CompareFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompareFile {
+    pub filename: String,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
 /// One reaction on a pull request, as the forge reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrReaction {
@@ -218,6 +233,35 @@ pub trait Forge: Send + Sync {
     /// The pull request's whole unified diff, cut at [`MAX_PATCH_BYTES`].
     /// Returns the patch and whether it was cut.
     async fn diff(&self, url: &str) -> Result<(String, bool), ForgeError>;
+
+    /// What changed between two heads of the pull request at `url`:
+    /// commit count and files with line counts, never a diff. `None`
+    /// when the forge cannot say (no answer, a range it cannot read).
+    async fn compare(
+        &self,
+        _url: &str,
+        _from: &str,
+        _to: &str,
+    ) -> Result<Option<Compare>, ForgeError> {
+        Ok(None)
+    }
+
+    /// Whether `head` was already pushed when the pull request was
+    /// last marked ready: the push that made `head` the head is not
+    /// later than the last `ready_for_review` event. `Some(true)`
+    /// only when both times are known and the push is strictly
+    /// earlier; `Some(false)` when the push is later or the same
+    /// second, and `None` when the forge cannot say (no push entry
+    /// for `head`, no ready event, a fork that cannot be read).
+    /// The caller treats `None` and `Some(false)` alike: the
+    /// approved head is unknown.
+    async fn ready_head_approved(
+        &self,
+        _url: &str,
+        _head: &str,
+    ) -> Result<Option<bool>, ForgeError> {
+        Ok(None)
+    }
 
     /// Repositories the forge account owns, collaborates on or reaches
     /// through its organizations, most recently pushed first.
@@ -1289,6 +1333,20 @@ impl GhForge {
     }
 }
 
+/// Whether `head` was already pushed when the pull request was
+/// last marked ready: the newest push that made `head` the head
+/// is strictly before the ready time. RFC 3339 timestamps in the
+/// same form compare as text; the newest push wins whatever
+/// order the activity came in, so a head pushed, replaced and
+/// pushed back again is judged by its latest push. `None` when
+/// there is no push time for the head or no ready time: the
+/// approved head is unknown. Equal seconds count as unknown.
+fn ready_head_answer(push_times: &[&str], ready_at: Option<&str>) -> Option<bool> {
+    let ready_at = ready_at?;
+    let pushed_at = push_times.iter().max()?;
+    Some(pushed_at < &ready_at)
+}
+
 #[async_trait]
 impl Forge for GhForge {
     fn watch_cooldown(&self, url: &str, cooldown: bool, reviewer: bool) {
@@ -1534,6 +1592,148 @@ impl Forge for GhForge {
         Ok((String::from_utf8_lossy(&out).into_owned(), cut))
     }
 
+    async fn compare(
+        &self,
+        url: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Option<Compare>, ForgeError> {
+        Self::github(url)?;
+        let r = PrRef::parse(url).ok_or_else(|| ForgeError::Parse(url.into()))?;
+        let path = format!(
+            "repos/{}/compare/{}...{}",
+            r.repo,
+            path_escape(from),
+            path_escape(to)
+        );
+        let args = [
+            "api",
+            "--hostname",
+            &r.host,
+            &path,
+            "--jq",
+            "{commits: (.commits | length), files: [.files[]? | {filename, additions, deletions}]}",
+        ];
+        let (out, _) = self.run(&args, 256 * 1024).await?;
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out).map_err(|e| ForgeError::Parse(e.to_string()))?;
+        Ok(Some(Compare {
+            commits: parsed["commits"].as_u64().unwrap_or(0) as usize,
+            files: parsed["files"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|f| {
+                    Some(CompareFile {
+                        filename: f["filename"].as_str()?.to_string(),
+                        additions: f["additions"].as_u64().unwrap_or(0),
+                        deletions: f["deletions"].as_u64().unwrap_or(0),
+                    })
+                })
+                .collect(),
+        }))
+    }
+
+    async fn ready_head_approved(&self, url: &str, head: &str) -> Result<Option<bool>, ForgeError> {
+        Self::github(url)?;
+        let r = PrRef::parse(url).ok_or_else(|| ForgeError::Parse(url.into()))?;
+        // The push that made `head` the head: branch activity
+        // carries every push with its timestamp, unlike a commit's
+        // committer date, which is when it was made, not pushed.
+        let (out, _) = self
+            .run(
+                &[
+                    "pr",
+                    "view",
+                    url,
+                    "--json",
+                    "headRefName",
+                    "--jq",
+                    ".headRefName",
+                ],
+                4096,
+            )
+            .await?;
+        let branch = String::from_utf8_lossy(&out).trim().to_string();
+        if branch.is_empty() {
+            return Ok(None);
+        }
+        let activity = format!(
+            "repos/{}/activity?ref={}",
+            r.repo,
+            path_escape(&format!("refs/heads/{branch}"))
+        );
+        let (out, cut) = self
+            .run(
+                &[
+                    "api",
+                    "--hostname",
+                    &r.host,
+                    &activity,
+                    "--paginate",
+                    "--jq",
+                    &format!(".[] | select(.after == \"{head}\") | .timestamp"),
+                ],
+                64 * 1024,
+            )
+            .await?;
+        if cut {
+            return Ok(None);
+        }
+        let push_times: Vec<String> = String::from_utf8_lossy(&out)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        let push_refs: Vec<&str> = push_times.iter().map(String::as_str).collect();
+        // The last ready_for_review event, from the timeline.
+        let (owner, repo) = r
+            .repo
+            .split_once('/')
+            .ok_or_else(|| ForgeError::Parse(url.into()))?;
+        let query = "query($owner:String!,$repo:String!,$number:Int!){ repository(owner:$owner,name:$repo){ pullRequest(number:$number){ timelineItems(last:1,itemTypes:[READY_FOR_REVIEW_EVENT]){ nodes{ ... on ReadyForReviewEvent { createdAt } } } } } }";
+        let args: Vec<String> = vec![
+            "api".into(),
+            "--hostname".into(),
+            r.host.clone(),
+            "graphql".into(),
+            "-f".into(),
+            format!("query={query}"),
+            "-f".into(),
+            format!("owner={owner}"),
+            "-f".into(),
+            format!("repo={repo}"),
+            "-F".into(),
+            format!("number={}", r.number),
+        ];
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (out, cut) = self.run(&arg_refs, 64 * 1024).await?;
+        if cut {
+            return Ok(None);
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out).map_err(|e| ForgeError::Parse(e.to_string()))?;
+        if let Some(errors) = parsed.get("errors").and_then(serde_json::Value::as_array) {
+            if !errors.is_empty() {
+                return Err(ForgeError::Command(format!(
+                    "timeline GraphQL answer carried errors: {}",
+                    errors[0]["message"].as_str().unwrap_or("unknown")
+                )));
+            }
+        }
+        let ready_at = parsed["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"]
+            .as_array()
+            .and_then(|nodes| nodes.first())
+            .and_then(|node| node["createdAt"].as_str())
+            .unwrap_or("");
+        Ok(ready_head_answer(
+            &push_refs,
+            (!ready_at.is_empty()).then_some(ready_at),
+        ))
+    }
+
     async fn file(
         &self,
         url: &str,
@@ -1633,6 +1833,10 @@ pub struct StubForge {
     posts: Mutex<Vec<StubPost>>,
     stuck_drafts: Mutex<bool>,
     directories: Mutex<HashMap<String, Vec<String>>>,
+    ready_approved: Mutex<HashMap<(String, String), Option<bool>>>,
+    ready_approved_error: Mutex<bool>,
+    diff_reads: Mutex<usize>,
+    compares: Mutex<HashMap<(String, String, String), Compare>>,
 }
 
 /// A write the [`StubForge`] received besides closing.
@@ -1673,6 +1877,34 @@ impl StubForge {
     /// While set, marking a draft ready fails.
     pub fn set_stuck_drafts(&self, stuck: bool) {
         *self.stuck_drafts.lock().unwrap() = stuck;
+    }
+
+    /// What [`Forge::ready_head_approved`] answers for `url` at `head`:
+    /// `Some(true)` approved, `Some(false)` pushed after the marking,
+    /// `None` cannot tell.
+    pub fn set_ready_approved(&self, url: &str, head: &str, approved: Option<bool>) {
+        self.ready_approved
+            .lock()
+            .unwrap()
+            .insert((url.into(), head.into()), approved);
+    }
+
+    /// [`Forge::ready_head_approved`] fails, for tests.
+    pub fn set_ready_approved_error(&self, error: bool) {
+        *self.ready_approved_error.lock().unwrap() = error;
+    }
+
+    /// How many times [`Forge::diff`] was read.
+    pub fn diff_reads(&self) -> usize {
+        *self.diff_reads.lock().unwrap()
+    }
+
+    /// What [`Forge::compare`] answers for `from` to `to` on `url`.
+    pub fn set_compare(&self, url: &str, from: &str, to: &str, compare: Compare) {
+        self.compares
+            .lock()
+            .unwrap()
+            .insert((url.into(), from.into(), to.into()), compare);
     }
 
     /// The directories in `path`, at every commit.
@@ -1883,6 +2115,7 @@ impl Forge for StubForge {
     }
 
     async fn diff(&self, url: &str) -> Result<(String, bool), ForgeError> {
+        *self.diff_reads.lock().unwrap() += 1;
         self.diffs
             .lock()
             .unwrap()
@@ -1890,6 +2123,33 @@ impl Forge for StubForge {
             .cloned()
             .map(|d| (d, false))
             .ok_or_else(|| ForgeError::Command(format!("no pull request at {url}")))
+    }
+
+    async fn compare(
+        &self,
+        url: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Option<Compare>, ForgeError> {
+        Ok(self
+            .compares
+            .lock()
+            .unwrap()
+            .get(&(url.into(), from.into(), to.into()))
+            .cloned())
+    }
+
+    async fn ready_head_approved(&self, url: &str, head: &str) -> Result<Option<bool>, ForgeError> {
+        if *self.ready_approved_error.lock().unwrap() {
+            return Err(ForgeError::Command("ready marking not read".into()));
+        }
+        Ok(self
+            .ready_approved
+            .lock()
+            .unwrap()
+            .get(&(url.into(), head.into()))
+            .copied()
+            .flatten())
     }
 
     async fn file(
@@ -2167,6 +2427,163 @@ fn gh_check(c: GhCheck) -> Option<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ready_head_answer_judges_by_the_newest_push() {
+        // Pushed, replaced, pushed back again: the latest push
+        // is what counts, in either order the activity came in.
+        assert_eq!(
+            ready_head_answer(
+                &["2026-12-29T10:00:00Z", "2026-12-29T10:06:00Z"],
+                Some("2026-12-29T10:05:00Z")
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            ready_head_answer(
+                &["2026-12-29T10:06:00Z", "2026-12-29T10:00:00Z"],
+                Some("2026-12-29T10:05:00Z")
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            ready_head_answer(&["2026-12-29T10:00:00Z"], Some("2026-12-29T10:05:00Z")),
+            Some(true)
+        );
+        assert_eq!(
+            ready_head_answer(&["2026-12-29T10:06:00Z"], Some("2026-12-29T10:05:00Z")),
+            Some(false)
+        );
+        // The same second cannot tell push from marking.
+        assert_eq!(
+            ready_head_answer(&["2026-12-29T10:05:00Z"], Some("2026-12-29T10:05:00Z")),
+            Some(false)
+        );
+        assert_eq!(ready_head_answer(&[], Some("2026-12-29T10:05:00Z")), None);
+        assert_eq!(ready_head_answer(&["2026-12-29T10:00:00Z"], None), None);
+    }
+
+    /// A `gh` that answers `pr view` with the branch `feature`, the
+    /// branch activity with `activity` (the `--jq` output: one push
+    /// timestamp per line) and the GraphQL timeline with `graphql`
+    /// (or fails the GraphQL call when `fail_graphql`), logging its
+    /// arguments.
+    #[cfg(unix)]
+    fn ready_gh(
+        dir: &std::path::Path,
+        activity: &str,
+        graphql: &str,
+        fail_graphql: bool,
+    ) -> GhForge {
+        use std::os::unix::fs::PermissionsExt;
+        let log = dir.join("log");
+        let script = dir.join("gh");
+        let activity = activity.to_string();
+        let graphql = graphql.to_string();
+        let fail = if fail_graphql {
+            "echo 'gh: boom' >&2; exit 1"
+        } else {
+            &format!("printf '%s' '{graphql}'")
+        };
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$*\" in\n  *\"pr view\"*) echo feature;;\n  *activity*) printf '%s' '{activity}';;\n  *graphql*) {fail};;\n  *) echo '{{}}';;\nesac\n",
+                log = log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        GhForge::new(script.display().to_string())
+    }
+
+    /// The `--jq` output for pushes of the head: one timestamp per
+    /// line, in the order given.
+    #[cfg(unix)]
+    fn activity_lines(times: &[&str]) -> String {
+        times.join("\n")
+    }
+
+    #[cfg(unix)]
+    fn timeline(ready_at: Option<&str>) -> String {
+        let nodes: Vec<serde_json::Value> = ready_at
+            .into_iter()
+            .map(|at| serde_json::json!({"__typename": "ReadyForReviewEvent", "createdAt": at}))
+            .collect();
+        serde_json::to_string(&serde_json::json!({
+            "data": {"repository": {"pullRequest": {"timelineItems": {"nodes": nodes}}}}
+        }))
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn ready_head_approved_reads_activity_and_timeline() {
+        let _guard = HOLD_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        quark_gh::reset_holds_for_tests();
+        let url = "https://github.com/a/b/pull/1";
+        let head = "ed864bafed864bafed864bafed864bafed864baf";
+        let run = |activity: String, graphql: String, fail: bool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = ready_gh(dir.path(), &activity, &graphql, fail);
+            let answer = gh.ready_head_approved(url, head).await;
+            let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+            (answer, log)
+        };
+        // Pushed before the marking: approved.
+        let (answer, log) = run(
+            activity_lines(&["2026-12-29T09:03:35Z"]),
+            timeline(Some("2026-12-29T09:20:56Z")),
+            false,
+        )
+        .await;
+        assert_eq!(answer.unwrap(), Some(true));
+        assert!(log.contains("... on ReadyForReviewEvent"), "{log}");
+        assert!(
+            log.contains("repos/a/b/activity?ref=refs%2Fheads%2Ffeature"),
+            "{log}"
+        );
+        // Pushed after the marking: not approved.
+        let (answer, _) = run(
+            activity_lines(&["2026-12-29T09:21:00Z"]),
+            timeline(Some("2026-12-29T09:20:56Z")),
+            false,
+        )
+        .await;
+        assert_eq!(answer.unwrap(), Some(false));
+        // No ready event, and no push for this head: cannot tell.
+        let (answer, _) = run(
+            activity_lines(&["2026-12-29T09:03:35Z"]),
+            timeline(None),
+            false,
+        )
+        .await;
+        assert_eq!(answer.unwrap(), None);
+        let (answer, _) = run(
+            activity_lines(&[]),
+            timeline(Some("2026-12-29T09:20:56Z")),
+            false,
+        )
+        .await;
+        assert_eq!(answer.unwrap(), None);
+        // A GraphQL `errors` answer and a failing `gh` are never
+        // an approval.
+        let (answer, _) = run(
+            activity_lines(&["2026-12-29T09:03:35Z"]),
+            r#"{"errors":[{"message":"Selections can't be made directly on unions"}]}"#.into(),
+            false,
+        )
+        .await;
+        assert!(answer.is_err(), "{answer:?}");
+        let (answer, _) = run(
+            activity_lines(&["2026-12-29T09:03:35Z"]),
+            timeline(Some("2026-12-29T09:20:56Z")),
+            true,
+        )
+        .await;
+        assert!(answer.is_err(), "{answer:?}");
+    }
 
     /// A `gh` that logs its arguments and stdin, and refuses with 422 while
     /// stdin contains `refuse`.
